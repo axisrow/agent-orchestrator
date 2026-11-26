@@ -323,9 +323,8 @@ var ErrNoActiveTurn = errors.New("no active turn")
 var ErrControllerHandoff = errors.New("chat controller is switching interfaces")
 
 // ErrTurnNotRetryable reports a turn that cannot be retried: it is not part of
-// this conversation, not failed, was rolled back, or carries no durable prompt
-// the user authored. A retry is only ever offered for an eligible failed human
-// turn.
+// this conversation, not failed, was rolled back, or carries no durable human or
+// event prompt to send again.
 var ErrTurnNotRetryable = errors.New("turn is not retryable")
 
 // ErrRetryStaleBranch reports a durable failed turn that is no longer visible
@@ -1684,7 +1683,11 @@ func (c *Controller) RetryTurn(ctx context.Context, turnID string) (domain.Conve
 	if !prompt.ActiveLineage {
 		return domain.ConversationTurn{}, fmt.Errorf("%w: %s", ErrRetryStaleBranch, turnID)
 	}
-	if prompt.Origin != domain.MessageOriginHuman {
+	// An event's prompt (a review comment, a CI failure, an orchestrator message)
+	// is sent again as it was, like a human one: a turn it started that failed on
+	// a timeout or a dropped connection is otherwise stuck with no way to finish.
+	// The fork has no usage-limit continuation, so the event prompt is simply resent.
+	if prompt.Origin != domain.MessageOriginHuman && prompt.Origin != domain.MessageOriginAutomation {
 		return domain.ConversationTurn{}, fmt.Errorf("%w: %s", ErrTurnNotRetryable, turnID)
 	}
 
