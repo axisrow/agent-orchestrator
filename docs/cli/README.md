@@ -131,6 +131,13 @@ Switching preserves the AO worker session and worktree. It does not translate,
 clip, or rewrite provider transcript files; providers continue to own their
 native history and compaction.
 
+A spawned session's permission mode is `--permission` when given, otherwise
+the project's setting for the role (`<role>.agentConfig.permissions`, then
+`agentConfig.permissions`). A spawn from another session in the same project
+may request an equal or stricter mode, but cannot exceed the project setting.
+When the project sets none, an orchestrator's own approval mode is its worker's
+ceiling and default.
+
 `ao session claim-pr <pr-ref>` attaches a PR to the current worker by reading
 `AO_SESSION_ID`. From an orchestrator or external shell, pass the target
 explicitly with `ao session claim-pr <session-id> <pr-ref>`. The explicit form

@@ -34,6 +34,7 @@ type spawnOptions struct {
 	model           string
 	effort          string
 	output          string
+	permission      string
 	claimPR         string
 	noTakeover      bool
 	skipAgentCheck  bool
@@ -54,6 +55,7 @@ type spawnRequest struct {
 	Prompt          string `json:"prompt,omitempty"`
 	Model           string `json:"model,omitempty"`
 	Effort          string `json:"effort,omitempty"`
+	ApprovalMode    string `json:"approvalMode,omitempty"`
 	RequestedOutput string `json:"requestedOutput,omitempty"`
 	// ReviewOnly spawns a review-only session: the launch denies file-editing
 	// and push tools, auto-review is forced on, and review auto-inject stays
@@ -196,6 +198,7 @@ func newSpawnCommand(ctx *commandContext) *cobra.Command {
 				Prompt:          opts.prompt,
 				Model:           strings.TrimSpace(opts.model),
 				Effort:          strings.TrimSpace(opts.effort),
+				ApprovalMode:    strings.TrimSpace(opts.permission),
 				RequestedOutput: opts.output,
 				DisplayName:     name,
 				Async:           !opts.standalone,
@@ -266,6 +269,7 @@ func newSpawnCommand(ctx *commandContext) *cobra.Command {
 	f.StringVar(&opts.promptFile, "prompt-file", "", "Initial prompt: read it from this file, or - for stdin (so shell metacharacters never pass through a command line)")
 	f.StringVar(&opts.model, "model", "", "Agent model override for this session only (e.g. sonnet, gpt-5.6-sol); overrides project/role config without changing it")
 	f.StringVar(&opts.output, "output", "", "Deliverable for the session: artifact asks the agent to write a file in its artifact directory instead of opening a PR (default: ordinary task)")
+	f.StringVar(&opts.permission, "permission", "", "Permission mode for this session only: default, accept-edits, auto, or bypass-permissions; a spawn from a session in the same project cannot exceed the project's role setting, and an orchestrator cannot exceed its own mode when the project sets none")
 	f.StringVar(&opts.issue, "issue", "", "Issue id to associate with the session")
 	f.StringVar(&opts.effort, "effort", "", "Reasoning-effort override for this session only (e.g. low, medium, high; harness-dependent); validated by the daemon against the selected model")
 	f.StringVar(&opts.trackerProvider, "tracker-provider", "github", "Issue tracker provider: github or gitlab (default: github)")
