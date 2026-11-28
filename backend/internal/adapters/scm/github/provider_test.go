@@ -1751,6 +1751,24 @@ func TestSCMLatestRunFreshnessFollowsStartedAt(t *testing.T) {
 	if got := scmObservationFromGraphQL(ref, equalStartFallsBackToID).CI.Summary; got != string(domain.CIPassing) {
 		t.Fatalf("CI summary = %q, want passing: equal startedAt falls back to the greater databaseId", got)
 	}
+
+	// A queued rerun has no startedAt yet (#397 review): the zero timestamp
+	// must not lose to the superseded red run real startedAt, or the red
+	// would stay latest and the queued window would read failing instead of
+	// pending (#227). The id fallback keeps the queued rerun as the latest.
+	queuedRerun := rollupPR("FAILURE",
+		rerunCheckRun("ci", "FAILURE", "2026-11-28T11:24:13Z", 100),
+		map[string]any{
+			"__typename": "CheckRun",
+			"name":       "ci",
+			"status":     "QUEUED",
+			"conclusion": "",
+			"databaseId": float64(101),
+		},
+	)
+	if got := scmObservationFromGraphQL(ref, queuedRerun).CI.Summary; got != string(domain.CIPending) {
+		t.Fatalf("CI summary = %q, want pending: a queued rerun with no startedAt supersedes the red run by id", got)
+	}
 }
 
 // Issue #230 acceptance: paginated contexts with a FAILURE aggregate caused

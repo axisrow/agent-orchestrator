@@ -467,11 +467,15 @@ func latestRunNodesByName(rawNodes []map[string]any) []map[string]any {
 }
 
 // checkRunStartedMoreRecently reports whether candidate a is the fresher run
-// of one check name: a later startedAt wins; with equal or missing startedAt
-// the greater CheckRun databaseId decides; a full tie defers to the later
-// list position (reruns follow their superseded runs in connection order).
+// of one check name: a later startedAt wins; with equal startedAt the greater
+// CheckRun databaseId decides; a full tie defers to the later list position
+// (reruns follow their superseded runs in connection order). A missing
+// startedAt — a queued rerun has none yet — skips the timestamp comparison
+// and falls to the id: zero would lose to every real timestamp and let the
+// superseded red stay latest, so the queued window would read failing
+// instead of pending (issue #227 rule; #397 review).
 func checkRunStartedMoreRecently(a, b map[string]any) bool {
-	if ta, tb := parseGitHubTime(str(a["startedAt"])), parseGitHubTime(str(b["startedAt"])); !ta.Equal(tb) {
+	if ta, tb := parseGitHubTime(str(a["startedAt"])), parseGitHubTime(str(b["startedAt"])); !ta.IsZero() && !tb.IsZero() && !ta.Equal(tb) {
 		return ta.After(tb)
 	}
 	if ida, idb := checkRunDatabaseID(a), checkRunDatabaseID(b); ida != idb {
