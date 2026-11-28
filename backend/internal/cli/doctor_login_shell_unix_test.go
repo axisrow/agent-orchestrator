@@ -137,6 +137,16 @@ func TestDoctorLoginShellReportsWhichAOItRuns(t *testing.T) {
 
 func ptr(s string) *string { return &s }
 
+// systemAOShadows reports whether a login-shell check that is not PASS names
+// an ao outside root. macOS path_helper moves /etc/paths ahead of the pin, and
+// a machine with an ao there already shadows the app, which a test cannot
+// undo. The message names the test's own binary too, so only the path the
+// shell runs tells whose ao it is.
+func systemAOShadows(message, root string) bool {
+	_, shadowed, found := strings.Cut(message, " login shell runs ")
+	return found && strings.HasPrefix(shadowed, "/") && !strings.HasPrefix(shadowed, root)
+}
+
 func TestDoctorLoginShellSkipsWhatItCannotProbe(t *testing.T) {
 	dir := t.TempDir()
 	app := writeLoginShellFixture(t, filepath.Join(dir, "ao"))
@@ -192,9 +202,7 @@ func TestDoctorLoginShellCatchesStartupFilePrepend(t *testing.T) {
 		t.Fatal("check skipped, want a result")
 	}
 	if check.Level != doctorPass {
-		// macOS path_helper moves /etc/paths ahead of the pin; a machine with
-		// an ao there already shadows the app, which this test cannot undo.
-		if strings.Contains(check.Message, root) || !strings.Contains(check.Message, " runs /") {
+		if !systemAOShadows(check.Message, root) {
 			t.Fatalf("clean login shell check = %+v, want PASS", check)
 		}
 		t.Skipf("system login PATH already holds an ao: %s", check.Message)
@@ -317,7 +325,7 @@ func TestDoctorLoginShellPassesThroughTheShim(t *testing.T) {
 	if check.Level != doctorPass {
 		// See TestDoctorLoginShellCatchesStartupFilePrepend: an ao in the
 		// system login PATH already shadows the app on this machine.
-		if strings.Contains(check.Message, root) || !strings.Contains(check.Message, " runs /") {
+		if !systemAOShadows(check.Message, root) {
 			t.Fatalf("check through the shim = %+v, want PASS", check)
 		}
 		t.Skipf("system login PATH already holds an ao: %s", check.Message)
