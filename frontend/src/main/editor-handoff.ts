@@ -365,11 +365,15 @@ function resolveTerminal(
 		};
 	}
 	if (deps.platform === "win32") {
+		// The launcher detaches with null stdio, so a bare cmd.exe exits at once.
+		// start gives the prompt its own console; it inherits the launch cwd, so
+		// the workspace path never passes through cmd.exe parsing (e.g. %TEMP%).
+		const prompt = deps.env.ComSpec || deps.env.COMSPEC || "cmd.exe";
 		return {
 			target: { id: "terminal", name: "Command Prompt", kind: "terminal" },
 			command: {
-				command: deps.env.ComSpec || deps.env.COMSPEC || "cmd.exe",
-				argsForWorkspace: () => [],
+				command: prompt,
+				argsForWorkspace: () => ["/d", "/s", "/v:off", "/c", `"start "" "${prompt.replaceAll('"', '""')}""`],
 			},
 		};
 	}
