@@ -1347,3 +1347,40 @@ describe("merge zone matches the card merge gate", () => {
 		else expect(zone).not.toBe("merge");
 	});
 });
+
+// Issue #394: after a payload refresh the card must speak the new state for
+// every lifecycle value, from session facts alone and from an enriched
+// summary alike — the badge cannot cling to the previous verdict.
+describe("pr card badge per state after a payload refresh", () => {
+	const rows = [
+		["open", { ci: "passing", mergeability: "mergeable" }, { key: "merge", label: "Ready to merge" }],
+		["draft", { ci: "passing", mergeability: "unknown" }, { key: "lifecycle", label: "Draft pull request" }],
+		["merged", { ci: "passing", mergeability: "mergeable" }, { key: "lifecycle", label: "Pull request merged" }],
+		["closed", { ci: "passing", mergeability: "mergeable" }, { key: "lifecycle", label: "Pull request closed" }],
+	] as const;
+
+	it.each(rows)("%s renders its badge from the facts", (state, gate, badge) => {
+		const fact: PullRequestFacts = {
+			url: "https://github.com/acme/repo/pull/7",
+			number: 7,
+			state,
+			ci: gate.ci,
+			review: "none",
+			mergeability: gate.mergeability,
+			reviewComments: false,
+			updatedAt: freshIso(),
+		};
+		const card = sessionPRDisplaySummaries(session([fact]))[0];
+		expect(prCardPresentation(card).primary).toMatchObject(badge);
+	});
+
+	it.each(rows)("%s renders its badge from a refreshed summary", (state, gate, badge) => {
+		const card = sessionPRDisplaySummaries(session([]), [summary({
+			state,
+			ci: { ...summary().ci, state: gate.ci },
+			review: { ...summary().review, decision: "none", hasUnresolvedHumanComments: false },
+			mergeability: { ...summary().mergeability, state: gate.mergeability },
+		})])[0];
+		expect(prCardPresentation(card).primary).toMatchObject(badge);
+	});
+});

@@ -10,7 +10,7 @@ import type { CloudCpPullRequestSummary } from "../lib/cloud-cp";
 import { createRendererCloudCpClient } from "../lib/cloud-cp/renderer-client";
 import { subscribeSessionEventsBridged } from "../lib/cloud-cp/stream-bridge";
 import { useSettings } from "./useSettings";
-import { workspaceQueryKeyForHost } from "./useWorkspaceQuery";
+import { workspaceQueryKeyForHost, workspaceQueryOptions } from "./useWorkspaceQuery";
 import type { PullRequestFacts, WorkspaceSummary } from "../types/workspace";
 
 // openedBy only comes from AO Cloud, which names the person behind a PR its
@@ -154,14 +154,35 @@ export function useSessionScmSummary(
 	});
 	// Pull the workspace facts and these summaries back together whenever one
 	// has moved without the other (issue #336): the zone and the card must not
-	// contradict each other longer than one refetch, focus or not.
+	// contradict each other longer than one refetch, focus or not. The facts
+	// observer keeps the workspace side of that comparison reactive (issue
+	// #394): a local session's summaries have no poll of their own, so when the
+	// 15s workspace poll moves the facts while no CDC event reaches this client
+	// (an SSE gap), only this effect can pull the summary cache along. Without
+	// the observer the comparison ran solely when the summaries changed and a
+	// stale Draft badge outlived poll tick after poll tick. Remote hosts poll
+	// their summaries directly (refetchInterval above), so they skip it.
 	const summaryData = query.data;
+	const selectSessionFacts = useMemo(
+		() => (workspaces: WorkspaceSummary[]) =>
+			workspaces.flatMap((workspace) => workspace.sessions).find((candidate) => candidate.id === sessionId)?.prs,
+		[sessionId],
+	);
+	const factsData = useQuery({
+		...workspaceQueryOptions,
+		enabled: !cloud && !hostId && enabled && Boolean(sessionId),
+		select: selectSessionFacts,
+	}).data;
 	useEffect(() => {
 		if (cloud || !enabled || !sessionId || !summaryData) return;
 		const workspaces = queryClient.getQueryData<WorkspaceSummary[]>(workspaceQueryKeyForHost(hostId));
 		const session = workspaces?.flatMap((workspace) => workspace.sessions).find((candidate) => candidate.id === sessionId);
-		if (!session) return;
-		if (prGateFactsMatch(session.prs, summaryData.prs)) return;
+		// factsData rides the same local cache the lookup above reads; it is
+		// defined exactly when the observer is on, and its change re-runs this
+		// effect so a facts-first move converges here.
+		const facts = factsData ?? session?.prs;
+		if (!facts) return;
+		if (prGateFactsMatch(facts, summaryData.prs)) return;
 		const key = `${hostId ?? LOCAL_HOST}:${sessionId}`;
 		let stamps = lastFactsSyncAt.get(queryClient);
 		if (!stamps) {
@@ -173,7 +194,7 @@ export function useSessionScmSummary(
 		stamps.set(key, now);
 		void queryClient.invalidateQueries({ queryKey: workspaceQueryKeyForHost(hostId) });
 		void queryClient.invalidateQueries({ queryKey });
-	}, [cloud, enabled, hostId, queryClient, queryKey, sessionId, summaryData]);
+	}, [cloud, enabled, factsData, hostId, queryClient, queryKey, sessionId, summaryData]);
 	return query;
 }
 
