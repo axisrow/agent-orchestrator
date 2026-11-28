@@ -425,10 +425,13 @@ func ciStateFromContextNodes(rawNodes []map[string]any) domain.CIState {
 
 // latestRunNodesByName projects rollup context nodes onto the view GitHub's
 // check UI renders: one entry per check name — the latest run. The latest
-// run is the one with the greatest CheckRun databaseId (re-running creates a
-// new run with a new id); missing ids sort last, and ties keep the later
-// list position (reruns follow their superseded runs in connection order).
-// StatusContext rows are unique per name by construction and pass through.
+// run is the freshest by startedAt (issue #397: rerun semantics follow run
+// recency, and a run queued early can start late enough to invert the id
+// order); runs with equal or missing startedAt fall back to the greater
+// CheckRun databaseId (re-running creates a new run with a new id), and a
+// full tie keeps the later list position (reruns follow their superseded
+// runs in connection order). StatusContext rows are unique per name by
+// construction and pass through.
 // Template-placeholder rows (issue #230, BeamCraft#415) are dropped: GitHub's
 // own UI never renders them. The result keeps first-seen order and shares
 // the input node maps.
@@ -452,7 +455,7 @@ func latestRunNodesByName(rawNodes []map[string]any) []map[string]any {
 			order = append(order, name)
 			continue
 		}
-		if checkRunDatabaseID(n) >= checkRunDatabaseID(prev) {
+		if checkRunStartedMoreRecently(n, prev) {
 			latest[name] = n
 		}
 	}
@@ -461,6 +464,20 @@ func latestRunNodesByName(rawNodes []map[string]any) []map[string]any {
 		out = append(out, latest[name])
 	}
 	return out
+}
+
+// checkRunStartedMoreRecently reports whether candidate a is the fresher run
+// of one check name: a later startedAt wins; with equal or missing startedAt
+// the greater CheckRun databaseId decides; a full tie defers to the later
+// list position (reruns follow their superseded runs in connection order).
+func checkRunStartedMoreRecently(a, b map[string]any) bool {
+	if ta, tb := parseGitHubTime(str(a["startedAt"])), parseGitHubTime(str(b["startedAt"])); !ta.Equal(tb) {
+		return ta.After(tb)
+	}
+	if ida, idb := checkRunDatabaseID(a), checkRunDatabaseID(b); ida != idb {
+		return ida > idb
+	}
+	return true
 }
 
 // checkNodeName extracts a check's display name from a rollup context node

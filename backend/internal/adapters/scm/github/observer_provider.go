@@ -498,7 +498,7 @@ author{ login avatarUrl }
 mergeCommit{ oid }
 commits(last:1){ nodes{ commit{ oid statusCheckRollup{ state contexts(first:CONTEXT_LIMIT){ nodes{
   __typename
-  ... on CheckRun { name status conclusion detailsUrl url databaseId }
+  ... on CheckRun { name status conclusion startedAt detailsUrl url databaseId }
   ... on StatusContext { context state targetUrl }
 } pageInfo{ hasNextPage endCursor } } } } } }
 `, "CONTEXT_LIMIT", strconv.Itoa(scmBatchCheckContextLimit))
@@ -545,7 +545,7 @@ func buildCheckContextsQuery(ref ports.SCMPRRef, cursor string) string {
 repo: repository(owner:%s,name:%s){ pullRequest(number:%d){
   commits(last:1){ nodes{ commit{ statusCheckRollup{ contexts(first:%d, after:%s){ nodes{
     __typename
-    ... on CheckRun { name status conclusion detailsUrl url databaseId }
+    ... on CheckRun { name status conclusion startedAt detailsUrl url databaseId }
     ... on StatusContext { context state targetUrl }
   } pageInfo{ hasNextPage endCursor } } } } } }
 } }
@@ -844,7 +844,20 @@ func mergeabilityObservation(providerMergeable, providerMergeState, ci, review s
 	// *is* mergeable but a non-required check failed or is pending. Such a PR
 	// also has a FAILURE rollup (-> ci == failing), so leaving this below the
 	// blockers downgraded every genuinely-mergeable UNSTABLE PR to blocked.
+	// That failing check can be pure history: a superseded red run whose
+	// name's latest run is already green leaves our latest-per-name
+	// aggregate passing while GitHub still serves UNSTABLE from the raw
+	// rollup (issue #397). GitHub itself calls such a head mergeable
+	// (mergeable=MERGEABLE), so with a green aggregate, no draft, and no
+	// review blocker the head is mergeable here too. A pending aggregate
+	// keeps UNSTABLE: a run can still flip an earlier failure.
 	if state == "UNSTABLE" {
+		if ci == string(domain.CIPassing) && mergeable == "MERGEABLE" && !draft &&
+			(review == "" || review == string(domain.ReviewApproved) || review == string(domain.ReviewNone)) {
+			out.State = string(domain.MergeMergeable)
+			out.Mergeable = true
+			return out
+		}
 		out.State = string(domain.MergeUnstable)
 		return out
 	}

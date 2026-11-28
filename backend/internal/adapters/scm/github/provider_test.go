@@ -1664,6 +1664,95 @@ func TestSCMObservationSupersededRunsDedupToLatestPerName(t *testing.T) {
 	}
 }
 
+// rerunCheckRun is one Actions CheckRun rollup context with the startedAt
+// field the latest-per-name freshness key reads (issue #397).
+func rerunCheckRun(name, conclusion, startedAt string, id float64) map[string]any {
+	return map[string]any{
+		"__typename": "CheckRun",
+		"name":       name,
+		"status":     "COMPLETED",
+		"conclusion": conclusion,
+		"startedAt":  startedAt,
+		"databaseId": id,
+	}
+}
+
+// Issue #397 acceptance (live case: BeamCraft PR 805 head fcba6b0d2,
+// 2026-11-28): the failed push-run left red CheckRuns on the head and the
+// later dispatch-run went all green, so every check name's freshest run is
+// green. GitHub still serves mergeable=MERGEABLE with
+// mergeStateStatus=UNSTABLE because its raw rollup counts the superseded
+// reds — and the merge-precondition gate refused on that aggregate. The
+// verdict must follow the latest run per check name: the head is mergeable.
+func TestSCMObservationUnstableHeadOverSupersededRedsMerges(t *testing.T) {
+	pr := rollupPR("FAILURE",
+		rerunCheckRun("CI verdict", "FAILURE", "2026-11-28T11:24:13Z", 46139718329),
+		rerunCheckRun("CI verdict", "SUCCESS", "2026-11-28T11:54:44Z", 46141878606),
+		rerunCheckRun("validate local test report", "FAILURE", "2026-11-28T11:24:13Z", 46139718330),
+		rerunCheckRun("validate local test report", "SUCCESS", "2026-11-28T11:52:04Z", 46141878607),
+		rerunCheckRun("quality (ubuntu-latest)", "SUCCESS", "2026-11-28T11:25:01Z", 46139718331),
+	)
+	pr["mergeable"] = "MERGEABLE"
+	pr["mergeStateStatus"] = "UNSTABLE"
+	pr["reviewDecision"] = "APPROVED"
+	obs := scmObservationFromGraphQL(ports.SCMPRRef{Repo: ports.SCMRepo{Provider: "github", Host: "github.com", Owner: "octocat", Name: "hello", Repo: "octocat/hello"}, Number: 805}, pr)
+	if obs.CI.Summary != string(domain.CIPassing) {
+		t.Fatalf("CI summary = %q, want passing: every check name's freshest run is green", obs.CI.Summary)
+	}
+	if obs.Mergeability.State != string(domain.MergeMergeable) || !obs.Mergeability.Mergeable {
+		t.Fatalf("mergeability = %+v, want mergeable: UNSTABLE over superseded reds must not refuse the merge gate", obs.Mergeability)
+	}
+	for _, b := range obs.Mergeability.Blockers {
+		if b == "ci_failing" {
+			t.Fatalf("blockers contain ci_failing over an all-green latest set: %+v", obs.Mergeability.Blockers)
+		}
+	}
+}
+
+// The reverse case: the freshest run of a name is red — the superseded GREEN
+// run must not clear it, and the head stays unmergeable.
+func TestSCMObservationFreshRedRunStillBlocks(t *testing.T) {
+	pr := rollupPR("FAILURE",
+		rerunCheckRun("CI verdict", "SUCCESS", "2026-11-28T11:24:13Z", 46139718329),
+		rerunCheckRun("CI verdict", "FAILURE", "2026-11-28T11:54:44Z", 46141878606),
+		rerunCheckRun("quality (ubuntu-latest)", "SUCCESS", "2026-11-28T11:25:01Z", 46139718331),
+	)
+	pr["mergeable"] = "MERGEABLE"
+	pr["mergeStateStatus"] = "UNSTABLE"
+	pr["reviewDecision"] = "APPROVED"
+	obs := scmObservationFromGraphQL(ports.SCMPRRef{Repo: ports.SCMRepo{Provider: "github", Host: "github.com", Owner: "octocat", Name: "hello", Repo: "octocat/hello"}, Number: 805}, pr)
+	if obs.CI.Summary != string(domain.CIFailing) {
+		t.Fatalf("CI summary = %q, want failing: the freshest run of the name is red", obs.CI.Summary)
+	}
+	if obs.Mergeability.Mergeable || obs.Mergeability.State == string(domain.MergeMergeable) {
+		t.Fatalf("mergeability = %+v, want not mergeable over a fresh red run", obs.Mergeability)
+	}
+}
+
+// The freshness key is started_at, not the run id: a run queued early can
+// carry a higher databaseId while starting later, and the younger start must
+// win (issue #397). Equal startedAt falls back to the greater id — the rerun
+// follows its superseded run in connection order.
+func TestSCMLatestRunFreshnessFollowsStartedAt(t *testing.T) {
+	ref := ports.SCMPRRef{Repo: ports.SCMRepo{Provider: "github", Host: "github.com", Owner: "octocat", Name: "hello", Repo: "octocat/hello"}, Number: 42}
+
+	olderStartWithHigherID := rollupPR("FAILURE",
+		rerunCheckRun("ci", "FAILURE", "2026-11-28T11:00:00Z", 200),
+		rerunCheckRun("ci", "SUCCESS", "2026-11-28T11:30:00Z", 100),
+	)
+	if got := scmObservationFromGraphQL(ref, olderStartWithHigherID).CI.Summary; got != string(domain.CIPassing) {
+		t.Fatalf("CI summary = %q, want passing: the later startedAt wins over the higher id", got)
+	}
+
+	equalStartFallsBackToID := rollupPR("FAILURE",
+		rerunCheckRun("ci", "FAILURE", "2026-11-28T11:30:00Z", 100),
+		rerunCheckRun("ci", "SUCCESS", "2026-11-28T11:30:00Z", 101),
+	)
+	if got := scmObservationFromGraphQL(ref, equalStartFallsBackToID).CI.Summary; got != string(domain.CIPassing) {
+		t.Fatalf("CI summary = %q, want passing: equal startedAt falls back to the greater databaseId", got)
+	}
+}
+
 // Issue #230 acceptance: paginated contexts with a FAILURE aggregate caused
 // by a cancelled attend whose rerun is already green on the visible page.
 // The rerun (higher databaseId) is the check's current state, so the verdict
@@ -2535,6 +2624,32 @@ func TestMergeabilityObservation_UnstableOutranksBlockers(t *testing.T) {
 			mergeable: "MERGEABLE", state: "UNSTABLE",
 			ci:     string(domain.CIPassing),
 			review: string(domain.ReviewChangesRequest),
+			want:   domain.MergeUnstable,
+		},
+		{
+			// Issue #397: the failing check behind UNSTABLE is a superseded
+			// red whose name's latest run is green, so the latest-per-name
+			// aggregate is passing and GitHub itself serves the head as
+			// mergeable — the gate must follow.
+			name:      "unstable over a green latest-per-name aggregate is mergeable",
+			mergeable: "MERGEABLE", state: "UNSTABLE",
+			ci:     string(domain.CIPassing),
+			review: string(domain.ReviewApproved),
+			want:   domain.MergeMergeable,
+		},
+		{
+			name:      "unstable with pending ci stays unstable",
+			mergeable: "MERGEABLE", state: "UNSTABLE",
+			ci:     string(domain.CIPending),
+			review: string(domain.ReviewApproved),
+			want:   domain.MergeUnstable,
+		},
+		{
+			name:      "unstable over a green aggregate still blocks on draft",
+			mergeable: "MERGEABLE", state: "UNSTABLE",
+			ci:     string(domain.CIPassing),
+			review: string(domain.ReviewApproved),
+			draft:  true,
 			want:   domain.MergeUnstable,
 		},
 		{
