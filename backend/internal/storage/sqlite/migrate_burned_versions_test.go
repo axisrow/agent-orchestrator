@@ -220,6 +220,9 @@ var shippedMigrations = map[int64]string{
 	20261028124744441: "20261028124744441_telemetry_incremental_vacuum.sql",
 	20261101145613011: "20261101145613011_repository_renames.sql",
 	20261113111818788: "20261113111818788_clear_switched_model_reroutes.sql",
+	20261124173817272: "20261124173817272_review_run_github_review_id_index.sql",
+	20261124180709139: "20261124180709139_review_reviewer_handle_index.sql",
+	20261124180938781: "20261124180938781_review_chat_active_index.sql",
 	// Fork-local migrations live in the reserved 9000+ range so a sync rebase
 	// can never renumber them onto a number upstream will claim. See
 	// migrate_fork_reserved_range_test.go for why.
@@ -235,9 +238,6 @@ var shippedMigrations = map[int64]string{
 	20261103111611413: "20261103111611413_delivery_events.sql",
 	20261104175252405: "20261104175252405_pr_ci_state_none.sql",
 	20261106094908275: "20261106094908275_conversation_turns_session_completed_index.sql",
-	20261124173817272: "20261124173817272_review_run_github_review_id_index.sql",
-	20261124180709139: "20261124180709139_review_reviewer_handle_index.sql",
-	20261124180938781: "20261124180938781_review_chat_active_index.sql",
 	9001:              "9001_add_user_config.sql",
 	9006:              "9006_session_provider_stamp.sql",
 	9011:              "9011_gateway_entries.sql",
