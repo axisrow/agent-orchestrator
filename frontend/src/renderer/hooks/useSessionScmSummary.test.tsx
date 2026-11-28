@@ -3,7 +3,8 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { apiClient } from "../lib/api-client";
-import type { PullRequestFacts, WorkspaceSummary } from "../types/workspace";
+import { prCardPresentation, sessionPRDisplaySummaries } from "../lib/pr-display";
+import type { PullRequestFacts, WorkspaceSession, WorkspaceSummary } from "../types/workspace";
 import type { SessionPRSummary } from "./useSessionScmSummary";
 import { sessionScmSummaryQueryKey, usePRFactsRefresh, useSessionScmSummary } from "./useSessionScmSummary";
 import { workspaceQueryKey } from "./useWorkspaceQuery";
@@ -264,6 +265,108 @@ describe("useSessionScmSummary facts convergence", () => {
 		await result.current.refetch();
 		const syncs = invalidate.mock.calls.filter(([input]) => JSON.stringify((input as { queryKey: unknown[] }).queryKey) === JSON.stringify(workspaceQueryKey)).length;
 		expect(syncs).toBe(1);
+	});
+});
+
+// Issue #394: a draft PR flips to ready on the daemon, the workspace poll
+// brings the fresh facts, but the card's summary cache has no poll of its own
+// for a local session and no SSE event when the stream is down. The badge on
+// the card is drawn from the summary state, so it must follow the facts within
+// one poll tick or it stays Draft for minutes.
+describe("useSessionScmSummary draft badge timing", () => {
+	const prUrl = "https://github.com/acme/app/pull/805";
+
+	// Staleness is judged against the real clock, so the observation stamps
+	// stay just-now fresh: the transition timing, not fact age, is under test.
+	const observedAt = new Date().toISOString();
+
+	const facts = (state: PullRequestFacts["state"]): PullRequestFacts => ({
+		url: prUrl,
+		number: 805,
+		state,
+		// Checks already known and green: the card's priority stack then renders
+		// the lifecycle chip (the Draft badge) instead of a checks spinner.
+		ci: "passing",
+		review: "none",
+		mergeability: state === "open" ? "mergeable" : "unknown",
+		reviewComments: false,
+		updatedAt: observedAt,
+	});
+
+	const payload = (state: string) => ({
+		url: prUrl,
+		htmlUrl: prUrl,
+		number: 805,
+		title: "Ship it",
+		state,
+		provider: "github",
+		repo: "acme/app",
+		author: "ada",
+		sourceBranch: "ship/it",
+		targetBranch: "main",
+		headSha: "abc123",
+		additions: 1,
+		deletions: 0,
+		changedFiles: 1,
+		ci: { autoInjectCI: true, state: "passing", failingChecks: [], checks: [] },
+		review: { decision: "none", hasUnresolvedHumanComments: false, unresolvedBy: [] },
+		mergeability: { state: state === "open" ? "mergeable" : "unknown", reasons: [], prUrl, conflictFiles: [] },
+		updatedAt: observedAt,
+		observedAt,
+	});
+
+	function workspacesFor(prs: PullRequestFacts[]): WorkspaceSummary[] {
+		return [{
+			id: "ws-1",
+			name: "app",
+			kind: "single_repo",
+			path: "/tmp/app",
+			sessions: [{
+				id: "sess-1",
+				workspaceId: "ws-1",
+				workspaceName: "app",
+				title: "ship",
+				provider: "codex",
+				status: "idle",
+				updatedAt: observedAt,
+				prs,
+			}],
+		}];
+	}
+
+	const cardSession = (prs: PullRequestFacts[]): WorkspaceSession => ({ ...workspacesFor(prs)[0].sessions[0], workspaceName: "app" });
+
+	it("clears the draft badge within one poll tick when the workspace facts move first", async () => {
+		// The daemon serves what its store holds, so once the observer has
+		// flipped the PR the same endpoint answers the fresh state; the card's
+		// problem is that nothing asks it again.
+		let served = [payload("draft")];
+		vi.mocked(apiClient.GET).mockImplementation(async (path) => {
+			if (path === "/api/v1/sessions/{sessionId}/pr") {
+				return { data: { sessionId: "sess-1", prs: served, linkedPrs: [] } } as never;
+			}
+			throw new Error(`unexpected GET ${String(path)}`);
+		});
+		const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		queryClient.setQueryData<WorkspaceSummary[]>(workspaceQueryKey, workspacesFor([facts("draft")]));
+		const wrapper = ({ children }: { children: ReactNode }) => (
+			<QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+		);
+		const { result } = renderHook(() => useSessionScmSummary("sess-1", true), { wrapper });
+
+		await waitFor(() => expect(result.current.data?.prs[0]?.state).toBe("draft"));
+		const draftCard = sessionPRDisplaySummaries(cardSession([facts("draft")]), result.current.data?.prs)[0];
+		expect(prCardPresentation(draftCard).primary).toMatchObject({ key: "lifecycle", label: "Draft pull request" });
+
+		// One poll tick later: the workspace cache holds the ready facts. No CDC
+		// event, no focus, no remount — the summary cache has to converge.
+		served = [payload("open")];
+		act(() => {
+			queryClient.setQueryData<WorkspaceSummary[]>(workspaceQueryKey, workspacesFor([facts("open")]));
+		});
+		await waitFor(() => expect(result.current.data?.prs[0]?.state).toBe("open"), { timeout: 1500 });
+		const readyCard = sessionPRDisplaySummaries(cardSession([facts("open")]), result.current.data?.prs)[0];
+		expect(prCardPresentation(readyCard).primary).toMatchObject({ key: "merge", label: "Ready to merge" });
 	});
 });
 
