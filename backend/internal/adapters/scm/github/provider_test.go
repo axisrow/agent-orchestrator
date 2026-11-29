@@ -2931,3 +2931,36 @@ func TestBuildReviewThreadsBatchQueryDocumentIsValid(t *testing.T) {
 		}
 	}
 }
+
+// reviewThreadsSelection returns the reviewThreads selection set of a review
+// threads query — from its opening brace through pageInfo — with connection
+// arguments and whitespace removed, so the single-ref and batched builders
+// can be compared.
+func reviewThreadsSelection(query string) string {
+	start := strings.Index(query, "reviewThreads(")
+	if start < 0 {
+		return ""
+	}
+	rest := query[start:]
+	open := strings.Index(rest, "){")
+	end := strings.Index(rest, "pageInfo{ hasPreviousPage startCursor }")
+	if open < 0 || end < open {
+		return ""
+	}
+	return strings.Join(strings.Fields(rest[open+1:end+len("pageInfo{ hasPreviousPage startCursor }")]), " ")
+}
+
+// pageInfo belongs to the reviewThreads connection, as in the single-ref
+// query. On a thread node GitHub rejects the whole batch ("Field 'pageInfo'
+// doesn't exist on type 'PullRequestReviewThread'"), which the brace-balance
+// check above does not catch.
+func TestBuildReviewThreadsBatchQueryMatchesSingleRefThreadSelection(t *testing.T) {
+	repo := ports.SCMRepo{Provider: "github", Host: "github.com", Owner: "o", Name: "r", Repo: "o/r"}
+	ref := ports.SCMPRRef{Repo: repo, Number: 1}
+	single := buildReviewThreadsQuery(ref, "", true)
+	batch, _ := buildReviewThreadsBatchQuery([]ports.SCMPRRef{ref})
+	want, got := reviewThreadsSelection(single), reviewThreadsSelection(batch)
+	if want == "" || got != want {
+		t.Fatalf("batched reviewThreads selection = %q, want the single-ref one %q:\n%s", got, want, batch)
+	}
+}
