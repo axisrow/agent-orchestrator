@@ -89,6 +89,7 @@ test("chat session without an agent terminal exposes the switch-agent dialog @T0
 	});
 
 	await page.goto(`/#/projects/${projectId}/sessions/${sessionId}`);
-	await expect(page.getByRole("region", { name: "Chat" })).toBeVisible();
+	// A cold dev server on a slow runner keeps the "Orchestrator is starting" splash up past the default 5s.
+	await expect(page.getByRole("region", { name: "Chat" })).toBeVisible({ timeout: 15000 });
 	await openSwitchAgentDialog(page);
 });
