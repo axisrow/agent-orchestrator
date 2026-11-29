@@ -139,7 +139,10 @@ Stage notes:
   (replace/merge/preserve) because thread pagination is expensive and
   intentionally bounded.
 - **Dispatch** persists first, notifies lifecycle second, then re-persists the
-  acknowledged hashes (see invariants below).
+  acknowledged hashes (see invariants below). Each session's observations run
+  in order on their own goroutine, and a poll's open-PR reactions share one
+  `DefaultLifecycleTimeout` budget, so wedged sessions cost a poll one budget,
+  not one each.
 
 ### The lifecycle boundary
 

@@ -4811,6 +4811,63 @@ func TestSendOnce_NoNudgeWhenBlockedAppearsBeforeSend(t *testing.T) {
 	}
 }
 
+// wedgedMessenger hangs every send to its wedged session until that send's
+// context ends, like a pane write stuck on a hung agent, and reports every
+// other delivery on sent.
+type wedgedMessenger struct {
+	wedged  domain.SessionID
+	entered chan struct{}
+	sent    chan domain.SessionID
+}
+
+func (w *wedgedMessenger) Send(ctx context.Context, id domain.SessionID, _ string) error {
+	if id == w.wedged {
+		close(w.entered)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	w.sent <- id
+	return nil
+}
+
+// The SCM observer runs different sessions' reactions side by side, so one
+// session's wedged nudge must not hold up another session's.
+func TestSendOnce_WedgedSendDoesNotDelayAnotherSessionsNudge(t *testing.T) {
+	st := newFakeStore()
+	st.sessions["mer-1"] = working("mer-1")
+	st.sessions["mer-2"] = working("mer-2")
+	messenger := &wedgedMessenger{wedged: "mer-1", entered: make(chan struct{}), sent: make(chan domain.SessionID, 1)}
+	m := New(st, messenger)
+	conflicting := func(url string) ports.PRObservation {
+		return ports.PRObservation{Fetched: true, URL: url, Mergeability: domain.MergeConflicting}
+	}
+
+	wedgedCtx, release := context.WithCancel(ctx)
+	defer release()
+	wedged := make(chan error, 1)
+	go func() { wedged <- m.ApplyPRObservation(wedgedCtx, "mer-1", conflicting("pr1")) }()
+	<-messenger.entered
+
+	healthy := make(chan error, 1)
+	go func() { healthy <- m.ApplyPRObservation(ctx, "mer-2", conflicting("pr2")) }()
+	select {
+	case err := <-healthy:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		release()
+		t.Fatal("a wedged session's nudge held up another session's")
+	}
+	if got := <-messenger.sent; got != "mer-2" {
+		t.Fatalf("delivered to %s, want mer-2", got)
+	}
+	release()
+	if err := <-wedged; !errors.Is(err, context.Canceled) {
+		t.Fatalf("wedged nudge err = %v, want context.Canceled", err)
+	}
+}
+
 func TestPRObservation_NudgesSuppressedWhileBlocked(t *testing.T) {
 	// A blocked session must not receive automated CI/review nudges: injected
 	// text could interact with the pending permission dialog.

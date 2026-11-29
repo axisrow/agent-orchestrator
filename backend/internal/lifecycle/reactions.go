@@ -129,10 +129,27 @@ type reactionState struct {
 	// retry the store — leaving the stale "conflicting" signature on disk to
 	// suppress the nudge after a restart. Cleared once the write lands.
 	pendingRearm map[string]bool
+	// sending holds one lock per dedup key, taken across a key's whole
+	// check-send-record span, so mu is free while a nudge is written and a
+	// send wedged on one session's pane does not hold up other sessions'.
+	sending map[string]*sync.Mutex
 }
 
 func newReactionState() reactionState {
-	return reactionState{seen: map[string]string{}, attempts: map[string]int{}, loaded: map[string]bool{}, pendingRearm: map[string]bool{}}
+	return reactionState{seen: map[string]string{}, attempts: map[string]int{}, loaded: map[string]bool{}, pendingRearm: map[string]bool{}, sending: map[string]*sync.Mutex{}}
+}
+
+// lockKey takes key's send lock and returns its unlock.
+func (r *reactionState) lockKey(key string) func() {
+	r.mu.Lock()
+	l, ok := r.sending[key]
+	if !ok {
+		l = &sync.Mutex{}
+		r.sending[key] = l
+	}
+	r.mu.Unlock()
+	l.Lock()
+	return l.Unlock
 }
 
 // reactionPayload is the JSON document persisted in pr.last_nudge_signature.
@@ -470,6 +487,8 @@ func (m *Manager) rearmMergeConflict(ctx context.Context, prURL string) error {
 	if m.guard == nil || prURL == "" {
 		return nil
 	}
+	key := mergeConflictKey(prURL)
+	defer m.react.lockKey(key)()
 	m.react.mu.Lock()
 	defer m.react.mu.Unlock()
 
@@ -479,7 +498,6 @@ func (m *Manager) rearmMergeConflict(ctx context.Context, prURL string) error {
 		}
 		m.react.loaded[prURL] = true
 	}
-	key := mergeConflictKey(prURL)
 	_, seen := m.react.seen[key]
 	_, attempted := m.react.attempts[key]
 	if !seen && !attempted && !m.react.pendingRearm[prURL] {
@@ -1076,22 +1094,15 @@ func (m *Manager) sendOnce(ctx context.Context, id domain.SessionID, prURL, key,
 	if m.guard == nil {
 		return sendOnceAccounted, nil
 	}
-	m.react.mu.Lock()
-	defer m.react.mu.Unlock()
-
-	if prURL != "" && !m.react.loaded[prURL] {
-		if err := m.loadPRSignaturesLocked(ctx, prURL); err != nil {
-			return sendOnceAccounted, err
+	defer m.react.lockKey(key)()
+	due, attempts, seen, err := m.nudgeDue(ctx, prURL, key, sig, maxAttempts)
+	if err != nil {
+		return sendOnceAccounted, err
+	}
+	if !due {
+		if seen {
+			slog.Default().Debug("lifecycle: pr nudge suppressed by signature", "session", id, "pr", prURL, "key", key, "sig_len", len(sig))
 		}
-		m.react.loaded[prURL] = true
-	}
-
-	if m.react.seen[key] == sig {
-		slog.Default().Debug("lifecycle: pr nudge suppressed by signature", "session", id, "pr", prURL, "key", key, "sig_len", len(sig))
-		return sendOnceAccounted, nil
-	}
-	attempts := m.react.attempts[key]
-	if maxAttempts > 0 && attempts >= maxAttempts {
 		return sendOnceAccounted, nil
 	}
 	// The guard re-reads the session immediately before pasting: the caller's
@@ -1133,6 +1144,8 @@ func (m *Manager) sendOnce(ctx context.Context, id domain.SessionID, prURL, key,
 	// in-memory dedup). A persist failure that survives until a daemon restart
 	// degrades to one extra nudge — preferred over the inverse (persist before
 	// send, then crash mid-call) which would silently lose a real nudge.
+	m.react.mu.Lock()
+	defer m.react.mu.Unlock()
 	m.react.seen[key] = sig
 	m.react.attempts[key] = attempts + 1
 	if prURL != "" {
@@ -1141,6 +1154,24 @@ func (m *Manager) sendOnce(ctx context.Context, id domain.SessionID, prURL, key,
 		}
 	}
 	return sendOnceAccounted, nil
+}
+
+// nudgeDue reports whether key still owes a send of sig, the attempts already
+// spent on it, and whether sig itself was already delivered, after loading
+// prURL's persisted dedup state.
+func (m *Manager) nudgeDue(ctx context.Context, prURL, key, sig string, maxAttempts int) (due bool, attempts int, seen bool, err error) {
+	m.react.mu.Lock()
+	defer m.react.mu.Unlock()
+	if prURL != "" && !m.react.loaded[prURL] {
+		if err := m.loadPRSignaturesLocked(ctx, prURL); err != nil {
+			return false, 0, false, err
+		}
+		m.react.loaded[prURL] = true
+	}
+	attempts = m.react.attempts[key]
+	seen = m.react.seen[key] == sig
+	due = !seen && (maxAttempts <= 0 || attempts < maxAttempts)
+	return due, attempts, seen, nil
 }
 
 // loadPRSignaturesLocked merges any previously persisted reaction-dedup state
