@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/omp"
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/opencodev2"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/shellterm"
@@ -210,12 +211,21 @@ func (s *Service) start(ctx context.Context, plan Plan) (StartResult, error) {
 		InitialInputReadyStates:        plan.initialInputReadyStates,
 		SendInitialInputOnReadyTimeout: plan.sendInitialInputOnReadyTimeout,
 	}
+	env := map[string]string{}
 	if plan.AgentID == "opencode-v2" {
 		dataHome, err := opencodev2.DataHome(ctx)
 		if err != nil {
 			return StartResult{}, apierr.Internal("AGENT_AUTH_DATA_HOME_UNAVAILABLE", err.Error())
 		}
-		input.Env = map[string]string{"XDG_DATA_HOME": dataHome}
+		env["XDG_DATA_HOME"] = dataHome
+	}
+	if plan.AgentID == "omp" {
+		// `omp setup` opens OMP's provider picker. Its Antigravity CLI sign-in
+		// must not write the user's own agy login in the keychain.
+		omp.New().AugmentRuntimeEnv(env, s.dataDir)
+	}
+	if len(env) > 0 {
+		input.Env = env
 	}
 	if plan.prepareWorkspace != nil {
 		workingDir, err := s.prepareAuthWorkspace(ctx, plan)
