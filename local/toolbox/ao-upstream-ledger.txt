@@ -1307,3 +1307,6 @@ c36a0a5808e15886406e9d041f564033884cf90a skipped feat(onboarding): consistent ac
 0a69e16570f201d9a4126396ab7cde69a5773cbb skipped feat(ui): cap merged and total PRs shown on session cards (#9229)
 f3da85d712e287b9bdba8a04b63cddba579257aa skipped fix(updates): drop first-launch update prompts, default to Stable with auto updates on (#9269)
 676b6d9570ae1bf21bfc2e9b163980aecca330f4 skipped feat(collab): @mentions and asides in shared Cloud sessions (#7931)
+e04c2064c7386d766a10ca128fa2e17cbc59d249 skipped fix(chat): name the usage limit when a resume is refused and move to another account (#9053) — продолжение скипнутого: usage-limit resume со сменой аккаунта в форке удалены (прецедент #9070, #7534, #7991 skipped); конфликт: useCanResumeAgent и composer-send-failure.ts в форке нет, session_manager/sentry.go удалён (nightly sync 29.11 остановился на нём)
+e1dda3260452405339b3aa21ca901bc60bb594b4 skipped feat(chat): let people type and send while a chat reconnects after a restart (#9244)
+f912c270cd69524318f59e1023ecf184d3eb8ef8 skipped feat(accounts): unique name, letters and color per agent account, with a switcher in the picker (#9224)
