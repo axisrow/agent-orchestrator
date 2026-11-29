@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
@@ -47,6 +48,15 @@ type Provider struct {
 	identityMu       sync.Mutex
 	identity         ports.SCMIdentity
 	identityResolved bool
+	// owners caches each repository's current owner login for head-filtered
+	// branch lookups, keyed by the configured lowercase owner/name.
+	ownersMu sync.Mutex
+	owners   map[string]cachedOwner
+}
+
+type cachedOwner struct {
+	login   string
+	expires time.Time
 }
 
 // NewProvider returns a Provider. If opts.Client is supplied it is used

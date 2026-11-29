@@ -323,6 +323,13 @@ ao session claim-pr <session-id> <pr-ref> [flags]
 
 With one positional argument, `AO_SESSION_ID` supplies the session. This is the preferred form inside a worker. Pass both arguments from an orchestrator or external shell when targeting another session.
 
+Right after every `gh pr create` (or other PR/MR creation), a worker runs
+`ao session claim-pr <pr-url> --no-takeover` unless the PR already shows on its
+session. Branch attribution runs on a poll and can lag, so do not rely on it.
+`--no-takeover` keeps a mistyped PR reference from taking a PR away from
+another active session; if the claim is refused, report it instead of retrying
+without the flag.
+
 **Flags:**
 
 | Flag | Meaning | Default / Required |
