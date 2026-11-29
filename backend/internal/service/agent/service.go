@@ -62,6 +62,7 @@ const (
 type modelCatalogCall struct {
 	done       chan struct{}
 	refresh    chan struct{} // closed under modelCallMu when an explicit refresh joins
+	polling    bool          // an HTTP refresh returned early; guarded by modelCallMu
 	catalog    ports.AgentModelCatalog
 	err        error
 	generation int64
@@ -78,8 +79,8 @@ type Service struct {
 	cache              ports.AgentModelCatalogCache
 	discoverer         ports.AgentModelDiscoverer
 	modelDiscoveryDir  string
-	sessions           SessionUsageLookup
-	providerEntries    func(ctx context.Context) []agentcreds.GatewayEntry
+	sessions        SessionUsageLookup
+	providerEntries func(ctx context.Context) []agentcreds.GatewayEntry
 	// projects resolves the launch context for project- and role-scoped model
 	// catalogs (the fork's provider pins). Nil means no project scoping.
 	projects        ProjectLookup
@@ -87,6 +88,8 @@ type Service struct {
 	modelCallMu     sync.Mutex
 	modelCalls      map[string]*modelCatalogCall
 	modelGeneration map[string]int64
+	modelCacheMu    sync.Mutex
+	unsavedCatalogs map[string]ports.CachedAgentModelCatalog
 	discoverySlots  chan struct{}
 
 	savedDefaultLaunchEnv func(ctx context.Context, harness domain.AgentHarness) (map[string]string, error)
@@ -358,6 +361,66 @@ func (s *Service) ModelCatalog(ctx context.Context, agentID, projectID string, r
 	return s.modelCatalog(ctx, agentID, projectID, refresh)
 }
 
+// RefreshModels serves the HTTP refresh operation. OpenCode 2 may still be
+// migrating its data store after one REST request's deadline, so return a
+// refreshing catalog after the first-load wait and let picker polling observe
+// completion. Models and ModelCatalog retain their synchronous refresh contract
+// for internal callers that need the completed discovery.
+func (s *Service) RefreshModels(ctx context.Context, agentID, scope string, catalogOnly, revalidate bool) (ports.AgentModelCatalog, error) {
+	if agentID != string(domain.HarnessOpenCodeV2) {
+		if catalogOnly {
+			return s.ModelCatalog(ctx, agentID, scope, true)
+		}
+		if revalidate {
+			return s.RevalidateModels(ctx, agentID, scope)
+		}
+		return s.Models(ctx, agentID, scope, true)
+	}
+	if err := ctx.Err(); err != nil {
+		return ports.AgentModelCatalog{}, err
+	}
+	if _, ok := s.agent(agentID); !ok {
+		return ports.AgentModelCatalog{}, apierr.NotFound("AGENT_NOT_FOUND", "Unknown agent adapter")
+	}
+	if s.discoverer == nil {
+		return ports.AgentModelCatalog{}, apierr.Internal("MODEL_DISCOVERY_UNAVAILABLE", "Model discovery is unavailable")
+	}
+	projectID := modelCatalogScope(scope)
+	mode := modelLoadRefresh
+	if revalidate && !catalogOnly {
+		mode = modelLoadRevalidate
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, modelCatalogFirstLoadWait)
+	defer cancel()
+	catalog, err := s.coalesceModelLoad(waitCtx, agentID, projectID, mode)
+	if err != nil {
+		if !errors.Is(waitCtx.Err(), context.DeadlineExceeded) || ctx.Err() != nil {
+			return ports.AgentModelCatalog{}, err
+		}
+		s.modelCallMu.Lock()
+		if call := s.modelCalls[agentID+"\x00"+projectID]; call != nil {
+			call.polling = true
+		}
+		s.modelCallMu.Unlock()
+		cached, ok, cacheErr := s.cachedCatalog(ctx, agentID, projectID)
+		if cacheErr != nil {
+			return ports.AgentModelCatalog{}, cacheErr
+		}
+		policy := s.discoverer.Manual(agentID)
+		catalog = policy
+		if ok {
+			catalog = applyCustomModelEntryPolicy(cached.Catalog, policy)
+		}
+		catalog.RefreshState = "refreshing"
+		catalog.RefreshError = ""
+		catalog.RetryAt = nil
+	}
+	if !catalogOnly {
+		catalog = s.withModelUsage(ctx, agentID, catalog)
+	}
+	return catalog, nil
+}
+
 func (s *Service) modelCatalog(ctx context.Context, agentID, scope string, refresh bool) (ports.AgentModelCatalog, error) {
 	if s.discoverer == nil {
 		return ports.AgentModelCatalog{}, apierr.Internal("MODEL_DISCOVERY_UNAVAILABLE", "Model discovery is unavailable")
@@ -367,6 +430,12 @@ func (s *Service) modelCatalog(ctx context.Context, agentID, scope string, refre
 		if _, ok := s.agent(agentID); !ok {
 			return ports.AgentModelCatalog{}, apierr.NotFound("AGENT_NOT_FOUND", "Unknown agent adapter")
 		}
+		// Read the in-flight fact before the saved catalog: completion between
+		// these reads must not publish an older idle snapshot and stop polling.
+		s.modelCallMu.Lock()
+		call := s.modelCalls[agentID+"\x00"+projectID]
+		pendingRefresh := call != nil && call.polling
+		s.modelCallMu.Unlock()
 		cached, ok, err := s.cachedCatalog(ctx, agentID, projectID)
 		if err != nil {
 			return ports.AgentModelCatalog{}, err
@@ -378,6 +447,11 @@ func (s *Service) modelCatalog(ctx context.Context, agentID, scope string, refre
 			// re-read it and pick up the rediscovered catalog when inputs changed.
 			inputsChecking := agentID == "claude-code" && s.checkCatalogInputsInBackground(agentID, projectID, cached.BinaryVersion)
 			cached.Catalog = applyCustomModelEntryPolicy(cached.Catalog, s.discoverer.Manual(agentID))
+			if pendingRefresh {
+				cached.Catalog.RefreshState = "refreshing"
+				cached.Catalog.RefreshError = ""
+				cached.Catalog.RetryAt = nil
+			}
 			due := catalogNeedsRevalidation(catalogLastSuccess(cached.Catalog), s.now())
 			needsRecovery := cached.RefreshState == "refreshing"
 			retriesExhausted := modelCatalogRetriesExhausted(cached)
@@ -747,6 +821,19 @@ func (s *Service) requeueCatalog(projectID string, catalog ports.AgentModelCatal
 	_ = s.saveCatalog(s.ctx, projectID, catalog, time.Now().UTC().UnixNano(), 0)
 }
 
+// modelCatalogLoadBudget returns the wall-clock budget for one discovery run.
+// OpenCode 2's first-use migration is a one-time, potentially large copy of the
+// user's pre-isolation data store, so it gets readiness's migration budget
+// instead of the CLI discovery timeout. Without this, model discovery aborted
+// the copy at 30s, discarded the staging directory, and reported an empty
+// catalog on every refresh.
+func modelCatalogLoadBudget(agentID string) time.Duration {
+	if agentID == string(domain.HarnessOpenCodeV2) {
+		return opencodeV2MigrationTimeout + modelCatalogLoadTimeout
+	}
+	return modelCatalogLoadTimeout
+}
+
 func (s *Service) coalesceModelLoad(
 	ctx context.Context,
 	agentID, projectID string,
@@ -804,7 +891,7 @@ func (s *Service) coalesceModelLoad(
 			s.modelCallMu.Unlock()
 			return
 		}
-		loadCtx, cancel := context.WithTimeout(baseCtx, modelCatalogLoadTimeout)
+		loadCtx, cancel := context.WithTimeout(baseCtx, modelCatalogLoadBudget(agentID))
 		defer cancel()
 		select {
 		case <-call.refresh:
@@ -1060,6 +1147,9 @@ func applyCustomModelEntryPolicy(catalog, policy ports.AgentModelCatalog) ports.
 
 func appendCacheWarning(current string) string {
 	const next = "Models loaded, but AO could not update the model cache."
+	if strings.Contains(current, next) {
+		return current
+	}
 	if current == "" {
 		return next
 	}
@@ -1083,6 +1173,21 @@ func (s *Service) cachedCatalog(ctx context.Context, agentID, projectID string) 
 		return decodedCatalog{}, false, nil
 	}
 	record, ok, err := s.cache.GetAgentModelCatalog(ctx, agentID, projectID)
+	if agentID == string(domain.HarnessOpenCodeV2) {
+		if ctx.Err() != nil {
+			return decodedCatalog{}, false, ctx.Err()
+		}
+		key := agentID + "\x00" + projectID
+		s.modelCacheMu.Lock()
+		if unsaved, found := s.unsavedCatalogs[key]; found {
+			if err != nil || !ok || unsaved.Generation >= record.Generation {
+				record, ok, err = unsaved, true, nil
+			} else {
+				delete(s.unsavedCatalogs, key)
+			}
+		}
+		s.modelCacheMu.Unlock()
+	}
 	if err != nil || !ok {
 		return decodedCatalog{}, ok, err
 	}
@@ -1128,7 +1233,7 @@ func (s *Service) saveCatalog(ctx context.Context, projectID string, catalog por
 		return fmt.Errorf("encode model catalog for %s: %w", catalog.AgentID, err)
 	}
 	metadata, _ := json.Marshal(catalog.Metadata)
-	return s.cache.UpsertAgentModelCatalog(ctx, ports.CachedAgentModelCatalog{
+	record := ports.CachedAgentModelCatalog{
 		AgentID:          catalog.AgentID,
 		ProjectID:        projectID,
 		BinaryVersion:    catalog.BinaryVersion,
@@ -1143,7 +1248,30 @@ func (s *Service) saveCatalog(ctx context.Context, projectID string, catalog por
 		RetryCount:       retryCount,
 		RetryAt:          catalogRetryTime(catalog.RetryAt),
 		Generation:       generation,
-	})
+	}
+	err = s.cache.UpsertAgentModelCatalog(ctx, record)
+	if catalog.AgentID == string(domain.HarnessOpenCodeV2) {
+		// Refresh requests return before migration finishes. Polling must still
+		// receive its result if the final cache write fails, rather than the old
+		// idle catalog or a permanent refreshing state. Keep all retry metadata.
+		key := catalog.AgentID + "\x00" + projectID
+		s.modelCacheMu.Lock()
+		defer s.modelCacheMu.Unlock()
+		if previous, ok := s.unsavedCatalogs[key]; !ok || previous.Generation <= generation {
+			if err == nil {
+				delete(s.unsavedCatalogs, key)
+			} else {
+				catalog.Warning = appendCacheWarning(catalog.Warning)
+				data, _ = json.Marshal(catalog) // This catalog was successfully encoded above.
+				record.CatalogJSON = string(data)
+				if s.unsavedCatalogs == nil {
+					s.unsavedCatalogs = make(map[string]ports.CachedAgentModelCatalog)
+				}
+				s.unsavedCatalogs[key] = record
+			}
+		}
+	}
+	return err
 }
 
 func catalogMetadata(request ports.AgentModelDiscoveryRequest) map[string]string {
