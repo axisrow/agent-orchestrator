@@ -1,0 +1,257 @@
+package acp
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"strings"
+	"testing"
+
+	acpsdk "github.com/coder/acp-go-sdk"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+)
+
+// startTurn sends one user turn and releases it once its durable binding
+// exists, as the daemon does; it returns the provider turn ID.
+func startTurn(t *testing.T, opened ports.ChatConversation, text string) string {
+	t.Helper()
+	ref, err := opened.SendTurn(context.Background(), ports.ChatUserMessage{Text: text})
+	if err != nil {
+		t.Fatalf("SendTurn: %v", err)
+	}
+	deferred, ok := opened.(ports.ChatDeferredTurnStarter)
+	if !ok {
+		t.Fatal("conversation does not start deferred turns")
+	}
+	if err := deferred.StartDeferredTurn(ref.ProviderTurnID); err != nil {
+		t.Fatalf("StartDeferredTurn: %v", err)
+	}
+	return ref.ProviderTurnID
+}
+
+// collectUntil reads events until stop matches and returns everything read.
+func collectUntil(t *testing.T, events <-chan ports.ChatEvent, stop func(ports.ChatEvent) bool) []ports.ChatEvent {
+	t.Helper()
+	var seen []ports.ChatEvent
+	for {
+		event := nextEvent(t, events)
+		seen = append(seen, event)
+		if stop(event) {
+			return seen
+		}
+	}
+}
+
+func TestACPUnnamedMessagesAndThoughtsSplitAcrossToolCalls(t *testing.T) {
+	agent := &fakeAgent{}
+	agent.customPrompt = func(ctx context.Context, params acpsdk.PromptRequest) (acpsdk.PromptResponse, error) {
+		send := func(update acpsdk.SessionUpdate) {
+			_ = agent.conn.SessionUpdate(ctx, acpsdk.SessionNotification{SessionId: params.SessionId, Update: update})
+		}
+		// Step 1: thought -> narration -> two parallel tool calls.
+		send(acpsdk.UpdateAgentThoughtText("Think 1a"))
+		send(acpsdk.UpdateAgentThoughtText(" Think 1b"))
+		send(acpsdk.UpdateAgentMessageText("I'll inspect "))
+		send(acpsdk.UpdateAgentMessageText("the files."))
+		send(acpsdk.StartToolCall("call-1", "read file A",
+			acpsdk.WithStartKind(acpsdk.ToolKindRead),
+			acpsdk.WithStartStatus(acpsdk.ToolCallStatusInProgress)))
+		send(acpsdk.StartToolCall("call-2", "read file B",
+			acpsdk.WithStartKind(acpsdk.ToolKindRead),
+			acpsdk.WithStartStatus(acpsdk.ToolCallStatusInProgress)))
+		send(acpsdk.UpdateToolCall("call-1", acpsdk.WithUpdateStatus(acpsdk.ToolCallStatusCompleted)))
+		send(acpsdk.UpdateToolCall("call-2", acpsdk.WithUpdateStatus(acpsdk.ToolCallStatusCompleted)))
+
+		// Step 2: second thought -> final answer.
+		send(acpsdk.UpdateAgentThoughtText("Think 2"))
+		send(acpsdk.UpdateAgentMessageText("All done."))
+		return acpsdk.PromptResponse{StopReason: acpsdk.StopReasonEndTurn}, nil
+	}
+
+	driver := New(Config{
+		Harness:      domain.HarnessAgy,
+		Capabilities: ports.ChatCapabilities{ports.ChatCapabilityStreaming: true, ports.ChatCapabilityTools: true},
+		Probe:        func(context.Context) error { return nil },
+		Launch:       func(context.Context, LaunchConfig) (Launch, error) { return Launch{Command: "fake"}, nil },
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	driver.useTestProcess(fakeSpawn(agent))
+
+	opened, err := driver.Start(context.Background(), ports.ChatStartConfig{WorkspacePath: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer opened.Close()
+	_ = nextEvent(t, opened.Events()) // controller.ready
+
+	turn := startTurn(t, opened, "inspect files")
+	seen := collectUntil(t, opened.Events(), func(e ports.ChatEvent) bool {
+		return e.Kind == ports.ChatEventTurnCompleted && e.ProviderTurnID == turn
+	})
+
+	type completedMsg struct {
+		id   string
+		text string
+		idx  int
+	}
+	var msgs []completedMsg
+	var thoughts []completedMsg
+	call1Idx := -1
+	for i, e := range seen {
+		switch {
+		case e.Kind == ports.ChatEventMessageCompleted:
+			msgs = append(msgs, completedMsg{id: e.ProviderItemID, text: e.Text, idx: i})
+		case e.Kind == ports.ChatEventActivityCompleted && e.ActivityKind == domain.ActivityKindReasoning:
+			thoughts = append(thoughts, completedMsg{id: e.ProviderItemID, text: e.Text, idx: i})
+		case e.Kind == ports.ChatEventActivityStarted && strings.HasSuffix(e.ProviderItemID, "call-1") && call1Idx == -1:
+			call1Idx = i
+		}
+	}
+
+	if len(msgs) != 2 {
+		t.Fatalf("expected 2 completed assistant messages, got %d: %+v", len(msgs), msgs)
+	}
+	if msgs[0].text != "I'll inspect the files." || msgs[1].text != "All done." {
+		t.Fatalf("unexpected message texts: %+v", msgs)
+	}
+	if msgs[0].id == msgs[1].id {
+		t.Fatalf("expected distinct provider item IDs, both were %q", msgs[0].id)
+	}
+	if call1Idx == -1 || msgs[0].idx >= call1Idx || call1Idx >= msgs[1].idx {
+		t.Fatalf("expected first message (%d) before call-1 (%d) before second message (%d)", msgs[0].idx, call1Idx, msgs[1].idx)
+	}
+
+	if len(thoughts) != 2 {
+		t.Fatalf("expected 2 completed reasoning activities, got %d: %+v", len(thoughts), thoughts)
+	}
+	if thoughts[0].text != "Think 1a Think 1b" || thoughts[1].text != "Think 2" {
+		t.Fatalf("unexpected thought texts: %+v", thoughts)
+	}
+	if thoughts[0].id == thoughts[1].id {
+		t.Fatalf("expected distinct thought item IDs, both were %q", thoughts[0].id)
+	}
+}
+
+func TestACPExistingToolUpdateAndNestedToolDoNotSplitUnnamedMessage(t *testing.T) {
+	agent := &fakeAgent{}
+	agent.customPrompt = func(ctx context.Context, params acpsdk.PromptRequest) (acpsdk.PromptResponse, error) {
+		send := func(update acpsdk.SessionUpdate) {
+			_ = agent.conn.SessionUpdate(ctx, acpsdk.SessionNotification{SessionId: params.SessionId, Update: update})
+		}
+		// Start a background tool first.
+		send(acpsdk.StartToolCall("call-bg", "run tests",
+			acpsdk.WithStartKind(acpsdk.ToolKindExecute),
+			acpsdk.WithStartStatus(acpsdk.ToolCallStatusInProgress)))
+
+		// Stream a single unnamed message while the existing tool updates and a
+		// nested subagent tool starts. Neither should split the parent's message.
+		send(acpsdk.UpdateAgentMessageText("Part 1 "))
+		send(acpsdk.UpdateToolCall("call-bg", acpsdk.WithUpdateStatus(acpsdk.ToolCallStatusCompleted)))
+		nested := acpsdk.StartToolCall("sub-call", "nested read",
+			acpsdk.WithStartKind(acpsdk.ToolKindRead),
+			acpsdk.WithStartStatus(acpsdk.ToolCallStatusCompleted))
+		nested.ToolCall.Meta = map[string]any{"claudeCode": map[string]any{"parentToolUseId": "call-bg"}}
+		send(nested)
+		send(acpsdk.UpdateAgentMessageText("Part 2."))
+		return acpsdk.PromptResponse{StopReason: acpsdk.StopReasonEndTurn}, nil
+	}
+
+	driver := New(Config{
+		Harness:      domain.HarnessAgy,
+		Capabilities: ports.ChatCapabilities{ports.ChatCapabilityStreaming: true, ports.ChatCapabilityTools: true},
+		Probe:        func(context.Context) error { return nil },
+		Launch:       func(context.Context, LaunchConfig) (Launch, error) { return Launch{Command: "fake"}, nil },
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	driver.useTestProcess(fakeSpawn(agent))
+
+	opened, err := driver.Start(context.Background(), ports.ChatStartConfig{WorkspacePath: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer opened.Close()
+	_ = nextEvent(t, opened.Events()) // controller.ready
+
+	turn := startTurn(t, opened, "run tests")
+	seen := collectUntil(t, opened.Events(), func(e ports.ChatEvent) bool {
+		return e.Kind == ports.ChatEventTurnCompleted && e.ProviderTurnID == turn
+	})
+
+	var completed []ports.ChatEvent
+	for _, e := range seen {
+		if e.Kind == ports.ChatEventMessageCompleted {
+			completed = append(completed, e)
+		}
+	}
+	if len(completed) != 1 || completed[0].Text != "Part 1 Part 2." {
+		t.Fatalf("expected 1 unsplit message 'Part 1 Part 2.', got %+v", completed)
+	}
+}
+
+func TestACPExplicitMessageIDPreservedAndUnseenToolUpdateSealsUnnamed(t *testing.T) {
+	agent := &fakeAgent{}
+	agent.customPrompt = func(ctx context.Context, params acpsdk.PromptRequest) (acpsdk.PromptResponse, error) {
+		send := func(update acpsdk.SessionUpdate) {
+			_ = agent.conn.SessionUpdate(ctx, acpsdk.SessionNotification{SessionId: params.SessionId, Update: update})
+		}
+		// Unnamed message sealed by a previously unseen ToolCallUpdate (no prior StartToolCall).
+		send(acpsdk.UpdateAgentMessageText("Before unseen tool."))
+		send(acpsdk.UpdateToolCall("unseen-call", acpsdk.WithUpdateStatus(acpsdk.ToolCallStatusCompleted)))
+		send(acpsdk.UpdateAgentMessageText("After unseen tool."))
+
+		// Explicit MessageId must keep its exact provider ID across a tool call.
+		explicitID := "provider-msg-42"
+		send(acpsdk.SessionUpdate{AgentMessageChunk: &acpsdk.SessionUpdateAgentMessageChunk{
+			SessionUpdate: "agent_message_chunk",
+			MessageId:     &explicitID,
+			Content:       acpsdk.TextBlock("Explicit "),
+		}})
+		send(acpsdk.StartToolCall("call-after-explicit", "noop",
+			acpsdk.WithStartKind(acpsdk.ToolKindOther),
+			acpsdk.WithStartStatus(acpsdk.ToolCallStatusCompleted)))
+		send(acpsdk.SessionUpdate{AgentMessageChunk: &acpsdk.SessionUpdateAgentMessageChunk{
+			SessionUpdate: "agent_message_chunk",
+			MessageId:     &explicitID,
+			Content:       acpsdk.TextBlock("reply."),
+		}})
+		return acpsdk.PromptResponse{StopReason: acpsdk.StopReasonEndTurn}, nil
+	}
+
+	driver := New(Config{
+		Harness:      domain.HarnessAgy,
+		Capabilities: ports.ChatCapabilities{ports.ChatCapabilityStreaming: true, ports.ChatCapabilityTools: true},
+		Probe:        func(context.Context) error { return nil },
+		Launch:       func(context.Context, LaunchConfig) (Launch, error) { return Launch{Command: "fake"}, nil },
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	driver.useTestProcess(fakeSpawn(agent))
+
+	opened, err := driver.Start(context.Background(), ports.ChatStartConfig{WorkspacePath: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer opened.Close()
+	_ = nextEvent(t, opened.Events()) // controller.ready
+
+	turn := startTurn(t, opened, "check explicit and unseen")
+	seen := collectUntil(t, opened.Events(), func(e ports.ChatEvent) bool {
+		return e.Kind == ports.ChatEventTurnCompleted && e.ProviderTurnID == turn
+	})
+
+	byText := map[string]string{}
+	var completed []ports.ChatEvent
+	for _, e := range seen {
+		if e.Kind == ports.ChatEventMessageCompleted {
+			completed = append(completed, e)
+			byText[e.Text] = e.ProviderItemID
+		}
+	}
+	if len(completed) != 3 {
+		t.Fatalf("expected 3 completed messages, got %d: %+v", len(completed), completed)
+	}
+	if byText["Before unseen tool."] == "" || byText["After unseen tool."] == "" || byText["Before unseen tool."] == byText["After unseen tool."] {
+		t.Fatalf("expected distinct IDs around unseen tool update, got %+v", byText)
+	}
+	if byText["Explicit reply."] != "provider-msg-42" {
+		t.Fatalf("expected explicit MessageId 'provider-msg-42', got %q", byText["Explicit reply."])
+	}
+}

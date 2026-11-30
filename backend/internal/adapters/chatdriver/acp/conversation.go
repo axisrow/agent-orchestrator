@@ -131,6 +131,14 @@ type conversation struct {
 	extensionFor      ClientExtensionHandler
 	extensionMethods  map[string]string
 	legacyModel       bool
+	// messageSegment and thoughtSegment count unnamed assistant messages and
+	// thoughts sealed mid-turn by an intervening tool call or other item, so
+	// subsequent id-less chunks start a new timeline entry instead of appending
+	// to an earlier message above the tool calls.
+	messageSegment     int
+	thoughtSegment     int
+	openUnnamedMessage string
+	openUnnamedThought string
 	// The agent lists model among its own config options, as well as the older model list.
 	modelConfigOption  bool
 	legacyMode         bool
@@ -447,10 +455,7 @@ func (c *conversation) ActivateLiveReconnect(ctx context.Context, providerTurnID
 			c.compactingTurnID = providerTurnID
 			c.compactionBefore = c.contextTokens
 		}
-		c.messages = make(map[string]string)
-		c.thoughts = make(map[string]string)
-		c.nestedMessages = make(map[string]nestedMessageState)
-		c.tools = make(map[string]*toolState)
+		c.resetTurnItemsLocked()
 	}
 	c.mu.Unlock()
 	c.proc.gate.Open()
@@ -692,10 +697,7 @@ func (c *conversation) StartDeferredTurn(providerTurnID string) error {
 	turnCtx, cancel := context.WithCancel(context.Background())
 	c.turnCancel = cancel
 	sessionID := c.sessionID
-	c.messages = make(map[string]string)
-	c.thoughts = make(map[string]string)
-	c.nestedMessages = make(map[string]nestedMessageState)
-	c.tools = make(map[string]*toolState)
+	c.resetTurnItemsLocked()
 	c.turnDiffs = nil
 	c.turnDiffTurnID = ""
 	c.providerFailure = nil
@@ -752,7 +754,7 @@ func (c *conversation) finishPrompt(
 	interrupt := c.interrupt
 	isCompaction := c.compactingTurnID != "" && c.compactingTurnID == turnID
 	compactionFailure := c.compactionFailure
-	answered := len(c.messages) > 0 || len(c.tools) > 0
+	answered := len(c.messages) > 0 || c.messageSegment > 0 || len(c.tools) > 0
 	c.mu.Unlock()
 	c.settleOpenItems(turnID)
 	interruptedLocally := false
@@ -906,10 +908,7 @@ func (c *conversation) Compact(ctx context.Context) (ports.ChatCompactionResult,
 	c.settlingTurn = ""
 	turnCtx, cancel := context.WithCancel(context.Background())
 	c.turnCancel = cancel
-	c.messages = make(map[string]string)
-	c.thoughts = make(map[string]string)
-	c.nestedMessages = make(map[string]nestedMessageState)
-	c.tools = make(map[string]*toolState)
+	c.resetTurnItemsLocked()
 	c.turnDiffs = nil
 	c.turnDiffTurnID = ""
 	c.providerFailure = nil

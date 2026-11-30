@@ -722,30 +722,35 @@ func (c *conversation) processUpdate(params acpsdk.SessionNotification) error {
 			}
 			break
 		}
-		id := c.providerItemID(messageID(update.AgentMessageChunk.MessageId, "assistant", turnID))
-		if delta := contentText(update.AgentMessageChunk.Content); delta != "" {
-			if parentID := c.providerItemID(parentToolUseID(update.AgentMessageChunk.Meta)); parentID != "" {
-				c.mu.Lock()
-				item, existed := c.nestedMessages[id]
-				item.text += delta
-				item.parentID = parentID
-				c.nestedMessages[id] = item
-				c.mu.Unlock()
-				detail, _ := json.Marshal(map[string]any{"parentProviderItemId": parentID, "nestedAgent": true})
-				if !existed {
-					emit(ports.ChatEvent{Kind: ports.ChatEventActivityStarted, ProviderTurnID: turnID,
-						ProviderItemID: id, ActivityKind: domain.ActivityKindMCPTool,
-						ActivityStatus: domain.ActivityStatusRunning, Summary: "Subagent response", Detail: detail})
-				}
-				emit(ports.ChatEvent{Kind: ports.ChatEventActivityText, ProviderTurnID: turnID,
-					ProviderItemID: id, Delta: delta})
-				break
-			}
-			c.mu.Lock()
-			c.messages[id] += delta
-			c.mu.Unlock()
-			emit(ports.ChatEvent{Kind: ports.ChatEventMessageDelta, ProviderTurnID: turnID, ProviderItemID: id, Delta: delta})
+		delta := contentText(update.AgentMessageChunk.Content)
+		if delta == "" {
+			break
 		}
+		if parentID := c.providerItemID(parentToolUseID(update.AgentMessageChunk.Meta)); parentID != "" {
+			// A subagent's reply stays one message.
+			id := c.providerItemID(messageID(update.AgentMessageChunk.MessageId, "assistant", turnID))
+			c.mu.Lock()
+			item, existed := c.nestedMessages[id]
+			item.text += delta
+			item.parentID = parentID
+			c.nestedMessages[id] = item
+			c.mu.Unlock()
+			detail, _ := json.Marshal(map[string]any{"parentProviderItemId": parentID, "nestedAgent": true})
+			if !existed {
+				emit(ports.ChatEvent{Kind: ports.ChatEventActivityStarted, ProviderTurnID: turnID,
+					ProviderItemID: id, ActivityKind: domain.ActivityKindMCPTool,
+					ActivityStatus: domain.ActivityStatusRunning, Summary: "Subagent response", Detail: detail})
+			}
+			emit(ports.ChatEvent{Kind: ports.ChatEventActivityText, ProviderTurnID: turnID,
+				ProviderItemID: id, Delta: delta})
+			break
+		}
+		c.sealUnnamed(turnID, false, true, emit)
+		id := c.resolveStreamItemID(turnID, "assistant", update.AgentMessageChunk.MessageId)
+		c.mu.Lock()
+		c.messages[id] += delta
+		c.mu.Unlock()
+		emit(ports.ChatEvent{Kind: ports.ChatEventMessageDelta, ProviderTurnID: turnID, ProviderItemID: id, Delta: delta})
 	case update.AgentThoughtChunk != nil:
 		c.mu.Lock()
 		isCompacting := c.compactingTurnID != "" && c.compactingTurnID == turnID
@@ -753,20 +758,26 @@ func (c *conversation) processUpdate(params acpsdk.SessionNotification) error {
 		if isCompacting {
 			break
 		}
-		id := c.providerItemID(messageID(update.AgentThoughtChunk.MessageId, "thought", turnID))
-		if delta := contentText(update.AgentThoughtChunk.Content); delta != "" {
-			c.mu.Lock()
-			_, existed := c.thoughts[id]
-			c.thoughts[id] += delta
-			c.mu.Unlock()
-			if !existed {
-				emit(ports.ChatEvent{Kind: ports.ChatEventActivityStarted, ProviderTurnID: turnID,
-					ProviderItemID: id, ActivityKind: domain.ActivityKindReasoning,
-					ActivityStatus: domain.ActivityStatusRunning, Summary: "Reasoning"})
-			}
-			emit(ports.ChatEvent{Kind: ports.ChatEventReasoningDelta, ProviderTurnID: turnID, ProviderItemID: id, Delta: delta})
+		delta := contentText(update.AgentThoughtChunk.Content)
+		if delta == "" {
+			break
 		}
+		c.sealUnnamed(turnID, true, false, emit)
+		id := c.resolveStreamItemID(turnID, "thought", update.AgentThoughtChunk.MessageId)
+		c.mu.Lock()
+		_, existed := c.thoughts[id]
+		c.thoughts[id] += delta
+		c.mu.Unlock()
+		if !existed {
+			emit(ports.ChatEvent{Kind: ports.ChatEventActivityStarted, ProviderTurnID: turnID,
+				ProviderItemID: id, ActivityKind: domain.ActivityKindReasoning,
+				ActivityStatus: domain.ActivityStatusRunning, Summary: "Reasoning"})
+		}
+		emit(ports.ChatEvent{Kind: ports.ChatEventReasoningDelta, ProviderTurnID: turnID, ProviderItemID: id, Delta: delta})
 	case update.ToolCall != nil:
+		if parentToolUseID(update.ToolCall.Meta) == "" {
+			c.sealUnnamed(turnID, true, true, emit)
+		}
 		tool := &toolState{
 			id: string(update.ToolCall.ToolCallId), title: update.ToolCall.Title,
 			kind: update.ToolCall.Kind, status: update.ToolCall.Status,
@@ -780,6 +791,13 @@ func (c *conversation) processUpdate(params acpsdk.SessionNotification) error {
 		emit(c.toolEvent(turnID, tool, toolTerminal(tool.status)))
 		c.emitDiffs(turnID, tool.id, tool.content, emit)
 	case update.ToolCallUpdate != nil:
+		c.mu.Lock()
+		_, knownTool := c.tools[string(update.ToolCallUpdate.ToolCallId)]
+		c.mu.Unlock()
+		// An update for a tool this turn never saw start is a new timeline item.
+		if !knownTool && parentToolUseID(update.ToolCallUpdate.Meta) == "" {
+			c.sealUnnamed(turnID, true, true, emit)
+		}
 		tool := c.mergeToolUpdate(update.ToolCallUpdate)
 		if delta := terminalOutput(update.ToolCallUpdate.Meta); delta != "" {
 			emit(ports.ChatEvent{Kind: ports.ChatEventCommandOutputDelta, ProviderTurnID: turnID,
@@ -846,6 +864,80 @@ func messageID(id *string, prefix, turnID string) string {
 		return *id
 	}
 	return prefix + "-" + turnID
+}
+
+func (c *conversation) resetTurnItemsLocked() {
+	c.messages = make(map[string]string)
+	c.messageSegment = 0
+	c.thoughtSegment = 0
+	c.openUnnamedMessage = ""
+	c.openUnnamedThought = ""
+	c.thoughts = make(map[string]string)
+	c.nestedMessages = make(map[string]nestedMessageState)
+	c.tools = make(map[string]*toolState)
+}
+
+// resolveStreamItemID returns the provider item ID for a top-level streamed
+// assistant message or thought. When the agent omits messageId, it tracks the
+// open unnamed item so an intervening tool call starts a new timeline entry
+// instead of appending into an earlier one.
+func (c *conversation) resolveStreamItemID(turnID, prefix string, rawID *string) string {
+	if rawID != nil && *rawID != "" {
+		return c.providerItemID(*rawID)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if prefix == "thought" {
+		c.openUnnamedThought = c.providerItemID(segmentedMessageID(nil, prefix, turnID, c.thoughtSegment))
+		return c.openUnnamedThought
+	}
+	c.openUnnamedMessage = c.providerItemID(segmentedMessageID(nil, prefix, turnID, c.messageSegment))
+	return c.openUnnamedMessage
+}
+
+// sealUnnamed completes any open id-less assistant message or thought when an
+// interleaving timeline item arrives (a tool call, or a switch between
+// reasoning and prose) and advances its segment counter so later id-less chunks
+// begin a new timeline entry after the interleaving work.
+func (c *conversation) sealUnnamed(turnID string, sealMessage, sealThought bool, emit func(ports.ChatEvent)) {
+	var msgID, msgText, thoughtID, thoughtText string
+	c.mu.Lock()
+	if sealMessage && c.openUnnamedMessage != "" {
+		msgID = c.openUnnamedMessage
+		msgText = c.messages[msgID]
+		delete(c.messages, msgID)
+		c.openUnnamedMessage = ""
+		c.messageSegment++
+	}
+	if sealThought && c.openUnnamedThought != "" {
+		thoughtID = c.openUnnamedThought
+		thoughtText = c.thoughts[thoughtID]
+		delete(c.thoughts, thoughtID)
+		c.openUnnamedThought = ""
+		c.thoughtSegment++
+	}
+	c.mu.Unlock()
+	if msgID != "" {
+		emit(ports.ChatEvent{Kind: ports.ChatEventMessageCompleted, ProviderTurnID: turnID, ProviderItemID: msgID, Text: msgText})
+	}
+	if thoughtID != "" {
+		emit(ports.ChatEvent{Kind: ports.ChatEventActivityCompleted, ProviderTurnID: turnID, ProviderItemID: thoughtID,
+			ActivityKind: domain.ActivityKindReasoning, ActivityStatus: domain.ActivityStatusCompleted, Summary: "Reasoning", Text: thoughtText})
+	}
+}
+
+// segmentedMessageID names a streamed message. An agent that sends no message
+// id streams without provider-assigned ids, so each interleaving item starts a
+// new segment: otherwise later prose would grow an earlier message above the
+// tool calls in the timeline.
+func segmentedMessageID(id *string, prefix, turnID string, segment int) string {
+	if id != nil && *id != "" {
+		return *id
+	}
+	if segment == 0 {
+		return prefix + "-" + turnID
+	}
+	return fmt.Sprintf("%s-%s-%d", prefix, turnID, segment)
 }
 
 func (c *conversation) mergeToolUpdate(update *acpsdk.SessionToolCallUpdate) *toolState {
