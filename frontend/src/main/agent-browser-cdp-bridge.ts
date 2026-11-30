@@ -59,6 +59,8 @@ type PhysicalTargetAttachment = {
 	messageListener: (...args: unknown[]) => void;
 	detachListener: (...args: unknown[]) => void;
 	ownedDebugger: boolean;
+	/** Failers for commands still awaiting Chromium, by child session (OOPIF or worker). */
+	pendingChildCommands: Map<string, Set<(error: Error) => void>>;
 };
 
 export class AgentBrowserCDPBridge {
@@ -102,6 +104,60 @@ export class AgentBrowserCDPBridge {
 		this.physical.clear();
 		this.connections.clear();
 		this.endpoint = "";
+	}
+
+	/**
+	 * Electron never settles a debugger command addressed to a child session
+	 * (a cross-origin iframe or worker) that detaches before it answers. Ad
+	 * frames do that constantly, and agent-browser then waits its fixed 30 s
+	 * CDP timeout before running the next command. Fail such a command as soon
+	 * as Chromium reports the detach instead.
+	 */
+	private sendToSession(
+		physical: PhysicalTargetAttachment | undefined,
+		debug: AgentBrowserDebugger,
+		method: string,
+		params: Record<string, unknown> | undefined,
+		chromiumSessionId: string | undefined,
+	): Promise<unknown> {
+		if (!chromiumSessionId) return Promise.resolve(debug.sendCommand(method, params));
+		const sent = Promise.resolve(debug.sendCommand(method, params, chromiumSessionId));
+		if (!physical) return sent;
+		return new Promise((resolve, reject) => {
+			let failers = physical.pendingChildCommands.get(chromiumSessionId);
+			if (!failers) {
+				failers = new Set();
+				physical.pendingChildCommands.set(chromiumSessionId, failers);
+			}
+			const settled = () => {
+				const current = physical.pendingChildCommands.get(chromiumSessionId);
+				current?.delete(fail);
+				if (current?.size === 0) physical.pendingChildCommands.delete(chromiumSessionId);
+			};
+			const fail = (error: Error) => {
+				settled();
+				reject(error);
+			};
+			failers.add(fail);
+			sent.then(
+				(result) => {
+					settled();
+					resolve(result);
+				},
+				(error: unknown) => {
+					settled();
+					reject(error);
+				},
+			);
+		});
+	}
+
+	private failDetachedSession(physical: PhysicalTargetAttachment, chromiumSessionId: string): void {
+		const failers = physical.pendingChildCommands.get(chromiumSessionId);
+		if (!failers) return;
+		physical.pendingChildCommands.delete(chromiumSessionId);
+		const error = new Error(`Target closed: CDP session ${chromiumSessionId} detached`);
+		for (const fail of [...failers]) fail(error);
 	}
 
 	reconcileTargets(): void {
@@ -310,9 +366,7 @@ export class AgentBrowserCDPBridge {
 		if (!attached) throw new Error("Unknown or expired target session");
 		const target = this.requireTarget(attached.targetId);
 		assertSafeTargetMethod(request.method, request.params);
-		return chromiumSessionId
-			? target.debugger.sendCommand(request.method, request.params, chromiumSessionId)
-			: target.debugger.sendCommand(request.method, request.params);
+		return this.sendToSession(this.physical.get(target.id), target.debugger, request.method, request.params, chromiumSessionId);
 	}
 
 	private ensurePhysical(target: AgentBrowserTarget): PhysicalTargetAttachment {
@@ -327,12 +381,17 @@ export class AgentBrowserCDPBridge {
 			messageListener: () => undefined,
 			detachListener: () => undefined,
 			ownedDebugger,
+			pendingChildCommands: new Map(),
 		};
 		physical.messageListener = (...args: unknown[]) => {
 			const method = typeof args[1] === "string" ? args[1] : "";
 			if (!method) return;
 			const params = isRecord(args[2]) ? args[2] : {};
 			const chromiumSessionId = optionalString(args[3]);
+			const detachedSessionId = optionalString(params.sessionId);
+			if (method === "Target.detachedFromTarget" && detachedSessionId) {
+				this.failDetachedSession(physical, detachedSessionId);
+			}
 			for (const client of physical.clients.values()) {
 				const eventSessionId = client.protocolSessionId
 					? chromiumSessionId && client.chromiumChildSessionIds.has(chromiumSessionId)
