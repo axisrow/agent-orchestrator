@@ -998,12 +998,38 @@ func isACPInternalError(err error) bool {
 	return errors.As(err, &requestErr) && requestErr.Code == -32603
 }
 
+// sdkMadeRequestError reports a RequestError the ACP SDK built locally (peer
+// disconnected, write failed, request context ended): an internal or
+// cancelled error whose data holds only the SDK's "error" string.
+func sdkMadeRequestError(err *acpsdk.RequestError) bool {
+	if err.Code != -32603 && err.Code != -32800 {
+		return false
+	}
+	data, ok := err.Data.(map[string]any)
+	if !ok || len(data) != 1 {
+		return false
+	}
+	_, ok = data["error"].(string)
+	return ok
+}
+
 // isACPRequestCancelled reports a JSON-RPC "Request cancelled" (-32800)
-// answer: the peer (the agent or the persistent host) stopped the request on
-// purpose, so the turn it ends was interrupted, not failed.
+// answer or an SDK-synthesized internal error carrying "context canceled":
+// the peer or prompt context stopped the request on purpose, so the turn it
+// ends was interrupted, not failed.
 func isACPRequestCancelled(err error) bool {
 	var requestErr *acpsdk.RequestError
-	return errors.As(err, &requestErr) && requestErr.Code == -32800
+	if !errors.As(err, &requestErr) {
+		return false
+	}
+	if requestErr.Code == -32800 {
+		return true
+	}
+	if sdkMadeRequestError(requestErr) {
+		reason, _ := requestErr.Data.(map[string]any)["error"].(string)
+		return strings.Contains(reason, "context canceled")
+	}
+	return false
 }
 
 func normalizeACPError(operation string, err error) error {
