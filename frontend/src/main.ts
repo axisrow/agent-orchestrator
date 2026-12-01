@@ -54,7 +54,7 @@ import {
 	type UiSettings,
 } from "./main/ui-settings";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { randomBytes, randomUUID } from "node:crypto";
+import { pbkdf2, randomBytes, randomUUID } from "node:crypto";
 import {
 	closeSync,
 	existsSync,
@@ -3356,6 +3356,26 @@ async function writeAppStateOnLaunch(): Promise<void> {
 }
 
 app.whenReady().then(async () => {
+	// A macOS pthread condition-variable bug (libuv #5280) can leave every
+	// libuv pool thread of this process asleep with work queued: async fs,
+	// dns.lookup, crypto and zlib then stop while sockets and timers keep
+	// working, so remote hosts read as unreachable until the app restarts.
+	// Posting one short pbkdf2 job per worker a minute gives each parked
+	// worker a fresh wait generation. The next batch is scheduled only once
+	// every callback of this one has returned, so a stuck pool never queues
+	// more. Remove once Electron ships a libuv with #5351.
+	if (process.platform === "darwin") {
+		const poolSize = Math.min(Number.parseInt(process.env.UV_THREADPOOL_SIZE ?? "", 10) || 4, 1024);
+		const wakePoolThreads = () => {
+			let pending = poolSize;
+			for (let i = 0; i < poolSize; i++) {
+				pbkdf2("", "", 6000, 32, "sha256", () => {
+					if (--pending === 0) setTimeout(wakePoolThreads, 60_000).unref();
+				});
+			}
+		};
+		setTimeout(wakePoolThreads, 60_000).unref();
+	}
 	void refreshGitHubOwners();
 	const visibilityKillSwitched = (process.env.AO_TELEMETRY_DISABLED_EVENTS ?? "").split(",").some((name) => name.trim() === "ao.agent_switch.visibility_failure");
 	// The approved release gate is intentionally closed. Tests inject the
