@@ -769,7 +769,7 @@ func (c *conversation) finishPrompt(
 	var turnErr error
 	var failureCode domain.ConversationFailureCode
 	if err != nil {
-		if interruptedLocally || errors.Is(err, context.Canceled) {
+		if interruptedLocally || errors.Is(err, context.Canceled) || isACPRequestCancelled(err) {
 			state = domain.TurnStateInterrupted
 		} else {
 			state = domain.TurnStateFailed
