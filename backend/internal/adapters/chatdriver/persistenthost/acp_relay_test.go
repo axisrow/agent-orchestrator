@@ -490,6 +490,57 @@ func TestACPRelayStallWatchdogWaitsOnTheClient(t *testing.T) {
 	}
 }
 
+// A turn running a long tool call (a CI watch, a deploy) is silent by design
+// until the command exits: the watchdog waits while a tool call is pending or
+// in progress, and counts silence from the tool's completion.
+func TestACPRelayStallWatchdogWaitsOnOpenToolCall(t *testing.T) {
+	relay, _ := startStallTestPrompt(t)
+	relayProviderFrame(t, relay, []byte(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session-live","update":{"sessionUpdate":"tool_call","toolCallId":"call-1","status":"in_progress"}}}`+"\n"), 1, true)
+
+	if frame := failStalled(t, relay, 1, time.Now().Add(2*promptStallTimeout)).client; frame != nil {
+		t.Fatalf("watchdog failed a prompt running a tool call: %s", frame)
+	}
+
+	// The tool finishes long after it started: silence is counted from here.
+	relay.lastActivityAt = time.Now().Add(-time.Hour)
+	relayProviderFrame(t, relay, []byte(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session-live","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed"}}}`+"\n"), 1, true)
+	if frame := failStalled(t, relay, 1, time.Now().Add(promptStallTimeout/2)).client; frame != nil {
+		t.Fatalf("watchdog counted the tool call's run as adapter silence: %s", frame)
+	}
+	if frame := failStalled(t, relay, 1, time.Now().Add(2*promptStallTimeout)).client; frame == nil {
+		t.Fatal("watchdog ignored adapter silence after the tool call finished")
+	}
+}
+
+// Stopping the turn ends the pause: an open tool call must not keep a
+// cancelled turn's watchdog off. A tool the turn left open must not carry
+// into the next turn.
+func TestACPRelayStallWatchdogOpenToolCallEndsOnCancelAndNextTurn(t *testing.T) {
+	relay, promptID := startStallTestPrompt(t)
+	relayProviderFrame(t, relay, []byte(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session-live","update":{"sessionUpdate":"tool_call","toolCallId":"call-1","status":"in_progress"}}}`+"\n"), 1, true)
+	relayClientFrame(t, relay, []byte(`{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"session-live"}}`+"\n"), 1)
+
+	frames := failStalled(t, relay, 1, time.Now().Add(2*promptStallTimeout))
+	response := frames.client
+	if response == nil || frameID(t, response) != promptID {
+		t.Fatalf("cancelled prompt with an open tool: stalled response = %s, want the watchdog to fire", response)
+	}
+
+	state := relay.snapshot()
+	ack, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "method": ACPPromptAckMethod,
+		"params": map[string]string{"eventId": state.PendingResultEventID},
+	})
+	relayClientFrame(t, relay, append(ack, '\n'), 1)
+	relayClientFrame(t, relay, []byte(`{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"session-live","prompt":[]}}`+"\n"), 1)
+	// A tool_call_update carries no turn: a late update for the previous turn's
+	// tool must not open a tool in this one.
+	relayProviderFrame(t, relay, []byte(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session-live","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"in_progress"}}}`+"\n"), 1, true)
+	if frame := failStalled(t, relay, 1, time.Now().Add(2*promptStallTimeout)).client; frame == nil {
+		t.Fatal("the previous turn's open tool call kept the next turn's watchdog off")
+	}
+}
+
 func startStallTestPrompt(t *testing.T) (*acpRelay, string) {
 	t.Helper()
 	relay := newTestACPRelay(t)

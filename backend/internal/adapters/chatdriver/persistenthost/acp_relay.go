@@ -98,6 +98,10 @@ type acpRelay struct {
 	// abandonedPrompts holds provider ids of prompts the watchdog failed. The
 	// adapter's own late answer to one is dropped, not forwarded.
 	abandonedPrompts map[string]struct{}
+	// openToolCalls holds the tool calls the running turn started that have not
+	// finished. A turn with one open is not silent: the command may run for as
+	// long as the agent lets it without the adapter emitting anything.
+	openToolCalls map[string]struct{}
 }
 
 func newACPRelay(ctx context.Context, journalPath string) (*acpRelay, error) {
@@ -114,6 +118,7 @@ func newACPRelay(ctx context.Context, journalPath string) (*acpRelay, error) {
 		pending:  make(map[string]acpClientRequest), serverRequests: make(map[string]acpServerRequest),
 		commands:         make(map[string]acpInteractionCommand),
 		abandonedPrompts: make(map[string]struct{}),
+		openToolCalls:    make(map[string]struct{}),
 		promptJournal:    journal,
 	}, nil
 }
@@ -128,9 +133,10 @@ func (r *acpRelay) snapshot() *ACPState {
 	return &state
 }
 
-// captureAvailableCommands keeps the latest available_commands_update. ACP
-// updates replace the whole catalog, so only the last one matters.
-func (r *acpRelay) captureAvailableCommands(method string, params json.RawMessage) {
+// captureSessionUpdate keeps the latest available_commands_update and, during
+// a prompt, the tool calls the turn started that have not finished. ACP updates
+// replace the whole command catalog, so only the last one matters.
+func (r *acpRelay) captureSessionUpdate(method string, params json.RawMessage) {
 	if method != "session/update" {
 		return
 	}
@@ -139,15 +145,35 @@ func (r *acpRelay) captureAvailableCommands(method string, params json.RawMessag
 		Update    struct {
 			SessionUpdate     string          `json:"sessionUpdate"`
 			AvailableCommands json.RawMessage `json:"availableCommands"`
+			ToolCallID        string          `json:"toolCallId"`
+			Status            *string         `json:"status"`
 		} `json:"update"`
 	}
-	if json.Unmarshal(params, &notification) != nil ||
-		notification.Update.SessionUpdate != "available_commands_update" ||
-		notification.SessionID == "" {
+	if json.Unmarshal(params, &notification) != nil {
 		return
 	}
-	r.availableCommands = append(json.RawMessage(nil), notification.Update.AvailableCommands...)
-	r.availableCommandsSession = notification.SessionID
+	update := notification.Update
+	switch update.SessionUpdate {
+	case "available_commands_update":
+		if notification.SessionID != "" {
+			r.availableCommands = append(json.RawMessage(nil), update.AvailableCommands...)
+			r.availableCommandsSession = notification.SessionID
+		}
+	case "tool_call", "tool_call_update":
+		// Only a tool_call start received during the active prompt opens a
+		// tool: a tool_call_update carries no turn, so a late in_progress update
+		// for an earlier turn's tool must not register in the next one.
+		if !r.state.ActivePrompt || update.ToolCallID == "" {
+			return
+		}
+		if update.Status != nil && (*update.Status == "completed" || *update.Status == "failed") {
+			delete(r.openToolCalls, update.ToolCallID)
+			return
+		}
+		if update.SessionUpdate == "tool_call" {
+			r.openToolCalls[update.ToolCallID] = struct{}{}
+		}
+	}
 }
 
 func (r *acpRelay) replayTo(ctx context.Context, dst io.Writer) error {
@@ -284,6 +310,7 @@ func (r *acpRelay) clientFrame(ctx context.Context, frame []byte, generation uin
 		r.state.ActiveCompaction = isCompactionPrompt(envelope["params"])
 		r.state.PendingResultEventID = ""
 		r.cancelRequested = false
+		clear(r.openToolCalls)
 		r.lastActivityAt = time.Now()
 		if err := r.promptJournal.reset(ctx); err != nil {
 			return acpClientFrames{}, err
@@ -386,7 +413,7 @@ func (r *acpRelay) providerFrame(
 			}
 			return rewritten, true, nil
 		}
-		r.captureAvailableCommands(method, envelope["params"])
+		r.captureSessionUpdate(method, envelope["params"])
 		if r.state.ActivePrompt {
 			eventID := r.newEventID()
 			injectMeta(envelope, ACPEventIDMetaKey, eventID)
@@ -422,6 +449,9 @@ func (r *acpRelay) providerFrame(
 		r.state.ActivePrompt = false
 		r.state.ActiveCompaction = false
 		r.cancelRequested = false
+		// A tool a settled turn left open must not keep the next turn's
+		// watchdog off.
+		clear(r.openToolCalls)
 		eventID := r.newEventID()
 		injectResultMeta(envelope, ACPEventIDMetaKey, eventID)
 		rewritten := rewriteResponseID(envelope, request.clientID, frame)
@@ -445,7 +475,10 @@ func (r *acpRelay) providerFrame(
 // from the adapter for promptStallTimeout. It gives the turn a terminal state
 // instead of leaving the session's Working indicator hanging until the next
 // controller restart. A turn waiting on the client (a permission prompt or an
-// elicitation) is not silent; the daemon owns that wait. The prompt may
+// elicitation) is not silent; the daemon owns that wait. Neither is a turn
+// with a tool call still pending or in progress, until the user stops it: a
+// command can run for as long as the agent lets it without the adapter
+// emitting anything. The prompt may
 // belong to an earlier controller generation: providerFrame then turns the
 // failure into the private prompt result, which the reattached controller
 // finishes against the turn it adopted.
@@ -460,7 +493,9 @@ func (r *acpRelay) failStalledPrompt(
 	attached bool,
 	now time.Time,
 ) (acpClientFrames, error) {
-	if !r.state.ActivePrompt || len(r.serverRequests) > 0 || now.Sub(r.lastActivityAt) < promptStallTimeout {
+	if !r.state.ActivePrompt || len(r.serverRequests) > 0 ||
+		len(r.openToolCalls) > 0 && !r.cancelRequested ||
+		now.Sub(r.lastActivityAt) < promptStallTimeout {
 		return acpClientFrames{}, nil
 	}
 	for providerID, request := range r.pending {
