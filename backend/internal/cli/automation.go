@@ -173,7 +173,7 @@ func newAutomationListCommand(ctx *commandContext) *cobra.Command {
 			if item.LatestRun != nil {
 				latest = item.LatestRun.Status
 			}
-			_, _ = fmt.Fprintf(writer, "%s\t%s\t%s\t%t\t%s\t%s\n", item.ID, item.DisplayName, item.ProjectID, item.Enabled, formatAutomationTime(item.NextRunAt), latest)
+			_, _ = fmt.Fprintf(writer, "%s\t%s\t%s\t%t\t%s\t%s\n", item.ID, item.DisplayName, item.ProjectID, item.Enabled, automationWhen(item), latest)
 		}
 		return writer.Flush()
 	}}
@@ -194,7 +194,7 @@ func newAutomationGetCommand(ctx *commandContext) *cobra.Command {
 			return writeJSON(cmd.OutOrStdout(), response)
 		}
 		a := response.Automation
-		_, err := fmt.Fprintf(cmd.OutOrStdout(), "%s\nProject: %s\nSchedule: %s (%s)\nEnabled: %t\nNext run: %s\nPrompt: %s\n", a.DisplayName, a.ProjectID, a.RRule, a.Timezone, a.Enabled, formatAutomationTime(a.NextRunAt), a.Prompt)
+		_, err := fmt.Fprintf(cmd.OutOrStdout(), "%s\nProject: %s\nSchedule: %s (%s)\nEnabled: %t\nNext run: %s\nPrompt: %s\n", a.DisplayName, a.ProjectID, a.RRule, a.Timezone, a.Enabled, automationWhen(a), a.Prompt)
 		return err
 	}}
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Print JSON")
@@ -329,4 +329,14 @@ func formatAutomationTime(value time.Time) string {
 		return "-"
 	}
 	return value.Local().Format(time.RFC3339)
+}
+
+// automationWhen names when an automation runs next. A stored next occurrence
+// is not a promise to dispatch a paused schedule, so a disabled one reads
+// "Paused" rather than a time nothing will act on.
+func automationWhen(a automationDTO) string {
+	if !a.Enabled {
+		return "Paused"
+	}
+	return formatAutomationTime(a.NextRunAt)
 }

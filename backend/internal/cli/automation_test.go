@@ -220,3 +220,69 @@ func TestAutomationGetRequiresIDAsUsageError(t *testing.T) {
 		t.Fatalf("err=%v exit=%d", err, ExitCode(err))
 	}
 }
+
+// A stored next occurrence is not a promise to dispatch a paused schedule: the
+// list and the details of a disabled automation say "Paused", and the JSON
+// output still carries the stored schedule state.
+func TestAutomationScheduleDisplay(t *testing.T) {
+	next := time.Date(2026, time.December, 3, 9, 0, 0, 0, time.UTC)
+	nextText := next.Local().Format(time.RFC3339)
+	for _, tc := range []struct {
+		name        string
+		enabled     bool
+		wantList    string
+		wantDetails string
+	}{
+		{"paused", false, "Paused", "Next run: Paused\n"},
+		{"scheduled", true, nextText, "Next run: " + nextText + "\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := setConfigEnv(t)
+			item := automationDTO{ID: "automation-1", ProjectID: "demo", DisplayName: "Morning", Enabled: tc.enabled, NextRunAt: next}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/internal/telemetry/cli-invoked":
+					w.WriteHeader(http.StatusNoContent)
+				case "/api/v1/automations":
+					_ = json.NewEncoder(w).Encode(automationListDTO{Automations: []automationDTO{item}})
+				case "/api/v1/automations/automation-1":
+					_ = json.NewEncoder(w).Encode(automationEnvelopeDTO{Automation: item})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(server.Close)
+			writeRunFileFor(t, cfg, server)
+			deps := Deps{ProcessAlive: func(int) bool { return true }}
+			run := func(args ...string) string {
+				t.Helper()
+				out, stderr, err := executeCLI(t, deps, append([]string{"automation"}, args...)...)
+				if err != nil {
+					t.Fatalf("%v: %v stderr=%s", args, err, stderr)
+				}
+				return out
+			}
+			list := run("list")
+			if !strings.Contains(list, tc.wantList) || (!tc.enabled && strings.Contains(list, nextText)) {
+				t.Errorf("list output = %q; want %q and no next-run time when paused", list, tc.wantList)
+			}
+			details := run("get", item.ID)
+			if !strings.Contains(details, tc.wantDetails) || (!tc.enabled && strings.Contains(details, nextText)) {
+				t.Errorf("get output = %q; want %q and no next-run time when paused", details, tc.wantDetails)
+			}
+			var listed automationListDTO
+			if err := json.Unmarshal([]byte(run("list", "--json")), &listed); err != nil || len(listed.Automations) != 1 {
+				t.Fatalf("list JSON = %#v, err = %v", listed, err)
+			}
+			var detail automationEnvelopeDTO
+			if err := json.Unmarshal([]byte(run("get", item.ID, "--json")), &detail); err != nil {
+				t.Fatal(err)
+			}
+			for _, got := range []automationDTO{listed.Automations[0], detail.Automation} {
+				if got.Enabled != tc.enabled || !got.NextRunAt.Equal(next) {
+					t.Errorf("JSON changed schedule state: %#v", got)
+				}
+			}
+		})
+	}
+}
