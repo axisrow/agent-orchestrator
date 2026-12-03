@@ -68,6 +68,9 @@ func TestSessionPreambleCarriesStandingInstructionsAsText(t *testing.T) {
 	if got := sessionPreamble(acpdriver.LaunchConfig{SystemPrompt: "  "}); got != nil {
 		t.Fatalf("blank prompt preamble = %v", got)
 	}
+	if got := sessionPreamble(acpdriver.LaunchConfig{SystemPrompt: "Return only JSON.", DisableTools: true}); got != nil {
+		t.Fatalf("background DisableTools preamble = %v, want nil", got)
+	}
 	blocks := sessionPreamble(acpdriver.LaunchConfig{SystemPrompt: "Follow AO worker rules."})
 	if len(blocks) != 1 || blocks[0].Text == nil {
 		t.Fatalf("preamble = %#v, want one text block", blocks)

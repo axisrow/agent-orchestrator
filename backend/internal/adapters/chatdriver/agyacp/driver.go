@@ -146,6 +146,9 @@ func sessionOptions(settings ports.ChatTurnSettings) []acpdriver.SessionOption {
 // channel it follows. The instructions do not depend on any mode the user can
 // switch, so they survive approval changes.
 func sessionPreamble(cfg acpdriver.LaunchConfig) []acpsdk.ContentBlock {
+	if cfg.DisableTools {
+		return nil
+	}
 	standing := strings.TrimSpace(cfg.SystemPrompt)
 	if standing == "" {
 		return nil
