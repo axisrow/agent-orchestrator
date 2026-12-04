@@ -14,7 +14,7 @@ import (
 
 const (
 	maxDisplayNameRunes = 120
-	maxPromptBytes      = 4096
+	maxPromptBytes      = 100 << 10
 )
 
 // Store is the persistence surface needed for definition management.
@@ -102,7 +102,7 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (domain.Automat
 	}
 	prompt := strings.TrimSpace(input.Prompt)
 	if prompt == "" || len(prompt) > maxPromptBytes {
-		return domain.Automation{}, apierr.Invalid("INVALID_AUTOMATION_PROMPT", "Automation prompt must be between 1 and 4096 bytes", nil)
+		return domain.Automation{}, apierr.Invalid("INVALID_AUTOMATION_PROMPT", "Automation prompt must be between 1 byte and 100 KiB", nil)
 	}
 	if input.Kind != domain.KindWorker && input.Kind != domain.KindOrchestrator {
 		return domain.Automation{}, apierr.Invalid("INVALID_AUTOMATION_KIND", "Automation kind must be worker or orchestrator", nil)
@@ -206,7 +206,7 @@ func (s *Service) Update(ctx context.Context, id domain.AutomationID, input Upda
 	if input.Prompt != nil {
 		rec.Prompt = strings.TrimSpace(*input.Prompt)
 		if rec.Prompt == "" || len(rec.Prompt) > maxPromptBytes {
-			return domain.Automation{}, apierr.Invalid("INVALID_AUTOMATION_PROMPT", "Automation prompt must be between 1 and 4096 bytes", nil)
+			return domain.Automation{}, apierr.Invalid("INVALID_AUTOMATION_PROMPT", "Automation prompt must be between 1 byte and 100 KiB", nil)
 		}
 	}
 	if input.Kind != nil {

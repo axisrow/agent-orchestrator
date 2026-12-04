@@ -147,6 +147,27 @@ describe("AutomationsView", () => {
 		);
 	});
 
+	it("takes a prompt past the old 4,096 cap and leaves the size to the daemon", async () => {
+		// The old cap was a maxlength attribute, which jsdom does not enforce
+		// on a set value, so the attribute is asserted directly as well.
+		const user = userEvent.setup();
+		renderView();
+		await user.click(screen.getAllByRole("button", { name: /create automation/i })[0]);
+
+		const dialog = screen.getByRole("dialog", { name: "Create automation" });
+		const promptField = within(dialog).getByRole("textbox", { name: "Prompt" });
+		expect(promptField).not.toHaveAttribute("maxlength");
+		await user.click(within(dialog).getByRole("combobox", { name: "Project" }));
+		await user.click(screen.getByRole("option", { name: "Demo" }));
+		await user.type(within(dialog).getByRole("textbox", { name: "Name" }), "Long prompt");
+		const prompt = "x".repeat(5000);
+		await user.click(promptField);
+		await user.paste(prompt);
+		await user.click(within(dialog).getByRole("button", { name: "Create automation" }));
+
+		expect(mocks.create).toHaveBeenCalledWith(expect.objectContaining({ displayName: "Long prompt", prompt }));
+	});
+
 	it("reports the create funnel from dialog open through success", async () => {
 		const user = userEvent.setup();
 		renderView();
