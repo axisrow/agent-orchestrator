@@ -129,13 +129,17 @@ func (q *Queries) ClearReviewerHandleByHarness(ctx context.Context, arg ClearRev
 }
 
 const failUnsubmittedReviewBatchForChatTurn = `-- name: FailUnsubmittedReviewBatchForChatTurn :exec
-UPDATE review_run SET status = 'failed', body = 'reviewer Chat turn ended without submitting a result'
+UPDATE review_run SET status = 'failed', body = CASE
+  WHEN review_run.body != '' THEN review_run.body
+  WHEN ?1 != '' THEN ?1
+  ELSE 'reviewer Chat turn ended without submitting a result'
+END
 WHERE status = 'running' AND verdict = '' AND batch_id != ''
   AND EXISTS (
     SELECT 1 FROM conversation_turns AS turn
     JOIN conversation_messages AS message ON message.turn_id = turn.id AND message.conversation_id = turn.conversation_id
     JOIN review ON review.id = turn.handled_by_review_id
-    WHERE turn.id = ?1
+    WHERE turn.id = ?2
       AND turn.state IN ('completed', 'recovered', 'failed', 'interrupted', 'cancelled')
       AND turn.handled_by_review_id = review_run.review_id
       AND turn.controller_generation != '' AND turn.controller_generation = review.controller_generation
@@ -145,8 +149,13 @@ WHERE status = 'running' AND verdict = '' AND batch_id != ''
   )
 `
 
-func (q *Queries) FailUnsubmittedReviewBatchForChatTurn(ctx context.Context, turnID string) error {
-	_, err := q.db.ExecContext(ctx, failUnsubmittedReviewBatchForChatTurn, turnID)
+type FailUnsubmittedReviewBatchForChatTurnParams struct {
+	Detail interface{}
+	TurnID string
+}
+
+func (q *Queries) FailUnsubmittedReviewBatchForChatTurn(ctx context.Context, arg FailUnsubmittedReviewBatchForChatTurnParams) error {
+	_, err := q.db.ExecContext(ctx, failUnsubmittedReviewBatchForChatTurn, arg.Detail, arg.TurnID)
 	return err
 }
 

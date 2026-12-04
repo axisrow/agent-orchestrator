@@ -980,6 +980,19 @@ func writeReviewList(cmd *cobra.Command, session string, res listReviewsResponse
 	if err := tw.Flush(); err != nil {
 		return err
 	}
+	// Surface underlying failure details for failed review passes that ended without submitting.
+	for _, review := range res.Reviews {
+		run := review.LatestRun
+		if run == nil || run.Status != "failed" || run.Body == "" {
+			continue
+		}
+		detail := domain.SanitizeControlChars(strings.TrimSpace(run.Body))
+		if detail != "" {
+			if _, err := fmt.Fprintf(out, "#%d: review run %s failed: %s\n", review.PRNumber, run.ID, detail); err != nil {
+				return err
+			}
+		}
+	}
 	// The pane handle is the address `ao send` needs for this reviewer; without
 	// it here, `--json` was the only place it was discoverable.
 	if handle != "" {

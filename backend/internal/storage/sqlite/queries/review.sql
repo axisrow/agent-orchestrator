@@ -218,7 +218,11 @@ WHERE pr.head_sha != ''
   );
 
 -- name: FailUnsubmittedReviewBatchForChatTurn :exec
-UPDATE review_run SET status = 'failed', body = 'reviewer Chat turn ended without submitting a result'
+UPDATE review_run SET status = 'failed', body = CASE
+  WHEN review_run.body != '' THEN review_run.body
+  WHEN sqlc.arg(detail) != '' THEN sqlc.arg(detail)
+  ELSE 'reviewer Chat turn ended without submitting a result'
+END
 WHERE status = 'running' AND verdict = '' AND batch_id != ''
   AND EXISTS (
     SELECT 1 FROM conversation_turns AS turn

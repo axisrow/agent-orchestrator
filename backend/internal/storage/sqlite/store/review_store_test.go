@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/store"
 )
 
 func TestCreateReviewConversationClaimsChatMode(t *testing.T) {
@@ -880,16 +882,40 @@ func TestSettleReviewChatWorkClearsOrphanedEpoch(t *testing.T) {
 
 func TestReviewerChatCompletionSettlesOnlyItsUnsubmittedBatch(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		state domain.TurnState
-		stale bool
-		human bool
+		name           string
+		state          domain.TurnState
+		errMessage     string
+		assistant      string
+		newerAssistant string
+		wantBody       string
+		stale          bool
+		human          bool
+		switchedToTUI  bool
 	}{
 		{name: "completed", state: domain.TurnStateCompleted},
 		{name: "failed", state: domain.TurnStateFailed},
+		{name: "failed with message", state: domain.TurnStateFailed, errMessage: "rate limit exceeded: tokens per minute"},
+		{name: "failed with GLM 429", state: domain.TurnStateFailed, errMessage: "HTTP 429 / 1308: usage limit reached; resets at 12:00:31"},
+		{name: "failed with long multi-line message", state: domain.TurnStateFailed,
+			errMessage: "{\"error\":{\"message\":\"" + strings.Repeat("API Error: 400 model overloaded; retry after backoff. ", 600) + "\\r\\n" + strings.Repeat("x", 20000) + "\"}}",
+			wantBody: domain.CapSingleLine(
+				"{\"error\":{\"message\":\""+strings.Repeat("API Error: 400 model overloaded; retry after backoff. ", 600)+"\\r\\n"+strings.Repeat("x", 20000)+"\"}}",
+				store.ReviewBodyDetailLimit)},
+		{name: "completed with assistant message", state: domain.TurnStateCompleted,
+			assistant: "The task needs shell access that you declined",
+			wantBody:  `reviewer's last message: "The task needs shell access that you declined"`},
+		{name: "completed with multi-line assistant message", state: domain.TurnStateCompleted,
+			assistant: "I could not complete the review of PR #1, so I have not posted a review.\r\nTwo read-only commands were declined by the permission prompt.",
+			wantBody:  `reviewer's last message: "I could not complete the review of PR #1, so I have not posted a review. Two read-only commands were declined by the permission prompt."`},
+		{name: "completed with blank newest assistant message", state: domain.TurnStateCompleted,
+			assistant:      "The task needs shell access that you declined",
+			newerAssistant: "  \r\n\t",
+			wantBody:       `reviewer's last message: "The task needs shell access that you declined"`},
 		{name: "interrupted", state: domain.TurnStateInterrupted},
+		{name: "interrupted with message", state: domain.TurnStateInterrupted, errMessage: "interrupted by provider error: server overload"},
 		{name: "obsolete controller", state: domain.TurnStateCompleted, stale: true},
 		{name: "human chat", state: domain.TurnStateCompleted, human: true},
+		{name: "late chat failure does not alter TUI run", state: domain.TurnStateFailed, errMessage: "HTTP 429 / 1308: usage limit reached", switchedToTUI: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newTestStore(t)
@@ -931,12 +957,36 @@ func TestReviewerChatCompletionSettlesOnlyItsUnsubmittedBatch(t *testing.T) {
 			if err := s.BindTurnToProvider(ctx, "batch-turn", "provider-turn", now); err != nil {
 				t.Fatal(err)
 			}
+			if tc.assistant != "" {
+				if err := s.AppendAssistantDelta(ctx, conversation.ID, "provider-item", "provider-turn", tc.assistant, "batch-assistant", now); err != nil {
+					t.Fatalf("assistant delta: %v", err)
+				}
+				if err := s.SettleAssistantMessage(ctx, conversation.ID, "provider-item", "provider-turn", tc.assistant, "batch-assistant", now); err != nil {
+					t.Fatalf("settle assistant: %v", err)
+				}
+			}
+			if tc.newerAssistant != "" {
+				// A newer assistant message that is whitespace-only: it passes
+				// the non-empty SQL filter but folds to nothing, so the
+				// fallback must fall through to the earlier usable message.
+				if err := s.AppendAssistantDelta(ctx, conversation.ID, "provider-item-newer", "provider-turn", tc.newerAssistant, "batch-assistant-newer", now); err != nil {
+					t.Fatalf("newer assistant delta: %v", err)
+				}
+				if err := s.SettleAssistantMessage(ctx, conversation.ID, "provider-item-newer", "provider-turn", tc.newerAssistant, "batch-assistant-newer", now); err != nil {
+					t.Fatalf("settle newer assistant: %v", err)
+				}
+			}
 			if tc.stale {
 				if ok, err := s.ClaimReviewChatController(ctx, review.ID, "provider", "replacement-generation", now); err != nil || !ok {
 					t.Fatalf("replacement: %v %v", ok, err)
 				}
 			}
-			if err := s.SettleTurn(ctx, conversation.ID, "provider-turn", tc.state, "", now.Add(time.Second)); err != nil {
+			if tc.switchedToTUI {
+				if ok, err := s.SetReviewInterfaceMode(ctx, review.ID, domain.ReviewerInterfaceTUI, now); err != nil || !ok {
+					t.Fatalf("switch to TUI: %v %v", ok, err)
+				}
+			}
+			if err := s.SettleTurn(ctx, conversation.ID, "provider-turn", tc.state, tc.errMessage, now.Add(time.Second)); err != nil {
 				t.Fatal(err)
 			}
 			missing, _, err := s.GetReviewRun(ctx, "missing")
@@ -944,14 +994,26 @@ func TestReviewerChatCompletionSettlesOnlyItsUnsubmittedBatch(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := domain.ReviewRunFailed
-			if tc.stale || tc.human {
+			if tc.stale || tc.human || tc.switchedToTUI {
 				want = domain.ReviewRunRunning
 			}
 			if missing.Status != want {
 				t.Fatalf("unsubmitted status = %s, want %s", missing.Status, want)
 			}
-			if want == domain.ReviewRunFailed && missing.Body != "reviewer Chat turn ended without submitting a result" {
-				t.Fatalf("failure explanation = %q", missing.Body)
+			if want == domain.ReviewRunFailed {
+				wantBody := tc.wantBody
+				if wantBody == "" {
+					wantBody = domain.CapSingleLine(domain.SanitizeControlChars(tc.errMessage), store.ReviewBodyDetailLimit)
+				}
+				if wantBody == "" {
+					wantBody = "reviewer Chat turn ended without submitting a result"
+				}
+				if missing.Body != wantBody {
+					t.Fatalf("failure body = %q, want %q", missing.Body, wantBody)
+				}
+				if r := []rune(missing.Body); len(r) > store.ReviewBodyDetailLimit+1 || strings.ContainsAny(missing.Body, "\n\r") {
+					t.Fatalf("stored detail not capped/folded: %d runes, %q", len(r), missing.Body)
+				}
 			}
 			submitted, _, err := s.GetReviewRun(ctx, "submitted")
 			if err != nil || submitted.Status != domain.ReviewRunComplete || submitted.Verdict != domain.VerdictApproved || submitted.Body != "submitted result" {

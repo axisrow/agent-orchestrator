@@ -2001,6 +2001,43 @@ func (q *Queries) ResolveConversationApproval(ctx context.Context, arg ResolveCo
 	return err
 }
 
+const selectAssistantMessageTextsForTurn = `-- name: SelectAssistantMessageTextsForTurn :many
+SELECT text FROM conversation_messages
+WHERE turn_id = ?1
+  AND role = 'assistant'
+  AND text != ''
+ORDER BY sequence DESC
+LIMIT 10
+`
+
+// The texts of a turn's assistant messages, newest first, used as a fallback
+// failure detail when the turn's error_message is empty (e.g. the reviewer
+// settled as completed without submitting a review). Newer messages can be
+// blank or whitespace-only, so the caller picks the first one that is still
+// usable after sanitizing and folding.
+func (q *Queries) SelectAssistantMessageTextsForTurn(ctx context.Context, turnID sql.NullString) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, selectAssistantMessageTextsForTurn, turnID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var text string
+		if err := rows.Scan(&text); err != nil {
+			return nil, err
+		}
+		items = append(items, text)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const selectCompletedEditReplacement = `-- name: SelectCompletedEditReplacement :one
 SELECT t.id, t.conversation_id, t.handled_by_session_id, t.provider_turn_id, t.controller_generation, t.state, t.error_message, t.requested_at, t.started_at, t.completed_at, t.diff_json, t.rolled_back_at, t.plan_json, t.branch_id, t.promotion_started_at, t.promoted_to_turn_id, t.retry_of_turn_id, t.handled_by_review_id, t.failure_code, b.parent_branch_id
 FROM conversation_messages m
