@@ -113,7 +113,14 @@ func newAutomationCreateCommand(ctx *commandContext) *cobra.Command {
 		if jsonOutput {
 			return writeJSON(cmd.OutOrStdout(), response)
 		}
-		_, err = fmt.Fprintf(cmd.OutOrStdout(), "created automation %s (%s), next run %s\n", response.Automation.ID, response.Automation.DisplayName, formatAutomationTime(response.Automation.NextRunAt))
+		a := response.Automation
+		// A disabled automation has a stored next occurrence, but nothing will
+		// dispatch it: say so instead of promising a next run.
+		when := automationWhen(a)
+		if a.Enabled {
+			when = "next run " + when
+		}
+		_, err = fmt.Fprintf(cmd.OutOrStdout(), "created automation %s (%s), %s\n", a.ID, a.DisplayName, when)
 		return err
 	}}
 	cmd.Flags().StringVar(&project, "project", "", "Project id")

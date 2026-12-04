@@ -188,6 +188,30 @@ func TestAutomationCreatePostsDaemonContract(t *testing.T) {
 	}
 }
 
+// A disabled automation has a stored next occurrence that nothing will
+// dispatch: the CLI says "Paused" instead of promising a next run, while the
+// JSON output still carries the stored schedule state.
+func TestAutomationCreateDisabledShowsPaused(t *testing.T) {
+	cfg := setConfigEnv(t)
+	next := time.Date(2026, time.August, 26, 3, 30, 0, 0, time.UTC)
+	server, _ := automationServer(t, http.StatusCreated, `{"automation":{"id":"automation-1","displayName":"Morning","enabled":false,"nextRunAt":"2026-08-26T03:30:00Z"}}`)
+	writeRunFileFor(t, cfg, server)
+	deps := Deps{ProcessAlive: func(int) bool { return true }}
+	args := []string{"automation", "create", "--project", "demo", "--name", "Morning", "--prompt", "Review", "--cron", "0 9 * * *", "--timezone", "UTC", "--disabled"}
+	out, stderr, err := executeCLI(t, deps, args...)
+	if err != nil || out != "created automation automation-1 (Morning), Paused\n" {
+		t.Fatalf("create output=%q, stderr=%q, err=%v", out, stderr, err)
+	}
+	out, stderr, err = executeCLI(t, deps, append(args, "--json")...)
+	if err != nil {
+		t.Fatalf("create --json: %v stderr=%s", err, stderr)
+	}
+	var response automationEnvelopeDTO
+	if err := json.Unmarshal([]byte(out), &response); err != nil || response.Automation.Enabled || !response.Automation.NextRunAt.Equal(next) {
+		t.Fatalf("create --json output=%q, decode err=%v", out, err)
+	}
+}
+
 func TestAutomationDeleteRequiresMatchingConfirmation(t *testing.T) {
 	setConfigEnv(t)
 	out, _, err := executeCLI(t, Deps{In: strings.NewReader("wrong\n")}, "automation", "delete", "automation-1")
