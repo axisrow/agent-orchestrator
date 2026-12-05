@@ -746,7 +746,7 @@ func (c *conversation) processUpdate(params acpsdk.SessionNotification) error {
 			break
 		}
 		c.sealUnnamed(turnID, false, true, emit)
-		id := c.resolveStreamItemID(turnID, "assistant", update.AgentMessageChunk.MessageId)
+		id := c.resolveStreamItemID(turnID, "assistant", update.AgentMessageChunk.MessageId, emit)
 		c.mu.Lock()
 		c.messages[id] += delta
 		c.mu.Unlock()
@@ -763,7 +763,7 @@ func (c *conversation) processUpdate(params acpsdk.SessionNotification) error {
 			break
 		}
 		c.sealUnnamed(turnID, true, false, emit)
-		id := c.resolveStreamItemID(turnID, "thought", update.AgentThoughtChunk.MessageId)
+		id := c.resolveStreamItemID(turnID, "thought", update.AgentThoughtChunk.MessageId, emit)
 		c.mu.Lock()
 		_, existed := c.thoughts[id]
 		c.thoughts[id] += delta
@@ -881,8 +881,11 @@ func (c *conversation) resetTurnItemsLocked() {
 // assistant message or thought. When the agent omits messageId, it tracks the
 // open unnamed item so an intervening tool call starts a new timeline entry
 // instead of appending into an earlier one.
-func (c *conversation) resolveStreamItemID(turnID, prefix string, rawID *string) string {
+func (c *conversation) resolveStreamItemID(turnID, prefix string, rawID *string, emit func(ports.ChatEvent)) string {
 	if rawID != nil && *rawID != "" {
+		// A named item interleaves like a tool call: later unnamed chunks of the
+		// same kind start a new item instead of reopening the one before it.
+		c.sealUnnamed(turnID, prefix != "thought", prefix == "thought", emit)
 		return c.providerItemID(*rawID)
 	}
 	c.mu.Lock()
