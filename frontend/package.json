@@ -132,6 +132,9 @@
 		"ws": "^8.21.1",
 		"zustand": "^5.0.14"
 	},
+	"overrides": {
+		"@radix-ui/react-popper": "1.4.1"
+	},
 	"optionalDependencies": {
 		"electron-installer-debian": "^3.2.0",
 		"electron-installer-redhat": "^3.4.0"
