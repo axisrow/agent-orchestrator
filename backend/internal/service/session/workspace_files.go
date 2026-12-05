@@ -2016,7 +2016,7 @@ func gitCommitLogChanges(ctx context.Context, root, revRange string, maxCommits,
 	var statusCapped, numstatCapped bool
 	g, gctx := errgroup.WithContext(ctx)
 	g.Go(func() (err error) {
-		statusOutput, statusCapped, err = gitWorkspaceOutputCapped(gctx, root, maxBytes, "log", maxCount, "--format=%x1e%H%x1f%s%x1f%an%x1f%aI", "--name-status", "--find-renames", "-z", revRange)
+		statusOutput, statusCapped, err = gitWorkspaceOutputCapped(gctx, root, maxBytes, "log", maxCount, "--encoding=UTF-8", "--format=%x1e%H%x1f%s%x1f%an%x1f%aI", "--name-status", "--find-renames", "-z", revRange)
 		return err
 	})
 	g.Go(func() (err error) {
