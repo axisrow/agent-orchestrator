@@ -158,6 +158,10 @@ that waitlist as described in the [privacy policy](https://orchestrator.inc/priv
   that are not a known `ao` command are reported as `other`. No raw arguments
   are included. Each event is stamped at the last millisecond of that UTC day.
   The on-disk summary is removed on opt-out and when the install ID is retired.
+  On other events, `command` and `command_path` keep only words from a fixed
+  list of `ao` command names, including `browser` and every `ao browser`
+  subcommand (for example `ao browser run`); any path with another word is sent
+  as a short one-way hash instead.
 - Renderer API errors are not sampled. A daemon-unavailable report is skipped
   while the daemon is still starting. HTTP 409 responses are dropped only for
   `POST /api/v1/sessions/:id/workspace/diffs`,
