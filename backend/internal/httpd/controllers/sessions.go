@@ -1075,8 +1075,9 @@ func (c *SessionsController) getWorkspaceFile(w http.ResponseWriter, r *http.Req
 		apispec.NotImplemented(w, r, "GET", "/api/v1/sessions/{sessionId}/workspace/file")
 		return
 	}
-	relPath := strings.TrimSpace(r.URL.Query().Get("path"))
-	if relPath == "" {
+	// Spaces at either end are part of a real file name; only a blank path is rejected.
+	relPath := r.URL.Query().Get("path")
+	if strings.TrimSpace(relPath) == "" {
 		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "WORKSPACE_PATH_REQUIRED", "path is required", nil)
 		return
 	}
@@ -1150,15 +1151,16 @@ func (c *SessionsController) getPRFile(w http.ResponseWriter, r *http.Request) {
 		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_PR_NUMBER", "prNumber must be a positive integer", nil)
 		return
 	}
-	relPath := strings.TrimSpace(r.URL.Query().Get("path"))
-	if relPath == "" {
+	// Spaces at either end are part of a real file name; only a blank path is rejected.
+	relPath := r.URL.Query().Get("path")
+	if strings.TrimSpace(relPath) == "" {
 		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "WORKSPACE_PATH_REQUIRED", "path is required", nil)
 		return
 	}
 	query := r.URL.Query()
 	var previousPath *string
 	if query.Has("previousPath") {
-		value := strings.TrimSpace(query.Get("previousPath"))
+		value := query.Get("previousPath")
 		previousPath = &value
 	}
 	var file sessionsvc.WorkspaceFileDetail
@@ -1185,8 +1187,8 @@ func (c *SessionsController) getPRFileRevision(w http.ResponseWriter, r *http.Re
 		return
 	}
 	query := r.URL.Query()
-	relPath := strings.TrimSpace(query.Get("path"))
-	if relPath == "" {
+	relPath := query.Get("path")
+	if strings.TrimSpace(relPath) == "" {
 		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "WORKSPACE_PATH_REQUIRED", "path is required", nil)
 		return
 	}
@@ -1240,8 +1242,8 @@ func (c *SessionsController) getWorkspaceFileRevision(w http.ResponseWriter, r *
 		return
 	}
 	query := r.URL.Query()
-	relPath := strings.TrimSpace(query.Get("path"))
-	if relPath == "" {
+	relPath := query.Get("path")
+	if strings.TrimSpace(relPath) == "" {
 		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "WORKSPACE_PATH_REQUIRED", "path is required", nil)
 		return
 	}
@@ -1318,7 +1320,10 @@ func (c *SessionsController) listWorkspaceTree(w http.ResponseWriter, r *http.Re
 		apispec.NotImplemented(w, r, "GET", "/api/v1/sessions/{sessionId}/workspace/tree")
 		return
 	}
-	relPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	relPath := r.URL.Query().Get("path")
+	if strings.TrimSpace(relPath) == "" {
+		relPath = ""
+	}
 	tree, err := c.Svc.ListWorkspaceTree(r.Context(), sessionID(r), relPath)
 	if err != nil {
 		envelope.WriteError(w, r, err)
@@ -1335,8 +1340,9 @@ func (c *SessionsController) getWorkspaceFileBlob(w http.ResponseWriter, r *http
 		apispec.NotImplemented(w, r, "GET", "/api/v1/sessions/{sessionId}/workspace/file/blob")
 		return
 	}
-	relPath := strings.TrimSpace(r.URL.Query().Get("path"))
-	if relPath == "" {
+	// Spaces at either end are part of a real file name; only a blank path is rejected.
+	relPath := r.URL.Query().Get("path")
+	if strings.TrimSpace(relPath) == "" {
 		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "WORKSPACE_PATH_REQUIRED", "path is required", nil)
 		return
 	}
