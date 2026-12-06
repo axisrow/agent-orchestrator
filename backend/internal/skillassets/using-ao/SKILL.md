@@ -36,7 +36,7 @@ trigger: "Using the ao CLI in an AO workspace: creating Cues, spawning workers, 
 ## Conventions
 
 - Most read commands accept `--json` for machine-readable output.
-- `-p / --project` scopes session subcommand lookups to one project.
+- `-p` is short for `--project` on every command that takes it; on session subcommands it scopes the lookup to one project.
 - Session and project ids are shown by `ao session ls` and `ao project ls`.
 - To refer to a session in AO Chat or the AO terminal, use the canonical in-app
   link `ao://sessions/{project-id}/{session-id}`. Read

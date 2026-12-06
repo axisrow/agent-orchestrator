@@ -123,7 +123,7 @@ func newAutomationCreateCommand(ctx *commandContext) *cobra.Command {
 		_, err = fmt.Fprintf(cmd.OutOrStdout(), "created automation %s (%s), %s\n", a.ID, a.DisplayName, when)
 		return err
 	}}
-	cmd.Flags().StringVar(&project, "project", "", "Project id")
+	cmd.Flags().StringVarP(&project, "project", "p", "", "Project id")
 	cmd.Flags().StringVar(&name, "name", "", "Display name")
 	cmd.Flags().StringVar(&prompt, "prompt", "", "Session task prompt")
 	cmd.Flags().StringVar(&promptFile, "prompt-file", "", "Session task prompt: read it from this file, or - for stdin (so shell metacharacters never pass through a command line)")
@@ -184,7 +184,7 @@ func newAutomationListCommand(ctx *commandContext) *cobra.Command {
 		}
 		return writer.Flush()
 	}}
-	cmd.Flags().StringVar(&project, "project", "", "Filter by project id")
+	cmd.Flags().StringVarP(&project, "project", "p", "", "Filter by project id")
 	cmd.Flags().BoolVar(&enabled, "enabled", false, "Filter by enabled state")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Print JSON")
 	return cmd
