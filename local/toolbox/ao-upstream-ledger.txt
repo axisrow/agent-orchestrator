@@ -1310,3 +1310,355 @@ f3da85d712e287b9bdba8a04b63cddba579257aa skipped fix(updates): drop first-launch
 e04c2064c7386d766a10ca128fa2e17cbc59d249 skipped fix(chat): name the usage limit when a resume is refused and move to another account (#9053) — продолжение скипнутого: usage-limit resume со сменой аккаунта в форке удалены (прецедент #9070, #7534, #7991 skipped); конфликт: useCanResumeAgent и composer-send-failure.ts в форке нет, session_manager/sentry.go удалён (nightly sync 29.11 остановился на нём)
 e1dda3260452405339b3aa21ca901bc60bb594b4 skipped feat(chat): let people type and send while a chat reconnects after a restart (#9244)
 f912c270cd69524318f59e1023ecf184d3eb8ef8 skipped feat(accounts): unique name, letters and color per agent account, with a switcher in the picker (#9224)
+c0adffdbfab6981df1e5029dc29029523aede4f7 skipped fix(ui): size the composer context ring like its neighbouring icons (#9302) — UI-поверхность, форк идёт в отказ от UI
+c79e9ac9ab77bf914dbbceb861c09e4c4771c8d7 skipped fix(chat): truncate long command rows before the text column edge (#9308) — UI-поверхность, форк идёт в отказ от UI
+f36a1226af024f85fd90e89f66a755572af82ab7 skipped fix(ui): drop top-bar tab separators and undim inactive tabs in Interface v2 (#9315) — UI-поверхность, форк идёт в отказ от UI
+92ddb474918c79069e62676ac093cc896debed15 skipped fix(artifacts): let Escape leave full screen from inside the page (#9279) — UI-поверхность, форк идёт в отказ от UI
+47e4197afe54ac282d0a85bfdec4bd07867c4aca skipped fix(opencode): discover runnable models through ACP (#9193) — зависит от opencodeacp-драйвера, которого в форке нет
+e1441e9e95b2ddd9c077757a33c0745ca7b4d418 skipped fix(chat): reword the shortened turn-diff preview note (#9198) — UI-поверхность, форк идёт в отказ от UI
+3f273145c4bb9a2b4ad269bd1f60236d2fcaac94 skipped fix(chat): show a paused Cloud session's history, not the new-chat welcome (#9260) — UI-поверхность, форк идёт в отказ от UI
+2e0f84c4c82fc6736dac0e948977d1d18373e1c5 skipped fix: synchronize orchestrator settings with Chat choices (#9297) — гибрид chat-UI и настроек оркестратора (31 файл), chat-UI в форке не развивается
+4535083999c76c754e409b262a2e81a231de73c2 skipped fix(cloud): Files panel Retry retries a failed startup; startup-error screen covers Chat (#9147) — Cloud control-plane, форк идёт в self-hosted
+4e713ac3b8b875ae9f79b89effcf0d2f9b0df6c1 skipped fix(chat): hide Markdown artifact thumbnails behind file tabs (#9181) — UI-поверхность, форк идёт в отказ от UI
+55521115415d4e3f5ce36f12a8949672030e8fcc skipped fix(chat): say who ended a Cloud session instead of "interrupted by you" (#9138) — UI-поверхность, форк идёт в отказ от UI
+942c7d88f2666787e0a1e2cd5ef671eba5a06418 skipped fix(notifications): refresh desktop inbox after API reads (#9341) — UI-поверхность, форк идёт в отказ от UI
+e5370dab7de2c008e6bcd43eedc2a01d89d06c05 skipped fix(reviewer/opencode-v2): deliver the review task after the reviewer agent loads (#9110) — review/run_lifecycle.go и conpty в форке нет, ревью-конвейер форка свой
+f90dc7a2b91dbe0796e3fb787f2c0d2c5ec4ade3 skipped fix(opencode): report tool executions as tool-use events (#7613) — opencode activity/hooks (v1) в форке нет
+8804980893bfeafddcacc751e0ef7ab36683b7d7 skipped fix(review): resolve bot walkthroughs and fit worker messages in 4096 bytes (#9287) — bots-ридер (feat) + mobile + UI
+74ea5e47496bd1b334f6580507dd4c349e7f1670 skipped fix(diffs): keep the sticky file header solid in a translucent dark window (#9296) — UI-поверхность, форк идёт в отказ от UI
+2595126eb141518cac67ca56052935c09c7ab6a1 skipped fix(chat): name reported artifacts in the thread instead of framing the page (#9064) — UI-поверхность, форк идёт в отказ от UI
+c8fcd19994a313339cb70dea5ac54c18d78f4663 skipped fix(chat): store the queue hold so a usage-limit move resends the prompt first (#8899) — usage-limit move удалён в форке (прецедент #9053, #9070)
+a9af4c5c425f14c3f0caf150951d0037cf0c3d66 skipped fix(settings): open Cloud harness settings from Manage agents in a Cloud project (#9377) — UI-поверхность, форк идёт в отказ от UI
+f398a2c46493c4f242073ac6545dcd286c27453e skipped fix(review): refuse a per-pass Kiro reviewer effort on Kiro CLI older than 2.6 (#9372) — Kiro-харнеса в форке нет
+49a246bdf10daac90ccfe592c86189d3817c07f6 skipped fix(chat): give a composer tile's remove button the tile's border, and even out the top padding (#9442) — UI-поверхность, форк идёт в отказ от UI
+448ec0257dd411ca779730922269f495eae2c44c skipped fix(projects): give cloud projects the same repo avatar as local ones (#9441) — UI-поверхность, форк идёт в отказ от UI
+731ddd1507f05b16c0d622837dfb6e45d1bac20b skipped fix(sidebar): retry the footer account picture after a failed load (#9443) — UI-поверхность, форк идёт в отказ от UI
+4d9c602c28a34b7195d86229f256b81898a1d3a8 skipped fix(ui): align the collapsed sidebar rail and titlebar controls in fullscreen (#9444) — UI-поверхность, форк идёт в отказ от UI
+ae8dfcc992aea772b68a38dadc003d4d5be73cbc skipped fix(ui): drop the app logo from the Open in submenu row in Interface v2 (#9452) — UI-поверхность, форк идёт в отказ от UI
+685eca705eebf8a4965e4dd34a2b503242aa49c2 skipped fix(new-chat): list local and Cloud projects by activity with avatars (#9448) — UI-поверхность, форк идёт в отказ от UI
+e984bbeb795e39abcaad13d5159c343c5642b626 skipped fix(sidebar): one focus fill and full-row click on section headers (#9457) — UI-поверхность, форк идёт в отказ от UI
+d03e43e23d117e65c35c1e1e7d57aa4983d9a3ef skipped fix(chat): offer Add to chat on finished answers while the turn still runs (#9479) — UI-поверхность, форк идёт в отказ от UI
+f454e8e8806feb16f3f81b25c5c5366912bcfcd9 skipped fix(telemetry): keep unreadable link and PR previews out of Sentry (#9318) — Sentry/телеметрия в форке выпилены
+b48e19a70795d61700b143604a6ad31d9219f5c0 skipped fix(desktop): stop reporting an unreachable Orchestrator Cloud as an IPC fault (#9319) — классификация телеметрии main-процесса (Cloud CP), Sentry выпилен
+24b94eb744a6f83d3160335679c5531ced4370e2 skipped fix(cloud): one shared Cloud session model; retry a failed checkout from the phone with workspace/checkout (#9381) — Cloud control-plane, форк идёт в self-hosted
+324be1291e6e04478cf6500ebbe7de0c5d62d237 skipped fix(ui): thinner edge on Interface v2 classic buttons, destructive included (#9494) — UI-поверхность, форк идёт в отказ от UI
+1dc4f01d8ae5e90bcf2424510b5764f8772b07cd skipped fix(sidebar): narrow session titles for the hover actions (#9497) — UI-поверхность, форк идёт в отказ от UI
+ac87f32f2045ae10fb3c0ff541b16e93535f182c skipped fix(chat): stop reporting prompt suggestion busy and wrong-state answers to Sentry (#9301) — UI-поверхность, форк идёт в отказ от UI
+40ad6c9762e888cc664f1d1e47a7e668b813ae22 skipped fix(sentry): keep the daemon's own server-fault codes through the scrubber (#9378) — Sentry/телеметрия в форке выпилены
+c91ff0f4950c4cf2d8211ca4444962b23a947e3f skipped fix(desktop): remove the automatic legacy import prompt (#9340) — UI-поверхность, форк идёт в отказ от UI
+1a0f98e81d3295a944103f92058d6466d73338a5 skipped fix(updater): stop the macOS update window showing after a fast relaunch (#8609) — UI-поверхность, форк идёт в отказ от UI
+428b0870d2e9101c65271e287c16e56716810948 skipped fix(chat): skip switch marker and handoff note before first message (#9456) — provider_switch — апстрим-модель переключения, в форке своя
+c3bb10796ae4494dc01e16d470bd43503165c30e skipped fix: wrap long inline code and avoid matching commands as file chips (#9499) — UI-поверхность, форк идёт в отказ от UI
+0df6a06b4f6e709281bcf317b009e40a8dbb2a36 skipped fix(ui): optically align titlebar mascot and brand label (#9506) — UI-поверхность, форк идёт в отказ от UI
+502baf60357a86f01d6aa6e13a8c52bfbe4ca573 skipped fix(chat): re-subscribe MutationObserver when React Activity resumes (#9514) — UI-поверхность, форк идёт в отказ от UI
+8fea2c79786a01617a3137f1b7a023244470ca01 skipped fix(ui): smooth spring sidebars, lag-free inspector, one motion and type scale (#9515) — UI-поверхность, форк идёт в отказ от UI
+783126a85eaad52c0a7ae11d9c831d0904bb535e skipped fix(chat): stop Send staying stuck after switching chats mid-send (#9488) — UI-поверхность, форк идёт в отказ от UI
+97255f3d45709c558d2f87d697a6f369fdd839f4 skipped fix(automation): pause automatic starts after three identical failures of any kind (#9300) — auto_spawn_breaker в форке нет (feat не брался)
+e2a908c9f750af8af12bac0c453583fb4fafa15b skipped fix(telemetry): name window errors, stop workspace and update-timeout Sentry noise (#9205) — Sentry/телеметрия в форке выпилены
+8a79001c438cc91981a9cdb0dda4295f62e28f13 skipped fix(chat): give account switches, Resume and wake room for a slow history load (#9524) — UI-поверхность, форк идёт в отказ от UI
+8e8a6aebbc32749ee23d9121b8227ffd9e0d820d skipped fix(chat): polish the context window hover card (#9541) — UI-поверхность, форк идёт в отказ от UI
+f23efcfdc57e6eeb450310ce5e9fa8d21956291f skipped fix(cloud): back off a failing review summary; show a sandbox provider outage as a wait (#9364) — Cloud control-plane, форк идёт в self-hosted
+a08a66d300180eae18766d80cb1db31c4b0f6eb9 skipped fix(chat): don't list background jobs that replayed history shows as over (#9475) — ACP background_tasks в форке нет
+581c4b8e76d500abe7428b7d6ad880ad52d3f7ad skipped fix(session): Quick Details slides on its own and hands over cleanly with the right sidebar (#9555) — UI-поверхность, форк идёт в отказ от UI
+eea843ea31d656a96a3b25cd1a3bb815d02cc563 skipped fix(settings): offer the custom base URL when signing the computer's login in again (#9544) — UI-поверхность, форк идёт в отказ от UI
+68500f01450a8346e9bce24d599ebf8ce9195d4c skipped fix(chat): show a link's favicon when it arrives after the 4 s shimmer (#9574) — UI-поверхность, форк идёт в отказ от UI
+e91a9cdea0b5f6cfbe047469f5a50a8ad648f25a skipped fix(artifacts): render an HTML artifact's tile once and show the same picture everywhere (#9573) — UI-поверхность, форк идёт в отказ от UI
+a622a1d7158a3b7141467ea7bd0b4d3a3885b709 skipped fix(chat): stop sends to an idle agent flashing into the queue (#9575) — UI-поверхность, форк идёт в отказ от UI
+b5c42f4b4b58e58a3341229d9a1a3e9c1c86a9c8 skipped fix(update): widen the Restart to update dialog and show more release notes (#9578) — UI-поверхность, форк идёт в отказ от UI
+f7567c5d299f33c4af53fd4f3753be96817a6d1d skipped fix(chat): keep stopped turns in the agent switch handoff (#9579) — handoff_note в форке нет, переключение агентов своей реализации
+986e5e321fa709b03fc3fc9697461e14c94d1a30 skipped fix(review): require the active OpenCode reviewer footer (#9476) — review/run_lifecycle.go и conpty в форке нет, ревью-конвейер форка свой
+5da5e370943d22937936ff5e36a963d2d68d5a63 skipped fix(chat): switch agent and Resume on it when a usage limit holds the queue (#9387) — usage-limit move удалён в форке (прецедент #9053, #9070)
+94651f2e50d0fa29108823165a70d0f1a58a8b1c skipped fix(ui): stop clipping descenders in truncated text (#9599) — UI-поверхность, форк идёт в отказ от UI
+b2f86e6f03b0f6e0226e7f3f96a38a46247aedec skipped fix(sidebar): open PRs from the session hover card in the PR view (#9653) — UI-поверхность, форк идёт в отказ от UI
+58800ec442d28ac56fafd935d651178f7450b247 skipped fix(ui): centre icons on the ink of the text beside them (#9640) — UI-поверхность, форк идёт в отказ от UI
+cd2e945c78373f5fc3b6a8636650912a00853d68 skipped fix(frontend): omit separate effort for variant-based harnesses in New Chat (#9649) — UI-поверхность, форк идёт в отказ от UI
+41ab1257ac5e456bda8e9b3702a739f0259006c6 skipped fix(ui): sidebars slide open and closed in about 200ms (#9659) — UI-поверхность, форк идёт в отказ от UI
+edb113ad7979b79ea419f8745495396c7fd78b69 skipped fix(ui): fill Quick Details with the frame colour (#9660) — UI-поверхность, форк идёт в отказ от UI
+0a0a403e3cbecccadb3302b049fe1c4c03ca2f73 skipped fix(cli): onboarding follow-ups from agent-driven setup tests (#9349) — продолжение непринятого feat ao setup (#8805)
+a0fec00c51095215aed6dcc7cdfe88fdf02fa426 skipped fix(chat): keep the selected model visible after switching agents (#9178) — UI-поверхность, форк идёт в отказ от UI
+0d55d10c28840e947dda557aa2909ecc41e6581c skipped fix(sentry): preserve daemon and desktop error stacks (#9644) — Sentry/телеметрия в форке выпилены
+c41f2cf1aa7227a5176f968eee6e4deb03755c14 skipped fix(palette): place the auto-selected search match at the top of Cmd+K (#9482) — UI-поверхность, форк идёт в отказ от UI
+ecdcfb76ac0c00986d3174bb064d8ad5a7a6753c skipped fix(chat): one plan per prompt, folds stay folded, calmer plan card (#9656) — UI-поверхность, форк идёт в отказ от UI
+13e3ca8f026905210bab4a8c08e633bcc3ce4662 skipped fix(connectors): keep connectors on in the daemon, gate only the Settings page (#9706) — mcp-коннекторы (feat #8918) не брались
+3fcdd471757e0f1245baf7a529ae183b9da833ea skipped fix(chat): brighten tool-call row text and icons instantly on hover (#9727) — UI-поверхность, форк идёт в отказ от UI
+bb66e81a546306d1e6e8180f8d2a863d7229d1d8 skipped fix(update): make release notes visibly scrollable, widen dialog to 700px, and suppress during onboarding (#9714) — UI-поверхность, форк идёт в отказ от UI
+2a07647e9e00916bcff88e3550f5f3645888ec77 skipped fix(pr-view): retry failed PR detail reads and stop cloud PR tabs loading forever (#9632) — UI-поверхность, форк идёт в отказ от UI
+f83d81594751953b3b86f2f66625be50db5e64da skipped fix(frontend): size sidebar project row right padding to rendered actions (#9736) — UI-поверхность, форк идёт в отказ от UI
+e654a572a382c7aa2efeca295eacc52eb4938756 skipped fix(chat): show a new chat's attachments at once and slide Quick Details in on handoff (#9738) — UI-поверхность, форк идёт в отказ от UI
+8111f746f104f090329760da28b4ecfdb2c5fe18 skipped fix(chat): don't title tool calls with unexpanded shell variables (#9692) — UI-поверхность, форк идёт в отказ от UI
+bb6fd2504366b7ee0107724e719e1b1c8dd989a0 skipped fix(ui): top bar hover takes the tab's hue, flat selected tabs, terminals match the panel (#9739) — UI-поверхность, форк идёт в отказ от UI
+9ca6b76fe3c1cb2b3d10aff8ad2b292d005207d0 skipped fix(chat): don't show human session renames in the chat timeline (#9733) — UI-поверхность, форк идёт в отказ от UI
+da5ae40472fd3ec56fe23149982975c39a7025e7 skipped fix(chat): stop an old sent message staying last after a long switch away (#9543) — UI-поверхность, форк идёт в отказ от UI
+f9d8fadf4cb228ed4838f5924d65149ce06ba724 skipped fix(ui): rename Home and New project clone labels to Import a repo and New cloud project (#9749) — UI-поверхность, форк идёт в отказ от UI
+2bb88d83e4c63fe15e0d831d4b051df023aeac4f skipped fix(access): let an operate token run ao task start (#9684) — access-токены (feat #8921) не брались
+5a180b2eb307dbb1a708bf46938cc321289aaaa1 skipped fix(chat): remove the usage-limit warning sign beside the model picker (#9766) — UI-поверхность, форк идёт в отказ от UI
+960f87cc712d486d14aa0affb74491dacfd4b661 skipped fix(session): read a branch's pushed state from any remote and flag a remote that moved ahead (#9629) — branch_state.go в форке нет
+b6c609f420b6a2ddfc26460d4efa786ccbbeb5f5 skipped fix(pr): list every check in the PR tab and name a cloud PR's failing checks (#9642) — UI-поверхность, форк идёт в отказ от UI
+69a183ea4b4c81796377b64fd87b2e43afd33823 skipped fix(artifacts): open links in shared pages, asking first for other people's (#9728) — UI-поверхность, форк идёт в отказ от UI
+8eae05e3e41c6319b0e9b3a522705a0da9668356 skipped fix(terminal): keep balanced parentheses in terminal links (#9788) — UI-поверхность, форк идёт в отказ от UI
+2a9e48cd80cdf42baae30f28a49f9d2033c99992 skipped fix(session): use internal errors in branch_state.go (#9800) — branch_state.go и internal/errors в форке нет
+4095f080c4a0bec63a696d236cbc6103a12d38f8 skipped fix(chat): keep shortcut placeholder in idle chat sessions (#9792) — UI-поверхность, форк идёт в отказ от UI
+5da42b5c55d517d950117ed2d36bacdf969ba449 skipped fix(chat): float above-composer boxes so chat extends behind them (#9686) — UI-поверхность, форк идёт в отказ от UI
+87c1dd816242e1011a5592d01e4108ee03bbdbf7 skipped fix(sentry): record error stacks in the remaining service packages (#9801) — Sentry/телеметрия в форке выпилены
+c50d6fbfb8fd18b9e2d1ae9f927f9fefc1749e13 skipped fix(chat): name untitled ACP tool calls in words instead of raw titles (#9806) — UI-поверхность, форк идёт в отказ от UI
+1cf88b41d5bef79ab80ebaee7993e6e5531b6785 skipped fix(ui): match the native window colour to the frame under a live browser page (#9811) — UI-поверхность, форк идёт в отказ от UI
+c4efa36718ca30987acf065a20a5bf504b102835 skipped fix(browser): check an approved drag's drop target at dispatch (#9149) — browser-extension (trusted input) в форке нет
+6af0ac416359cf17d10a41b568a9a9354a34f28d skipped fix(chat): land minimap clicks on the previewed prompt and let the rail drag (#9483) — UI-поверхность, форк идёт в отказ от UI
+884b3ecf6533c3905687f149fdef54a4692cfb52 skipped fix(theme): keep System page colors in step with the window material (#9825) — UI-поверхность, форк идёт в отказ от UI
+74c3816c496fabe6ae1f16decee4ed6723af9d2e skipped fix(sidebar): first expand from a collapsed launch no longer stays clipped to the rail (#9646) — UI-поверхность, форк идёт в отказ от UI
+601ee5da3ff8a0f91bd9da6f9f4869d9cf1e0f66 skipped fix(browser): keep the URL clear of the hover copy/open buttons (#9333) — UI-поверхность, форк идёт в отказ от UI
+b7cf85ea71f468239d15647105f5104c289e051d skipped fix(desktop): match the sign-in callback page to the AuthKit sign-in page (#9805) — UI-поверхность, форк идёт в отказ от UI
+5d9b2ad05a45a9ab2dc724b0722003c14f5c812d skipped fix(cloud): move a session to Cloud through the GitHub App, not a GitHub token (#9664) — Cloud control-plane, форк идёт в self-hosted
+04c7a23a005c8407204e2477949d188092934fac skipped fix(chat): show an agent's kill once, as the call that made it (#9648) — UI-поверхность, форк идёт в отказ от UI
+5eebd668678f0de906ab3878e184f5c87cc16512 skipped fix(browser): expand :is(:has()) URL selectors for style-invalidation guard (#9851) — UI-поверхность, форк идёт в отказ от UI
+071c4ddd375e1700b3b0fb8d8a148606e301ebd0 taken fix(opencode-v2): complete migrations without timing out model refresh (#7138) [порт: без gateModels/modelGate,AO-текст,без DataDir в тесте]
+226433ab8c8a869e24d01d8ffc4d4281974b4b90 taken fix(desktop): run the login-shell env probe in its own process group (#8952) [порт: runLoginShell = createLoginShellRunner(SHELL_ENV_TIMEOUT_MS)]
+e4c43b516c517c2f5c7ed21fcb6903ac50cd5e7f skipped docs(skills): collect harness diagnostics in bug triage (#7859)
+6847c80ce033b5ff6d6f92c933da1ac35576ed0d skipped feat(canvas): agent design canvas in the inspector with Figma-style navigation (#9288)
+2fac031e38d990a079d989e944bed282b07c55e4 skipped revert: feat(canvas): agent design canvas in the inspector (#9288) (#9310)
+19698e2ec803b388ebb64e8ce469614d79feb9e7 taken fix(scm): claim PRs right after opening them, and find branch PRs after a repo transfer (#9307) [порт: промпт/using-ao в формулировке форка (claim-pr одним аргументом), stacks/bug-triage остаются удалёнными, currentOwner без p.now]
+be967398870e5f7f810b4e41a984d51e536c5ed8 skipped feat(chat): render pasted and typed links inline in the composer (#9309)
+2696db3b827bad8794d318df287931034e6669ea skipped feat(automations): show which run a due occurrence is waiting for (#8888)
+3c75433f0271fd1b9e801703250388472da3e5dc taken fix(scm): stop wedged sessions from stretching SCM polls to minutes (#7583) [порт: конкурентный dispatch Poll + per-key лок sendOnce; без re-read review threads (в форке дайджест на PR, нет review_done.go)]
+8aa930627c9c115477f7095de3ea7508a9d95477 skipped fix(mobile): instant, smooth sends and paced live replies in chat (#8882)
+6cacb42410cd4e4655d1f79e13c83f9345a3fa6a skipped perf(mobile): keep a streaming chat smooth on the phone (#9133)
+6b3544662284870ef07a7dba83e9aa24f9f4cf6e skipped test(opencode): exercise legacy model catalog migration through ACP (#9321)
+851c664d098555145a68438202c9775affd8c0bd skipped feat(browser): ao browser batch — multi-step browser tasks in one call (#8424)
+f180d55449057f6a8a115093114a688dbe00b068 skipped feat(desktop): link a session's tracker issue to its forge page (#7804)
+0e06ded8b96ecfb2ec9bccff2a28b3d5f9de10f0 skipped feat(browser): give the agent its own tab, working while out of view (#9267)
+4dd2edf1b55f77ad80f92d87d531159a87aedc9a skipped feat(artifacts): comment on unpublished artifacts and send the comments to the agent (#9290)
+f69521d9375d445b1d43489d02619877112e38d8 skipped Fix Antigravity ACP accept-edits approval mapping (#9248)
+a5cc562b262f02668c73c94a9cc5258fe343de00 skipped feat(billing): yearly plan prices in the contract and a monthly/yearly switch on Upgrade (#9159)
+568330354c3cf58db6e2878cb90359e4a790e082 taken fix(omp): keep OMP's Antigravity CLI sign-in out of the user's keychain (#9304) [порт: env-карта собрана на месте в agentauth.start]
+e44225b39a6594ec0949a47a79b8d44897a5f3f6 skipped feat(cloud): show Cloud pull request feedback as PR events in chat (contract + desktop + mobile) (#9185)
+601d0fa7a50a9aaad5aad71d82ae042f101af2e4 skipped fix, pass configured approval mode to OMP terminal sessions (#6221)
+88b484aa18bb0ccd86ce7d7db2ea5d6d2b06b304 skipped feat(cli): add ao serve and ao service install/status/uninstall (#8799)
+a944c06eb712d4d5a28271193efb26c235e9e858 skipped feat(cli): ao task start/status/wait with exit codes for scripts and agents (#8800)
+161329f9aa1fdc648777187ac0a8bb1341a9efa7 skipped feat(devices): fit devices to a memory budget and put unused ones to sleep (#9273)
+335da63b49071bea3a4d5df9a22545b13ed2f265 skipped feat(devices): Device tab wakes a sleeping device and waits for room (#9274)
+78fa962d6287a88995aba486b34578d0c209b1d6 skipped feat(devices): phone device screen wakes a sleeping device and waits for room (#9275)
+1ad93b92e4bd9035fe827d040c8000886f08a237 skipped docs: stop Context7 from leading with the legacy npm install (#9113)
+e571787fd44794768e0a6f8658fcfe5b5512cdb1 skipped feat(kiro): pass --effort to Kiro workers and check the level (#9345)
+06c232fb24cf85675626d998e05176159b21b386 skipped feat(cli): ao setup, one command from installed to ready (#8805)
+7664b546ca389761ebd272748ca4178f2a7b06d0 skipped feat(agentauth): offer OpenCode 2 the provider API key picker (#9298)
+224e03490bdd59ffef88fe816456119d8f14ee07 skipped feat(chat): remember each agent's last model and effort in the picker (#9350)
+1da9f40343246fe11969161f4da7f789f544b875 skipped feat(cloud): show a failed Cloud checkout's git detail in the desktop (#9282)
+f624efdd21657058fb900d2c1bac1b835f3d7f41 taken fix(prompts): keep monitors on, forbid promises with no wake, end monitors with the final report (#9334) [порт: формулировка форка в промпте оркестратора, без теста stacked-task]
+df9e2df95ec0cba89aedaa09739f8ff553a34b21 skipped feat(desktop): show Cloud PRs as Merge, Merge on GitHub, or waiting for a maintainer (#8749)
+c4bd0bcec626ed3f172800c98f6c9636316baac0 skipped feat(cloud): every kind of file comment, branch and PR review, and openable chips in Cloud sessions (#8524)
+4e818889b0f461e1e8cdbd649b8442a9bc4b8e0e skipped fix: recognize Copilot CLI's JSONC config logins in auth readiness (#8279)
+f9b9405fa18607ec00b2dfe4b981ce7a81c3b7bf skipped feat(automations): start an automation when an outside service calls its address (#9169)
+9bee1fd579d9de6077154d52ea83cb2b44c21b3e skipped fix(mobile): let the PR list scroll on Android and hide its scroll bar (#9283)
+89ca915bcf469788b4a8f750304faa8cdeee336d skipped fix(mobile): list the chat turn route words for telemetry (#9277)
+bda34c02f6f9ef7cbee458edc326f798a7378b54 skipped fix(mobile): tick the model the chat runs, the one its capsule names (#9344)
+98045a16ddc73b803c1a4b5988b0b80bfb1f5632 skipped fix(mobile): stop long Android replies from cutting off their last lines (#9343)
+34167ca4c88ae500313cc961b1b6082049d5d85f skipped fix(mobile): run cloud chat turns at the session's effort (#9363)
+59e7b5a5b1f94d3b98b0a150c965ddefedb0cdfa skipped fix(mobile): open the page of a machine that has no id yet (#9265)
+6874f49541c919c14a60af4a713fce8bd984a044 skipped fix(mobile): find a paired Mac again after its LAN address changes (#9252) — mobile — владелец не пользуется
+7843ec7c0463f6495ffc2b9411f6c57679c3a17a skipped fix(mobile): send the effort New task shows on Cloud (#9362) — mobile — владелец не пользуется
+0a75f6f7e01abe1bbde41759828d516bf78f7a6e skipped fix(mobile): find a machine within 2 s after a short outage (#9280) — mobile — владелец не пользуется
+e2788304c8115ab288f12cf4f56348c3bbd53e81 skipped fix(mobile): list a login once in the account pickers (#9257) — mobile — владелец не пользуется
+2f3c9a0a9dc740350f998f25eaa461b3819cb810 skipped fix(mobile): report a repeatedly failing request once, with its status and route kind (#9320) — mobile — владелец не пользуется
+f595b95ee4e147794aa364e89743d02a8b5297aa skipped fix(mobile): make conductor and restore succeed where the daemon can (#9271) — mobile — владелец не пользуется
+8bc165e05882182c00959ed9d5efe03196cfb69f skipped fix(mobile): keep a running merge visible after leaving the PR page (#9272) — mobile — владелец не пользуется
+06c43a4763036fa408d6c483cad7f6ec935635e2 skipped fix(mobile): show an in-app page for unknown routes instead of expo-router's (#9250) — mobile — владелец не пользуется
+c1f09ec64a572f0f54882b36472388e0de5939bd skipped fix(mobile): open long chats at the latest turn on iOS (#9258) — mobile — владелец не пользуется
+65e1adfabaab0704be64f069681e45367374c2ea skipped fix(mobile): give the host liveness and machine-name errors AoError codes (#9390) — mobile — владелец не пользуется
+f8473580b03219a70b2abf03827ed9d478074c5b skipped fix(mobile): drop the duplicate AoError import in hosts.ts (#9402) — mobile — владелец не пользуется
+d1bf3f07f678e29a570f7ada7c77900fbf494355 skipped fix(mobile): one connection model per machine, so offline machines stop spinning and sends wait (#9369) — mobile — владелец не пользуется
+1254825a40c69b12af28abcc4c8ea21395d1d4d9 skipped fix(mobile): make coding-agent sign-in work on Android when the app was in the background (#9388) — mobile — владелец не пользуется
+09a1bbb817965797c7181f89c13ea5253795d2cf skipped fix(mobile): keep an Android chat still while rows above the screen resize (#9342) — mobile — владелец не пользуется
+2f0b6037448ca03b257fcaaaef7edfd8552b1a96 skipped fix(mobile): bound every request and show an expired account instead of signing out (#9368) — mobile — владелец не пользуется
+0e29a5b88e081d743c86bfd23040a95cec7cbf67 skipped fix(mobile): finish an Android sign-in from its callback (native change: store build only) (#9496) — mobile — владелец не пользуется
+cd98e08a149b003d570ece019465ce4eba2b829e skipped fix(mobile): reconnect after a return in one round trip, and send ahead of the chat's background requests (#9501) — mobile — владелец не пользуется
+a15e967b6555837afde4c6c9492704cfb96c40d6 skipped fix(mobile): drop a dead Cloud connection on Android instead of failing until restart (native change: store build only) (#9521) — mobile — владелец не пользуется
+069275f84c46b7f701edb2dddfd968a2dca1381d skipped fix(mobile): build again after the fmt import was dropped (#9832) — mobile — владелец не пользуется
+dd6a43b8b51971c160b6986df26c25062831c74c skipped fix(mobile): don't show onboarding to a signed-in account without a machine (#9634) — mobile — владелец не пользуется
+b9fda42c67f3043b6fa044c56d974d997c737220 skipped fix(mobile): resume starting Cloud sessions on open and shimmer the composer, as the desktop does (#9589) — mobile — владелец не пользуется
+2a8a30c02830577993866c6ccc7b3dc055fd60c9 skipped fix(devices): tell an emulator restarted outside AO by its process (#9545) — devices — feat не брался
+9d702632b754fc5703859f953a97dd270fd32840 skipped fix(chat): place a held message released by a switch after the Switched row (#9813) — UI-поверхность, форк идёт в отказ от UI
+9bcbd69e5ffddfdb53babccd48d289731375a4d7 skipped perf(mobile): pace live chat reads by what showing one costs (#9299)
+55c1d9a03001cfe5821a812806ade88057498e1a skipped feat(mobile): draw a PR's review comments and failing CI as one line in chat (#9347)
+76108e14831f4f76fc9b7e90542075232e497907 skipped feat(mobile): let the Pinned section on the Workers board fold (#9336)
+50a67f3a6b614008f7673bca73615d5c68e8643f skipped feat(mobile): count JS long tasks and send the phone's RAM class (#9314)
+750b42fa9ecd4b41c3907dd978889ac255f243df skipped fix(computeruse): start Cua Driver's daemon once when calls arrive together (#8741)
+e770affca87021c5d72cb897ac0d2164d0a5241d skipped feat(browser): project setting to always open sessions in a temporary browser (#8473)
+f11aaf8125b6ea4759e2cab87655e849603eb9af taken fix(browser): fail a frame's pending CDP commands when it detaches (#9370) [порт: sendToSession только в пути команды, без quiet/wake Runtime (механики в форке нет)]
+d1daf3fda2f6dbea8eb3ab48d07f8e11886a9909 taken fix(browser): upgrade agent-browser from 0.38.1 to 0.45.0 (#9374) [порт: формулировка форка в тесте, без теста beginCommand/endCommand]
+76762a00f7c748d53b5aea13985777bc8a1f4109 skipped feat(cloud): add Project settings > Sandbox for Docker and agent sudo (#8809)
+572ac115359bffec19b951cb5ad89e0a2c0cee80 skipped feat(errid): error ID foundations: registry, generator, libraries and transport (#9346)
+1c3e80c368f5e111898febb8fd59f1546e4c0a17 skipped feat: add find within local artifacts (#8916)
+d5547f60afb6690e4bfe17e5f4572b146fcefa31 skipped refactor(usage): remove the experimental Windows view (#9395)
+39a57764e0184f8472fcbcfc2a6902244bb1eb8e skipped feat(errid): add the shared causes (phase 4) (#9411)
+45eace30459eae7be91bf88fff8ec2e81a3b21a3 taken fix(agy): read Antigravity 1.5's mode hint as an empty composer (#9396)
+afd0d3be1e4efc1c592ae4056c9eb60bdb2a7658 skipped perf(desktop): hide visible windows immediately on confirmed quit (#9445)
+62a0ec4bf3932ccbba949736ad62b6ca5af71dae skipped perf(desktop): unblock startup waterfall before window creation (#9449)
+8bee67e0eee2c1016cb51df29933da054412fc47 skipped perf(desktop): inline pre-paint startup theme with SHA-256 CSP hash (#9446)
+28d26ac20f0fa1d12920136c6a10edb48ff2bb75 skipped feat(chat): collapse session startup into a single morphing line (#9453)
+f4ec357dd76354ae8e64e43e2c9d4ce664f12c21 skipped feat(desktop): persist and restore main window bounds across launches (#9447)
+6b14d3cba56b39e536a583683d587ca86a666a9b taken fix(acp): split unnamed assistant messages and thoughts across tool calls (#9458) [порт: без steering/provider cycles, тесты через durable startTurn]
+b224b752f2ec93bb6568e5568eafc856291a4d15 skipped fix(cursor,copilot): make AO's generated instruction file actually load (#6896)
+67d022124223bb70ce933b9495459cea2644c1dc skipped feat(errid): give session start its error IDs (phase 5) (#9432)
+e3485b7d31ea2b3e0102fdd9091d02b14ca3d473 skipped perf(chat): catch up cached chats via delta on hover/switch and skip fade-in on open (#9459)
+eeb68b0638c5bc9971fc0b03cc6e05bb8ffff950 skipped feat(onboarding): report the install method and a sign-in start's error code (#9477)
+cb3d86c25272c8fc235adcf2cbeffbb6065b3706 skipped feat(usage): add AGY usage limit detection and Limits UI (#9394)
+21a4423805c1deecff277cefb7d94cdd80f04456 taken fix(daemon): rerun a recreated worktree's Setup until it finishes (#9270) [порт: сигнатуры форка; newChatManager на t.TempDir(), dataDirWithBlockedPrompts]
+fca6d4586cdbd9fd5edfc78a5b009843fc829d92 skipped test(import): pin the clock in the Memcode and Codewhale scan tests (#9484)
+9c09ef14c007b691359a4030806d278ec69386f2 skipped test(session_manager): pass t to newChatManager in async error-ID tests (#9486)
+35e74a9e7173aed3fe123b29ae8a70b31c8e4a63 skipped test(authprobe): give immediate diagnostics cases a deadline they can meet (#9422)
+68141deabe035b44c86e11c558387e26b4387462 skipped test(mobilebridge): give the relink test a 2 s wait (#9437)
+550e8678ace8397a7383fa8ec6292e686f8771a6 skipped test(chat): wait for the post-stop send, not only the running state (#9436)
+47e7e7b32041a6f08645ee2ca7dba167fb2339ea skipped feat(settings): calmer Updates page with no layout shift (#9481)
+483c7f1726268c173a2eeb2cb436fcde0e0f4307 skipped feat(bots): add the local bots data model (#9473)
+87a9bd2ad7c1af6b7b01c21fb48d43bbd10f1451 skipped perf(frontend): cut hover/switch style recalc 5-7x, reduce sidebar DOM/hook overhead, and freeze idle background browser tabs (#9492)
+7d036df309bdc0611eabf76180a5a645753cf5d1 skipped feat(chat): add floating restore button row above archived chat composer (#9495)
+ed403eff5378fd84ad61c4c40ea9620ef1c0adfa taken fix(acp): settle a remotely cancelled prompt as interrupted, not failed (#9468) [порт: только классификация и isACPRequestCancelled]
+d19e641cb9c3076d1dc0efdcb517c72d9afd5bd5 taken fix(remote): stop a tunnel session ended by its first frames from crashing the main process (#9383)
+ca808141e31b1047e4eb1ded62e592d59404a6ce skipped refactor(browser): modularize browser-view-host into focused browser-host modules (#9478)
+fd887afc5506c392f545eda78e1d3f9f5162681f skipped feat(chat): show Codex subagents as a team (#8780)
+44abf9e9a3a0cbec42ee6601ac1266b42ac78c3e skipped docs(browser): default browser skill to batch + --delta snapshots (#9487)
+bc7a99a56c9b103674dc7fe89de00d34cd345b17 taken fix(gitdefault): resolve default branch when non-interactive ls-remote fails (#9505) [порт: commandError/gitAuthFailed как в апстриме после errid; без UI-хунков и defaultBranchRemedy]
+9e9727a2500ec733f045bc8c7e3a5a99a3c6b5d8 skipped feat(chat): polish AO review done notifications with Open reviewer button (#9461)
+f1449765533f2b3b69253ea2f511a3ae6a589a44 taken fix: handle quit-time turn cancellation gracefully in ACP, chat shutdown, and UI (#9502) [порт: только ACP-классификация SDK-cancelled; без TerminateAll/InterruptStoppedControllerTurns/UI (механизмов в форке нет)]
+c0948c59e8485b5bc112438a7a4f0bb007d2d05f skipped feat(ui): one dialog frame, one way out, shorter dialog copy (#9507)
+670f4adba153a91d982e2c8e1dc7fb684e667b44 skipped feat(mobile): drag the chat keyboard down from the conversation (#9498)
+5b87673288dd2f11c0e40ae7c6f4f98d0f2b205e skipped fix(accounts): treat each ChatGPT workspace as its own Codex login (#9389) — зависимость от невзятой модели аккаунтов: в форке AgentAccountIdentityCheck без OrgID/OrgName и нет сервиса аккаунтов с дедупом по email (потребителя workspace-полей нет)
+404d74186d0c5af25a2e294e2ea6bd9eef70653b skipped feat(inspector): bring back the PR card's check counts and foot merge button, with comments and approvals beside Checks (#9163)
+9b172976af197ce641a6fdca448ddcd7c1ee6f8a skipped test(devices): prove Shutdown waits for the background reaper (#9511)
+473b27f856a1593b681c2bc2c6856fe07642bad7 skipped feat(session): add floating quick details panel and move chat scroll scrubber left (#9061)
+00c24ca2c584c07cb5bb3c740b7b1f9dc0140218 taken fix(desktop): wake idle Node pool threads every minute on macOS (#9516) [порт: блок в начало app.whenReady форка]
+b3efd2c247b31ed87a961999f3e552d2bb3dda69 skipped feat(files): open session and project memory files in session tabs (#9517)
+65bda8a0e4aa7fa242a7189c216050847c83585b skipped feat(inspector): replace static top tabs with modular tabs and + launcher (#9062)
+22eeafb2c0c9698681c797acc7f87f3fdcb7cf77 skipped feat(telemetry): route, error class and agent tags for top Sentry issues (#9523)
+4b82f7e5b020e7fd5207ea3e9b21302722d61c99 skipped chore(mobile): release 2.5.0 with the SDK 57 patch updates (#9518)
+9f702918b9b32e001c887d39188526837a19a900 taken fix(chat): don't fail ACP prompts while a tool call is still running (#9520) [порт: пауза в guard одноступенчатого ватчдога форка, тесты на хелперах форка]
+52c9bef71bc60281fc8568d0ac0cc7cb152d3486 skipped fix(session): restore a usage-limited session on another model (#9403) — продолжение скипнутой механики: usage-limit resume со сменой аккаунта/модели в форке удалены (прецедент #9053, #9070, #7534, #7991); по сути feat (restore on another model/effort)
+54ebf5fcd40116cce779997accfba84fa3c94c04 skipped fix(session_manager): use internal/errors in the bot files so go lint passes (#9721) — bots-файлы и internal/errors в форке нет (feat bots не брался, error IDs удалены)
+0fdc0183378b455271001314cfb3f07e03df55c2 skipped fix(canvas): record error stacks so go lint passes on main (#9859) — canvas в форке нет (feat не брался)
+9c06ce6a4d9361bee62614e56cb60c31221061d5 skipped fix(cloud): nine AO Cloud bugs from the #9200 audit (1, 3, 4, 6, 8, 9, 11, 17, 18) (#9711) — Cloud control-plane, форк идёт в self-hosted
+86379f59797cc8c77a3b1bab8583fb0e57fcf692 skipped Fix AO Cloud desktop UI bugs from the RCA audit (supersedes #9365) (#9707) — Cloud + UI десктопа, форк идёт в отказ от UI
+f53e02b90fe0b4c0e82eafb00c695ee3795fc906 skipped fix(chat): recover a phone message whose connection dropped mid-send (#9700) — мобильный chat (packages/mobile), владелец не пользуется
+2041759da7468c96a8320c97c64e113f6e89b885 skipped fix(mobile): open sessions already at the bottom, without sliding (#9753) — mobile — владелец не пользуется
+a8f2ea7b4509b1dc205c6e9426d3e51c330d3ab0 skipped perf(sqlite): add 24 indexes and fix predicates for usage, PR, review, search and project FKs (#9526)
+a6341dc9887e1514f19912fb795bd1d7abbdfc46 skipped feat(diffs): calmer sidebar diff with review progress and PR comments on their lines (#9289)
+e42eac440fd2924c66354f39f294aa54bb74fd53 skipped perf(chat): stop composer and timeline re-renders during streaming (#9522)
+8d63511cc7999ed606951679b1da52d6eed79805 skipped feat(chat): show OpenCode subagents (#8782)
+615e34fe51166b4a54b3efd5ab77af0b3d31a24a taken fix(storage): refuse to open a database migrated by a newer AO (#6807) [порт: отказ перед migrate в OpenWithSchemaPolicy, тест на sqlitetest, без баннера UI]
+cfef79c29c80e2ad408b0824715fbb2af88b92dc skipped refactor(browser): gate agent-tab streaming on panel and phone visibility (#8949)
+4a91410593f95f5cadb378d7e1a58ecfc9c5456f skipped feat(theme): lighter, slightly warm Orchestrate palette (#9540)
+1edeeffb1e4416dce706aa07aab528351322fb00 skipped feat(approvals): browser approvals on the phone, with push (local + Cloud card) (#8943)
+1ac61ebce0b8f0003e19284a212bc584538a4201 skipped feat(shortcuts): searchable Cmd+/ list in the Cmd+K style, keys in more tooltips (#9548)
+b6f8e5ae267bf3e278711fd8406bdb51b46127c0 skipped Share artifact comment popover styles and controls (#9554)
+e1ca5ff669f32ab58c165fa668314b6b2369f6b3 skipped docs(cloud): project "Auto review PRs" reaches existing Cloud workers (#9367)
+210b049deb176f66f8a956587979071f01c1bdbf skipped feat(session): open PRs in the right sidebar with the modular sidebar on (#9564)
+0cd792d819d5e41002b8700df6e9f065fc4f6908 skipped feat(accounts): switch Antigravity (agy) sessions between Google accounts (#9126)
+8b580e1368eceff05f2eb7930f8e68231844c754 skipped feat(automations): use the local model picker for cloud automations (#9576)
+60294cf1b9fe41ff2f44c1b157be644e21b983a6 skipped feat(cli): add --model and --effort to ao automation create and update (#9566)
+f2b8bdd13e45fc3547bb429918300050158d157f taken fix(cli): show paused automation status instead of next run (#9592) [порт: automationWhen без ветки call (hook-триггеров в форке нет), тест без кейса called]
+01729d9e1668f38e1e04d893004a36a9b6d7cd9c skipped fix: Files Changed dead links outside the workspace, and +0 counts for new files (#8227) — фикс карточки Files Changed в chat UI (ссылки, «Outside workspace», подсчёт строк); backend-часть (outsideWorkspace, turn_diff_paths, fspath) без этого UI потребителя не имеет, service/chat/history.go форка расходится на ~690 строк
+9bb120652f46b9f826bda6f682383d6e1e9311d0 skipped feat(inspector): Computer use tab with latest screenshot and step timeline (#8513)
+88613b3910d8c3db6ac002335d8d12ca2bdb7a14 skipped feat(artifacts): list recently opened shared artifacts under All (#9500)
+2e5564b420330042a617c4f47d4703e6f60cbc5d skipped feat(computer-use): run computer use on another of your computers (#8810)
+ad550f9fe2eb8577601ed48aed42d880e9b1cf25 skipped feat(chat): one box for every block of code or output, and one size scale for step rows (#9097)
+e5bbf5848939ab59df73ebb17f9cece49b6289d6 skipped feat(sentry): send unsampled nightly errors through dedicated keys (#9630)
+215ceee3497dd659f708c953ce3a46d1b29f1556 skipped revert: remove error IDs (#9620)
+1fcd196fd9109d363118341479a39830fce2749f skipped feat(ui): turn Interface v2 on by default in Developer mode (#9643)
+88996fc825899bdea897112ef72441bc04127f2d skipped feat(browser): dictate comments in the annotation composer (#8220)
+f0e8ae31f38421a87416581bb7e4ed12b7137377 skipped perf(chat): stop a send from restyling and re-paging the whole chat (#9638)
+c76b5e03422cb9bd0d8607cbce85f9f66f636bac skipped feat(inspector): tab shortcuts on the right sidebar, closable Summary (#9652)
+c0911393c9b8b8266a01548b7435f45b5979c296 skipped feat(chat): switch agents with Left/Right arrows while on the model list (#9650)
+0096f59e474825f2a9a8de073afb7b6e0aebc9cd taken fix(agy): prevent task title and branch naming timeouts (#9657) [порт: guard в sessionPreamble + таймаут 1 мин; без OptionalDirectories (нет в форке)]
+6bd4cfa2235daafb86af52120ae96121358061f5 skipped feat(pr): titles and compact check counts in Quick Details PR rows (#9654)
+16680e5d8f116419c3dae82d0bebafba616fa9a8 skipped feat(ui): closing the last sidebar tab leaves the New tab page (#9661)
+20e0dbc615b82148346e1916d22aef9f07f6d7e7 skipped feat(approvals): session setting on Allow once, and per-site rule for unreadable actions (#9639)
+2ecdaf2fc2ebb2f5c3667c00edae1386ae102b8c skipped feat(cli): agent tokens, grants and an action catalog for agent callers (#8921)
+fadbb76140074dbacbb686d76304a7c9971eb50d skipped feat(settings): show the ao command to every user and install it on first launch (#9023)
+ab8f007f6cba54b2315dbebf9685ea1a7e82c742 skipped feat(cli)!: ao login, ao hosts, ao remote and --host (#9384)
+75fc404e74d292aac84fbe586224b6e8b500c1dc skipped feat(cli): print the agent, model and effort ao task start picked (#9537)
+b5dc3920babdf92395020800c9a314772169d90d skipped feat(mcp): connectors for every agent, and tools for agents to run and read other sessions (#8918)
+084b1671afcb19410a264562975cd24acb9d2c3d skipped feat(desktop): open sessions from OS-wide ao:// deep links (#8035)
+11addb5732e8524f8a7e48fba4a5ca3cda154cac skipped feat(frontend): move Interface v2 to Appearance and enable by default (#9680)
+1263ea4c7fe7ee899c4eb837307c57582f94fa8f skipped feat(bots): bot sessions, reports and Invoke on their own path (#9474)
+b681e3534715d7f465bf2119fa602bd24865c391 skipped feat(frontend): add editorial chrome icon set and improve sidebar contrast (#9687)
+9891acd4372757025e477450607af88adcf5ecbe skipped fix(session_manager): keep the agent's failure cause when a start error is redacted (#9627) — фикс читает FailureCause для spawn-телеметрии (agentStartCause); в форке нет ни интерфейса FailureCause, ни agentStartCause, RedactError в форке проще (errors.New)
+9fc73884d17a0370912ed8e6c6d749cd6a84773b taken fix(reviewer): run AGY reviews in auto mode and hide the reviewer approval (#9493) [порт: только адаптер AGY (--mode auto, мин. версия 1.3.5/1.4.4); без UI-хунка]
+34ea6027eadf0e29157f2216c42f54f6a8422cf0 skipped fix(models): stop retrying model lists that need setup, and re-check when a picker opens (#8715) — ErrAgentModelConfigurationMissing возвращали config-file каталоги агентов (crush/hermes), выпиленных в форке; в modelcatalog/config.go остался только readModelConfig, ошибку некому вернуть, логика повторов в service.go была бы мёртвой
+c1eeb216407f2a52c0350fa4301ffdb3df1fb6b8 skipped feat(chat): step rows show the command itself, and every row has a mark (#9102)
+94437220ea1ac27a4d9163da99ee8d00a4d8b624 skipped fix(review): retain underlying turn failure details on unsubmitted chat reviews (#9206) — Chat-ревью в форке выпилено (lifecycle/review_done.go и review_done_test.go удалены); пик переписывает sqlite queries/gen/store под этот путь, портировать не на чем
+1a1b5a9c7582ed45d5f0762a54d6743aecffb1cd skipped feat(ui): two-line Quick Details PR rows with reviewers' avatars; drop the agent/model row (#9694)
+939b3dcc6154781f73d7a365022163e7e7f9fc69 taken fix(cli): show Paused when creating a disabled automation (#9617) [порт: через automationWhen, без ветки hook-триггера]
+c6d1665f0fb063bb2ca5b9f0a5c92e6ac1156d45 skipped feat(frontend): add editorial tool-call icons and match sidebar footer contrast (#9729)
+99ce189dbd4895d68e908aab5007c5b998345827 skipped feat(telemetry): add first_app_version to desktop and daemon events (#9647)
+79fe5b40e36763cf18caeba3c9e578d907352f84 taken fix(scm): re-read PRs past unchanged guards once a sync cursor exists (#9618) [порт: leftToTerminalReconciliation в backstop и reconciliation, без ветки merge-queue]
+ba272c65969cc994809583bb86d60eaa24401022 skipped fix(scm): report an all-skipped GitHub CI head as passing, keep its checks listed (#9616) — переписывает апстримную ciSummaryFromGraphQL, которой в форке нет: форк-механика (ciStateFromContextNodes/latest-run, issue #319) уже читает all-skipped набор как passing
+7c02d8abc504548e9548b49a6c9418b88b1e26d7 skipped feat(ui): remove Open-in button from session topbar (#9737)
+1c4ccfa945a97ab9f117c9767a1aaf87e5e46713 taken fix(frontend): stop dev:web and e2e proxying to the production daemon (#9695) [порт: без sentry/teams-flag; прокси только при AO_DEV_API_TARGET]
+a296f51aee338a53589843299c034f24d2e4073d taken fix(cli): bound Claude Code hook runs under Claude's 30 s hook timeout (#9693) [порт: без hookReadsStdin (Aider нет), добавлен импорт claudecode]
+f5784bdf4bae42e12bddbd20dbf083d027a42ded skipped feat: remove Cues feature (#9741)
+9b9c82cb1d656cc61f73d62cff36210b2d08cdd3 taken fix(automations): allow automation prompts up to 100 KiB, like a session start (#9668) [порт: daemon 100 KiB + миграция CHECK + ledger; из UI только снят maxlength=4096, Cloud-часть/i18n/docs нет; тест миграции на хелперах форка, migrationVersion по имени]
+a25b7300f5dd7897729929e21eaf447e92511244 skipped feat(send): store who sent an outside message and show it on the row (#9667)
+fb747f8d3fa936ef62ff845849371dde1938c52d skipped feat(cli): --dry-run says whether a command is allowed, without running it (#9669)
+44184386ae020f9dbfef9aaf58fd9340a6b75a50 skipped feat(intake): optional label filter for issue intake (#9731)
+01428eef4a82c9e9d4e8a3c35b53159c961693fd skipped feat(automations): let each run start fresh or continue the last run (#9704)
+53d25ac2ce83fd8220dc6e38e6670c139cc43eb2 skipped feat(access): let an operate token add a project and create or edit automations (#9685)
+bb437895ea92fa1cfa0880dd4f08d64833ea8276 skipped feat(cli): print JSON results from the commands agents use to act (#9752)
+e1cef4ab0ea8607460d2e6c96dcfee0e0e566990 skipped feat(cli): public ao mcp and ao skills install for agents started outside the app (#9735)
+e44b7550d7ce1edaffce34faa15cbc2768d78e87 skipped feat(inspector): show the PR's own commit count on its card and tab (#9633)
+09998226d3a8da59ea995827ca9493981b723078 skipped feat(chat): show sent annotations as quotes, and the whole excerpt when expanded (#9590)
+fed4a310a27f889e51925b6d9e585f52d03236e9 skipped refactor(mcp): serve ao-mcp with the official MCP Go SDK (#8983)
+1143895521e97eec726af078832c8a8cd5dc58a0 skipped perf(daemon): log routine reads at trace level (#8726)
+a20e306e2792e388e5d2a941f8305ff4cf80ad8f skipped refactor(mobile): put the live browser pane behind a BrowserTransport seam (#8939)
+963625ace03b256540bdd67f6bd7cf3f93bf7149 skipped fix(systeminstall): read Goose's latest version from its stable release (#9791) — харнесс Goose в форке выпилен (TargetGoose нет), фиксу не на чем работать
+ebb43090187dea7e83e32da848790304fb4f31e6 skipped feat(mobile): show a Cloud session's agent browser on the phone (#8940)
+92382256a8d519d8f9c8c84e92037be3dc000e72 taken fix(cli): resolve a relative ao project add --path from the caller's directory (#9784) [порт: без --host (флага в cli форка нет), путь всегда разрешается от cwd вызывающего; тест --host не переносился]
+400824f9d43957136bde3c2b57024d8f30538652 taken fix(git): read commit subjects and authors as UTF-8 whatever i18n.logOutputEncoding says (#9783) [порт: в session свой gitCommitLogChanges без revArgs, --encoding=UTF-8 добавлен в его вызов git log]
+48c8698cf5dd839ca670bfcbe02b0f1a9e5aa5b3 taken fix(daemon): reconcile automations off the boot path (#9796) [порт: сигнатура startAutomations и конфиг наблюдателя форка сохранены, без sentryobs]
+1f922d985a14ae1dbbe1db3969f10bae32eb1b66 taken fix: CodeRabbit findings from the stable RC hotfix (#9510) (#9533) [порт: частичный — seal unnamed ACP + flake useBrowserView; остальное (probe cleanup, lateSignal lifecycle, wake CDP, checks-due shell, mobile) в форке отсутствует]
+8d3d987c35426bc07bdfde7fdc7a761b53fb59da skipped feat(bots): REPOS.md lists a bot's repos; drop objective, rules and --repo (#9678)
+3c287076a96309661f4a00ebb2dedd2e9688aed4 skipped feat(reviews): match the Cloud reviewer picker to the local one (#9083)
+ac11a4741629b4eccb971c4312d8d4914c7761f6 skipped refactor(errors): record stacks in HTTP, daemon and lifecycle error paths (#9802)
+cff35e388d805b48dd97282b183029d2d3a2e7ad skipped feat(bots): let bot workers switch agents and switch to Terminal UI (#9793)
+a1475b767c7fad5f20c8ee239de0877ad9cc1b81 skipped feat(chat): show Grok subagents as a team (#9328)
+4030c78bba6a02ba24e8afe6e4221981fe6598dc skipped fix(agy): treat an offline token renewal as a failed sign-in check (#9803)
+0cab1e70ecdcce5910f029f2e5cc26ce5be43eb4 skipped fix(browser): check an approved Chrome trusted click's document at dispatch (#9330)
+6a46e5f00ddf1157587bbacbb3eadada89ec782a skipped feat(chat): show DeepSeek Harness subagents as a team (#9232)
+2b286f0292625cb08c3ebee3fa0f0ece17f87a19 skipped feat(telemetry): session state rollups, quit attempts, notification sends/opens, daemon_version (#9734)
+8ed5c4122f0e18e7dba90c54e5e262f1a380cce4 skipped feat(chat): show Antigravity subagents as a team (#8951)
+f2bac9f9e20821d04d6462426f8e754b932923b3 skipped feat(mobile): add Use Tailscale under Mobile → Advanced and Remote hosts (#8993)
+5e7a003ecfb7c784763c0c8908888e3dcdb59770 skipped feat(chat): show Copilot subagents as a team (#9332)
+5edfba284f9333893a7256f8f156c024a87f5964 skipped feat(chat): thread lines from a group to its steps (#9399)
+d1430cec67dfd3186aebb08477db6fbd4e30a371 skipped feat(canvas): agent design canvas in the inspector with comments (#9311)
+cc8ca147c8e32c9c829e66d16b5c9932bd0ef375 skipped feat(bots): PR tracking, CI/review routing, review and worker prompt parity for bot workers (#9799)
+316837d2eec816182eff3f7a2117829283db8785 skipped feat(cloud-contract): add nameFromPrompt to createSession (#9764)
+89fcab1307beb5bb7f140c5706b9d1db2c7e6f5c skipped feat(chat): show Command Code subagents as a team (#9338)
+7f84434fea3ab2c6a39f99c58bca3048588bca5f skipped feat(chat): show Kimi subagents as a team (#9329)
+fae62b51cc3b34363dc9b51a9efec14a17260184 skipped docs: match the desktop app's design system and compile Tailwind (#8025)
+8011a29ed0f430e6003dd8289812c31936438438 skipped feat(mobile): start Cloud tasks with attachments (#9594)
+522c4e7d983ebb7d5fa6a9f03f58e903d4b1ff1a skipped feat(frontend): open project orchestrator on sidebar click by default (#9834)
+e4ba1268cf1362287cd2bd3d6d52083e02381633 skipped feat(chat): show Qwen subagents as a team (#9337)
+c132bf376e5d69a0db762b0c8f22e6dfd470879c skipped feat(mobile): speak in orchestrator terms in an empty orchestrator chat (#9679)
+0106e3b11defee864663692f927f01e4849040af skipped feat(pr): open every PR click in the native PR view, cmd-click in the browser (#9827)
+24d364eab2567dca1072cafa82947d668ea06493 skipped feat(cloud): bring-your-own compute in the desktop (#9708)
+a62bab77207c6438d68998e0d17aa8108b223ad4 skipped feat(mobile): orchestrator strip on the Workers page (#9759)
+494eecf3767b90084f5f2504fbcae4151ff16eca skipped feat(inspector): group the orchestrator's Workers list by who owns the next step (#9710)
+e1b97e17298509a50c0b51740deeab02922a5a00 skipped feat(cloud): leave a project or session shared with you (#9665)
+05e5bee34181db99246a0ea55b04a0ae957a5d8a skipped feat(chat): show OMP subagents as a team (#9339)
+ba3c6dd958dea29bcd7f9e55730c9d112ca5f20d skipped fix(mobile): unlock the agent picker when a failed turn holds the queue (#9814)
+29a41a6665de9e09ce8174d2f9614abb24ee36d1 skipped fix(mobile): keep the keyboard up when the Android attach menu opens (#9703)
+7e5bd62b65c44b02cab5f3fc45c4cee505764076 skipped docs(cli): guide for driving Orchestrator from a script or agent (#9770)
+42887ac930dc31b3935c971077cefae9a6f46902 skipped feat(mcp): typed results with output schemas on catalog tools (#9821)
+a1a379862c4ef9537b322944ced7151c53050963 skipped fix(integrations): repair Orchestrator Bot update and keep remote-host pairing commands (#9830)
+08d71de2b7beb877eb86c5865437bac6bd214a50 skipped fix(cli): let ao login sign in when Orchestrator is not running (#9785)
+d99f0acf62e24cd12b0bca0941928afa045a04d3 skipped fix(cli): refuse --host when AO_TOKEN is set (#9846) — в cli форка нет ни флага --host, ни AO_TOKEN, фиксу не на чем работать
+608c1777aa9d3eba39d33cf4d5f88eb5abf015e6 skipped feat(devices): let a session hold an iOS and an Android device (#9608)
+197c90a53c9771ce986f3bbce52f809d76c98bdf skipped feat(desktop): switch between a session's iOS and Android devices (#9609)
+71cd57ad88a9352cbd566f52f8c931cc87f39851 skipped feat(mobile): switch between a session's iOS and Android devices (#9610)
+16b2001e19d956c245623331faed3cc6c55810f2 skipped feat(mobile): shared Cloud sessions on mobile: lists, live presence, composer lease and share links (#9822)
+ce80b1955eb135c01eea4797c15565acb95082b4 taken fix(cli): correct --host, token, task, login and naming help text (#9836) [порт: частичный — только справка ao spawn --tracker-provider без двойного дефолта; --host/token/login в форке нет, ребрендинг «Agent Orchestrator»/«AO» → «Orchestrator» не переносился]
+1bdc8f97813a1ca574f21ea50eb1c4dee8a20786 skipped Cloud adoption: free first hour and cloud suggestions (#9666)
+f463a6b3d56daf0f0eea55adb06852b486645e5b skipped fix(mobile): jump to the newest message sits on the composer and fades cleanly (#9670)
+001f238b0d25ff8055e1a0f941dedb92d594eed3 skipped feat(cli): run session, task and artifact commands on Orchestrator Cloud with --host cloud (#9818)
+d3ab9c24646bceedf8ea7bc8acef1e6df08c6862 skipped feat(automation): run an automation now from the API and CLI (#9567)
+a2edd189ba667c141bffcd67a2cb83c9cdef88f2 skipped fix(cli): exit 5 when a token refuses ao task start or status (#9837) — в форке нет ни команды ao task, ни operate-токенов (AO_TOKEN), фиксу не на чем работать
+1389eac9a4d7f6ee9f49085bf7e953be0cb9a43a taken fix(chat): label ACP images by their bytes, not their file extension (#9797)
+55784ac5b64d48e68f5a865f8b90020a9a491502 taken fix(harness): open update failure diagnostics on the Account tab (#9765) [порт: сигнатура и кнопки HarnessAccountTab форка, без Cloud-пропсов/installWarning/secondary]
