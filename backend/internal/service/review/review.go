@@ -83,6 +83,9 @@ type Manager interface {
 	ApplyReviewActivitySignal(ctx context.Context, reviewSessionID string, signal ActivitySignal) error
 	Submit(ctx context.Context, workerID domain.SessionID, runID string, verdict domain.ReviewVerdict, body string, findings []domain.ReviewFinding) (domain.ReviewRun, error)
 	SubmitMany(ctx context.Context, workerID domain.SessionID, reviews []SubmittedReview) ([]domain.ReviewRun, error)
+	// RetryPublication recovers a completed run's provider publication from its
+	// saved result without rerunning the review (issue #402).
+	RetryPublication(ctx context.Context, workerID domain.SessionID, runID string) (domain.ReviewRun, error)
 	List(ctx context.Context, workerID domain.SessionID) (reviewcore.SessionReviews, error)
 	// SendMessageToReviewer types a free-form message into the terminal reviewer
 	// pane named by ref (the reviewerHandleId from `ao review ls --json`). It is
@@ -1099,11 +1102,59 @@ func (s *Service) publishSubmitted(ctx context.Context, workerID domain.SessionI
 	s.publishMu.Lock()
 	defer s.publishMu.Unlock()
 	for i := range runs {
-		s.publishOne(ctx, workerID, &runs[i].run)
+		s.publishOne(ctx, workerID, &runs[i].run, false)
 	}
 }
 
-func (s *Service) publishOne(ctx context.Context, workerID domain.SessionID, run *domain.ReviewRun) {
+// RetryPublication is the publish-only recovery path for a completed run
+// (issue #402): the operator asks AO to finish — or reconcile — a publication
+// whose outcome was lost, without launching another reviewer or recomputing
+// the verdict. The run's saved result, reviewed SHA, findings, and publication
+// marker are reused verbatim. The publish mutex serializes retries with each
+// other and with submit-time publication, so concurrent retries of one run
+// cannot duplicate the review; a run already holding a provider review id is
+// returned untouched.
+func (s *Service) RetryPublication(ctx context.Context, workerID domain.SessionID, runID string) (domain.ReviewRun, error) {
+	if s.publisher == nil {
+		return domain.ReviewRun{}, fmt.Errorf("%w: review publication provider is unavailable", ErrInvalid)
+	}
+	s.publishMu.Lock()
+	defer s.publishMu.Unlock()
+	run, ok, err := s.store.GetReviewRun(ctx, runID)
+	if err != nil {
+		return domain.ReviewRun{}, err
+	}
+	if !ok {
+		return domain.ReviewRun{}, fmt.Errorf("%w: review run %q", ErrNotFound, runID)
+	}
+	if run.SessionID != workerID {
+		return domain.ReviewRun{}, fmt.Errorf("%w: review run %q does not belong to worker %q", ErrInvalid, runID, workerID)
+	}
+	if run.Status != domain.ReviewRunComplete || run.Verdict == domain.VerdictNone {
+		return domain.ReviewRun{}, fmt.Errorf("%w: review run %q has no completed verdict to publish", ErrInvalid, runID)
+	}
+	if run.PublishState == domain.ReviewPublishPublished {
+		return run, nil
+	}
+	// Facts AO held when the run finished may be hours stale; refresh the PR
+	// so head validation below compares against the provider's current head.
+	// A failed refresh keeps the stored facts, matching the trigger path.
+	if s.prRefresher != nil {
+		refreshCtx, cancel := context.WithTimeout(ctx, prRefreshTimeout)
+		if err := s.prRefresher.RefreshPR(refreshCtx, workerID, run.PRURL); err != nil {
+			slog.Default().WarnContext(ctx, "review publication retry: refresh PR failed; using stored facts", "session", workerID, "run", runID, "err", err)
+		}
+		cancel()
+	}
+	s.publishOne(ctx, workerID, &run, true)
+	published, _, err := s.store.GetReviewRun(ctx, runID)
+	if err != nil {
+		return run, nil
+	}
+	return published, nil
+}
+
+func (s *Service) publishOne(ctx context.Context, workerID domain.SessionID, run *domain.ReviewRun, explicit bool) {
 	// The publish mutex serializes attempts, but the caller's run copy was
 	// fetched before the lock: a concurrent identical submission may have
 	// published and persisted the new state meanwhile. Re-read it so the
@@ -1154,10 +1205,24 @@ func (s *Service) publishOne(ctx context.Context, workerID domain.SessionID, run
 			// review, so completing the publication now cannot duplicate one.
 			break
 		}
+		if explicit && run.PublishState == domain.ReviewPublishUncertain && lookupErr == nil {
+			// Issue #402: an operator's explicit retry after a definitive
+			// not-found lookup is the publish-only recovery the run was left
+			// for — the provider provably holds no such review, so publishing
+			// the saved result now cannot duplicate one. The automatic path
+			// below keeps an unconfirmed uncertain outcome as-is instead.
+			break
+		}
 		if run.PublishState == domain.ReviewPublishPublishing {
 			// No proof either way; keep reporting the interruption instead of
 			// reposting on a guess.
 			s.recordPublishState(ctx, run, domain.ReviewPublishUncertain, "", "", "publication interrupted by a daemon restart; outcome unknown")
+		}
+		if run.PublishState == domain.ReviewPublishUncertain && lookupErr != nil {
+			// Issue #402: an inconclusive reconciliation keeps the run
+			// uncertain, but the operator is owed the reason and the next step
+			// instead of a silent return.
+			s.recordPublishState(ctx, run, domain.ReviewPublishUncertain, "", "", fmt.Sprintf("publication check failed: %v; retry the publication — it reconciles against the provider before posting", lookupErr))
 		}
 		// An unconfirmed uncertain outcome stays reported: recovery only ever
 		// upgrades to published on proof, never reposts blindly.
@@ -1170,6 +1235,14 @@ func (s *Service) publishOne(ctx context.Context, workerID domain.SessionID, run
 	}
 	if pr.Closed || pr.Merged {
 		s.recordPublishState(ctx, run, domain.ReviewPublishFailed, "", "", "pull request is not open")
+		return
+	}
+	// Issue #402: publication is pinned to the exact commit the pass reviewed.
+	// A newer PR head means the verdict is about code that is no longer on the
+	// PR, so publishing it there would look like an approval of the wrong
+	// change; the run is failed with the reason instead.
+	if pr.HeadSHA != "" && pr.HeadSHA != run.TargetSHA {
+		s.recordPublishState(ctx, run, domain.ReviewPublishFailed, "", "", fmt.Sprintf("pull request head %.12s has moved past the reviewed commit %.12s; rerun the review instead of publishing a stale verdict", pr.HeadSHA, run.TargetSHA))
 		return
 	}
 	ref, err := reviewRequestRef(pr)

@@ -175,6 +175,7 @@ func newReviewCommand(ctx *commandContext) *cobra.Command {
 	}
 	cmd.AddCommand(newReviewListCommand(ctx))
 	cmd.AddCommand(newReviewSubmitCommand(ctx))
+	cmd.AddCommand(newReviewPublishCommand(ctx))
 	cmd.AddCommand(newReviewCancelCommand(ctx))
 	cmd.AddCommand(newReviewTriggerCommand(ctx))
 	cmd.AddCommand(newReviewPRCommand(ctx))
@@ -487,6 +488,81 @@ func newReviewListCommand(ctx *commandContext) *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&opts.json, "json", false, "Output reviews as JSON")
+	return cmd
+}
+
+// publishReviewRequest mirrors controllers.PublishReviewInput.
+type publishReviewRequest struct {
+	RunID string `json:"runId"`
+}
+
+// newReviewPublishCommand is the publish-only recovery of issue #402: it
+// finishes a completed run's provider publication from the saved result —
+// reconciling a lost-response POST against GitHub first, and posting the saved
+// review only when the provider provably holds none. It never launches another
+// reviewer or recomputes the verdict.
+func newReviewPublishCommand(ctx *commandContext) *cobra.Command {
+	var opts reviewSubmitOptions
+	cmd := &cobra.Command{
+		Use:   "publish [worker-session-id]",
+		Short: "Publish a completed review run's saved result to the provider without rerunning it",
+		Args:  atMostOneArg,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			session := strings.TrimSpace(opts.session)
+			if len(args) == 1 {
+				session = strings.TrimSpace(args[0])
+			}
+			if session == "" {
+				return usageError{errors.New("usage: worker session id is required (positional or --session)")}
+			}
+			runID := strings.TrimSpace(opts.runID)
+			if runID == "" {
+				return usageError{errors.New("usage: --run is required")}
+			}
+			path := "sessions/" + url.PathEscape(session) + "/reviews/publish"
+			var res reviewRunResponse
+			if err := ctx.postJSON(cmd.Context(), path, publishReviewRequest{RunID: runID}, &res); err != nil {
+				return err
+			}
+			run := res.Review
+			if strings.TrimSpace(run.ID) == "" {
+				return fmt.Errorf("daemon returned empty review result for %s", session)
+			}
+			out := cmd.OutOrStdout()
+			state := strings.TrimSpace(run.PublishState)
+			if state == "" {
+				state = "unknown"
+			}
+			var details []string
+			if id := strings.TrimSpace(run.GithubReviewID); id != "" {
+				details = append(details, "review "+id)
+			}
+			if gs := strings.TrimSpace(run.GithubReviewState); gs != "" {
+				details = append(details, "state "+gs)
+			}
+			if errText := strings.TrimSpace(run.PublishError); errText != "" {
+				details = append(details, errText)
+			}
+			summary := "publication " + state
+			if len(details) > 0 {
+				summary += " (" + strings.Join(details, "; ") + ")"
+			}
+			if _, err := fmt.Fprintf(out, "%s\n", summary); err != nil {
+				return err
+			}
+			// An uncertain outcome is a reported result, not a silent success:
+			// tell the operator what to do next.
+			if state == string(domain.ReviewPublishUncertain) {
+				return errors.New("publication outcome is uncertain; run `ao review publish` again — it reconciles against the provider before posting")
+			}
+			return nil
+		},
+	}
+	cmd.Flags().SetNormalizeFunc(func(_ *pflag.FlagSet, name string) pflag.NormalizedName {
+		return pflag.NormalizedName(strings.ReplaceAll(name, "_", "-"))
+	})
+	cmd.Flags().StringVar(&opts.session, "session", "", "Worker session id (or pass it as the positional argument)")
+	cmd.Flags().StringVar(&opts.runID, "run", "", "Review run id (required)")
 	return cmd
 }
 

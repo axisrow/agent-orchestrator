@@ -1772,7 +1772,7 @@ func TestPublishOneMissingRunRowRecordsUncertain(t *testing.T) {
 	svc := publicationTestService(t, st, pub)
 
 	run := domain.ReviewRun{ID: "run-1", SessionID: "worker-1", PRURL: "https://github.com/acme/app/pull/9", TargetSHA: "sha1", PublishState: domain.ReviewPublishPending}
-	svc.publishOne(context.Background(), "worker-1", &run)
+	svc.publishOne(context.Background(), "worker-1", &run, false)
 
 	if pub.calls != 0 {
 		t.Fatalf("publisher calls = %d, want 0 when the run row is missing", pub.calls)

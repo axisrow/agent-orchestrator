@@ -452,6 +452,62 @@ func TestReviewSubmitTooManyArgsIsUsageError(t *testing.T) {
 	}
 }
 
+// The publish-only recovery command posts the run id and reports the recorded
+// publication (issue #402).
+func TestReviewPublishPostsRunIDAndReportsPublication(t *testing.T) {
+	cfg := setReviewEnv(t)
+	srv, capture := reviewServer(t, http.StatusOK, `{"review":{"id":"run-1","verdict":"approved","publishState":"published","githubReviewId":"9001","githubReviewState":"COMMENTED"}}`)
+	writeRunFileFor(t, cfg, srv)
+
+	out, errOut, err := executeCLI(t, aliveDeps(), "review", "publish", "mer-1", "--run", "run-1")
+	if err != nil {
+		t.Fatalf("unexpected error: %v\nstderr=%s", err, errOut)
+	}
+	if capture.method != http.MethodPost || capture.path != "/api/v1/sessions/mer-1/reviews/publish" {
+		t.Fatalf("request = %s %s", capture.method, capture.path)
+	}
+	var req publishReviewRequest
+	if err := json.Unmarshal([]byte(capture.body), &req); err != nil {
+		t.Fatalf("decode body: %v", err)
+	}
+	if req.RunID != "run-1" {
+		t.Fatalf("request = %+v", req)
+	}
+	if !strings.Contains(out, "published") || !strings.Contains(out, "9001") || !strings.Contains(out, "COMMENTED") {
+		t.Fatalf("output = %q, want the publication state, review id, and its state", out)
+	}
+}
+
+// An uncertain outcome is reported as a failure with the next step, never as a
+// silent success.
+func TestReviewPublishUncertainOutcomeFailsWithNextStep(t *testing.T) {
+	cfg := setReviewEnv(t)
+	srv, _ := reviewServer(t, http.StatusOK, `{"review":{"id":"run-1","verdict":"approved","publishState":"uncertain","publishError":"publication check failed: bad gateway"}}`)
+	writeRunFileFor(t, cfg, srv)
+
+	out, _, err := executeCLI(t, aliveDeps(), "review", "publish", "mer-1", "--run", "run-1")
+	if err == nil {
+		t.Fatalf("error = nil, want the uncertain outcome surfaced (output %q)", out)
+	}
+	if !strings.Contains(out, "uncertain") || !strings.Contains(err.Error(), "reconciles") {
+		t.Fatalf("output = %q err = %v, want the state and the reconcile next step", out, err)
+	}
+}
+
+func TestReviewPublishRequiresRun(t *testing.T) {
+	cfg := setReviewEnv(t)
+	srv, capture := reviewServer(t, http.StatusOK, `{"review":{"id":"run-1"}}`)
+	writeRunFileFor(t, cfg, srv)
+
+	_, _, err := executeCLI(t, aliveDeps(), "review", "publish", "mer-1")
+	if got := ExitCode(err); got != 2 {
+		t.Fatalf("exit code = %d, want 2 (usage); err=%v", got, err)
+	}
+	if capture.path == "/api/v1/sessions/mer-1/reviews/publish" {
+		t.Fatalf("request made without --run: %s %s", capture.method, capture.path)
+	}
+}
+
 func TestReviewSubmitMissingVerdictIsUsageError(t *testing.T) {
 	setReviewEnv(t)
 	_, _, err := executeCLI(t, aliveDeps(), "review", "submit", "mer-1", "--run", "run-1")

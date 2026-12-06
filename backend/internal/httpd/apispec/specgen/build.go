@@ -2347,6 +2347,19 @@ func reviewOperations() []operation {
 				{http.StatusNotImplemented, envelope.APIError{}},
 			},
 		},
+		{
+			method: http.MethodPost, path: "/api/v1/sessions/{sessionId}/reviews/publish", id: "publishReview", tag: "reviews",
+			summary:    "Publish a completed review run's saved result to the provider without rerunning the review",
+			pathParams: []any{controllers.SessionIDParam{}},
+			reqBody:    controllers.PublishReviewInput{},
+			resps: []respUnit{
+				{http.StatusOK, controllers.ReviewRunResponse{}},
+				{http.StatusBadRequest, envelope.APIError{}},
+				{http.StatusUnprocessableEntity, envelope.APIError{}},
+				{http.StatusNotFound, envelope.APIError{}},
+				{http.StatusNotImplemented, envelope.APIError{}},
+			},
+		},
 	}
 }
 
