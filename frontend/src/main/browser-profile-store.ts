@@ -373,15 +373,17 @@ export class BrowserProfileStore {
 			if (!current.profiles.some((profile) => profile.id === profileId)) {
 				throw new BrowserProfileStoreError("BROWSER_PROFILE_NOT_FOUND", "Browser profile was not found.");
 			}
-			const bindings = Object.fromEntries(
-				Object.entries(current.bindings).filter(([, binding]) => binding.profileId !== profileId),
-			);
+			for (const binding of Object.values(current.bindings)) {
+				if (binding.profileId === profileId) {
+					binding.profileId = null;
+					binding.updatedAt = this.now().toISOString();
+				}
+			}
 			const profiles = current.profiles.filter((profile) => profile.id !== profileId);
 			return {
 				registry: {
 					...current,
 					profiles,
-					bindings,
 					// Deleting the default promotes the oldest remaining profile.
 					defaultProfileId: current.defaultProfileId === profileId ? (profiles[0]?.id ?? null) : current.defaultProfileId,
 				},
