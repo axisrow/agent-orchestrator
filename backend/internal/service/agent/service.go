@@ -79,8 +79,8 @@ type Service struct {
 	cache              ports.AgentModelCatalogCache
 	discoverer         ports.AgentModelDiscoverer
 	modelDiscoveryDir  string
-	sessions        SessionUsageLookup
-	providerEntries func(ctx context.Context) []agentcreds.GatewayEntry
+	sessions           SessionUsageLookup
+	providerEntries    func(ctx context.Context) []agentcreds.GatewayEntry
 	// projects resolves the launch context for project- and role-scoped model
 	// catalogs (the fork's provider pins). Nil means no project scoping.
 	projects        ProjectLookup
