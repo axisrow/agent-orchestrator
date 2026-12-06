@@ -19,15 +19,17 @@ const ACTION_CLASS = "h-8 min-w-20 px-3 focus-visible:ring-2 focus-visible:ring-
 
 /** Install, update and login each own one row. While a job or login runs,
 	* the row that started it shows progress instead. */
-export function HarnessAccountTab({ details, hostId, authWorkflowActive, copied, diagnosticsExpanded, onToggleDiagnostics, onCopyDiagnostics, onInstall, onSelectMethod, onCopyCommand, onUpdate, onLogin, onLogout, onVerify, onCloseAuth, onRetryAuth, onTerminalState, onViewSessions }: {
+export function HarnessAccountTab({ details, hostId, authWorkflowActive, copied, updateError, diagnosticsExpanded, onToggleDiagnostics, onCopyDiagnostics, onInstall, onSelectMethod, onCopyCommand, onUpdate, onLogin, onLogout, onVerify, onCloseAuth, onRetryAuth, onTerminalState, onViewSessions }: {
 	details: HarnessDetails;
 	hostId?: string;
 	/** A login or logout terminal is open for any harness. */
 	authWorkflowActive: boolean;
 	copied: boolean;
+	/** The update failure a notice shortcut opened this page for, when no job here describes it. */
+	updateError?: string;
 	diagnosticsExpanded: boolean;
 	onToggleDiagnostics: () => void;
-	onCopyDiagnostics: (job: InstallJob) => void;
+	onCopyDiagnostics: (job: InstallJob | undefined) => void;
 	onInstall: (methodId: string) => void;
 	onSelectMethod: (methodId: string) => void;
 	onCopyCommand: (command: string) => void;
@@ -141,16 +143,19 @@ export function HarnessAccountTab({ details, hostId, authWorkflowActive, copied,
 
 		{details.rowError ? <p role="alert" className="text-xs text-error">{details.rowError}</p> : null}
 		{details.jobFailed && !authBusy ? <div><Button type="button" size="sm" variant="outline" disabled={details.busy} onClick={onVerify}>{t("settings.harness.verifyAgain")}</Button></div> : null}
-		{details.hasDiagnostics ? <div className="space-y-2">
+		{details.hasDiagnostics || updateError ? <div className="space-y-2">
 			<Button type="button" aria-expanded={diagnosticsExpanded} size="sm" variant="ghost" onClick={onToggleDiagnostics}>
 				{t(diagnosticsExpanded ? "settings.harness.hideDiagnostics" : "settings.harness.showDiagnostics")}
 			</Button>
 			{diagnosticsExpanded ? <div data-harness-diagnostics="" className="rounded-md border border-(--color-border-settings-input) bg-(--color-bg-settings-input) p-3 text-xs text-settings-muted">
-				{job?.method ? <p><span className="font-medium text-settings-label">{t("settings.harness.method")}:</span> {job.method}</p> : null}
-				{job?.expectedDestination ? <p className="break-all"><span className="font-medium text-settings-label">{t("settings.harness.expectedDestination")}:</span> {job.expectedDestination}</p> : null}
-				{job?.error ? <p className="mt-2 whitespace-pre-wrap text-error">{job.error}</p> : null}
-				{job?.output ? <pre className="settings-thin-scrollbar mt-2 max-h-40 overflow-auto overscroll-contain whitespace-pre-wrap break-words font-mono">{job.output}</pre> : null}
-				<Button type="button" data-harness-copy-diagnostics="" className="mt-2" size="sm" variant="outline" onClick={() => job && onCopyDiagnostics(job)}><Copy aria-hidden="true" />{t("settings.harness.copyDiagnostics")}</Button>
+				{/* The notice's failure is a later attempt than any job here, so it replaces that job's output. */}
+				{updateError ? <p className="whitespace-pre-wrap break-words text-error">{updateError}</p> : <>
+					{job?.method ? <p><span className="font-medium text-settings-label">{t("settings.harness.method")}:</span> {job.method}</p> : null}
+					{job?.expectedDestination ? <p className="break-all"><span className="font-medium text-settings-label">{t("settings.harness.expectedDestination")}:</span> {job.expectedDestination}</p> : null}
+					{job?.error ? <p className="mt-2 whitespace-pre-wrap text-error">{job.error}</p> : null}
+					{job?.output ? <pre className="settings-thin-scrollbar mt-2 max-h-40 overflow-auto overscroll-contain whitespace-pre-wrap break-words font-mono">{job.output}</pre> : null}
+				</>}
+				<Button type="button" data-harness-copy-diagnostics="" className="mt-2" size="sm" variant="outline" onClick={() => onCopyDiagnostics(job)}><Copy aria-hidden="true" />{t("settings.harness.copyDiagnostics")}</Button>
 			</div> : null}
 		</div> : null}
 	</div>;
