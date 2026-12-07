@@ -3,6 +3,7 @@ package github
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -326,6 +327,25 @@ func TestMatchDiffPathRejectsAmbiguousPrefix(t *testing.T) {
 	}
 }
 
+// reviewPage builds n marker-free filler reviews, the way a busy PR's first
+// pages look to the lookup.
+func reviewPage(n int) []map[string]any {
+	out := make([]map[string]any, 0, n)
+	for i := range n {
+		out = append(out, map[string]any{"id": 1000 + i, "body": fmt.Sprintf("an unrelated human review %d", i)})
+	}
+	return out
+}
+
+// commentPage builds n marker-free filler conversation comments.
+func commentPage(n int) []map[string]any {
+	out := make([]map[string]any, 0, n)
+	for i := range n {
+		out = append(out, map[string]any{"id": 2000 + i, "body": fmt.Sprintf("an unrelated human comment %d", i)})
+	}
+	return out
+}
+
 func TestFindPublishedReviewMatchesBodyMarker(t *testing.T) {
 	f := newFakeGH(t)
 	f.on(http.MethodGet, "/repos/octo/hello/pulls/42/reviews", func(w http.ResponseWriter, req *http.Request) {
@@ -336,6 +356,9 @@ func TestFindPublishedReviewMatchesBodyMarker(t *testing.T) {
 			{"id": 1, "body": "an unrelated human review"},
 			{"id": 9001, "body": "findings...\n\n<!-- ao-review-run:run-1 -->", "html_url": "https://github.com/octo/hello/pull/42#review-9001", "state": "COMMENTED"},
 		})
+	})
+	f.on(http.MethodGet, "/repos/octo/hello/issues/42/comments", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]map[string]any{})
 	})
 	p := newProviderForTest(t, f)
 
@@ -400,9 +423,9 @@ func TestFindPublishedReviewMatchesManualCommentByBody(t *testing.T) {
 	}
 }
 
-// The marker in a manual comment matches too, and an empty saved body skips the
-// comment scan (nothing to match it against) without failing the lookup.
-func TestFindPublishedReviewMatchesManualCommentByMarkerAndSkipsEmptyBody(t *testing.T) {
+// The marker in a manual comment matches too, and an empty saved body still
+// scans the comments — for the marker alone.
+func TestFindPublishedReviewMatchesManualCommentByMarker(t *testing.T) {
 	f := newFakeGH(t)
 	f.on(http.MethodGet, "/repos/octo/hello/pulls/42/reviews", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode([]map[string]any{})
@@ -419,11 +442,126 @@ func TestFindPublishedReviewMatchesManualCommentByMarkerAndSkipsEmptyBody(t *tes
 		t.Fatalf("found = %v, result = %+v, err = %v, want comment 5150", found, result, err)
 	}
 
+	// An empty saved body changes nothing when no comment carries the marker:
+	// clean not-found, no error.
 	_, found, err = p.FindPublishedReview(ctx(), ports.SCMPRRef{Number: 42, Repo: ports.SCMRepo{Owner: "octo", Name: "hello"}}, ports.SCMReviewPublicationLookup{BodyMarker: "<!-- ao-review-run:run-1 -->"})
 	if err != nil || found {
 		t.Fatalf("found = %v, err = %v, want clean not-found with an empty saved body", found, err)
 	}
 }
+
+// The lookup walks every review page before calling the publication absent:
+// the marker on the second page is found and no conversation comment is read.
+func TestFindPublishedReviewMatchesReviewOnSecondPage(t *testing.T) {
+	f := newFakeGH(t)
+	seenPages := map[string]bool{}
+	f.on(http.MethodGet, "/repos/octo/hello/pulls/42/reviews", func(w http.ResponseWriter, req *http.Request) {
+		page := req.URL.Query().Get("page")
+		seenPages[page] = true
+		if page == "2" {
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"id": 9002, "body": "findings...\n\n<!-- ao-review-run:run-1 -->", "html_url": "https://github.com/octo/hello/pull/42#review-9002", "state": "APPROVED"},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(reviewPage(reviewListPageSize))
+	})
+	f.on(http.MethodGet, "/repos/octo/hello/issues/42/comments", func(w http.ResponseWriter, _ *http.Request) {
+		t.Errorf("conversation comments read before the review list ended")
+		_ = json.NewEncoder(w).Encode([]map[string]any{})
+	})
+	p := newProviderForTest(t, f)
+
+	result, found, err := p.FindPublishedReview(ctx(), ports.SCMPRRef{Number: 42, Repo: ports.SCMRepo{Owner: "octo", Name: "hello"}}, ports.SCMReviewPublicationLookup{BodyMarker: "<!-- ao-review-run:run-1 -->", Body: "findings..."})
+	if err != nil || !found {
+		t.Fatalf("found = %v, err = %v, want the review on page 2", found, err)
+	}
+	if result.Comment || result.ReviewID != "9002" || result.State != "APPROVED" {
+		t.Fatalf("result = %+v, want review 9002 APPROVED", result)
+	}
+	if !seenPages["1"] || !seenPages["2"] || len(seenPages) != 2 {
+		t.Fatalf("pages read = %v, want pages 1 and 2", seenPages)
+	}
+	if f.callsTo(http.MethodPost, "/repos/octo/hello/pulls/42/reviews") != 0 {
+		t.Fatalf("a republication was attempted for a found publication")
+	}
+}
+
+// A page that fails to read leaves the lookup unresolved — never "not found":
+// the caller must keep the outcome unknown and not republish.
+func TestFindPublishedReviewPageTwoErrorStaysUnresolved(t *testing.T) {
+	f := newFakeGH(t)
+	f.on(http.MethodGet, "/repos/octo/hello/pulls/42/reviews", func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Query().Get("page") == "2" {
+			http.Error(w, "boom", http.StatusBadGateway)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(reviewPage(reviewListPageSize))
+	})
+	p := newProviderForTest(t, f)
+
+	if _, _, err := p.FindPublishedReview(ctx(), ports.SCMPRRef{Number: 42, Repo: ports.SCMRepo{Owner: "octo", Name: "hello"}}, ports.SCMReviewPublicationLookup{BodyMarker: "<!-- ao-review-run:run-1 -->", Body: "findings..."}); !errors.Is(err, ports.ErrSCMPublishOutcomeUnknown) {
+		t.Fatalf("err = %v, want ErrSCMPublishOutcomeUnknown", err)
+	}
+	if f.callsTo(http.MethodPost, "/repos/octo/hello/pulls/42/reviews") != 0 {
+		t.Fatalf("a republication was attempted on an incomplete read")
+	}
+}
+
+// Conversation comments are paginated the same way: the manual comment on the
+// second page is found and keeps its comment (not review) shape.
+func TestFindPublishedReviewMatchesCommentOnSecondPage(t *testing.T) {
+	f := newFakeGH(t)
+	f.on(http.MethodGet, "/repos/octo/hello/pulls/42/reviews", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]map[string]any{})
+	})
+	f.on(http.MethodGet, "/repos/octo/hello/issues/42/comments", func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Query().Get("page") == "2" {
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"id": 7474, "body": "The saved review text.\n\n(pasted by hand)", "html_url": "https://github.com/octo/hello/pull/42#issuecomment-7474"},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(commentPage(reviewListPageSize))
+	})
+	p := newProviderForTest(t, f)
+
+	result, found, err := p.FindPublishedReview(ctx(), ports.SCMPRRef{Number: 42, Repo: ports.SCMRepo{Owner: "octo", Name: "hello"}}, ports.SCMReviewPublicationLookup{BodyMarker: "<!-- ao-review-run:run-1 -->", Body: "The saved review text."})
+	if err != nil || !found {
+		t.Fatalf("found = %v, err = %v, want the manual comment on page 2", found, err)
+	}
+	if !result.Comment || result.ReviewID != "7474" || result.State != "" {
+		t.Fatalf("result = %+v, want a comment match carrying no review state", result)
+	}
+	if f.callsTo(http.MethodPost, "/repos/octo/hello/pulls/42/reviews") != 0 {
+		t.Fatalf("a republication was attempted for a found manual comment")
+	}
+}
+
+// A failed conversation-comment page is an incomplete read too: unresolved,
+// never absence.
+func TestFindPublishedReviewCommentPageTwoErrorStaysUnresolved(t *testing.T) {
+	f := newFakeGH(t)
+	f.on(http.MethodGet, "/repos/octo/hello/pulls/42/reviews", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]map[string]any{})
+	})
+	f.on(http.MethodGet, "/repos/octo/hello/issues/42/comments", func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Query().Get("page") == "2" {
+			http.Error(w, "boom", http.StatusBadGateway)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(commentPage(reviewListPageSize))
+	})
+	p := newProviderForTest(t, f)
+
+	if _, _, err := p.FindPublishedReview(ctx(), ports.SCMPRRef{Number: 42, Repo: ports.SCMRepo{Owner: "octo", Name: "hello"}}, ports.SCMReviewPublicationLookup{BodyMarker: "<!-- ao-review-run:run-1 -->", Body: "The saved review text."}); !errors.Is(err, ports.ErrSCMPublishOutcomeUnknown) {
+		t.Fatalf("err = %v, want ErrSCMPublishOutcomeUnknown", err)
+	}
+	if f.callsTo(http.MethodPost, "/repos/octo/hello/pulls/42/reviews") != 0 {
+		t.Fatalf("a republication was attempted on an incomplete read")
+	}
+}
+
 func TestFindPublishedReviewTreatsServerErrorsAsUnknown(t *testing.T) {
 	f := newFakeGH(t)
 	f.on(http.MethodGet, "/repos/octo/hello/pulls/42/reviews", func(w http.ResponseWriter, _ *http.Request) {
