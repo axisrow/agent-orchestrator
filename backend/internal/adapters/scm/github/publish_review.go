@@ -81,19 +81,21 @@ func (p *Provider) PublishReview(ctx context.Context, request ports.SCMReviewPub
 	return ports.SCMReviewPublishResult{ReviewID: strconv.FormatInt(created.ID, 10), HTMLURL: created.HTMLURL, State: strings.TrimSpace(created.State)}, nil
 }
 
-// FindPublishedReview locates a review this daemon previously published by
-// scanning the pull request's reviews for one whose body carries bodyMarker —
-// the review-run marker the service embeds at publication time. It is the
-// recovery path for runs whose publication outcome was lost before it could be
-// recorded: a found review proves the publication happened, so the run can be
-// marked published instead of guessing or reposting a duplicate. Only the most
-// recent page of reviews is scanned; AO publications are recent by construction.
-func (p *Provider) FindPublishedReview(ctx context.Context, ref ports.SCMPRRef, bodyMarker string) (ports.SCMReviewPublishResult, bool, error) {
+// FindPublishedReview locates a publication of this run on a pull request: a
+// previously posted review whose body carries the marker, or — fork issue #407
+// — a PR conversation comment an operator pasted the saved verdict into,
+// matched by the marker or by the saved body text. A found review proves the
+// publication happened, so the run can be marked published instead of guessing
+// or reposting a duplicate. A found comment proves the verdict is visible but
+// is not a review: the caller records it separately and never counts it as an
+// approval. Only the most recent page of each list is scanned; AO publications
+// are recent by construction.
+func (p *Provider) FindPublishedReview(ctx context.Context, ref ports.SCMPRRef, lookup ports.SCMReviewPublicationLookup) (ports.SCMReviewPublicationMatch, bool, error) {
 	if p == nil || p.client == nil {
-		return ports.SCMReviewPublishResult{}, false, fmt.Errorf("github scm: review publisher is not configured")
+		return ports.SCMReviewPublicationMatch{}, false, fmt.Errorf("github scm: review publisher is not configured")
 	}
-	if ref.Number <= 0 || strings.TrimSpace(ref.Repo.Owner) == "" || strings.TrimSpace(ref.Repo.Name) == "" || bodyMarker == "" {
-		return ports.SCMReviewPublishResult{}, false, fmt.Errorf("github scm: invalid review lookup reference")
+	if ref.Number <= 0 || strings.TrimSpace(ref.Repo.Owner) == "" || strings.TrimSpace(ref.Repo.Name) == "" || lookup.BodyMarker == "" {
+		return ports.SCMReviewPublicationMatch{}, false, fmt.Errorf("github scm: invalid review lookup reference")
 	}
 	q := url.Values{"per_page": []string{"100"}}
 	resp, err := p.client.doREST(ctx, http.MethodGet,
@@ -104,9 +106,9 @@ func (p *Provider) FindPublishedReview(ctx context.Context, ref ports.SCMPRRef, 
 		// unresolved, never "not found" — the caller must keep treating the
 		// run's outcome as unknown rather than as evidence of absence.
 		if resp.StatusCode == 0 || resp.StatusCode >= 500 {
-			return ports.SCMReviewPublishResult{}, false, fmt.Errorf("%w: %w", ports.ErrSCMPublishOutcomeUnknown, err)
+			return ports.SCMReviewPublicationMatch{}, false, fmt.Errorf("%w: %w", ports.ErrSCMPublishOutcomeUnknown, err)
 		}
-		return ports.SCMReviewPublishResult{}, false, err
+		return ports.SCMReviewPublicationMatch{}, false, err
 	}
 	var reviews []struct {
 		ID      int64  `json:"id"`
@@ -115,14 +117,50 @@ func (p *Provider) FindPublishedReview(ctx context.Context, ref ports.SCMPRRef, 
 		State   string `json:"state"`
 	}
 	if err := json.Unmarshal(resp.Body, &reviews); err != nil {
-		return ports.SCMReviewPublishResult{}, false, fmt.Errorf("github scm: decode review list: %w", err)
+		return ports.SCMReviewPublicationMatch{}, false, fmt.Errorf("github scm: decode review list: %w", err)
 	}
 	for _, review := range reviews {
-		if strings.Contains(review.Body, bodyMarker) {
-			return ports.SCMReviewPublishResult{ReviewID: strconv.FormatInt(review.ID, 10), HTMLURL: review.HTMLURL, State: strings.TrimSpace(review.State)}, true, nil
+		if strings.Contains(review.Body, lookup.BodyMarker) {
+			return ports.SCMReviewPublicationMatch{ReviewID: strconv.FormatInt(review.ID, 10), HTMLURL: review.HTMLURL, State: strings.TrimSpace(review.State)}, true, nil
 		}
 	}
-	return ports.SCMReviewPublishResult{}, false, nil
+	return p.findPublicationComment(ctx, ref, lookup)
+}
+
+// findPublicationComment scans the pull request's conversation comments for a
+// manual publication of this run: an operator-pasted copy of the saved verdict,
+// carrying the marker (when the copy source included it) or matching the saved
+// body text. Body matching needs a non-empty saved body; empty bodies can only
+// be matched by the marker.
+func (p *Provider) findPublicationComment(ctx context.Context, ref ports.SCMPRRef, lookup ports.SCMReviewPublicationLookup) (ports.SCMReviewPublicationMatch, bool, error) {
+	savedBody := strings.TrimSpace(lookup.Body)
+	if savedBody == "" {
+		return ports.SCMReviewPublicationMatch{}, false, nil
+	}
+	q := url.Values{"per_page": []string{"100"}}
+	resp, err := p.client.doREST(ctx, http.MethodGet,
+		repoPath(ref.Repo.Owner, ref.Repo.Name, "issues", strconv.Itoa(ref.Number), "comments"),
+		q, nil)
+	if err != nil {
+		if resp.StatusCode == 0 || resp.StatusCode >= 500 {
+			return ports.SCMReviewPublicationMatch{}, false, fmt.Errorf("%w: %w", ports.ErrSCMPublishOutcomeUnknown, err)
+		}
+		return ports.SCMReviewPublicationMatch{}, false, err
+	}
+	var comments []struct {
+		ID      int64  `json:"id"`
+		HTMLURL string `json:"html_url"`
+		Body    string `json:"body"`
+	}
+	if err := json.Unmarshal(resp.Body, &comments); err != nil {
+		return ports.SCMReviewPublicationMatch{}, false, fmt.Errorf("github scm: decode issue comment list: %w", err)
+	}
+	for _, comment := range comments {
+		if strings.Contains(comment.Body, lookup.BodyMarker) || strings.Contains(comment.Body, savedBody) {
+			return ports.SCMReviewPublicationMatch{ReviewID: strconv.FormatInt(comment.ID, 10), HTMLURL: comment.HTMLURL, Comment: true}, true, nil
+		}
+	}
+	return ports.SCMReviewPublicationMatch{}, false, nil
 }
 
 // resolveAnchors splits a review's inline comments into anchors GitHub will

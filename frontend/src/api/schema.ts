@@ -6437,6 +6437,7 @@ export interface components {
             harness: string;
             id: string;
             prUrl: string;
+            publishAttempts: number;
             publishError?: string;
             publishState: string;
             reviewId: string;

@@ -339,7 +339,7 @@ func TestFindPublishedReviewMatchesBodyMarker(t *testing.T) {
 	})
 	p := newProviderForTest(t, f)
 
-	result, found, err := p.FindPublishedReview(ctx(), ports.SCMPRRef{Number: 42, Repo: ports.SCMRepo{Owner: "octo", Name: "hello"}}, "<!-- ao-review-run:run-1 -->")
+	result, found, err := p.FindPublishedReview(ctx(), ports.SCMPRRef{Number: 42, Repo: ports.SCMRepo{Owner: "octo", Name: "hello"}}, ports.SCMReviewPublicationLookup{BodyMarker: "<!-- ao-review-run:run-1 -->", Body: "findings..."})
 	if err != nil || !found {
 		t.Fatalf("found = %v, err = %v, want the marked review", found, err)
 	}
@@ -351,6 +351,9 @@ func TestFindPublishedReviewMatchesBodyMarker(t *testing.T) {
 	if result.State != "COMMENTED" {
 		t.Fatalf("result state = %q, want COMMENTED", result.State)
 	}
+	if result.Comment {
+		t.Fatalf("result = %+v, want a review match, not a comment", result)
+	}
 }
 
 func TestFindPublishedReviewReportsAbsence(t *testing.T) {
@@ -358,14 +361,69 @@ func TestFindPublishedReviewReportsAbsence(t *testing.T) {
 	f.on(http.MethodGet, "/repos/octo/hello/pulls/42/reviews", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode([]map[string]any{{"id": 1, "body": "an unrelated human review"}})
 	})
+	f.on(http.MethodGet, "/repos/octo/hello/issues/42/comments", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]map[string]any{{"id": 7, "body": "an unrelated human comment"}})
+	})
 	p := newProviderForTest(t, f)
 
-	result, found, err := p.FindPublishedReview(ctx(), ports.SCMPRRef{Number: 42, Repo: ports.SCMRepo{Owner: "octo", Name: "hello"}}, "<!-- ao-review-run:run-1 -->")
-	if err != nil || found || result != (ports.SCMReviewPublishResult{}) {
+	result, found, err := p.FindPublishedReview(ctx(), ports.SCMPRRef{Number: 42, Repo: ports.SCMRepo{Owner: "octo", Name: "hello"}}, ports.SCMReviewPublicationLookup{BodyMarker: "<!-- ao-review-run:run-1 -->", Body: "findings..."})
+	if err != nil || found || result != (ports.SCMReviewPublicationMatch{}) {
 		t.Fatalf("found = %v, result = %+v, err = %v, want clean not-found", found, result, err)
 	}
 }
 
+// Fork issue #407: an operator's manual fallback comment is matched by the
+// saved verdict text (or the marker) so recovery surfaces it without
+// republishing and never counts it as a review.
+func TestFindPublishedReviewMatchesManualCommentByBody(t *testing.T) {
+	f := newFakeGH(t)
+	f.on(http.MethodGet, "/repos/octo/hello/pulls/42/reviews", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]map[string]any{{"id": 1, "body": "an unrelated human review"}})
+	})
+	f.on(http.MethodGet, "/repos/octo/hello/issues/42/comments", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]map[string]any{
+			{"id": 7, "body": "someone else's comment"},
+			{"id": 7474, "body": "The saved review text.\n\n(pasted by hand)", "html_url": "https://github.com/octo/hello/pull/42#issuecomment-7474"},
+		})
+	})
+	p := newProviderForTest(t, f)
+
+	result, found, err := p.FindPublishedReview(ctx(), ports.SCMPRRef{Number: 42, Repo: ports.SCMRepo{Owner: "octo", Name: "hello"}}, ports.SCMReviewPublicationLookup{BodyMarker: "<!-- ao-review-run:run-1 -->", Body: "The saved review text."})
+	if err != nil || !found {
+		t.Fatalf("found = %v, err = %v, want the manual comment", found, err)
+	}
+	if !result.Comment || result.ReviewID != "7474" {
+		t.Fatalf("result = %+v, want manual comment 7474", result)
+	}
+	if result.State != "" {
+		t.Fatalf("result state = %q, want empty: a comment carries no review state", result.State)
+	}
+}
+
+// The marker in a manual comment matches too, and an empty saved body skips the
+// comment scan (nothing to match it against) without failing the lookup.
+func TestFindPublishedReviewMatchesManualCommentByMarkerAndSkipsEmptyBody(t *testing.T) {
+	f := newFakeGH(t)
+	f.on(http.MethodGet, "/repos/octo/hello/pulls/42/reviews", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]map[string]any{})
+	})
+	f.on(http.MethodGet, "/repos/octo/hello/issues/42/comments", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]map[string]any{
+			{"id": 5150, "body": "verdict\n\n<!-- ao-review-run:run-9 -->", "html_url": "https://github.com/octo/hello/pull/42#issuecomment-5150"},
+		})
+	})
+	p := newProviderForTest(t, f)
+
+	result, found, err := p.FindPublishedReview(ctx(), ports.SCMPRRef{Number: 42, Repo: ports.SCMRepo{Owner: "octo", Name: "hello"}}, ports.SCMReviewPublicationLookup{BodyMarker: "<!-- ao-review-run:run-9 -->", Body: "verdict"})
+	if err != nil || !found || !result.Comment || result.ReviewID != "5150" {
+		t.Fatalf("found = %v, result = %+v, err = %v, want comment 5150", found, result, err)
+	}
+
+	_, found, err = p.FindPublishedReview(ctx(), ports.SCMPRRef{Number: 42, Repo: ports.SCMRepo{Owner: "octo", Name: "hello"}}, ports.SCMReviewPublicationLookup{BodyMarker: "<!-- ao-review-run:run-1 -->"})
+	if err != nil || found {
+		t.Fatalf("found = %v, err = %v, want clean not-found with an empty saved body", found, err)
+	}
+}
 func TestFindPublishedReviewTreatsServerErrorsAsUnknown(t *testing.T) {
 	f := newFakeGH(t)
 	f.on(http.MethodGet, "/repos/octo/hello/pulls/42/reviews", func(w http.ResponseWriter, _ *http.Request) {
@@ -373,7 +431,7 @@ func TestFindPublishedReviewTreatsServerErrorsAsUnknown(t *testing.T) {
 	})
 	p := newProviderForTest(t, f)
 
-	if _, _, err := p.FindPublishedReview(ctx(), ports.SCMPRRef{Number: 42, Repo: ports.SCMRepo{Owner: "octo", Name: "hello"}}, "<!-- ao-review-run:run-1 -->"); !errors.Is(err, ports.ErrSCMPublishOutcomeUnknown) {
+	if _, _, err := p.FindPublishedReview(ctx(), ports.SCMPRRef{Number: 42, Repo: ports.SCMRepo{Owner: "octo", Name: "hello"}}, ports.SCMReviewPublicationLookup{BodyMarker: "<!-- ao-review-run:run-1 -->"}); !errors.Is(err, ports.ErrSCMPublishOutcomeUnknown) {
 		t.Fatalf("err = %v, want ErrSCMPublishOutcomeUnknown", err)
 	}
 }

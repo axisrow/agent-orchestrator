@@ -119,9 +119,16 @@ type ReviewRun struct {
 	// review.
 	PublishState ReviewRunPublishState `json:"publishState"`
 	// PublishError carries the last publication failure, for the CLI and UI.
-	PublishError string     `json:"publishError,omitempty"`
-	CreatedAt    time.Time  `json:"createdAt"`
-	DeliveredAt  *time.Time `json:"deliveredAt,omitempty"`
+	PublishError string `json:"publishError,omitempty"`
+	// PublishAttempts counts the provider POSTs this run has consumed — the
+	// submit-time publication included. It is the persisted budget of the
+	// automatic recovery pass (fork issue #407): because it survives restarts,
+	// a transport that keeps losing publications cannot be retried forever by
+	// daemon restarts. An operator's explicit `ao review publish` is not
+	// budgeted; it reconciles before posting, so it cannot duplicate a review.
+	PublishAttempts int        `json:"publishAttempts"`
+	CreatedAt       time.Time  `json:"createdAt"`
+	DeliveredAt     *time.Time `json:"deliveredAt,omitempty"`
 	// AutoInjectReview snapshots the session policy when this result is first
 	// recorded. Later toggle changes must not rewrite or deliver this run.
 	AutoInjectReview bool `json:"autoInjectReview"`

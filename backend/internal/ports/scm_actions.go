@@ -129,14 +129,38 @@ type SCMReviewPublisher interface {
 	PublishReview(ctx context.Context, request SCMReviewPublishRequest) (SCMReviewPublishResult, error)
 }
 
-// SCMReviewPublicationFinder locates a review the daemon previously published,
-// by the marker the service embeds in the review body. It is the recovery path
+// SCMReviewPublicationLookup carries what a publication lookup matches
+// against. BodyMarker is the invisible run marker the daemon embeds in every
+// publication body — its presence proves the publication is AO's own. Body is
+// the run's saved review text, so a manual fallback comment an operator pasted
+// onto the PR (fork issue #407) is recognized too, even though it carries no
+// marker.
+type SCMReviewPublicationLookup struct {
+	BodyMarker string
+	Body       string
+}
+
+// SCMReviewPublicationMatch describes the publication a lookup found. For a
+// review it is the provider's own result shape. Comment reports the match is a
+// PR conversation comment — a manual publication, not a review: it proves the
+// verdict is visible on the provider but is not an approval, so recovery must
+// surface it without republishing and without counting it as one.
+type SCMReviewPublicationMatch struct {
+	ReviewID string
+	HTMLURL  string
+	State    string
+	Comment  bool
+}
+
+// SCMReviewPublicationFinder locates a publication the daemon previously made
+// (or an operator made by hand), by the marker the service embeds in the
+// publication body and by the saved review text. It is the recovery path
 // for publications whose outcome was recorded as uncertain or interrupted: a
 // found review proves the publication happened. The capability is optional —
 // providers that cannot search published reviews do not implement it, and the
 // service falls back to keeping the run's outcome unknown.
 type SCMReviewPublicationFinder interface {
-	FindPublishedReview(ctx context.Context, ref SCMPRRef, bodyMarker string) (SCMReviewPublishResult, bool, error)
+	FindPublishedReview(ctx context.Context, ref SCMPRRef, lookup SCMReviewPublicationLookup) (SCMReviewPublicationMatch, bool, error)
 }
 
 // SCMBaseChanger retargets a pull request onto another base branch through an

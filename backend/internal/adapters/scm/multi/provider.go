@@ -317,19 +317,19 @@ func (m *Provider) PublishReview(ctx context.Context, request ports.SCMReviewPub
 // when that provider can search its published reviews. A provider without the
 // capability reports an error rather than "not found": absence of a lookup
 // must never read as evidence that a review does not exist.
-func (m *Provider) FindPublishedReview(ctx context.Context, ref ports.SCMPRRef, bodyMarker string) (ports.SCMReviewPublishResult, bool, error) {
+func (m *Provider) FindPublishedReview(ctx context.Context, ref ports.SCMPRRef, lookup ports.SCMReviewPublicationLookup) (ports.SCMReviewPublicationMatch, bool, error) {
 	if m == nil {
-		return ports.SCMReviewPublishResult{}, false, fmt.Errorf("%w: review publisher is unavailable", ports.ErrSCMUnsupported)
+		return ports.SCMReviewPublicationMatch{}, false, fmt.Errorf("%w: review publisher is unavailable", ports.ErrSCMUnsupported)
 	}
 	p, err := m.resolve(ref.Repo.Provider)
 	if err != nil {
-		return ports.SCMReviewPublishResult{}, false, err
+		return ports.SCMReviewPublicationMatch{}, false, err
 	}
 	finder, ok := p.(ports.SCMReviewPublicationFinder)
 	if !ok {
-		return ports.SCMReviewPublishResult{}, false, fmt.Errorf("%w: review publication lookup for provider %q", ports.ErrSCMUnsupported, ref.Repo.Provider)
+		return ports.SCMReviewPublicationMatch{}, false, fmt.Errorf("%w: review publication lookup for provider %q", ports.ErrSCMUnsupported, ref.Repo.Provider)
 	}
-	return finder.FindPublishedReview(ctx, ref, bodyMarker)
+	return finder.FindPublishedReview(ctx, ref, lookup)
 }
 
 type branchPRLister interface {

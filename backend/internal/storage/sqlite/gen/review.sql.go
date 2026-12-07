@@ -300,7 +300,7 @@ func (q *Queries) GetReviewBySessionAndHarness(ctx context.Context, arg GetRevie
 }
 
 const getReviewRun = `-- name: GetReviewRun :one
-SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, findings, publish_state, publish_error
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, findings, publish_state, publish_error, publish_attempts
 FROM review_run WHERE id = ?
 `
 
@@ -327,12 +327,13 @@ func (q *Queries) GetReviewRun(ctx context.Context, id string) (ReviewRun, error
 		&i.Findings,
 		&i.PublishState,
 		&i.PublishError,
+		&i.PublishAttempts,
 	)
 	return i, err
 }
 
 const getReviewRunBySessionPRAndSHA = `-- name: GetReviewRunBySessionPRAndSHA :one
-SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, findings, publish_state, publish_error
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, findings, publish_state, publish_error, publish_attempts
 FROM review_run WHERE session_id = ? AND pr_url = ? AND target_sha = ? ORDER BY created_at DESC LIMIT 1
 `
 
@@ -365,12 +366,13 @@ func (q *Queries) GetReviewRunBySessionPRAndSHA(ctx context.Context, arg GetRevi
 		&i.Findings,
 		&i.PublishState,
 		&i.PublishError,
+		&i.PublishAttempts,
 	)
 	return i, err
 }
 
 const getReviewRunBySessionPRSHAAndHarness = `-- name: GetReviewRunBySessionPRSHAAndHarness :one
-SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, findings, publish_state, publish_error
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, findings, publish_state, publish_error, publish_attempts
 FROM review_run WHERE session_id = ? AND pr_url = ? AND target_sha = ? AND harness = ? ORDER BY created_at DESC LIMIT 1
 `
 
@@ -409,8 +411,25 @@ func (q *Queries) GetReviewRunBySessionPRSHAAndHarness(ctx context.Context, arg 
 		&i.Findings,
 		&i.PublishState,
 		&i.PublishError,
+		&i.PublishAttempts,
 	)
 	return i, err
+}
+
+const incrementReviewRunPublishAttempts = `-- name: IncrementReviewRunPublishAttempts :one
+UPDATE review_run SET publish_attempts = publish_attempts + 1
+WHERE id = ?
+RETURNING publish_attempts
+`
+
+// Issue #407: count one more provider POST against the run's automatic
+// recovery budget. RETURNING keeps the count exact under the publish mutex
+// without a second read.
+func (q *Queries) IncrementReviewRunPublishAttempts(ctx context.Context, id string) (int64, error) {
+	row := q.db.QueryRowContext(ctx, incrementReviewRunPublishAttempts, id)
+	var publish_attempts int64
+	err := row.Scan(&publish_attempts)
+	return publish_attempts, err
 }
 
 const insertReviewRun = `-- name: InsertReviewRun :exec
@@ -729,7 +748,7 @@ func (q *Queries) ListRecoverableChatReviews(ctx context.Context) ([]ListRecover
 }
 
 const listReviewRunsByBatch = `-- name: ListReviewRunsByBatch :many
-SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, findings, publish_state, publish_error
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, findings, publish_state, publish_error, publish_attempts
 FROM review_run WHERE session_id = ? AND batch_id = ? ORDER BY created_at ASC, id ASC
 `
 
@@ -767,6 +786,7 @@ func (q *Queries) ListReviewRunsByBatch(ctx context.Context, arg ListReviewRunsB
 			&i.Findings,
 			&i.PublishState,
 			&i.PublishError,
+			&i.PublishAttempts,
 		); err != nil {
 			return nil, err
 		}
@@ -782,7 +802,7 @@ func (q *Queries) ListReviewRunsByBatch(ctx context.Context, arg ListReviewRunsB
 }
 
 const listReviewRunsBySession = `-- name: ListReviewRunsBySession :many
-SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, findings, publish_state, publish_error
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, findings, publish_state, publish_error, publish_attempts
 FROM review_run WHERE session_id = ? ORDER BY created_at DESC
 `
 
@@ -815,6 +835,64 @@ func (q *Queries) ListReviewRunsBySession(ctx context.Context, sessionID domain.
 			&i.Findings,
 			&i.PublishState,
 			&i.PublishError,
+			&i.PublishAttempts,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listReviewRunsForPublicationRecovery = `-- name: ListReviewRunsForPublicationRecovery :many
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, findings, publish_state, publish_error, publish_attempts
+FROM review_run
+WHERE status = 'complete' AND verdict != ''
+  AND publish_state IN ('uncertain', 'publishing')
+ORDER BY created_at ASC, id ASC
+`
+
+// Candidate set for the bounded automatic recovery pass of fork issue #407:
+// completed runs with a saved verdict whose publication outcome is unknown.
+// Runs past their POST budget stay listed: the pass reconciles them (a found
+// review is still proof) and refreshes the exhaustion reason, and the budget
+// gate in the service is what denies another POST.
+func (q *Queries) ListReviewRunsForPublicationRecovery(ctx context.Context) ([]ReviewRun, error) {
+	rows, err := q.db.QueryContext(ctx, listReviewRunsForPublicationRecovery)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ReviewRun{}
+	for rows.Next() {
+		var i ReviewRun
+		if err := rows.Scan(
+			&i.ID,
+			&i.ReviewID,
+			&i.SessionID,
+			&i.Harness,
+			&i.PRURL,
+			&i.TargetSha,
+			&i.Status,
+			&i.Verdict,
+			&i.Body,
+			&i.CreatedAt,
+			&i.GithubReviewID,
+			&i.DeliveredAt,
+			&i.BatchID,
+			&i.AutoInjectReview,
+			&i.TriggerSource,
+			&i.GithubReviewState,
+			&i.Findings,
+			&i.PublishState,
+			&i.PublishError,
+			&i.PublishAttempts,
 		); err != nil {
 			return nil, err
 		}
@@ -894,7 +972,7 @@ func (q *Queries) ListReviewsBySession(ctx context.Context, sessionID domain.Ses
 }
 
 const listRunningReviewRunsBySession = `-- name: ListRunningReviewRunsBySession :many
-SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, findings, publish_state, publish_error
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, findings, publish_state, publish_error, publish_attempts
 FROM review_run WHERE session_id = ? AND status = 'running' AND verdict = '' ORDER BY created_at DESC
 `
 
@@ -927,6 +1005,7 @@ func (q *Queries) ListRunningReviewRunsBySession(ctx context.Context, sessionID 
 			&i.Findings,
 			&i.PublishState,
 			&i.PublishError,
+			&i.PublishAttempts,
 		); err != nil {
 			return nil, err
 		}

@@ -683,6 +683,7 @@ type ReviewRun struct {
 	Findings          string
 	PublishState      string
 	PublishError      string
+	PublishAttempts   int64
 }
 
 type Session struct {

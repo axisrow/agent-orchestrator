@@ -246,6 +246,7 @@ var shippedMigrations = map[int64]string{
 	9013:              "9013_app_settings_process_inventory.sql",
 	9014:              "9014_orphan_workers_notification.sql",
 	9015:              "9015_app_settings_scm_proxy_url.sql",
+	9019:              "9019_review_run_publish_attempts.sql",
 }
 
 // burnedVersion reports version numbers that must never be (re)used: they

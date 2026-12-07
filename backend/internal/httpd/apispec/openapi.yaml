@@ -17991,6 +17991,8 @@ components:
           type: string
         prUrl:
           type: string
+        publishAttempts:
+          type: integer
         publishError:
           type: string
         publishState:
@@ -18026,6 +18028,7 @@ components:
       - githubReviewId
       - githubReviewState
       - publishState
+      - publishAttempts
       - createdAt
       - autoInjectReview
       type: object

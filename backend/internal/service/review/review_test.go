@@ -40,6 +40,10 @@ type fakeStore struct {
 	resolvedCommentIDs []string
 	publishCalls       int
 	publishStates      []domain.ReviewRunPublishState
+	// recoveryRuns backs ListReviewRunsForPublicationRecovery: the runs the
+	// startup sweep is offered, kept separate from run so existing scenarios
+	// are untouched.
+	recoveryRuns []domain.ReviewRun
 }
 
 type fakeNotificationSink struct {
@@ -184,6 +188,54 @@ func (f *fakeStore) UpdateReviewRunPublication(_ context.Context, id string, sta
 		apply(&f.batchRuns[i])
 	}
 	return true, nil
+}
+
+func (f *fakeStore) IncrementReviewRunPublishAttempts(_ context.Context, id string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	apply := func(run *domain.ReviewRun) {
+		if run.ID != id {
+			return
+		}
+		run.PublishAttempts++
+	}
+	apply(&f.run)
+	for i := range f.batchRuns {
+		apply(&f.batchRuns[i])
+	}
+	for i := range f.recoveryRuns {
+		apply(&f.recoveryRuns[i])
+	}
+	if f.run.ID == id {
+		return f.run.PublishAttempts, nil
+	}
+	for i := range f.batchRuns {
+		if f.batchRuns[i].ID == id {
+			return f.batchRuns[i].PublishAttempts, nil
+		}
+	}
+	for i := range f.recoveryRuns {
+		if f.recoveryRuns[i].ID == id {
+			return f.recoveryRuns[i].PublishAttempts, nil
+		}
+	}
+	return 0, fmt.Errorf("review run %q is not tracked", id)
+}
+
+func (f *fakeStore) ListReviewRunsForPublicationRecovery(_ context.Context) ([]domain.ReviewRun, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]domain.ReviewRun, 0, len(f.recoveryRuns))
+	for _, run := range f.recoveryRuns {
+		if run.Status != domain.ReviewRunComplete || run.Verdict == domain.VerdictNone {
+			continue
+		}
+		if run.PublishState != domain.ReviewPublishUncertain && run.PublishState != domain.ReviewPublishPublishing {
+			continue
+		}
+		out = append(out, run)
+	}
+	return out, nil
 }
 
 func (f *fakeStore) MarkReviewRunDelivered(_ context.Context, id string, deliveredAt time.Time) (bool, error) {
@@ -405,16 +457,16 @@ func (p *fakePublisher) PublishReview(_ context.Context, request ports.SCMReview
 // attempt. Publishers without this type keep exercising the fallback path.
 type lookupPublisher struct {
 	*fakePublisher
-	result     ports.SCMReviewPublishResult
+	result     ports.SCMReviewPublicationMatch
 	found      bool
 	err        error
 	calls      int
-	lastMarker string
+	lastLookup ports.SCMReviewPublicationLookup
 }
 
-func (p *lookupPublisher) FindPublishedReview(_ context.Context, _ ports.SCMPRRef, bodyMarker string) (ports.SCMReviewPublishResult, bool, error) {
+func (p *lookupPublisher) FindPublishedReview(_ context.Context, _ ports.SCMPRRef, lookup ports.SCMReviewPublicationLookup) (ports.SCMReviewPublicationMatch, bool, error) {
 	p.calls++
-	p.lastMarker = bodyMarker
+	p.lastLookup = lookup
 	return p.result, p.found, p.err
 }
 
@@ -1586,7 +1638,7 @@ func TestSubmitPublishingRunRecoversToPublishedWhenProviderHasReview(t *testing.
 		TargetSHA: "sha1", Status: domain.ReviewRunComplete, Verdict: domain.VerdictChangesRequested,
 		Body: "fix it", PublishState: domain.ReviewPublishPublishing,
 	}}
-	pub := &lookupPublisher{fakePublisher: &fakePublisher{}, found: true, result: ports.SCMReviewPublishResult{ReviewID: "9001", HTMLURL: "https://github.com/acme/app/pull/9#review-9001", State: "COMMENTED"}}
+	pub := &lookupPublisher{fakePublisher: &fakePublisher{}, found: true, result: ports.SCMReviewPublicationMatch{ReviewID: "9001", HTMLURL: "https://github.com/acme/app/pull/9#review-9001", State: "COMMENTED"}}
 	svc := publicationTestService(t, st, pub)
 
 	run, err := svc.Submit(context.Background(), "worker-1", "run-1", domain.VerdictChangesRequested, "fix it", nil)
@@ -1596,8 +1648,8 @@ func TestSubmitPublishingRunRecoversToPublishedWhenProviderHasReview(t *testing.
 	if pub.calls != 1 {
 		t.Fatalf("lookup calls = %d, want 1", pub.calls)
 	}
-	if !strings.Contains(pub.lastMarker, "ao-review-run:run-1") {
-		t.Fatalf("lookup marker = %q, want the run's publication marker", pub.lastMarker)
+	if !strings.Contains(pub.lastLookup.BodyMarker, "ao-review-run:run-1") {
+		t.Fatalf("lookup marker = %q, want the run's publication marker", pub.lastLookup.BodyMarker)
 	}
 	if pub.fakePublisher.calls != 0 {
 		t.Fatalf("publisher calls = %d, want 0 for a recovered publication", pub.fakePublisher.calls)
@@ -1648,7 +1700,7 @@ func TestSubmitUncertainRunRecoversToPublishedWhenProviderHasReview(t *testing.T
 		TargetSHA: "sha1", Status: domain.ReviewRunComplete, Verdict: domain.VerdictChangesRequested,
 		Body: "fix it", PublishState: domain.ReviewPublishUncertain,
 	}}
-	pub := &lookupPublisher{fakePublisher: &fakePublisher{}, found: true, result: ports.SCMReviewPublishResult{ReviewID: "9001"}}
+	pub := &lookupPublisher{fakePublisher: &fakePublisher{}, found: true, result: ports.SCMReviewPublicationMatch{ReviewID: "9001"}}
 	svc := publicationTestService(t, st, pub)
 
 	run, err := svc.Submit(context.Background(), "worker-1", "run-1", domain.VerdictChangesRequested, "fix it", nil)
@@ -1772,7 +1824,7 @@ func TestPublishOneMissingRunRowRecordsUncertain(t *testing.T) {
 	svc := publicationTestService(t, st, pub)
 
 	run := domain.ReviewRun{ID: "run-1", SessionID: "worker-1", PRURL: "https://github.com/acme/app/pull/9", TargetSHA: "sha1", PublishState: domain.ReviewPublishPending}
-	svc.publishOne(context.Background(), "worker-1", &run, false)
+	svc.publishOne(context.Background(), "worker-1", &run, publishSubmit)
 
 	if pub.calls != 0 {
 		t.Fatalf("publisher calls = %d, want 0 when the run row is missing", pub.calls)
