@@ -18,6 +18,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/lifecycle"
 	scmobserve "github.com/aoagents/agent-orchestrator/backend/internal/observe/scm"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	sessionsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/session"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
 )
@@ -262,6 +263,18 @@ func newGitHubSCMProvider(logger *slog.Logger, httpClient *http.Client) (*scmgit
 		&scmgithub.GHTokenSource{},
 	}
 	return scmgithub.NewProvider(scmgithub.ProviderOptions{Token: tokens, SkipTokenPreflight: true, Logger: logger, HTTPClient: httpClient})
+}
+
+// newGitHubRepoResolver returns the resolver that follows github.com repository
+// renames and transfers, sharing AO's GitHub auth and SCM HTTP client. It
+// returns a nil interface (not a typed nil) when the provider cannot be built,
+// so callers degrade to exact origin matching.
+func newGitHubRepoResolver(logger *slog.Logger, httpClient *http.Client) ports.GitHubRepositoryResolver {
+	gh, err := newGitHubSCMProvider(logger, httpClient)
+	if err != nil {
+		return nil
+	}
+	return scmgithub.NewRepoResolver(gh)
 }
 
 func newGitLabSCMProvider(gitlabCfg config.GitLabConfig, logger *slog.Logger, httpClient *http.Client) (*scmgitlab.Provider, error) {

@@ -218,10 +218,13 @@ type outputTypeReconciler interface {
 // session operations to the internal sessionmanager.Manager and owns read-model
 // assembly, including user-facing display status derivation.
 type Service struct {
-	manager             commander
-	store               Store
-	prClaimer           ports.PRClaimer
-	scm                 scmProvider
+	manager   commander
+	store     Store
+	prClaimer ports.PRClaimer
+	scm       scmProvider
+	// githubRepos lets ClaimPR accept a PR on the repository a github.com
+	// trusted origin or canonical repo resolves to after a rename or transfer.
+	githubRepos         ports.GitHubRepositoryResolver
 	tracker             ports.Tracker
 	clock               func() time.Time
 	dataDir             string
@@ -304,6 +307,13 @@ type ReadinessFailuresProvider interface {
 // SetAgentReadiness.
 func (s *Service) SetReadinessFailures(p ReadinessFailuresProvider) {
 	s.readinessFailures = p
+}
+
+// SetGitHubRepositoryResolver late-binds the resolver ClaimPR uses to follow
+// github.com repository renames and transfers of the project's trusted
+// repositories. Nil keeps exact origin/canonical matching only.
+func (s *Service) SetGitHubRepositoryResolver(r ports.GitHubRepositoryResolver) {
+	s.githubRepos = r
 }
 
 // New wires a controller-facing session service over an internal session Manager.
