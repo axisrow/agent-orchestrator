@@ -580,6 +580,12 @@ func Run() error {
 	// Chat session, because waking it waits for admitted input to drain.
 	lcStack.LCM.SetSessionOperationGate(sessMgr)
 	termMgr.SetSessionInputLease(sessMgr)
+	// The claim gate follows github.com repository renames and transfers of
+	// the project's trusted origin and canonical repos through this resolver.
+	githubRepos := newGitHubRepoResolver(log, scmHTTP)
+	if githubRepos != nil {
+		sessionSvc.SetGitHubRepositoryResolver(githubRepos)
+	}
 	projectSvc := projectsvc.NewWithDeps(projectsvc.Deps{Store: store, Sessions: sessionSvc, DefaultHarness: domain.AgentHarness(cfg.Agent), Telemetry: telemetrySink, Logger: log})
 	reportSessions, ok := sessMgr.(reportSemanticSession)
 	if !ok {
