@@ -567,6 +567,7 @@ describe("prCardPresentation AO review verdict", () => {
 		harness: "codex",
 		id: "run-1",
 		prUrl: "https://github.com/acme/repo/pull/7",
+		publishAttempts: 0,
 		publishState: "unpublished",
 		reviewId: "review-1",
 		sessionId: "sess-1",
