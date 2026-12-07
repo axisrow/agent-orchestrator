@@ -1159,6 +1159,13 @@ func Run() error {
 			if sweepErr := reviewSvc.SweepDaemonRestartOrphans(ctx); sweepErr != nil {
 				log.Warn("review orphan sweep incomplete", "err", sweepErr)
 			}
+			// Fork issue #407: publications whose outcome the previous daemon
+			// lost (a timed-out review POST) reconcile against the provider and
+			// retry within a persisted budget — never a blind repost, so a
+			// restart cannot duplicate a review.
+			if recoverErr := reviewSvc.RecoverUncertainPublications(ctx); recoverErr != nil {
+				log.Warn("review publication recovery incomplete", "err", recoverErr)
+			}
 			if reconcileErr := sessMgr.ReconcileBackground(ctx); reconcileErr != nil {
 				log.Error("background session reconciliation on boot failed", "err", reconcileErr)
 			}

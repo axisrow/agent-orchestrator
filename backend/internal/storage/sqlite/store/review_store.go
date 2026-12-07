@@ -533,6 +533,32 @@ func reviewFromListRecoverableChatReviewsRow(r gen.ListRecoverableChatReviewsRow
 	return domain.Review{ID: r.ID, SessionID: r.SessionID, ProjectID: r.ProjectID, Harness: r.Harness, PRURL: r.PRURL, ReviewerHandleID: r.ReviewerHandleID, AgentSessionID: r.AgentSessionID, ReviewerActivityState: domain.ActivityState(r.ReviewerActivityState), ReviewerLaunchID: r.ReviewerLaunchID, InterfaceMode: domain.ReviewerInterfaceMode(r.InterfaceMode), ProviderConversationID: r.ProviderConversationID, ControllerGeneration: r.ControllerGeneration, ControllerError: r.ControllerError, IsArchived: r.IsArchived, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt}
 }
 
+// IncrementReviewRunPublishAttempts counts one more provider POST against the
+// run's automatic recovery budget (fork issue #407) and returns the new count.
+func (s *Store) IncrementReviewRunPublishAttempts(ctx context.Context, id string) (int, error) {
+	n, err := s.qw.IncrementReviewRunPublishAttempts(ctx, id)
+	if err != nil {
+		return 0, fmt.Errorf("increment publish attempts for review run %s: %w", id, err)
+	}
+	return int(n), nil
+}
+
+// ListReviewRunsForPublicationRecovery returns the completed runs whose
+// publication outcome is unknown — the work list of the automatic recovery
+// pass. Runs past their POST budget stay listed: the pass reconciles them and
+// refreshes the exhaustion reason; the service's budget gate denies the POST.
+func (s *Store) ListReviewRunsForPublicationRecovery(ctx context.Context) ([]domain.ReviewRun, error) {
+	rows, err := s.qr.ListReviewRunsForPublicationRecovery(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list review runs for publication recovery: %w", err)
+	}
+	out := make([]domain.ReviewRun, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, reviewRunFromRow(row))
+	}
+	return out, nil
+}
+
 func reviewRunFromRow(r gen.ReviewRun) domain.ReviewRun {
 	var deliveredAt *time.Time
 	if r.DeliveredAt.Valid {
@@ -569,6 +595,7 @@ func reviewRunFromRow(r gen.ReviewRun) domain.ReviewRun {
 		Findings:          findings,
 		PublishState:      state,
 		PublishError:      r.PublishError,
+		PublishAttempts:   int(r.PublishAttempts),
 		CreatedAt:         r.CreatedAt,
 		DeliveredAt:       deliveredAt,
 		AutoInjectReview:  r.AutoInjectReview,

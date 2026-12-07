@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -291,6 +292,91 @@ func TestReviewRunPublicationStateRoundTrip(t *testing.T) {
 	}
 	if run.GithubReviewID != "9001" || run.GithubReviewState != domain.GithubReviewApproved {
 		t.Fatalf("attempt write clobbered id/state: %q/%q", run.GithubReviewID, run.GithubReviewState)
+	}
+}
+
+// TestReviewRunPublicationRecoveryListAndBudget proves the automatic recovery
+// surface of fork issue #407: the sweep candidate list offers only completed,
+// verdicted runs whose publication outcome is unknown (including runs past
+// their POST budget, which the service gate denies), and the persisted attempt
+// count survives reads.
+func TestReviewRunPublicationRecoveryListAndBudget(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	seedProject(t, s, "mer")
+	rec, err := s.CreateSession(ctx, sampleRecord("mer"))
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := s.UpsertReview(ctx, domain.Review{
+		ID: "rev-1", SessionID: rec.ID, ProjectID: rec.ProjectID,
+		Harness: domain.ReviewerClaudeCode, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("upsert review: %v", err)
+	}
+
+	states := map[string]struct {
+		status domain.ReviewRunStatus
+		state  domain.ReviewRunPublishState
+	}{
+		"run-uncertain":  {domain.ReviewRunComplete, domain.ReviewPublishUncertain},
+		"run-publishing": {domain.ReviewRunComplete, domain.ReviewPublishPublishing},
+		"run-failed":     {domain.ReviewRunComplete, domain.ReviewPublishFailed},
+		"run-pending":    {domain.ReviewRunComplete, domain.ReviewPublishPending},
+		"run-running":    {domain.ReviewRunRunning, domain.ReviewPublishPending},
+	}
+	order := []string{"run-uncertain", "run-publishing", "run-failed", "run-pending", "run-running"}
+	for i, id := range order {
+		spec := states[id]
+		if err := s.InsertReviewRun(ctx, domain.ReviewRun{
+			ID: id, ReviewID: "rev-1", SessionID: rec.ID, Harness: domain.ReviewerClaudeCode,
+			PRURL: "https://example/pr/1", TargetSHA: fmt.Sprintf("sha-%d", i),
+			Status: spec.status, Verdict: domain.VerdictApproved, Body: "ship it",
+			CreatedAt: now.Add(time.Duration(i) * time.Second),
+		}); err != nil {
+			t.Fatalf("insert %s: %v", id, err)
+		}
+		if spec.status == domain.ReviewRunComplete && spec.state != domain.ReviewPublishPending {
+			if ok, err := s.UpdateReviewRunPublication(ctx, id, spec.state, "", "", ""); err != nil || !ok {
+				t.Fatalf("publish state for %s: ok=%v err=%v", id, ok, err)
+			}
+		}
+	}
+
+	candidates, err := s.ListReviewRunsForPublicationRecovery(ctx)
+	if err != nil {
+		t.Fatalf("list candidates: %v", err)
+	}
+	ids := make([]string, 0, len(candidates))
+	for _, run := range candidates {
+		ids = append(ids, run.ID)
+	}
+	if len(ids) != 2 || ids[0] != "run-uncertain" || ids[1] != "run-publishing" {
+		t.Fatalf("candidates = %v, want exactly the uncertain and publishing runs", ids)
+	}
+
+	// Charging POSTs is exact and visible on reads.
+	for range 2 {
+		if _, err := s.IncrementReviewRunPublishAttempts(ctx, "run-uncertain"); err != nil {
+			t.Fatalf("increment attempts: %v", err)
+		}
+	}
+	run, ok, err := s.GetReviewRun(ctx, "run-uncertain")
+	if err != nil || !ok {
+		t.Fatalf("get run: ok=%v err=%v", ok, err)
+	}
+	if run.PublishAttempts != 2 {
+		t.Fatalf("attempts = %d, want 2", run.PublishAttempts)
+	}
+	// A run past its budget stays listed: the pass reconciles it and refreshes
+	// the exhaustion reason; denying the POST is the service's gate.
+	candidates, err = s.ListReviewRunsForPublicationRecovery(ctx)
+	if err != nil {
+		t.Fatalf("relist candidates: %v", err)
+	}
+	if len(candidates) != 2 || candidates[0].ID != "run-uncertain" || candidates[0].PublishAttempts != 2 {
+		t.Fatalf("candidates after budget = %v, want the exhausted run still listed with its count", candidates)
 	}
 }
 

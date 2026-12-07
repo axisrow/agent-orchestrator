@@ -86,6 +86,10 @@ type Manager interface {
 	// RetryPublication recovers a completed run's provider publication from its
 	// saved result without rerunning the review (issue #402).
 	RetryPublication(ctx context.Context, workerID domain.SessionID, runID string) (domain.ReviewRun, error)
+	// RecoverUncertainPublications is the daemon-startup pass of the bounded
+	// automatic recovery (fork issue #407): it reconciles — and retries within
+	// a persisted budget — the publications whose outcome was left unknown.
+	RecoverUncertainPublications(ctx context.Context) error
 	List(ctx context.Context, workerID domain.SessionID) (reviewcore.SessionReviews, error)
 	// SendMessageToReviewer types a free-form message into the terminal reviewer
 	// pane named by ref (the reviewerHandleId from `ao review ls --json`). It is
@@ -116,6 +120,9 @@ type Service struct {
 	codexOperationGate ports.CodexOperationGate
 	notifications      reviewNotificationSink
 	prRefresher        PRRefresher
+	// publicationRetryDelay is the backoff before an automatic publication
+	// recovery pass; defaulted in New, shortened only by tests.
+	publicationRetryDelay time.Duration
 	// engineTrigger indirects the engine's source-tagged trigger so the
 	// instrumented path can be exercised without standing up a full engine and
 	// its eighteen-method store. Defaulted in New; only tests replace it.
@@ -151,6 +158,15 @@ type Store interface {
 	SetSessionAutoInjectReview(ctx context.Context, id domain.SessionID, autoInject bool, updatedAt time.Time) (bool, error)
 	UpdateReviewRunResult(ctx context.Context, id string, status domain.ReviewRunStatus, verdict domain.ReviewVerdict, body, findingsJSON, githubReviewID string, autoInjectReview bool) (bool, error)
 	UpdateReviewRunPublication(ctx context.Context, id string, state domain.ReviewRunPublishState, githubReviewID, githubReviewState, publishError string) (bool, error)
+	// IncrementReviewRunPublishAttempts charges one provider POST to the run's
+	// persisted automatic-recovery budget and returns the new count (fork
+	// issue #407).
+	IncrementReviewRunPublishAttempts(ctx context.Context, id string) (int, error)
+	// ListReviewRunsForPublicationRecovery returns the completed runs whose
+	// publication outcome is unknown — the work list of the automatic recovery
+	// pass. Runs past their POST budget stay listed for reconciliation and
+	// reason-refresh; the budget gate denies the POST.
+	ListReviewRunsForPublicationRecovery(ctx context.Context) ([]domain.ReviewRun, error)
 	MarkReviewRunDelivered(ctx context.Context, id string, deliveredAt time.Time) (bool, error)
 	ListPRsBySession(ctx context.Context, id domain.SessionID) ([]domain.PullRequest, error)
 	ListPRReviews(ctx context.Context, prURL string) ([]domain.PullRequestReview, error)
@@ -193,6 +209,11 @@ type Option func(*Service)
 // requested review, so the pass covers the commit actually on the PR.
 func WithPRRefresher(r PRRefresher) Option {
 	return func(s *Service) { s.prRefresher = r }
+}
+
+// WithPublicationRetryDelay overrides the automatic recovery backoff for tests.
+func WithPublicationRetryDelay(d time.Duration) Option {
+	return func(s *Service) { s.publicationRetryDelay = d }
 }
 
 // WithClock overrides the service clock for tests.
@@ -268,9 +289,10 @@ func (s *Service) emit(ctx context.Context, name string, sessionID domain.Sessio
 // New wraps a core review engine as the API-facing service.
 func New(engine *reviewcore.Engine, store Store, opts ...Option) *Service {
 	s := &Service{
-		engine: engine,
-		store:  store,
-		clock:  func() time.Time { return time.Now().UTC() },
+		engine:                engine,
+		store:                 store,
+		clock:                 func() time.Time { return time.Now().UTC() },
+		publicationRetryDelay: autoPublicationRetryDelay,
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -1102,7 +1124,9 @@ func (s *Service) publishSubmitted(ctx context.Context, workerID domain.SessionI
 	s.publishMu.Lock()
 	defer s.publishMu.Unlock()
 	for i := range runs {
-		s.publishOne(ctx, workerID, &runs[i].run, false)
+		if s.publishOne(ctx, workerID, &runs[i].run, publishSubmit) {
+			s.schedulePublicationRecovery(ctx, workerID, &runs[i].run)
+		}
 	}
 }
 
@@ -1146,7 +1170,7 @@ func (s *Service) RetryPublication(ctx context.Context, workerID domain.SessionI
 		}
 		cancel()
 	}
-	s.publishOne(ctx, workerID, &run, true)
+	s.publishOne(ctx, workerID, &run, publishExplicit)
 	published, _, err := s.store.GetReviewRun(ctx, runID)
 	if err != nil {
 		return run, nil
@@ -1154,7 +1178,25 @@ func (s *Service) RetryPublication(ctx context.Context, workerID domain.SessionI
 	return published, nil
 }
 
-func (s *Service) publishOne(ctx context.Context, workerID domain.SessionID, run *domain.ReviewRun, explicit bool) {
+// publishMode names the caller of one publication attempt. The budget of the
+// automatic recovery (fork issue #407) gates only publishAuto: submit-time
+// publication is the run's first, unavoidable attempt, and an operator's
+// explicit `ao review publish` is the manual recovery the budget must keep
+// available — both still reconcile against the provider before posting, so
+// neither can duplicate a review.
+type publishMode int
+
+const (
+	publishSubmit publishMode = iota
+	publishExplicit
+	publishAuto
+)
+
+// publishOne runs one publication attempt for the run under the publish mutex.
+// It reports whether the attempt ended with an outcome-unknown POST failure —
+// the ambiguity the automatic recovery (fork issue #407) reconciles and retries
+// on a bounded budget — so the caller can arm one follow-up pass.
+func (s *Service) publishOne(ctx context.Context, workerID domain.SessionID, run *domain.ReviewRun, mode publishMode) bool {
 	// The publish mutex serializes attempts, but the caller's run copy was
 	// fetched before the lock: a concurrent identical submission may have
 	// published and persisted the new state meanwhile. Re-read it so the
@@ -1166,13 +1208,13 @@ func (s *Service) publishOne(ctx context.Context, workerID domain.SessionID, run
 		// Record the failure so the CLI reports a reason instead of a bare
 		// outcome-unknown.
 		s.recordPublishState(ctx, run, domain.ReviewPublishUncertain, "", "", fmt.Sprintf("publication state re-read failed: %v", err))
-		return
+		return false
 	}
 	if !ok {
 		// Same invariant as the error branch: the row is unreadable, so the
 		// in-memory snapshot is a guess. Never publish on a guess.
 		s.recordPublishState(ctx, run, domain.ReviewPublishUncertain, "", "", "publication state row is missing; outcome unknown")
-		return
+		return false
 	}
 	run.PublishState = current.PublishState
 	run.PublishError = current.PublishError
@@ -1182,7 +1224,7 @@ func (s *Service) publishOne(ctx context.Context, workerID domain.SessionID, run
 	switch run.PublishState {
 	case domain.ReviewPublishPublished:
 		// The provider already holds this run's review; its id is recorded.
-		return
+		return false
 	case domain.ReviewPublishPublishing, domain.ReviewPublishUncertain:
 		// The publish mutex guarantees no in-process attempt is running, so
 		// this state predates the current process: either the daemon restarted
@@ -1191,6 +1233,15 @@ func (s *Service) publishOne(ctx context.Context, workerID domain.SessionID, run
 		// run's marker in a published review body is proof of publication.
 		result, found, lookupErr := s.findPublishedReview(ctx, workerID, run)
 		if lookupErr == nil && found {
+			if result.Comment {
+				// Fork issue #407: a manual PR comment — an operator's pasted
+				// copy of the saved verdict — already carries this run's
+				// outcome. Reposting would duplicate it, and it is not a
+				// review, so it never counts as a published approval: record
+				// the reference and keep the run's outcome separate.
+				s.recordPublishState(ctx, run, domain.ReviewPublishUncertain, "", "", fmt.Sprintf("a manual pull request comment already carries this run's verdict (%s); not republished as a review and not counted as an approval", publicationMatchRef(result)))
+				return false
+			}
 			// Record the state the provider actually assigned; the provider's
 			// word outranks any derivation from the verdict.
 			state := domain.GithubReviewState(strings.TrimSpace(result.State))
@@ -1198,20 +1249,33 @@ func (s *Service) publishOne(ctx context.Context, workerID domain.SessionID, run
 				state = ""
 			}
 			s.recordPublishState(ctx, run, domain.ReviewPublishPublished, result.ReviewID, state, "")
-			return
+			return false
 		}
 		if run.PublishState == domain.ReviewPublishPublishing && lookupErr == nil {
 			// Definitive "not found": the interrupted attempt never created a
 			// review, so completing the publication now cannot duplicate one.
 			break
 		}
-		if explicit && run.PublishState == domain.ReviewPublishUncertain && lookupErr == nil {
+		if mode == publishExplicit && run.PublishState == domain.ReviewPublishUncertain && lookupErr == nil {
 			// Issue #402: an operator's explicit retry after a definitive
 			// not-found lookup is the publish-only recovery the run was left
 			// for — the provider provably holds no such review, so publishing
 			// the saved result now cannot duplicate one. The automatic path
 			// below keeps an unconfirmed uncertain outcome as-is instead.
 			break
+		}
+		if mode == publishAuto && run.PublishState == domain.ReviewPublishUncertain && lookupErr == nil {
+			// Issue #407: the automatic recovery may complete an uncertain
+			// publication on the same proof as an explicit retry — a
+			// definitive not-found — within its persisted attempt budget
+			// (gated below).
+			break
+		}
+		if mode == publishAuto && run.PublishAttempts >= maxPublicationAttempts {
+			// The automatic budget is spent; keep the run uncertain with the
+			// reason and the manual option instead of posting again.
+			s.recordPublishState(ctx, run, domain.ReviewPublishUncertain, "", "", exhaustedPublicationError(workerID, run))
+			return false
 		}
 		if run.PublishState == domain.ReviewPublishPublishing {
 			// No proof either way; keep reporting the interruption instead of
@@ -1226,16 +1290,20 @@ func (s *Service) publishOne(ctx context.Context, workerID domain.SessionID, run
 		}
 		// An unconfirmed uncertain outcome stays reported: recovery only ever
 		// upgrades to published on proof, never reposts blindly.
-		return
+		return false
+	}
+	if mode == publishAuto && run.PublishAttempts >= maxPublicationAttempts {
+		s.recordPublishState(ctx, run, domain.ReviewPublishUncertain, "", "", exhaustedPublicationError(workerID, run))
+		return false
 	}
 	pr, ok := s.publishTarget(ctx, workerID, run.PRURL)
 	if !ok {
 		s.recordPublishState(ctx, run, domain.ReviewPublishFailed, "", "", "the run's pull request is not tracked for this worker session")
-		return
+		return false
 	}
 	if pr.Closed || pr.Merged {
 		s.recordPublishState(ctx, run, domain.ReviewPublishFailed, "", "", "pull request is not open")
-		return
+		return false
 	}
 	// Issue #402: publication is pinned to the exact commit the pass reviewed.
 	// A newer PR head means the verdict is about code that is no longer on the
@@ -1243,20 +1311,29 @@ func (s *Service) publishOne(ctx context.Context, workerID domain.SessionID, run
 	// change; the run is failed with the reason instead.
 	if pr.HeadSHA != "" && pr.HeadSHA != run.TargetSHA {
 		s.recordPublishState(ctx, run, domain.ReviewPublishFailed, "", "", fmt.Sprintf("pull request head %.12s has moved past the reviewed commit %.12s; rerun the review instead of publishing a stale verdict", pr.HeadSHA, run.TargetSHA))
-		return
+		return false
 	}
 	ref, err := reviewRequestRef(pr)
 	if err != nil {
 		s.recordPublishState(ctx, run, domain.ReviewPublishFailed, "", "", err.Error())
-		return
+		return false
 	}
 	// Persist the attempt before the external request: if the daemon dies
 	// mid-publish, the next submission must see the attempt instead of silently
 	// reposting.
 	if _, err := s.store.UpdateReviewRunPublication(ctx, run.ID, domain.ReviewPublishPublishing, "", "", ""); err != nil {
-		return
+		return false
 	}
 	run.PublishState = domain.ReviewPublishPublishing
+	// Fork issue #407: charge this POST to the run's persisted attempt budget
+	// before the call. A lost budget write leaves the run publishing — outcome
+	// unknown — so nothing reposts it on a guess.
+	attempts, attemptsErr := s.store.IncrementReviewRunPublishAttempts(ctx, run.ID)
+	if attemptsErr != nil {
+		s.recordPublishState(ctx, run, domain.ReviewPublishUncertain, "", "", fmt.Sprintf("publication attempt count failed: %v", attemptsErr))
+		return false
+	}
+	run.PublishAttempts = attempts
 	comments := make([]ports.SCMReviewComment, 0, len(run.Findings))
 	for _, finding := range run.Findings {
 		comments = append(comments, ports.SCMReviewComment{Path: finding.Path, Line: finding.Line, Body: finding.Body})
@@ -1275,8 +1352,11 @@ func (s *Service) publishOne(ctx context.Context, workerID domain.SessionID, run
 		// exist at the provider. Record uncertainty so nothing reposts it
 		// blindly; only a definitive provider rejection is a failed publish.
 		if publishOutcomeUnknown(err) {
+			// Fork issue #407: this is the timeout whose outcome the automatic
+			// recovery exists for — report it and arm one bounded background
+			// pass (the true return is what schedules it).
 			s.recordPublishState(ctx, run, domain.ReviewPublishUncertain, "", "", fmt.Sprintf("publication outcome unknown: %v", err))
-			return
+			return true
 		}
 		if event != "COMMENT" {
 			reason := fmt.Sprintf("published as COMMENT: provider rejected %s (%v)", event, err)
@@ -1289,12 +1369,13 @@ func (s *Service) publishOne(ctx context.Context, workerID domain.SessionID, run
 				// The fallback may have landed; record uncertainty rather than
 				// failing, so recovery reconciles against the provider.
 				s.recordPublishState(ctx, run, domain.ReviewPublishUncertain, "", "", fmt.Sprintf("COMMENT fallback outcome unknown: %v", fallbackErr))
+				return true
 			default:
 				if len(comments) == 0 {
 					// The body-only attempt below is identical to the COMMENT
 					// fallback just rejected: nothing left to try.
 					s.recordPublishState(ctx, run, domain.ReviewPublishFailed, "", "", err.Error())
-					return
+					return false
 				}
 				// Issue #221: with findings attached, the fallback can fail for
 				// a reason the event fallback cannot fix — GitHub validates each
@@ -1315,18 +1396,20 @@ func (s *Service) publishOne(ctx context.Context, workerID domain.SessionID, run
 					// The body-only attempt may have landed; same uncertainty
 					// contract as the COMMENT fallback above.
 					s.recordPublishState(ctx, run, domain.ReviewPublishUncertain, "", "", fmt.Sprintf("body-only COMMENT outcome unknown: %v", lastErr))
+					return true
 				default:
 					// Report the verdict-event rejection: it is the cause the run
 					// was published for, and no review exists to reconcile.
 					s.recordPublishState(ctx, run, domain.ReviewPublishFailed, "", "", err.Error())
 				}
 			}
-			return
+			return false
 		}
 		s.recordPublishState(ctx, run, domain.ReviewPublishFailed, "", "", err.Error())
-		return
+		return false
 	}
 	s.recordPublishState(ctx, run, domain.ReviewPublishPublished, result.ReviewID, githubStateFromPublication(result, event), "")
+	return false
 }
 
 // publishOutcomeUnknown reports whether a publication failure leaves the
@@ -1378,27 +1461,37 @@ func renderFindingsAsText(findings []domain.ReviewFinding) string {
 	return b.String()
 }
 
-// findPublishedReview asks the provider whether this run's review already
-// exists. An error means "no information" — the lookup capability is optional
-// and the lookup itself can fail — never "not found"; callers must keep
-// treating the run's outcome as unknown in that case.
-func (s *Service) findPublishedReview(ctx context.Context, workerID domain.SessionID, run *domain.ReviewRun) (ports.SCMReviewPublishResult, bool, error) {
+// findPublishedReview asks the provider whether this run's publication already
+// exists — its own review by the embedded marker, or a manual comment carrying
+// the saved verdict (fork issue #407). An error means "no information" — the
+// lookup capability is optional and the lookup itself can fail — never "not
+// found"; callers must keep treating the run's outcome as unknown in that case.
+func (s *Service) findPublishedReview(ctx context.Context, workerID domain.SessionID, run *domain.ReviewRun) (ports.SCMReviewPublicationMatch, bool, error) {
 	finder, ok := s.publisher.(ports.SCMReviewPublicationFinder)
 	if !ok {
-		return ports.SCMReviewPublishResult{}, false, fmt.Errorf("review publication lookup is not supported by the configured provider")
+		return ports.SCMReviewPublicationMatch{}, false, fmt.Errorf("review publication lookup is not supported by the configured provider")
 	}
 	pr, ok := s.publishTarget(ctx, workerID, run.PRURL)
 	if !ok {
-		return ports.SCMReviewPublishResult{}, false, fmt.Errorf("the run's pull request is not tracked for this worker session")
+		return ports.SCMReviewPublicationMatch{}, false, fmt.Errorf("the run's pull request is not tracked for this worker session")
 	}
 	if pr.Closed || pr.Merged {
-		return ports.SCMReviewPublishResult{}, false, fmt.Errorf("pull request is not open")
+		return ports.SCMReviewPublicationMatch{}, false, fmt.Errorf("pull request is not open")
 	}
 	ref, err := reviewRequestRef(pr)
 	if err != nil {
-		return ports.SCMReviewPublishResult{}, false, err
+		return ports.SCMReviewPublicationMatch{}, false, err
 	}
-	return finder.FindPublishedReview(ctx, ref, reviewPublishMarker(run))
+	return finder.FindPublishedReview(ctx, ref, ports.SCMReviewPublicationLookup{BodyMarker: reviewPublishMarker(run), Body: run.Body})
+}
+
+// publicationMatchRef names a looked-up publication for a human-readable
+// reason: its URL when the provider reported one, its id otherwise.
+func publicationMatchRef(match ports.SCMReviewPublicationMatch) string {
+	if strings.TrimSpace(match.HTMLURL) != "" {
+		return strings.TrimSpace(match.HTMLURL)
+	}
+	return "id " + match.ReviewID
 }
 
 // publishTarget resolves the tracked PR a run's publication goes to.

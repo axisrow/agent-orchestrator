@@ -33,8 +33,8 @@ func (p *retryGatePublisher) PublishReview(_ context.Context, _ ports.SCMReviewP
 	return ports.SCMReviewPublishResult{ReviewID: "gh-retry-1", State: "COMMENTED"}, nil
 }
 
-func (p *retryGatePublisher) FindPublishedReview(_ context.Context, _ ports.SCMPRRef, _ string) (ports.SCMReviewPublishResult, bool, error) {
-	return ports.SCMReviewPublishResult{}, false, nil
+func (p *retryGatePublisher) FindPublishedReview(_ context.Context, _ ports.SCMPRRef, _ ports.SCMReviewPublicationLookup) (ports.SCMReviewPublicationMatch, bool, error) {
+	return ports.SCMReviewPublicationMatch{}, false, nil
 }
 
 func retriableRun(publishState domain.ReviewRunPublishState) domain.ReviewRun {
@@ -52,7 +52,7 @@ func retriableRun(publishState domain.ReviewRunPublishState) domain.ReviewRun {
 // a second time.
 func TestRetryPublicationReconcilesLostResponseWithoutDuplicatePost(t *testing.T) {
 	st := &fakeStore{ok: true, run: retriableRun(domain.ReviewPublishUncertain)}
-	pub := &lookupPublisher{fakePublisher: &fakePublisher{}, found: true, result: ports.SCMReviewPublishResult{ReviewID: "9001", State: "COMMENTED"}}
+	pub := &lookupPublisher{fakePublisher: &fakePublisher{}, found: true, result: ports.SCMReviewPublicationMatch{ReviewID: "9001", State: "COMMENTED"}}
 	svc := publicationTestService(t, st, pub)
 
 	run, err := svc.RetryPublication(context.Background(), "worker-1", "run-1")
@@ -64,6 +64,9 @@ func TestRetryPublicationReconcilesLostResponseWithoutDuplicatePost(t *testing.T
 	}
 	if run.PublishState != domain.ReviewPublishPublished || run.GithubReviewID != "9001" || run.GithubReviewState != contract.AOReviewGithubCommented {
 		t.Fatalf("run = publish %q id %q state %q", run.PublishState, run.GithubReviewID, run.GithubReviewState)
+	}
+	if pub.lastLookup.BodyMarker == "" || pub.lastLookup.Body != "The saved review text." {
+		t.Fatalf("lookup = %+v, want the run marker and saved body", pub.lastLookup)
 	}
 }
 

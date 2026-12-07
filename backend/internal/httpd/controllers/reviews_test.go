@@ -179,6 +179,10 @@ func (f *fakeReviewService) RetryPublication(_ context.Context, _ domain.Session
 	return domain.ReviewRun{ID: runID, Status: domain.ReviewRunComplete, Verdict: domain.VerdictApproved, PublishState: domain.ReviewPublishPublished, GithubReviewID: "9001", GithubReviewState: domain.GithubReviewState("COMMENTED")}, nil
 }
 
+func (f *fakeReviewService) RecoverUncertainPublications(context.Context) error {
+	return nil
+}
+
 func (f *fakeReviewService) List(context.Context, domain.SessionID) (reviewcore.SessionReviews, error) {
 	return f.list, nil
 }
