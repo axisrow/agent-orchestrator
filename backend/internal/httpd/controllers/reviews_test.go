@@ -48,6 +48,8 @@ type fakeReviewService struct {
 	resolvePRURL      string
 	resolveCommentURL string
 	resolveErr        error
+	publishedRunID    string
+	publishErr        error
 	triggeredPRURL    string
 	sentRef           string
 	sentMessage       string
@@ -167,6 +169,14 @@ func (f *fakeReviewService) SubmitMany(_ context.Context, _ domain.SessionID, re
 		runs = append(runs, domain.ReviewRun{ID: review.RunID, Verdict: review.Verdict, Body: review.Body, Findings: review.Findings})
 	}
 	return runs, nil
+}
+
+func (f *fakeReviewService) RetryPublication(_ context.Context, _ domain.SessionID, runID string) (domain.ReviewRun, error) {
+	f.publishedRunID = runID
+	if f.publishErr != nil {
+		return domain.ReviewRun{}, f.publishErr
+	}
+	return domain.ReviewRun{ID: runID, Status: domain.ReviewRunComplete, Verdict: domain.VerdictApproved, PublishState: domain.ReviewPublishPublished, GithubReviewID: "9001", GithubReviewState: domain.GithubReviewState("COMMENTED")}, nil
 }
 
 func (f *fakeReviewService) List(context.Context, domain.SessionID) (reviewcore.SessionReviews, error) {
@@ -541,6 +551,40 @@ func TestReviewsSubmitCarriesFindingsAndRejectsObsoleteInputs(t *testing.T) {
 			t.Fatalf("%s: body missing obsolete code: %s", name, body)
 		}
 	}
+}
+
+// The publish-only recovery route forwards the run id and returns the run with
+// its publication facts (issue #402).
+func TestReviewsPublishForwardsRunIDAndReturnsPublication(t *testing.T) {
+	svc := &fakeReviewService{}
+	srv := newReviewTestServer(t, svc)
+
+	body, status, headers := doRequest(t, srv, "POST", "/api/v1/sessions/mer-1/reviews/publish", `{"runId":"run-9"}`)
+	assertJSON(t, headers)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d body=%s", status, body)
+	}
+	if svc.publishedRunID != "run-9" {
+		t.Fatalf("published run id = %q, want run-9", svc.publishedRunID)
+	}
+	for _, want := range []string{`"publishState":"published"`, `"githubReviewId":"9001"`, `"githubReviewState":"COMMENTED"`} {
+		if !strings.Contains(string(body), want) {
+			t.Fatalf("body missing %s: %s", want, body)
+		}
+	}
+}
+
+// A run that cannot be published (validation) maps to 422, an unknown run to 404.
+func TestReviewsPublishMapsValidationAndNotFoundErrors(t *testing.T) {
+	srv := newReviewTestServer(t, &fakeReviewService{publishErr: fmt.Errorf("%w: review run %q has no completed verdict to publish", reviewsvc.ErrInvalid, "run-1")})
+	body, status, headers := doRequest(t, srv, "POST", "/api/v1/sessions/mer-1/reviews/publish", `{"runId":"run-1"}`)
+	assertJSON(t, headers)
+	assertErrorCode(t, body, status, http.StatusUnprocessableEntity, "REVIEW_INVALID")
+
+	srv = newReviewTestServer(t, &fakeReviewService{publishErr: fmt.Errorf("%w: review run %q", reviewsvc.ErrNotFound, "run-x")})
+	body, status, headers = doRequest(t, srv, "POST", "/api/v1/sessions/mer-1/reviews/publish", `{"runId":"run-x"}`)
+	assertJSON(t, headers)
+	assertErrorCode(t, body, status, http.StatusNotFound, "REVIEW_NOT_FOUND")
 }
 
 func TestReviewsTriggerForwardsExplicitRerun(t *testing.T) {

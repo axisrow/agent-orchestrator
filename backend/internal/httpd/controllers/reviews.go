@@ -123,6 +123,31 @@ func (c *ReviewsController) Register(r chi.Router) {
 	r.Post("/sessions/{sessionId}/reviews/restore", c.restore)
 	r.Post("/sessions/{sessionId}/reviews/switch", c.switchReviewer)
 	r.Post("/sessions/{sessionId}/reviews/submit", c.submit)
+	r.Post("/sessions/{sessionId}/reviews/publish", c.publish)
+}
+
+// PublishReviewInput is the body of POST /api/v1/sessions/{sessionId}/reviews/publish
+// (issue #402): publish-only recovery for one completed review run.
+type PublishReviewInput struct {
+	RunID string `json:"runId" description:"Completed review run whose saved result is published or reconciled."`
+}
+
+func (c *ReviewsController) publish(w http.ResponseWriter, r *http.Request) {
+	if c.Svc == nil {
+		apispec.NotImplemented(w, r, "POST", "/api/v1/sessions/{sessionId}/reviews/publish")
+		return
+	}
+	var in PublishReviewInput
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_BODY", "Invalid request body", nil)
+		return
+	}
+	run, err := c.Svc.RetryPublication(r.Context(), sessionID(r), strings.TrimSpace(in.RunID))
+	if err != nil {
+		writeReviewError(w, r, err)
+		return
+	}
+	envelope.WriteJSON(w, http.StatusOK, ReviewRunResponse{Review: run, Reviews: []domain.ReviewRun{run}})
 }
 
 func (c *ReviewsController) activity(w http.ResponseWriter, r *http.Request) {

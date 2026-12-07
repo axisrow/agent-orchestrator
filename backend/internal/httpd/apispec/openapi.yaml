@@ -9544,6 +9544,58 @@ paths:
       summary: Archive a worker's reviewer and hide its surface while retaining history
       tags:
       - reviews
+  /api/v1/sessions/{sessionId}/reviews/publish:
+    post:
+      operationId: publishReview
+      parameters:
+      - description: Session identifier, e.g. project-1.
+        in: path
+        name: sessionId
+        required: true
+        schema:
+          description: Session identifier, e.g. project-1.
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ControllersPublishReviewInput'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReviewRunResponse'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "422":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Unprocessable Entity
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Publish a completed review run's saved result to the provider without
+        rerunning the review
+      tags:
+      - reviews
   /api/v1/sessions/{sessionId}/reviews/rerequest:
     post:
       operationId: requestRereview
@@ -14054,6 +14106,14 @@ components:
       properties:
         deleteArtifacts:
           type: boolean
+      type: object
+    ControllersPublishReviewInput:
+      properties:
+        runId:
+          description: Completed review run whose saved result is published or reconciled.
+          type: string
+      required:
+      - runId
       type: object
     ControllersRemoteHostAccountTokenResponse:
       properties:
