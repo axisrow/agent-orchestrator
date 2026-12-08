@@ -1785,3 +1785,11 @@ d25c36726a500fb9b31ee6f7977d0faff3f2e0bb skipped perf(frontend): prune unused sy
 c06b0e75be7f9ebbcf95539d2ca2645759e32eea skipped fix(pr): clear Add to chat confirmation when Activity hides PR or diff pane (#10589) — UI-фикс (политика: UI-фиксы скипать), PRComments/useDiffThreads в форке удалены
 35004981e8654aca947bdcedae14de3fe4b952f2 skipped fix(import): import local folders with any name, with clear errors (#10486) — фикс на апстримовом import-конвейере (bot/folders, session_import, mobile importRules — всё deleted-in-HEAD); форковый импорт идёт через свой project add
 3bb5062fc20b2333f6114b79158c98ac6b9982b0 skipped feat(bots): a persistent objective the user controls (#10299)
+2882868dc26de2be1cefe13d4337c4973178cec4 skipped fix(release): skip unused macOS DMG in build-artifacts and retry hdiutil detach busy (#10619) — логика фикса в выпиленном в форке frontend/scripts/build-mac-dmg.* (modify/delete); частичный порт workflow+maker без него бесполезен, DMG-релизный путь форк не использует
+d2395b83e8f2f6c55c6309a2746638df722cef38 skipped feat(sidebar): Left sidebar v2 behind a Developer mode switch (#10347)
+217842f29317d5f754644d6177af76f2cf7ca5eb skipped feat(files): open viewable outside-workspace files in tabs and hand off unpreviewable files to default app (#10585)
+1da37ed7da0719ed75cac7e911fc7b415dc13b13 taken fix(session): claim the PRs a session's own command opens (#10588) [порт d77f0017d9: обвязка форка вместо апстрим-соседей — scmKick + createdPRClaimer, без kimiApprovalID/NativeSessions/EditMessage; acp conversation.harness из driver cfg; тест → claim_pr_created_test.go]
+e2f71f62518ffdef47b2ce2faea0bfff0af9ada1 skipped Edit computer access for Cloud API keys (#10160)
+f73117ca546c00903b0096d76f96f766dfc883f6 skipped fix(mcp): session_restore resumes an agent that exited, like the CLI (#10580)
+0302390503d5eca38a7f454000780a4db2832c35 skipped docs(agents): avoid code comments unless essential (#10623)
+dee72622f3594a01088218f43d800de3d2e7f5b9 skipped fix(connectors): sign in to Vercel and other bare-host servers (#10626)
