@@ -49,6 +49,17 @@ const (
 	// scmRetryAttempts bounds transport-error retries; scmRetryBackoff holds
 	// the delay before each retry attempt.
 	scmRetryAttempts = 2
+	// scmHTTP2IdlePing arms the HTTP/2 connection health check (issue #412):
+	// GitHub multiplexes every SCM call onto a single h2 connection, and a
+	// socks tunnel can die silently — the local proxy keeps the TCP conn
+	// healthy (its keepalive probes are ACKed by the proxy itself) while the
+	// tunnel's upstream is gone. Without a health check the pooled h2 conn is
+	// then reused forever and every request wedges until the client timeout.
+	// After this much silence the transport pings the conn; if the ping is
+	// not acknowledged (PingTimeout, stdlib default 15s) the conn is closed
+	// and the pool dials a fresh one. Worst-case detection ≈ the 30s client
+	// timeout.
+	scmHTTP2IdlePing = 15 * time.Second
 )
 
 // scmDialer fast-fails unreachable routes; the wiring shares it so tests can
@@ -150,6 +161,7 @@ func newSCMHTTPClient(src scmProxySource, logger *slog.Logger) *http.Client {
 	transport.TLSHandshakeTimeout = scmTLSHandshakeTimeout
 	transport.ResponseHeaderTimeout = scmResponseHeaderTimeout
 	transport.MaxIdleConnsPerHost = scmMaxIdleConnsPerHost
+	transport.HTTP2 = &http.HTTP2Config{SendPingTimeout: scmHTTP2IdlePing}
 	return &http.Client{Transport: newSCMRetryTransport(transport), Timeout: scmHTTPTimeout}
 }
 

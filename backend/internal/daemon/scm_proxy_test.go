@@ -2,9 +2,15 @@ package daemon
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"io"
 	"log/slog"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -364,5 +370,180 @@ func TestSCMHTTPClient_RetriesGETAcrossResetConnection(t *testing.T) {
 	}
 	if attempts.Load() != 2 {
 		t.Fatalf("server attempts = %d, want 2 (reset then success)", attempts.Load())
+	}
+}
+
+// poisonTLSCert builds a throwaway self-signed certificate for the silent
+// tunnel server.
+func poisonTLSCert(t *testing.T) tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa key: %v", err)
+	}
+	tmpl := x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("self-signed cert: %v", err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("parse cert: %v", err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}
+}
+
+// newSilentTunnelServer accepts TLS connections, completes the handshake with
+// ALPN h2 selected, then never writes another byte — reads and discards frames
+// forever. It reproduces the failure of issue #412: a socks tunnel that dies
+// silently after being established. From the client's side the TCP conn stays
+// healthy (the local proxy ACKs keepalives), but no HTTP/2 frame ever arrives,
+// so the pooled h2 conn looks alive and gets reused forever.
+func newSilentTunnelServer(t *testing.T) string {
+	t.Helper()
+	cert := poisonTLSCert(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			raw, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(raw net.Conn) {
+				tc := tls.Server(raw, &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{"h2"}})
+				if err := tc.HandshakeContext(context.Background()); err != nil {
+					_ = raw.Close()
+					return
+				}
+				_, _ = io.Copy(io.Discard, tc)
+			}(raw)
+		}
+	}()
+	return ln.Addr().String()
+}
+
+// dialSCMThrough overrides the transport's TLS dialing so the first dial lands
+// on the silent tunnel and every later dial on the healthy server — mirroring
+// a daemon whose tunnel went bad after its first successful facts. Returns the
+// dial counter.
+func dialSCMThrough(t *testing.T, client *http.Client, silentAddr, healthyURL string) *atomic.Int32 {
+	t.Helper()
+	tr, ok := client.Transport.(*scmRetryTransport)
+	if !ok {
+		t.Fatalf("client transport is %T, want *scmRetryTransport", client.Transport)
+	}
+	base, ok := tr.base.(*http.Transport)
+	if !ok {
+		t.Fatalf("retry base is %T, want *http.Transport", tr.base)
+	}
+	cfg := &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}} //nolint:gosec // test peers use self-signed certs
+	healthyHost := strings.TrimPrefix(healthyURL, "https://")
+	dials := &atomic.Int32{}
+	base.DialTLSContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		target := healthyHost
+		if dials.Add(1) == 1 {
+			target = silentAddr
+		}
+		raw, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", target)
+		if err != nil {
+			return nil, err
+		}
+		tc := tls.Client(raw, cfg)
+		if err := tc.HandshakeContext(ctx); err != nil {
+			_ = raw.Close()
+			return nil, err
+		}
+		return tc, nil
+	}
+	return dials
+}
+
+// The HTTP/2 idle-ping health check must stay armed on the shared SCM client:
+// without it a silently dead socks tunnel wedges every SCM call forever
+// (issue #412).
+func TestSCMHTTPClient_HTTP2IdlePingArmed(t *testing.T) {
+	client := newSCMHTTPClient(fakeScmProxySource{}, slog.Default())
+	tr, ok := client.Transport.(*scmRetryTransport)
+	if !ok {
+		t.Fatalf("client transport is %T, want *scmRetryTransport", client.Transport)
+	}
+	base, ok := tr.base.(*http.Transport)
+	if !ok {
+		t.Fatalf("retry base is %T, want *http.Transport", tr.base)
+	}
+	if base.HTTP2 == nil || base.HTTP2.SendPingTimeout <= 0 {
+		t.Fatalf("HTTP/2 idle-ping health check not armed: HTTP2=%+v", base.HTTP2)
+	}
+}
+
+// Issue #412 regression: GitHub multiplexes every SCM call onto one h2
+// connection, and a tunnel that dies silently must be health-checked and
+// redialed — not wedged until the client timeout on every call.
+func TestSCMHTTPClient_SilentlyDeadTunnelIsRedialed(t *testing.T) {
+	silentAddr := newSilentTunnelServer(t)
+
+	healthy := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	healthy.EnableHTTP2 = true
+	healthy.StartTLS()
+	defer healthy.Close()
+
+	// Fixed transport: after 200ms of silence the health check pings, the
+	// unacknowledged ping closes the poisoned conn at ~500ms, and the retry
+	// wrapper re-dials a healthy connection.
+	good := newSCMHTTPClient(fakeScmProxySource{}, slog.Default())
+	dials := dialSCMThrough(t, good, silentAddr, healthy.URL)
+	tr := good.Transport.(*scmRetryTransport).base.(*http.Transport)
+	tr.HTTP2.SendPingTimeout = 200 * time.Millisecond
+	tr.HTTP2.PingTimeout = 300 * time.Millisecond
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, healthy.URL, nil)
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	resp, err := good.Do(req)
+	if err != nil {
+		t.Fatalf("fixed transport: request through a silently dead tunnel did not recover: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || string(body) != "ok" {
+		t.Fatalf("fixed transport: status=%d body=%q, want 200 ok", resp.StatusCode, body)
+	}
+	if dials.Load() != 2 {
+		t.Fatalf("fixed transport: dials=%d, want 2 (dead tunnel, then healthy redial)", dials.Load())
+	}
+
+	// Buggy transport (pre-fix: no health check): the same scenario wedges —
+	// the request sits on the poisoned pooled conn until the deadline and the
+	// pool never re-dials, which is how the daemon lost every SCM call.
+	buggy := newSCMHTTPClient(fakeScmProxySource{}, slog.Default())
+	buggyDials := dialSCMThrough(t, buggy, silentAddr, healthy.URL)
+	buggy.Transport.(*scmRetryTransport).base.(*http.Transport).HTTP2 = &http.HTTP2Config{}
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+	defer cancel2()
+	req2, err := http.NewRequestWithContext(ctx2, http.MethodGet, healthy.URL, nil)
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	resp2, err := buggy.Do(req2)
+	if err == nil {
+		_ = resp2.Body.Close()
+		t.Fatalf("buggy transport: request unexpectedly succeeded; expected the poisoned conn to wedge it")
+	}
+	if buggyDials.Load() != 1 {
+		t.Fatalf("buggy transport: dials=%d, want 1 (pool never re-dials a silently dead conn)", buggyDials.Load())
 	}
 }
