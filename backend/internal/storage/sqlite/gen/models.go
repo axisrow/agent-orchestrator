@@ -680,10 +680,10 @@ type ReviewRun struct {
 	AutoInjectReview  bool
 	TriggerSource     domain.ReviewTriggerSource
 	GithubReviewState string
+	PublishAttempts   int64
 	Findings          string
 	PublishState      string
 	PublishError      string
-	PublishAttempts   int64
 }
 
 type Session struct {
