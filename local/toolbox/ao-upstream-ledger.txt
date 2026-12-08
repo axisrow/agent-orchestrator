@@ -1662,3 +1662,45 @@ d3ab9c24646bceedf8ea7bc8acef1e6df08c6862 skipped feat(automation): run an automa
 a2edd189ba667c141bffcd67a2cb83c9cdef88f2 skipped fix(cli): exit 5 when a token refuses ao task start or status (#9837) — в форке нет ни команды ao task, ни operate-токенов (AO_TOKEN), фиксу не на чем работать
 1389eac9a4d7f6ee9f49085bf7e953be0cb9a43a taken fix(chat): label ACP images by their bytes, not their file extension (#9797)
 55784ac5b64d48e68f5a865f8b90020a9a491502 taken fix(harness): open update failure diagnostics on the Account tab (#9765) [порт: сигнатура и кнопки HarnessAccountTab форка, без Cloud-пропсов/installWarning/secondary]
+a0ae4d582c9f68ca71ae1ce13010e70583181dcf skipped fix(sentry): record error stacks in the remaining store files (#10507) — Sentry в форке выпилен целиком
+117d16aa1735d9e3a14277b0a74602579182b91d skipped fix(sentry): record error stacks in storage/sqlite and the conversation and session stores (#10500) — Sentry в форке выпилен целиком
+299014b81193f2859991f12da3da02839a471f75 skipped fix(sentry): record error stacks in domain, ports and pricing (#10509) — Sentry в форке выпилен целиком
+d554d0f4cb0eb76770d35c90e60d4d056041f5ff skipped fix(sentry): record error stacks in attachmentstore, mobilebridge and observe (#10501) — Sentry в форке выпилен целиком
+7996eff9976874067fb09d2ca36dfb2e113016a2 skipped fix(sentry): stack traces for handled main errors, os/arch tags, preload and worker source maps (#10427) — Sentry в форке выпилен целиком
+b3c37577e339d24234093ba695d61046f2074f70 skipped feat(chat): sign in to Claude Code's own MCP servers from the connectors menu (#9769)
+6e2a589f8716a74fe09256f9b5d6dc62d20d36bb skipped feat(automations): add Run now for local automations (#9798)
+8dcde16028e8262b24b5f5a5a3032f70d03e8055 skipped feat(push): hold back phone pushes while the desktop app is in use (#9740)
+d1112a6c0cb7483695ef41e0f5378605d6b30203 skipped feat(chat): show Hermes subagents as a team (#9335)
+9e79844dcabe7f6cbbc65cc65183af52de5a5077 skipped feat(integrations): run Orchestrator Bot through ao login and --host, with 18 skills (#9873)
+5cc92db38cf7cfaa3205057c6e6ef9e00f9898f5 skipped feat(chat): file and folder names as chips, on every chat surface (#9401)
+85feeb7400bb4e9978fff5a895c1e9f08b11dae4 skipped fix(chat): let an open PR line's chevron close it (#9910)
+7cdc152f54998e7f88a331c550a02c13ae8c6008 skipped feat(ui): split the Quick Details checks ring by status on hover and badge reviewer verdicts (#9824)
+e6f8b830217b73765f17ed47254ef4f1e2a3365b skipped feat(cli,mcp): give every session result a url that opens it in Orchestrator (#9840)
+4e3968c21832d3e554f293da37486f9f5387e98a skipped copy(cloud): use common-noun cloud for actions and places, keep Orchestrator Cloud as proper noun (#9911)
+acce01cfb73b0a90c297fa0984a630a2bb34d619 skipped docs(troubleshooting): remove the Linux silent-kill section now that Omarchy 4.6.0 fixes it (#9897)
+6efd38c4b1bfb3622a45b475cd2e9b88e6ed3f71 taken fix(cli): accept -p for --project everywhere and add agent, model and effort to task start --json (#9906) [порт: шорткат -p в spawn/automation create+list и skill-доки; task/connector/search остаются удалёнными (тасковая половина N/A); template-id/use-case и скрытый --repo не взяты]
+6752ef3f2e30b6f07704998bd84786c5b6c46ffb skipped feat(cli): give Cloud session results a url (#9913)
+134d5ef553247321309670f4b2222f2d4ba75e88 skipped feat(telemetry): count token callers as agents and report MCP tool calls (#9866)
+8c21c9fd8629aedd696c6eff60eb33c9454ba979 skipped chore(ci): separate fix proof from permanent CI tests and report PR test delta (#9915)
+51bca6840435ae20e490473ca858f5ba1ab233fd skipped feat(agents): manage Claude Code and Codex tool servers from a Connectors tab (#9816)
+d4ae572980cd7b91362c8e4afe9eaf3fca5e1867 skipped fix(chat): switch agent after a usage limit stops an automated turn (#9804) — фикс на скипнутом chat-level механизме provider_switch/usage_limit (файлы в форке не заводились; форковый ProviderSwitch — service/session/provider_apply.go, правка не ложится)
+5ee96c5d20c928a2c587f132697c31ee40cb88e6 skipped feat(mobile): keep the live browser connected, and asleep in the background  (#8966)
+cad35f2da3745eca44d683b887d739a53ed6990a skipped fix(desktop): retire side chats before daemon shutdown (#9750) — side chats в форке выпилены целиком (main.ts HEAD без упоминаний); фиксу не на чем работать
+9789b665614d14148181ee8ef195f0b867bb50f0 skipped fix(cli): exit 1 when the waited-for turn fails (#9885) — фикс на отсутствующих в форке механизмах: session wait, mcpserver, cloud_host, failedLatestTurns/LastTurnError (всё deleted-in-HEAD, переносимой части нет)
+99ea984b394e7ab3525be6b09742c256d4500866 taken fix(review): skip stale Codex runs before posting (#9826) [порт: частичный — reviewer-identity: общий workeragent.ReviewerShellArgs + AO_REVIEW_WORKER_SESSION_ID в env codex-ревьюера; post-github/stale-run-check и prompt-ветка НЕ взяты — в форке своя publish-цепочка (review publish, publishAttempts, SupersedeStaleRunningReviewRuns), конфликтные файлы сведены fork-стороной]
+bca14cfb7d753c8adc5be03fac1d1c555fd01389 taken fix(browser): read Firefox schema 16+ cookie expiry as milliseconds (#9891) [порт: schema-16 ms-детект + тесты schema 15/16; апстримовский anti-bot-cookie тест НЕ взят — зависимость (фильтр anti-bot cookies в сервисе) в форк не поставлялась, теста нет в HEAD форка]
+a619fee560fbe73eb6e84c8e40dc269fab4b67fe taken fix(desktop): keep "&" in tray and browser profile menu labels (#9867)
+59f38c4995c7711e74fbbd4f80ff62c4cbd58fa6 skipped feat(canvas): drag draws comment areas, Cmd-drag pans; Design row in quick details (#9917)
+f974d717c60d5dab2dc159ceafa48c2182e14136 skipped feat: local Project Settings Instructions page and agent instruction tools (#9912)
+4b80fafc4f92448c47207403b7ccabb7f954935b skipped feat(telemetry): count browser tools agents use besides Orchestrator's browser (#9760)
+1c953cc0a34b91be5c0f146543208c9a5e36e5f3 taken fix(telemetry): send ao browser command paths as plain words (#9755) [порт: remoteCommandTokens заменён на канонический набор origin/main целиком (форковый был короче из-за скипнутых allowlist-коммитов, автомерж-тест требовал полный набор); докам добавлен только параграф про command_path, апстримовские Sentry-абзацы не взяты]
+44ab860c5ed435665e9d53f7be9a027483ddd023 taken fix(reviewer/agy): reuse host Agy login across isolated reviewer homes (#9196)
+7efa7a66566206b1fb1bb931aa05288bde7b61be taken fix(browser): keep deleted profile bindings temporary (#10018)
+3a8c6ba6a108917e293b0b0eac780cffefeb0e01 skipped feat(chat): open a read onto the file itself (#9400)
+bbc638691f6f79ea302c12a0dce4d746e0d4fd7a skipped fix: restrict PostHog telemetry to release builds (#9904) — фикс на скипнутых в форке поверхностях (telemetry/environment.go, cli/serve.go, quit-telemetry/exit-feedback, packages/mobile, linux-arm64 workflow); локальная сборка владельца и есть релиз, ~15 конфликтных файлов, решение владельца 08.12: скип
+1b743472e3afd2eca2460d5932f376cedc5d20cc skipped fix(ui): tab close and menu buttons stay at full strength (#10041) — правит апстримовую таб-обвязку (TerminalTabFrame-константы, TabCloseButton, TabContextMenu), которой в HEAD форка нет вовсе; форковый таб-UI свой
+f7d929dac94ba7778a1cefebdd215b82ffd56d2b skipped fix(activity): stop stale Working on harnesses without a detector (#7610) — quiet-детектор опирается на апстримовые поля Observer (dataDir/startAfter/rechecks/sessionEnv), форковый обсервер структурно другой (staleActiveTo, settle-pull после #273); порт = сведение двух обсерверов, фиксу не на чем работать
+44bed389d39e4f333c2e23001775a53a14ea1ed6 skipped fix(desktop): keep the restored maximized state when focus shows the window first (#9397) — фикс восстанавливает maximize/fullscreen при раннем show, но форк вообще не хранит/не восстанавливает maximize-состояние окна (только уведомления renderer); restore-механики нет, фиксу не на чем работать
+51182ec9ba1bd345d9f6b4c3592e5766b9bbfc89 skipped feat(bots): new-bot pop-up every time; setup asked in the bot's chat (#9553)
+49f1f31b35e58f2a812e779766d2d599023f2fc6 skipped feat(chat): add artifacts as context from the composer's + menu (#9858)
+c923eeb3346fc42e7e77303b7624d6f8dba569c6 taken fix(session): open workspace files whose names start or end with a space (#10032) [порт: фикс TrimSpace-паттерна в шести живых хендлерах форка + listWorkspaceTree blank-check + service-level path-тесты; memory/file-хендлеры и их тесты (fork-отсутствуют) не взяты, sessions_test.go сведён fork-стороной]
