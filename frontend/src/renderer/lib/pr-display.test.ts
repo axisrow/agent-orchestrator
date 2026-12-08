@@ -367,7 +367,7 @@ describe("prCardPresentation", () => {
 		expect(presentation.primary.breathe).toBe(false);
 	});
 
-	it("clamps an overdue retry to zero seconds", () => {
+	it("omits an overdue retry instead of counting down to zero seconds (issue #403)", () => {
 		const presentation = prCardPresentation(
 			summary({
 				readinessCheck: {
@@ -379,13 +379,85 @@ describe("prCardPresentation", () => {
 			}),
 		);
 
-		expect(presentation.readiness?.detail).toContain("Next retry in 0s");
+		expect(presentation.readiness?.detail).toContain("connection reset by peer");
+		expect(presentation.readiness?.detail).not.toMatch(/Next retry in \d+s/);
 	});
 
 	it("keeps the healthy flow free of readiness-check errors", () => {
 		const presentation = prCardPresentation(summary({}));
 		expect(presentation.readiness?.label).toBe("Mergeable");
 		expect(presentation.primary.label).not.toBe("Readiness check failed");
+	});
+
+	// Issue #403's two live cases: facts froze for the length of a provider
+	// outage while the card kept rendering the snapshot as live. Both sat
+	// inside the old one-hour blind window; the marker must fire well inside it.
+	it("names the facts' age in place of a merge verdict gone stale (issue #403)", () => {
+		const aged = summary({ lastSeenAt: new Date(Date.now() - 20 * 60_000).toISOString() });
+		const presentation = prCardPresentation(aged);
+
+		expect(prFactsStale(aged)).toBe(true);
+		expect(presentation.primary).toMatchObject({ key: "lifecycle", label: "Facts 20m old", tone: "warning", breathe: false });
+		// An open PR's card shows its rows and this verdict line rather than the
+		// badge, so no merge verdict may stand there in the age's place.
+		expect(presentation.readiness).toMatchObject({ label: "Facts 20m old", tone: "warning" });
+		expect(presentation.readiness?.detail).toContain("out of date");
+	});
+
+	it("leads a stale checks-running card with the age, and nothing on it breathes (issue #403)", () => {
+		const presentation = prCardPresentation(
+			summary({
+				ci: { autoInjectCI: true, state: "pending", failingChecks: [] },
+				mergeability: { state: "unknown", reasons: [], prUrl: "https://github.com/acme/repo/pull/7" },
+				lastSeenAt: new Date(Date.now() - 41 * 60_000).toISOString(),
+			}),
+		);
+
+		expect(presentation.primary).toMatchObject({ label: "Facts 41m old", tone: "warning" });
+		// The snapshot's rows stay for reference, but they are not live state.
+		expect(presentation.statusRows?.some((row) => row.label === "Checks running")).toBe(true);
+		for (const row of [presentation.primary, ...presentation.supporting, ...presentation.statusRows ?? []]) {
+			expect(row.breathe).toBe(false);
+		}
+		expect(presentation.readiness).toMatchObject({ label: "Facts 41m old", tone: "warning" });
+	});
+
+	it("keeps the readiness-failure reason on its row and still leads with the age on old facts", () => {
+		const presentation = prCardPresentation(
+			summary({
+				ci: { autoInjectCI: true, state: "unknown", failingChecks: [] },
+				mergeability: { state: "unknown", reasons: [], prUrl: "https://github.com/acme/repo/pull/7" },
+				lastSeenAt: new Date(Date.now() - 90 * 60_000).toISOString(),
+				readinessCheck: {
+					attempts: 4,
+					lastError: "http2: timeout awaiting response headers",
+					lastFailedAt: new Date(Date.now() - 30_000).toISOString(),
+					nextRetryAt: new Date(Date.now() + 45_000).toISOString(),
+				},
+			}),
+		);
+
+		expect(presentation.primary.label).toBe("Facts 1h old");
+		// The verdict line gives the age, not a live-looking retry plan.
+		expect(presentation.readiness).toMatchObject({ label: "Facts 1h old", tone: "warning" });
+		expect(presentation.statusRows?.find((row) => row.key === "ci")).toMatchObject({ label: "Readiness check failed" });
+		expect(presentation.statusRows?.find((row) => row.key === "ci")?.detail).toContain("http2: timeout awaiting response headers");
+	});
+
+	it("leads a stale draft with its age too", () => {
+		const presentation = prCardPresentation(
+			summary({ state: "draft", lastSeenAt: new Date(Date.now() - 20 * 60_000).toISOString() }),
+		);
+		expect(presentation.primary.label).toBe("Facts 20m old");
+	});
+
+	it("keeps a fresh snapshot's verdicts intact", () => {
+		const fresh = summary({ lastSeenAt: new Date(Date.now() - 14 * 60_000).toISOString() });
+		const presentation = prCardPresentation(fresh);
+
+		expect(prFactsStale(fresh)).toBe(false);
+		expect(presentation.readiness).toMatchObject({ label: "Mergeable", tone: "success" });
+		expect(presentation.primary.label).toBe("Ready to merge");
 	});
 
 	it("treats an empty check rollup as terminal no-checks, not an eternal load (issue #170)", () => {
@@ -1242,10 +1314,31 @@ describe("prFactsStale", () => {
 		expect(presentation.readiness?.label).toMatch(/old/);
 		// Fresh facts keep the green verdict. The presentation reads the real
 		// clock here too, so the fresh stamp moves with it — a fixed date rots
-		// past the one-hour threshold and fails the suite from then on.
+		// past the threshold and fails the suite from then on.
 		const freshPresentation = prCardPresentation(summary({ lastSeenAt: new Date(Date.now() - 60_000).toISOString() }));
 		expect(freshPresentation.primary.label).toBe("Ready to merge");
 		expect(freshPresentation.readiness?.tone).toBe("success");
+	});
+
+	it("judges freshness by observation stamps alone, never by the PR's own update time", () => {
+		// A quiet PR's updatedAt says when it last changed, not when AO last
+		// looked: read as freshness, it marks every settled card stale.
+		const quiet = new Date(now - PR_FACTS_STALE_MS - 60_000).toISOString();
+		expect(prFactsStale(summary({ lastSeenAt: undefined, observedAt: undefined, updatedAt: quiet }), now)).toBe(false);
+	});
+
+	it("never marks a merged or closed pull request stale", () => {
+		const old = new Date(now - PR_FACTS_STALE_MS - 60_000).toISOString();
+		expect(prFactsStale(summary({ state: "merged", lastSeenAt: old }), now)).toBe(false);
+		expect(prFactsStale(summary({ state: "closed", lastSeenAt: old }), now)).toBe(false);
+	});
+
+	it("does not judge a PR known only from session facts stale while its summary loads", () => {
+		const old = new Date(now - PR_FACTS_STALE_MS - 60_000).toISOString();
+		const fact: PullRequestFacts = { url: "https://github.com/acme/repo/pull/7", number: 7, state: "open", ci: "passing", review: "approved", mergeability: "mergeable", reviewComments: false, updatedAt: old };
+		const [placeholder] = sessionPRDisplaySummaries(sessionWith({ prs: [fact] }), []);
+		expect(prFactsStale(placeholder!, now)).toBe(false);
+		expect(prCardPresentation(placeholder!).primary.label).toBe("Ready to merge");
 	});
 });
 

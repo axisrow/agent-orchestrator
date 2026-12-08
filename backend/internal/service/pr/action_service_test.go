@@ -369,6 +369,33 @@ func TestActionServiceMerge_PersistentOutageExhaustsRetries(t *testing.T) {
 	}
 }
 
+// A second click after a failed one checks the provider again at once: nothing
+// from the first click's outage, neither its answer nor a backoff window, sits
+// in front of the next merge (issue #403).
+func TestActionServiceMerge_SecondClickChecksTheProviderAnew(t *testing.T) {
+	pr, scm := mergeableActionFixture()
+	scm.fetchErrs = []error{
+		errors.New("github scm: POST graphql: net/http: TLS handshake timeout"),
+		errors.New("github scm: POST graphql: context deadline exceeded"),
+	}
+	svc := NewActionService(ActionDeps{Store: &fakeActionStore{pr: pr, ok: true}, Reader: scm, Merger: scm, RetryBackoff: time.Millisecond})
+	request := MergeRequest{PRID: "42", PRURL: pr.URL, ExpectedHeadSHA: pr.HeadSHA}
+	_, err := svc.Merge(context.Background(), request)
+	if !errors.Is(err, ErrPRProviderUnavailable) || scm.mergeCalls != 0 {
+		t.Fatalf("first click: err=%v merge calls=%d, want provider unavailable and no squash", err, scm.mergeCalls)
+	}
+	firstClickFetches := scm.fetchCalls
+
+	// The provider is back: the next click reads it afresh and merges.
+	result, err := svc.Merge(context.Background(), request)
+	if err != nil || result.State != domain.PRStateMerged || result.MergeCommitSHA != "merge-sha" {
+		t.Fatalf("second click: result=%+v err=%v, want a merge", result, err)
+	}
+	if scm.fetchCalls != firstClickFetches+1 || scm.mergeCalls != 1 {
+		t.Fatalf("second click: fetch calls=%d merge calls=%d, want one fresh read and one squash", scm.fetchCalls, scm.mergeCalls)
+	}
+}
+
 // A retry whose refresh finds the PR already merged reports success without a
 // second squash: the earlier click won, and the lost response must not become
 // an error or a duplicate merge.

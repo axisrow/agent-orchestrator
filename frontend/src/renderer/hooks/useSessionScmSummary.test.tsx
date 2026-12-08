@@ -1,12 +1,13 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, renderHook, waitFor } from "@testing-library/react";
+import { act, render, renderHook, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
+import { PRCardStatusSummary } from "../components/PRSummaryDisplay";
 import { apiClient } from "../lib/api-client";
-import { prCardPresentation, sessionPRDisplaySummaries } from "../lib/pr-display";
+import { PR_FACTS_STALE_MS, prCardPresentation, prFactsStale, sessionPRDisplaySummaries } from "../lib/pr-display";
 import type { PullRequestFacts, WorkspaceSession, WorkspaceSummary } from "../types/workspace";
 import type { SessionPRSummary } from "./useSessionScmSummary";
-import { sessionScmSummaryQueryKey, usePRFactsRefresh, useSessionScmSummary } from "./useSessionScmSummary";
+import { sessionScmSummaryQueryKey, usePRFactsClock, usePRFactsRefresh, useSessionScmSummary } from "./useSessionScmSummary";
 import { workspaceQueryKey } from "./useWorkspaceQuery";
 
 const { listSessionPullRequestsMock, subscribeSessionEventsMock, refreshPostMock } = vi.hoisted(() => ({
@@ -370,6 +371,105 @@ describe("useSessionScmSummary draft badge timing", () => {
 	});
 });
 
+// A tracked PR as the daemon summarizes it; its stamps default to "just seen".
+const scmCard = (overrides: Partial<SessionPRSummary> = {}): SessionPRSummary => ({
+	url: "https://github.com/acme/app/pull/9",
+	htmlUrl: "https://github.com/acme/app/pull/9",
+	number: 9,
+	title: "Stale card",
+	state: "open",
+	provider: "github",
+	repo: "acme/app",
+	author: "ada",
+	sourceBranch: "fix/card",
+	targetBranch: "main",
+	headSha: "abc123",
+	additions: 1,
+	deletions: 0,
+	changedFiles: 1,
+	ci: { autoInjectCI: true, state: "passing", failingChecks: [] },
+	review: { decision: "none", hasUnresolvedHumanComments: false, unresolvedBy: [] },
+	mergeability: { state: "mergeable", reasons: [], prUrl: "https://github.com/acme/app/pull/9", conflictFiles: [] },
+	updatedAt: new Date().toISOString(),
+	observedAt: new Date().toISOString(),
+	lastSeenAt: new Date().toISOString(),
+	...overrides,
+});
+
+// Issue #403's repro, red-green on a mocked SCM feed: the daemon's facts froze
+// for the length of a provider outage while the card kept serving the snapshot
+// as live — "Mergeable" with a Merge button, and "Checks running" for 41
+// minutes against a provider that had long finished. The card must mark the
+// facts' age and must replace the snapshot with fresh facts the moment the
+// feed delivers them, within one render tick.
+describe("PR card on a mocked SCM feed (issue #403)", () => {
+	const frozen = () => new Date(Date.now() - 41 * 60_000).toISOString();
+
+	function serve(prs: SessionPRSummary[]) {
+		vi.mocked(apiClient.GET).mockImplementation(async (path) => {
+			if (path === "/api/v1/sessions/{sessionId}/pr") {
+				return { data: { sessionId: "sess-1", prs, linkedPrs: [] } } as never;
+			}
+			throw new Error(`unexpected GET ${String(path)}`);
+		});
+	}
+
+	function CardHarness() {
+		const query = useSessionScmSummary("sess-1", true);
+		const pr = query.data?.prs[0];
+		return pr ? <PRCardStatusSummary pr={pr} /> : null;
+	}
+
+	it("marks a stale snapshot as stale and converges to fresh facts in one tick", async () => {
+		serve([scmCard({ ci: { autoInjectCI: true, state: "pending", failingChecks: [] }, lastSeenAt: frozen(), observedAt: frozen(), updatedAt: frozen() })]);
+		const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		render(
+			<QueryClientProvider client={queryClient}>
+				<CardHarness />
+			</QueryClientProvider>,
+		);
+
+		await waitFor(() => expect(screen.getAllByText("Facts 41m old").length).toBeGreaterThan(0));
+		expect(screen.queryByText("Mergeable")).not.toBeInTheDocument();
+		expect(screen.queryByText(/Next retry in 0s/)).not.toBeInTheDocument();
+
+		serve([scmCard()]);
+		await act(async () => {
+			await queryClient.refetchQueries({ queryKey: sessionScmSummaryQueryKey("sess-1", undefined), exact: true });
+		});
+		await waitFor(() => expect(screen.getByText("Mergeable")).toBeInTheDocument());
+		expect(screen.queryByText(/Facts \d+[mhd] old/)).not.toBeInTheDocument();
+	});
+});
+
+// A card left open must not wait for a refetch, an event or a click to notice
+// its facts have gone stale: it renders again at the threshold, and once a
+// minute after that so the age it names keeps counting.
+describe("usePRFactsClock", () => {
+	it("renders again when facts age into stale, then each minute while they stay stale", () => {
+		vi.useFakeTimers();
+		try {
+			const pr = scmCard({ lastSeenAt: new Date(Date.now() - PR_FACTS_STALE_MS + 1_000).toISOString() });
+			let renders = 0;
+			function Status() {
+				renders += 1;
+				usePRFactsClock([pr]);
+				return <output>{prFactsStale(pr) ? "stale" : "fresh"}</output>;
+			}
+			render(<Status />);
+			expect(screen.getByText("fresh")).toBeInTheDocument();
+
+			act(() => { vi.advanceTimersByTime(1_100); });
+			expect(screen.getByText("stale")).toBeInTheDocument();
+			const atThreshold = renders;
+			act(() => { vi.advanceTimersByTime(60_000); });
+			expect(renders).toBe(atThreshold + 1);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+});
+
 // The one-shot provider peek (#338): a card opened onto stale facts asks the
 // daemon once, patches the fresh facts into its cached summaries read-only,
 // and lets the workspace list follow. The regression case is the terminated
@@ -520,7 +620,7 @@ describe("usePRFactsRefresh", () => {
 		refreshPostMock.mockReset().mockRejectedValue(new Error("provider down"));
 		const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 		// Freshness is judged against the real clock, so the fresh stamp moves
-		// with it: a fixed date aged past the one-hour threshold and the card
+		// with it: a fixed date aged past the staleness threshold and the card
 		// started asking, flaking the call count.
 		const freshStamp = new Date(Date.now() - 60_000).toISOString();
 		const fresh = staleSummary({
@@ -542,5 +642,49 @@ describe("usePRFactsRefresh", () => {
 		const cached = queryClient.getQueryData<{ prs: SessionPRSummary[] }>(sessionScmSummaryQueryKey("sess-1", undefined));
 		expect(cached?.prs[0]?.state).toBe("open");
 		expect(invalidate).not.toHaveBeenCalled();
+	});
+
+	// Issue #403: a card left open through a provider outage has to come back
+	// by itself. The daemon answers a dead provider with the PR missing, not
+	// with an error, and nothing else may refetch a PR that did not change, so
+	// a peek that found nothing is looked at again: half a minute later, then
+	// backing off, until fresh facts land and the stale spell ends.
+	it("looks again on a backoff while the peek keeps missing the PR, and stops once fresh facts land", async () => {
+		vi.useFakeTimers({ shouldAdvanceTime: true });
+		try {
+			refreshPostMock.mockReset().mockResolvedValue({ data: { ok: true, sessionId: "sess-1", refreshedAt: old, prs: [] } });
+			const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+			seedCard(queryClient, [staleSummary()]);
+			renderHook(() => usePRFactsRefresh("sess-1", staleSummary(), undefined, true), {
+				wrapper: ({ children }: { children: ReactNode }) => <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>,
+			});
+
+			await waitFor(() => expect(refreshPostMock).toHaveBeenCalledTimes(1));
+			await act(async () => { vi.advanceTimersByTime(29_000); });
+			expect(refreshPostMock).toHaveBeenCalledTimes(1);
+			await act(async () => { vi.advanceTimersByTime(1_100); });
+			await waitFor(() => expect(refreshPostMock).toHaveBeenCalledTimes(2));
+			await act(async () => { vi.advanceTimersByTime(60_100); });
+			await waitFor(() => expect(refreshPostMock).toHaveBeenCalledTimes(3));
+
+			// The provider is back: the next look lands and the card is fresh again.
+			const fresh = new Date().toISOString();
+			refreshPostMock.mockResolvedValue({
+				data: {
+					ok: true,
+					sessionId: "sess-1",
+					refreshedAt: fresh,
+					prs: [{ url: prUrl, number: 1361, state: "merged", ci: "passing", review: "none", mergeability: "mergeable", updatedAt: fresh }],
+				},
+			});
+			await act(async () => { vi.advanceTimersByTime(120_100); });
+			await waitFor(() => {
+				expect(queryClient.getQueryData<{ prs: SessionPRSummary[] }>(sessionScmSummaryQueryKey("sess-1", undefined))?.prs[0]?.state).toBe("merged");
+			});
+			await act(async () => { vi.advanceTimersByTime(10 * 60_000); });
+			expect(refreshPostMock).toHaveBeenCalledTimes(4);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });

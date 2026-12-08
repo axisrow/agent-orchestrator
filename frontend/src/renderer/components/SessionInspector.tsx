@@ -63,6 +63,7 @@ import { AwakeControl } from "./AwakeControl";
 import { SessionAccountSummary } from "./SessionAccountSummary";
 import {
 	sessionScmSummaryQueryKey,
+	usePRFactsClock,
 	usePRFactsRefresh,
 	useSessionScmSummary,
 	type SessionPRReference,
@@ -1000,12 +1001,15 @@ function PRSummaryCard({
 	const queryClient = useQueryClient();
 	const workspaceKey = workspaceQueryKeyForHost(hostId);
 	const { client: cloudClient, baseUrl: cloudBaseUrl } = useCloudCp();
+	// A card left open must notice by itself when its facts age into stale.
+	usePRFactsClock([pr]);
 	const presentation = prCardPresentation(pr, aoReview);
 	// Merge acts on the snapshot, so it must be fresh: stale facts keep the
-	// button down until the one-shot refresh below reconciles them (#338).
+	// button down until the refresh below reconciles them (#338).
 	// Merging an already-merged PR stays safe on its own (#315).
 	const canMerge = prCanMerge(pr, aoReview) && !prFactsStale(pr) && Boolean(pr.url && pr.headSha);
-	usePRFactsRefresh(sessionId, pr, hostId, !cloudOrgId);
+	// The browser-only preview has no daemon to peek.
+	usePRFactsRefresh(sessionId, pr, hostId, !cloudOrgId && !usePreviewData);
 	// The repository's default branch, what an ordinary merge targets. A failed
 	// read leaves the guard silent rather than blocking merges.
 	const defaultBranch = usePRDefaultBranch(pr, hostId, pr.state === "open" || pr.state === "draft").data;
