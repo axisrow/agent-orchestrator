@@ -1124,7 +1124,7 @@ func (s *Service) publishSubmitted(ctx context.Context, workerID domain.SessionI
 	s.publishMu.Lock()
 	defer s.publishMu.Unlock()
 	for i := range runs {
-		if s.publishOne(ctx, workerID, &runs[i].run, publishSubmit) {
+		if s.publishOne(ctx, workerID, &runs[i].run, publishSubmit, "") {
 			s.schedulePublicationRecovery(ctx, workerID, &runs[i].run)
 		}
 	}
@@ -1170,7 +1170,7 @@ func (s *Service) RetryPublication(ctx context.Context, workerID domain.SessionI
 		}
 		cancel()
 	}
-	s.publishOne(ctx, workerID, &run, publishExplicit)
+	s.publishOne(ctx, workerID, &run, publishExplicit, "")
 	published, _, err := s.store.GetReviewRun(ctx, runID)
 	if err != nil {
 		return run, nil
@@ -1190,13 +1190,20 @@ const (
 	publishSubmit publishMode = iota
 	publishExplicit
 	publishAuto
+	// publishReconcile is a recovery pass that must not post: the pull
+	// request's current metadata could not be confirmed, so it only
+	// reconciles the existing-publication proof and records a reason (fork
+	// issue #407).
+	publishReconcile
 )
 
 // publishOne runs one publication attempt for the run under the publish mutex.
 // It reports whether the attempt ended with an outcome-unknown POST failure —
 // the ambiguity the automatic recovery (fork issue #407) reconciles and retries
-// on a bounded budget — so the caller can arm one follow-up pass.
-func (s *Service) publishOne(ctx context.Context, workerID domain.SessionID, run *domain.ReviewRun, mode publishMode) bool {
+// on a bounded budget — so the caller can arm one follow-up pass. For a
+// publishReconcile pass, unconfirmedReason is the recorded reason the pass
+// could not confirm the pull request's current metadata; the other modes pass "".
+func (s *Service) publishOne(ctx context.Context, workerID domain.SessionID, run *domain.ReviewRun, mode publishMode, unconfirmedReason string) bool {
 	// The publish mutex serializes attempts, but the caller's run copy was
 	// fetched before the lock: a concurrent identical submission may have
 	// published and persisted the new state meanwhile. Re-read it so the
@@ -1249,6 +1256,16 @@ func (s *Service) publishOne(ctx context.Context, workerID domain.SessionID, run
 				state = ""
 			}
 			s.recordPublishState(ctx, run, domain.ReviewPublishPublished, result.ReviewID, state, "")
+			return false
+		}
+		if mode == publishReconcile {
+			// Fork issue #407: this pass could not confirm the pull request's
+			// current metadata, so the open and head checks below would decide
+			// on stored facts the provider may have moved past. The
+			// reconciliation above stands (a found marker is provider proof);
+			// posting on those facts does not — the reason names the manual
+			// recovery instead.
+			s.recordPublishState(ctx, run, domain.ReviewPublishUncertain, "", "", unconfirmedReason)
 			return false
 		}
 		if run.PublishState == domain.ReviewPublishPublishing && lookupErr == nil {
