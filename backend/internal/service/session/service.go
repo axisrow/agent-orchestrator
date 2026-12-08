@@ -248,6 +248,9 @@ type Service struct {
 	// resolveStampOverride injects provider-stamp resolution for tests so
 	// staleness never reads the developer's real ~/.claude. nil uses agentcreds.
 	resolveStampOverride func(ctx context.Context, workingDir string, projectEnv map[string]string) (string, string)
+	// createdPRClaims holds the session and URL of each created PR being
+	// claimed in the background, so one PR reported twice is claimed once.
+	createdPRClaims sync.Map
 	// signalCapable reports whether a harness has a hook pipeline that can
 	// deliver activity signals at all. Only capable harnesses are eligible for
 	// the no_signal downgrade: a hook-less harness staying silent forever is

@@ -38,6 +38,7 @@ type APIDeps struct {
 	DesktopWorkspaces controllers.DesktopWorkspaceService
 	Activity          controllers.ActivityRecorder
 	PRRefresh         controllers.PRRefresher
+	CreatedPRs        controllers.CreatedPRClaimer
 	// PushWatch reconciles worker branch tips after post-tool-use hooks so a
 	// push becomes an immediate daemon event; nil leaves the activity hook
 	// without push detection.
@@ -205,6 +206,7 @@ func newAPIWithLogger(cfg config.Config, deps APIDeps, log *slog.Logger) *API {
 			Projects:                 deps.Projects,
 			Activity:                 deps.Activity,
 			PRRefresh:                deps.PRRefresh,
+			CreatedPRs:               deps.CreatedPRs,
 			PushWatch:                deps.PushWatch,
 			DataDir:                  cfg.DataDir,
 			Usage:                    deps.UsageHooks,

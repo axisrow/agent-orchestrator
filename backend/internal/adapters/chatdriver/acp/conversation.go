@@ -95,6 +95,9 @@ type conversation struct {
 	decodeConversationID func(string) (string, error)
 	canDeleteFork        bool
 	unadoptedForkID      string
+	// harness names the ACP-backed agent this conversation serves. Only
+	// Antigravity's run_command names its exit code in the result text.
+	harness domain.AgentHarness
 
 	mu                sync.Mutex
 	sessionID         string

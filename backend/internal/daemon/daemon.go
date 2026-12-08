@@ -321,8 +321,12 @@ func Run() error {
 	// so the poll kick is created up front and late-binds the observer in
 	// startSCMObserver; PR-changed signals go through it the same way.
 	scmKick := &scmPollKick{}
+	// Created PRs are claimed by the session service, which starts later, so
+	// the chat service holds a late-bound handle to it.
+	createdPRs := &createdPRClaimer{}
 	chatSvc := chatsvc.New(chatsvc.Options{
 		PRChanged:           scmKick.RequestSessionRefresh,
+		PRCreated:           createdPRs.ClaimCreatedPRs,
 		Store:               store,
 		Sessions:            store,
 		Renders:             attachmentstore.New(cfg.DataDir),
@@ -486,6 +490,7 @@ func Run() error {
 		}
 		return fmt.Errorf("wire session service: %w", err)
 	}
+	createdPRs.Bind(sessionSvc)
 	sessionSvc.SetChatProviderPreserver(chatSvc.PreservesProviderOnRestart)
 	memoryReader := usagesvc.NewMemoryReader(usagesvc.MemoryReaderDeps{
 		Store: store, Runtime: runtimeAdapter, Reviewers: store, CacheTTL: 2 * time.Second,
@@ -1049,6 +1054,7 @@ func Run() error {
 		Events:             cdcPipe.Broadcaster,
 		Activity:           hookActivity,
 		PRRefresh:          scmKick,
+		CreatedPRs:         createdPRs,
 		UsageHooks:         usageCollector,
 		UsageHookMetrics:   usageCollector.HookMetricsSnapshot,
 		SessionMemory:      memoryReader,

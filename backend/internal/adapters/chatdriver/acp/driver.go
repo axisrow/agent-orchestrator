@@ -751,6 +751,7 @@ func (d *Driver) initialize(
 	conv.historyUserChunkIsMessage = d.cfg.HistoryUserChunkIsMessage
 	conv.plansSpanTurns = d.cfg.PlansSpanTurns
 	conv.requireAdvertised = d.cfg.RequireAdvertisedOptions
+	conv.harness = d.cfg.Harness
 	if proc.reconnected {
 		state := proc.acpState
 		if state == nil || state.SessionID == "" {
