@@ -728,13 +728,26 @@ else
   echo "   OK, без изменений"
 fi
 
-# Три точки (merge-base), а не $BACKUP_TAG..HEAD: последнее сравнивает старый
-# main с новым и включает ЛЮБУЮ апстримную правку queries/ за период — то есть
-# почти всегда истинно, даже когда дельта форка queries/ не касалась. Три
-# точки спрашивают только «поменяла ли ЭТА дельта queries/ относительно её же
-# базы», что и должно гейтить дорогой regen.
-if git diff --name-only origin/main...HEAD -- backend/internal/storage/sqlite/queries/ | grep -q .; then
-  echo "==> дельта форка меняет queries/ — регенерация sqlc..."
+# Входы sqlc — то, что читает `sqlc generate` (пути из backend/sqlc.yaml):
+# запросы, схема и сам конфиг. Гейт спрашивает, трогали ли коммиты ЭТОГО синка
+# (<backup-тег>..HEAD) эти входы; общие предки с origin/main для этого не нужны.
+#
+# До 2026-12-08 сравнивали три точки с origin/main. После переписывания истории
+# апстрима у fork/main и origin/main нет merge-base: `git diff` падал с
+# «no merge base», конвейер `| grep -q .` глотал ошибку, и regen молча не
+# запускался месяцами. Ошибка git теперь тоже роняет синк, а не значит «нет
+# изменений». Диапазон от backup-тега в fixes-only точен: между тегом и HEAD
+# лежат только пики этого синка; в --merge-all он консервативен (regen идемпотентен).
+sqlc_inputs_changed() {
+  git diff --name-only "$1" HEAD -- backend/sqlc.yaml backend/internal/storage/sqlite/queries/ backend/internal/storage/sqlite/migrations/
+}
+SQLC_CHANGED="$(sqlc_inputs_changed "$BACKUP_TAG")" || {
+  echo "!! не смог сравнить входы sqlc с $BACKUP_TAG — regen не будет пропущен молча." >&2
+  exit 1
+}
+if printf '%s\n' "$SQLC_CHANGED" | grep -q .; then
+  echo "==> коммиты синка меняют входы sqlc — регенерация gen/..."
+  printf '%s\n' "$SQLC_CHANGED" | sed 's/^/     /'
   if ! npm run sqlc >/tmp/ao-sync-sqlc.log 2>&1; then
     # proxy.golang.org бывает недоступен (TLS handshake timeout) — ретраим через
     # локальный кэш модулей как file://-прокси: точная версия sqlc уже скачана
@@ -764,6 +777,8 @@ if git diff --name-only origin/main...HEAD -- backend/internal/storage/sqlite/qu
   else
     echo "   OK, без изменений"
   fi
+else
+  echo "   OK: входы sqlc этим синком не менялись ($BACKUP_TAG..HEAD)"
 fi
 
 # 6. npm install — единственная защита от «upstream добавил зависимость,

@@ -141,4 +141,50 @@ done
 	exit 1
 }
 
+# 6. sqlc-гейт (найдено 2026-12-08). Гейт решал «меняла ли дельта queries/» через
+#    `git diff origin/main...HEAD`. После переписывания истории апстрима у fork/main
+#    и origin/main нет общего предка: git падал с «no merge base», конвейер глотал
+#    ошибку, и regen sqlc молча не запускался. Теперь входы sqlc (запросы, схема,
+#    конфиг — то, что читает `sqlc generate`) сравниваются с backup-тегом синка:
+#    общие предки не нужны, а ошибка git — падение, а не «нет изменений».
+[ "$(grep -c 'sqlc_inputs_changed' "$sync")" -ge 2 ] || {
+	echo "!! ao-sync.sh не содержит (или не вызывает) sqlc_inputs_changed" >&2
+	exit 1
+}
+sed -n '/^sqlc_inputs_changed()/,/^}/p' "$sync" > "$tmp/sqlc.sh"
+[ -s "$tmp/sqlc.sh" ] || { echo "!! sqlc_inputs_changed не извлекается из ao-sync.sh" >&2; exit 1; }
+! grep -q '\.\.\.' "$tmp/sqlc.sh" || {
+	echo "!! sqlc_inputs_changed сравнивает через merge-base (три точки): общего предка с origin/main нет, гейт мёртв" >&2
+	exit 1
+}
+git init -q "$tmp/sq"
+(
+	cd "$tmp/sq"
+	git config user.email test@example.com
+	git config user.name test
+	mkdir -p backend/internal/storage/sqlite/queries backend/internal/storage/sqlite/gen
+	printf 'select 1;\n' > backend/internal/storage/sqlite/queries/a.sql
+	git add -A
+	git commit -qm base
+	git tag backup/pre-sync-SQLC
+	# shellcheck disable=SC1090
+	source "$tmp/sqlc.sh"
+	[ -z "$(sqlc_inputs_changed backup/pre-sync-SQLC)" ] || exit 1 # без правок входов — пусто
+	printf 'select 2;\n' >> backend/internal/storage/sqlite/queries/a.sql
+	git commit -qam touch-queries
+	sqlc_inputs_changed backup/pre-sync-SQLC | grep -qx 'backend/internal/storage/sqlite/queries/a.sql' || exit 1
+	mkdir -p backend/internal/storage/sqlite/migrations
+	printf 'create table t(x);\n' > backend/internal/storage/sqlite/migrations/0001_t.sql
+	printf 'schema: x\n' > backend/sqlc.yaml
+	git add -A
+	git commit -qm touch-schema-and-config
+	out="$(sqlc_inputs_changed backup/pre-sync-SQLC)"
+	printf '%s\n' "$out" | grep -qx 'backend/internal/storage/sqlite/migrations/0001_t.sql' || exit 1
+	printf '%s\n' "$out" | grep -qx 'backend/sqlc.yaml' || exit 1
+	if sqlc_inputs_changed no-such-tag >/dev/null 2>&1; then exit 1; fi # ошибка git — ненулевой код
+) || {
+	echo "!! sqlc-гейт решает неверно (пусто без правок / видит queries, схему и конфиг / падает на неверном base)" >&2
+	exit 1
+}
+
 echo "ao-sync.test.sh: OK"
