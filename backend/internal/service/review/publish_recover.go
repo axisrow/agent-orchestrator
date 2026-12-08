@@ -116,16 +116,27 @@ func (s *Service) recoverPublication(ctx context.Context, workerID domain.Sessio
 		return
 	}
 	// Facts AO held when the run finished may be hours stale; refresh the PR so
-	// head validation compares against the provider's current head. A failed
-	// refresh keeps the stored facts, matching the trigger path.
+	// head validation compares against the provider's current head. Unlike the
+	// trigger path, an automatic pass acts on the refresh outcome (fork issue
+	// #407): a failed refresh leaves the stored facts unconfirmed, so the pass
+	// reconciles the existing-publication proof but never posts — an operator's
+	// explicit retry stays the recovery path on stale facts.
+	refreshed := true
+	var refreshErr error
 	if s.prRefresher != nil {
 		refreshCtx, refreshCancel := context.WithTimeout(ctx, prRefreshTimeout)
-		if err := s.prRefresher.RefreshPR(refreshCtx, workerID, run.PRURL); err != nil {
-			slog.Default().WarnContext(ctx, "review publication recovery: refresh PR failed; using stored facts", "session", workerID, "run", runID, "err", err)
+		refreshErr = s.prRefresher.RefreshPR(refreshCtx, workerID, run.PRURL)
+		if refreshErr != nil {
+			refreshed = false
+			slog.Default().WarnContext(ctx, "review publication recovery: refresh PR failed; automatic posting blocked until the provider confirms current metadata", "session", workerID, "run", runID, "err", refreshErr)
 		}
 		refreshCancel()
 	}
-	if s.publishOne(ctx, workerID, &run, publishAuto) {
+	if !refreshed {
+		s.publishOne(ctx, workerID, &run, publishReconcile, fmt.Sprintf("automatic publication postponed: the pull request's current metadata could not be confirmed at the provider (%v); run `ao review publish --session %s --run %s` to recover manually", refreshErr, workerID, run.ID))
+		return
+	}
+	if s.publishOne(ctx, workerID, &run, publishAuto, "") {
 		s.schedulePublicationRecovery(ctx, workerID, &run)
 	}
 }

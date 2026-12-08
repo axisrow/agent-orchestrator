@@ -109,6 +109,15 @@ func autoTestService(t *testing.T, st *fakeStore, pub ports.SCMReviewPublisher) 
 	return New(nil, st, WithReviewPublisher(pub), WithPublicationRetryDelay(time.Millisecond))
 }
 
+// autoTestServiceWithRefresher is autoTestService with a PR refresher wired,
+// the shape the daemon always runs (backend/internal/daemon/lifecycle_wiring.go).
+func autoTestServiceWithRefresher(t *testing.T, st *fakeStore, pub ports.SCMReviewPublisher, r PRRefresher) *Service {
+	t.Helper()
+	svc := autoTestService(t, st, pub)
+	svc.prRefresher = r
+	return svc
+}
+
 func waitForRun(t *testing.T, st *fakeStore, cond func(domain.ReviewRun) bool, msg string) domain.ReviewRun {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
@@ -384,6 +393,96 @@ func TestConcurrentRecoveryAndRetryPublishOnce(t *testing.T) {
 	}
 	if st.run.PublishAttempts != 2 {
 		t.Fatalf("attempts = %d, want the single charged POST", st.run.PublishAttempts)
+	}
+}
+
+// stubRefresher is the offline stand-in for the daemon's PR refresher: it
+// reports whether the provider fetch for current pull request metadata
+// succeeded.
+type stubRefresher struct{ err error }
+
+func (r stubRefresher) RefreshPR(context.Context, domain.SessionID, string) error { return r.err }
+
+// Fork issue #407 remainder: an automatic pass whose provider refresh failed
+// must not decide on stored facts the provider may have moved past — no POST,
+// the run keeps its uncertainty with an actionable reason naming the manual
+// recovery, and the budget stays uncharged.
+func TestAutoRecoveryFailingRefreshBlocksPostAndLeavesReason(t *testing.T) {
+	st := &fakeStore{ok: true}
+	seedRecoveryRun(st, uncertainRun())
+	pub := &fakeGitHubProvider{}
+	svc := autoTestServiceWithRefresher(t, st, pub, stubRefresher{err: errors.New("provider unreachable")})
+
+	if err := svc.RecoverUncertainPublications(context.Background()); err != nil {
+		t.Fatalf("RecoverUncertainPublications: %v", err)
+	}
+	if pub.calls != 0 {
+		t.Fatalf("POSTs = %d, want none without confirmed provider metadata", pub.calls)
+	}
+	st.mu.Lock()
+	got := st.run
+	st.mu.Unlock()
+	if got.PublishState != domain.ReviewPublishUncertain || !strings.Contains(got.PublishError, "ao review publish") {
+		t.Fatalf("run = publish %q err %q, want uncertain with the manual recovery option", got.PublishState, got.PublishError)
+	}
+	if !strings.Contains(got.PublishError, "metadata") {
+		t.Fatalf("error = %q, want the unconfirmed-metadata cause", got.PublishError)
+	}
+	if got.PublishAttempts != 0 {
+		t.Fatalf("attempts = %d, want the blocked pass to charge no budget", got.PublishAttempts)
+	}
+	time.Sleep(20 * time.Millisecond)
+	pub.mu.Lock()
+	calls := pub.calls
+	pub.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("POSTs after waiting = %d, want no chained pass", calls)
+	}
+}
+
+// Healthy control for the metadata gate: when the refresh confirms the
+// provider's current facts, the existing bounded recovery still publishes —
+// one budgeted POST on a definitive not-found.
+func TestAutoRecoveryConfirmedMetadataStillPublishes(t *testing.T) {
+	st := &fakeStore{ok: true}
+	seedRecoveryRun(st, uncertainRun())
+	pub := &fakeGitHubProvider{}
+	svc := autoTestServiceWithRefresher(t, st, pub, stubRefresher{})
+
+	if err := svc.RecoverUncertainPublications(context.Background()); err != nil {
+		t.Fatalf("RecoverUncertainPublications: %v", err)
+	}
+	got := waitForRun(t, st, func(r domain.ReviewRun) bool { return r.PublishState == domain.ReviewPublishPublished }, "confirmed-metadata recovery never published")
+	if pub.calls != 1 {
+		t.Fatalf("POSTs = %d, want the single budgeted retry", pub.calls)
+	}
+	if got.PublishAttempts != 1 {
+		t.Fatalf("attempts = %d, want 1", got.PublishAttempts)
+	}
+}
+
+// The metadata gate blocks posting only: a publication the provider already
+// holds still reconciles — a provider read is proof — when the refresh failed.
+func TestAutoRecoveryFailingRefreshStillReconcilesExistingPublication(t *testing.T) {
+	st := &fakeStore{ok: true}
+	seedRecoveryRun(st, uncertainRun())
+	pub := &fakeGitHubProvider{}
+	pub.reviewBodies = append(pub.reviewBodies, "The saved review text.\n\n<!-- ao-review-run:run-1 -->")
+	pub.reviewIDs = append(pub.reviewIDs, "gh-1")
+	pub.reviewStates = append(pub.reviewStates, "COMMENTED")
+	svc := autoTestServiceWithRefresher(t, st, pub, stubRefresher{err: errors.New("provider unreachable")})
+
+	if err := svc.RecoverUncertainPublications(context.Background()); err != nil {
+		t.Fatalf("RecoverUncertainPublications: %v", err)
+	}
+	if pub.calls != 0 {
+		t.Fatalf("POSTs = %d, want reconciliation to post nothing", pub.calls)
+	}
+	st.mu.Lock()
+	got := st.run
+	st.mu.Unlock()
+	if got.PublishState != domain.ReviewPublishPublished || got.GithubReviewID != "gh-1" {
+		t.Fatalf("run = publish %q id %q, want the held review reconciled", got.PublishState, got.GithubReviewID)
 	}
 }
 
