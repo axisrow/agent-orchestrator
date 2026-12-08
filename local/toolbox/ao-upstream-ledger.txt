@@ -1793,3 +1793,6 @@ e2f71f62518ffdef47b2ce2faea0bfff0af9ada1 skipped Edit computer access for Cloud 
 f73117ca546c00903b0096d76f96f766dfc883f6 skipped fix(mcp): session_restore resumes an agent that exited, like the CLI (#10580)
 0302390503d5eca38a7f454000780a4db2832c35 skipped docs(agents): avoid code comments unless essential (#10623)
 dee72622f3594a01088218f43d800de3d2e7f5b9 skipped fix(connectors): sign in to Vercel and other bare-host servers (#10626)
+1033d0370e17ca86165cba5873036e89fb4bdeab skipped perf(chat): leave settled rows out of a streaming chat's tail refresh (#9462)
+85ac06f4ba52806b44e62bd000670afbc82046fe skipped feat(remote): gzip the event stream for a remote desktop that asks (#9450)
+5af6caa0a1f654f5db57980b30d103c9709c9708 skipped fix(mcp): shorter tool answers and errors that name the next step (#10628) — продолжение выпиленного mcpserver (та же цепочка, что #10580): 10 из 12 файлов absent-in-HEAD, остаток (mcp_test.go 2 строки, README) описывает поведение сервера, которого в форке нет
