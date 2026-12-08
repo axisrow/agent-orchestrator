@@ -41,6 +41,7 @@ import (
 	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
 	projectsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/project"
 	sessionsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/session"
+	settingssvc "github.com/aoagents/agent-orchestrator/backend/internal/service/settings"
 	usagesvc "github.com/aoagents/agent-orchestrator/backend/internal/service/usage"
 	sessionmanager "github.com/aoagents/agent-orchestrator/backend/internal/session_manager"
 	"github.com/aoagents/agent-orchestrator/backend/internal/workspacewatch"
@@ -209,6 +210,13 @@ type UsageHookRecorder interface {
 	RecordHook(ctx context.Context, id domain.SessionID, signal usagesvc.HookSignal) error
 }
 
+// ScmProxySource supplies the user's explicit SCM proxy URL. The settings
+// service satisfies it structurally; the daemon wires it so SCM_UNAVAILABLE
+// messages can name the active proxy layer.
+type ScmProxySource interface {
+	ScmProxyURL(ctx context.Context) string
+}
+
 // SessionsController owns the session routes. Nil keeps routes registered but
 // returns OpenAPI-backed 501s.
 type SessionsController struct {
@@ -216,6 +224,10 @@ type SessionsController struct {
 	Projects interface {
 		Get(context.Context, domain.ProjectID) (projectsvc.GetResult, error)
 	}
+	// ScmProxy supplies the user's explicit SCM proxy URL so the
+	// SCM_UNAVAILABLE message can name the active proxy layer (#411); nil
+	// keeps the message layerless, which test servers rely on.
+	ScmProxy                 ScmProxySource
 	Activity                 ActivityRecorder
 	PRRefresh                PRRefresher
 	CreatedPRs               CreatedPRClaimer
@@ -1783,7 +1795,7 @@ func (c *SessionsController) refreshPRs(w http.ResponseWriter, r *http.Request) 
 	}
 	prs, err := c.Svc.PeekSessionPRs(r.Context(), sessionID(r))
 	if err != nil {
-		writeSessionPRError(w, r, err)
+		c.writeSessionPRError(w, r, err)
 		return
 	}
 	out := make([]PeekedSessionPRFacts, len(prs))
@@ -1825,7 +1837,7 @@ func (c *SessionsController) claimPR(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := c.Svc.ClaimPR(r.Context(), sessionID(r), in.PR, sessionsvc.ClaimPROptions{AllowTakeover: allowTakeover})
 	if err != nil {
-		writeSessionPRError(w, r, err)
+		c.writeSessionPRError(w, r, err)
 		return
 	}
 	envelope.WriteJSON(w, http.StatusOK, ClaimPRResponse{OK: true, SessionID: sessionID(r), PRs: sessionPRFacts(res.PRs), BranchChanged: res.BranchChanged, TakenOverFrom: nonNilSessionIDs(res.TakenOverFrom)})
@@ -2808,7 +2820,7 @@ func parseSessionListFilter(r *http.Request) (sessionsvc.ListFilter, error) {
 	return filter, nil
 }
 
-func writeSessionPRError(w http.ResponseWriter, r *http.Request, err error) {
+func (c *SessionsController) writeSessionPRError(w http.ResponseWriter, r *http.Request, err error) {
 	var claimed ports.PRClaimedByActiveSessionError
 	switch {
 	case errors.Is(err, sessionsvc.ErrInvalidPRRef):
@@ -2826,7 +2838,15 @@ func writeSessionPRError(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, sessionsvc.ErrProjectMismatch):
 		envelope.WriteAPIError(w, r, http.StatusUnprocessableEntity, "unprocessable", "PR_PROJECT_MISMATCH", "PR repository must match the project origin, its explicit canonicalRepoURL, or a registered workspace child origin. For workspace projects, check the registered repositories with ao project get <project-id> --json and pass the child's full PR/MR URL. canonicalRepoURL requires a valid root origin and is not a child-repository allowlist. For single-repo forks, configure the upstream HTTPS repository URL with ao project set-config <project-id> --canonical-repo-url <url> (replaces config; preserve existing fields with --config-json). Git remotes alone do not grant trust.", nil)
 	case errors.Is(err, sessionsvc.ErrSCMUnavailable):
-		envelope.WriteAPIError(w, r, http.StatusServiceUnavailable, "unavailable", "SCM_UNAVAILABLE", "SCM unavailable", nil)
+		message := "SCM unavailable"
+		// Name the active proxy layer (#411): during a degraded window the
+		// same TLS timeout text comes out of every layer, so the layer is
+		// the only thing that tells the user which side to fix.
+		if c.ScmProxy != nil {
+			layer := settingssvc.ScmProxyActiveLayer(c.ScmProxy.ScmProxyURL(r.Context()))
+			message += " (active proxy layer: " + layer + ")"
+		}
+		envelope.WriteAPIError(w, r, http.StatusServiceUnavailable, "unavailable", "SCM_UNAVAILABLE", message, nil)
 	default:
 		envelope.WriteError(w, r, err)
 	}
