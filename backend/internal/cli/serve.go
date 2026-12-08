@@ -147,6 +147,15 @@ func (c *commandContext) serveBackground(ctx context.Context, errOut io.Writer, 
 		if err != nil {
 			return nil, err
 		}
+		// Mirror the ready and started paths (review of #418): the wait can
+		// return an unhealthy daemon, and whichever daemon came up may serve
+		// another data dir — neither is reusable.
+		if st.State == stateUnhealthy {
+			return nil, fmt.Errorf("a daemon (pid %d) is running for %s but is not healthy: %s; check it with `ao status` or stop it with `ao stop`", st.PID, cfg.DataDir, st.Error)
+		}
+		if err := c.checkServeDataDir(st, cfg.DataDir); err != nil {
+			return nil, err
+		}
 		c.warnIgnoredPort(errOut, opts.port, st.Port)
 		res := newServeResult(st, true)
 		return &res, nil

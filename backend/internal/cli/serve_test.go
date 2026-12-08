@@ -122,6 +122,44 @@ func TestServeStartsDetachedDaemon(t *testing.T) {
 	}
 }
 
+// TestServeRefusesDaemonThatTurnsUnhealthyWhileBooting: a daemon that goes
+// sick during the booting wait must be refused, not reported as reused ready
+// (review of #418).
+func TestServeRefusesDaemonThatTurnsUnhealthyWhileBooting(t *testing.T) {
+	cfg := setConfigEnv(t)
+	var healthzCalls, readyzCalls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/healthz":
+			if atomic.AddInt32(&healthzCalls, 1) > 1 {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"status":"ok","service":"agent-orchestrator-daemon","pid":%d,"workingDirectory":%q}`, os.Getpid(), cfg.dataDir)
+		case "/readyz":
+			status := "booting"
+			if atomic.AddInt32(&readyzCalls, 1) > 1 {
+				status = "ready"
+			}
+			_, _ = fmt.Fprintf(w, `{"status":%q,"service":"agent-orchestrator-daemon","pid":%d}`, status, os.Getpid())
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	writeRunFileFor(t, cfg, srv)
+
+	deps, started := serveCommandDeps(t)
+	_, _, err := executeCLI(t, deps, "serve")
+	if err == nil || !strings.Contains(err.Error(), "not healthy") {
+		t.Fatalf("err = %v, want not-healthy refusal after the booting wait", err)
+	}
+	if len(*started) != 0 {
+		t.Fatalf("serve started a daemon despite a live one")
+	}
+}
+
 // TestServeRefusesForeignDataDir: a ready daemon serving another data dir must
 // not be reported as reusable — every later command would hit the wrong daemon.
 func TestServeRefusesForeignDataDir(t *testing.T) {
