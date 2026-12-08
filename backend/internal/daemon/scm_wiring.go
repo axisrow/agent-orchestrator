@@ -49,17 +49,6 @@ const (
 	// scmRetryAttempts bounds transport-error retries; scmRetryBackoff holds
 	// the delay before each retry attempt.
 	scmRetryAttempts = 2
-	// scmHTTP2IdlePing arms the HTTP/2 connection health check (issue #412):
-	// GitHub multiplexes every SCM call onto a single h2 connection, and a
-	// socks tunnel can die silently — the local proxy keeps the TCP conn
-	// healthy (its keepalive probes are ACKed by the proxy itself) while the
-	// tunnel's upstream is gone. Without a health check the pooled h2 conn is
-	// then reused forever and every request wedges until the client timeout.
-	// After this much silence the transport pings the conn; if the ping is
-	// not acknowledged (PingTimeout, stdlib default 15s) the conn is closed
-	// and the pool dials a fresh one. Worst-case detection ≈ the 30s client
-	// timeout.
-	scmHTTP2IdlePing = 15 * time.Second
 )
 
 // scmDialer fast-fails unreachable routes; the wiring shares it so tests can
@@ -154,6 +143,19 @@ func isSCMDialFailure(err error) bool {
 // the providers constructed from it can stay singletons for the daemon's life.
 // The transport fast-fails unreachable GitHub routes and retries transient
 // transport errors with a short backoff.
+//
+// The transport is pinned to HTTP/1.1 (issue #412, second round). An h2
+// connection multiplexes every SCM call onto one pooled conn that
+// http.Transport gives no way to evict: a stream that times out awaiting
+// headers only aborts the stream, and a degraded tunnel (half-dead upstream,
+// frames still flowing through the local proxy) keeps answering h2 pings, so
+// neither the idle-ping health check nor any error path ever retires the
+// wedged conn — under steady traffic every call then wedges until its budget,
+// forever. HTTP/1 connections cannot wedge like that: the transport closes a
+// persistConn on a response-header or body timeout, so each failed request
+// takes its conn down with it and the next request dials a fresh one. The
+// daemon's SCM load is effectively sequential, so losing h2 multiplexing
+// costs nothing.
 func newSCMHTTPClient(src scmProxySource, logger *slog.Logger) *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone() //nolint:errcheck // DefaultTransport is always a *http.Transport; the assertion cannot fail
 	transport.Proxy = scmProxyFunc(src, logger)
@@ -161,7 +163,9 @@ func newSCMHTTPClient(src scmProxySource, logger *slog.Logger) *http.Client {
 	transport.TLSHandshakeTimeout = scmTLSHandshakeTimeout
 	transport.ResponseHeaderTimeout = scmResponseHeaderTimeout
 	transport.MaxIdleConnsPerHost = scmMaxIdleConnsPerHost
-	transport.HTTP2 = &http.HTTP2Config{SendPingTimeout: scmHTTP2IdlePing}
+	var protos http.Protocols
+	protos.SetHTTP1(true)
+	transport.Protocols = &protos
 	return &http.Client{Transport: newSCMRetryTransport(transport), Timeout: scmHTTPTimeout}
 }
 
