@@ -735,6 +735,9 @@ func (c *commandContext) runHook(ctx context.Context, agent, event string) error
 	c.emitArtifactNudge(agent, event, sessionID, payload)
 
 	state, hasActivity := activitydispatch.Derive(agent, event, payload)
+	if agent == string(domain.HarnessAgy) && event == "stop" && !hasActivity {
+		return nil
+	}
 	agentSessionID := hookAgentSessionIDForHarness(agent, payload)
 	usage := hookUsageMetadata(agent, payload)
 	hookSource := ""
