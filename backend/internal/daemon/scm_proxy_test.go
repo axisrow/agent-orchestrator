@@ -333,6 +333,103 @@ func TestSCMHTTPClient_CarriesFastFailTimeouts(t *testing.T) {
 	}
 }
 
+// scmSlowHelloListener stretches each accepted connection's first read, which
+// on a tls.Listener delays the server's ServerHello and so drags the client's
+// TLS handshake out to the stretch duration.
+type scmSlowHelloListener struct {
+	inner   net.Listener
+	stretch time.Duration
+}
+
+func (l *scmSlowHelloListener) Accept() (net.Conn, error) {
+	c, err := l.inner.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &scmSlowHelloConn{Conn: c, stretch: l.stretch}, nil
+}
+
+func (l *scmSlowHelloListener) Addr() net.Addr { return l.inner.Addr() }
+
+func (l *scmSlowHelloListener) Close() error { return l.inner.Close() }
+
+// scmSlowHelloConn stalls before the first read — the server's read of the
+// ClientHello — and passes everything else through.
+type scmSlowHelloConn struct {
+	net.Conn
+	stretch time.Duration
+	stalled bool
+	stallMu sync.Mutex
+}
+
+func (c *scmSlowHelloConn) Read(p []byte) (int, error) {
+	c.stallMu.Lock()
+	stall := !c.stalled
+	c.stalled = true
+	c.stallMu.Unlock()
+	if stall {
+		time.Sleep(c.stretch)
+	}
+	return c.Conn.Read(p)
+}
+
+// A degraded socks tunnel turns the TLS handshake into a multi-second wait:
+// issue #425 measured 2.4–3.5s typically with spikes past the old 5s budget,
+// which fast-failed most requests. Hold the server's side of the handshake
+// for a duration between the old 5s and the new 10s budget: the old budget
+// must fail this request, the new one must carry it.
+func TestSCMHTTPClient_TLSHandshakeSurvivesDegradedTunnel(t *testing.T) {
+	if testing.Short() {
+		t.Skip("holds a real TLS handshake for seconds")
+	}
+	clearProxyEnv(t)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	srv.Listener = &scmSlowHelloListener{inner: ln, stretch: 7 * time.Second}
+	srv.StartTLS()
+	defer srv.Close()
+
+	client := newSCMHTTPClient(fakeScmProxySource{}, slog.Default())
+	// The wired client shares the system cert pool; teach it the httptest
+	// server's self-signed certificate without touching anything else.
+	tr, ok := client.Transport.(*scmRetryTransport)
+	if !ok {
+		t.Fatalf("transport = %T, want *scmRetryTransport", client.Transport)
+	}
+	base, ok := tr.base.(*http.Transport)
+	if !ok {
+		t.Fatalf("base transport = %T, want *http.Transport", tr.base)
+	}
+	if base.TLSClientConfig == nil {
+		base.TLSClientConfig = &tls.Config{}
+	}
+	if base.TLSClientConfig.RootCAs == nil {
+		base.TLSClientConfig.RootCAs = x509.NewCertPool()
+	}
+	base.TLSClientConfig.RootCAs.AddCert(srv.Certificate())
+
+	started := time.Now()
+	resp, err := client.Get(srv.URL + "/ok")
+	elapsed := time.Since(started)
+	if err != nil {
+		t.Fatalf("request through a stretched TLS handshake failed after %v: %v", elapsed, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || string(body) != "ok" {
+		t.Fatalf("body = %q, err = %v, want \"ok\"", body, err)
+	}
+	if elapsed < 6*time.Second {
+		t.Fatalf("request returned in %v — the handshake stretch did not engage, the test proves nothing", elapsed)
+	}
+}
+
 // The wired client retries a GET whose connection was reset mid-flight and
 // then succeeds: a transient reset must not cost the request.
 func TestSCMHTTPClient_RetriesGETAcrossResetConnection(t *testing.T) {
