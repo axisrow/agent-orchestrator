@@ -398,12 +398,12 @@ func poisonTLSCert(t *testing.T) tls.Certificate {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}
 }
 
-// newSilentTunnelServer accepts TLS connections, completes the handshake with
-// ALPN h2 selected, then never writes another byte — reads and discards frames
-// forever. It reproduces the failure of issue #412: a socks tunnel that dies
+// newSilentTunnelServer accepts TLS connections, completes the handshake,
+// then never writes another byte — reads and discards frames forever. It
+// reproduces the failure of issue #412: a socks tunnel that dies
 // silently after being established. From the client's side the TCP conn stays
-// healthy (the local proxy ACKs keepalives), but no HTTP/2 frame ever arrives,
-// so the pooled h2 conn looks alive and gets reused forever.
+// healthy (the local proxy ACKs keepalives), but no HTTP frame ever arrives,
+// so the pooled conn looks alive and gets reused forever.
 func newSilentTunnelServer(t *testing.T) string {
 	t.Helper()
 	cert := poisonTLSCert(t)
@@ -445,7 +445,7 @@ func dialSCMThrough(t *testing.T, client *http.Client, silentAddr, healthyURL st
 	if !ok {
 		t.Fatalf("retry base is %T, want *http.Transport", tr.base)
 	}
-	cfg := &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}} //nolint:gosec // test peers use self-signed certs
+	cfg := &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"http/1.1"}} //nolint:gosec // test peers use self-signed certs
 	healthyHost := strings.TrimPrefix(healthyURL, "https://")
 	dials := &atomic.Int32{}
 	base.DialTLSContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -467,10 +467,12 @@ func dialSCMThrough(t *testing.T, client *http.Client, silentAddr, healthyURL st
 	return dials
 }
 
-// The HTTP/2 idle-ping health check must stay armed on the shared SCM client:
-// without it a silently dead socks tunnel wedges every SCM call forever
-// (issue #412).
-func TestSCMHTTPClient_HTTP2IdlePingArmed(t *testing.T) {
+// The SCM transport must stay pinned to HTTP/1.1: an h2 connection
+// multiplexes every call onto one pooled conn that http.Transport cannot
+// evict, so a wedged conn — silently dead or half-degraded with frames still
+// flowing — gets reused forever (issue #412). HTTP/1 conns die with their
+// failed request instead.
+func TestSCMHTTPClient_HTTP1Pinned(t *testing.T) {
 	client := newSCMHTTPClient(fakeScmProxySource{}, slog.Default())
 	tr, ok := client.Transport.(*scmRetryTransport)
 	if !ok {
@@ -480,14 +482,21 @@ func TestSCMHTTPClient_HTTP2IdlePingArmed(t *testing.T) {
 	if !ok {
 		t.Fatalf("retry base is %T, want *http.Transport", tr.base)
 	}
-	if base.HTTP2 == nil || base.HTTP2.SendPingTimeout <= 0 {
-		t.Fatalf("HTTP/2 idle-ping health check not armed: HTTP2=%+v", base.HTTP2)
+	if base.Protocols == nil {
+		t.Fatal("Protocols not set; the transport falls back to auto-negotiation and can pick HTTP/2")
+	}
+	if base.Protocols.HTTP2() {
+		t.Fatal("HTTP/2 must be disabled on the SCM transport")
+	}
+	if !base.Protocols.HTTP1() {
+		t.Fatal("HTTP/1 must stay enabled on the SCM transport")
 	}
 }
 
-// Issue #412 regression: GitHub multiplexes every SCM call onto one h2
-// connection, and a tunnel that dies silently must be health-checked and
-// redialed — not wedged until the client timeout on every call.
+// Issue #412 regression: a tunnel that dies silently must not wedge the
+// pooled conn. Under HTTP/1 the wedged request dies at the header timeout
+// and its conn dies with it; the retry wrapper then dials a healthy conn and
+// the call completes.
 func TestSCMHTTPClient_SilentlyDeadTunnelIsRedialed(t *testing.T) {
 	silentAddr := newSilentTunnelServer(t)
 
@@ -498,16 +507,15 @@ func TestSCMHTTPClient_SilentlyDeadTunnelIsRedialed(t *testing.T) {
 	healthy.StartTLS()
 	defer healthy.Close()
 
-	// Fixed transport: after 200ms of silence the health check pings, the
-	// unacknowledged ping closes the poisoned conn at ~500ms, and the retry
-	// wrapper re-dials a healthy connection.
+	// Scaled budgets: the request wedges on the dead conn for 400ms, the
+	// header timeout closes that conn, and the retry wrapper re-dials a
+	// healthy connection.
 	good := newSCMHTTPClient(fakeScmProxySource{}, slog.Default())
 	dials := dialSCMThrough(t, good, silentAddr, healthy.URL)
 	tr := good.Transport.(*scmRetryTransport).base.(*http.Transport)
-	tr.HTTP2.SendPingTimeout = 200 * time.Millisecond
-	tr.HTTP2.PingTimeout = 300 * time.Millisecond
+	tr.ResponseHeaderTimeout = 400 * time.Millisecond
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, healthy.URL, nil)
 	if err != nil {
@@ -515,35 +523,103 @@ func TestSCMHTTPClient_SilentlyDeadTunnelIsRedialed(t *testing.T) {
 	}
 	resp, err := good.Do(req)
 	if err != nil {
-		t.Fatalf("fixed transport: request through a silently dead tunnel did not recover: %v", err)
+		t.Fatalf("request through a silently dead tunnel did not recover: %v", err)
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK || string(body) != "ok" {
-		t.Fatalf("fixed transport: status=%d body=%q, want 200 ok", resp.StatusCode, body)
+		t.Fatalf("status=%d body=%q, want 200 ok", resp.StatusCode, body)
 	}
 	if dials.Load() != 2 {
-		t.Fatalf("fixed transport: dials=%d, want 2 (dead tunnel, then healthy redial)", dials.Load())
+		t.Fatalf("dials=%d, want 2 (dead tunnel, then healthy redial)", dials.Load())
 	}
+}
 
-	// Buggy transport (pre-fix: no health check): the same scenario wedges —
-	// the request sits on the poisoned pooled conn until the deadline and the
-	// pool never re-dials, which is how the daemon lost every SCM call.
-	buggy := newSCMHTTPClient(fakeScmProxySource{}, slog.Default())
-	buggyDials := dialSCMThrough(t, buggy, silentAddr, healthy.URL)
-	buggy.Transport.(*scmRetryTransport).base.(*http.Transport).HTTP2 = &http.HTTP2Config{}
-	ctx2, cancel2 := context.WithTimeout(context.Background(), 1200*time.Millisecond)
-	defer cancel2()
-	req2, err := http.NewRequestWithContext(ctx2, http.MethodGet, healthy.URL, nil)
-	if err != nil {
-		t.Fatalf("build request: %v", err)
+// newWedgeAfterFirstRequestServer returns an HTTPS server (h2-capable) that
+// answers only the first request it ever receives and stalls every later
+// request on that same connection until the client gives up — while the
+// connection itself stays alive: the server's h2 stack keeps answering PINGs
+// and SETTINGS regardless of the blocked handler. That reproduces the
+// steady-traffic state of issue #412's second round: a degraded tunnel whose
+// pooled connection still receives frames (idle-ping health checks pass) but
+// whose every new stream waits forever. Connections opened after the first
+// one serve unlimited responses.
+func newWedgeAfterFirstRequestServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	var mu sync.Mutex
+	var firstConn string
+	var firstSeen int
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		if firstConn == "" {
+			firstConn = r.RemoteAddr
+		}
+		isFirst := r.RemoteAddr == firstConn
+		if isFirst {
+			firstSeen++
+		}
+		seen := firstSeen
+		mu.Unlock()
+		if isFirst && seen > 1 {
+			// The wedge: hold the stream open without responding until the
+			// client abandons it. Conn-level frames keep flowing.
+			<-r.Context().Done()
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "ok")
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// Issue #412 regression, steady-traffic variant: a tunnel that degrades
+// without dying wedges the pooled conn differently from the silent-death case
+// — frames still arrive, so the idle-ping health check never closes the conn,
+// and under steady traffic the pool keeps reusing it: every call wedges until
+// its budget, forever. The transport must recover under steady traffic: a
+// request that times out awaiting headers must take its connection down with
+// it, so the next request dials a fresh conn instead of reusing the wedged
+// one. A request every ~100ms keeps the pool from ever seeing the long idle
+// window that would let a health check fire.
+func TestSCMHTTPClient_SteadyTrafficRecoversFromWedgedConn(t *testing.T) {
+	clearProxyEnv(t)
+	srv := newWedgeAfterFirstRequestServer(t)
+
+	client := newSCMHTTPClient(fakeScmProxySource{}, slog.Default())
+	tr, ok := client.Transport.(*scmRetryTransport)
+	if !ok {
+		t.Fatalf("client transport = %T, want *scmRetryTransport", client.Transport)
 	}
-	resp2, err := buggy.Do(req2)
-	if err == nil {
-		_ = resp2.Body.Close()
-		t.Fatalf("buggy transport: request unexpectedly succeeded; expected the poisoned conn to wedge it")
+	base, ok := tr.base.(*http.Transport)
+	if !ok {
+		t.Fatalf("retry base = %T, want *http.Transport", tr.base)
 	}
-	if buggyDials.Load() != 1 {
-		t.Fatalf("buggy transport: dials=%d, want 1 (pool never re-dials a silently dead conn)", buggyDials.Load())
+	base.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // test peers use self-signed certs
+	base.ResponseHeaderTimeout = 400 * time.Millisecond
+	client.Timeout = 2 * time.Second
+
+	const wantStreak = 4
+	streak, total := 0, 0
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err := client.Get(srv.URL)
+		total++
+		if err != nil {
+			streak = 0
+		} else {
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("request %d: status=%d, want 200", total, resp.StatusCode)
+			}
+			streak++
+			if streak >= wantStreak {
+				return // recovered and stayed recovered under steady traffic
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
+	t.Fatalf("steady traffic never recovered: %d requests, longest success streak %d (want %d consecutive successes); the wedged conn kept being reused", total, streak, wantStreak)
 }
