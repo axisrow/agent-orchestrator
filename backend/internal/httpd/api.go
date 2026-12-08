@@ -63,7 +63,10 @@ type APIDeps struct {
 	// answers 501 rather than panicking, matching the other optional surfaces.
 	Conversations controllers.ConversationService
 	// Settings is the daemon-owned preference surface.
-	Settings                 controllers.SettingsService
+	Settings controllers.SettingsService
+	// ScmProxy supplies the explicit SCM proxy URL for layer-naming in
+	// SCM_UNAVAILABLE messages; nil leaves those messages layerless (#411).
+	ScmProxy                 controllers.ScmProxySource
 	DevImport                controllers.DevImportService
 	CDC                      cdc.Source
 	Events                   cdcSubscriber
@@ -216,6 +219,7 @@ func newAPIWithLogger(cfg config.Config, deps APIDeps, log *slog.Logger) *API {
 			AgentBrowser:             agentBrowserURL(cfg.AgentBrowserURL),
 			AgentBrowserToken:        cfg.AgentBrowserToken,
 			Reviews:                  deps.Reviews,
+			ScmProxy:                 deps.ScmProxy,
 		},
 		automations:   &controllers.AutomationsController{Svc: deps.Automations},
 		desktop:       &controllers.DesktopWorkspaceController{Svc: deps.DesktopWorkspaces},

@@ -43,10 +43,14 @@ type daemonStatus struct {
 	Uptime         string     `json:"uptime,omitempty"`
 	RunFile        string     `json:"runFile"`
 	DataDir        string     `json:"dataDir"`
-	Health         string     `json:"health,omitempty"`
-	Ready          string     `json:"ready,omitempty"`
-	Error          string     `json:"error,omitempty"`
-	owned          bool
+	// WorkingDirectory is the data dir the running daemon actually serves,
+	// from its own /healthz. `ao serve` compares it against the local config
+	// so a run file pointing at another data dir is not reported as reusable.
+	WorkingDirectory string `json:"workingDirectory,omitempty"`
+	Health           string `json:"health,omitempty"`
+	Ready            string `json:"ready,omitempty"`
+	Error            string `json:"error,omitempty"`
+	owned            bool
 }
 
 type probeResult struct {
@@ -118,6 +122,7 @@ func (c *commandContext) inspectDaemon(ctx context.Context) (daemonStatus, error
 	}
 	st.owned = true
 	st.ExecutablePath = health.ExecutablePath
+	st.WorkingDirectory = health.WorkingDirectory
 	st.Health = health.Status
 	if health.Status != "ok" {
 		st.State = stateUnhealthy

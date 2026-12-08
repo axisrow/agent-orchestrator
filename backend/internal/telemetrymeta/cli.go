@@ -73,7 +73,10 @@ var legacyActorlessSystemCLICommands = map[string]struct{}{
 	"ao daemon":                  {},
 	"ao help":                    {},
 	"ao pty-host":                {},
-	"ao start":                   {},
+	// Fork-only headless daemon path (#411), same plumbing family as ao daemon:
+	// launchd and scripts call it, so it must not count as product usage.
+	"ao serve": {},
+	"ao start": {},
 }
 
 var legacyActorlessUserCLICommands = map[string]struct{}{

@@ -312,6 +312,13 @@ func Run() error {
 	// session claim): the proxy decision reads the user's persisted setting on
 	// each dial, so changing it in Settings applies without a daemon restart.
 	scmHTTP := newSCMHTTPClient(settingsSvc, log)
+	// Name the active SCM proxy layer at boot (#411): during a degraded proxy
+	// window the log alone must answer which layer — the persisted setting, the
+	// launch environment, or a direct dial — carries the traffic. The layer is
+	// re-resolved per dial; runtime changes surface through the
+	// SCM_UNAVAILABLE message, which names the current layer.
+	log.Info("scm proxy layer resolved",
+		"layer", settingssvc.ScmProxyActiveLayer(settingsSvc.ScmProxyURL(ctx)))
 
 	// Chat service. The driver registry is the capability gate: a harness with no
 	// registered driver cannot start in chat mode, so an unsupported request fails
@@ -1044,6 +1051,7 @@ func Run() error {
 		GitHub:             newGitHubStatusService(githubpat.New(cfg.DataDir), prReader),
 		Conversations:      chatSvc,
 		Settings:           settingsSvc,
+		ScmProxy:           settingsSvc,
 		Gateway:            newGatewayService(projectSvc),
 		CDC:                store,
 		Events:             cdcPipe.Broadcaster,
