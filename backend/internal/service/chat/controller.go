@@ -1064,7 +1064,7 @@ type nativeHistoryTurnIndex struct {
 // matching. Public message text stays short; opaque provider IDs can change on
 // load, so reconciliation must compare the exact prompt that was dispatched.
 func nativeHistoryMessageText(message domain.ConversationMessage) string {
-	if message.Role != domain.MessageRoleUser || !message.Continuation || message.DeliveryContentJSON == "" {
+	if message.Role != domain.MessageRoleUser || message.DeliveryContentJSON == "" {
 		return message.Text
 	}
 	var content []ports.ChatContent
