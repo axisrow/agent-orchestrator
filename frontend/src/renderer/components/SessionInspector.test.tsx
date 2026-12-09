@@ -14,6 +14,7 @@ import { SessionInspector, resolvePromptOverrideDisplay } from "./SessionInspect
 import { TooltipProvider } from "./ui/tooltip";
 import type { SessionPRSummary } from "../hooks/useSessionScmSummary";
 import { sessionScmSummaryQueryKey } from "../hooks/useSessionScmSummary";
+import { PR_FACTS_STALE_MS } from "../lib/pr-display";
 import { settingsQueryKey } from "../hooks/useSettings";
 import { sessionWorkspaceFilesQueryKey } from "../hooks/useSessionWorkspaceFiles";
 import { sessionInterfaceTransitionQueryKey } from "../hooks/useSessionInterfaceTransition";
@@ -708,6 +709,67 @@ describe("SessionInspector PR section", () => {
     expect(
       prSection("Pull request").getByRole("button", { name: "Merge PR #7" }),
     ).toBeInTheDocument();
+  });
+
+  // Issue #403's live case on the real card: a card left open while the
+  // provider went away kept its green verdict and Merge button on facts that
+  // had gone stale underneath it, because nothing re-rendered it. The card
+  // must notice the threshold by itself, and take fresh facts the moment the
+  // feed delivers them.
+  it("holds Merge and names the facts' age once they age past the threshold, then converges on fresh facts (issue #403)", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const justInside = new Date(Date.now() - PR_FACTS_STALE_MS + 20_000).toISOString();
+    const aging = prSummary(7, "open", {
+      url: "https://example.com/pr/7",
+      headSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      review: { decision: "approved", hasUnresolvedHumanComments: false, unresolvedBy: [] },
+      lastSeenAt: justInside,
+      observedAt: justInside,
+    });
+    const respond = commonGetsResponder();
+    const serve = (prs: SessionPRSummary[]) => {
+      getMock.mockImplementation(async (path: string) => path === "/api/v1/sessions/{sessionId}/pr"
+        ? { data: { prs, linkedPrs: [] } }
+        : respond(path));
+    };
+    serve([aging]);
+    // The workspace list agrees with the summaries, so the facts-convergence
+    // effect (#336) has nothing to reconcile during the test.
+    const fact = pr(7, "open");
+    const workspaces: WorkspaceSummary[] = [{
+      id: "ws-1",
+      name: "my-app",
+      kind: "single_repo",
+      path: "/repo",
+      sessions: [session([fact])],
+    }];
+    const { queryClient } = renderWithQuery(
+      <SessionInspector session={session([fact])} />,
+      workspaces,
+      (client) => { seedPRSummaries(client, [aging]); },
+    );
+    // Let the reads a mount starts land before the clock moves.
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    const section = () => prSection("Pull request");
+    const mergeButton = () => section().queryByRole("button", { name: "Merge PR #7" });
+    expect(mergeButton()).toBeInTheDocument();
+    expect(screen.queryByText(/^Facts .* old$/)).not.toBeInTheDocument();
+
+    // Seconds later the facts cross the threshold: no refetch, no event, no
+    // click — the card has to notice on its own.
+    act(() => { vi.advanceTimersByTime(20_100); });
+    expect(section().getByText("Facts 15m old")).toBeInTheDocument();
+    expect(mergeButton()).not.toBeInTheDocument();
+
+    // Fresh facts land in the feed: the next render replaces the stale state.
+    const seen = new Date().toISOString();
+    serve([{ ...aging, lastSeenAt: seen, observedAt: seen }]);
+    await act(async () => {
+      await queryClient.refetchQueries({ queryKey: sessionScmSummaryQueryKey("sess-1"), exact: true });
+    });
+    await waitFor(() => expect(screen.queryByText(/^Facts .* old$/)).not.toBeInTheDocument());
+    expect(section().getByText("Mergeable")).toBeInTheDocument();
+    expect(mergeButton()).toBeInTheDocument();
   });
 
   it("merges a ready pull request directly through the daemon", async () => {

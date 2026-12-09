@@ -8,6 +8,7 @@ import {
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import type { SessionPRSummary } from "../hooks/useSessionScmSummary";
+import { usePRFactsClock } from "../hooks/useSessionScmSummary";
 import { prCardPresentation, prNounKeys, prSummaryParts } from "../lib/pr-display";
 import { ProductExternalLink } from "./ProductExternalLink";
 
@@ -49,6 +50,7 @@ export function PRCardStatusSummary({
 	omit?: PRSummaryPartKey[];
 	pr: SessionPRSummary;
 }) {
+	usePRFactsClock([pr]);
 	return (
 		<ProductPRCardStatusSummary
 			action={action}
