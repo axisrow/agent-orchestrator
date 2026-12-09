@@ -21,6 +21,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reqid"
 	chatsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/chat"
+	"github.com/aoagents/agent-orchestrator/backend/internal/service/systeminstall"
 	sessionmanager "github.com/aoagents/agent-orchestrator/backend/internal/session_manager"
 	"github.com/aoagents/agent-orchestrator/backend/internal/sessionartifacts"
 	"github.com/aoagents/agent-orchestrator/backend/internal/telemetrymeta"
@@ -1640,6 +1641,29 @@ func toAPIError(err error) error {
 	return ownership.Preserve(original, mapSessionError(original))
 }
 
+// harnessInstallActiveDetails names the install job a failed spawn waited on,
+// so the client can tell a quick release swap from a stuck download and watch
+// the job at the install-jobs endpoint (#427). Jobs are keyed by target; there
+// is no separate job id.
+func harnessInstallActiveDetails(blocked *systeminstall.HarnessInstallActiveError) map[string]any {
+	details := map[string]any{
+		"target":     string(blocked.Target),
+		"statusPath": "/api/v1/agents/install-jobs",
+		"waitedMs":   blocked.Waited.Milliseconds(),
+	}
+	if blocked.JobStatus != "" {
+		details["jobStatus"] = string(blocked.JobStatus)
+	}
+	if blocked.JobMethod != "" {
+		details["jobMethod"] = blocked.JobMethod
+	}
+	if blocked.StartedAt != nil {
+		details["startedAt"] = blocked.StartedAt.UTC().Format(time.RFC3339)
+		details["elapsedMs"] = time.Since(*blocked.StartedAt).Milliseconds()
+	}
+	return details
+}
+
 func mapSessionError(err error) error {
 	var relaunchErr *sessionmanager.RelaunchError
 	switch {
@@ -1729,7 +1753,11 @@ func mapSessionError(err error) error {
 	case errors.Is(err, sessionmanager.ErrArtifactOutputUnavailable):
 		return apierr.Invalid("ARTIFACT_OUTPUT_UNAVAILABLE", "Artifact output needs a daemon data directory to hold the session's artifacts", nil)
 	case errors.Is(err, sessionmanager.ErrHarnessInstallActive):
-		return apierr.Conflict("HARNESS_INSTALL_ACTIVE", "The selected harness is currently being installed", nil)
+		var blocked *systeminstall.HarnessInstallActiveError
+		if !errors.As(err, &blocked) {
+			return apierr.Conflict("HARNESS_INSTALL_ACTIVE", "The selected harness is currently being installed", nil)
+		}
+		return apierr.Conflict("HARNESS_INSTALL_ACTIVE", blocked.Error(), harnessInstallActiveDetails(blocked))
 	case errors.Is(err, sessionmanager.ErrUnsupportedModel):
 		return apierr.Invalid("UNSUPPORTED_MODEL", err.Error(), nil)
 	case errors.Is(err, sessionmanager.ErrSpawnPermissionExceedsPolicy):

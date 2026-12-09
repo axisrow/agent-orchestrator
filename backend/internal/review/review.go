@@ -58,7 +58,7 @@ func agentConfigsEqual(a, b domain.AgentConfig) bool {
 // release must be called once the reviewer's handle is recorded, so an update
 // that starts afterwards sees the reviewer as live.
 type HarnessUseGate interface {
-	TryBeginHarnessUse(harness domain.AgentHarness) (release func(), ok bool)
+	TryBeginHarnessUse(harness domain.AgentHarness) (release func(), err error)
 }
 
 // Store is the persistence surface the engine needs. *sqlite.Store satisfies it
@@ -2526,14 +2526,15 @@ func (e *Engine) stopReviewChatWork(ctx stdctx.Context, review domain.Review) er
 }
 
 // beginHarnessUse holds the harness against updates until the caller records
-// the reviewer it launches.
+// the reviewer it launches. The gate's refusal already names the harness and
+// the job holding it, so it is carried into the reviewer error as-is.
 func (e *Engine) beginHarnessUse(harness domain.ReviewerHarness) (func(), error) {
 	if e.harnessUse == nil {
 		return func() {}, nil
 	}
-	release, ok := e.harnessUse.TryBeginHarnessUse(domain.AgentHarness(harness))
-	if !ok {
-		return nil, fmt.Errorf("%w: %s", ErrHarnessInstallActive, harness)
+	release, gateErr := e.harnessUse.TryBeginHarnessUse(domain.AgentHarness(harness))
+	if gateErr != nil {
+		return nil, fmt.Errorf("%w: %w", ErrHarnessInstallActive, gateErr)
 	}
 	return release, nil
 }

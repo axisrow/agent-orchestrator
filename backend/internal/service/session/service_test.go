@@ -24,6 +24,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/observe/ownership"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	chatsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/chat"
+	"github.com/aoagents/agent-orchestrator/backend/internal/service/systeminstall"
 	sessionmanager "github.com/aoagents/agent-orchestrator/backend/internal/session_manager"
 )
 
@@ -4088,6 +4089,50 @@ func TestToAPIErrorMapsWorkspaceBranchSentinels(t *testing.T) {
 				t.Fatalf("mapped message leaked script output: %q", e.Message)
 			}
 		})
+	}
+}
+
+// A spawn refused by the harness interlock names the install job it waited on
+// (#427): target, job status/method, when it started and how long the launch
+// waited, plus where to watch the job. A bare sentinel (an older gate) keeps
+// the generic message with no details.
+func TestToAPIErrorHarnessInstallActiveCarriesJobDetails(t *testing.T) {
+	startedAt := time.Now().Add(-90 * time.Second)
+	blocked := &systeminstall.HarnessInstallActiveError{
+		Target: systeminstall.TargetClaudeCode, JobStatus: systeminstall.StatusInstalling,
+		JobMethod: "official-installer", StartedAt: &startedAt, Waited: 5 * time.Second,
+	}
+	mapped := toAPIError(fmt.Errorf("spawn: %w: %w", sessionmanager.ErrHarnessInstallActive, blocked))
+	var e *apierr.Error
+	if !errors.As(mapped, &e) || e.Kind != apierr.KindConflict || e.Code != "HARNESS_INSTALL_ACTIVE" {
+		t.Fatalf("mapped = %v, want conflict HARNESS_INSTALL_ACTIVE", mapped)
+	}
+	if !strings.Contains(e.Message, "claude-code") || !strings.Contains(e.Message, "installing") {
+		t.Fatalf("message = %q, want target and job status", e.Message)
+	}
+	want := map[string]any{
+		"target":     "claude-code",
+		"jobStatus":  "installing",
+		"jobMethod":  "official-installer",
+		"statusPath": "/api/v1/agents/install-jobs",
+		"waitedMs":   int64(5000),
+	}
+	for key, value := range want {
+		if e.Details[key] != value {
+			t.Fatalf("details[%s] = %#v, want %#v", key, e.Details[key], value)
+		}
+	}
+	if _, ok := e.Details["elapsedMs"]; !ok {
+		t.Fatalf("details = %v, want elapsedMs", e.Details)
+	}
+	if _, ok := e.Details["startedAt"].(string); !ok {
+		t.Fatalf("details = %v, want startedAt", e.Details)
+	}
+
+	fallback := toAPIError(fmt.Errorf("spawn: %w", sessionmanager.ErrHarnessInstallActive))
+	var bare *apierr.Error
+	if !errors.As(fallback, &bare) || bare.Code != "HARNESS_INSTALL_ACTIVE" || bare.Details != nil {
+		t.Fatalf("fallback = %v, want the generic conflict without details", fallback)
 	}
 }
 

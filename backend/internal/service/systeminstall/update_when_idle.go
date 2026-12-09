@@ -39,9 +39,12 @@ const (
 	// idleUpdateMaxWait gives up on sessions that never become idle.
 	idleUpdateMaxWait = 12 * time.Hour
 	// harnessUseWait is how long a launch waits for an install, update or
-	// update-when-idle run to finish instead of failing. It stays under the
-	// API request timeout, so a spawn request answers either way.
-	harnessUseWait = 45 * time.Second
+	// update-when-idle run to finish instead of failing. It rides out a quick
+	// release swap; a run that holds the harness longer than that (a slow
+	// download, a stuck installer) fails launches fast with the job's status
+	// instead of stalling them (#427). It stays under the API request timeout,
+	// so a spawn request answers either way.
+	harnessUseWait = 5 * time.Second
 )
 
 // EventHarnessResumeFailed records sessions an update stopped but could not
@@ -308,15 +311,19 @@ func (s *Service) setHarnessChanging(target Target, changing bool) {
 // waitForHarnessChange lets a launch that found the harness held by an
 // install, update or update-when-idle run wait for it, up to harnessUseWait,
 // instead of failing: no session starts on a binary being replaced, and none
-// is refused just because an update happened to be running.
+// is refused just because a quick update happened to be running.
 func (s *Service) waitForHarnessChange(target Target, gate *sync.RWMutex) bool {
 	s.mu.Lock()
 	waiting := s.changing[target]
+	wait := harnessUseWait
+	if s.harnessUseWaitLimit > 0 {
+		wait = s.harnessUseWaitLimit
+	}
 	s.mu.Unlock()
 	if !waiting {
 		return false
 	}
-	deadline := time.Now().Add(harnessUseWait)
+	deadline := time.Now().Add(wait)
 	for time.Now().Before(deadline) {
 		if gate.TryRLock() {
 			return true

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -190,8 +191,8 @@ func TestUpdateWhileRunningDecisionTable(t *testing.T) {
 				s.sessions = sessionListerStub{sessions: []domain.SessionRecord{{ID: "codex-1", Harness: domain.AgentHarness(TargetCodex)}}}
 			}
 			if tt.starting {
-				release, ok := s.TryBeginHarnessUse(domain.AgentHarness(TargetOMP))
-				if !ok {
+				release, leaseErr := s.TryBeginHarnessUse(domain.AgentHarness(TargetOMP))
+				if leaseErr != nil {
 					t.Fatal("launch lease rejected")
 				}
 				defer release()
@@ -360,8 +361,8 @@ func TestLaunchDropsAdvisoryForBinaryReplacedOutsideAO(t *testing.T) {
 	s := newTestService("darwin")
 	s.updateAdvisories = map[Target]UpdateAdvisory{TargetClaudeCode: {AgentID: string(TargetClaudeCode), Status: UpdateStatusBehindLatest, binaryIdentity: identifyBinary(link)}}
 
-	release, ok := s.TryBeginHarnessUse(domain.HarnessClaudeCode)
-	if !ok {
+	release, err := s.TryBeginHarnessUse(domain.HarnessClaudeCode)
+	if err != nil {
 		t.Fatal("launch rejected")
 	}
 	release()
@@ -380,8 +381,8 @@ func TestLaunchDropsAdvisoryForBinaryReplacedOutsideAO(t *testing.T) {
 	if err := os.Symlink(newer, link); err != nil {
 		t.Fatal(err)
 	}
-	release, ok = s.TryBeginHarnessUse(domain.HarnessClaudeCode)
-	if !ok {
+	release, err = s.TryBeginHarnessUse(domain.HarnessClaudeCode)
+	if err != nil {
 		t.Fatal("launch rejected")
 	}
 	release()
@@ -414,11 +415,11 @@ func TestLaunchesWaitForAnUpdateInsteadOfFailing(t *testing.T) {
 	}
 	launched := make(chan bool, 1)
 	go func() {
-		release, ok := s.TryBeginHarnessUse(domain.AgentHarness(TargetOMP))
-		if ok {
+		release, waitErr := s.TryBeginHarnessUse(domain.AgentHarness(TargetOMP))
+		if waitErr == nil {
 			release()
 		}
-		launched <- ok
+		launched <- waitErr == nil
 	}()
 	select {
 	case <-launched:
@@ -465,5 +466,72 @@ func TestInPlaceUpdatesNeverRewriteLiveProcesses(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+// A launch that lands while an install or update job holds the harness waits
+// only the short harnessUseWait window and then fails naming the job it
+// waited on (#427): target, status, method, how long the job has run and how
+// long the launch waited — never a bare refusal after a long stall.
+func TestLaunchBlockedByARunningInstallNamesTheJob(t *testing.T) {
+	s, _ := updateWhileRunningService(t, nil)
+	startedAt := time.Now().Add(-2 * time.Minute)
+	s.jobs[TargetCodex] = &Job{Target: TargetCodex, Status: StatusInstalling, Method: "official-installer", StartedAt: &startedAt}
+	s.harnessUseWaitLimit = 250 * time.Millisecond
+	target := domain.AgentHarness(TargetCodex)
+	s.setHarnessChanging(TargetCodex, true)
+	gate := s.harnessGate(target)
+	gate.Lock() // the install job holds the harness for its whole run
+
+	release, err := s.TryBeginHarnessUse(target)
+	if err == nil {
+		release()
+		t.Fatal("launch succeeded while an install held the harness")
+	}
+	var blocked *HarnessInstallActiveError
+	if !errors.As(err, &blocked) {
+		t.Fatalf("err = %v, want a HarnessInstallActiveError", err)
+	}
+	if blocked.Target != TargetCodex || blocked.JobStatus != StatusInstalling || blocked.JobMethod != "official-installer" {
+		t.Fatalf("blocked = %+v, want the holding job's target, status and method", blocked)
+	}
+	if blocked.StartedAt == nil || !blocked.StartedAt.Equal(startedAt) {
+		t.Fatalf("blocked.StartedAt = %v, want %v", blocked.StartedAt, startedAt)
+	}
+	if blocked.Waited < 250*time.Millisecond {
+		t.Fatalf("blocked.Waited = %s, want the harnessUseWaitLimit window", blocked.Waited)
+	}
+	if !strings.Contains(err.Error(), "installing") || !strings.Contains(err.Error(), "official-installer") || !strings.Contains(err.Error(), string(TargetCodex)) {
+		t.Fatalf("message = %q, want target, job status and method", err)
+	}
+	// The gate is not poisoned: a launch after the job's release succeeds.
+	gate.Unlock()
+	s.setHarnessChanging(TargetCodex, false)
+	release, err = s.TryBeginHarnessUse(target)
+	if err != nil {
+		t.Fatalf("launch after the job released = %v, want success", err)
+	}
+	release()
+}
+
+// A gate held without a registered job still fails fast with a typed error
+// naming the target, so no caller ever sees an unlabeled refusal.
+func TestLaunchBlockedWithoutAJobStillNamesTheTarget(t *testing.T) {
+	s := newTestService("darwin")
+	s.harnessUseWaitLimit = 50 * time.Millisecond
+	s.setHarnessChanging(TargetClaudeCode, true)
+	gate := s.harnessGate(domain.HarnessClaudeCode)
+	gate.Lock()
+	defer gate.Unlock()
+	defer s.setHarnessChanging(TargetClaudeCode, false)
+
+	release, err := s.TryBeginHarnessUse(domain.HarnessClaudeCode)
+	if err == nil {
+		release()
+		t.Fatal("launch succeeded while the harness was held")
+	}
+	var blocked *HarnessInstallActiveError
+	if !errors.As(err, &blocked) || blocked.Target != TargetClaudeCode || blocked.JobStatus != "" {
+		t.Fatalf("err = %v (%+v), want a HarnessInstallActiveError without a job", err, blocked)
 	}
 }

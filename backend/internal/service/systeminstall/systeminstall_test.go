@@ -1040,8 +1040,8 @@ func TestHarnessLaunchGateBlocksCodexMaintenanceBeforeSessionEnumeration(t *test
 		sessionCalls++
 		return nil, nil
 	})
-	release, ok := s.TryBeginHarnessUse(domain.HarnessCodex)
-	if !ok {
+	release, err := s.TryBeginHarnessUse(domain.HarnessCodex)
+	if err != nil {
 		t.Fatal("Codex launch lease was unexpectedly rejected")
 	}
 	defer release()
@@ -1092,7 +1092,7 @@ func TestHarnessMaintenanceGateBlocksCodexLaunchThroughWorkerLifetime(t *testing
 	unblock()
 	s.workers.Wait()
 	waitForStatus(t, s, TargetCodex, StatusSucceeded)
-	if release, ok := s.TryBeginHarnessUse(domain.HarnessCodex); !ok {
+	if release, leaseErr := s.TryBeginHarnessUse(domain.HarnessCodex); leaseErr != nil {
 		t.Fatal("Codex launch remained blocked after maintenance completed")
 	} else {
 		release()
@@ -1108,8 +1108,8 @@ func TestHarnessMaintenanceSeesSessionCreatedBeforeLaunchGateRelease(t *testing.
 	s.verifier = harnessVerifierFunc(func(context.Context, Target) (VerifyResult, error) {
 		return VerifyResult{ResolvedPath: "/verified/codex", Output: "codex 1.0.0"}, nil
 	})
-	release, ok := s.TryBeginHarnessUse(domain.HarnessCodex)
-	if !ok {
+	release, err := s.TryBeginHarnessUse(domain.HarnessCodex)
+	if err != nil {
 		t.Fatal("Codex launch lease was unexpectedly rejected")
 	}
 	s.sessions = sessionListerStub{sessions: []domain.SessionRecord{{ID: "codex-1", Harness: domain.HarnessCodex}}}
@@ -1176,14 +1176,14 @@ func TestHarnessMaintenanceAllowsTerminatedAndOtherHarnessSessions(t *testing.T)
 
 func TestHarnessGatesAllowDifferentHarnessesConcurrently(t *testing.T) {
 	s := newTestService("darwin")
-	releaseCodex, ok := s.TryBeginHarnessUse(domain.HarnessCodex)
-	if !ok {
+	releaseCodex, codexErr := s.TryBeginHarnessUse(domain.HarnessCodex)
+	if codexErr != nil {
 		t.Fatal("Codex launch lease was unexpectedly rejected")
 	}
 	defer releaseCodex()
 
-	releaseClaude, ok := s.TryBeginHarnessUse(domain.HarnessClaudeCode)
-	if !ok {
+	releaseClaude, claudeErr := s.TryBeginHarnessUse(domain.HarnessClaudeCode)
+	if claudeErr != nil {
 		t.Fatal("Claude launch should not share the Codex gate")
 	}
 	releaseClaude()

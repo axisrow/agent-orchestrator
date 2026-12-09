@@ -67,9 +67,9 @@ func (s *seedRecordingStore) CreateSession(ctx context.Context, rec domain.Sessi
 
 type countingHarnessUseGate struct{ active int }
 
-func (g *countingHarnessUseGate) TryBeginHarnessUse(domain.AgentHarness) (func(), bool) {
+func (g *countingHarnessUseGate) TryBeginHarnessUse(domain.AgentHarness) (func(), error) {
 	g.active++
-	return func() { g.active-- }, true
+	return func() { g.active-- }, nil
 }
 
 func (s *blockingWorkspacePublishStore) SetSessionProvisionedWorkspace(
