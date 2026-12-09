@@ -1796,3 +1796,39 @@ dee72622f3594a01088218f43d800de3d2e7f5b9 skipped fix(connectors): sign in to Ver
 1033d0370e17ca86165cba5873036e89fb4bdeab skipped perf(chat): leave settled rows out of a streaming chat's tail refresh (#9462)
 85ac06f4ba52806b44e62bd000670afbc82046fe skipped feat(remote): gzip the event stream for a remote desktop that asks (#9450)
 5af6caa0a1f654f5db57980b30d103c9709c9708 skipped fix(mcp): shorter tool answers and errors that name the next step (#10628) — продолжение выпиленного mcpserver (та же цепочка, что #10580): 10 из 12 файлов absent-in-HEAD, остаток (mcp_test.go 2 строки, README) описывает поведение сервера, которого в форке нет
+104e2f7768311e998316a7b1beac6f6f781131ae skipped feat(session): open sidebar panels from a + menu instead of a New tab page (#10629)
+25c253edb25a6db0aece3b5294b93a93480c0faf skipped feat: add fourth orchestrator suggestion and localized welcome heading pools (#10625)
+c1d485e89f446226f7f370549fb165c53f1dced7 skipped fix(topbar): keep the floating top bar in macOS native fullscreen (#10648) — фикс floating-topbar (newDesktopUi/PageTopbar), механизма в форке нет (0 вхождений); топбар форка свой (серия #7918/#7945/#8260/#8532)
+16114b94258258bb39604a2852966900750fbdd2 skipped fix(quick-details): count only uncommitted work once the session's PRs have merged (#10652)
+9ee5f6a8efedef7ef289990d3e1d230af1d2ce85 skipped fix(sidebar): keep the modular tab strip clear of the top bar's trailing controls (#10657) — резерв has-topbar-controls и .session-inspector__topbar--modular в форке не существуют; ci-vitest-always-run.txt удалён
+2917660eb7ecc978525b58c11da9cf0ae3dc1d7f skipped feat(frontend): record project-click target preference in telemetry (#10655)
+623dfc7cd0d2bca3d29152807729b7ec925336d1 skipped feat(devices): sweep stale app build outputs and DerivedData daily (#10310)
+24b21565c7baa0b251091b8b9502a94cdbf5dca9 skipped fix(mobile): cap the pull spinner and keep it on the board it started on (#10085)
+377eb086d8c58740d11a293918399fe27cbead40 skipped fix(mobile): narrow the strip to the filtered project; lead the Android bar with the filter (#10377)
+9e8b95121ea05348c324d62608d7b5fa364e9697 skipped fix(mobile): dim disabled Android toolbar buttons so they don't look tappable (#10570)
+457768742afd74d52477f2b200c48128139aaeea skipped perf(mobile): cache styles/markdown, optimize syntax highlighting, pause bg pollers, tune diff list (#10467)
+1d966e19febc1ab96a76f12ba85657756ba50d74 skipped perf(mobile): open chats and launch faster (#10610)
+8abc62246b193502c2cc50e55e1049e6e3656567 skipped feat(mobile): share a Cloud session from the phone (#10579)
+3a086343d84a6ffa96fe2389ad1c45a46bf1b2f5 skipped feat(mobile): publish, republish and unpublish artifact share links from the phone (#10614)
+5c58485e58859bf590a2c184b79ad0ef4a36ce52 skipped feat(ui): one scale for text, icons, radius and press states (#10654)
+ff55bdcb6ec51bc4104f431f982cabef521f9964 skipped feat(chat): point a usage-limited chat at the agent picker (#10662)
+6ca68d6aeb052c2d2043c57e0225793c8c86347a skipped fix(artifacts): eliminate 1-2 frame preview pop-in on session switch and sidebar toggle (#10660) — визуальный UI-фикс (политика: UI-фиксы скипать); 7/10 файлов в форке удалены (ArtifactThumbnail*/GalleryCard/SidebarV2/downscaled-image), поверхность артефактов форка своя
+56b06c3276f69d5d9939c949b2c633ef9c39c8f0 skipped fix(quick-details): say a just-opened PR's checks are starting instead of a bare Open (#10658) — продолжение скипнутой #9061 (SessionQuickDetails.* в форке удалены)
+e82033bd093eed886a21c84db49119e69debbbca skipped fix(chat): keep composer left edge aligned on classic scrollbars (#10663) — визуальный UI-фикс (политика: UI-фиксы скипать); IndependentSideChats в форке удалены (side chats выпилены)
+31bc442514412e2cb0855a4d61b356068893e99c skipped feat(telemetry): dead-click zones, error toast keys, and queued steers (#10659)
+53cccb765c520a456dc3d5e5102b2f931e241494 skipped fix(sidebar): remove branding in collapsed left sidebar rail (#10670) — rail-режим коллапса в форковом Sidebar не существует (0 вхождений 'rail'), SidebarV2 удалён; визуальный UI-фикс
+99a0763335a99e85146463824ab070aa7a4d2e9d skipped feat(acp): settle reasoning and messages when the agent's next item starts (#9463)
+ab2e6c2246e7407db5978230bf4f32eeb7344680 skipped fix(cli): reject a non-positive --lines in ao pane read and run (#10675)
+47c28923983ba65aa04251ad5dd31cae809a9605 skipped fix(sidebar): space out project groups and show the project avatar on group labels (#10656) — визуальный UI-фикс (политика: UI-фиксы скипать); SidebarV2 в форке удалён
+e09e83468e700c6bd4b8a161731ca32d9eff0e4e skipped feat(chat): find agents that are not set up from the model picker's search (#10669)
+774b44c82ad7f7b20cd7cfcc1d25bf120144f45e skipped feat(chat): offer folders, sessions and pull requests in the @ menu (#10666)
+4c7bd40c456f8545ae9683360d94ab6c3159bd8c skipped fix(mcp): upgrade go-sdk to v1.9.1 to cut ao-mcp memory (#10691) — mcpserver в форке выпилен (go.mod без go-sdk/mcpserver), connectors/oauth.* удалены
+1c8ae0c392dced341cfeb566b8368fb351ecee55 skipped feat(chat): pick another agent while the current one is working (#10673)
+dd0a7dbd93f7bed0c57769b0937296d4d2b16f48 skipped fix(scm): refresh a session's PRs immediately on merge commands (#10672) — manager-половина (deferred merge teardown) на апстримном стеке, отсутствующем в форке (terminateCompletedSession/teardownAdmitted/deferredWG/reviewThreads — 0 вхождений); решение владельца: скип
+8ad83760dc2fef544f709d3974fcd5b000b8ab93 skipped feat(mobile): taller composer and a full-screen editor the composer grows into (#10668)
+e8f944584d335a4796fcc01da885ba5142bce82b skipped fix(mobile): close Android composer menus on a second tap of their trigger (#10651)
+138733505c4beb2b0057015d26b7cc7bc1c286e8 skipped fix(chat): try each side fork delete once instead of every 30 s (#10674)
+8d55656188d899e524e1dac9e533c5fe38d34226 skipped feat(chat): lead the context card with the token count (#10434)
+5090a3fe502aa54d40eb3efb7bce7287268f9e66 skipped fix(chat): show a turn's compactions as one row that updates in place (#10431) — визуальный UI-фикс (политика: UI-фиксы скипать), чистый renderer (ChatWorkspace/ChatCompaction)
+4cbc3ff9fc899650ed5ce1eccfde45ba87757046 skipped feat(ui): fail CI when text, icon or radius classes leave the design scales (#10682)
+59139c054b74c836ac3465abe7784299361a52dc skipped fix(chat): match slash and mention chips to PR link chip styling (#10664) — визуальный UI-фикс (политика: UI-фиксы скипать); MentionChip.tsx в форке удалён
