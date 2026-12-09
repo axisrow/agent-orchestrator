@@ -152,23 +152,33 @@ const EMPTY_CHAT_PLACEHOLDERS = [
 	"Find and fix a bug in this project",
 ] as const;
 
+/** A request asked between turns is answerable only while the agent's process is. */
+function providerLive(snapshot: ConversationSnapshot): boolean {
+	return snapshot.controller.state !== "stopped" && snapshot.controller.state !== "hibernated";
+}
+
 /**
  * The newest pending approval or question the live turn is waiting on.
  *
  * A request with no turn id belongs to the session rather than a turn, so a
  * turn-scoped one always wins; between equals the later sequence is the live one.
+ * It still shows when no turn is running, as long as the agent's process is
+ * alive: an agent woken by its own background work (a CI watch, a timer) asks
+ * between AO turns. Once the process is gone the request cannot be answered, and
+ * it stays pending only until the next start closes it.
  */
 function latestPendingInteraction(
 	items: ConversationItem[],
 	activityKind: "approval" | "user_input",
 	turn: ConversationTurn | undefined,
+	live: boolean,
 ): ConversationActivity | undefined {
 	return items.reduce<ConversationActivity | undefined>((latest, item) => {
 		if (
 			item.kind !== "activity" ||
 			item.activityKind !== activityKind ||
 			item.status !== "pending" ||
-			(item.turnId ? item.turnId !== turn?.id : !turn)
+			(item.turnId ? item.turnId !== turn?.id : !turn && !live)
 		) {
 			return latest;
 		}
@@ -1237,13 +1247,14 @@ function ChatWorkspaceContent({
 		(item) => item.kind === "activity" && item.activityKind === "error" &&
 			Boolean(item.summary.trim()) && item.summary.trim() === snapshot.account?.reauthReason?.trim(),
 	);
+	const live = providerLive(snapshot);
 	const pendingApproval = useMemo(
-		() => latestPendingInteraction(snapshot.items, "approval", turn),
-		[snapshot.items, turn],
+		() => latestPendingInteraction(snapshot.items, "approval", turn, live),
+		[snapshot.items, turn, live],
 	);
 	const pendingUserInput = useMemo(
-		() => latestPendingInteraction(snapshot.items, "user_input", turn),
-		[snapshot.items, turn],
+		() => latestPendingInteraction(snapshot.items, "user_input", turn, live),
+		[snapshot.items, turn, live],
 	);
 	const stableSettings = useStableValue(snapshot.settings);
 	const stableModelReroute = useStableValue(snapshot.modelReroute);
@@ -1927,10 +1938,14 @@ function readableItems(snapshot: ConversationSnapshot): ConversationItem[] {
 	const plannedTurns = new Set(
 		snapshot.turns.filter((turn) => turn.plan?.steps.length).map((turn) => turn.id),
 	);
+	// Keyed by turn, with "" for a question asked between turns: its tool call
+	// carries no turn either. That question docks only while the agent's process
+	// is alive, so once it is gone its tool row stays to keep the question readable.
+	const live = providerLive(snapshot);
 	const pendingQuestionTurns = new Set(
 		snapshot.items
-			.filter((item) => item.kind === "activity" && item.activityKind === "user_input" && item.status === "pending")
-			.map((item) => item.turnId),
+			.filter((item) => item.kind === "activity" && item.activityKind === "user_input" && item.status === "pending" && (item.turnId || live))
+			.map((item) => item.turnId || ""),
 	);
 	return snapshot.items.filter((item) => {
 		if (item.kind !== "activity") return true;
@@ -1943,7 +1958,7 @@ function readableItems(snapshot: ConversationSnapshot): ConversationItem[] {
 			item.activityKind === "mcp_tool" &&
 			item.detail?.providerToolName === "AskUserQuestion" &&
 			(item.status === "pending" || item.status === "running") &&
-			item.turnId && pendingQuestionTurns.has(item.turnId)
+			pendingQuestionTurns.has(item.turnId || "")
 		) return false;
 		return true;
 	});
