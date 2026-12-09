@@ -38,9 +38,15 @@ const scmHTTPTimeout = 30 * time.Second
 // unreachable through a broken route must cost seconds, not the default
 // transport's 30s dial plus an unbounded header wait. The 30s client timeout
 // stays the hard cap for slow response bodies (job logs).
+//
+// The TLS handshake gets twice the dial budget (issue #425): through the
+// socks tunnel a handshake includes the RTT to the remote node, and a
+// degraded channel measures 2.4–3.5s typically with spikes past 5s — the old
+// 5s budget fast-failed most requests. 10s still fails fast on a dead route
+// and changes nothing through a healthy channel.
 const (
 	scmDialTimeout           = 5 * time.Second
-	scmTLSHandshakeTimeout   = 5 * time.Second
+	scmTLSHandshakeTimeout   = 10 * time.Second
 	scmResponseHeaderTimeout = 15 * time.Second
 	// scmMaxIdleConnsPerHost keeps keep-alive connections warm for the
 	// observer's parallel per-repo guards and batched PR fetches; the
