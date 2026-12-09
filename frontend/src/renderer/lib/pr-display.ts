@@ -154,10 +154,9 @@ function sessionPRFactToSummary(session: WorkspaceSession, pr: PullRequestFacts)
 			prUrl: pr.url,
 			conflictFiles: [],
 		},
+		// Session facts say when the PR last changed, not when it was last
+		// observed: the observation stamps arrive with its summary.
 		updatedAt: pr.updatedAt,
-		observedAt: pr.updatedAt,
-		ciObservedAt: pr.updatedAt,
-		reviewObservedAt: pr.updatedAt,
 	};
 }
 
@@ -212,18 +211,15 @@ export function prCardPresentation(pr: SessionPRSummary, aoReview?: PRReviewStat
 	} else if (pr.state === "draft") {
 		primary = cardStatus("lifecycle", "pr.card.draft", "neutral");
 	} else if (pr.mergeability.state === "mergeable") {
-		// A stale snapshot never paints the merge green (#338): the badge names
-		// the facts' age until the one-shot refresh reconciles them.
-		primary = stale
-			? cardStatus("lifecycle", "pr.facts.stale", "warning", staleFactsDetail(pr))
-			: cardStatus("merge", "pr.card.readyToMerge", "success");
+		primary = cardStatus("merge", "pr.card.readyToMerge", "success");
 	} else if (pr.review.decision === "approved") {
-		primary = stale
-			? cardStatus("lifecycle", "pr.facts.stale", "warning", staleFactsDetail(pr))
-			: cardStatus("review", "pr.card.reviewApproved", "success");
+		primary = cardStatus("review", "pr.card.reviewApproved", "success");
 	} else {
 		primary = cardStatus("lifecycle", "pr.card.open", "neutral");
 	}
+	// Stale facts are a snapshot, not live state (#338, issue #403): whatever
+	// the snapshot said, the badge names the facts' age until a refresh lands.
+	if (stale) primary = staleFactsStatus(pr);
 
 	const supporting: PRCardStatus[] = [];
 	if (pr.state === "open" && primary.key !== "ci") {
@@ -269,6 +265,17 @@ export function prCardPresentation(pr: SessionPRSummary, aoReview?: PRReviewStat
 		const aoRow = aoReviewCardRow(pr, aoReview);
 		if (aoRow) statusRows.push(aoRow);
 		const mergeable = prCanMerge(pr, aoReview);
+		if (stale) {
+			// Nothing on a stale card keeps breathing and no readiness is claimed
+			// from it: the rows above stay as what the snapshot last said, and the
+			// verdict line names the facts' age instead.
+			const still = (status: PRCardStatus): PRCardStatus => (status.breathe ? { ...status, breathe: false } : status);
+			return { primary, supporting: supporting.map(still), statusRows: statusRows.map(still), readiness: {
+				label: staleFactsLabel(pr),
+				detail: staleFactsDetail(pr),
+				tone: "warning",
+			} };
+		}
 		if (mergeReasons(pr).includes("github_checks_unavailable")) {
 			return { primary, supporting, statusRows, readiness: {
 				label: appI18n.t("pr.merge.accessLost"),
@@ -302,15 +309,6 @@ export function prCardPresentation(pr: SessionPRSummary, aoReview?: PRReviewStat
 			} };
 		}
 		const checkingReadiness = pr.ci.state === "pending" || pr.ci.state === "unknown" || pr.mergeability.state === "unknown";
-		if (stale) {
-			// Stale facts override the merge verdict below: no readiness is
-			// claimed from a snapshot this old (#338).
-			return { primary, supporting, statusRows, readiness: {
-				label: appI18n.t("pr.facts.stale", { age: formatTimeTerse(pr.lastSeenAt ?? pr.observedAt ?? pr.updatedAt) }),
-				detail: staleFactsDetail(pr),
-				tone: "warning",
-			} };
-		}
 		return { primary, supporting, statusRows, readiness: {
 			label: appI18n.t(checkingReadiness ? "pr.merge.checkingReadiness" : mergeable ? "pr.merge.mergeable" : "pr.merge.notMergeableYet"),
 			detail: checkingReadiness ? appI18n.t("pr.merge.checkingDetail") : mergeReadinessDetail(pr),
@@ -377,7 +375,11 @@ function secondsUntil(iso: string | null | undefined): number | undefined {
 	if (!iso) return undefined;
 	const at = new Date(iso).getTime();
 	if (Number.isNaN(at)) return undefined;
-	return Math.max(0, Math.ceil((at - Date.now()) / 1000));
+	// The window has already passed: the next poll picks the retry up, and no
+	// honest countdown is left. "0s" read as a schedule with no backoff
+	// (issue #403), so the line says the reason alone.
+	const seconds = Math.ceil((at - Date.now()) / 1000);
+	return seconds > 0 ? seconds : undefined;
 }
 
 // A run cancelled with no replacement: the backend reports unknown and lists the
@@ -522,24 +524,52 @@ export function prDiffSummary(pr: SessionPRSummary): string | undefined {
 }
 
 // PR facts older than this no longer speak for the provider. The SCM observer
-// refreshes open PRs every 30s while a session is observed, so anything this
-// old is a record it stopped updating — a terminated session's frozen row, or
-// an observer that lost the PR. The card marks such facts stale, disables
-// Merge until a refresh lands, and peeks the provider once on open (#338).
+// refreshes open PRs every 30s while a session is observed and force-refetches
+// each one at least every 5min, so anything this old is a record it stopped
+// updating: an unreachable provider, a terminated session's frozen row, or an
+// observer that lost the PR. Issue #403's cards sat 41 minutes and several
+// hours inside the old one-hour window, shown as live. 15min is three forced
+// refetches late and matches the CI cursor threshold below.
 // ponytail: fixed threshold, same shape as ciDataStale; expose a setting if
 // users need to tune it.
-export const PR_FACTS_STALE_MS = 60 * 60 * 1000;
+export const PR_FACTS_STALE_MS = 15 * 60 * 1000;
 
-export function prFactsStale(pr: SessionPRSummary, now: number = Date.now()): boolean {
-	const at = Date.parse(pr.lastSeenAt ?? pr.observedAt ?? pr.updatedAt ?? "");
+/** When the observer last refreshed the PR: its cursor, else its observation stamps. */
+function factsSeenAt(pr: SessionPRSummary): string | undefined {
+	// A PR's own updatedAt says when it last changed, not when AO last looked,
+	// so it is no freshness signal: a quiet PR would read stale forever.
+	return pr.lastSeenAt ?? pr.observedAt;
+}
+
+/** When the PR's facts go stale, in milliseconds; NaN when there is nothing left to observe. */
+export function prFactsStaleAt(pr: SessionPRSummary): number {
+	// A merged or closed PR has nothing left to move.
+	if (pr.state === "merged" || pr.state === "closed") return NaN;
 	// A zero-time stamp ("0001-01-01…", Go's empty time) parses to a huge
 	// negative instant, which lands far past the threshold — exactly the
 	// never-observed staleness it means.
-	return Number.isFinite(at) && now - at > PR_FACTS_STALE_MS;
+	return Date.parse(factsSeenAt(pr) ?? "") + PR_FACTS_STALE_MS;
+}
+
+export function prFactsStale(pr: SessionPRSummary, now: number = Date.now()): boolean {
+	return now > prFactsStaleAt(pr);
+}
+
+function staleFactsLabel(pr: SessionPRSummary): string {
+	return appI18n.t("pr.facts.stale", { age: formatTimeTerse(factsSeenAt(pr)) });
 }
 
 function staleFactsDetail(pr: SessionPRSummary): string {
-	return appI18n.t("pr.facts.staleDetail", { age: formatTimeTerse(pr.lastSeenAt ?? pr.observedAt ?? pr.updatedAt) });
+	return appI18n.t("pr.facts.staleDetail", { age: formatTimeTerse(factsSeenAt(pr)) });
+}
+
+// The badge names the age in its own label, so the card says how old its facts
+// are wherever the badge lands.
+function staleFactsStatus(pr: SessionPRSummary): PRCardStatus {
+	return {
+		...cardStatus("lifecycle", "pr.facts.stale", "warning", staleFactsDetail(pr)),
+		label: staleFactsLabel(pr),
+	};
 }
 
 // CI facts older than this mean the observer's refreshes are failing (it

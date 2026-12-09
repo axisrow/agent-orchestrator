@@ -1,10 +1,10 @@
 import type { PROpener } from "@aoagents/product-ui";
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useReducer, useRef, useState } from "react";
 import type { components } from "../../api/schema";
 import { apiClient } from "../lib/api-client";
 import { clientForHost, clientForSessionHost } from "../lib/host-clients";
-import { prFactsStale } from "../lib/pr-display";
+import { prFactsStale, prFactsStaleAt } from "../lib/pr-display";
 import { LOCAL_HOST } from "../lib/hosts";
 import type { CloudCpPullRequestSummary } from "../lib/cloud-cp";
 import { createRendererCloudCpClient } from "../lib/cloud-cp/renderer-client";
@@ -198,15 +198,24 @@ export function useSessionScmSummary(
 	return query;
 }
 
+/** How soon a peek that found nothing for the card's PR is tried again: 30s, doubling to 2min. */
+const PEEK_RETRY_BASE_MS = 30_000;
+const PEEK_RETRY_MAX_MS = 120_000;
+
 /**
- * One-shot read-only provider refresh for a PR card holding stale facts
- * (#338). A terminated session's PR record never refreshes on its own, so a
- * card opened onto it would render an 80-day-old snapshot as live. While the
- * facts are stale the card fires this once, patches the fresh provider facts
- * into its cached summaries (state, CI, review decision, mergeability and the
- * freshness stamps; unresolved-comment counts are not the peek's to say), and
- * lets the workspace list follow so the zone agrees. A failed or empty peek
- * leaves the card on its snapshot, honestly stale.
+ * Read-only provider refresh for a PR card holding stale facts (#338). A
+ * terminated session's PR record never refreshes on its own, so a card opened
+ * onto it would render an 80-day-old snapshot as live. While the facts are
+ * stale the card peeks the provider, patches what it finds into its cached
+ * summaries (state, CI, review decision, mergeability and the freshness
+ * stamps; unresolved-comment counts are not the peek's to say), and the
+ * workspace list follows so the zone agrees.
+ *
+ * A peek that fails, or that comes back without the card's PR (how the daemon
+ * answers a dead provider), is tried again on a backoff (issue #403): a card
+ * left open through an outage has to come back by itself, and nothing else
+ * refetches a PR that did not change. Fresh facts end the stale spell, and the
+ * next one peeks at once again.
  */
 export function usePRFactsRefresh(
 	sessionId: string | undefined,
@@ -216,19 +225,34 @@ export function usePRFactsRefresh(
 ) {
 	const queryClient = useQueryClient();
 	const askedFor = useRef<string | null>(null);
+	const failures = useRef(0);
+	const [retry, setRetry] = useState(0);
 	const stale = pr ? prFactsStale(pr) : false;
 	const prUrl = pr?.url;
+	useEffect(() => {
+		if (stale) return;
+		askedFor.current = null;
+		failures.current = 0;
+	}, [stale]);
 	useEffect(() => {
 		if (!enabled || !sessionId || !prUrl || !stale) return;
 		if (askedFor.current === prUrl) return;
 		askedFor.current = prUrl;
 		let cancelled = false;
+		const lookAgain = () => {
+			failures.current += 1;
+			askedFor.current = null;
+			setTimeout(() => {
+				if (!cancelled) setRetry((count) => count + 1);
+			}, Math.min(PEEK_RETRY_BASE_MS * 2 ** (failures.current - 1), PEEK_RETRY_MAX_MS));
+		};
 		void (async () => {
 			try {
 				const { data, error } = await clientForSessionHost(hostId).POST("/api/v1/sessions/{sessionId}/pr/refresh", {
 					params: { path: { sessionId } },
 				});
-				if (cancelled || error || !data?.prs?.length) return;
+				if (cancelled) return;
+				if (error || !data?.prs?.some((peeked) => peeked.url === prUrl)) return lookAgain();
 				const fresh = new Map(data.prs.map((peeked) => [peeked.url, peeked]));
 				queryClient.setQueryData<{ prs: SessionPRSummary[]; linkedPrs: SessionPRReference[] }>(
 					sessionScmSummaryQueryKey(sessionId, hostId),
@@ -295,11 +319,38 @@ export function usePRFactsRefresh(
 					return changed ? next : current;
 				});
 			} catch {
-				// The provider is unreachable: the card keeps its stale badge.
+				// The daemon or the provider is unreachable: the card keeps its badge.
+				lookAgain();
 			}
 		})();
 		return () => {
 			cancelled = true;
 		};
-	}, [enabled, hostId, prUrl, queryClient, sessionId, stale]);
+	}, [enabled, hostId, prUrl, queryClient, retry, sessionId, stale]);
+}
+
+/**
+ * Renders again when the first of these PRs' facts age into stale (see
+ * prFactsStale) and once a minute while any is, so a card left open names the
+ * facts' true age and holds Merge at the threshold with nothing else changing.
+ */
+export function usePRFactsClock(prs: readonly (SessionPRSummary | undefined)[]): void {
+	const [, tick] = useReducer((count: number) => count + 1, 0);
+	const now = Date.now();
+	let anyStale = false;
+	const next = prs.reduce((soonest, pr) => {
+		if (!pr) return soonest;
+		if (prFactsStale(pr, now)) anyStale = true;
+		const at = prFactsStaleAt(pr);
+		return Number.isFinite(at) ? Math.min(soonest, at) : soonest;
+	}, Infinity);
+	useEffect(() => {
+		if (anyStale) {
+			const timer = setInterval(tick, 60_000);
+			return () => clearInterval(timer);
+		}
+		if (!Number.isFinite(next)) return;
+		const timer = setTimeout(tick, Math.max(0, next - Date.now()) + 50);
+		return () => clearTimeout(timer);
+	}, [next, anyStale]);
 }
