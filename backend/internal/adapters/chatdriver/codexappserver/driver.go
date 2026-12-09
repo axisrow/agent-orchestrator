@@ -422,6 +422,11 @@ func (d *Driver) Resume(ctx context.Context, cfg ports.ChatResumeConfig) (ports.
 		_ = conv.Terminate()
 		// Deliberately not falling back to thread/start: silently opening a new
 		// conversation would present unrelated history as continuous.
+		var rpcErr *rpcError
+		if errors.As(err, &rpcErr) && rpcErr.Code == -32600 &&
+			rpcErr.Message == "thread "+cfg.ProviderConversationID+" already has an active writer" {
+			return nil, fmt.Errorf("%w: %w", ports.ErrSessionOpenElsewhere, err)
+		}
 		return nil, fmt.Errorf("%w: %w", ports.ErrChatResumeFailed, err)
 	}
 
