@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"log/slog"
 	"net"
@@ -40,10 +41,12 @@ const scmHTTPTimeout = 30 * time.Second
 // stays the hard cap for slow response bodies (job logs).
 //
 // The TLS handshake gets twice the dial budget (issue #425): through the
-// socks tunnel a handshake includes the RTT to the remote node, and a
-// degraded channel measures 2.4–3.5s typically with spikes past 5s — the old
-// 5s budget fast-failed most requests. 10s still fails fast on a dead route
-// and changes nothing through a healthy channel.
+// socks tunnel a handshake includes the RTT to the remote node and about 5%
+// of fresh handshakes run past 5s; a POST is not retried on a handshake
+// timeout, so the old 5s budget cost those requests. (The mass EOFs of
+// issue #425 were the ALPN-less HTTP/1 pin, not this budget — see
+// newSCMHTTPClient.) 10s still fails fast on a dead route and changes
+// nothing through a healthy channel.
 const (
 	scmDialTimeout           = 5 * time.Second
 	scmTLSHandshakeTimeout   = 10 * time.Second
@@ -162,6 +165,16 @@ func isSCMDialFailure(err error) bool {
 // takes its conn down with it and the next request dials a fresh one. The
 // daemon's SCM load is effectively sequential, so losing h2 multiplexing
 // costs nothing.
+//
+// The pin alone leaves the ClientHello without ALPN: Go fills the TLS
+// protocol list only while configuring HTTP/2, which the pin switches off.
+// api.github.com answers a handshake that offered no ALPN by dropping the
+// conn after the first request — the handshake completes, the request is
+// swallowed, and the caller gets EOF (the issue #425 outage). Offering
+// exactly http/1.1 keeps the pin, since a server cannot pick an h2 it was
+// not offered, while the ClientHello stays one GitHub serves. The config is
+// set whole rather than cloned from http.DefaultTransport, whose list may
+// already carry h2.
 func newSCMHTTPClient(src scmProxySource, logger *slog.Logger) *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone() //nolint:errcheck // DefaultTransport is always a *http.Transport; the assertion cannot fail
 	transport.Proxy = scmProxyFunc(src, logger)
@@ -172,6 +185,7 @@ func newSCMHTTPClient(src scmProxySource, logger *slog.Logger) *http.Client {
 	var protos http.Protocols
 	protos.SetHTTP1(true)
 	transport.Protocols = &protos
+	transport.TLSClientConfig = &tls.Config{NextProtos: []string{"http/1.1"}}
 	return &http.Client{Transport: newSCMRetryTransport(transport), Timeout: scmHTTPTimeout}
 }
 

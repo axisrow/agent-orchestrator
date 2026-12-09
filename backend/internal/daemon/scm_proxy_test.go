@@ -373,11 +373,34 @@ func (c *scmSlowHelloConn) Read(p []byte) (int, error) {
 	return c.Conn.Read(p)
 }
 
+// trustSCMTestServer teaches the wired client the httptest server's
+// self-signed certificate without replacing its TLS config: the ALPN offer
+// under test lives there.
+func trustSCMTestServer(t *testing.T, client *http.Client, srv *httptest.Server) {
+	t.Helper()
+	tr, ok := client.Transport.(*scmRetryTransport)
+	if !ok {
+		t.Fatalf("transport = %T, want *scmRetryTransport", client.Transport)
+	}
+	base, ok := tr.base.(*http.Transport)
+	if !ok {
+		t.Fatalf("base transport = %T, want *http.Transport", tr.base)
+	}
+	if base.TLSClientConfig == nil {
+		base.TLSClientConfig = &tls.Config{}
+	}
+	if base.TLSClientConfig.RootCAs == nil {
+		base.TLSClientConfig.RootCAs = x509.NewCertPool()
+	}
+	base.TLSClientConfig.RootCAs.AddCert(srv.Certificate())
+}
+
 // A degraded socks tunnel turns the TLS handshake into a multi-second wait:
-// issue #425 measured 2.4–3.5s typically with spikes past the old 5s budget,
-// which fast-failed most requests. Hold the server's side of the handshake
-// for a duration between the old 5s and the new 10s budget: the old budget
-// must fail this request, the new one must carry it.
+// about 5% of fresh handshakes run past the old 5s budget. Hold the server's
+// side of the handshake for a duration between the old 5s and the new 10s
+// budget: the old budget must fail this request, the new one must carry it.
+// (The mass EOFs of issue #425 were the ALPN-less pin, not this budget — see
+// TestSCMHTTPClient_OffersHTTP1InALPN.)
 func TestSCMHTTPClient_TLSHandshakeSurvivesDegradedTunnel(t *testing.T) {
 	if testing.Short() {
 		t.Skip("holds a real TLS handshake for seconds")
@@ -396,23 +419,7 @@ func TestSCMHTTPClient_TLSHandshakeSurvivesDegradedTunnel(t *testing.T) {
 	defer srv.Close()
 
 	client := newSCMHTTPClient(fakeScmProxySource{}, slog.Default())
-	// The wired client shares the system cert pool; teach it the httptest
-	// server's self-signed certificate without touching anything else.
-	tr, ok := client.Transport.(*scmRetryTransport)
-	if !ok {
-		t.Fatalf("transport = %T, want *scmRetryTransport", client.Transport)
-	}
-	base, ok := tr.base.(*http.Transport)
-	if !ok {
-		t.Fatalf("base transport = %T, want *http.Transport", tr.base)
-	}
-	if base.TLSClientConfig == nil {
-		base.TLSClientConfig = &tls.Config{}
-	}
-	if base.TLSClientConfig.RootCAs == nil {
-		base.TLSClientConfig.RootCAs = x509.NewCertPool()
-	}
-	base.TLSClientConfig.RootCAs.AddCert(srv.Certificate())
+	trustSCMTestServer(t, client, srv)
 
 	started := time.Now()
 	resp, err := client.Get(srv.URL + "/ok")
@@ -587,6 +594,64 @@ func TestSCMHTTPClient_HTTP1Pinned(t *testing.T) {
 	}
 	if !base.Protocols.HTTP1() {
 		t.Fatal("HTTP/1 must stay enabled on the SCM transport")
+	}
+	// A missing offer is dropped by GitHub, an h2 offer reopens the wedge
+	// (see TestSCMHTTPClient_OffersHTTP1InALPN).
+	var offered []string
+	if base.TLSClientConfig != nil {
+		offered = base.TLSClientConfig.NextProtos
+	}
+	if len(offered) != 1 || offered[0] != "http/1.1" {
+		t.Fatalf("ALPN offer = %v, want exactly [http/1.1]", offered)
+	}
+}
+
+// The HTTP/1 pin alone sends a ClientHello with no ALPN: Go fills the TLS
+// protocol list only while configuring HTTP/2, which the pin switches off.
+// api.github.com answers a handshake that offered no ALPN by dropping the
+// connection after the first request (the issue #425 outage, misread as a
+// TLS handshake budget that was too short). The wired client must keep
+// offering http/1.1 — and only http/1.1.
+func TestSCMHTTPClient_OffersHTTP1InALPN(t *testing.T) {
+	clearProxyEnv(t)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The server speaks http/1.1 over ALPN, so an empty negotiation means
+		// the ClientHello offered nothing.
+		if r.TLS.NegotiatedProtocol != "http/1.1" {
+			// What GitHub does to an ALPN-less handshake: read the request,
+			// close the connection, answer nothing.
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Error("handler does not support hijack")
+				return
+			}
+			conn, _, err := hj.Hijack()
+			if err != nil {
+				t.Errorf("hijack: %v", err)
+				return
+			}
+			conn.Close()
+			return
+		}
+		_, _ = io.WriteString(w, "ok")
+	}))
+	srv.StartTLS()
+	defer srv.Close()
+
+	client := newSCMHTTPClient(fakeScmProxySource{}, slog.Default())
+	trustSCMTestServer(t, client, srv)
+
+	resp, err := client.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("request whose ClientHello offered no ALPN was dropped: %v", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || string(body) != "ok" {
+		t.Fatalf("body = %q, err = %v, want \"ok\"", body, err)
+	}
+	if resp.Proto != "HTTP/1.1" {
+		t.Fatalf("protocol = %s, want HTTP/1.1: the ALPN offer must not reopen HTTP/2", resp.Proto)
 	}
 }
 
