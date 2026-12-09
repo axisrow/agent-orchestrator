@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { labelInlineImages, proseBesideImages, removeInlineImagePath, splitInlineImagePaths } from "./messageAttachments";
+import { labelInlineImages, proseBesideImages, removeInlineImagePath, splitInlineImagePaths, stagedAttachmentParts } from "./messageAttachments";
 
 const a = ".ao/attachments/attachment-a.png";
 const b = ".ao/attachments/attachment-b.png";
@@ -39,5 +39,23 @@ describe("removeInlineImagePath", () => {
 	it("leaves text without that image untouched, including a longer path containing it", () => {
 		expect(removeInlineImagePath(`see /wt/${a} and ${b}`, a)).toBe(`see /wt/${a} and ${b}`);
 		expect(removeInlineImagePath("plain words", a)).toBe("plain words");
+	});
+});
+
+describe("staged attachment parts", () => {
+	// A new chat's first message can end in two reference blocks: the
+	// composer's staged inline images, then the files sent with the spawn.
+	it("reads both attachment reference blocks at the end of a message", () => {
+		const text = `compare ${a} ${b}` +
+			`\n\nAttached files (read these files in the workspace for context):\n- ${a}\n- ${b}` +
+			"\n\nAttached images (read these files in the workspace for visual context):\n- .ao/attachments/attachment-1.png";
+		expect(stagedAttachmentParts(text)).toEqual({ body: `compare ${a} ${b}`, attachments: [a, b, ".ao/attachments/attachment-1.png"] });
+	});
+
+	it("leaves prose with an identically worded example untouched", () => {
+		expect(stagedAttachmentParts(`Attached files (read these files in the workspace):\n- docs/screenshot.png`)).toEqual({
+			body: `Attached files (read these files in the workspace):\n- docs/screenshot.png`,
+			attachments: [],
+		});
 	});
 });
