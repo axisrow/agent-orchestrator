@@ -20,3 +20,11 @@ func SetRenderMeasureTimeout(timeout time.Duration) (restore func()) {
 
 // WaitRenderMeasures waits for the background measures PublishRender started.
 func (s *Service) WaitRenderMeasures() { s.renderMeasures.Wait() }
+
+// SetChatWakeLimit shortens one wake attempt for tests and returns a restore
+// function.
+func SetChatWakeLimit(limit time.Duration) (restore func()) {
+	previous := chatWakeLimit
+	chatWakeLimit = limit
+	return func() { chatWakeLimit = previous }
+}
