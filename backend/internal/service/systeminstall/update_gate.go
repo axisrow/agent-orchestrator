@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
@@ -56,6 +57,43 @@ func (e *HarnessActiveError) Unwrap() error { return ErrHarnessActive }
 func (e *HarnessActiveError) Count() int {
 	return len(uniqueSessionIDs(append(slices.Clone(e.SessionIDs), e.ReviewerIDs...)))
 }
+
+// HarnessInstallActiveError reports a launch refused because an install,
+// update or update-when-idle run still holds the harness gate. Unlike
+// HarnessActiveError it is not about live sessions: it names the job that
+// holds the gate, so a failed spawn says what it waited on and for how long
+// instead of a bare conflict (#427).
+type HarnessInstallActiveError struct {
+	Target Target
+	// JobStatus and JobMethod are the holding job's status and install
+	// method; empty when no job is recorded for the target.
+	JobStatus Status
+	JobMethod string
+	// StartedAt is when the holding job started; nil when unknown.
+	StartedAt *time.Time
+	// Waited is how long this launch waited before giving up.
+	Waited time.Duration
+}
+
+func (e *HarnessInstallActiveError) Error() string {
+	message := fmt.Sprintf("harness %s is being installed or updated", e.Target)
+	if e.JobStatus != "" {
+		message += fmt.Sprintf(" (job %s", e.JobStatus)
+		if e.JobMethod != "" {
+			message += fmt.Sprintf(" via %s", e.JobMethod)
+		}
+		if e.StartedAt != nil {
+			message += fmt.Sprintf(", running %s", time.Since(*e.StartedAt).Round(time.Second))
+		}
+		message += ")"
+	}
+	if e.Waited > 0 {
+		message += fmt.Sprintf("; the launch waited %s", e.Waited.Round(time.Second))
+	}
+	return message
+}
+
+func (e *HarnessInstallActiveError) Unwrap() error { return ErrInstallActive }
 
 // liveSession reports whether a session row may have a harness process
 // running. Terminated, hibernated, and exited sessions start a fresh process

@@ -8,9 +8,9 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
 
-type harnessGateFunc func(domain.AgentHarness) (func(), bool)
+type harnessGateFunc func(domain.AgentHarness) (func(), error)
 
-func (f harnessGateFunc) TryBeginHarnessUse(harness domain.AgentHarness) (func(), bool) {
+func (f harnessGateFunc) TryBeginHarnessUse(harness domain.AgentHarness) (func(), error) {
 	return f(harness)
 }
 
@@ -18,7 +18,7 @@ func TestTriggerDoesNotLaunchReviewerWhileItsHarnessUpdates(t *testing.T) {
 	store := &fakeStore{}
 	launcher := &fakeLauncher{handle: "review-mer-1"}
 	eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prAt("sha1"), fakeProjects{}, launcher)
-	eng.harnessUse = harnessGateFunc(func(domain.AgentHarness) (func(), bool) { return nil, false })
+	eng.harnessUse = harnessGateFunc(func(domain.AgentHarness) (func(), error) { return nil, errors.New("blocked") })
 	if _, err := trigger(context.Background(), eng, "mer-1", "", domain.AgentConfig{}); !errors.Is(err, ErrHarnessInstallActive) {
 		t.Fatalf("Trigger error = %v, want ErrHarnessInstallActive", err)
 	}
@@ -33,7 +33,7 @@ func TestTriggerHoldsHarnessUntilReviewerIsRecorded(t *testing.T) {
 	eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prAt("sha1"), fakeProjects{}, launcher)
 	var gated domain.AgentHarness
 	released := false
-	eng.harnessUse = harnessGateFunc(func(harness domain.AgentHarness) (func(), bool) {
+	eng.harnessUse = harnessGateFunc(func(harness domain.AgentHarness) (func(), error) {
 		gated = harness
 		return func() {
 			// An update that starts after this must find the reviewer's handle.
@@ -41,7 +41,7 @@ func TestTriggerHoldsHarnessUntilReviewerIsRecorded(t *testing.T) {
 				t.Errorf("harness released before the reviewer was recorded: %+v", store.review)
 			}
 			released = true
-		}, true
+		}, nil
 	})
 	if _, err := trigger(context.Background(), eng, "mer-1", "", domain.AgentConfig{}); err != nil {
 		t.Fatal(err)

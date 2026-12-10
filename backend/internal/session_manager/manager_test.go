@@ -1984,9 +1984,9 @@ type rejectingHarnessUseGate struct {
 	harness domain.AgentHarness
 }
 
-func (g *rejectingHarnessUseGate) TryBeginHarnessUse(harness domain.AgentHarness) (func(), bool) {
+func (g *rejectingHarnessUseGate) TryBeginHarnessUse(harness domain.AgentHarness) (func(), error) {
 	g.harness = harness
-	return nil, false
+	return nil, ErrHarnessInstallActive
 }
 
 func TestSpawnHarnessGateUsesResolvedProjectDefault(t *testing.T) {

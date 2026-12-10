@@ -313,9 +313,10 @@ type ShellTerminalCloser interface {
 }
 
 // HarnessUseGate coordinates session lifecycle operations with harness binary
-// replacement so a launch cannot observe a partially installed executable.
+// replacement so a launch cannot observe a partially installed executable. A
+// refusal error names the install job that holds the gate.
 type HarnessUseGate interface {
-	TryBeginHarnessUse(domain.AgentHarness) (release func(), ok bool)
+	TryBeginHarnessUse(domain.AgentHarness) (release func(), err error)
 }
 
 // TerminalInputGate closes the raw terminal input path while an interface
@@ -691,18 +692,21 @@ func (m *Manager) SetHarnessUseGate(gate HarnessUseGate) {
 // TryBeginHarnessUse exposes the late-bound installer interlock to launchers
 // built alongside the manager, such as reviewers. Without an installer it
 // always succeeds.
-func (m *Manager) TryBeginHarnessUse(harness domain.AgentHarness) (func(), bool) {
-	release, err := m.beginHarnessUse(harness)
-	return release, err == nil
+func (m *Manager) TryBeginHarnessUse(harness domain.AgentHarness) (func(), error) {
+	return m.beginHarnessUse(harness)
 }
 
 func (m *Manager) beginHarnessUse(harness domain.AgentHarness) (func(), error) {
 	if m.harnessUseGate == nil {
 		return func() {}, nil
 	}
-	release, ok := m.harnessUseGate.TryBeginHarnessUse(harness)
-	if !ok {
-		return nil, ErrHarnessInstallActive
+	release, err := m.harnessUseGate.TryBeginHarnessUse(harness)
+	if err != nil {
+		// Both wraps stay matchable: ErrHarnessInstallActive for callers that
+		// branch on the sentinel, the gate's own typed error (a
+		// systeminstall.HarnessInstallActiveError) for callers that want the
+		// holding job's details.
+		return nil, fmt.Errorf("%w: %w", ErrHarnessInstallActive, err)
 	}
 	return release, nil
 }

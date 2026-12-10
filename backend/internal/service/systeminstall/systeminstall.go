@@ -385,6 +385,9 @@ type Service struct {
 	// cleanupStepLimit bounds each Cleanup step; zero means cleanupTimeout.
 	// Tests shorten it.
 	cleanupStepLimit time.Duration
+	// harnessUseWaitLimit bounds how long a launch waits for a running
+	// install; zero means harnessUseWait. Tests shorten it.
+	harnessUseWaitLimit time.Duration
 	// persistenceTimeout bounds worker-owned transition and terminal writes.
 	persistenceTimeout   time.Duration
 	onSucceeded          func(Target)
@@ -938,17 +941,38 @@ func (s *Service) harnessGate(harness domain.AgentHarness) *sync.RWMutex {
 
 // TryBeginHarnessUse prevents session launches from racing replacement of the
 // selected harness executable. The returned release must be called after launch.
+// A launch waits briefly for a running job to finish (harnessUseWait) and then
+// fails with a HarnessInstallActiveError naming the job that holds the gate.
 // A launch also notices a binary replaced outside AO and drops its stale
 // update advisory.
-func (s *Service) TryBeginHarnessUse(harness domain.AgentHarness) (func(), bool) {
+func (s *Service) TryBeginHarnessUse(harness domain.AgentHarness) (func(), error) {
 	gate := s.harnessGate(harness)
+	waitStart := time.Now()
 	if !gate.TryRLock() && !s.waitForHarnessChange(Target(harness), gate) {
-		return nil, false
+		return nil, s.harnessInstallActiveError(Target(harness), time.Since(waitStart))
 	}
 	if IsAgentTarget(Target(harness)) {
 		s.forgetReplacedBinary(Target(harness))
 	}
-	return gate.RUnlock, true
+	return gate.RUnlock, nil
+}
+
+// harnessInstallActiveError snapshots the target's job at the moment a launch
+// gave up on the gate, so the failure says what held the harness.
+func (s *Service) harnessInstallActiveError(target Target, waited time.Duration) error {
+	s.mu.Lock()
+	job := s.jobs[target]
+	var status Status
+	var method string
+	var startedAt *time.Time
+	if job != nil {
+		status, method, startedAt = job.Status, job.Method, job.StartedAt
+	}
+	s.mu.Unlock()
+	return &HarnessInstallActiveError{
+		Target: target, JobStatus: status, JobMethod: method,
+		StartedAt: startedAt, Waited: waited,
+	}
 }
 
 // Status returns the current or last known Job for target. A target that has

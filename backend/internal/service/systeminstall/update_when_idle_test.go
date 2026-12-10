@@ -137,7 +137,7 @@ func TestWindowsUpdateWaitsForIdleSessions(t *testing.T) {
 		t.Fatalf("waiting job = %+v, stops=%d ran=%v", waiting, coordinator.stops, *ran)
 	}
 	// New sessions may start while the update waits.
-	if release, ok := s.TryBeginHarnessUse(domain.AgentHarness(TargetCodex)); !ok {
+	if release, waitErr := s.TryBeginHarnessUse(domain.AgentHarness(TargetCodex)); waitErr != nil {
 		t.Fatal("a launch was refused while the update only waited")
 	} else {
 		release()
@@ -273,8 +273,8 @@ func TestLaunchWaitsForAHarnessChangeInsteadOfFailing(t *testing.T) {
 		gate.Unlock()
 	}()
 	started := time.Now()
-	release, ok := s.TryBeginHarnessUse(domain.AgentHarness(TargetCodex))
-	if !ok {
+	release, err := s.TryBeginHarnessUse(domain.AgentHarness(TargetCodex))
+	if err != nil {
 		t.Fatal("launch failed instead of waiting for the update batch")
 	}
 	release()
