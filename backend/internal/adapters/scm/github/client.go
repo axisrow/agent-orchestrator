@@ -330,8 +330,8 @@ func (c *Client) doGraphQL(ctx context.Context, query string, variables map[stri
 		return nil, err
 	}
 	var decoded struct {
-		Data   map[string]any   `json:"data"`
-		Errors []graphQLError   `json:"errors"`
+		Data   map[string]any `json:"data"`
+		Errors []graphQLError `json:"errors"`
 	}
 	if err := json.Unmarshal(respBody, &decoded); err != nil {
 		return nil, fmt.Errorf("github scm: decode graphql response: %w", err)
