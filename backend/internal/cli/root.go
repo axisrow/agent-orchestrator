@@ -108,6 +108,10 @@ type Deps struct {
 	// DoctorGitLabRESTBase lets tests point the doctor GitLab token probe at
 	// httptest without mutating package-global state.
 	DoctorGitLabRESTBase string
+	// DoctorGitLabHostRESTBase derives the GitLab API base for a self-managed
+	// host from AO_GITLAB_ALLOWED_HOSTS. Tests replace it to point per-host
+	// probes at httptest.
+	DoctorGitLabHostRESTBase func(host string) string
 	// OpenAIRESTBase lets tests point the Codex API key check at httptest.
 	OpenAIRESTBase string
 	Now            func() time.Time
@@ -117,23 +121,24 @@ type Deps struct {
 // DefaultDeps returns production dependencies.
 func DefaultDeps() Deps {
 	return Deps{
-		In:                    os.Stdin,
-		Out:                   os.Stdout,
-		Err:                   os.Stderr,
-		HTTPClient:            &http.Client{Timeout: 2 * time.Second},
-		Executable:            os.Executable,
-		StartProcess:          startProcess,
-		ProcessAlive:          processalive.Alive,
-		LookPath:              exec.LookPath,
-		CommandOutput:         commandOutput,
-		CommandOutputInDir:    commandOutputInDir,
-		RunInteractiveCommand: runInteractiveCommand,
-		ReadSecret:            readSecret,
-		DoctorGitHubRESTBase:  defaultDoctorGitHubRESTBase,
-		DoctorGitLabRESTBase:  defaultDoctorGitLabRESTBase,
-		OpenAIRESTBase:        defaultOpenAIRESTBase,
-		Now:                   time.Now,
-		Sleep:                 time.Sleep,
+		In:                       os.Stdin,
+		Out:                      os.Stdout,
+		Err:                      os.Stderr,
+		HTTPClient:               &http.Client{Timeout: 2 * time.Second},
+		Executable:               os.Executable,
+		StartProcess:             startProcess,
+		ProcessAlive:             processalive.Alive,
+		LookPath:                 exec.LookPath,
+		CommandOutput:            commandOutput,
+		CommandOutputInDir:       commandOutputInDir,
+		RunInteractiveCommand:    runInteractiveCommand,
+		ReadSecret:               readSecret,
+		DoctorGitHubRESTBase:     defaultDoctorGitHubRESTBase,
+		DoctorGitLabRESTBase:     defaultDoctorGitLabRESTBase,
+		DoctorGitLabHostRESTBase: defaultDoctorGitLabHostRESTBase,
+		OpenAIRESTBase:           defaultOpenAIRESTBase,
+		Now:                      time.Now,
+		Sleep:                    time.Sleep,
 	}
 }
 
@@ -190,6 +195,9 @@ func (d Deps) withDefaults() Deps {
 	}
 	if d.DoctorGitLabRESTBase == "" {
 		d.DoctorGitLabRESTBase = def.DoctorGitLabRESTBase
+	}
+	if d.DoctorGitLabHostRESTBase == nil {
+		d.DoctorGitLabHostRESTBase = def.DoctorGitLabHostRESTBase
 	}
 	if d.OpenAIRESTBase == "" {
 		d.OpenAIRESTBase = def.OpenAIRESTBase
