@@ -53,7 +53,7 @@ func prepareClone(t *testing.T, m project.Manager, remoteURL string) project.Clo
 	t.Helper()
 	prepared, err := m.PrepareClone(context.Background(), project.CloneInput{
 		RemoteURL: remoteURL, DestinationParent: t.TempDir(),
-	})
+		Config: roleAgents()})
 	if err != nil {
 		t.Fatalf("PrepareClone: %v", err)
 	}
@@ -180,6 +180,76 @@ func (f *fakeProjectTeardowner) TeardownProject(_ context.Context, project domai
 	return f.err
 }
 
+// roleAgents is the minimal config satisfying the creation invariant for tests
+// that add projects without exercising the roles contract.
+func roleAgents() *domain.ProjectConfig {
+	return &domain.ProjectConfig{
+		Worker:       domain.RoleOverride{Harness: domain.HarnessClaudeCode},
+		Orchestrator: domain.RoleOverride{Harness: domain.HarnessClaudeCode},
+	}
+}
+
+func TestManager_AddRequiresRoleAgents(t *testing.T) {
+	ctx := context.Background()
+	m := newManager(t)
+
+	// A bare add names both missing roles and registers nothing.
+	_, err := m.Add(ctx, project.AddInput{Path: gitRepo(t), ProjectID: ptr("bare")})
+	wantCode(t, err, "PROJECT_AGENTS_REQUIRED")
+	if !strings.Contains(err.Error(), "worker") || !strings.Contains(err.Error(), "orchestrator") {
+		t.Fatalf("error should name the missing roles, got %v", err)
+	}
+	if _, getErr := m.Get(ctx, "bare"); getErr == nil {
+		t.Fatal("rejected project must not be registered")
+	}
+
+	// A partial add names only the role still missing.
+	cfg := domain.ProjectConfig{Worker: domain.RoleOverride{Harness: domain.HarnessCodex}}
+	_, err = m.Add(ctx, project.AddInput{Path: gitRepo(t), ProjectID: ptr("partial"), Config: &cfg})
+	wantCode(t, err, "PROJECT_AGENTS_REQUIRED")
+	var e *apierr.Error
+	if !errors.As(err, &e) || !reflect.DeepEqual(e.Details["missingRoles"], []string{"orchestrator"}) {
+		t.Fatalf("missingRoles = %#v, want [orchestrator]", e.Details["missingRoles"])
+	}
+	if _, getErr := m.Get(ctx, "partial"); getErr == nil {
+		t.Fatal("rejected project must not be registered")
+	}
+
+	// Both roles named: accepted exactly as given.
+	full := domain.ProjectConfig{
+		Worker:       domain.RoleOverride{Harness: domain.HarnessCodex},
+		Orchestrator: domain.RoleOverride{Harness: domain.HarnessPi},
+	}
+	proj, err := m.Add(ctx, project.AddInput{Path: gitRepo(t), ProjectID: ptr("explicit"), Config: &full})
+	if err != nil {
+		t.Fatalf("Add explicit: %v", err)
+	}
+	if proj.Config == nil || proj.Config.Worker.Harness != domain.HarnessCodex || proj.Config.Orchestrator.Harness != domain.HarnessPi {
+		t.Fatalf("explicit config = %#v", proj.Config)
+	}
+}
+
+func TestManager_AddWorkspaceRejectsWhenNoAgentsNamed(t *testing.T) {
+	ctx := context.Background()
+	m := newManager(t)
+	parent := t.TempDir()
+	if err := os.WriteFile(filepath.Join(parent, "package.json"), []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRepoWithCommit(t, filepath.Join(parent, "api"))
+
+	// The rejection happens before workspace initialization, so a failed add
+	// leaves the parent folder untouched and unregistered.
+	_, err := m.Add(ctx, project.AddInput{Path: parent, ProjectID: ptr("ws"), AsWorkspace: true})
+	wantCode(t, err, "PROJECT_AGENTS_REQUIRED")
+	if _, getErr := m.Get(ctx, "ws"); getErr == nil {
+		t.Fatal("rejected workspace must not be registered")
+	}
+	if _, statErr := os.Stat(filepath.Join(parent, ".git")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("rejected add must not initialize the workspace parent: %v", statErr)
+	}
+}
+
 func TestManager_AddListGetRemove(t *testing.T) {
 	ctx := context.Background()
 	m := newManager(t)
@@ -189,7 +259,7 @@ func TestManager_AddListGetRemove(t *testing.T) {
 		t.Fatalf("List() = %v, %v; want empty", got, err)
 	}
 
-	proj, err := m.Add(ctx, project.AddInput{Path: repo, ProjectID: ptr("ao"), Name: ptr("Agent Orchestrator")})
+	proj, err := m.Add(ctx, project.AddInput{Path: repo, ProjectID: ptr("ao"), Name: ptr("Agent Orchestrator"), Config: roleAgents()})
 	if err != nil {
 		t.Fatalf("Add: %v", err)
 	}
@@ -236,7 +306,7 @@ func TestManager_AddDerivesValidIDFromSpecialCharacterFolderName(t *testing.T) {
 	}
 	commitEmpty(t, repo)
 
-	proj, err := m.Add(ctx, project.AddInput{Path: repo})
+	proj, err := m.Add(ctx, project.AddInput{Path: repo, Config: roleAgents()})
 	if err != nil {
 		t.Fatalf("Add without an explicit id: %v", err)
 	}
@@ -256,7 +326,7 @@ func TestManager_CloneRegistersRepositoryAndPreservesOrigin(t *testing.T) {
 		RemoteURL:         remoteURL,
 		DestinationParent: destinationParent,
 		Name:              ptr("Cloned repository"),
-	})
+		Config:            roleAgents()})
 	if err != nil {
 		t.Fatalf("Clone: %v", err)
 	}
@@ -282,7 +352,7 @@ func TestManager_PrepareClonePreservesEmptyRepositoryForImportSetup(t *testing.T
 	destinationParent := t.TempDir()
 	emptyURL := (&url.URL{Scheme: "file", Path: emptySource}).String()
 
-	prepared, err := m.PrepareClone(ctx, project.CloneInput{RemoteURL: emptyURL, DestinationParent: destinationParent})
+	prepared, err := m.PrepareClone(ctx, project.CloneInput{RemoteURL: emptyURL, DestinationParent: destinationParent, Config: roleAgents()})
 	if err != nil {
 		t.Fatalf("PrepareClone: %v", err)
 	}
@@ -319,7 +389,7 @@ func TestManager_PreparedCloneCanBeCleanedUpAfterAddFailure(t *testing.T) {
 		prepared := prepareClone(t, m, remoteURL)
 
 		invalidID := "not a valid project id"
-		_, err := m.Add(ctx, project.AddInput{Path: prepared.Path, ProjectID: &invalidID})
+		_, err := m.Add(ctx, project.AddInput{Path: prepared.Path, ProjectID: &invalidID, Config: roleAgents()})
 		wantCode(t, err, "INVALID_PROJECT_ID")
 		cleanupPreparedClone(t, m, prepared)
 	})
@@ -333,7 +403,7 @@ func TestManager_PreparedCloneCanBeCleanedUpAfterAddFailure(t *testing.T) {
 		m := project.New(failingProjectUpsertStore{Store: store})
 		prepared := prepareClone(t, m, remoteURL)
 
-		_, err = m.Add(ctx, project.AddInput{Path: prepared.Path})
+		_, err = m.Add(ctx, project.AddInput{Path: prepared.Path, Config: roleAgents()})
 		wantCode(t, err, "PROJECT_ADD_FAILED")
 		cleanupPreparedClone(t, m, prepared)
 	})
@@ -347,7 +417,7 @@ func TestManager_PreparedCloneCanBeCleanedUpAfterAddFailure(t *testing.T) {
 		m := project.New(failingProjectUpsertStore{Store: store})
 		destinationParent := t.TempDir()
 
-		_, err = m.Clone(ctx, project.CloneInput{RemoteURL: remoteURL, DestinationParent: destinationParent})
+		_, err = m.Clone(ctx, project.CloneInput{RemoteURL: remoteURL, DestinationParent: destinationParent, Config: roleAgents()})
 		wantCode(t, err, "PROJECT_ADD_FAILED")
 		clonePath := filepath.Join(destinationParent, filepath.Base(source))
 		if _, err := os.Stat(clonePath); !errors.Is(err, os.ErrNotExist) {
@@ -380,7 +450,7 @@ func TestManager_AddPreparedCloneRejectsStalePreparationID(t *testing.T) {
 
 	_, err := m.Add(ctx, project.AddInput{
 		Path: prepared.Path, ClonePreparationID: "stale-preparation",
-	})
+		Config: roleAgents()})
 	wantCode(t, err, "CLONE_PREPARATION_MISMATCH")
 	if listed, listErr := m.List(ctx); listErr != nil || len(listed) != 0 {
 		t.Fatalf("List after rejected preparation = %#v, %v; want no registration", listed, listErr)
@@ -395,11 +465,11 @@ func TestManager_CleanupPreparedClonePreservesRegisteredProject(t *testing.T) {
 	remoteURL := (&url.URL{Scheme: "file", Path: source}).String()
 	destinationParent := t.TempDir()
 
-	prepared, err := m.PrepareClone(ctx, project.CloneInput{RemoteURL: remoteURL, DestinationParent: destinationParent})
+	prepared, err := m.PrepareClone(ctx, project.CloneInput{RemoteURL: remoteURL, DestinationParent: destinationParent, Config: roleAgents()})
 	if err != nil {
 		t.Fatalf("PrepareClone: %v", err)
 	}
-	cloned, err := m.Add(ctx, project.AddInput{Path: prepared.Path, ClonePreparationID: prepared.PreparationID})
+	cloned, err := m.Add(ctx, project.AddInput{Path: prepared.Path, ClonePreparationID: prepared.PreparationID, Config: roleAgents()})
 	if err != nil {
 		t.Fatalf("Add: %v", err)
 	}
@@ -432,7 +502,7 @@ func TestManager_PrepareCloneCancellationLeavesNoCheckout(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	_, err := m.PrepareClone(ctx, project.CloneInput{RemoteURL: remoteURL, DestinationParent: destinationParent})
+	_, err := m.PrepareClone(ctx, project.CloneInput{RemoteURL: remoteURL, DestinationParent: destinationParent, Config: roleAgents()})
 	wantCode(t, err, "GIT_CLONE_CANCELLED")
 	if _, err := os.Stat(filepath.Join(destinationParent, filepath.Base(source))); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("cancelled clone destination exists: %v", err)
@@ -449,7 +519,7 @@ func TestManager_PrepareCloneReportsRequestTimeout(t *testing.T) {
 	ctx, cancel := context.WithDeadline(context.Background(), time.Now())
 	defer cancel()
 
-	_, err := m.PrepareClone(ctx, project.CloneInput{RemoteURL: remoteURL, DestinationParent: t.TempDir()})
+	_, err := m.PrepareClone(ctx, project.CloneInput{RemoteURL: remoteURL, DestinationParent: t.TempDir(), Config: roleAgents()})
 	wantCode(t, err, "GIT_CLONE_TIMED_OUT")
 }
 
@@ -464,7 +534,7 @@ func TestManager_PrepareCloneDoesNotReclaimExistingCheckoutAfterRestart(t *testi
 	source := gitRepo(t)
 	remoteURL := (&url.URL{Scheme: "file", Path: source}).String()
 	parent := t.TempDir()
-	in := project.CloneInput{RemoteURL: remoteURL, DestinationParent: parent}
+	in := project.CloneInput{RemoteURL: remoteURL, DestinationParent: parent, Config: roleAgents()}
 	prepared, err := m.PrepareClone(ctx, in)
 	if err != nil {
 		t.Fatal(err)
@@ -501,7 +571,7 @@ func TestManager_PrepareCloneDoesNotReclaimExistingCheckoutAfterRestart(t *testi
 	if listed, err := m.List(ctx); err != nil || len(listed) != 0 {
 		t.Fatalf("projects before registration = %+v, %v", listed, err)
 	}
-	if _, err := m.Add(ctx, project.AddInput{Path: prepared.Path, ClonePreparationID: prepared.PreparationID}); err != nil {
+	if _, err := m.Add(ctx, project.AddInput{Path: prepared.Path, ClonePreparationID: prepared.PreparationID, Config: roleAgents()}); err != nil {
 		t.Fatalf("register clone with original ownership token: %v", err)
 	}
 	if listed, err := m.List(ctx); err != nil || len(listed) != 1 {
@@ -556,7 +626,7 @@ func TestManager_CloneRejectsUnsafeURLsAndExistingDestination(t *testing.T) {
 		{name: "ssh password", remoteURL: "ssh://git:secret@github.com/acme/repository.git", code: "GIT_URL_CONTAINS_CREDENTIALS"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := m.Clone(ctx, project.CloneInput{RemoteURL: tc.remoteURL, DestinationParent: destinationParent})
+			_, err := m.Clone(ctx, project.CloneInput{RemoteURL: tc.remoteURL, DestinationParent: destinationParent, Config: roleAgents()})
 			wantCode(t, err, tc.code)
 		})
 	}
@@ -572,7 +642,7 @@ func TestManager_CloneRejectsUnsafeURLsAndExistingDestination(t *testing.T) {
 	_, err := m.Clone(ctx, project.CloneInput{
 		RemoteURL:         "https://github.com/acme/repository.git",
 		DestinationParent: destinationParent,
-	})
+		Config:            roleAgents()})
 	wantCode(t, err, "CLONE_DESTINATION_EXISTS")
 	if got, err := os.ReadFile(sentinel); err != nil || string(got) != "keep" {
 		t.Fatalf("existing destination changed: %q, %v", got, err)
@@ -586,7 +656,7 @@ func TestManager_CloneCleansUpFailedAndEmptyCheckouts(t *testing.T) {
 
 	missing := filepath.Join(t.TempDir(), "missing-repository")
 	missingURL := (&url.URL{Scheme: "file", Path: missing}).String()
-	_, err := m.Clone(ctx, project.CloneInput{RemoteURL: missingURL, DestinationParent: destinationParent})
+	_, err := m.Clone(ctx, project.CloneInput{RemoteURL: missingURL, DestinationParent: destinationParent, Config: roleAgents()})
 	wantCode(t, err, "GIT_CLONE_FAILED")
 	if _, err := os.Stat(filepath.Join(destinationParent, "missing-repository")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("failed clone destination still exists: %v", err)
@@ -597,7 +667,7 @@ func TestManager_CloneCleansUpFailedAndEmptyCheckouts(t *testing.T) {
 		t.Fatalf("git init empty source: %v (%s)", err, out)
 	}
 	emptyURL := (&url.URL{Scheme: "file", Path: emptySource}).String()
-	_, err = m.Clone(ctx, project.CloneInput{RemoteURL: emptyURL, DestinationParent: destinationParent})
+	_, err = m.Clone(ctx, project.CloneInput{RemoteURL: emptyURL, DestinationParent: destinationParent, Config: roleAgents()})
 	wantCode(t, err, "CLONE_EMPTY_REPOSITORY")
 	if _, err := os.Stat(filepath.Join(destinationParent, "empty-repository")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("empty clone destination still exists: %v", err)
@@ -617,7 +687,7 @@ func TestManager_AddEmitsProjectAndFirstProjectTelemetry(t *testing.T) {
 	sink := &captureSink{}
 	m := project.NewWithDeps(project.Deps{Store: store, Telemetry: sink})
 
-	if _, err := m.Add(ctx, project.AddInput{Path: gitRepo(t), ProjectID: ptr("ao")}); err != nil {
+	if _, err := m.Add(ctx, project.AddInput{Path: gitRepo(t), ProjectID: ptr("ao"), Config: roleAgents()}); err != nil {
 		t.Fatalf("Add: %v", err)
 	}
 	if len(sink.events) != 2 {
@@ -646,10 +716,10 @@ func TestManager_AddDoesNotRepeatFirstProjectTelemetry(t *testing.T) {
 	sink := &captureSink{}
 	m := project.NewWithDeps(project.Deps{Store: store, Telemetry: sink})
 
-	if _, err := m.Add(ctx, project.AddInput{Path: gitRepo(t), ProjectID: ptr("ao")}); err != nil {
+	if _, err := m.Add(ctx, project.AddInput{Path: gitRepo(t), ProjectID: ptr("ao"), Config: roleAgents()}); err != nil {
 		t.Fatalf("Add first: %v", err)
 	}
-	if _, err := m.Add(ctx, project.AddInput{Path: gitRepo(t), ProjectID: ptr("ao2")}); err != nil {
+	if _, err := m.Add(ctx, project.AddInput{Path: gitRepo(t), ProjectID: ptr("ao2"), Config: roleAgents()}); err != nil {
 		t.Fatalf("Add second: %v", err)
 	}
 	var firstProjectCount int
@@ -717,7 +787,7 @@ func TestManager_RemoveTeardownsBeforeArchive(t *testing.T) {
 	teardown := &fakeProjectTeardowner{}
 	m := project.NewWithDeps(project.Deps{Store: store, Sessions: teardown})
 
-	if _, err := m.Add(ctx, project.AddInput{Path: gitRepo(t), ProjectID: ptr("ao")}); err != nil {
+	if _, err := m.Add(ctx, project.AddInput{Path: gitRepo(t), ProjectID: ptr("ao"), Config: roleAgents()}); err != nil {
 		t.Fatalf("Add: %v", err)
 	}
 	if _, err := m.Remove(ctx, "ao"); err != nil {
@@ -740,7 +810,7 @@ func TestManager_RemoveDoesNotArchiveWhenTeardownFails(t *testing.T) {
 	boom := errors.New("teardown failed")
 	m := project.NewWithDeps(project.Deps{Store: store, Sessions: &fakeProjectTeardowner{err: boom}})
 
-	if _, err := m.Add(ctx, project.AddInput{Path: gitRepo(t), ProjectID: ptr("ao")}); err != nil {
+	if _, err := m.Add(ctx, project.AddInput{Path: gitRepo(t), ProjectID: ptr("ao"), Config: roleAgents()}); err != nil {
 		t.Fatalf("Add: %v", err)
 	}
 	if _, err := m.Remove(ctx, "ao"); !errors.Is(err, boom) {
@@ -765,7 +835,7 @@ func TestManager_RemoveReturnsDeadlineInsteadOfArchivingOnDeadContext(t *testing
 	teardown := &fakeProjectTeardowner{}
 	m := project.NewWithDeps(project.Deps{Store: store, Sessions: teardown})
 
-	if _, err := m.Add(context.Background(), project.AddInput{Path: gitRepo(t), ProjectID: ptr("ao")}); err != nil {
+	if _, err := m.Add(context.Background(), project.AddInput{Path: gitRepo(t), ProjectID: ptr("ao"), Config: roleAgents()}); err != nil {
 		t.Fatalf("Add: %v", err)
 	}
 	// The deadline starts only here: Add's git setup must not consume it.
@@ -787,12 +857,13 @@ func TestManager_DefaultsWhenUnconfigured(t *testing.T) {
 	m := newManager(t)
 	repo := gitRepo(t)
 
-	if _, err := m.Add(ctx, project.AddInput{Path: repo, ProjectID: ptr("ao")}); err != nil {
+	if _, err := m.Add(ctx, project.AddInput{Path: repo, ProjectID: ptr("ao"), Config: roleAgents()}); err != nil {
 		t.Fatalf("Add: %v", err)
 	}
 
 	// A remoteless project stays in automatic mode instead of deriving a default
-	// from its current checkout. The empty config remains unpersisted.
+	// from its current checkout. The default branch remains unpersisted; the
+	// creation invariant itself persists only the role agents.
 	got, err := m.Get(ctx, "ao")
 	if err != nil {
 		t.Fatalf("Get: %v", err)
@@ -806,8 +877,8 @@ func TestManager_DefaultsWhenUnconfigured(t *testing.T) {
 	if got.Project.Agent != "claude-code" {
 		t.Fatalf("default agent = %q, want claude-code", got.Project.Agent)
 	}
-	if got.Project.Config != nil {
-		t.Fatalf("unconfigured project should omit config, got %#v", got.Project.Config)
+	if got.Project.Config == nil || got.Project.Config.DefaultBranch != "" {
+		t.Fatalf("default branch should stay unpersisted, got %#v", got.Project.Config)
 	}
 
 	list, err := m.List(ctx)
@@ -829,7 +900,7 @@ func TestManager_GetUsesConfiguredDefaultHarness(t *testing.T) {
 	m := project.NewWithDeps(project.Deps{Store: store, DefaultHarness: domain.HarnessCodex})
 	repo := gitRepo(t)
 
-	if _, err := m.Add(ctx, project.AddInput{Path: repo, ProjectID: ptr("ao")}); err != nil {
+	if _, err := m.Add(ctx, project.AddInput{Path: repo, ProjectID: ptr("ao"), Config: roleAgents()}); err != nil {
 		t.Fatalf("Add: %v", err)
 	}
 
@@ -850,7 +921,7 @@ func TestManager_AddDoesNotTreatCurrentBranchAsAutomaticDefault(t *testing.T) {
 	m := newManager(t)
 	repo := gitRepoOnBranch(t, "master")
 
-	proj, err := m.Add(ctx, project.AddInput{Path: repo, ProjectID: ptr("ao")})
+	proj, err := m.Add(ctx, project.AddInput{Path: repo, ProjectID: ptr("ao"), Config: roleAgents()})
 	if err != nil {
 		t.Fatalf("Add: %v", err)
 	}
@@ -858,8 +929,8 @@ func TestManager_AddDoesNotTreatCurrentBranchAsAutomaticDefault(t *testing.T) {
 	if proj.DefaultBranch != domain.DefaultBranchAuto {
 		t.Fatalf("DefaultBranch = %q, want auto", proj.DefaultBranch)
 	}
-	if proj.Config != nil {
-		t.Fatalf("automatic branch selection should not pin config, got %#v", proj.Config)
+	if proj.Config == nil || proj.Config.DefaultBranch != "" {
+		t.Fatalf("automatic branch selection should not pin a branch, got %#v", proj.Config)
 	}
 
 	got, err := m.Get(ctx, "ao")
@@ -875,7 +946,7 @@ func TestManager_AddDoesNotTreatCurrentBranchAsAutomaticDefault(t *testing.T) {
 	proj2, err := m.Add(ctx, project.AddInput{
 		Path:      mainRepo,
 		ProjectID: ptr("ao2"),
-		Config:    &domain.ProjectConfig{DefaultBranch: "release"},
+		Config:    &domain.ProjectConfig{Worker: domain.RoleOverride{Harness: domain.HarnessClaudeCode}, Orchestrator: domain.RoleOverride{Harness: domain.HarnessClaudeCode}, DefaultBranch: "release"},
 	})
 	if err != nil {
 		t.Fatalf("Add with config: %v", err)
@@ -893,7 +964,7 @@ func TestManager_AddPrefersOriginHeadOverCheckedOutBranch(t *testing.T) {
 	m := newManager(t)
 	repo := gitRepoWithOriginHead(t, "main", "fix/pr-attachment")
 
-	proj, err := m.Add(ctx, project.AddInput{Path: repo, ProjectID: ptr("ao")})
+	proj, err := m.Add(ctx, project.AddInput{Path: repo, ProjectID: ptr("ao"), Config: roleAgents()})
 	if err != nil {
 		t.Fatalf("Add: %v", err)
 	}
@@ -911,7 +982,7 @@ func TestManager_AddPrefersOriginHeadNonMain(t *testing.T) {
 	m := newManager(t)
 	repo := gitRepoWithOriginHead(t, "master", "fix/pr-attachment")
 
-	proj, err := m.Add(ctx, project.AddInput{Path: repo, ProjectID: ptr("ao")})
+	proj, err := m.Add(ctx, project.AddInput{Path: repo, ProjectID: ptr("ao"), Config: roleAgents()})
 	if err != nil {
 		t.Fatalf("Add: %v", err)
 	}
@@ -931,7 +1002,7 @@ func TestManager_UpdateSettings(t *testing.T) {
 	m := project.New(store)
 	repo := gitRepo(t)
 
-	if _, err := m.Add(ctx, project.AddInput{Path: repo, ProjectID: ptr("ao")}); err != nil {
+	if _, err := m.Add(ctx, project.AddInput{Path: repo, ProjectID: ptr("ao"), Config: roleAgents()}); err != nil {
 		t.Fatalf("Add: %v", err)
 	}
 
@@ -1035,16 +1106,16 @@ func TestManager_Add_DisplayNameValidationAndTruncation(t *testing.T) {
 
 	tooLong := strings.Repeat("a", 101)
 	_, err := m.Add(ctx, project.AddInput{
-		Path: repo,
-		Name: &tooLong,
-	})
+		Path:   repo,
+		Name:   &tooLong,
+		Config: roleAgents()})
 	wantCode(t, err, "DISPLAY_NAME_TOO_LONG")
 
 	valid24 := "yandex-direct-mcp-plugin"
 	p24, err := m.Add(ctx, project.AddInput{
-		Path: repo,
-		Name: &valid24,
-	})
+		Path:   repo,
+		Name:   &valid24,
+		Config: roleAgents()})
 	if err != nil {
 		t.Fatalf("Add with 24-char name: %v", err)
 	}
@@ -1070,7 +1141,7 @@ func TestManager_Add_DisplayNameValidationAndTruncation(t *testing.T) {
 	if out, err := exec.Command("git", "-C", longPath, "commit", "--allow-empty", "-m", "init").CombinedOutput(); err != nil {
 		t.Fatalf("git commit: %v (%s)", err, out)
 	}
-	ptrunc, err := m.Add(ctx, project.AddInput{Path: longPath})
+	ptrunc, err := m.Add(ctx, project.AddInput{Path: longPath, Config: roleAgents()})
 	if err != nil {
 		t.Fatalf("Add with no explicit name and long basename: %v", err)
 	}
@@ -1090,6 +1161,7 @@ func TestManager_ListIncludesOnlySummarySafeProjectConfig(t *testing.T) {
 	cfg := domain.ProjectConfig{
 		DefaultBranch: "develop",
 		Env:           map[string]string{"GITHUB_TOKEN": "secret"},
+		Worker:        domain.RoleOverride{Harness: domain.HarnessClaudeCode},
 		Orchestrator:  domain.RoleOverride{Harness: domain.HarnessCodex},
 	}
 	if _, err := m.Add(ctx, project.AddInput{Path: repo, ProjectID: ptr("ao"), Config: &cfg}); err != nil {
@@ -1113,13 +1185,13 @@ func TestManager_ReaddAfterRemove(t *testing.T) {
 	m := newManager(t)
 	repo := gitRepo(t)
 
-	if _, err := m.Add(ctx, project.AddInput{Path: repo, ProjectID: ptr("ao")}); err != nil {
+	if _, err := m.Add(ctx, project.AddInput{Path: repo, ProjectID: ptr("ao"), Config: roleAgents()}); err != nil {
 		t.Fatalf("first Add: %v", err)
 	}
 	if _, err := m.Remove(ctx, "ao"); err != nil {
 		t.Fatalf("Remove: %v", err)
 	}
-	if _, err := m.Add(ctx, project.AddInput{Path: repo, ProjectID: ptr("ao2")}); err != nil {
+	if _, err := m.Add(ctx, project.AddInput{Path: repo, ProjectID: ptr("ao2"), Config: roleAgents()}); err != nil {
 		t.Fatalf("re-add same path after remove: %v", err)
 	}
 
@@ -1127,7 +1199,7 @@ func TestManager_ReaddAfterRemove(t *testing.T) {
 	if _, err := m.Remove(ctx, "ao2"); err != nil {
 		t.Fatalf("Remove ao2: %v", err)
 	}
-	if _, err := m.Add(ctx, project.AddInput{Path: otherRepo, ProjectID: ptr("ao2")}); err != nil {
+	if _, err := m.Add(ctx, project.AddInput{Path: otherRepo, ProjectID: ptr("ao2"), Config: roleAgents()}); err != nil {
 		t.Fatalf("re-add same id at different path after remove: %v", err)
 	}
 }
@@ -1158,7 +1230,7 @@ func TestManager_InitializeRepositoryRecovery(t *testing.T) {
 		if got := string(out); got != "keep me\n" {
 			t.Fatalf("HEAD:notes.txt = %q, want %q", got, "keep me\n")
 		}
-		proj, err := m.Add(ctx, project.AddInput{Path: dir, ProjectID: ptr("plain")})
+		proj, err := m.Add(ctx, project.AddInput{Path: dir, ProjectID: ptr("plain"), Config: roleAgents()})
 		if err != nil {
 			t.Fatalf("Add after init: %v", err)
 		}
@@ -1371,10 +1443,10 @@ func TestManager_AddValidationAndConflicts(t *testing.T) {
 	ctx := context.Background()
 	m := newManager(t)
 
-	_, err := m.Add(ctx, project.AddInput{Path: ""})
+	_, err := m.Add(ctx, project.AddInput{Path: "", Config: roleAgents()})
 	wantCode(t, err, "PATH_REQUIRED")
 
-	_, err = m.Add(ctx, project.AddInput{Path: t.TempDir()}) // exists but not a git repo
+	_, err = m.Add(ctx, project.AddInput{Path: t.TempDir(), Config: roleAgents()}) // exists but not a git repo
 	wantCode(t, err, "NOT_A_GIT_REPO")
 
 	configureCommitter(t)
@@ -1384,28 +1456,28 @@ func TestManager_AddValidationAndConflicts(t *testing.T) {
 	if err := os.Mkdir(nestedPlain, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	_, err = m.Add(ctx, project.AddInput{Path: nestedPlain})
+	_, err = m.Add(ctx, project.AddInput{Path: nestedPlain, Config: roleAgents()})
 	wantCode(t, err, "NOT_A_GIT_REPO")
 
 	unborn := t.TempDir()
 	if out, err := exec.Command("git", "init", "-b", "main", unborn).CombinedOutput(); err != nil {
 		t.Fatalf("git init unborn: %v (%s)", err, out)
 	}
-	_, err = m.Add(ctx, project.AddInput{Path: unborn})
+	_, err = m.Add(ctx, project.AddInput{Path: unborn, Config: roleAgents()})
 	wantCode(t, err, "PROJECT_UNBORN")
 	// An embedded ".." passes the id pattern but would yield an invalid git
 	// branch (ao/a..b-1) at spawn time; reject it up front as a clear 400.
-	_, err = m.Add(ctx, project.AddInput{Path: gitRepo(t), ProjectID: ptr("a..b")})
+	_, err = m.Add(ctx, project.AddInput{Path: gitRepo(t), ProjectID: ptr("a..b"), Config: roleAgents()})
 	wantCode(t, err, "INVALID_PROJECT_ID")
 
 	repoA, repoB := gitRepo(t), gitRepo(t)
-	if _, err := m.Add(ctx, project.AddInput{Path: repoA, ProjectID: ptr("shared")}); err != nil {
+	if _, err := m.Add(ctx, project.AddInput{Path: repoA, ProjectID: ptr("shared"), Config: roleAgents()}); err != nil {
 		t.Fatalf("seed add: %v", err)
 	}
-	_, err = m.Add(ctx, project.AddInput{Path: repoA, ProjectID: ptr("other")})
+	_, err = m.Add(ctx, project.AddInput{Path: repoA, ProjectID: ptr("other"), Config: roleAgents()})
 	wantCode(t, err, "PATH_ALREADY_REGISTERED")
 
-	_, err = m.Add(ctx, project.AddInput{Path: repoB, ProjectID: ptr("shared")})
+	_, err = m.Add(ctx, project.AddInput{Path: repoB, ProjectID: ptr("shared"), Config: roleAgents()})
 	wantCode(t, err, "ID_ALREADY_REGISTERED")
 }
 
@@ -1422,10 +1494,10 @@ func TestManager_AddRejectsEquivalentRepositoryPaths(t *testing.T) {
 			if aliasFirst {
 				first, second = alias, repo
 			}
-			if _, err := m.Add(context.Background(), project.AddInput{Path: first, ProjectID: ptr("original")}); err != nil {
+			if _, err := m.Add(context.Background(), project.AddInput{Path: first, ProjectID: ptr("original"), Config: roleAgents()}); err != nil {
 				t.Fatal(err)
 			}
-			_, err := m.Add(context.Background(), project.AddInput{Path: second, ProjectID: ptr("duplicate")})
+			_, err := m.Add(context.Background(), project.AddInput{Path: second, ProjectID: ptr("duplicate"), Config: roleAgents()})
 			wantCode(t, err, "PATH_ALREADY_REGISTERED")
 			var conflict *apierr.Error
 			if !errors.As(err, &conflict) || conflict.Details["existingProjectId"] != "original" {
@@ -1453,7 +1525,7 @@ func TestManager_AddAllocatesUniqueIDForCollidingDerivedIDs(t *testing.T) {
 		dir1 := gitRepoWithCommitNoOrigin(t, filepath.Join(t.TempDir(), "work", "app"))
 		dir2 := gitRepoWithCommitNoOrigin(t, filepath.Join(t.TempDir(), "clients", "app"))
 
-		p1, err := m.Add(ctx, project.AddInput{Path: dir1})
+		p1, err := m.Add(ctx, project.AddInput{Path: dir1, Config: roleAgents()})
 		if err != nil {
 			t.Fatalf("first add: %v", err)
 		}
@@ -1461,7 +1533,7 @@ func TestManager_AddAllocatesUniqueIDForCollidingDerivedIDs(t *testing.T) {
 			t.Fatalf("first project id = %q, want %q", p1.ID, "app")
 		}
 
-		p2, err := m.Add(ctx, project.AddInput{Path: dir2})
+		p2, err := m.Add(ctx, project.AddInput{Path: dir2, Config: roleAgents()})
 		if err != nil {
 			t.Fatalf("second add: %v", err)
 		}
@@ -1478,7 +1550,7 @@ func TestManager_AddAllocatesUniqueIDForCollidingDerivedIDs(t *testing.T) {
 		dir2 := gitRepoWithCommitNoOrigin(t, filepath.Join(t.TempDir(), "clients", "svc"))
 		dir3 := gitRepoWithCommitNoOrigin(t, filepath.Join(t.TempDir(), "extra", "svc"))
 
-		p1, err := m.Add(ctx, project.AddInput{Path: dir1})
+		p1, err := m.Add(ctx, project.AddInput{Path: dir1, Config: roleAgents()})
 		if err != nil {
 			t.Fatalf("first add: %v", err)
 		}
@@ -1486,7 +1558,7 @@ func TestManager_AddAllocatesUniqueIDForCollidingDerivedIDs(t *testing.T) {
 			t.Fatalf("first project id = %q, want %q", p1.ID, "svc")
 		}
 
-		p2, err := m.Add(ctx, project.AddInput{Path: dir2})
+		p2, err := m.Add(ctx, project.AddInput{Path: dir2, Config: roleAgents()})
 		if err != nil {
 			t.Fatalf("second add: %v", err)
 		}
@@ -1494,7 +1566,7 @@ func TestManager_AddAllocatesUniqueIDForCollidingDerivedIDs(t *testing.T) {
 			t.Fatalf("second project id = %q, want %q", p2.ID, "svc1")
 		}
 
-		p3, err := m.Add(ctx, project.AddInput{Path: dir3})
+		p3, err := m.Add(ctx, project.AddInput{Path: dir3, Config: roleAgents()})
 		if err != nil {
 			t.Fatalf("third add: %v", err)
 		}
@@ -1510,7 +1582,7 @@ func TestManager_AddAllocatesUniqueIDForCollidingDerivedIDs(t *testing.T) {
 		dir1 := gitRepoWithCommitNoOrigin(t, filepath.Join(t.TempDir(), "work", "tool"))
 		dir2 := gitRepoWithCommitNoOrigin(t, filepath.Join(t.TempDir(), "clients", "tool"))
 
-		p1, err := m.Add(ctx, project.AddInput{Path: dir1})
+		p1, err := m.Add(ctx, project.AddInput{Path: dir1, Config: roleAgents()})
 		if err != nil {
 			t.Fatalf("first add: %v", err)
 		}
@@ -1518,7 +1590,7 @@ func TestManager_AddAllocatesUniqueIDForCollidingDerivedIDs(t *testing.T) {
 			t.Fatalf("first project id = %q, want %q", p1.ID, "tool")
 		}
 
-		p2, err := m.Add(ctx, project.AddInput{Path: dir2})
+		p2, err := m.Add(ctx, project.AddInput{Path: dir2, Config: roleAgents()})
 		if err != nil {
 			t.Fatalf("second add: %v", err)
 		}
@@ -1531,7 +1603,7 @@ func TestManager_AddAllocatesUniqueIDForCollidingDerivedIDs(t *testing.T) {
 		}
 
 		dir3 := gitRepoWithCommitNoOrigin(t, filepath.Join(t.TempDir(), "extra", "tool"))
-		p3, err := m.Add(ctx, project.AddInput{Path: dir3})
+		p3, err := m.Add(ctx, project.AddInput{Path: dir3, Config: roleAgents()})
 		if err != nil {
 			t.Fatalf("third add after archive: %v", err)
 		}
@@ -1544,10 +1616,10 @@ func TestManager_AddAllocatesUniqueIDForCollidingDerivedIDs(t *testing.T) {
 		dir1 := gitRepoWithCommitNoOrigin(t, filepath.Join(t.TempDir(), "work", "foo"))
 		dir2 := gitRepoWithCommitNoOrigin(t, filepath.Join(t.TempDir(), "clients", "foo"))
 
-		if _, err := m.Add(ctx, project.AddInput{Path: dir1, ProjectID: ptr("mine")}); err != nil {
+		if _, err := m.Add(ctx, project.AddInput{Path: dir1, ProjectID: ptr("mine"), Config: roleAgents()}); err != nil {
 			t.Fatalf("first add: %v", err)
 		}
-		_, err := m.Add(ctx, project.AddInput{Path: dir2, ProjectID: ptr("mine")})
+		_, err := m.Add(ctx, project.AddInput{Path: dir2, ProjectID: ptr("mine"), Config: roleAgents()})
 		wantCode(t, err, "ID_ALREADY_REGISTERED")
 	})
 }
@@ -1585,7 +1657,7 @@ func TestManager_AddPopulatesRepoOriginURL(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			m := newManager(t)
 			path := tc.setup(t)
-			proj, err := m.Add(ctx, project.AddInput{Path: path, ProjectID: ptr("p")})
+			proj, err := m.Add(ctx, project.AddInput{Path: path, ProjectID: ptr("p"), Config: roleAgents()})
 			if err != nil {
 				t.Fatalf("Add: %v", err)
 			}
@@ -1610,7 +1682,7 @@ func TestManager_GetUpdateRemoveErrors(t *testing.T) {
 	wantCode(t, err, "PROJECT_NOT_FOUND")
 
 	repo := gitRepo(t)
-	if _, err := m.Add(ctx, project.AddInput{Path: repo, ProjectID: ptr("p")}); err != nil {
+	if _, err := m.Add(ctx, project.AddInput{Path: repo, ProjectID: ptr("p"), Config: roleAgents()}); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 }
@@ -1673,7 +1745,7 @@ func TestManager_AddWorkspaceInsideAncestorRepo(t *testing.T) {
 	}
 	gitRepoWithCommit(t, filepath.Join(parent, "api"))
 	gitRepoWithCommit(t, filepath.Join(parent, "web"))
-	proj, err := m.Add(ctx, project.AddInput{Path: parent, ProjectID: ptr("ws-ancestor"), AsWorkspace: true})
+	proj, err := m.Add(ctx, project.AddInput{Path: parent, ProjectID: ptr("ws-ancestor"), AsWorkspace: true, Config: roleAgents()})
 	if err != nil {
 		t.Fatalf("Add workspace inside ancestor: %v", err)
 	}
@@ -1718,7 +1790,7 @@ func TestManager_AddWorkspaceInitializesPlainParent(t *testing.T) {
 		t.Fatalf("rename api branch: %v (%s)", err, out)
 	}
 
-	proj, err := m.Add(ctx, project.AddInput{Path: parent, ProjectID: ptr("ws"), AsWorkspace: true})
+	proj, err := m.Add(ctx, project.AddInput{Path: parent, ProjectID: ptr("ws"), AsWorkspace: true, Config: roleAgents()})
 	if err != nil {
 		t.Fatalf("Add workspace: %v", err)
 	}
@@ -1780,7 +1852,7 @@ func TestManager_AddWorkspaceDoesNotRequireChildDefaultCheckout(t *testing.T) {
 		t.Fatalf("detach child HEAD: %v (%s)", err, out)
 	}
 
-	proj, err := m.Add(ctx, project.AddInput{Path: parent, ProjectID: ptr("ws-detached"), AsWorkspace: true})
+	proj, err := m.Add(ctx, project.AddInput{Path: parent, ProjectID: ptr("ws-detached"), AsWorkspace: true, Config: roleAgents()})
 	if err != nil {
 		t.Fatalf("Add workspace with detached child: %v", err)
 	}
@@ -1820,7 +1892,7 @@ func TestManager_AddWorkspacePreservesAOInitializedChildDefaultBranchWithoutRemo
 		t.Fatalf("git remote add origin: %v (%s)", err, out)
 	}
 
-	proj, err := m.Add(ctx, project.AddInput{Path: parent, ProjectID: ptr("ws-managed-default"), AsWorkspace: true})
+	proj, err := m.Add(ctx, project.AddInput{Path: parent, ProjectID: ptr("ws-managed-default"), AsWorkspace: true, Config: roleAgents()})
 	if err != nil {
 		t.Fatalf("Add workspace: %v", err)
 	}
@@ -1850,7 +1922,7 @@ func TestManager_AddWorkspaceAcceptsUnbornChildAsNeedsInit(t *testing.T) {
 	}
 	gitRepoWithCommit(t, filepath.Join(parent, "ready"))
 
-	proj, err := m.Add(ctx, project.AddInput{Path: parent, ProjectID: ptr("ws"), AsWorkspace: true})
+	proj, err := m.Add(ctx, project.AddInput{Path: parent, ProjectID: ptr("ws"), AsWorkspace: true, Config: roleAgents()})
 	if err != nil {
 		t.Fatalf("Add workspace with unborn child: %v", err)
 	}
@@ -1882,7 +1954,7 @@ func TestManager_AddWorkspaceAcceptsChildWithoutOriginAsNeedsInit(t *testing.T) 
 	gitRepoWithCommitNoOrigin(t, filepath.Join(parent, "api"))
 	gitRepoWithCommit(t, filepath.Join(parent, "ready"))
 
-	proj, err := m.Add(ctx, project.AddInput{Path: parent, ProjectID: ptr("ws"), AsWorkspace: true})
+	proj, err := m.Add(ctx, project.AddInput{Path: parent, ProjectID: ptr("ws"), AsWorkspace: true, Config: roleAgents()})
 	if err != nil {
 		t.Fatalf("Add workspace with originless child: %v", err)
 	}
@@ -1929,7 +2001,7 @@ func TestManager_AddWorkspaceAdoptsExistingParent(t *testing.T) {
 	gitRepoWithCommit(t, filepath.Join(parent, "api"))
 	gitRepoWithCommit(t, filepath.Join(parent, "backend"))
 
-	proj, err := m.Add(ctx, project.AddInput{Path: parent, ProjectID: ptr("ws2"), AsWorkspace: true})
+	proj, err := m.Add(ctx, project.AddInput{Path: parent, ProjectID: ptr("ws2"), AsWorkspace: true, Config: roleAgents()})
 	if err != nil {
 		t.Fatalf("Add workspace: %v", err)
 	}
@@ -1986,7 +2058,7 @@ func TestManager_AddWorkspaceAdoptsRemotelessUnbornParent(t *testing.T) {
 	}
 	gitRepoWithCommit(t, filepath.Join(parent, "api"))
 
-	proj, err := m.Add(ctx, project.AddInput{Path: parent, ProjectID: ptr("local-root"), AsWorkspace: true})
+	proj, err := m.Add(ctx, project.AddInput{Path: parent, ProjectID: ptr("local-root"), AsWorkspace: true, Config: roleAgents()})
 	if err != nil {
 		t.Fatalf("Add workspace with remoteless git-init parent: %v", err)
 	}
@@ -2022,7 +2094,7 @@ func TestManager_AddWorkspaceRejectsWorktreeParent(t *testing.T) {
 	// Put a committed child repo inside the worktree dir.
 	gitRepoWithCommit(t, filepath.Join(wtDir, "child"))
 
-	_, err := m.Add(ctx, project.AddInput{Path: wtDir, ProjectID: ptr("wt"), AsWorkspace: true})
+	_, err := m.Add(ctx, project.AddInput{Path: wtDir, ProjectID: ptr("wt"), AsWorkspace: true, Config: roleAgents()})
 	wantCode(t, err, "WORKSPACE_PARENT_IS_WORKTREE")
 }
 
@@ -2060,7 +2132,7 @@ func TestManager_AddWorkspaceAdoptsSeparateGitDirParent(t *testing.T) {
 	// Put a committed child repo inside the parent.
 	gitRepoWithCommit(t, filepath.Join(parent, "svc"))
 
-	proj, err := m.Add(ctx, project.AddInput{Path: parent, ProjectID: ptr("sgd"), AsWorkspace: true})
+	proj, err := m.Add(ctx, project.AddInput{Path: parent, ProjectID: ptr("sgd"), AsWorkspace: true, Config: roleAgents()})
 	if err != nil {
 		t.Fatalf("Add workspace with separate-git-dir parent: %v", err)
 	}
@@ -2095,7 +2167,7 @@ func TestManager_AddWorkspaceAcceptsWorktreeChildAsNeedsInit(t *testing.T) {
 	}
 	gitRepoWithCommit(t, filepath.Join(parent, "ready"))
 
-	proj, err := m.Add(ctx, project.AddInput{Path: parent, ProjectID: ptr("wc"), AsWorkspace: true})
+	proj, err := m.Add(ctx, project.AddInput{Path: parent, ProjectID: ptr("wc"), AsWorkspace: true, Config: roleAgents()})
 	if err != nil {
 		t.Fatalf("Add workspace with worktree child: %v", err)
 	}
@@ -2124,7 +2196,7 @@ func TestManager_AddWorkspaceRejectsReservedChildName(t *testing.T) {
 	parent := t.TempDir()
 	gitRepoWithCommit(t, filepath.Join(parent, domain.RootWorkspaceRepoName))
 
-	_, err := m.Add(ctx, project.AddInput{Path: parent, ProjectID: ptr("res"), AsWorkspace: true})
+	_, err := m.Add(ctx, project.AddInput{Path: parent, ProjectID: ptr("res"), AsWorkspace: true, Config: roleAgents()})
 	wantCode(t, err, "WORKSPACE_CHILD_RESERVED_NAME")
 }
 
@@ -2150,7 +2222,7 @@ func TestManager_AddWorkspaceNonGitChildWithNestedRepo(t *testing.T) {
 	}
 	gitRepoWithCommit(t, filepath.Join(pkgs, "foo"))
 
-	proj, err := m.Add(ctx, project.AddInput{Path: parent, ProjectID: ptr("rbt"), AsWorkspace: true})
+	proj, err := m.Add(ctx, project.AddInput{Path: parent, ProjectID: ptr("rbt"), AsWorkspace: true, Config: roleAgents()})
 	if err != nil {
 		t.Fatalf("Add workspace with non-git child: %v", err)
 	}
@@ -2195,7 +2267,7 @@ func TestManager_AddWorkspaceConcurrentSamePath(t *testing.T) {
 	for i := range results {
 		go func() {
 			defer wg.Done()
-			p, err := m.Add(ctx, project.AddInput{Path: parent, ProjectID: ptr("con"), AsWorkspace: true})
+			p, err := m.Add(ctx, project.AddInput{Path: parent, ProjectID: ptr("con"), AsWorkspace: true, Config: roleAgents()})
 			results[i] = result{p, err}
 		}()
 	}
@@ -2232,7 +2304,7 @@ func TestManager_AddWorkspaceRejectsBareParent(t *testing.T) {
 	// Place a committed child repo inside the bare parent directory.
 	gitRepoWithCommit(t, filepath.Join(bareParent, "child"))
 
-	_, err := m.Add(ctx, project.AddInput{Path: bareParent, ProjectID: ptr("bare"), AsWorkspace: true})
+	_, err := m.Add(ctx, project.AddInput{Path: bareParent, ProjectID: ptr("bare"), AsWorkspace: true, Config: roleAgents()})
 	wantCode(t, err, "WORKSPACE_PARENT_BARE")
 }
 
@@ -2247,7 +2319,7 @@ func TestManager_CanonicalRepositoryConfigPersistence(t *testing.T) {
 	if out, err := exec.Command("git", "-C", repo, "remote", "add", "upstream", "https://gitlab.com/unrelated/repo").CombinedOutput(); err != nil {
 		t.Fatalf("upstream: %v %s", err, out)
 	}
-	added, err := m.Add(ctx, project.AddInput{Path: repo, ProjectID: ptr("fork")})
+	added, err := m.Add(ctx, project.AddInput{Path: repo, ProjectID: ptr("fork"), Config: roleAgents()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2290,7 +2362,7 @@ func TestManager_CanonicalRepositoryConfigPersistence(t *testing.T) {
 func TestManager_SetPermissionsPreservesConfig(t *testing.T) {
 	ctx := context.Background()
 	m := newManager(t)
-	if _, err := m.Add(ctx, project.AddInput{Path: gitRepo(t), ProjectID: ptr("ao")}); err != nil {
+	if _, err := m.Add(ctx, project.AddInput{Path: gitRepo(t), ProjectID: ptr("ao"), Config: roleAgents()}); err != nil {
 		t.Fatal(err)
 	}
 	cfg := domain.ProjectConfig{DefaultBranch: "develop", Env: map[string]string{"KEEP": "yes"}, AgentRules: "keep rules", AgentConfig: domain.AgentConfig{Model: "base", Permissions: domain.PermissionModeDefault}, Worker: domain.RoleOverride{AgentConfig: domain.AgentConfig{Model: "worker", Permissions: domain.PermissionModeAcceptEdits}}, Orchestrator: domain.RoleOverride{AgentConfig: domain.AgentConfig{Model: "orchestrator", Permissions: domain.PermissionModeBypassPermissions}}}
@@ -2320,7 +2392,7 @@ func TestManager_SetPermissionsPreservesConfig(t *testing.T) {
 func TestManager_RememberPortablePermissions(t *testing.T) {
 	m := newManager(t)
 	ctx := context.Background()
-	if _, err := m.Add(ctx, project.AddInput{Path: gitRepo(t), ProjectID: ptr("portable")}); err != nil {
+	if _, err := m.Add(ctx, project.AddInput{Path: gitRepo(t), ProjectID: ptr("portable"), Config: roleAgents()}); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
@@ -2346,7 +2418,7 @@ func TestPrepareCloneCreatesDestinationParents(t *testing.T) {
 	parent := filepath.Join(t.TempDir(), "Projects", "new folder")
 	prepared, err := m.PrepareClone(context.Background(), project.CloneInput{
 		RemoteURL: (&url.URL{Scheme: "file", Path: source}).String(), DestinationParent: parent,
-	})
+		Config: roleAgents()})
 	if err != nil {
 		t.Fatalf("PrepareClone: %v", err)
 	}
@@ -2370,7 +2442,7 @@ func TestEmptyCloneOnboardingCreatesFirstWorkspace(t *testing.T) {
 			prepared, err := m.PrepareClone(ctx, project.CloneInput{
 				RemoteURL:         (&url.URL{Scheme: "file", Path: origin}).String(),
 				DestinationParent: filepath.Join(t.TempDir(), "Projects"),
-			})
+				Config:            roleAgents()})
 			if err != nil {
 				t.Fatalf("prepare clone: %v", err)
 			}
@@ -2387,7 +2459,7 @@ func TestEmptyCloneOnboardingCreatesFirstWorkspace(t *testing.T) {
 			if err != nil || setup.Validation.NextStep != importer.ImportNextStepContinue {
 				t.Fatalf("prepare git: %#v, %v", setup, err)
 			}
-			registered, err := m.Add(ctx, project.AddInput{Path: prepared.Path, ClonePreparationID: prepared.PreparationID})
+			registered, err := m.Add(ctx, project.AddInput{Path: prepared.Path, ClonePreparationID: prepared.PreparationID, Config: roleAgents()})
 			if err != nil {
 				t.Fatalf("register: %v", err)
 			}
@@ -2417,7 +2489,7 @@ func TestCloneDestinationPreflightPreservesExistingFolders(t *testing.T) {
 	source := gitRepo(t)
 	remoteURL := (&url.URL{Scheme: "file", Path: source}).String()
 	parent := t.TempDir()
-	in := project.CloneInput{RemoteURL: remoteURL, DestinationParent: parent}
+	in := project.CloneInput{RemoteURL: remoteURL, DestinationParent: parent, Config: roleAgents()}
 	check, err := m.CheckCloneDestination(ctx, in)
 	if err != nil || check.Exists || check.Path != filepath.Join(parent, filepath.Base(source)) {
 		t.Fatalf("available destination: %+v, %v", check, err)
@@ -2445,7 +2517,7 @@ func TestCloneDestinationPreflightRecognizesPreparedAndRegisteredCheckout(t *tes
 	ctx := context.Background()
 	source := gitRepo(t)
 	remoteURL := (&url.URL{Scheme: "file", Path: source}).String()
-	in := project.CloneInput{RemoteURL: remoteURL, DestinationParent: t.TempDir()}
+	in := project.CloneInput{RemoteURL: remoteURL, DestinationParent: t.TempDir(), Config: roleAgents()}
 	prepared, err := m.PrepareClone(ctx, in)
 	if err != nil {
 		t.Fatal(err)
@@ -2454,7 +2526,7 @@ func TestCloneDestinationPreflightRecognizesPreparedAndRegisteredCheckout(t *tes
 	if err != nil || !check.Exists || !check.CanUseExisting {
 		t.Fatalf("prepared clone should require explicit reuse: %+v, %v", check, err)
 	}
-	if _, err := m.Add(ctx, project.AddInput{Path: prepared.Path, ClonePreparationID: prepared.PreparationID}); err != nil {
+	if _, err := m.Add(ctx, project.AddInput{Path: prepared.Path, ClonePreparationID: prepared.PreparationID, Config: roleAgents()}); err != nil {
 		t.Fatal(err)
 	}
 	check, err = m.CheckCloneDestination(ctx, in)
@@ -2467,7 +2539,7 @@ func TestPreparedCloneRegistrationRetryFindsRegisteredProject(t *testing.T) {
 	m := newManager(t)
 	source := gitRepo(t)
 	prepared := prepareClone(t, m, (&url.URL{Scheme: "file", Path: source}).String())
-	in := project.AddInput{Path: prepared.Path, ClonePreparationID: prepared.PreparationID}
+	in := project.AddInput{Path: prepared.Path, ClonePreparationID: prepared.PreparationID, Config: roleAgents()}
 	if _, err := m.Add(t.Context(), in); err != nil {
 		t.Fatal(err)
 	}
@@ -2478,7 +2550,7 @@ func TestPreparedCloneRegistrationRetryFindsRegisteredProject(t *testing.T) {
 func TestKeepPreparedCloneReleasesCleanupOwnership(t *testing.T) {
 	m := newManager(t)
 	source := gitRepo(t)
-	in := project.CloneInput{RemoteURL: (&url.URL{Scheme: "file", Path: source}).String(), DestinationParent: t.TempDir()}
+	in := project.CloneInput{RemoteURL: (&url.URL{Scheme: "file", Path: source}).String(), DestinationParent: t.TempDir(), Config: roleAgents()}
 	prepared, err := m.PrepareClone(t.Context(), in)
 	if err != nil {
 		t.Fatal(err)

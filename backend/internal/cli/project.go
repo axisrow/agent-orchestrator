@@ -296,7 +296,9 @@ func newProjectAddCommand(ctx *commandContext) *cobra.Command {
 		Long: "Register a local git repo as a project so sessions can be spawned in it.\n\n" +
 			"The path must be an existing git repository on disk. With --as-workspace, " +
 			"the path may be a parent folder containing direct child git repositories; " +
-			"AO initializes/adopts the parent as the root repo and gitignores children.",
+			"AO initializes/adopts the parent as the root repo and gitignores children.\n\n" +
+			"Every project names an agent for each role: pass --worker-agent and " +
+			"--orchestrator-agent, or the add is rejected.",
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if opts.path == "" {
@@ -335,8 +337,8 @@ func newProjectAddCommand(ctx *commandContext) *cobra.Command {
 	f.StringVar(&opts.path, "path", "", "Path to the local git repo, relative to the current directory (required)")
 	f.StringVar(&opts.id, "id", "", "Project id (default: derived by the daemon from the path)")
 	f.StringVar(&opts.name, "name", "", "Display name")
-	f.StringVar(&opts.workerAgent, "worker-agent", "", "Default worker session agent")
-	f.StringVar(&opts.orchestratorAgent, "orchestrator-agent", "", "Default orchestrator session agent")
+	f.StringVar(&opts.workerAgent, "worker-agent", "", "Worker session agent (required: every project names an agent for each role)")
+	f.StringVar(&opts.orchestratorAgent, "orchestrator-agent", "", "Orchestrator session agent (required: every project names an agent for each role)")
 	f.BoolVar(&opts.asWorkspace, "as-workspace", false, "Register a parent folder as a workspace project (root-as-repo plus direct child repos)")
 	return cmd
 }

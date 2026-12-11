@@ -18,7 +18,7 @@ func TestFolderMissing_FalseWhenDirectoryExists(t *testing.T) {
 	m := newManager(t)
 	repo := gitRepoWithCommit(t, t.TempDir())
 
-	_, err := m.Add(ctx, project.AddInput{Path: repo, ProjectID: ptr("ao")})
+	_, err := m.Add(ctx, project.AddInput{Path: repo, ProjectID: ptr("ao"), Config: roleAgents()})
 	if err != nil {
 		t.Fatalf("Add: %v", err)
 	}
@@ -53,7 +53,7 @@ func TestFolderMissing_LifecycleDeleteAndRecovery(t *testing.T) {
 	m := newManager(t)
 	repo := gitRepoWithCommit(t, t.TempDir())
 
-	if _, err := m.Add(ctx, project.AddInput{Path: repo, ProjectID: ptr("ao")}); err != nil {
+	if _, err := m.Add(ctx, project.AddInput{Path: repo, ProjectID: ptr("ao"), Config: roleAgents()}); err != nil {
 		t.Fatalf("Add: %v", err)
 	}
 	// Initially present.
@@ -123,7 +123,7 @@ func TestFolderMissing_NonDirectoryFileCountsAsMissing(t *testing.T) {
 	m := newManager(t)
 	repo := gitRepoWithCommit(t, t.TempDir())
 
-	if _, err := m.Add(ctx, project.AddInput{Path: repo, ProjectID: ptr("ao")}); err != nil {
+	if _, err := m.Add(ctx, project.AddInput{Path: repo, ProjectID: ptr("ao"), Config: roleAgents()}); err != nil {
 		t.Fatalf("Add: %v", err)
 	}
 
@@ -159,7 +159,7 @@ func TestFolderMissing_MissingFolderFallsBackToAutoBranch(t *testing.T) {
 	m := newManager(t)
 	repo := gitRepoWithCommit(t, t.TempDir())
 
-	proj, err := m.Add(ctx, project.AddInput{Path: repo, ProjectID: ptr("ao")})
+	proj, err := m.Add(ctx, project.AddInput{Path: repo, ProjectID: ptr("ao"), Config: roleAgents()})
 	if err != nil {
 		t.Fatalf("Add: %v", err)
 	}
@@ -197,7 +197,7 @@ func TestFolderMissing_RemoveAfterExternalDeletion(t *testing.T) {
 	m := project.NewWithDeps(project.Deps{Store: store, Sessions: teardown})
 
 	repo := gitRepoWithCommit(t, t.TempDir())
-	if _, err := m.Add(ctx, project.AddInput{Path: repo, ProjectID: ptr("ao")}); err != nil {
+	if _, err := m.Add(ctx, project.AddInput{Path: repo, ProjectID: ptr("ao"), Config: roleAgents()}); err != nil {
 		t.Fatalf("Add: %v", err)
 	}
 

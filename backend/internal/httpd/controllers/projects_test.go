@@ -182,6 +182,10 @@ func TestProjectsRoutes_DefaultToStubsWithoutManager(t *testing.T) {
 
 }
 
+// requiredAgentsConfig satisfies the project creation invariant for bodies
+// that seed a project without exercising the roles contract.
+const requiredAgentsConfig = `,"config":{"worker":{"agent":"claude-code"},"orchestrator":{"agent":"claude-code"}}`
+
 func TestProjectsAPI_ListAddGet(t *testing.T) {
 
 	srv := newTestServer(t)
@@ -210,7 +214,7 @@ func TestProjectsAPI_ListAddGet(t *testing.T) {
 
 	}
 
-	body, status, _ = doRequest(t, srv, "POST", "/api/v1/projects", `{"path":`+quote(repo)+`,"projectId":"ao","name":"Agent Orchestrator"}`)
+	body, status, _ = doRequest(t, srv, "POST", "/api/v1/projects", `{"path":`+quote(repo)+`,"projectId":"ao","name":"Agent Orchestrator"`+requiredAgentsConfig+`}`)
 
 	if status != http.StatusCreated {
 
@@ -267,7 +271,7 @@ func TestProjectsAPI_UpdateSettings(t *testing.T) {
 	srv := newTestServer(t)
 	repo := gitRepo(t, "legacy-project")
 
-	body, status, _ := doRequest(t, srv, "POST", "/api/v1/projects", `{"path":`+quote(repo)+`,"projectId":"legacy-project"}`)
+	body, status, _ := doRequest(t, srv, "POST", "/api/v1/projects", `{"path":`+quote(repo)+`,"projectId":"legacy-project"`+requiredAgentsConfig+`}`)
 	if status != http.StatusCreated {
 		t.Fatalf("seed create = %d, want 201; body=%s", status, body)
 	}
@@ -332,7 +336,7 @@ func TestProjectsAPI_AddValidationAndConflicts(t *testing.T) {
 
 	}
 
-	body, status, _ := doRequest(t, srv, "POST", "/api/v1/projects", `{"path":`+quote(repoA)+`,"projectId":"shared"}`)
+	body, status, _ := doRequest(t, srv, "POST", "/api/v1/projects", `{"path":`+quote(repoA)+`,"projectId":"shared"`+requiredAgentsConfig+`}`)
 
 	if status != http.StatusCreated {
 
@@ -356,7 +360,7 @@ func TestProjectsAPI_Clone(t *testing.T) {
 	remoteURL := (&url.URL{Scheme: "file", Path: source}).String()
 	destinationParent := t.TempDir()
 
-	body, status, _ := doRequest(t, srv, "POST", "/api/v1/projects/clone", `{"remoteUrl":`+quote(remoteURL)+`,"destinationParent":`+quote(destinationParent)+`}`)
+	body, status, _ := doRequest(t, srv, "POST", "/api/v1/projects/clone", `{"remoteUrl":`+quote(remoteURL)+`,"destinationParent":`+quote(destinationParent)+`,"config":{"worker":{"agent":"claude-code"},"orchestrator":{"agent":"claude-code"}}}`)
 	if status != http.StatusCreated {
 		t.Fatalf("POST clone = %d, want 201; body=%s", status, body)
 	}
@@ -414,7 +418,7 @@ func TestProjectsAPI_Delete(t *testing.T) {
 
 	repo := gitRepo(t, "repo")
 
-	body, status, _ := doRequest(t, srv, "POST", "/api/v1/projects", `{"path":`+quote(repo)+`,"projectId":"proj"}`)
+	body, status, _ := doRequest(t, srv, "POST", "/api/v1/projects", `{"path":`+quote(repo)+`,"projectId":"proj"`+requiredAgentsConfig+`}`)
 
 	if status != http.StatusCreated {
 
@@ -481,7 +485,7 @@ func TestProjectsAPI_Delete(t *testing.T) {
 func TestProjectsAPI_RejectsUnknownConfigKeys(t *testing.T) {
 	srv := newTestServer(t)
 	repo := gitRepo(t, "rejects-unknown")
-	body, status, _ := doRequest(t, srv, "POST", "/api/v1/projects", `{"path":`+quote(repo)+`,"projectId":"rej"}`)
+	body, status, _ := doRequest(t, srv, "POST", "/api/v1/projects", `{"path":`+quote(repo)+`,"projectId":"rej"`+requiredAgentsConfig+`}`)
 	if status != http.StatusCreated {
 		t.Fatalf("seed create = %d, want 201; body=%s", status, body)
 	}
@@ -503,7 +507,7 @@ func TestProjectsAPI_RejectsUnknownConfigKeys(t *testing.T) {
 
 	// POST /projects gets the same gate, so add-time config rides the same rail.
 	otherRepo := gitRepo(t, "rejects-unknown-add")
-	body, status, _ = doRequest(t, srv, "POST", "/api/v1/projects", `{"path":`+quote(otherRepo)+`,"projectId":"rej2","config":{"orchestratorRules":"x"}}`)
+	body, status, _ = doRequest(t, srv, "POST", "/api/v1/projects", `{"path":`+quote(otherRepo)+`,"projectId":"rej2","config":{"worker":{"agent":"claude-code"},"orchestrator":{"agent":"claude-code"},"orchestratorRules":"x"}}`)
 	if status != http.StatusCreated {
 		t.Fatalf("orchestratorRules add config = %d, want 201; body=%s", status, body)
 	}
@@ -741,7 +745,7 @@ func assertErrorCode(t *testing.T, body []byte, status, wantStatus int, wantCode
 func TestProjectsAPI_SetPermissions(t *testing.T) {
 	srv := newTestServer(t)
 	repo := gitRepo(t, "remember")
-	body, status, _ := doRequest(t, srv, "POST", "/api/v1/projects", `{"path":`+quote(repo)+`,"projectId":"remember"}`)
+	body, status, _ := doRequest(t, srv, "POST", "/api/v1/projects", `{"path":`+quote(repo)+`,"projectId":"remember"`+requiredAgentsConfig+`}`)
 	if status != http.StatusCreated {
 		t.Fatalf("create %d %s", status, body)
 	}
