@@ -1832,3 +1832,115 @@ e8f944584d335a4796fcc01da885ba5142bce82b skipped fix(mobile): close Android comp
 5090a3fe502aa54d40eb3efb7bce7287268f9e66 skipped fix(chat): show a turn's compactions as one row that updates in place (#10431) — визуальный UI-фикс (политика: UI-фиксы скипать), чистый renderer (ChatWorkspace/ChatCompaction)
 4cbc3ff9fc899650ed5ce1eccfde45ba87757046 skipped feat(ui): fail CI when text, icon or radius classes leave the design scales (#10682)
 59139c054b74c836ac3465abe7784299361a52dc skipped fix(chat): match slash and mention chips to PR link chip styling (#10664) — визуальный UI-фикс (политика: UI-фиксы скипать); MentionChip.tsx в форке удалён
+2d04ef6e6ed9d028c1eb90f5d2b0a8a2de0fe8ed taken fix(scm/github): isolate per-alias NOT_FOUND errors and raise check context limit to 100 (#10695)
+fb331ce6928ccc2a5d88a9779072d768eb746f8b skipped perf(sqlite): guard usage_bindings_cdc_update trigger to state and error changes (#10702)
+450caf88fa5fbbf07fd1ab18aca41af57092455e skipped fix(ui): use text-caption in the agent picker's setup row (#10716)
+2d797a2e053ffbccc9a6403050a0f457432372e8 skipped fix: capture chatdriver error origin stacks (#10621) — построен на internal/errors, которого в форке нет (скипнутый апстрим-механизм)
+c13ded6aa55c76c39738d06ac7120e9fa7689104 skipped fix(sentry): record error stacks in config, sessionmove, nativetransfer and more (#10617) — sentry в форке выпилен; пакеты sessionmove/nativetransfer/providerkeys/procmem/harnessendpoint удалены
+2412936d2fb5e83de3739d1cb6394e6f72f3896e skipped feat(bots): Bubbles chat style per bot; Add later as a real button (#9722)
+dba5621931b3e71f4812eab4473d7784ef75e350 skipped feat(reports): send a child's results back to the session that started it (#10636)
+b42a38e0ad3b42e5c6b8a33fe62c0f2f94bd7d5d skipped fix(windows): fail closed in telemetryOptedOut and normalize Windows paths in tests (#10737) — telemetryOptedOut в форке выпилен; bot-тесты на удалённой поверхности; dto_drift-часть — вин-нормализация (no-op на mac/linux)
+12e8fe8c48d797f0ec732fe4a18b65044dca36e2 skipped feat(browser): send your browser sign-ins to a Cloud project (#10643)
+da2287cf780327af726f7710c9ecf526ac081344 skipped feat(sentry): report ao-chat-host and ao-mcp failures through the daemon (#10622)
+57a498b877c5efe63dc92c2f7b8065e2ddb9971b skipped perf(frontend): upgrade vitest to 5.1.2 and cache fsModuleCache in CI (#10705)
+5044cd68bf7f5890ac5ba0224766acff257b93f0 skipped perf(ci): test only affected Go packages on PRs and gate Cue shells to shellterm (#10712)
+20bddcc2a75c16a0560ca3b01e569699325655f8 skipped perf(chat): let each agent write the next-message suggestion itself (#10676)
+db64f9d5cb4cb0a7a87dae14ac4e6a94ce03fccf skipped perf(chat): give Claude background tasks only their own instructions (#10677)
+610fb1d3f07eba52923907b1041dece2444a9d89 skipped perf(ci): scope go / lint to changed packages on PRs and drop redundant go vet (#10710)
+64b6a2a991f0f0d777fa281b4951940c1aa232ff skipped perf(ci): run renderer-smoke against a static Vite build on one runner (#10707)
+a7d5bd11da8589781456079a805be937fe18b208 skipped fix(tray): align the macOS menu-bar count with the icon (#9896) — UI-полировка на упрощённом tray форка (нет awake/setImage); тянет новый 179-строчный tray-badge.ts растеризации
+6ea8fba39d209e96ce0660d14b86f6bc37d26d19 skipped feat(palette): search artifacts from Cmd+K (#9860)
+fe4b011ed020234debcfb1aa89969ba950a55dbe skipped fix: capture origin stacks in agent adapters through kiro (#10741) — построен на internal/errors (в форке нет); kilocode/kimchi/kimi/kiro/importcopy удалены
+3be3da06ea00616ff8eb572df86cef0a422efe51 skipped fix(sentry): record error stacks in canvas, approval, agentlaunch and six more packages (#10641) — sentry/internal/errors в форке нет; canvas/approval/access/attribution удалены
+b6aa4dc4c7ef25f3b30d2c1cfd27c024f521b4cd skipped fix(titlebar): move the v2 sidebar toggle in the same frame as the sidebar (#10736) — UI-фикс на дивергировавшем renderer-компоненте
+2988e89b7b139141e512bc459bed56eea9d4351c skipped fix(sentry): record error stacks in the last small packages and pkg/agentcreds, pkg/agentruntime (#10642) — sentry/internal/errors в форке нет; devices/hostupdate/skillbridge/webhook/sessionartifacts удалены
+baed95d7a6c19f2482b7466b431b119ffcc2f3f8 skipped fix(ui): put the browser sign-in icons on the icon scale (#10750) — UI-полрика иконок; CloudSigninsDialog (Cloud) в форке выпилен
+77dca833ad87ea0cc089327c75a2183ac74f2820 skipped fix(ui): smooth the composer strip and tray, centre the step tree lines, give the slash menu overlay corners (#10766) — CSS-полировка, UI-скип
+c6c30ceb5669651e4f0441f8326c428586d30e93 skipped fix(sidebar): space Orchestrators rows and remove dead space between sidebar rows (#10764) — UI-скип; SidebarV2.tsx (v2) в форке нет
+1e776916745f3d9c11d0543b9fa024284f673b75 skipped fix: restore missing workspace when resuming exited agent (#10767) — фикс на неремерженном механизме: форк возит chat resume через полный relaunch (restoreSessionWorkspace уже там), syncSkills/prepareWorkspace+restoreCtx/import-resume в форке нет
+93830620dc86781c91820e75a75d28072fd0e2bb skipped feat(chat): surface steer shortcuts and add default steer/queue preference (#10770)
+93f065aca90a1a0719a44582cdbffd33e1c2e7fe skipped fix(artifacts): align top-right spacing in expanded macOS viewer header (#10772) — UI-скип (спейсинг)
+42bd93af39c2753b0d9e918c8463e6739014589a skipped feat(sidebar): distinguish fixing CI state and use spoke-fading spinner (#10773)
+10c1721543a6c0a4cde5e3fd04e417813eb3617d skipped feat(desktop): default controls to arrow cursor with opt-in pointer setting (#10768)
+e97a41147928e39e765950703ef29592e8b03177 skipped feat(sidebar): give a detailed session row's title the whole first line (#10776)
+23dfe2ec00e6ed0934b1b81cdfa3b69068a95b2d skipped fix(chat): keep an Antigravity subagent's report after its closing message (#10779)
+43ef590d1c4e0434708ea18191bdc515c34e3421 skipped fix(copilot): show a background subagent's report when the launch has no mode (#10783)
+056f9cf749d23f56824315b10cca2a6393550468 skipped Restore Windows Snap Layouts hover on the themed custom title bar (#10684)
+f8682c2db7f50d8e007c81f4da965a7f2349a516 skipped fix(chat): keep a subagent's logo on the harness that launched it (#10778) — subagent-team.ts/UI в форке выпилены
+064dd6d1282803fc07ddbf9e63e41d4878be4142 skipped fix(tabs): reveal the active top tab instantly on session switch (#10784) — UI-скип (анимация табов)
+47618a5b19d32d608db28f3903861506d178f437 skipped fix(chat): rework the media viewer's controls, scrim and open animation (#10782) — UI-скип; AttachmentLightbox/InlineMedia в форке нет
+4144637ca187ce6d17e1ccb126edea9b9ad38820 skipped fix(desktop): prevent bare floating center panel from bleeding above rounded top border (#10794) — UI-скип (CSS)
+1a395542b6cd7121e3c73cb605a7c3b227105ea9 taken fix(chat): keep a request stopped before any reply when the agent restarts (#10788)
+64d757fdf3eb2c779596131aaaedb4ca79c7dc0d taken fix: show open-elsewhere notice for Codex active-writer conflicts (#10618)
+bd0dcdce5abd0a30f1509e36a48c65465ce37ba9 skipped feat(cloud): show a Cloud account switch as a local one is shown (#9712)
+8a751f2ca6f9f6b0f3da08147fd90aee034709ee skipped refactor(pr-comments): flat comment cards with shared buttons (#10790)
+1a64b5f2e05580ec36354fa36fa8cf675c964de1 skipped fix(sidebar): keep the v2 sidebar's sections inside its width at the minimum (#10786)
+a1280d348a6365f8ee4dfd434ff0fad2540a5a3b skipped feat(sidebar): Sessions + opens a new chat; New project leads the Orchestrators + (#10785)
+2582c205cae9521426454bcf304378ea614db291 skipped feat(cloud): support Agy switching, reviewers, and automations (#10054)
+782b9008d5c410f2a55493962c5af6689b2f58c5 skipped fix(mobile): don't show a published file's Share page as unable to publish (#10718)
+a2bdd058abb570e35eec38c6f3c2bc1e226d7dda skipped feat(frontend): query live AGY worker chat-models in Cloud chats (#10744)
+73d6ed32a763fc36c619730f42c1f29b3256fe58 skipped feat(mobile): list AGY models once, with effort as its own control (#10719)
+677fb1f5a4cbc9d76c429034466241cc9713d64f skipped fix(mobile): New task gets the full-screen editor, and the editor closes without a pause (#10765)
+2f97ba740e50bb9aafc9681bdf73436923961956 skipped fix(ui): one dialog system: every modal is DialogContent with one frame (#10780) — UI-рефакторинг диалогов; bots/teams/credits/cloud-usage-компоненты в форке нет
+3141a38cd60828aaf2ad30214df18c57aab19c6e skipped fix(sidebar): remove hover grab cursor from project and session rows (#10816) — UI-скип; SidebarV2 в форке нет
+b91a5081020de8ef51a6f9d5ad70cce0fdf9059f skipped feat(session): an outside bot can own a session and get its events (#10634)
+430a542eaf2815e80ae45e789f98dcdae98575d7 skipped feat(integrations): Orchestrator Bot connects its event webhook itself (#10803)
+b0c87f487396384da65a007843d1410f02d93258 skipped fix(webhook): bot webhooks reach public addresses only and stop when the key is revoked (#10818) — webhook/bots в форке выпилены
+81973266faed0168bd667f87009ca5d084747c4f taken fix(scm): list a renamed repository once when both names are remotes (#10637)
+4a52a5ff8d4d2735e55abd10e39476cc9ae5f469 taken fix(chat): read every attachment block at the end of a message (#10748)
+254f4850dd7d0f5a8b7f29b8f021b0ee56747465 skipped fix(chat): show posted photos at once in a sized placeholder (#10812) — media.go (продюсер) и InlineMedia.tsx (потребитель) в форке выпилены; без них width/height MediaRef мёртвые
+4e3d5055c221e8f4f701420aac9d0c78471c2a1d skipped feat(sidebar): segmented rows for the Sessions and Orchestrators view choices (#10787)
+816993658843119272915a8390c1b67095ee6fca skipped fix(settings): show an AGY Google sign-in as a subscription, not an API key (#10640) — Cloud-настройки (UI), поверхность скипается
+ee4b1ad4ee9747c81f8fca32f207d2e33e58536f taken fix(chat): show a question the agent asks between turns (#10813)
+ece59a693e716f30e8eab5f4c1d5dbc751d1247c skipped feat(sidebar): New orchestrator row in an empty Orchestrators list (#10791)
+4c1bfae909a061b68645c3eb2ac23e8de7e64866 taken fix(chat): try a wake that ran out of time once more (#9993)
+95282ca9f805ddf48bfe535e3bfea5693fd8326d skipped fix(sentry): link renderer API errors to the daemon's capture by request id (#10620) — sentry в форке выпилен (sentryobs/sentry-*)
+9a56cfeaa98ddfde7aeb8e6b66584ac93500f903 skipped feat(sidebar): detailed session rows show their PRs where the branch was (#10819)
+dc478a37dd14e2ff94f5a00fc579eb03ca12865f skipped fix(webhook): use internal errors.Errorf for the public-address check (#10841)
+61a113b9dc958f58daf20291eb474fb22460968d skipped perf(sidebar): eliminate style invalidation and render churn on session row hover (#10815)
+1c7cf2c5e459305028ba9a9c8d3c18b083fb5d99 skipped fix: capture origin stacks in remaining agent adapters (#10758) — internal/errors в форке нет; primeagent/qwen/stakpak/tau/unrealagent/vibe удалены
+397b77dd4fe639d7a3953a551c680b96ecf95cb5 skipped fix: capture origin stacks in workspace scm and runtime adapters (#10759) — internal/errors в форке нет; merge_queue/pr_*/botrepos/dirseed/forkseed удалены
+50ec7574a9814f32012a16fd0b441b14cbcda176 skipped feat(pr-tab): checks as a progress bar in a flat side column (#10793)
+a9f95bc89be6556cd5a93383ddb0d0149c3cad1b skipped feat(sidebar): orchestrator rows preview their agent and workers on hover (#10843)
+a7dfe6a02704ffad17ecd2946b2256ea7fd95c4b skipped feat(desktop): Pull requests panel for the session and a page for every session (#10842)
+93b7aa70050e8a07287ef762252faf81741b7883 skipped feat(canvas): place new frames in a compact grid and show a skeleton while drawing (#10844)
+fbe2a195a9f58358ae2f9838883f3e57b9f819c4 skipped fix: preserve HTML artifact state and enable clipboard writes (#10774) — ArtifactPageFrame/CloudArtifactFrame/ArtifactActionsMenu/SharedArtifactFrame в форке выпилены
+f608f20b981bebecf4a01bb7b5e22045fbb976dd skipped fix(sidebar): open the section view menus to the sidebar's right (#10849) — UI-скип; SidebarV2 в форке нет
+9a1dd90294415af760f03ef144c3f0df08bfbac9 skipped fix(mobile): stop the live browser flickering grey and black on Android (#10060)
+081d92dde4073fc7db9447f04a09ffd25802d8eb skipped perf(chat): pass outputLimit=512 on local conversation reads (#10697)
+915d6b4ebf6780e28f3177cb82df5a209dddb67d skipped fix(files): keep review diffs on screen while an agent edit reloads them (#10738) — UI-скип (скролл-ретеншн diff-вьюера)
+6d497949023e0b082501ae698a28733305400835 skipped fix(chat): keep an unsaved quote note when its source scrolls away (#10708) — UI-скип; ChatAnnotationMarkers/ChatSelectionActions в форке нет
+008efecbbe8e3d5a7c476a9adf83fa1698b3ce7f skipped feat(settings): pick this computer, Cloud or a remote machine from one Runs on menu (#10854)
+0d7121885064c6fe35976d16aa82d2e5f2e23c43 skipped fix(artifacts): pause detached media when an HTML artifact is parked (#10856) — artifact-frame механика выпилена (см. скип #10774)
+9d419b316555aeedf4a1a9ae71154f7b7df77567 skipped fix(ui): boxes on top of the composer are strips that mirror the tray under it (#10862) — UI-скип
+6b4be55176872422f61c5a0b1708e52d4531c8d3 skipped fix(artifacts): stream local video ranges instead of rebuilding the session (#10859) — artifactRecord/kept_artifacts-механика в форке удалена (sessionartifacts/internal/errors)
+17e6da7804cfe8d2ebb5e9dc1b4a67d238d98254 skipped fix(artifacts): load local video thumbnails without racing their snapshot (#10853) — ArtifactThumbnail в форке удалён
+3445ab79589ed9d1b25869970304ce0379fb0d55 skipped test(chat): fix flaky wake refusal test by keeping harness store calls off the attempt deadline (#10866)
+7d5d6f4e688a9648acc3220155bc6a1d601a0c18 skipped feat(chat): ACP Chat bindings for Auggie, Cline, Goose, Kilo Code, Kiro, and Vibe (#5604)
+b7b948156ae3f374fba6c6b3603c24902f06e505 skipped feat(quick-details): right-click menu on session PR rows (#10864)
+60df8f90035305c4cd6eb9cff7ddaed0fc99e24d skipped feat(chat): drill-in tree for the / and @ composer menus (#10871)
+6827899991d92c9cab08311092c045ee87a1c7bc skipped fix(artifacts): stop full-file media probes and show video loading (#10860) — VideoPlayer/artifact-comments в форке удалены
+455b5f1d0a50c5fba96865a5c04f14653d1177da skipped fix(video): smooth scrubbing, a peek preview and players that survive a session switch (#10869) — VideoPlayer/InlineMedia/media-playback в форке удалены
+0ab8424622043e4e02704683d9fce664ef6ded71 skipped fix(sidebar): inset a detailed orchestrator row's avatar 10px on every side (#10878) — UI-скип; SidebarV2 в форке нет
+4c2d251ff57bbcd7f4324e93055fca516a11bc39 skipped feat(onboarding): drop the welcome page, move the account page last (#10683)
+8b96e2004c7db0d806fd7d757e07dcb90017fbaa skipped feat(frontend): make Interface v2 the only interface (#10879)
+38a8205cdcf92ad81160fb18b8b9cd144ecd741f skipped feat(frontend): turn the modular sidebar on by default in Developer mode (#10880)
+be2bbc2689c912f05a7dfa5a5a798eb81437bb7e skipped feat(sidebar): Devices menu in the v2 footer with in-menu pairing (#10777)
+dc65870667f77ab3cd5568260af17fef9e53dc90 skipped feat(onboarding): offer to import earlier chats on the work defaults page (#10679)
+dccedb13eec3e79637a88ca8741bb4be62cb4ec3 skipped perf(prompt): cut the standing instructions sent with every chat request (#10831)
+8355bcfb866b354e23e3039e965481a4a9ddba43 skipped perf(prompt): read only the guide an ao command needs (#10890)
+0488f5ea9caf5a43e528a380e73b7768c5d50611 skipped fix(frontend): round account limit percentages to whole numbers (#10889) — UI-скип
+058522574f07c2554221d1efbb080ae813b0a9e5 skipped perf(sidebar): stop a :has() rule restyling the chat on every word (#10848)
+2a099a674dd0ecbdd69279c729aa20b12780a716 skipped perf(diffs): bound diffsByCacheKey with mounted-pane-safe eviction (#10698)
+a781e7d38e085b53401856c9645b26b968603004 skipped feat(pr-view): Files tab with the PR's diff (#10893)
+c16745b64656d8030cdc1fa34a2038ff2c7a69ab skipped docs(agents): build the shipped-harness table from the code registries (#8636)
+5feda24a1c3fa25c8ddb4ddeaa088c05e018663c skipped fix(remote-hosts): show why Retry failed and let an unreachable host be removed from its row (#10837) — UI-обратная связь на дивергировавших компонентах (7 конфликтов, HostOfflineStatus/SessionsBoard нет)
+475791119aed3a2c66c2461aa4506c42f410e1c6 taken fix(pr-view): open a PR's files when origin uses the repo's old name (#10982)
+10ce70b2524c2b9dc651a240a699c5893c814bf4 skipped fix(desktop): Linux sign-in comes back to the app (#10834) — session-deep-link.ts в форке нет; linux deep-link sign-in
+1179fdb0ea93e63f75dbde0cade7da4614fe8f8d skipped feat(frontend): account badges and usage limit bars for Cloud session accounts (#10845)
+c046f0ebad47bb77a502985ac8f9ba53443bbbe3 skipped feat(cloud): start a Cloud task on a harness's custom model endpoint (#10200)
+5094a77e6a2b47114eb52d8e92e04a3c5c73fdb1 taken fix(cli): make ao doctor GitLab probe host-aware (#9909)
+6ee4cd3218e7db1f6858f7580ed43d85f92833db skipped perf(pr-view): open the PR's Files tab instantly (#10989)
+c0718eb8e8c644b2bb1bb02851b5af07d26a6a4f skipped docs(setup): match ao PATH guidance to the first-launch link; add ao login and ao skills install (#10336)
+c9471f21df3de1615d97df9758e7e4ef1f88b8be skipped ci(host): build host packages on PRs only when their packaging changes (#10339)
+ab2cd936a2cf6fe89eebbea45045fc43d71e855a skipped feat(usage): show AO Cloud accounts' plan usage on the Account tab, including AGY (#10886)
