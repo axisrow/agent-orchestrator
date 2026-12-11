@@ -314,11 +314,16 @@ func (m *Service) Add(ctx context.Context, in AddInput) (Project, error) {
 		Config:       projectConfig,
 	}
 	if in.AsWorkspace {
+		row.Kind = domain.ProjectKindWorkspace
+		// Reject incomplete roles before workspace initialization: a failed
+		// add must leave no filesystem mutations behind.
+		if err := requireRoleAgents(row.Kind, row.Config); err != nil {
+			return Project{}, err
+		}
 		repos, err := prepareWorkspaceProject(ctx, path, domain.ProjectID(row.ID), registeredAt)
 		if err != nil {
 			return Project{}, err
 		}
-		row.Kind = domain.ProjectKindWorkspace
 		row.RepoOriginURL = resolveGitOriginURL(path)
 		if err := row.Config.ValidateCanonicalRepository(row.RepoOriginURL); err != nil {
 			return Project{}, apierr.Invalid("INVALID_PROJECT_CONFIG", err.Error(), nil)
@@ -371,6 +376,9 @@ func (m *Service) Add(ctx context.Context, in AddInput) (Project, error) {
 	if err := row.Config.ValidateCanonicalRepository(row.RepoOriginURL); err != nil {
 		return Project{}, apierr.Invalid("INVALID_PROJECT_CONFIG", err.Error(), nil)
 	}
+	if err := requireRoleAgents(row.Kind, row.Config); err != nil {
+		return Project{}, err
+	}
 	if err := m.store.UpsertProject(ctx, row); err != nil {
 		return Project{}, apierr.Internal("PROJECT_ADD_FAILED", "Failed to register project")
 	}
@@ -379,6 +387,35 @@ func (m *Service) Add(ctx context.Context, in AddInput) (Project, error) {
 	}
 	m.emitProjectAdded(ctx, row, projectCountBefore == 0)
 	return m.projectFromRow(ctx, row), nil
+}
+
+// requireRoleAgents is the creation invariant both registration paths (add and
+// clone, which routes through add) share with the UI: a self-hosted,
+// non-scratch project names an agent for both roles, exactly what the
+// new-project form enforces by keeping create disabled until both are picked
+// and what the settings form marks with its requiredAgents capability. The
+// daemon resolves no deterministic default for an empty role, so the add is
+// rejected naming the missing roles instead of registering a project the UI
+// calls invalid. Cloud projects never reach this service (they live on the
+// control plane), and scratch projects keep working without agents.
+func requireRoleAgents(kind domain.ProjectKind, cfg domain.ProjectConfig) error {
+	if kind == domain.ProjectKindScratch || (cfg.Worker.Harness != "" && cfg.Orchestrator.Harness != "") {
+		return nil
+	}
+	var missing []string
+	if cfg.Worker.Harness == "" {
+		missing = append(missing, "worker")
+	}
+	if cfg.Orchestrator.Harness == "" {
+		missing = append(missing, "orchestrator")
+	}
+	roles := "role needs"
+	if len(missing) > 1 {
+		roles = "roles need"
+	}
+	return apierr.Invalid("PROJECT_AGENTS_REQUIRED",
+		fmt.Sprintf("The %s %s an agent: pass --worker-agent and --orchestrator-agent to `ao project add`, or pick both roles in the new-project form.", strings.Join(missing, " and "), roles),
+		map[string]any{"missingRoles": missing})
 }
 
 type repositorySetupTarget int

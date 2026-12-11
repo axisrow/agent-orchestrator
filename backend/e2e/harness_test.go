@@ -372,7 +372,9 @@ func seedProject(t *testing.T, d *daemon, name string) string {
 	var out struct {
 		Project struct{ ID string } `json:"project"`
 	}
-	d.mustCall("POST", "/projects", http.StatusCreated, map[string]any{"path": dir}, &out)
+	// The creation invariant requires an agent for each role; the e2e suite
+	// drives the codex binary (requireE2E / codexBinary), so name it for both.
+	d.mustCall("POST", "/projects", http.StatusCreated, map[string]any{"path": dir, "config": map[string]any{"worker": map[string]any{"agent": "codex"}, "orchestrator": map[string]any{"agent": "codex"}}}, &out)
 	if out.Project.ID == "" {
 		// Some builds answer 200 for an already-registered path; re-read to get the id.
 		d.mustCall("POST", "/projects", http.StatusOK, map[string]any{"path": dir}, &out)

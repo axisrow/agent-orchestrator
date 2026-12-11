@@ -14,7 +14,7 @@ func TestProjectsAPI_EquivalentPathsReturnRegisteredIdentity(t *testing.T) {
 	if err := os.Symlink(repo, alias); err != nil {
 		t.Skipf("symlink unavailable: %v", err)
 	}
-	body, status, _ := doRequest(t, srv, "POST", "/api/v1/projects", `{"path":`+quote(alias)+`,"projectId":"original"}`)
+	body, status, _ := doRequest(t, srv, "POST", "/api/v1/projects", `{"path":`+quote(alias)+`,"projectId":"original"`+requiredAgentsConfig+`}`)
 	if status != http.StatusCreated {
 		t.Fatalf("create: %d %s", status, body)
 	}
