@@ -398,15 +398,15 @@ func (m *Service) Add(ctx context.Context, in AddInput) (Project, error) {
 // rejected naming the missing roles instead of registering a project the UI
 // calls invalid. Cloud projects never reach this service (they live on the
 // control plane), and scratch projects keep working without agents.
-func requireRoleAgents(kind domain.ProjectKind, config domain.ProjectConfig) error {
-	if kind == domain.ProjectKindScratch || (config.Worker.Harness != "" && config.Orchestrator.Harness != "") {
+func requireRoleAgents(kind domain.ProjectKind, cfg domain.ProjectConfig) error {
+	if kind == domain.ProjectKindScratch || (cfg.Worker.Harness != "" && cfg.Orchestrator.Harness != "") {
 		return nil
 	}
 	var missing []string
-	if config.Worker.Harness == "" {
+	if cfg.Worker.Harness == "" {
 		missing = append(missing, "worker")
 	}
-	if config.Orchestrator.Harness == "" {
+	if cfg.Orchestrator.Harness == "" {
 		missing = append(missing, "orchestrator")
 	}
 	roles := "role needs"

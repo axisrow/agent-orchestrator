@@ -230,6 +230,7 @@ func TestManager_AddRequiresRoleAgents(t *testing.T) {
 }
 
 func TestManager_AddWorkspaceRejectsWhenNoAgentsNamed(t *testing.T) {
+	configureCommitter(t)
 	ctx := context.Background()
 	m := newManager(t)
 	parent := t.TempDir()
