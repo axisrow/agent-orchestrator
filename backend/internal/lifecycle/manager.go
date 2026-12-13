@@ -242,7 +242,8 @@ func WithStartupSignalGate(pred func(domain.AgentHarness) bool) Option {
 }
 
 // WithUrgentNudgeGate supplies the adapter capability predicate that decides
-// whether an urgent (merge-conflict) nudge may reach a session at a
+// whether an urgent (merge-conflict or CI-failure, #435) nudge may reach a
+// session at a
 // waiting_input prompt: true only for harnesses that report a permission dialog
 // as blocked rather than as waiting_input. Without it the reducer treats every
 // waiting_input prompt as a possible masked decision and withholds the urgent
