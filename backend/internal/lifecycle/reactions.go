@@ -171,9 +171,10 @@ type pendingNudge struct {
 	maxAttempts int
 	// urgent routes the send through sessionguard.NudgeUrgent instead of
 	// Nudge: it still reaches a session idle at a needs-input prompt instead
-	// of being suppressed until the agent resumes. Reserved for the
-	// merge-conflict nudge (see ApplyPRObservation) — every other nudge type
-	// keeps the ordinary Nudge gate.
+	// of being suppressed until the agent resumes. Used by the merge-conflict
+	// nudge (a human may need to act) and the CI-failure nudge (#435: the
+	// auto-fix loop stalls on an idle-at-prompt session that nothing will
+	// wake); every other nudge type keeps the ordinary Nudge gate.
 	urgent bool
 }
 
@@ -255,14 +256,19 @@ func (m *Manager) ApplyPRObservation(ctx context.Context, id domain.SessionID, o
 	if rec.IsTerminated || rec.Activity.State == domain.ActivityExited {
 		return rearmErr
 	}
-	// cannotNudge's remaining condition, needs-input, defers CI-failure and
-	// review-feedback nudges until the agent is active again: both are
-	// actionable only by the agent, so re-surfacing them once it resumes loses
-	// nothing. A merge conflict is different — the human parked at the
-	// needs-input prompt may be exactly who needs to act (rebase it themselves,
-	// or redirect the agent), so the merge-conflict nudge below is deliberately
-	// exempted from this gate instead of loosening it for every nudge type. It
-	// still funnels through sendOnce's urgent path (sessionguard.NudgeUrgent),
+	// cannotNudge's remaining condition, needs-input, defers review-feedback
+	// nudges until the agent is active again: they are actionable only by the
+	// agent, so re-surfacing them once it resumes loses nothing. A merge
+	// conflict is different — the human parked at the needs-input prompt may be
+	// exactly who needs to act (rebase it themselves, or redirect the agent),
+	// so the merge-conflict nudge below is deliberately exempted from this gate
+	// instead of loosening it for every nudge type. The CI-failure nudge is
+	// exempted too, for the opposite reason (#435): only the agent can act on
+	// it, but a session whose turn ended (idle at the harness prompt) never
+	// resumes on its own — nothing is queued to wake it — so "wait for the
+	// agent to resume" would stall the auto-fix loop the "Automatically fix CI
+	// failures" switch promises until the human notices a red PR. Both
+	// exemptions funnel through sendOnce's urgent path (sessionguard.NudgeUrgent),
 	// which refuses while the session is blocked on a live permission dialog and
 	// while it sits at a waiting_input prompt on a harness that cannot prove that
 	// prompt is a genuine idle composer rather than a masked permission decision
@@ -279,6 +285,39 @@ func (m *Manager) ApplyPRObservation(ctx context.Context, id domain.SessionID, o
 	ident := prIdentity(o)
 	var nudges []pendingNudge
 	var ciPolicyErr error
+
+	// The CI-failure nudge is built even while the session needs input (#435):
+	// on a provably-idle waiting_input prompt it is delivered as a new prompt
+	// turn; on blocked or an ambiguous-harness waiting_input prompt the urgent
+	// gate suppresses it at the write boundary and the next poll re-fires it,
+	// so queuing it here loses nothing. While the session needs input a policy
+	// read failure is dropped (retried by the next poll's absent dedup entry),
+	// as upstream does for held nudges: failing the whole observation would
+	// only log-spam every poll while the nudge cannot be delivered anyway.
+	if o.CI == domain.CIFailing {
+		pr, ok, err := m.store.GetPR(ctx, o.URL)
+		switch {
+		case err != nil:
+			ciPolicyErr = fmt.Errorf("load CI injection policy for %s: %w", o.URL, err)
+		case !ok:
+			ciPolicyErr = fmt.Errorf("load CI injection policy for %s: PR not found", o.URL)
+		case pr.AutoInjectCI:
+			checks := failedPRChecks(o.Checks)
+			if len(checks) > 0 {
+				msg := formatCIFailureMessage(checks)
+				if ident != "your PR" {
+					msg = strings.Replace(msg, "your PR", ident, 1)
+				}
+				if o.URL != "" {
+					msg += "\nPR: " + domain.SanitizeControlChars(o.URL)
+				}
+				nudges = append(nudges, pendingNudge{key: "ci:" + o.URL, sig: ciFailureSignature(checks), msg: msg, maxAttempts: 0, urgent: true})
+			}
+		}
+	}
+	if ciPolicyErr != nil && needsInput {
+		ciPolicyErr = nil
+	}
 
 	if !needsInput {
 		reviews, err := m.store.ListPRReviews(ctx, o.URL)
@@ -297,28 +336,6 @@ func (m *Manager) ApplyPRObservation(ctx context.Context, id domain.SessionID, o
 			prAuthor = pr.Author
 		}
 		o.Comments = prCommentObservations(withoutPRAuthorReplies(comments, prAuthor))
-
-		if o.CI == domain.CIFailing {
-			pr, ok, err := m.store.GetPR(ctx, o.URL)
-			switch {
-			case err != nil:
-				ciPolicyErr = fmt.Errorf("load CI injection policy for %s: %w", o.URL, err)
-			case !ok:
-				ciPolicyErr = fmt.Errorf("load CI injection policy for %s: PR not found", o.URL)
-			case pr.AutoInjectCI:
-				checks := failedPRChecks(o.Checks)
-				if len(checks) > 0 {
-					msg := formatCIFailureMessage(checks)
-					if ident != "your PR" {
-						msg = strings.Replace(msg, "your PR", ident, 1)
-					}
-					if o.URL != "" {
-						msg += "\nPR: " + domain.SanitizeControlChars(o.URL)
-					}
-					nudges = append(nudges, pendingNudge{key: "ci:" + o.URL, sig: ciFailureSignature(checks), msg: msg, maxAttempts: 0})
-				}
-			}
-		}
 
 		if hasUnresolvedComments(o.Comments) {
 			// One digest per PR, not one message per comment: every nudge carries
@@ -844,8 +861,8 @@ func (m *Manager) ApplyTrackerFacts(ctx context.Context, id domain.SessionID, o 
 // here avoids repeated dedup/store work for a pane that now contains a shell.
 //
 // ApplyPRObservation does NOT call this helper directly: it needs a narrower
-// carve-out so the merge-conflict nudge alone can bypass the needs-input
-// condition below (see its needsInput comment), so it inlines the
+// carve-out so the merge-conflict and CI-failure nudges can bypass the
+// needs-input condition below (see its needsInput comment), so it inlines the
 // terminated/exited half of this check and evaluates needs-input separately.
 // Every other nudge path in this package (ApplyReviewBatch, ApplyTrackerFacts)
 // still gates on the full condition here, unchanged.
@@ -1116,11 +1133,11 @@ func (m *Manager) sendOnce(ctx context.Context, id domain.SessionID, prURL, key,
 	// behavior.
 	nudge := m.guard.Nudge
 	if urgent {
-		// Merge-conflict nudges (the only urgent nudge today) must still reach
-		// a session idle at a needs-input prompt; NudgeUrgent keeps refusing
-		// while a live permission dialog is on screen — including the
-		// waiting_input prompts that harnesses without a blocked signal use to
-		// represent a masked permission decision (see the urgentNudgeGate
+		// Merge-conflict and CI-failure nudges (the only urgent nudges today)
+		// must still reach a session idle at a needs-input prompt; NudgeUrgent
+		// keeps refusing while a live permission dialog is on screen — including
+		// the waiting_input prompts that harnesses without a blocked signal use
+		// to represent a masked permission decision (see the urgentNudgeGate
 		// predicate). See ApplyPRObservation's needsInput carve-out.
 		nudge = func(ctx context.Context, id domain.SessionID, msg string) (sessionguard.Outcome, error) {
 			return m.guard.NudgeUrgent(ctx, id, msg, m.urgentNudgeWaitingInputSafe)

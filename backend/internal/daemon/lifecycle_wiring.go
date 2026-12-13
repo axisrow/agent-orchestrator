@@ -119,7 +119,8 @@ func startupSignalGatesInput(agents ports.AgentResolver) func(domain.AgentHarnes
 
 // urgentNudgeWaitingInputSafe resolves whether an adapter reports a permission
 // dialog AS blocked (ports.BlockedActivitySignaler) rather than as
-// waiting_input. Only then is an urgent merge-conflict nudge safe to paste at a
+// waiting_input. Only then is an urgent nudge (merge-conflict, or CI-failure
+// per #435) safe to paste at a
 // waiting_input prompt — a harness like codex, which maps permission-request to
 // waiting_input and opts out of the signal, must not receive that unsolicited
 // write while it could be sitting on a masked decision. Unknown and opted-out

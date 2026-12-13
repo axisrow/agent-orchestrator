@@ -3676,9 +3676,10 @@ func TestPRObservation_ReArmClearsConflictSurvivesTerminatedRestore(t *testing.T
 // test for #2173: a session parked awaiting the human (waiting_input) must
 // still receive a merge-conflict nudge, because the human sitting at that
 // prompt may be exactly who needs to act (rebase it themselves, or redirect
-// the agent) — unlike CI-failure/review-feedback nudges, which only the agent
-// can act on and which correctly wait for it to resume (see the sibling test
-// below). Two states are still refused: a session blocked on a live permission
+// the agent). The CI-failure nudge shares this urgent route for a different
+// reason (#435): only the agent can act on it, but a session whose turn ended
+// never resumes on its own, so the auto-fix toggle's loop would stall. Two
+// states are still refused: a session blocked on a live permission
 // dialog, and a waiting_input session on a harness that cannot prove that
 // prompt is a genuine idle composer rather than a masked permission decision
 // (codex maps permission-request to waiting_input) — the harness-aware gate the
@@ -3720,11 +3721,66 @@ func TestPRObservation_MergeConflictReachesNeedsInputSession(t *testing.T) {
 	}
 }
 
-// TestPRObservation_NeedsInputSessionStillWithholdsOtherNudges is the
-// regression guard: the needs-input gate must keep suppressing CI-failure and
-// review-feedback nudges exactly as before. Only the merge-conflict nudge
-// gets the carve-out in TestPRObservation_MergeConflictReachesNeedsInputSession.
-func TestPRObservation_NeedsInputSessionStillWithholdsOtherNudges(t *testing.T) {
+// TestPRObservation_CIFailureReachesIdlePromptSession is the regression test
+// for #435: a session whose turn ended (idle at the harness prompt =
+// waiting_input) must still receive the CI-failure injection when
+// auto_inject_ci is on. Nothing will resume such a session on its own, so
+// deferring the nudge "until the agent resumes" breaks the auto-fix loop the
+// toggle promises; the urgent route starts a new prompt turn instead. Two
+// states are still refused, exactly as for the merge-conflict nudge: a session
+// blocked on a live permission dialog, and a waiting_input session on a
+// harness that cannot prove that prompt is a genuine idle composer rather than
+// a masked permission decision (codex maps permission-request to
+// waiting_input) — the harness-aware gate the urgent route consults.
+func TestPRObservation_CIFailureReachesIdlePromptSession(t *testing.T) {
+	const safeHarness = domain.AgentHarness("claude-code")
+	const ambiguousHarness = domain.AgentHarness("codex")
+	urgentGate := func(h domain.AgentHarness) bool { return h == safeHarness }
+	cases := []struct {
+		name      string
+		state     domain.ActivityState
+		harness   domain.AgentHarness
+		wantNudge bool
+	}{
+		{"waiting_input on a blocked-signalling harness reaches the agent", domain.ActivityWaitingInput, safeHarness, true},
+		{"waiting_input on an ambiguous harness stays suppressed", domain.ActivityWaitingInput, ambiguousHarness, false},
+		{"blocked stays suppressed", domain.ActivityBlocked, safeHarness, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m, st, msg := newManager(WithUrgentNudgeGate(urgentGate))
+			rec := working("mer-1")
+			rec.Activity.State = tc.state
+			rec.Harness = tc.harness
+			st.sessions["mer-1"] = rec
+
+			o := ports.PRObservation{
+				Fetched: true,
+				URL:     "pr1",
+				CI:      domain.CIFailing,
+				Checks:  []ports.PRCheckObservation{{Name: "build", CommitHash: "c1", Status: domain.PRCheckFailed, LogTail: "boom"}},
+			}
+			if err := m.ApplyPRObservation(ctx, "mer-1", o); err != nil {
+				t.Fatal(err)
+			}
+			gotNudge := len(msg.msgs) == 1
+			if gotNudge != tc.wantNudge {
+				t.Fatalf("CI nudge sent = %v (msgs=%v), want %v", gotNudge, msg.msgs, tc.wantNudge)
+			}
+			if gotNudge && !strings.Contains(msg.msgs[0], "CI is failing") {
+				t.Fatalf("want CI-failure nudge, got %q", msg.msgs[0])
+			}
+		})
+	}
+}
+
+// TestPRObservation_NeedsInputSessionStillWithholdsReviewNudges is the
+// regression guard: the needs-input gate must keep suppressing review-feedback
+// nudges exactly as before. The CI-failure nudge now rides the urgent carve-out
+// (see TestPRObservation_CIFailureReachesIdlePromptSession), and the
+// merge-conflict nudge keeps its own in
+// TestPRObservation_MergeConflictReachesNeedsInputSession.
+func TestPRObservation_NeedsInputSessionStillWithholdsReviewNudges(t *testing.T) {
 	for _, state := range []domain.ActivityState{domain.ActivityWaitingInput, domain.ActivityBlocked} {
 		t.Run(string(state), func(t *testing.T) {
 			m, st, msg := newManager()
@@ -3736,15 +3792,13 @@ func TestPRObservation_NeedsInputSessionStillWithholdsOtherNudges(t *testing.T) 
 			o := ports.PRObservation{
 				Fetched: true,
 				URL:     "pr1",
-				CI:      domain.CIFailing,
-				Checks:  []ports.PRCheckObservation{{Name: "build", CommitHash: "c1", Status: domain.PRCheckFailed, LogTail: "boom"}},
 				Review:  domain.ReviewChangesRequest,
 			}
 			if err := m.ApplyPRObservation(ctx, "mer-1", o); err != nil {
 				t.Fatal(err)
 			}
 			if len(msg.msgs) != 0 {
-				t.Fatalf("needs-input session should not receive CI/review nudges, got %v", msg.msgs)
+				t.Fatalf("needs-input session should not receive review nudges, got %v", msg.msgs)
 			}
 		})
 	}

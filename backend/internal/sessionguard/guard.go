@@ -342,10 +342,12 @@ func (g *Guard) Nudge(ctx context.Context, id domain.SessionID, msg string) (Out
 
 // NudgeUrgent writes an AO-initiated message that must reach the agent even
 // while the session sits idle at a needs-input prompt (waiting_input) —
-// reserved for alerts where a human parked at that prompt may be exactly who
-// needs to act (e.g. a merge conflict needing a rebase or a redirected agent),
-// unlike a routine reaction nudge that can simply wait for the agent to resume
-// on its own. It still refuses while a TUI session has not yet signalled
+// used for alerts that must not wait for an agent resume that may never
+// happen: a merge conflict (the human parked at that prompt may be exactly
+// who needs to act) and a CI failure (#435: only the agent can fix it, but a
+// session whose turn ended never resumes on its own, so the auto-fix loop
+// the CI switch promises would stall). It still refuses while a TUI session
+// has not yet signalled
 // startup and while the session is blocked on a live permission decision (an
 // unsolicited paste+Enter there answers the dialog rather than merely being
 // read late).
