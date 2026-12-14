@@ -147,7 +147,7 @@ func TestCodexProxyRoundTrip(t *testing.T) {
 			t.Fatalf("save %q: %+v %v", value, got, err)
 		}
 		for _, invalid := range []string{"http://user:pass@p:80", "http://:80", "socks5://p:0", "https://p:65536", "ftp://p:21", "http://p:80/path", "http://p:80?x", "http://p:80#x", "http://p"} {
-			if _, err := svc.SetCodexProxyURL(ctx, invalid); err != ErrInvalidCodexProxyURL || store.value != value || svc.CodexProxyURL() != value {
+			if _, err := svc.SetCodexProxyURL(ctx, invalid); !errors.Is(err, ErrInvalidCodexProxyURL) || store.value != value || svc.CodexProxyURL() != value {
 				t.Fatalf("invalid input modified setting or leaked into error: %v", err)
 			}
 		}
