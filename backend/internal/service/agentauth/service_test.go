@@ -272,3 +272,29 @@ func TestLogoutRejectsUnknownUnsupportedAndMissingExecutable(t *testing.T) {
 		})
 	}
 }
+
+func TestStartCodexCarriesConfiguredProxyInLoginEnvironment(t *testing.T) {
+	t.Parallel()
+
+	const proxy = "socks5h://127.0.0.1:1080"
+	const bypass = "localhost,127.0.0.1,::1"
+	opener := &recordingTerminalOpener{}
+	resolver := managedExecutableResolver{agentID: "codex", path: "/managed/bin/codex"}
+	svc := NewWithAgentResolver(resolver, resolver, opener, "")
+	svc.selfExecutable = func() (string, error) { return "/Applications/AO.app/Contents/MacOS/ao", nil }
+	svc.CodexProxy = func() string { return proxy }
+
+	if _, err := svc.Start(context.Background(), "codex"); err != nil {
+		t.Fatalf("Start(codex): %v", err)
+	}
+	for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
+		if opener.input.Env[key] != proxy {
+			t.Errorf("%s = %q; want %q", key, opener.input.Env[key], proxy)
+		}
+	}
+	for _, key := range []string{"NO_PROXY", "no_proxy"} {
+		if opener.input.Env[key] != bypass {
+			t.Errorf("%s = %q; want %q", key, opener.input.Env[key], bypass)
+		}
+	}
+}

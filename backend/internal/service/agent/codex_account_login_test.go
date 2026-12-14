@@ -135,3 +135,45 @@ func TestAccountLoginDoesNotFallBackWhenSessionCodexCannotBeResolved(t *testing.
 		})
 	}
 }
+
+func TestAccountLoginTerminalCarriesConfiguredProxy(t *testing.T) {
+	const proxy = "socks5h://127.0.0.1:1080"
+	root := t.TempDir()
+	managedCodex := filepath.Join(root, "managed-codex")
+	if err := os.WriteFile(managedCodex, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewWithDeps(Deps{
+		Context: t.Context(), CodexProxy: func() string { return proxy },
+		CodexAccountRoot: filepath.Join(root, "accounts"),
+		CodexPendingRoot: filepath.Join(root, "pending"), CodexSwitchStagingRoot: filepath.Join(root, "staging"),
+		CodexGlobalHome: filepath.Join(root, "device"),
+	})
+	adapter := &readinessTestAgent{resolve: func(context.Context) (string, error) { return managedCodex, nil }}
+	svc.agents = []agentregistry.HarnessAgent{{Harness: domain.HarnessCodex, Agent: adapter}}
+	manager := svc.codexAccounts
+	manager.executable = func() (string, error) { return "/ao", nil }
+	terminal := &fakeCodexLoginTerminal{result: shellterm.ShellTerminal{HandleID: "account-login"}}
+	svc.SetCodexAccountLoginTerminalOpener(terminal)
+	started, err := manager.openLoginTerminal(t.Context(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := manager.cancelLogin(context.Background(), started.Operation.OperationID); err != nil {
+			t.Error(err)
+		}
+	})
+	opened := terminal.opened[0]
+	for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
+		if opened.Env[key] != proxy {
+			t.Errorf("%s = %q; want %q", key, opened.Env[key], proxy)
+		}
+	}
+	if opened.Env["NO_PROXY"] != "localhost,127.0.0.1,::1" {
+		t.Errorf("NO_PROXY = %q; want loopback bypass", opened.Env["NO_PROXY"])
+	}
+	if opened.Env["CODEX_HOME"] == "" || opened.Env["CODEX_HOME"] != opened.WorkingDir {
+		t.Fatalf("CODEX_HOME = %q; want the login working dir", opened.Env["CODEX_HOME"])
+	}
+}

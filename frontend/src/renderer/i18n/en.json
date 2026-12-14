@@ -3311,6 +3311,8 @@
 	"settings.harness.checkLogin": "Check login",
 	"settings.harness.checkConfiguration": "Check configuration",
 	"settings.scmProxy.title": "Network",
+	"settings.codexProxy.label": "Codex proxy",
+	"settings.codexProxy.description": "New Codex processes use this proxy instead of inherited proxy settings. Enter an HTTP, HTTPS, SOCKS5 or SOCKS5H URL with a port and no credentials. Clear to inherit the environment.",
 	"settings.scmProxy.label": "GitHub & GitLab proxy",
 	"settings.scmProxy.description": "Proxy URL (http/https/socks5/socks5h) for GitHub and GitLab requests — PR checks, merges, reviews. Applied without a restart and takes priority over proxy environment variables. Empty uses the standard environment.",
 	"settings.scmProxy.placeholder": "socks5h://127.0.0.1:10808",

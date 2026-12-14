@@ -60,6 +60,7 @@ var forkLocalMigrations = []string{
 	"review_run_current_head_lookup",
 	"orphan_workers_notification",
 	"app_settings_scm_proxy_url",
+	"app_settings_codex_proxy_url",
 	"delivery_ledger",
 	"delivery_events",
 	"review_run_github_review_state",

@@ -171,6 +171,7 @@ type AppSetting struct {
 	CloudOffering      bool
 	HarnessDefaults    string
 	VersionRefresh     bool
+	CodexProxyURL      string
 	ProcessInventory   int64
 	ScmProxyURL        string
 }

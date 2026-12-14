@@ -228,3 +228,25 @@ func hasLine(content, line string) bool {
 	}
 	return false
 }
+
+func TestCodexProxyInFreshAgentRegistry(t *testing.T) {
+	value := "socks5h://localhost:1080"
+	for _, item := range HarnessedWithCodexProxy(func() string { return value }) {
+		if item.Harness != domain.HarnessCodex {
+			continue
+		}
+		agent := item.Agent.(interface {
+			AugmentRuntimeEnv(map[string]string, string)
+		})
+		for _, raw := range []string{value, ""} {
+			value = raw
+			child := map[string]string{"NO_PROXY": "*"}
+			agent.AugmentRuntimeEnv(child, t.TempDir())
+			if child["HTTPS_PROXY"] != raw {
+				t.Fatal("wrong Codex preference")
+			}
+		}
+		return
+	}
+	t.Fatal("missing Codex adapter")
+}

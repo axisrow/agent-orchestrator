@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/chatdriver/codexappserver/codexproto"
+	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	aoprocess "github.com/aoagents/agent-orchestrator/backend/internal/process"
@@ -33,6 +34,7 @@ type accountSpawnFunc func(ctx context.Context, bin, workdir string, env []strin
 // AccountFactory reuses the app-server transport for account-scoped reads
 // without creating a conversation.
 type AccountFactory struct {
+	Proxy   agentlaunch.CodexProxy
 	resolve func(context.Context) (string, error)
 	log     *slog.Logger
 	spawn   accountSpawnFunc
@@ -89,7 +91,7 @@ func (f *AccountFactory) Open(ctx context.Context, account ports.CodexAccountCon
 	if account.Managed {
 		args = []string{"-c", `cli_auth_credentials_store="file"`, "app-server"}
 	}
-	proc, err := f.spawn(ctx, bin, account.Home, envSlice(map[string]string{"CODEX_HOME": account.Home}), args)
+	proc, err := f.spawn(ctx, bin, account.Home, codexHostEnv(map[string]string{"CODEX_HOME": account.Home}, f.Proxy), args)
 	if err != nil {
 		return nil, fmt.Errorf("launch Codex account client: %w", err)
 	}
@@ -115,7 +117,7 @@ func (f *AccountFactory) Capabilities(ctx context.Context) domain.CodexAccountCa
 		return unknownCodexCapabilities("Codex capability detection is unavailable.")
 	}
 	versionCtx, cancel := context.WithTimeout(probeCtx, 5*time.Second)
-	version, versionErr := installedCodexVersion(versionCtx, bin)
+	version, versionErr := installedCodexVersion(versionCtx, bin, f.Proxy)
 	cancel()
 	key := bin + "\x00" + strings.TrimSpace(version)
 	cacheable := versionErr == nil
@@ -164,17 +166,18 @@ func (f *AccountFactory) detectCapabilities(ctx context.Context, bin string) dom
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
 	cmd := aoprocess.CommandContext(probeCtx, bin, "app-server", "generate-json-schema", "--experimental", "--out", dir)
+	cmd.Env = codexProcessEnv(probeCtx, bin, nil, f.Proxy)
 	if err := cmd.Run(); err != nil {
 		return unknownCodexCapabilities("Codex capability detection did not complete.")
 	}
 	capabilities := inspectCodexSchemaDirectory(dir)
-	capabilities.NativeLogin = probeCodexCLISurface(probeCtx, bin, []string{"login", "--help"}, "Native Codex login is available.")
+	capabilities.NativeLogin = f.probeCodexCLISurface(probeCtx, bin, []string{"login", "--help"}, "Native Codex login is available.")
 	return capabilities
 }
 
-func probeCodexCLISurface(ctx context.Context, bin string, args []string, supportedReason string) domain.CodexCapabilityObservation {
+func (f *AccountFactory) probeCodexCLISurface(ctx context.Context, bin string, args []string, supportedReason string) domain.CodexCapabilityObservation {
 	cmd := aoprocess.CommandContext(ctx, bin, args...)
-	cmd.Env = codexProcessEnv(ctx, bin, nil)
+	cmd.Env = codexProcessEnv(ctx, bin, nil, f.Proxy)
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
 	if err := cmd.Run(); err != nil {

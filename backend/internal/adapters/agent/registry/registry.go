@@ -13,6 +13,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/omp"
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/opencodev2"
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/pi"
+	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
@@ -57,10 +58,16 @@ type HarnessAgent struct {
 // Harnessed returns every shipped adapter that drives an agent, paired with its
 // harness, in Constructors() order. An adapter that does not implement
 // ports.Agent is skipped.
-func Harnessed() []HarnessAgent {
+func Harnessed() []HarnessAgent { return HarnessedWithCodexProxy(nil) }
+
+// HarnessedWithCodexProxy also configures adapters recreated after discovery.
+func HarnessedWithCodexProxy(proxy agentlaunch.CodexProxy) []HarnessAgent {
 	cons := Constructors()
 	out := make([]HarnessAgent, 0, len(cons))
 	for _, a := range cons {
+		if p, ok := a.(*codex.Plugin); ok {
+			p.Proxy = proxy
+		}
 		agent, ok := a.(ports.Agent)
 		if !ok {
 			continue

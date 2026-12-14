@@ -1193,6 +1193,58 @@ func TestAuthStatusFindsNodeForNPMLauncherOutsidePATH(t *testing.T) {
 	}
 }
 
+func TestAuthStatusCarriesConfiguredProxyOverInheritedEnvironment(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a shell script as the codex binary")
+	}
+	// The probe reads Codex state from CODEX_HOME; never the developer's profile.
+	t.Setenv("CODEX_HOME", t.TempDir())
+	dump := filepath.Join(t.TempDir(), "proxy-env")
+	binary := filepath.Join(t.TempDir(), "codex")
+	script := `#!/bin/sh
+printf 'HTTP_PROXY=%s\nHTTPS_PROXY=%s\nALL_PROXY=%s\nhttp_proxy=%s\nhttps_proxy=%s\nall_proxy=%s\nNO_PROXY=%s\nno_proxy=%s\n' \
+	"$HTTP_PROXY" "$HTTPS_PROXY" "$ALL_PROXY" "$http_proxy" "$https_proxy" "$all_proxy" "$NO_PROXY" "$no_proxy" \
+	> "$CODEX_PROXY_TEST_DUMP"
+echo 'Logged in using ChatGPT'
+`
+	if err := os.WriteFile(binary, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CODEX_PROXY_TEST_DUMP", dump)
+	t.Setenv("HTTPS_PROXY", "http://inherited.test:3128")
+	proxy := "socks5h://127.0.0.1:1080"
+	status, err := (&Plugin{resolvedBinary: binary, Proxy: func() string { return proxy }}).AuthStatus(context.Background())
+	if err != nil || status != ports.AgentAuthStatusAuthorized {
+		t.Fatalf("AuthStatus = %q, %v; want authorized", status, err)
+	}
+	out, err := os.ReadFile(dump)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
+		if line := key + "=" + proxy; !strings.Contains(string(out), line+"\n") {
+			t.Errorf("%s = %q; want %q", key, envLine(string(out), key), proxy)
+		}
+	}
+	for _, key := range []string{"NO_PROXY", "no_proxy"} {
+		if line := key + "=localhost,127.0.0.1,::1"; !strings.Contains(string(out), line+"\n") {
+			t.Errorf("%s = %q; want loopback bypass", key, envLine(string(out), key))
+		}
+	}
+	if strings.Contains(string(out), "inherited.test") {
+		t.Error("inherited proxy survived the configured override")
+	}
+}
+
+func envLine(env, key string) string {
+	for _, line := range strings.Split(env, "\n") {
+		if strings.HasPrefix(line, key+"=") {
+			return strings.TrimPrefix(line, key+"=")
+		}
+	}
+	return ""
+}
+
 func TestAuthStatusUsesCustomModelProviderKey(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses a shell script as the codex binary")

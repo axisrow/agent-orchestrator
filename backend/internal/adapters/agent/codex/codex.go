@@ -35,6 +35,7 @@ import (
 // Plugin is the Codex agent adapter. It is safe for concurrent use; the binary
 // path is resolved once and cached under binaryMu.
 type Plugin struct {
+	Proxy agentlaunch.CodexProxy
 	agentbase.Base
 	binaryMu       sync.Mutex
 	resolvedBinary string
@@ -43,6 +44,11 @@ type Plugin struct {
 // New returns a ready-to-register Codex adapter.
 func New() *Plugin {
 	return &Plugin{}
+}
+
+// AugmentRuntimeEnv covers new, restored and switched terminal sessions.
+func (p *Plugin) AugmentRuntimeEnv(env map[string]string, _ string) {
+	p.Proxy.Apply(env)
 }
 
 // EmitsSubmitActivity signals Codex fires a user-prompt-submit hook under AO's
@@ -324,6 +330,12 @@ func (p *Plugin) AuthStatus(ctx context.Context) (ports.AgentAuthStatus, error) 
 	started := time.Now()
 	cmd := aoprocess.CommandContext(probeCtx, binary, "login", "status")
 	cmd.Env = agentlaunch.ProcessEnvForLaunchBinary(probeCtx, binary)
+	overlay := make(map[string]string)
+	p.Proxy.Apply(overlay)
+	for k, v := range overlay {
+		// os/exec uses the last occurrence of an environment key.
+		cmd.Env = append(cmd.Env, k+"="+v)
+	}
 	out, err := cmd.CombinedOutput()
 	status, recognized := codexAuthStatusFromOutput(out)
 	if !recognized {

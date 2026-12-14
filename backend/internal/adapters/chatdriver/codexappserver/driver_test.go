@@ -954,7 +954,7 @@ func TestInstalledCodexVersionAugmentsNodePATHForNPMLauncher(t *testing.T) {
 		t.Fatalf("unaugmented npm launcher = %q, %v; want exit 127", directOutput, directErr)
 	}
 
-	got, err := installedCodexVersion(context.Background(), launcher)
+	got, err := installedCodexVersion(context.Background(), launcher, nil)
 	if err != nil {
 		t.Fatalf("installedCodexVersion: %v", err)
 	}
@@ -964,7 +964,7 @@ func TestInstalledCodexVersionAugmentsNodePATHForNPMLauncher(t *testing.T) {
 
 	d, _ := newTestDriver(t)
 	d.plugin = fakePlugin{bin: launcher, authStatus: ports.AgentAuthStatusAuthorized}
-	d.versionProbe = installedCodexVersion
+	d.versionProbe = nil // use the production probe
 	if _, err := d.Probe(context.Background()); err != nil {
 		t.Fatalf("Probe with augmented npm launcher: %v", err)
 	}
@@ -981,7 +981,7 @@ func TestCodexProcessEnvPreservesDaemonPATH(t *testing.T) {
 		launcher := filepath.Join(t.TempDir(), "codex")
 		env := codexProcessEnv(context.Background(), launcher, map[string]string{
 			"PATH": dir + string(os.PathListSeparator) + os.Getenv("PATH"),
-		})
+		}, nil)
 		if got := strings.Split(envValue(env, "PATH"), string(os.PathListSeparator))[0]; got != dir {
 			t.Fatalf("first PATH directory = %q, want daemon directory %q", got, dir)
 		}
@@ -1773,5 +1773,32 @@ func TestStartAndResumePassAOToolServersInThreadConfig(t *testing.T) {
 				t.Fatalf("config = %s\nwant     %s", params.Config, want)
 			}
 		})
+	}
+}
+
+func TestCodexProxyPersistentLaunchAndPrepare(t *testing.T) {
+	d, _ := newTestDriver(t)
+	d.persistent = true
+	const proxy = "socks5h://localhost:1080"
+	d.Proxy = func() string { return proxy }
+	ctx := context.Background()
+	source := map[string]string{"HTTPS_PROXY": "http://old.test:80", "no_proxy": "*"}
+	called := false
+	d.connectHost = func(ctx context.Context, cfg persistenthost.Config) (*persistenthost.Transport, error) {
+		called = true
+		child, err := cfg.Prepare(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, env := range [][]string{cfg.Env, child.Env} {
+			if envValue(env, "HTTPS_PROXY") != proxy || envValue(env, "all_proxy") != proxy || envValue(env, "no_proxy") == "*" {
+				t.Error("wrong proxy environment")
+			}
+		}
+		return nil, persistenthost.ErrNotRunning
+	}
+	_, _, _ = d.connectSession(ctx, "proxy-test", t.TempDir(), t.TempDir(), source, func(context.Context) (map[string]string, error) { return source, nil }, "", false)
+	if !called || source["no_proxy"] != "*" || source["HTTPS_PROXY"] != "http://old.test:80" {
+		t.Fatal("launch skipped or original environment changed")
 	}
 }

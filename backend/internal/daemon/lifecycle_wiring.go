@@ -406,6 +406,10 @@ func startSession(ctx context.Context, cfg config.Config, runtime runtimeselect.
 		}
 	}
 	reviewerChat, _ := chat.(reviewcore.ReviewerChatController)
+	var codexProxy func() string
+	if settings, ok := defaults.(interface{ CodexProxyURL() string }); ok {
+		codexProxy = settings.CodexProxyURL
+	}
 	reviewEngine := reviewcore.New(reviewcore.Deps{
 		// The manager's installer gate is bound after the installer is built.
 		HarnessUse: mgr,
@@ -414,6 +418,7 @@ func startSession(ctx context.Context, cfg config.Config, runtime runtimeselect.
 		PRs:        store,
 		Projects:   store,
 		Launcher: reviewcore.NewLauncher(reviewers, runtime, cfg.DataDir,
+			reviewcore.WithCodexProxy(codexProxy),
 			reviewcore.WithRunFilePath(cfg.RunFilePath),
 			reviewcore.WithAgentAuth(reviewerAgentAuth{readiness: agentReadiness}),
 			reviewcore.WithReviewerChat(reviewerChat)),

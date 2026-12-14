@@ -16,6 +16,9 @@ UPDATE app_settings SET version_refresh = ?, updated_at = ? WHERE id = 1;
 -- name: SetScmProxyURL :exec
 UPDATE app_settings SET scm_proxy_url = ?, updated_at = ? WHERE id = 1;
 
+-- name: SetCodexProxyURL :exec
+UPDATE app_settings SET codex_proxy_url = ?, updated_at = ? WHERE id = 1;
+
 -- name: SetHarnessDefault :exec
 UPDATE app_settings
 SET harness_defaults = json_set(harness_defaults, sqlc.arg(harness_path), json(sqlc.arg(config))),

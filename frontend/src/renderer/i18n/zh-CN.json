@@ -3310,6 +3310,8 @@
 	"notify.orphanReapFailed": "无法终止孤儿进程",
 	"settings.project.cloudCleanupCoderOnly": "清理只会在使用 Coder 的项目中运行。其他云端工作区会直接删除，不运行清理。",
 	"settings.scmProxy.title": "网络",
+	"settings.codexProxy.label": "Codex 代理",
+	"settings.codexProxy.description": "仅适用于新启动的 Codex 进程。请填写包含端口且不含凭据的 HTTP、HTTPS、SOCKS5 或 SOCKS5H 地址。留空时继承环境设置。",
 	"settings.scmProxy.label": "GitHub/GitLab 代理",
 	"settings.scmProxy.description": "GitHub 和 GitLab 请求（PR 检查、合并、评审）使用的代理地址（http/https/socks5/socks5h）。保存后立即生效，优先于代理环境变量。留空则使用标准环境变量。",
 	"settings.scmProxy.placeholder": "socks5h://127.0.0.1:10808",
