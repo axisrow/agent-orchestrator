@@ -4,6 +4,7 @@ import { agentAccountProviderFor, followsSavedAccount } from "../../../hooks/use
 import { advisoryInUse, isWaitingForIdleJob, versionLabel, type HarnessInUse, type InstallJob } from "../../../hooks/useHarnessUpdates";
 import { IdleUpdateStatus } from "./HarnessSessionsDialog";
 import type { TerminalSessionState } from "../../../hooks/useTerminalSession";
+import { stripAnsi } from "../../../lib/ansi";
 import { aoBridge } from "../../../lib/bridge";
 import { cn } from "../../../lib/utils";
 import { useUiStore } from "../../../stores/ui-store";
@@ -45,6 +46,8 @@ export function HarnessAccountTab({ details, hostId, authWorkflowActive, copied,
 }) {
 	const { t } = useTranslation();
 	const { plan, job, isInstalled, authPlan, rowAuthWorkflow, authBusy, installMethod, availableMethods, failed } = details;
+	// Plain-text projection of the captured output; Copy diagnostics keeps the raw capture.
+	const diagnosticOutput = job?.output ? stripAnsi(job.output).trim() : "";
 	// Sessions that must end first turn Update into a way to find them.
 	const blockedBy = advisoryInUse(details.advisory);
 	const updateBlocked = Boolean(blockedBy);
@@ -153,7 +156,7 @@ export function HarnessAccountTab({ details, hostId, authWorkflowActive, copied,
 					{job?.method ? <p><span className="font-medium text-settings-label">{t("settings.harness.method")}:</span> {job.method}</p> : null}
 					{job?.expectedDestination ? <p className="break-all"><span className="font-medium text-settings-label">{t("settings.harness.expectedDestination")}:</span> {job.expectedDestination}</p> : null}
 					{job?.error ? <p className="mt-2 whitespace-pre-wrap text-error">{job.error}</p> : null}
-					{job?.output ? <pre className="settings-thin-scrollbar mt-2 max-h-40 overflow-auto overscroll-contain whitespace-pre-wrap break-words font-mono">{job.output}</pre> : null}
+					{diagnosticOutput ? <pre className="settings-thin-scrollbar mt-2 max-h-40 overflow-auto overscroll-contain whitespace-pre-wrap break-words font-mono">{diagnosticOutput}</pre> : null}
 				</>}
 				<Button type="button" data-harness-copy-diagnostics="" className="mt-2" size="sm" variant="outline" onClick={() => onCopyDiagnostics(job)}><Copy aria-hidden="true" />{t("settings.harness.copyDiagnostics")}</Button>
 			</div> : null}

@@ -6,6 +6,7 @@ import { useTranslation } from "react-i18next";
 import type { components } from "../../api/schema";
 import type { MessageKey } from "../i18n";
 import { apiClient, apiErrorMessage } from "../lib/api-client";
+import { stripAnsi } from "../lib/ansi";
 import { aoBridge } from "../lib/bridge";
 import { cn } from "../lib/utils";
 import { requirementDetailText, requirementDisplayLabel, type SystemRequirement } from "./SystemRequirementsChecklist";
@@ -359,7 +360,7 @@ function IssueSection({
 	);
 }
 
-function InstallAction({
+export function InstallAction({
 	primaryLabel,
 	disabled,
 	job,
@@ -420,9 +421,9 @@ function InstallAction({
 			{failed ? (
 				<>
 					{job?.error ? <p className="text-caption text-error">{job.error}</p> : null}
-					{job?.output ? (
+					{job?.output && stripAnsi(job.output).trim() ? (
 						<pre className="max-h-daemon-failure-details-max overflow-auto rounded-md border border-[var(--color-border-settings-dialog)] bg-[var(--color-bg-settings-input)] px-2 py-1.5 font-mono text-caption leading-relaxed text-settings-muted">
-							{job.output}
+							{stripAnsi(job.output).trim()}
 						</pre>
 					) : null}
 				</>
