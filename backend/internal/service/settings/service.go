@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
@@ -30,6 +31,7 @@ type Store interface {
 	SetHarnessDefault(ctx context.Context, agent domain.AgentHarness, value domain.HarnessDefault, now time.Time) error
 	SetVersionRefresh(ctx context.Context, enabled bool, now time.Time) error
 	SetScmProxyURL(ctx context.Context, url string, now time.Time) error
+	SetCodexProxyURL(ctx context.Context, url string, now time.Time) error
 }
 
 // Snapshot is the current preference set.
@@ -45,8 +47,9 @@ type Snapshot struct {
 	// ScmProxyURL is the user's explicit outbound proxy for the daemon's SCM
 	// clients (Settings, General). Empty keeps the standard environment
 	// behavior; a set value wins over the environment.
-	ScmProxyURL string
-	UpdatedAt   time.Time
+	ScmProxyURL   string
+	CodexProxyURL string
+	UpdatedAt     time.Time
 }
 
 // Offering reports which AO offerings this daemon exposes to clients. It is
@@ -107,7 +110,9 @@ type Service struct {
 	versionRefresh atomic.Int32
 	// scmProxyURL caches the durable proxy URL: nil unread, otherwise the
 	// (possibly empty) stored value. Consulted per dial by the SCM transport.
-	scmProxyURL atomic.Pointer[string]
+	scmProxyURL   atomic.Pointer[string]
+	codexProxyMu  sync.Mutex
+	codexProxyURL atomic.Pointer[string]
 }
 
 // New builds the service.
@@ -130,6 +135,8 @@ func (s *Service) Get(ctx context.Context) (Snapshot, error) {
 	if err == nil {
 		s.cacheVersionRefresh(snapshot.VersionRefresh)
 		s.cacheScmProxyURL(snapshot.ScmProxyURL)
+		// A late read must never overwrite a newer PATCH.
+		s.codexProxyURL.CompareAndSwap(nil, &snapshot.CodexProxyURL)
 	}
 	return snapshot, err
 }
@@ -209,6 +216,39 @@ func (s *Service) SetScmProxyURL(ctx context.Context, raw string) (Snapshot, err
 		return Snapshot{}, err
 	}
 	s.cacheScmProxyURL(proxy)
+	return s.Get(ctx)
+}
+
+// ErrInvalidCodexProxyURL deliberately omits the potentially sensitive input.
+var ErrInvalidCodexProxyURL = errors.New("expected a Codex proxy URL with an http, https, socks5 or socks5h host and port, without credentials")
+
+// CodexProxyURL is initialized by Get at daemon startup and read at launch.
+func (s *Service) CodexProxyURL() string {
+	if value := s.codexProxyURL.Load(); value != nil {
+		return *value
+	}
+	return ""
+}
+
+// SetCodexProxyURL only affects future Codex processes.
+func (s *Service) SetCodexProxyURL(ctx context.Context, raw string) (Snapshot, error) {
+	value := strings.TrimSpace(raw)
+	if value != "" {
+		u, err := url.Parse(value)
+		if err != nil || !slices.Contains(scmProxySchemes, u.Scheme) ||
+			u.Hostname() == "" || !validPort(u.Port()) || u.User != nil ||
+			(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery ||
+			strings.Contains(value, "#") || strings.ContainsAny(u.Host, "%\\") {
+			return Snapshot{}, ErrInvalidCodexProxyURL
+		}
+		value = u.Scheme + "://" + u.Host
+	}
+	s.codexProxyMu.Lock()
+	defer s.codexProxyMu.Unlock()
+	if err := s.store.SetCodexProxyURL(ctx, value, s.now()); err != nil {
+		return Snapshot{}, err
+	}
+	s.codexProxyURL.Store(&value)
 	return s.Get(ctx)
 }
 

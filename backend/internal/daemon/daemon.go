@@ -237,6 +237,39 @@ func Run() error {
 	defer stopSignals()
 	defer stop()
 
+	var agentSvc *agentsvc.Service
+	chatDrivers := chatdriverregistry.Build(log, func() {
+		if agentSvc == nil {
+			return
+		}
+		agentSvc.InvalidateAgentAuthentication(string(domain.HarnessClaudeCode))
+		agentSvc.RecheckAgent(string(domain.HarnessClaudeCode))
+	})
+
+	// Daemon-owned preferences. The store's type is field-compatible with the
+	// service's, adapted here so neither package imports the other. Offering
+	// gates ride along: they are boot-time config, not stored preferences.
+	settingsSvc := settingssvc.New(
+		settingsStore{store: store},
+		chatDrivers,
+		settingssvc.OfferingFromConfig(cfg),
+		func() time.Time { return time.Now().UTC() },
+	)
+	// Load the Codex override before any adapter can spawn or probe a process.
+	if _, err := settingsSvc.Get(ctx); err != nil {
+		return fmt.Errorf("load launcher settings: %w", err)
+	}
+	codexProxy := settingsSvc.CodexProxyURL
+	chatDriver, err := chatDrivers.Driver(domain.HarnessCodex)
+	if err != nil {
+		return fmt.Errorf("wire Codex chat: %w", err)
+	}
+	codexChat, ok := chatDriver.(*codexappserver.Driver)
+	if !ok {
+		return fmt.Errorf("unexpected Codex chat adapter %T", chatDriver)
+	}
+	codexChat.Proxy = codexProxy
+
 	cdcPipe, err := startCDC(ctx, store, log)
 	if err != nil {
 		return err
@@ -289,30 +322,21 @@ func Run() error {
 		return fmt.Errorf("wire agent resolver: %w", err)
 	}
 
+	worker, _ := agents.Agent(domain.HarnessCodex)
+	codexWorker, ok := worker.(*codexagent.Plugin)
+	if !ok {
+		stop()
+		_ = cdcPipe.Stop()
+		return fmt.Errorf("unexpected Codex terminal adapter %T", worker)
+	}
+	codexWorker.Proxy = codexProxy
+
 	lcStack := startLifecycle(ctx, cfg.DataDir, store, runtimeAdapter, lifecycleMessenger, notificationWriter, telemetrySink, agents, log)
 
 	// Wire the controller-facing session service over the same store + LCM, the
 	// selected runtime, routed git/scratch workspaces, the per-session agent
 	// resolver (AO_AGENT validated here for compatibility), and the agent
 	// messenger, then mount it on the API.
-	var agentSvc *agentsvc.Service
-	chatDrivers := chatdriverregistry.Build(log, func() {
-		if agentSvc == nil {
-			return
-		}
-		agentSvc.InvalidateAgentAuthentication(string(domain.HarnessClaudeCode))
-		agentSvc.RecheckAgent(string(domain.HarnessClaudeCode))
-	})
-
-	// Daemon-owned preferences. The store's type is field-compatible with the
-	// service's, adapted here so neither package imports the other. Offering
-	// gates ride along: they are boot-time config, not stored preferences.
-	settingsSvc := settingssvc.New(
-		settingsStore{store: store},
-		chatDrivers,
-		settingssvc.OfferingFromConfig(cfg),
-		func() time.Time { return time.Now().UTC() },
-	)
 	// One shared outbound client for every SCM provider (observer, PR actions,
 	// session claim): the proxy decision reads the user's persisted setting on
 	// each dial, so changing it in Settings applies without a daemon restart.
@@ -432,6 +456,7 @@ func Run() error {
 
 	codexModelPlugin := codexagent.New()
 	codexModelDriver := codexappserver.New(codexModelPlugin, log)
+	codexModelDriver.Proxy = codexProxy
 	modelDiscoverer := modelcatalog.Discoverer{
 		CodexModels: func(listCtx context.Context, request ports.AgentModelDiscoveryRequest) ([]ports.ChatModel, error) {
 			return codexModelDriver.DiscoverModels(listCtx, request.WorkingDir, request.Env)
@@ -466,8 +491,13 @@ func Run() error {
 		return fmt.Errorf("resolve device-global Codex home: %w", err)
 	}
 	codexOperationGate := codexops.NewGate()
+	accountFactory := codexappserver.NewAccountFactoryWithResolver(func(resolveCtx context.Context) (string, error) {
+		return codexagent.New().ResolveBinary(resolveCtx)
+	}, log)
+	accountFactory.Proxy = codexProxy
 	agentDeps := agentsvc.Deps{
-		Cache: store, Discoverer: modelDiscoverer, Projects: store, Sessions: store, Context: ctx, Logger: log,
+		CodexProxy: codexProxy,
+		Cache:      store, Discoverer: modelDiscoverer, Projects: store, Sessions: store, Context: ctx, Logger: log,
 		ProviderEntries:        providerEntryLookup(store),
 		ModelDiscoveryDir:      filepath.Join(cfg.DataDir, "model-discovery"),
 		CodexAccountRoot:       filepath.Join(cfg.StateDir, "harnesses", "codex", "accounts"),
@@ -475,10 +505,8 @@ func Run() error {
 		CodexSwitchStagingRoot: filepath.Join(cfg.StateDir, "harnesses", "codex", "switch-staging"),
 		CodexGlobalHome:        codexHome,
 		CodexAccountSwitches:   store,
-		CodexAccounts: codexappserver.NewAccountFactoryWithResolver(func(resolveCtx context.Context) (string, error) {
-			return codexagent.New().ResolveBinary(resolveCtx)
-		}, log),
-		CodexOperationGate: codexOperationGate,
+		CodexAccounts:          accountFactory,
+		CodexOperationGate:     codexOperationGate,
 	}
 	agentSvc = agentsvc.NewWithDeps(agentDeps)
 
@@ -527,7 +555,7 @@ func Run() error {
 		},
 	})
 	sessMgr = wiredSessMgr
-	agentAccountSvc := newAgentAccounts(cfg, store, codexHome, agentDeps.CodexAccounts, log)
+	agentAccountSvc := newAgentAccounts(cfg, store, codexHome, agentDeps.CodexAccounts, codexProxy, log)
 	if wired, ok := sessMgr.(interface {
 		SetAgentAccounts(ports.AgentAccountLaunchEnv)
 	}); ok {
@@ -746,6 +774,7 @@ func Run() error {
 	shellTermSvc := startShellTerminals(ctx, cfg, runtimeAdapter, store, projectSvc, sessionSvc, log)
 	systemChecks.SetGitHubAuthTerminalOpener(shellTermSvc)
 	agentAuthSvc := agentauth.NewWithAgentResolver(hostCommands, agentSvc, shellTermSvc, cfg.DataDir)
+	agentAuthSvc.CodexProxy = codexProxy
 	agentSvc.SetCodexAccountLoginTerminalOpener(shellTermSvc)
 	agentAccountSvc.SetTerminals(shellTermSvc)
 	// Late-bound so Kill/Cleanup close a session's scoped shells before its
@@ -1548,7 +1577,7 @@ func stabilizeWorkingDirectory(dataDir string) error {
 // newAgentAccounts builds the Claude Code and Codex account catalog. Each
 // account is a config folder under the state dir; "This computer" is the CLI's
 // own folder, which AO never changes the login of.
-func newAgentAccounts(cfg config.Config, store *sqlite.Store, codexHome string, codexAccounts ports.CodexAccountClientFactory, log *slog.Logger) *agentaccounts.Service {
+func newAgentAccounts(cfg config.Config, store *sqlite.Store, codexHome string, codexAccounts ports.CodexAccountClientFactory, codexProxy agentlaunch.CodexProxy, log *slog.Logger) *agentaccounts.Service {
 	claudeHome, claudeConfig := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")), ""
 	if claudeHome != "" {
 		claudeConfig = filepath.Join(claudeHome, ".claude.json")
@@ -1557,7 +1586,7 @@ func newAgentAccounts(cfg config.Config, store *sqlite.Store, codexHome string, 
 	}
 	providers := []ports.AgentAccountProviderCLI{
 		&agentaccount.Claude{Binary: claudecodeagent.New().ResolveBinary, DeviceHome: claudeHome, DeviceConfig: claudeConfig},
-		&agentaccount.Codex{Binary: codexagent.New().ResolveBinary, Accounts: codexAccounts, DeviceHome: codexHome},
+		&agentaccount.Codex{Proxy: codexProxy, Binary: codexagent.New().ResolveBinary, Accounts: codexAccounts, DeviceHome: codexHome},
 	}
 	return agentaccounts.New(store, providers, filepath.Join(cfg.StateDir, "agent-accounts"), nil, log)
 }

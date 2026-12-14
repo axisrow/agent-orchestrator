@@ -17,7 +17,7 @@ import { SettingsSection } from "./SettingsSection";
 import { ThemePaletteSwatch } from "./ThemePaletteSwatch";
 import { Switch } from "../ui/switch";
 import { cn } from "../../lib/utils";
-import { useSettings, useUpdateCloudOffering, useUpdateScmProxyURL, useUpdateSessionInterface, useUpdateVersionRefresh } from "../../hooks/useSettings";
+import { useSettings, useUpdateCloudOffering, useUpdateProxyURL, useUpdateSessionInterface, useUpdateVersionRefresh } from "../../hooks/useSettings";
 import type { SessionMode } from "../../types/workspace";
 import type { TerminalShellKind } from "../../../shared/ui-locale";
 import { isMacPlatform, isWindowsPlatform } from "../../lib/platform";
@@ -146,38 +146,35 @@ function TerminalShellRows() {
 
 const COLOR_THEME_OPTIONS = THEMES.map(({ id, label }) => ({ value: id, label })) satisfies SettingsOption<ThemeStyle>[];
 
-/**
-/**
- * Explicit outbound proxy for GitHub/GitLab requests: the observer, PR merges,
- * claims, and review publishing all dial through it. Desktop apps launched from
- * Dock/Finder never inherit shell proxy variables, so this persisted setting —
- * not the launch environment — is the reliable way to route provider traffic.
- * Applied per dial: no restart needed.
- */
-export function ScmProxyRow() {
+export function ProxyRow({ target }: { target: "scm" | "codex" }) {
 	const { t } = useTranslation();
 	const { settings } = useSettings();
-	const { update, error } = useUpdateScmProxyURL();
-	const stored = settings?.scmProxyUrl ?? "";
-	const activeLayer = settings?.scmProxyActiveLayer;
+	const { update, error } = useUpdateProxyURL(target);
+	const codex = target === "codex";
+	const stored = (codex ? settings?.codexProxyUrl : settings?.scmProxyUrl) ?? "";
+	const activeLayer = codex ? undefined : settings?.scmProxyActiveLayer;
 	const [value, setValue] = useState(stored);
 
 	useEffect(() => {
 		setValue(stored);
 	}, [stored]);
 
+	if (codex && settings?.codexProxyUrl === undefined) return null;
+
 	return (
 		<div className="flex w-full flex-col">
 			<SettingsInputRow
-				id="scm-proxy-url"
-				label={t("settings.scmProxy.label")}
+				id={codex ? "codex-proxy-url" : "scm-proxy-url"}
+				label={codex ? t("settings.codexProxy.label") : t("settings.scmProxy.label")}
 				value={value}
 				onChange={setValue}
 				onCommit={(next) => update(next.trim())}
 				onCancel={() => setValue(stored)}
 				placeholder={t("settings.scmProxy.placeholder")}
 			/>
-			<p className="px-3 pb-2 text-caption leading-4 text-muted-foreground">{t("settings.scmProxy.description")}</p>
+			<p className="px-3 pb-2 text-caption leading-4 text-muted-foreground">
+				{codex ? t("settings.codexProxy.description") : t("settings.scmProxy.description")}
+			</p>
 			{activeLayer ? (
 				<p className="px-3 pb-2 text-caption leading-4 text-muted-foreground">
 					{t(activeLayerKeys[activeLayer], { url: stored })}
@@ -333,7 +330,8 @@ export function GeneralSettingsSection({
 
 			{/* Network */}
 			<SettingsSection title={t("settings.scmProxy.title")} grouped>
-				<ScmProxyRow />
+				<ProxyRow target="scm" />
+				<ProxyRow target="codex" />
 			</SettingsSection>
 
 			<DefaultCloudSandboxSection />

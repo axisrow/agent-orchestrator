@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
@@ -45,6 +46,7 @@ var codexCredentialEnv = []string{"OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCE
 // Codex runs the `codex` CLI under an account home (CODEX_HOME). Identity,
 // limits and resets come from Codex's own app-server account methods.
 type Codex struct {
+	Proxy      agentlaunch.CodexProxy
 	Binary     func(context.Context) (string, error)
 	Accounts   ports.CodexAccountClientFactory
 	DeviceHome string // the computer's own CODEX_HOME (~/.codex)
@@ -56,11 +58,12 @@ var _ ports.AgentAccountProviderCLI = (*Codex)(nil)
 func (*Codex) Provider() domain.AgentAccountProvider { return domain.AgentAccountProviderCodex }
 
 // LaunchEnv points Codex at home.
-func (*Codex) LaunchEnv(home string) map[string]string {
+func (c *Codex) LaunchEnv(home string) map[string]string {
 	if home == "" {
 		return nil
 	}
 	env := map[string]string{"CODEX_HOME": home}
+	c.Proxy.Apply(env)
 	neutralize(env, codexCredentialEnv...)
 	return env
 }

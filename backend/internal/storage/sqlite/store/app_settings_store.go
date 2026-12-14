@@ -32,8 +32,9 @@ type AppSettings struct {
 	VersionRefresh bool
 	// ScmProxyURL is the explicit outbound proxy for the daemon's SCM clients.
 	// Empty keeps the standard ProxyFromEnvironment behavior.
-	ScmProxyURL string
-	UpdatedAt   time.Time
+	ScmProxyURL   string
+	CodexProxyURL string
+	UpdatedAt     time.Time
 }
 
 // GetAppSettings reads the preference row.
@@ -54,6 +55,7 @@ func (s *Store) GetAppSettings(ctx context.Context) (AppSettings, error) {
 		CloudOffering:      row.CloudOffering,
 		VersionRefresh:     row.VersionRefresh,
 		ScmProxyURL:        row.ScmProxyURL,
+		CodexProxyURL:      row.CodexProxyURL,
 		UpdatedAt:          row.UpdatedAt,
 	}, nil
 }
@@ -109,6 +111,19 @@ func (s *Store) SetScmProxyURL(ctx context.Context, url string, now time.Time) e
 		UpdatedAt:   now,
 	}); err != nil {
 		return fmt.Errorf("set scm proxy url: %w", err)
+	}
+	return nil
+}
+
+// SetCodexProxyURL persists the explicit outbound proxy for new Codex processes.
+func (s *Store) SetCodexProxyURL(ctx context.Context, url string, now time.Time) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if err := s.qw.SetCodexProxyURL(ctx, gen.SetCodexProxyURLParams{
+		CodexProxyURL: url,
+		UpdatedAt:     now,
+	}); err != nil {
+		return fmt.Errorf("set codex proxy url: %w", err)
 	}
 	return nil
 }

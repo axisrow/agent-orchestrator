@@ -200,6 +200,7 @@ var schemaNames = map[string]string{ //nolint:gosec // Public OpenAPI type names
 	"ControllersUpdateChatHibernationRequest":              "UpdateChatHibernationRequest",
 	"ControllersUpdateVersionRefreshRequest":               "UpdateVersionRefreshRequest",
 	"ControllersUpdateScmProxyURLRequest":                  "UpdateScmProxyURLRequest",
+	"ControllersUpdateCodexProxyURLRequest":                "UpdateCodexProxyURLRequest",
 	"ControllersConversationSnapshotResponse":              "ConversationSnapshotResponse",
 	"ControllersConversationTurnResponse":                  "ConversationTurnResponse",
 	"ControllersConversationTurnDiffResponse":              "ConversationTurnDiffResponse",
@@ -1057,6 +1058,17 @@ func shellTerminalOperations() []operation {
 			method: http.MethodPatch, path: "/api/v1/settings/scm-proxy", id: "updateScmProxy", tag: "settings",
 			summary: "Set or clear the explicit outbound proxy for the daemon's SCM clients",
 			reqBody: controllers.UpdateScmProxyURLRequest{},
+			resps: []respUnit{
+				{http.StatusOK, controllers.SettingsResponse{}},
+				{http.StatusBadRequest, envelope.APIError{}},
+				{http.StatusInternalServerError, envelope.APIError{}},
+				{http.StatusNotImplemented, envelope.APIError{}},
+			},
+		},
+		{
+			method: http.MethodPatch, path: "/api/v1/settings/codex-proxy", id: "updateCodexProxy", tag: "settings",
+			summary: "Set or clear the explicit outbound proxy for new Codex processes",
+			reqBody: controllers.UpdateCodexProxyURLRequest{},
 			resps: []respUnit{
 				{http.StatusOK, controllers.SettingsResponse{}},
 				{http.StatusBadRequest, envelope.APIError{}},

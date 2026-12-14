@@ -3328,6 +3328,8 @@
 	"notify.orphanReapFailed": "孤立プロセスを終了できませんでした",
 	"settings.project.cloudCleanupCoderOnly": "クリーンアップは Coder を使うプロジェクトでのみ実行されます。その他のクラウドワークスペースはクリーンアップなしで削除されます。",
 	"settings.scmProxy.title": "ネットワーク",
+	"settings.codexProxy.label": "Codex プロキシ",
+	"settings.codexProxy.description": "新しい Codex プロセスに適用します。認証情報を含まないポート付きの HTTP、HTTPS、SOCKS5、SOCKS5H URL を指定してください。空欄の場合は環境設定を継承します。",
 	"settings.scmProxy.label": "GitHub / GitLab プロキシ",
 	"settings.scmProxy.description": "GitHub・GitLab リクエスト（PR のチェック、マージ、レビュー）に使うプロキシ URL（http/https/socks5/socks5h）。再起動なしで即時反映され、プロキシ環境変数より優先されます。空欄の場合は標準の環境変数を使用します。",
 	"settings.scmProxy.placeholder": "socks5h://127.0.0.1:10808",

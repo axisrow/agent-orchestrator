@@ -79,6 +79,7 @@ func (fixedCodexPlugin) AuthStatus(context.Context) (ports.AgentAuthStatus, erro
 
 // Driver opens Codex conversations over `codex app-server`.
 type Driver struct {
+	Proxy        agentlaunch.CodexProxy
 	plugin       codexPlugin
 	log          *slog.Logger
 	spawn        spawnFunc
@@ -94,7 +95,7 @@ func New(plugin codexPlugin, log *slog.Logger) *Driver {
 	}
 	return &Driver{
 		plugin: plugin, log: log, spawn: spawnAppServer,
-		versionProbe: installedCodexVersion, persistent: true, connectHost: persistenthost.ConnectOrStart,
+		persistent: true, connectHost: persistenthost.ConnectOrStart,
 	}
 }
 
@@ -173,7 +174,7 @@ func (d *Driver) Probe(ctx context.Context) (ports.ChatCapabilities, error) {
 	// admit a different device account) before the managed runtime is launched.
 	versionProbe := d.versionProbe
 	if versionProbe == nil {
-		versionProbe = installedCodexVersion
+		versionProbe = func(ctx context.Context, bin string) (string, error) { return installedCodexVersion(ctx, bin, d.Proxy) }
 	}
 	versionCtx, versionCancel := context.WithTimeout(ctx, 5*time.Second)
 	versionOutput, versionErr := versionProbe(versionCtx, bin)
@@ -269,9 +270,9 @@ func (v codexVersion) String() string {
 	return fmt.Sprintf("%d.%d.%d", v[0], v[1], v[2])
 }
 
-func installedCodexVersion(ctx context.Context, bin string) (string, error) {
+func installedCodexVersion(ctx context.Context, bin string, proxy agentlaunch.CodexProxy) (string, error) {
 	cmd := aoprocess.CommandContext(ctx, bin, "--version")
-	cmd.Env = codexProcessEnv(ctx, bin, nil)
+	cmd.Env = codexProcessEnv(ctx, bin, nil, proxy)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", err
@@ -483,7 +484,7 @@ func (d *Driver) connect(ctx context.Context, workdir string, env map[string]str
 		return nil, fmt.Errorf("%w: %w", ports.ErrChatDriverUnavailable, err)
 	}
 
-	proc, err := d.spawn(ctx, bin, workdir, codexProcessEnv(ctx, bin, env))
+	proc, err := d.spawn(ctx, bin, workdir, codexProcessEnv(ctx, bin, env, d.Proxy))
 	if err != nil {
 		return nil, fmt.Errorf("%w: launch app-server: %w", ports.ErrChatDriverUnavailable, err)
 	}
@@ -534,7 +535,7 @@ func (d *Driver) connectSession(
 		ReconnectOnly: reconnectOnly,
 		DataDir:       dataDir,
 		Workdir:       workdir,
-		Env:           envSlice(env),
+		Env:           codexHostEnv(env, d.Proxy),
 		Argv:          []string{bin, "app-server"},
 	}
 	if prepareEnv != nil {
@@ -544,7 +545,7 @@ func (d *Driver) connectSession(
 				return persistenthost.PreparedProvider{}, prepareErr
 			}
 			return persistenthost.PreparedProvider{
-				Env: envSlice(preparedEnv), Argv: []string{bin, "app-server"},
+				Env: codexHostEnv(preparedEnv, d.Proxy), Argv: []string{bin, "app-server"},
 			}, nil
 		}
 	}
@@ -728,12 +729,19 @@ func envSlice(env map[string]string) []string {
 	return processenv.Merge(env)
 }
 
+// Preserve the PATH already prepared by a persistent host or account launch.
+func codexHostEnv(env map[string]string, proxy agentlaunch.CodexProxy) []string {
+	overlay := agentlaunch.MergeEnv(nil, env)
+	proxy.Apply(overlay)
+	return envSlice(overlay)
+}
+
 // codexProcessEnv applies the same executable-aware PATH augmentation as the
 // TUI runtime before either the compatibility probe or app-server starts. The
 // resolved npm launcher can be absolute and still depend on `#!/usr/bin/env
 // node`; Finder-launched daemons commonly resolve the launcher from inventory
 // while omitting the Node version manager from PATH.
-func codexProcessEnv(ctx context.Context, bin string, env map[string]string) []string {
+func codexProcessEnv(ctx context.Context, bin string, env map[string]string, proxy agentlaunch.CodexProxy) []string {
 	overlay := make(map[string]string, len(env)+1)
 	for key, value := range env {
 		overlay[key] = value
@@ -742,6 +750,7 @@ func codexProcessEnv(ctx context.Context, bin string, env map[string]string) []s
 		overlay["PATH"] = os.Getenv("PATH")
 	}
 	agentlaunch.AugmentRuntimePATHForLaunchBinary(ctx, overlay, []string{bin}, exec.LookPath, agentlaunch.PinnedDir(agentlaunch.Executable, overlay["AO_DATA_DIR"]))
+	proxy.Apply(overlay)
 	return envSlice(overlay)
 }
 

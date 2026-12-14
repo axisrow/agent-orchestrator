@@ -59,3 +59,46 @@ func TestSettingsScmProxyRejectsInvalidURL(t *testing.T) {
 		t.Fatalf("body missing SCM_PROXY_INVALID: %s", w.Body.String())
 	}
 }
+
+type codexSettings struct {
+	hibernationSettingsService
+	url string
+}
+
+func (s *codexSettings) SetCodexProxyURL(_ context.Context, value string) (settingssvc.Snapshot, error) {
+	if value == "invalid" {
+		return settingssvc.Snapshot{}, settingssvc.ErrInvalidCodexProxyURL
+	}
+	s.url = value
+	return settingssvc.Snapshot{CodexProxyURL: value, ScmProxyURL: "http://scm.test:8080"}, nil
+}
+
+func TestCodexProxyRequiresExplicitURL(t *testing.T) {
+	svc := &codexSettings{}
+	c := &SettingsController{Svc: svc}
+	send := func(body string, status int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		c.setCodexProxy(w, httptest.NewRequest(http.MethodPatch, "/api/v1/settings/codex-proxy", strings.NewReader(body)))
+		if w.Code != status {
+			t.Fatalf("status %d for %s", w.Code, body)
+		}
+		if status == 200 {
+			var got SettingsResponse
+			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || got.CodexProxyURL != svc.url || got.ScmProxyURL != "http://scm.test:8080" {
+				t.Fatal("wrong settings response", err)
+			}
+		}
+	}
+	send(`{"url":"socks5h://localhost:1080"}`, 200)
+	for _, body := range []string{"{}", `{"url":null}`, `{"url":"invalid"}`} {
+		send(body, 400)
+		if svc.url != "socks5h://localhost:1080" {
+			t.Fatal("implicit clear")
+		}
+	}
+	send(`{"url":""}`, 200)
+	if svc.url != "" {
+		t.Fatal("clear failed")
+	}
+}

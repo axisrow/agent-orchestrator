@@ -157,6 +157,7 @@ type reviewerRuntime interface {
 // runtime. The reviewer reuses the worker's worktree (a fresh session worktree
 // would branch off the default branch and so would not contain the PR changes).
 type agentLauncher struct {
+	codexProxy agentlaunch.CodexProxy
 	reviewers  ports.ReviewerResolver
 	runtime    reviewerRuntime
 	dataDir    string
@@ -180,6 +181,11 @@ type agentAuthResolver interface {
 
 // LauncherOption configures reviewer launcher behavior.
 type LauncherOption func(*agentLauncher)
+
+// WithCodexProxy applies only to the reviewer running the Codex harness.
+func WithCodexProxy(proxy agentlaunch.CodexProxy) LauncherOption {
+	return func(l *agentLauncher) { l.codexProxy = proxy }
+}
 
 // WithReviewerChat enables typed reviewer conversations for supporting
 // adapters. A nil controller intentionally keeps every reviewer on TUI.
@@ -704,6 +710,9 @@ func (l *agentLauncher) runtimeEnv(ctx context.Context, spec LaunchSpec, argv []
 	// the session launch path. The overlay is last so a pin cannot be undone.
 	for k, v := range spec.AgentConfig.Env {
 		env[k] = v
+	}
+	if spec.Harness == domain.ReviewerCodex {
+		l.codexProxy.Apply(env)
 	}
 	delete(env, sessionmanager.EnvSessionID)
 	env["AO_REVIEW_SESSION_ID"] = spec.ReviewSessionID

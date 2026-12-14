@@ -14,7 +14,7 @@ import (
 
 const getAppSettings = `-- name: GetAppSettings :one
 
-SELECT id, default_session_mode, updated_at, cloud_offering, harness_defaults, version_refresh, process_inventory, scm_proxy_url FROM app_settings WHERE id = 1
+SELECT id, default_session_mode, updated_at, cloud_offering, harness_defaults, version_refresh, codex_proxy_url, process_inventory, scm_proxy_url FROM app_settings WHERE id = 1
 `
 
 // Daemon-owned user preferences. One row, seeded by migration 0042, so a read
@@ -29,6 +29,7 @@ func (q *Queries) GetAppSettings(ctx context.Context) (AppSetting, error) {
 		&i.CloudOffering,
 		&i.HarnessDefaults,
 		&i.VersionRefresh,
+		&i.CodexProxyURL,
 		&i.ProcessInventory,
 		&i.ScmProxyURL,
 	)
@@ -63,6 +64,20 @@ type SetCloudOfferingParams struct {
 
 func (q *Queries) SetCloudOffering(ctx context.Context, arg SetCloudOfferingParams) error {
 	_, err := q.db.ExecContext(ctx, setCloudOffering, arg.CloudOffering, arg.UpdatedAt)
+	return err
+}
+
+const setCodexProxyURL = `-- name: SetCodexProxyURL :exec
+UPDATE app_settings SET codex_proxy_url = ?, updated_at = ? WHERE id = 1
+`
+
+type SetCodexProxyURLParams struct {
+	CodexProxyURL string
+	UpdatedAt     time.Time
+}
+
+func (q *Queries) SetCodexProxyURL(ctx context.Context, arg SetCodexProxyURLParams) error {
+	_, err := q.db.ExecContext(ctx, setCodexProxyURL, arg.CodexProxyURL, arg.UpdatedAt)
 	return err
 }
 

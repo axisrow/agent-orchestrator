@@ -1281,3 +1281,24 @@ func TestNotifyReviewerChatCarriesItsBatch(t *testing.T) {
 		t.Fatalf("review notification: %+v", chat)
 	}
 }
+
+func TestCodexProxyScopedToReviewHarness(t *testing.T) {
+	for _, harness := range []domain.ReviewerHarness{domain.ReviewerClaudeCode, domain.ReviewerCodex} {
+		rt := &fakeRuntime{}
+		proxy := func() string { return "socks5h://localhost:9001" }
+		l := NewLauncher(fakeReviewerResolver{reviewer: &fakeReviewer{}, ok: true}, rt, t.TempDir(), WithCodexProxy(proxy))
+		spec := launchSpec()
+		spec.Harness = harness
+		spec.AgentConfig.Env = map[string]string{"HTTPS_PROXY": "http://project.test:80"}
+		if _, err := l.Spawn(context.Background(), spec); err != nil {
+			t.Fatal(err)
+		}
+		want := spec.AgentConfig.Env["HTTPS_PROXY"]
+		if harness == domain.ReviewerCodex {
+			want = proxy()
+		}
+		if got := rt.createCfg.Env["HTTPS_PROXY"]; got != want {
+			t.Errorf("%s HTTPS_PROXY = %q", harness, got)
+		}
+	}
+}

@@ -118,6 +118,42 @@ func (*hibernationSettingsStore) SetScmProxyURL(context.Context, string, time.Ti
 	return nil
 }
 
+func (*hibernationSettingsStore) SetCodexProxyURL(context.Context, string, time.Time) error {
+	return nil
+}
+
+type codexProxyStore struct {
+	hibernationSettingsStore
+	value string
+}
+
+func (s *codexProxyStore) GetAppSettings(context.Context) (Snapshot, error) {
+	return Snapshot{CodexProxyURL: s.value, ScmProxyURL: "http://scm.test:8080"}, nil
+}
+func (s *codexProxyStore) SetCodexProxyURL(_ context.Context, value string, _ time.Time) error {
+	s.value = value
+	return nil
+}
+func TestCodexProxyRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	store := &codexProxyStore{value: "http://proxy.test:80"}
+	svc := New(store, nil, Offering{}, nil)
+	if _, err := svc.Get(ctx); err != nil || svc.CodexProxyURL() != store.value {
+		t.Fatal("missing startup proxy", err)
+	}
+	for _, value := range []string{"socks5h://localhost:1080", "socks5://[::1]:1080", "https://proxy.test:443", ""} {
+		got, err := svc.SetCodexProxyURL(ctx, " "+value+" ")
+		if err != nil || got.CodexProxyURL != value || got.ScmProxyURL != "http://scm.test:8080" || svc.CodexProxyURL() != value {
+			t.Fatalf("save %q: %+v %v", value, got, err)
+		}
+		for _, invalid := range []string{"http://user:pass@p:80", "http://:80", "socks5://p:0", "https://p:65536", "ftp://p:21", "http://p:80/path", "http://p:80?x", "http://p:80#x", "http://p"} {
+			if _, err := svc.SetCodexProxyURL(ctx, invalid); err != ErrInvalidCodexProxyURL || store.value != value || svc.CodexProxyURL() != value {
+				t.Fatalf("invalid input modified setting or leaked into error: %v", err)
+			}
+		}
+	}
+}
+
 type versionRefreshStore struct {
 	hibernationSettingsStore
 	refresh bool

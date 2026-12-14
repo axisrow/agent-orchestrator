@@ -12,6 +12,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/omp"
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/opencodev2"
+	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/shellterm"
 )
@@ -113,6 +114,7 @@ type StartResult struct {
 // dataDir roots the stable per-harness auth workspaces used by plans with a
 // prepareWorkspace hook.
 type Service struct {
+	CodexProxy     agentlaunch.CodexProxy
 	executables    ExecutableFinder
 	agents         AgentBinaryResolver
 	terminals      TerminalOpener
@@ -212,6 +214,9 @@ func (s *Service) start(ctx context.Context, plan Plan) (StartResult, error) {
 		SendInitialInputOnReadyTimeout: plan.sendInitialInputOnReadyTimeout,
 	}
 	env := map[string]string{}
+	if plan.AgentID == "codex" {
+		s.CodexProxy.Apply(env)
+	}
 	if plan.AgentID == "opencode-v2" {
 		dataHome, err := opencodev2.DataHome(ctx)
 		if err != nil {

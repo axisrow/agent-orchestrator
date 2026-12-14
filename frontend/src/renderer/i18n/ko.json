@@ -3328,6 +3328,8 @@
 	"notify.orphanReapFailed": "고아 프로세스를 종료하지 못했습니다",
 	"settings.project.cloudCleanupCoderOnly": "정리는 Coder를 사용하는 프로젝트에서만 실행됩니다. 다른 클라우드 작업 공간은 정리 없이 삭제됩니다.",
 	"settings.scmProxy.title": "네트워크",
+	"settings.codexProxy.label": "Codex 프록시",
+	"settings.codexProxy.description": "새 Codex 프로세스에 적용됩니다. 인증 정보 없이 포트가 포함된 HTTP, HTTPS, SOCKS5 또는 SOCKS5H URL을 입력하세요. 비워 두면 환경 설정을 상속합니다.",
 	"settings.scmProxy.label": "GitHub/GitLab 프록시",
 	"settings.scmProxy.description": "GitHub 및 GitLab 요청(PR 검사, 병합, 리뷰)에 사용할 프록시 URL(http/https/socks5/socks5h)입니다. 재시작 없이 바로 적용되며 프록시 환경 변수보다 우선합니다. 비워 두면 표준 환경 변수를 사용합니다.",
 	"settings.scmProxy.placeholder": "socks5h://127.0.0.1:10808",

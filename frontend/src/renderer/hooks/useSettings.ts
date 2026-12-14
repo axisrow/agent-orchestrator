@@ -39,6 +39,7 @@ export interface Settings {
 	versionRefresh?: boolean;
 	/** Explicit outbound proxy for the daemon's SCM clients; empty = environment default. */
 	scmProxyUrl?: string;
+	codexProxyUrl?: string;
 	/** Which layer of the SCM proxy resolution chain currently carries SCM traffic. */
 	scmProxyActiveLayer?: "setting" | "env" | "direct";
 }
@@ -73,6 +74,7 @@ export function useSettings(hostId?: string, enabled = true) {
 				versionRefresh: data?.versionRefresh ?? false,
 				// A daemon that predates the setting has no SCM proxy override.
 				scmProxyUrl: data?.scmProxyUrl ?? "",
+				codexProxyUrl: data?.codexProxyUrl,
 				// A daemon that predates the field reports no active layer; the UI
 				// hides the line instead of guessing.
 				scmProxyActiveLayer: data?.scmProxyActiveLayer,
@@ -173,11 +175,11 @@ export function useUpdateVersionRefresh() {
 	};
 }
 
-export function useUpdateScmProxyURL() {
+export function useUpdateProxyURL(target: "scm" | "codex") {
 	const queryClient = useQueryClient();
 	const mutation = useMutation({
 		mutationFn: async (url: string) => {
-			const { data, error } = await apiClient.PATCH("/api/v1/settings/scm-proxy", {
+			const { data, error } = await apiClient.PATCH(target === "codex" ? "/api/v1/settings/codex-proxy" : "/api/v1/settings/scm-proxy", {
 				body: { url },
 			});
 			if (error) throw error;

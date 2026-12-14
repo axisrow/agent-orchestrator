@@ -14,6 +14,7 @@ import (
 	"time"
 
 	agentregistry "github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/registry"
+	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
@@ -111,6 +112,7 @@ type Service struct {
 
 // Deps contains optional durable dependencies for the agent catalog service.
 type Deps struct {
+	CodexProxy        agentlaunch.CodexProxy
 	Cache             ports.AgentModelCatalogCache
 	Discoverer        ports.AgentModelDiscoverer
 	ModelDiscoveryDir string
@@ -152,7 +154,8 @@ func New() *Service {
 // NewWithDeps returns the production service with in-memory readiness and a
 // durable model-catalog cache.
 func NewWithDeps(deps Deps) *Service {
-	agents := agentregistry.Harnessed()
+	factory := func() []agentregistry.HarnessAgent { return agentregistry.HarnessedWithCodexProxy(deps.CodexProxy) }
+	agents := factory()
 	svc := newService(agents, deps.Cache, deps.Discoverer)
 	svc.modelDiscoveryDir = deps.ModelDiscoveryDir
 	svc.providerEntries = deps.ProviderEntries
@@ -163,6 +166,7 @@ func NewWithDeps(deps Deps) *Service {
 	}
 	if deps.CodexAccountRoot != "" && deps.CodexGlobalHome != "" {
 		svc.codexAccounts = newCodexAccountManager(deps.Context, deps.CodexAccountRoot, deps.CodexPendingRoot, deps.CodexSwitchStagingRoot, deps.CodexGlobalHome, deps.CodexAccounts, deps.Logger, deps.CodexOperationGate)
+		svc.codexAccounts.proxy = deps.CodexProxy
 		svc.codexAccounts.resolveBinary = func(ctx context.Context) (string, error) {
 			return svc.ResolveAgentBinary(ctx, string(domain.HarnessCodex))
 		}
@@ -171,7 +175,7 @@ func NewWithDeps(deps Deps) *Service {
 		}
 	}
 	svc.readiness = newReadinessCoordinator(readinessCoordinatorConfig{
-		Agents: agents, Factory: agentregistry.Harnessed, Context: deps.Context, Logger: deps.Logger,
+		Agents: agents, Factory: factory, Context: deps.Context, Logger: deps.Logger,
 		AuthenticationCheck: svc.authenticationWithAccount,
 		// A catalog built while the agent was signed out carries that failure
 		// (a rejected-credential warning or bare fallback aliases). A detected

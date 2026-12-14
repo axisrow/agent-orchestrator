@@ -3375,6 +3375,8 @@
 	"notify.orphanReapFailed": "Não foi possível matar os processos órfãos",
 	"settings.project.cloudCleanupCoderOnly": "A limpeza só roda em projetos que usam o Coder. Os outros espaços de trabalho na nuvem são excluídos sem ela.",
 	"settings.scmProxy.title": "Rede",
+	"settings.codexProxy.label": "Proxy do Codex",
+	"settings.codexProxy.description": "Para novos processos do Codex. Use uma URL HTTP, HTTPS, SOCKS5 ou SOCKS5H com porta e sem credenciais. Deixe em branco para herdar o ambiente.",
 	"settings.scmProxy.label": "Proxy do GitHub e GitLab",
 	"settings.scmProxy.description": "URL do proxy (http/https/socks5/socks5h) para solicitações do GitHub e GitLab — checks de PR, merges e reviews. Aplicado sem reiniciar e tem prioridade sobre variáveis de ambiente de proxy. Vazio usa o ambiente padrão.",
 	"settings.scmProxy.placeholder": "socks5h://127.0.0.1:10808",

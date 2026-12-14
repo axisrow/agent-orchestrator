@@ -23,8 +23,12 @@ func TestAccountFactoryUsesManagedHomeAndFileCredentialStore(t *testing.T) {
 	var gotArgs []string
 	var gotEnv []string
 	factory := NewAccountFactory(fakePlugin{bin: "codex"}, slog.New(slog.DiscardHandler))
+	factory.Proxy = func() string { return "socks5h://localhost:1080" }
 	factory.spawn = func(_ context.Context, _, _ string, env, args []string) (*process, error) {
 		gotArgs, gotEnv = append([]string(nil), args...), append([]string(nil), env...)
+		if envValue(env, "HTTPS_PROXY") != factory.Proxy() {
+			t.Fatal("missing account proxy")
+		}
 		return &process{stdin: clientWrites, stdout: clientReads, stop: func() error { return serverWrites.Close() }}, nil
 	}
 	go serveAccountTestProtocol(serverReads, serverWrites, map[string]any{

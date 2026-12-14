@@ -4581,6 +4581,8 @@
 	"settings.scmProxy.activeEnv": "Active now: proxy environment variables",
 	"settings.scmProxy.activeSetting": "Active now: {{url}} (this setting)",
 	"settings.scmProxy.description": "Proxy URL (http/https/socks5/socks5h) for GitHub and GitLab requests — PR checks, merges, reviews. Applied without a restart and takes priority over proxy environment variables. Empty uses the standard environment.",
+	"settings.codexProxy.label": "Прокси Codex",
+	"settings.codexProxy.description": "Для новых процессов Codex. Укажите адрес HTTP, HTTPS, SOCKS5 или SOCKS5H с портом без логина и пароля. Очистите поле, чтобы использовать настройки окружения.",
 	"settings.scmProxy.label": "GitHub & GitLab proxy",
 	"settings.scmProxy.placeholder": "socks5h://127.0.0.1:10808",
 	"settings.scmProxy.title": "Network",

@@ -3328,6 +3328,8 @@
 	"notify.orphanReapFailed": "Verwaiste Prozesse konnten nicht beendet werden",
 	"settings.project.cloudCleanupCoderOnly": "Cleanup läuft nur bei Projekten, die Coder verwenden. Andere Cloud-Workspaces werden ohne Cleanup gelöscht.",
 	"settings.scmProxy.title": "Netzwerk",
+	"settings.codexProxy.label": "Codex-Proxy",
+	"settings.codexProxy.description": "Für neue Codex-Prozesse. HTTP-, HTTPS-, SOCKS5- oder SOCKS5H-URL mit Port und ohne Zugangsdaten eingeben. Leer lassen, um die Umgebung zu übernehmen.",
 	"settings.scmProxy.label": "GitHub- & GitLab-Proxy",
 	"settings.scmProxy.description": "Proxy-URL (http/https/socks5/socks5h) für GitHub- und GitLab-Anfragen — PR-Checks, Merges, Reviews. Wirkt ohne Neustart und hat Vorrang vor Proxy-Umgebungsvariablen. Leer nutzt die Standard-Umgebung.",
 	"settings.scmProxy.placeholder": "socks5h://127.0.0.1:10808",

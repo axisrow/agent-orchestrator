@@ -3417,7 +3417,8 @@ type SettingsResponse struct {
 	// ChatHibernationEnabled is the developer-mode gate for idle Chat process shutdown.
 	ChatHibernationEnabled bool `json:"chatHibernationEnabled"`
 	// VersionRefresh moves idle open sessions to a harness release installed while they ran.
-	VersionRefresh bool `json:"versionRefresh" description:"After a harness update, idle open sessions restart on the new release instead of running the old one until they happen to restart."`
+	VersionRefresh bool   `json:"versionRefresh" description:"After a harness update, idle open sessions restart on the new release instead of running the old one until they happen to restart."`
+	CodexProxyURL  string `json:"codexProxyUrl" description:"Proxy for newly launched Codex processes. Empty preserves the launch environment."`
 	// ScmProxyURL is the explicit outbound proxy for the daemon's SCM clients.
 	// Empty keeps the standard environment behavior; a set value wins over it.
 	ScmProxyURL string `json:"scmProxyUrl" description:"Outbound proxy URL (http/https/socks5/socks5h) for the daemon's GitHub and GitLab clients. Empty uses the standard proxy environment variables."`
@@ -3468,6 +3469,11 @@ type UpdateVersionRefreshRequest struct {
 // daemon's SCM clients. An empty string clears the override.
 type UpdateScmProxyURLRequest struct {
 	URL string `json:"url"`
+}
+
+// UpdateCodexProxyURLRequest requires an explicit empty string to clear the proxy.
+type UpdateCodexProxyURLRequest struct {
+	URL *string `json:"url"`
 }
 
 // UpdateChatHibernationRequest flips the daemon-owned idle Chat gate.
