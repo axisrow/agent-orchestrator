@@ -470,8 +470,13 @@ type SessionProvisionAttempts struct {
 	// LastError is the most recent failure's message, in the user's terms.
 	LastError string `json:"lastError,omitempty"`
 	// NextRetryAt is when the next automatic attempt fires, while one is
-	// scheduled; nil while an attempt runs or the episode is exhausted.
+	// scheduled; nil while an attempt runs or the episode has closed.
 	NextRetryAt *time.Time `json:"nextRetryAt,omitempty"`
+	// Done closes the episode: the supervisor will not re-arm it, whatever the
+	// attempt count reads. Set when the budget ran out or the failure cannot
+	// succeed on a retry; absent while an episode is scheduled or running, so
+	// a daemon that died mid-attempt can be picked up again.
+	Done bool `json:"done,omitempty"`
 }
 
 // EligibleForChatHibernation is the cheap durable-fact filter. The chat service

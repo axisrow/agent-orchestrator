@@ -1467,12 +1467,26 @@ describe("terminal restore", () => {
 		} finally { view.restore(); }
 	});
 
+	// A running attempt has no countdown either; it must not read as exhausted.
+	it("shows a running attempt as in progress", () => {
+		terminalState.value = "exited";
+		const view = renderPane({
+			...worker,
+			activity: { state: "exited", lastActivityAt: "2026-06-10T00:00:00Z" },
+			provisionAttempts: { attempts: 2, limit: 3, lastError: "workspace routing discovery timed out" },
+		});
+		try {
+			expect(screen.getByText("Retrying launch — attempt 2 of 3 · workspace routing discovery timed out")).toBeInTheDocument();
+			expect(screen.queryByText("Automatic retries exhausted; Resume to start it yourself")).not.toBeInTheDocument();
+		} finally { view.restore(); }
+	});
+
 	it("shows exhausted retries without a countdown", () => {
 		terminalState.value = "exited";
 		const view = renderPane({
 			...worker,
 			activity: { state: "exited", lastActivityAt: "2026-06-10T00:00:00Z" },
-			provisionAttempts: { attempts: 3, limit: 3, lastError: "workspace routing discovery timed out" },
+			provisionAttempts: { attempts: 3, limit: 3, lastError: "workspace routing discovery timed out", done: true },
 		});
 		try {
 			expect(screen.getByText("Automatic retries exhausted; Resume to start it yourself · workspace routing discovery timed out")).toBeInTheDocument();

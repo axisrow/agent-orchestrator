@@ -116,6 +116,8 @@ export type SessionProvisionAttempts = {
 	lastError?: string;
 	/** ISO timestamp of the next automatic attempt, while one is scheduled. */
 	nextRetryAt?: string | null;
+	/** The episode has closed (budget spent, or a failure no retry can fix). */
+	done?: boolean;
 };
 
 	/** The session's current launch still runs a harness release an update has replaced. */

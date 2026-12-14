@@ -766,9 +766,9 @@ type Session struct {
 	BranchNaming                     bool
 	TemporaryBranch                  string
 	ReviewOnly                       bool
-	ProvisionAttempts                sql.NullString
 	ProviderBaseURL                  string
 	ProviderModel                    string
+	ProvisionAttempts                sql.NullString
 }
 
 type SessionAgentAccount struct {

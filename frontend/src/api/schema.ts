@@ -5522,6 +5522,7 @@ export interface components {
         };
         DomainSessionProvisionAttempts: {
             attempts: number;
+            done?: boolean;
             lastError?: string;
             limit: number;
             /** Format: date-time */

@@ -15686,6 +15686,8 @@ components:
       properties:
         attempts:
           type: integer
+        done:
+          type: boolean
         lastError:
           type: string
         limit:

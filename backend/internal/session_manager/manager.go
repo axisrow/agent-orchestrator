@@ -528,7 +528,7 @@ type Manager struct {
 	launchRetryPending map[domain.SessionID]bool
 	// launchRetryResume replaces the supervisor's resume call. Nil in
 	// production; tests stub it to drive the state machine deterministically.
-	launchRetryResume func(ctx context.Context, id domain.SessionID) error
+	launchRetryResume func(ctx context.Context, id domain.SessionID, attempt int) error
 	// killTeardown bounds Kill's detached teardown. Zero means
 	// killTeardownBudget; tests shrink it to prove what survives its expiry.
 	killTeardown time.Duration

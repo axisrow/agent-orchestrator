@@ -20,15 +20,15 @@ func withZeroLaunchRetryBackoff(t *testing.T) {
 	t.Cleanup(func() { launchRetryBackoff = original })
 }
 
-// routingTimeoutErr is the failure shape from #439: the provider's own
+// errRoutingTimeout is the failure shape from #439: the provider's own
 // discovery times out at controller start.
-var routingTimeoutErr = errors.New("account/read failed: workspace routing discovery timed out (code -32603)")
+var errRoutingTimeout = errors.New("account/read failed: workspace routing discovery timed out (code -32603)")
 
 // A transient controller-start failure retries on its own and recovers the
 // session, with the attempt state visible while the supervisor works (#439).
 func TestSpawnAsyncChatTransientLaunchFailureAutoRetries(t *testing.T) {
 	withZeroLaunchRetryBackoff(t)
-	launcher := &recordingLauncher{startErrs: []error{routingTimeoutErr}}
+	launcher := &recordingLauncher{startErrs: []error{errRoutingTimeout}}
 	m, st, _ := newChatManager(t, launcher)
 	m.browserCapabilities = browsersvc.NewAuthority()
 	deferred := deferredBackground(m)
@@ -76,7 +76,7 @@ func TestSpawnAsyncChatTransientLaunchFailureAutoRetries(t *testing.T) {
 // behind the user's back afterwards.
 func TestSpawnAsyncChatTransientLaunchFailureExhaustsAttempts(t *testing.T) {
 	withZeroLaunchRetryBackoff(t)
-	launcher := &recordingLauncher{startErrs: []error{routingTimeoutErr, routingTimeoutErr, routingTimeoutErr, routingTimeoutErr}}
+	launcher := &recordingLauncher{startErrs: []error{errRoutingTimeout, errRoutingTimeout, errRoutingTimeout, errRoutingTimeout}}
 	m, st, _ := newChatManager(t, launcher)
 	m.browserCapabilities = browsersvc.NewAuthority()
 	deferred := deferredBackground(m)
@@ -94,14 +94,125 @@ func TestSpawnAsyncChatTransientLaunchFailureExhaustsAttempts(t *testing.T) {
 		t.Fatalf("provision state = %q, want failed after the budget ran out", final.ProvisionState)
 	}
 	if state := final.ProvisionAttempts; state == nil || state.Attempts != launchRetryLimit ||
-		state.Limit != launchRetryLimit || state.NextRetryAt != nil {
-		t.Fatalf("attempt state = %+v, want exhausted %d of %d without a countdown", state, launchRetryLimit, launchRetryLimit)
+		state.Limit != launchRetryLimit || state.NextRetryAt != nil || !state.Done {
+		t.Fatalf("attempt state = %+v, want exhausted %d of %d without a countdown, done", state, launchRetryLimit, launchRetryLimit)
 	}
 	if final.IsTerminated {
 		t.Fatal("exhausted episode terminated the session; Resume must stay")
 	}
 	if len(launcher.started) != launchRetryLimit+1 {
 		t.Fatalf("controller starts = %d, want initial plus %d attempts", len(launcher.started), launchRetryLimit)
+	}
+}
+
+// A failure that cannot succeed on a retry closes the episode outright, even
+// with budget left: the payload reads done, and the sweep never re-arms it
+// with useless resumes (review on #440).
+func TestAutoRestartGiveUpOnNonRetryableDoesNotReArm(t *testing.T) {
+	withZeroLaunchRetryBackoff(t)
+	launcher := &recordingLauncher{}
+	m, st, _ := newChatManager(t, launcher)
+	m.browserCapabilities = browsersvc.NewAuthority()
+	deferred := deferredBackground(m)
+	rec := seededExitedSession(t, st)
+	stub := &resumeStub{st: st, id: rec.ID, fail: func(n int) error {
+		return errors.New("codex: unknown model gpt-nope") // terminal on the very first attempt
+	}}
+	m.launchRetryResume = stub.resumeForLaunchRetry
+
+	if err := m.AutoRestartLaunches(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	drainDeferred(deferred)
+	gaveUp := st.sessions[rec.ID]
+	if state := gaveUp.ProvisionAttempts; state == nil || !state.Done || state.NextRetryAt != nil {
+		t.Fatalf("attempt state after a non-retryable failure = %+v, want closed (done) without a countdown", state)
+	}
+	if stub.started != 1 {
+		t.Fatalf("auto restarts = %d, want exactly one attempt before the give-up", stub.started)
+	}
+	for range 5 {
+		if err := m.AutoRestartLaunches(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(*deferred) != 0 {
+		t.Fatalf("sweeps after a give-up scheduled %d attempts, want none", len(*deferred))
+	}
+}
+
+// A dropped attempt (the agent turned out to be alive) leaves no re-armable
+// state behind: the counter clears, no budget is spent, and no sweep tick
+// ratchets the payload on a healthy session.
+func TestAutoRestartDropOnAliveAgentClearsAndDoesNotRatchet(t *testing.T) {
+	withZeroLaunchRetryBackoff(t)
+	launcher := &recordingLauncher{}
+	m, st, _ := newChatManager(t, launcher)
+	m.browserCapabilities = browsersvc.NewAuthority()
+	deferred := deferredBackground(m)
+	rec := seededExitedSession(t, st)
+	stub := &resumeStub{st: st, id: rec.ID, fail: func(n int) error {
+		// The lifecycle reconciles a live agent out of the exited state; the
+		// resume refusal arrives first. Mimic the reconciliation so the row
+		// reads the way production leaves it.
+		live := st.sessions[rec.ID]
+		live.Activity.State = domain.ActivityIdle
+		st.sessions[rec.ID] = live
+		return ErrAgentNotExited
+	}}
+	m.launchRetryResume = stub.resumeForLaunchRetry
+
+	if err := m.AutoRestartLaunches(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	drainDeferred(deferred)
+	if state := st.sessions[rec.ID].ProvisionAttempts; state != nil {
+		t.Fatalf("attempt state after a dropped attempt = %+v, want cleared", state)
+	}
+	for range 5 {
+		if err := m.AutoRestartLaunches(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if stub.started != 1 {
+		t.Fatalf("auto restarts = %d, want the sweep to stop after the drop", stub.started)
+	}
+	if st.sessions[rec.ID].ProvisionAttempts != nil {
+		t.Fatalf("repeated sweeps left attempt state %+v, want none", st.sessions[rec.ID].ProvisionAttempts)
+	}
+}
+
+// An attempt the daemon died during re-runs as the SAME attempt, not a new
+// one: the budget does not pay twice for one interrupted attempt.
+func TestAutoRestartMidFlightReArmRunsSameAttempt(t *testing.T) {
+	withZeroLaunchRetryBackoff(t)
+	launcher := &recordingLauncher{}
+	m, st, _ := newChatManager(t, launcher)
+	m.browserCapabilities = browsersvc.NewAuthority()
+	deferred := deferredBackground(m)
+	rec := seededExitedSession(t, st)
+	st.sessions[rec.ID] = func(r domain.SessionRecord) domain.SessionRecord {
+		r.ProvisionAttempts = &domain.SessionProvisionAttempts{
+			Attempts: 2, Limit: launchRetryLimit, LastError: errRoutingTimeout.Error(),
+		}
+		return r
+	}(st.sessions[rec.ID])
+	stub := &resumeStub{st: st, id: rec.ID}
+	m.launchRetryResume = stub.resumeForLaunchRetry
+
+	if err := m.AutoRestartLaunches(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	drainDeferred(deferred)
+	if stub.started != 1 {
+		t.Fatalf("auto restarts = %d, want the interrupted attempt re-run once", stub.started)
+	}
+	if stub.attempt != 2 {
+		t.Fatalf("re-run attempt = %d, want the interrupted attempt 2, not a new one", stub.attempt)
+	}
+	// The recovery closed the episode: the counter clears entirely.
+	if state := st.sessions[rec.ID].ProvisionAttempts; state != nil {
+		t.Fatalf("attempt state after the re-run's recovery = %+v, want cleared", state)
 	}
 }
 
@@ -161,13 +272,17 @@ type resumeStub struct {
 	st      *fakeStore
 	id      domain.SessionID
 	started int
+	attempt int
 	fail    func(n int) error
 }
 
-func (r *resumeStub) resumeForLaunchRetry(_ context.Context, id domain.SessionID) error {
+func (r *resumeStub) resumeForLaunchRetry(_ context.Context, id domain.SessionID, attempt int) error {
 	r.started++
-	if err := r.fail(r.started); err != nil {
-		return err
+	r.attempt = attempt
+	if r.fail != nil {
+		if err := r.fail(r.started); err != nil {
+			return err
+		}
 	}
 	rec := r.st.sessions[id]
 	rec.Activity.State = domain.ActivityIdle
@@ -219,7 +334,7 @@ func TestAutoRestartFlappingAgentExhaustsThenStops(t *testing.T) {
 	rec := seededExitedSession(t, st)
 	stub := &resumeStub{st: st, id: rec.ID, fail: func(n int) error {
 		if n < launchRetryLimit {
-			return routingTimeoutErr // transient: dies again at first turn
+			return errRoutingTimeout // transient: dies again at first turn
 		}
 		return errors.New("codex: unknown model gpt-nope") // terminal on the last try
 	}}
@@ -261,7 +376,7 @@ func TestAutoRestartRecoversAndSweepRespectsEligibility(t *testing.T) {
 	rec := seededExitedSession(t, st)
 	stub := &resumeStub{st: st, id: rec.ID, fail: func(n int) error {
 		if n == 1 {
-			return routingTimeoutErr
+			return errRoutingTimeout
 		}
 		return nil
 	}}
@@ -335,7 +450,7 @@ func TestLaunchFailureRetryableClassification(t *testing.T) {
 		want bool
 	}{
 		{"nil", nil, false},
-		{"routing timeout", routingTimeoutErr, true},
+		{"routing timeout", errRoutingTimeout, true},
 		{"deadline", context.DeadlineExceeded, true},
 		{"connection refused", errors.New("dial tcp 127.0.0.1:443: connection refused"), true},
 		{"connection reset", errors.New("read: connection reset by peer"), true},
@@ -361,7 +476,7 @@ func TestManualResumeClearsLaunchRetryEpisode(t *testing.T) {
 	m, st, _ := newChatManager(t, launcher)
 	rec := seededExitedSession(t, st)
 	st.sessions[rec.ID] = func(r domain.SessionRecord) domain.SessionRecord {
-		r.ProvisionAttempts = &domain.SessionProvisionAttempts{Attempts: launchRetryLimit, Limit: launchRetryLimit, LastError: routingTimeoutErr.Error()}
+		r.ProvisionAttempts = &domain.SessionProvisionAttempts{Attempts: launchRetryLimit, Limit: launchRetryLimit, LastError: errRoutingTimeout.Error()}
 		return r
 	}(st.sessions[rec.ID])
 
