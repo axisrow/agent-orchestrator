@@ -74,10 +74,11 @@ var codexManagedHooks = []codexHookSpec{
 	{Event: "SessionStart", Command: codexHookCommandPrefix + "session-start"},
 	{Event: "UserPromptSubmit", Command: codexHookCommandPrefix + "user-prompt-submit"},
 	{Event: "PermissionRequest", Command: codexHookCommandPrefix + "permission-request"},
-	// Current Codex emits the canonical `spawn_agent` tool name. Keep the
-	// historical collaboration alias while older installed Codex builds drain
-	// their sessions, so both payloads reach the parser.
-	{Event: "PostToolUse", Command: codexHookCommandPrefix + "post-tool-use", Matcher: "^(spawn_agent|collaborationspawn_agent)$"},
+	// No matcher: every completed tool call carries the active state, so a
+	// resolved PermissionRequest (waiting_input) clears on the turn's next
+	// tool result the way Claude's own tool hooks do. The CLI keeps spawn
+	// results as child bookkeeping, not parent activity.
+	{Event: "PostToolUse", Command: codexHookCommandPrefix + "post-tool-use"},
 	{Event: "SubagentStart", Command: codexHookCommandPrefix + "subagent-start"},
 	{Event: "SubagentStop", Command: codexHookCommandPrefix + "subagent-stop"},
 	{Event: "Stop", Command: codexHookCommandPrefix + "stop"},

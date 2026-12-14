@@ -15,6 +15,7 @@ func TestDeriveActivityState(t *testing.T) {
 	}{
 		{"user prompt -> active", "user-prompt-submit", domain.ActivityActive, true},
 		{"permission request -> waiting_input", "permission-request", domain.ActivityWaitingInput, true},
+		{"tool result -> active", "post-tool-use", domain.ActivityActive, true},
 		{"stop -> idle", "stop", domain.ActivityIdle, true},
 		{"session start -> no signal", "session-start", "", false},
 		{"unknown event -> no signal", "frobnicate", "", false},

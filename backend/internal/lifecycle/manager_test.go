@@ -3,6 +3,7 @@ package lifecycle
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -4693,6 +4694,66 @@ func TestActivity_WaitingInputToBlockedDoesNotResolve(t *testing.T) {
 	}
 	if len(sink.resolutions) != 0 {
 		t.Fatalf("resolutions = %+v, want none", sink.resolutions)
+	}
+}
+
+// Issue #438: a codex session's PermissionRequest hook records waiting_input
+// mid-turn, and codex's hook set emits no further signal until Stop once the
+// approval is resolved — so the marker stuck for hours while the turn kept
+// streaming. The completed tool's post-tool-use (the one mid-turn activity
+// signal the widened hook now emits) must clear the marker AND populate the
+// codex facts blob, the way the claude path's own tool hooks already do.
+func TestActivity_CodexWaitingInputResumesOnToolResult(t *testing.T) {
+	m, st, _ := newManager()
+	now := time.Now()
+	rec := domain.SessionRecord{
+		ID: "mer-1", ProjectID: "mer", Harness: domain.HarnessCodex,
+		Activity:      domain.Activity{State: domain.ActivityWaitingInput, LastActivityAt: now.Add(-time.Minute)},
+		FirstSignalAt: now.Add(-time.Minute),
+	}
+	rec.Metadata.RuntimeLaunchID = "launch-1"
+	st.sessions["mer-1"] = rec
+
+	if err := m.ApplyActivitySignal(ctx, "mer-1", ports.ActivitySignal{
+		Valid: true, State: domain.ActivityActive, Event: "post-tool-use",
+		ToolName: "exec_command", ToolUseID: "call-2",
+		LaunchID: "launch-1", Timestamp: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got := st.sessions["mer-1"]
+	if got.Activity.State != domain.ActivityActive {
+		t.Fatalf("activity = %q, want active after the resumed turn's tool result", got.Activity.State)
+	}
+	var facts struct {
+		LaunchID    string `json:"launchId"`
+		ParentState string `json:"parentState"`
+	}
+	if got.Metadata.CodexActivityFacts == "" {
+		t.Fatal("codex facts stayed empty")
+	}
+	if err := json.Unmarshal([]byte(got.Metadata.CodexActivityFacts), &facts); err != nil {
+		t.Fatalf("codex facts = %q: %v", got.Metadata.CodexActivityFacts, err)
+	}
+	if facts.LaunchID != "launch-1" || facts.ParentState != string(domain.ActivityActive) {
+		t.Fatalf("codex facts = %+v, want launch-1/active", facts)
+	}
+
+	// Child-tagged spawn bookkeeping still must not clear a fresh marker
+	// (the parent may genuinely wait while a spawned child works, #259).
+	mustApply(t, m, "mer-1", ports.ActivitySignal{
+		Valid: true, State: domain.ActivityWaitingInput, Event: "permission-request",
+		LaunchID: "launch-1", Timestamp: now.Add(time.Second),
+	})
+	if state := stateOf(st, "mer-1"); state != domain.ActivityWaitingInput {
+		t.Fatalf("setup: state after permission request = %q, want waiting_input", state)
+	}
+	mustApply(t, m, "mer-1", ports.ActivitySignal{
+		Valid: true, State: domain.ActivityActive, Event: "subagent-spawn",
+		SubagentID: "call-9", LaunchID: "launch-1", Timestamp: now.Add(2 * time.Second),
+	})
+	if state := stateOf(st, "mer-1"); state != domain.ActivityWaitingInput {
+		t.Fatalf("state after child spawn = %q, want waiting_input", state)
 	}
 }
 

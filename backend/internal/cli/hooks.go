@@ -826,6 +826,10 @@ func (c *commandContext) runHook(ctx context.Context, agent, event string) error
 			if spawnID := codexSpawnToolUseID(payload); spawnID != "" {
 				subagentID = spawnID
 				event = "subagent-spawn"
+				// Child bookkeeping, not parent activity: child-tagged traffic
+				// cannot clear a needs-input marker (#259), and the parent's
+				// own next tool result reports active in its place.
+				state, hasActivity = "", false
 			}
 		}
 	}
