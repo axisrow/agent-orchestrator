@@ -65,8 +65,11 @@ func (d fixedSessionModeDefaults) DefaultSessionMode(context.Context) domain.Ses
 // chat launcher. Anything else means two writers on one conversation.
 
 type recordingLauncher struct {
-	preflightErr     error
-	startErr         error
+	preflightErr error
+	startErr     error
+	// startErrs is consumed one entry per StartChat call before startErr, so a
+	// test can fail the first attempts and let later ones succeed.
+	startErrs        []error
 	turnErr          error
 	live             bool
 	beforeStart      func(ChatStart)
@@ -177,6 +180,13 @@ func (l *recordingLauncher) StartChat(ctx context.Context, cfg ChatStart) (ChatS
 	l.started = append(l.started, cfg)
 	if l.beforeStart != nil {
 		l.beforeStart(cfg)
+	}
+	if len(l.startErrs) > 0 {
+		err := l.startErrs[0]
+		l.startErrs = l.startErrs[1:]
+		if err != nil {
+			return ChatStarted{}, err
+		}
 	}
 	if l.startErr != nil {
 		return ChatStarted{}, l.startErr

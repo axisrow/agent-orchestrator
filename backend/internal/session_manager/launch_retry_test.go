@@ -1,0 +1,372 @@
+package sessionmanager
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	browsersvc "github.com/aoagents/agent-orchestrator/backend/internal/service/browser"
+)
+
+// withZeroLaunchRetryBackoff removes the supervisor's waits so a whole retry
+// episode runs through the deferred queue without sleeping.
+func withZeroLaunchRetryBackoff(t *testing.T) {
+	t.Helper()
+	original := launchRetryBackoff
+	launchRetryBackoff = []time.Duration{0, 0, 0}
+	t.Cleanup(func() { launchRetryBackoff = original })
+}
+
+// routingTimeoutErr is the failure shape from #439: the provider's own
+// discovery times out at controller start.
+var routingTimeoutErr = errors.New("account/read failed: workspace routing discovery timed out (code -32603)")
+
+// A transient controller-start failure retries on its own and recovers the
+// session, with the attempt state visible while the supervisor works (#439).
+func TestSpawnAsyncChatTransientLaunchFailureAutoRetries(t *testing.T) {
+	withZeroLaunchRetryBackoff(t)
+	launcher := &recordingLauncher{startErrs: []error{routingTimeoutErr}}
+	m, st, _ := newChatManager(t, launcher)
+	m.browserCapabilities = browsersvc.NewAuthority()
+	deferred := deferredBackground(m)
+
+	rec, _, _, err := m.Spawn(context.Background(), asyncChatSpawnConfig("do the thing"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runInitialSpawn := (*deferred)[0]
+	*deferred = (*deferred)[1:]
+	runInitialSpawn()
+	failed := st.sessions[rec.ID]
+	if failed.ProvisionState != domain.SessionProvisionFailed {
+		t.Fatalf("provision state = %q, want failed", failed.ProvisionState)
+	}
+	if failed.ProvisionAttempts == nil || failed.ProvisionAttempts.Attempts != 1 ||
+		failed.ProvisionAttempts.NextRetryAt == nil {
+		t.Fatalf("attempt state = %+v, want attempt 1 with a next-retry time", failed.ProvisionAttempts)
+	}
+	if failed.IsTerminated {
+		t.Fatal("failed start terminated the session")
+	}
+
+	// The scheduled attempt reuses the Resume path and rebuilds the start.
+	for len(*deferred) > 0 {
+		(*deferred)[0]()
+		*deferred = (*deferred)[1:]
+	}
+	recovered := st.sessions[rec.ID]
+	if recovered.ProvisionState != domain.SessionProvisionReady {
+		t.Fatalf("provision state after auto retry = %q, want ready", recovered.ProvisionState)
+	}
+	if len(launcher.started) != 2 {
+		t.Fatalf("controller starts = %d, want the failed attempt plus the retry", len(launcher.started))
+	}
+	// The episode ended with the recovery: the counter clears, so a later exit
+	// of this session starts a fresh budget.
+	if state := recovered.ProvisionAttempts; state != nil {
+		t.Fatalf("attempt state after recovery = %+v, want cleared", state)
+	}
+}
+
+// Every automatic attempt fails: the episode exhausts its budget, the failed
+// session stays resumable with the final error visible, and nothing retries
+// behind the user's back afterwards.
+func TestSpawnAsyncChatTransientLaunchFailureExhaustsAttempts(t *testing.T) {
+	withZeroLaunchRetryBackoff(t)
+	launcher := &recordingLauncher{startErrs: []error{routingTimeoutErr, routingTimeoutErr, routingTimeoutErr, routingTimeoutErr}}
+	m, st, _ := newChatManager(t, launcher)
+	m.browserCapabilities = browsersvc.NewAuthority()
+	deferred := deferredBackground(m)
+
+	rec, _, _, err := m.Spawn(context.Background(), asyncChatSpawnConfig("do the thing"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runInitialSpawn := (*deferred)[0]
+	*deferred = (*deferred)[1:]
+	runInitialSpawn()
+	drainDeferred(deferred)
+	final := st.sessions[rec.ID]
+	if final.ProvisionState != domain.SessionProvisionFailed {
+		t.Fatalf("provision state = %q, want failed after the budget ran out", final.ProvisionState)
+	}
+	if state := final.ProvisionAttempts; state == nil || state.Attempts != launchRetryLimit ||
+		state.Limit != launchRetryLimit || state.NextRetryAt != nil {
+		t.Fatalf("attempt state = %+v, want exhausted %d of %d without a countdown", state, launchRetryLimit, launchRetryLimit)
+	}
+	if final.IsTerminated {
+		t.Fatal("exhausted episode terminated the session; Resume must stay")
+	}
+	if len(launcher.started) != launchRetryLimit+1 {
+		t.Fatalf("controller starts = %d, want initial plus %d attempts", len(launcher.started), launchRetryLimit)
+	}
+}
+
+// A configuration failure cannot succeed on a retry: no attempt is scheduled,
+// the failed card shows immediately.
+func TestSpawnAsyncChatConfigLaunchFailureDoesNotRetry(t *testing.T) {
+	withZeroLaunchRetryBackoff(t)
+	launcher := &recordingLauncher{startErr: errors.New("codex: unknown model gpt-nope for account")}
+	m, st, _ := newChatManager(t, launcher)
+	m.browserCapabilities = browsersvc.NewAuthority()
+	deferred := deferredBackground(m)
+
+	rec, _, _, err := m.Spawn(context.Background(), asyncChatSpawnConfig("do the thing"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	(*deferred)[0]()
+	final := st.sessions[rec.ID]
+	if final.ProvisionState != domain.SessionProvisionFailed {
+		t.Fatalf("provision state = %q, want failed", final.ProvisionState)
+	}
+	if final.ProvisionAttempts != nil {
+		t.Fatalf("attempt state = %+v, want none for a configuration failure", final.ProvisionAttempts)
+	}
+	if len(launcher.started) != 1 {
+		t.Fatalf("controller starts = %d, want exactly the failed attempt", len(launcher.started))
+	}
+}
+
+// workspaceFailureIsNotRetried pins the stage filter: a workspace failure is
+// a deterministic local fact, not a provider outage, so no retry is armed.
+func TestSpawnAsyncChatWorkspaceFailureDoesNotRetry(t *testing.T) {
+	withZeroLaunchRetryBackoff(t)
+	launcher := &recordingLauncher{}
+	m, st, _ := newChatManager(t, launcher)
+	m.browserCapabilities = browsersvc.NewAuthority()
+	deferred := deferredBackground(m)
+	ws := m.workspace.(*fakeWorkspace)
+	ws.createErr = errors.New("branch already checked out")
+
+	rec, _, _, err := m.Spawn(context.Background(), asyncChatSpawnConfig("do the thing"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	(*deferred)[0]()
+	final := st.sessions[rec.ID]
+	if final.ProvisionState != domain.SessionProvisionFailed || final.ProvisionAttempts != nil {
+		t.Fatalf("workspace failure left %+v, want failed with no attempt state", final)
+	}
+}
+
+// resumeStub replaces the supervisor's resume call, so the post-exit state
+// machine is tested without the full chat resume machinery (which its own
+// tests already cover). resume simulates the real resume's durable outcome:
+// on success the agent is live again, so the row leaves the exited state.
+type resumeStub struct {
+	st      *fakeStore
+	id      domain.SessionID
+	started int
+	fail    func(n int) error
+}
+
+func (r *resumeStub) resumeForLaunchRetry(_ context.Context, id domain.SessionID) error {
+	r.started++
+	if err := r.fail(r.started); err != nil {
+		return err
+	}
+	rec := r.st.sessions[id]
+	rec.Activity.State = domain.ActivityIdle
+	r.st.sessions[id] = rec
+	return nil
+}
+
+// seededExitedSession installs a worker whose agent exited on its own —
+// provision ready, no deliberate release — the shape the #439 flap leaves.
+func seededExitedSession(t *testing.T, st *fakeStore) domain.SessionRecord {
+	t.Helper()
+	rec := domain.SessionRecord{
+		ID:      domain.SessionID("flap-1"),
+		Kind:    domain.KindWorker,
+		Harness: domain.HarnessCodex,
+		Mode:    domain.SessionModeChat,
+		Activity: domain.Activity{
+			State:          domain.ActivityExited,
+			LastActivityAt: time.Now(),
+		},
+		ProvisionState: domain.SessionProvisionReady,
+		Metadata: domain.SessionMetadata{
+			WorkspacePath:          "/work/flap",
+			Branch:                 "ao/flap-1/root",
+			ProviderConversationID: "thread-flap",
+		},
+	}
+	st.sessions[rec.ID] = rec
+	return rec
+}
+
+// drainDeferred runs every queued background function the manager produced.
+func drainDeferred(deferred *[]func()) {
+	for len(*deferred) > 0 {
+		(*deferred)[0]()
+		*deferred = (*deferred)[1:]
+	}
+}
+
+// The flap cycle: an agent that died on its own restarts automatically; a
+// repeat death consumes the next attempt; the budget eventually runs out and
+// the session is left exited with the final state and Resume (#439).
+func TestAutoRestartFlappingAgentExhaustsThenStops(t *testing.T) {
+	withZeroLaunchRetryBackoff(t)
+	launcher := &recordingLauncher{}
+	m, st, _ := newChatManager(t, launcher)
+	m.browserCapabilities = browsersvc.NewAuthority()
+	deferred := deferredBackground(m)
+	rec := seededExitedSession(t, st)
+	stub := &resumeStub{st: st, id: rec.ID, fail: func(n int) error {
+		if n < launchRetryLimit {
+			return routingTimeoutErr // transient: dies again at first turn
+		}
+		return errors.New("codex: unknown model gpt-nope") // terminal on the last try
+	}}
+	m.launchRetryResume = stub.resumeForLaunchRetry
+
+	for range launchRetryLimit {
+		if err := m.AutoRestartLaunches(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		drainDeferred(deferred)
+	}
+	if stub.started != launchRetryLimit {
+		t.Fatalf("auto restarts = %d, want the full budget", stub.started)
+	}
+	final := st.sessions[rec.ID]
+	if final.Activity.State != domain.ActivityExited {
+		t.Fatalf("activity = %q, want exited after the budget ran out", final.Activity.State)
+	}
+	if state := final.ProvisionAttempts; state == nil || state.Attempts != launchRetryLimit || state.NextRetryAt != nil {
+		t.Fatalf("attempt state = %+v, want exhausted without a countdown", state)
+	}
+	// The exhausted episode must not re-arm: sweeping again starts nothing.
+	if err := m.AutoRestartLaunches(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(*deferred) != 0 {
+		t.Fatalf("sweep after exhaustion scheduled %d attempts, want none", len(*deferred))
+	}
+}
+
+// A recovered auto restart clears the episode, and the sweep neither restarts
+// a live-again session nor one whose terminal AO released on purpose.
+func TestAutoRestartRecoversAndSweepRespectsEligibility(t *testing.T) {
+	withZeroLaunchRetryBackoff(t)
+	launcher := &recordingLauncher{}
+	m, st, _ := newChatManager(t, launcher)
+	m.browserCapabilities = browsersvc.NewAuthority()
+	deferred := deferredBackground(m)
+	rec := seededExitedSession(t, st)
+	stub := &resumeStub{st: st, id: rec.ID, fail: func(n int) error {
+		if n == 1 {
+			return routingTimeoutErr
+		}
+		return nil
+	}}
+	m.launchRetryResume = stub.resumeForLaunchRetry
+
+	if err := m.AutoRestartLaunches(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	drainDeferred(deferred)
+	if stub.started != 2 {
+		t.Fatalf("auto restarts = %d, want the failed attempt plus the recovery", stub.started)
+	}
+	if state := st.sessions[rec.ID].ProvisionAttempts; state != nil {
+		t.Fatalf("attempt state after recovery = %+v, want cleared", state)
+	}
+	// A live-again session is not a candidate.
+	if err := m.AutoRestartLaunches(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(*deferred) != 0 {
+		t.Fatalf("sweep of a recovered session scheduled %d attempts, want none", len(*deferred))
+	}
+
+	// A deliberately released terminal (AO stopped it on purpose) is not one
+	// either: runtime_released_launch_id must name the CURRENT launch.
+	rec = st.sessions[rec.ID]
+	rec.Activity.State = domain.ActivityExited
+	rec.Metadata.RuntimeLaunchID = "launch-2"
+	rec.Metadata.RuntimeReleasedLaunchID = "launch-2"
+	st.sessions[rec.ID] = rec
+	if err := m.AutoRestartLaunches(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(*deferred) != 0 {
+		t.Fatalf("sweep of a released launch scheduled %d attempts, want none", len(*deferred))
+	}
+}
+
+// A session the user parked exited long ago must not come back to life when
+// the supervisor's sweep first sees it (fresh daemon boot, mass upgrade):
+// only fresh exits arm a fresh episode.
+func TestAutoRestartSkipsParkedExitedSessions(t *testing.T) {
+	withZeroLaunchRetryBackoff(t)
+	launcher := &recordingLauncher{}
+	m, st, _ := newChatManager(t, launcher)
+	m.browserCapabilities = browsersvc.NewAuthority()
+	deferred := deferredBackground(m)
+	rec := seededExitedSession(t, st)
+	rec.Activity.LastActivityAt = time.Now().Add(-2 * launchRestartWindow)
+	st.sessions[rec.ID] = rec
+	stub := &resumeStub{st: st, id: rec.ID}
+	m.launchRetryResume = stub.resumeForLaunchRetry
+
+	if err := m.AutoRestartLaunches(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(*deferred) != 0 {
+		t.Fatalf("sweep armed %d attempts for a parked session, want none", len(*deferred))
+	}
+	if st.sessions[rec.ID].ProvisionAttempts != nil {
+		t.Fatalf("parked session grew attempt state %+v, want none", st.sessions[rec.ID].ProvisionAttempts)
+	}
+}
+
+// launchFailureRetryable sorts the provider-shaped failures: timeouts and
+// connection failures retry, configuration does not.
+func TestLaunchFailureRetryableClassification(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"routing timeout", routingTimeoutErr, true},
+		{"deadline", context.DeadlineExceeded, true},
+		{"connection refused", errors.New("dial tcp 127.0.0.1:443: connection refused"), true},
+		{"connection reset", errors.New("read: connection reset by peer"), true},
+		{"canceled stop", context.Canceled, false},
+		{"unknown model", errors.New("codex: unknown model gpt-nope"), false},
+		{"binary missing", ports.ErrAgentBinaryNotFound, false},
+		{"chat unsupported", ports.ErrChatUnsupported, false},
+		{"not logged in", errors.New("codex: Not logged in"), false},
+		{"unauthorized", errors.New("401 unauthorized from provider"), false},
+	}
+	for _, tc := range cases {
+		if got := launchFailureRetryable(tc.err); got != tc.want {
+			t.Fatalf("%s: retryable = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// A manual resume drops the episode: the counter clears and the next failure
+// starts a fresh budget.
+func TestManualResumeClearsLaunchRetryEpisode(t *testing.T) {
+	withZeroLaunchRetryBackoff(t)
+	launcher := &recordingLauncher{}
+	m, st, _ := newChatManager(t, launcher)
+	rec := seededExitedSession(t, st)
+	st.sessions[rec.ID] = func(r domain.SessionRecord) domain.SessionRecord {
+		r.ProvisionAttempts = &domain.SessionProvisionAttempts{Attempts: launchRetryLimit, Limit: launchRetryLimit, LastError: routingTimeoutErr.Error()}
+		return r
+	}(st.sessions[rec.ID])
+
+	m.clearLaunchRetry(context.Background(), rec.ID)
+	if state := st.sessions[rec.ID].ProvisionAttempts; state != nil {
+		t.Fatalf("attempt state after manual resume = %+v, want cleared", state)
+	}
+}
