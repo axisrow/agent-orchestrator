@@ -785,6 +785,35 @@ func TestHooks_CodexSubagentEventsCarryChildIdentity(t *testing.T) {
 	}
 }
 
+// A completed regular tool call is proof the codex turn is executing again,
+// so its hook carries the active state: the lifecycle's waiting-input rule
+// (#259) clears the marker on main-turn tool events, and codex's hook set has
+// no other mid-turn signal once a PermissionRequest recorded waiting_input
+// (issue #438).
+func TestHooks_CodexToolResultIsTurnActivity(t *testing.T) {
+	t.Setenv("AO_SESSION_ID", "ao-7")
+	t.Setenv("AO_RUNTIME_LAUNCH_ID", "launch-3")
+	cfg := setConfigEnv(t)
+	srv, capture := activityServer(t, http.StatusOK, `{"ok":true}`)
+	writeRunFileFor(t, cfg, srv)
+	payload := `{"session_id":"native-root","tool_name":"exec_command","tool_use_id":"call-2","tool_response":"done"}`
+	_, _, err := executeCLI(t, Deps{
+		In:           strings.NewReader(payload),
+		ProcessAlive: func(int) bool { return true },
+	}, "hooks", "codex", "post-tool-use")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req setActivityAPIRequest
+	if err := json.Unmarshal([]byte(capture.body), &req); err != nil {
+		t.Fatal(err)
+	}
+	if req.Event != "post-tool-use" || req.State != "active" || req.ToolName != "exec_command" || req.ToolUseID != "call-2" ||
+		req.SubagentID != "" || req.AgentSessionID != "native-root" || req.LaunchID != "launch-3" {
+		t.Fatalf("tool result request = %+v", req)
+	}
+}
+
 func TestHooks_CodexSpawnToolResultCarriesProvisionalChild(t *testing.T) {
 	t.Setenv("AO_SESSION_ID", "ao-7")
 	t.Setenv("AO_RUNTIME_LAUNCH_ID", "launch-3")
