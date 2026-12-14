@@ -14345,6 +14345,8 @@ components:
           type: string
         projectId:
           type: string
+        provisionAttempts:
+          $ref: '#/components/schemas/DomainSessionProvisionAttempts'
         provisionError:
           type: string
         provisionState:
@@ -15679,6 +15681,25 @@ components:
       - mode
       - reviewId
       - harness
+      type: object
+    DomainSessionProvisionAttempts:
+      properties:
+        attempts:
+          type: integer
+        done:
+          type: boolean
+        lastError:
+          type: string
+        limit:
+          type: integer
+        nextRetryAt:
+          format: date-time
+          type:
+          - "null"
+          - string
+      required:
+      - attempts
+      - limit
       type: object
     EndpointsResponse:
       properties:

@@ -768,6 +768,7 @@ type Session struct {
 	ReviewOnly                       bool
 	ProviderBaseURL                  string
 	ProviderModel                    string
+	ProvisionAttempts                sql.NullString
 }
 
 type SessionAgentAccount struct {

@@ -416,6 +416,14 @@ type Store interface {
 	// resurrecting sessions the user intentionally terminated.
 	DeleteSessionWorktrees(ctx context.Context, id domain.SessionID) error
 	SetSessionProvisionState(ctx context.Context, id domain.SessionID, state domain.SessionProvisionState, message string, now time.Time) (bool, error)
+	// SetSessionProvisionAttempts publishes the launch-retry supervisor's
+	// visible attempt state; nil clears it. Best effort like the other narrow
+	// provision writes.
+	SetSessionProvisionAttempts(ctx context.Context, id domain.SessionID, attempts *domain.SessionProvisionAttempts, now time.Time) error
+	// ListLaunchRetryCandidates names the session ids the launch-retry sweep
+	// considers: failed starts and agents that exited without a deliberate
+	// release. Eligibility is re-checked against the full record in Go.
+	ListLaunchRetryCandidates(ctx context.Context) ([]domain.SessionID, error)
 	SetSessionProvisionSteps(ctx context.Context, id domain.SessionID, steps []domain.SessionProvisionStep, now time.Time) error
 	SetSessionProvisionedWorkspace(ctx context.Context, id domain.SessionID, branch, workspacePath, workspaceRepoPath string, now time.Time) (bool, error)
 	SetSessionTaskBranch(ctx context.Context, id domain.SessionID, expectedBranch, branch string, repoBranches map[string]string, now time.Time) (bool, error)
@@ -512,6 +520,15 @@ type Manager struct {
 	backgroundWorkers sync.WaitGroup
 	asyncChatSpawnsMu sync.Mutex
 	asyncChatSpawns   map[domain.SessionID]*asyncChatSpawnRun
+	// launchRetryMu guards the launch-retry supervisor's in-memory pending set.
+	// The durable attempt counter lives on the session row (ProvisionAttempts);
+	// this set only de-duplicates scheduling across the failure hook and the
+	// sweep, and dies with the daemon (the sweep re-arms from the row).
+	launchRetryMu      sync.Mutex
+	launchRetryPending map[domain.SessionID]bool
+	// launchRetryResume replaces the supervisor's resume call. Nil in
+	// production; tests stub it to drive the state machine deterministically.
+	launchRetryResume func(ctx context.Context, id domain.SessionID, attempt int) error
 	// killTeardown bounds Kill's detached teardown. Zero means
 	// killTeardownBudget; tests shrink it to prove what survives its expiry.
 	killTeardown time.Duration
@@ -1007,6 +1024,7 @@ func New(d Deps) *Manager {
 		taskPreparations:               make(map[domain.TaskPreparationToken]*taskPreparation),
 		taskNamingSlots:                make(chan struct{}, 4),
 		asyncChatSpawns:                make(map[domain.SessionID]*asyncChatSpawnRun),
+		launchRetryPending:             make(map[domain.SessionID]bool),
 		taskPreparationTTL:             defaultTaskPreparationTTL,
 		openTranscriptFile:             os.Open,
 		lookPath:                       d.LookPath,
@@ -3470,7 +3488,14 @@ func (m *Manager) WakeHibernatedChat(ctx context.Context, id domain.SessionID) e
 // identity and never changes the durable terminated flag as an intermediate
 // step.
 func (m *Manager) ResumeAgentWithMode(ctx context.Context, id domain.SessionID) (result RestoreResult, err error) {
-	return m.resumeAgentWithOperation(ctx, id, false, "resume agent")
+	// A manual resume takes the episode over: drop any pending automatic
+	// attempt, and on success start the attempt counter fresh.
+	m.clearLaunchRetry(ctx, id)
+	result, err = m.resumeAgentWithOperation(ctx, id, false, "resume agent")
+	if err == nil {
+		m.clearLaunchRetry(ctx, id)
+	}
+	return result, err
 }
 
 // ResumeAgentForProviderSwitch relaunches an agent exited by a provider or

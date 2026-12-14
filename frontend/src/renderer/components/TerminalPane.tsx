@@ -1580,6 +1580,13 @@ function TerminalEndedStrip({ canRestore, error, isRestoring, onRestore, reviewS
 	const terminated = variant === "session" && session && !sessionIsActive(session);
 	const agentExited = variant === "session" && sessionAgentExited(session);
 	const startupFailed = variant === "session" && session?.provisionState === "failed";
+	// The launch-retry supervisor's episode, while one is live: the pane says
+	// the daemon is still trying and shows the countdown, so a transient
+	// launch failure never reads as a dead session (#439).
+	const attempts = variant === "session" ? session?.provisionAttempts : undefined;
+	const attemptsRetrySeconds = attempts?.nextRetryAt
+		? Math.max(0, Math.ceil((new Date(attempts.nextRetryAt).getTime() - Date.now()) / 1000))
+		: null;
 	const heading = reviewDelivered
 		? t("terminal.reviewCompleted")
 		: startupFailed
@@ -1614,6 +1621,16 @@ function TerminalEndedStrip({ canRestore, error, isRestoring, onRestore, reviewS
 					<div className="mt-0.5 text-xs text-muted-foreground">
 						{startupFailed && session?.provisionError ? session.provisionError : agentExited ? t("terminal.agentExitedHelp") : message}
 					</div>
+					{attempts ? (
+						<div className="mt-0.5 text-xs text-muted-foreground">
+							{attemptsRetrySeconds !== null
+								? `${t("terminal.launchRetrying", { attempt: attempts.attempts, limit: attempts.limit })} · ${t("terminal.launchRetryNext", { seconds: attemptsRetrySeconds })}`
+								: attempts.done || attempts.attempts >= attempts.limit
+									? t("terminal.launchRetryExhausted")
+									: t("terminal.launchRetrying", { attempt: attempts.attempts, limit: attempts.limit })}
+							{attempts.lastError ? ` · ${attempts.lastError}` : ""}
+						</div>
+					) : null}
 				</div>
 				{error && <div className="max-w-content-max truncate text-xs text-destructive">{error}</div>}
 				{variant === "session" && session ? <ResumeAgentControl session={session} /> : null}

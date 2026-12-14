@@ -329,6 +329,42 @@ func (f *fakeStore) SetSessionProvisionSteps(_ context.Context, id domain.Sessio
 	return nil
 }
 
+func (f *fakeStore) SetSessionProvisionAttempts(_ context.Context, id domain.SessionID, attempts *domain.SessionProvisionAttempts, now time.Time) error {
+	rec, ok := f.sessions[id]
+	if !ok {
+		return nil
+	}
+	// Mirror the SQL guard: clearing an already-clear row writes nothing.
+	if attempts == nil && rec.ProvisionAttempts == nil {
+		return nil
+	}
+	rec.ProvisionAttempts = attempts
+	rec.UpdatedAt = now
+	f.sessions[id] = rec
+	return nil
+}
+
+func (f *fakeStore) ListLaunchRetryCandidates(ctx context.Context) ([]domain.SessionID, error) {
+	records, err := f.ListAllSessions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var ids []domain.SessionID
+	for _, rec := range records {
+		if rec.IsTerminated || rec.IsTaskPreparation || rec.HibernatedAt != nil {
+			continue
+		}
+		if rec.Kind != domain.KindWorker && rec.Kind != domain.KindOrchestrator {
+			continue
+		}
+		if rec.ProvisionState == domain.SessionProvisionFailed ||
+			(rec.Activity.State == domain.ActivityExited && !rec.RuntimeReleased()) {
+			ids = append(ids, rec.ID)
+		}
+	}
+	return ids, nil
+}
+
 func (f *fakeStore) PromoteTaskPreparation(_ context.Context, id domain.SessionID, rec domain.SessionRecord) (bool, error) {
 	if f.promoteTaskErr != nil {
 		err := f.promoteTaskErr

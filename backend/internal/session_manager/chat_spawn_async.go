@@ -280,6 +280,10 @@ func (m *Manager) completeAsyncChatSpawn(ctx context.Context, in asyncChatSpawn)
 		return
 	}
 	m.logAsyncChatSpawnStage(id, "mark_ready", stageStarted)
+	// A completed start ends any launch-retry episode: the counter clears, so
+	// a later exit begins a fresh budget. Written only on success, after the
+	// start is fully up.
+	_ = m.store.SetSessionProvisionAttempts(ctx, id, nil, m.clock())
 	progress.complete(ctx, domain.SessionProvisionStepAgent)
 	// Only a start that succeeded gets a generated branch name.
 	namingHandedOff = true
@@ -389,6 +393,9 @@ func (m *Manager) failAsyncChatSpawn(ctx context.Context, id domain.SessionID, c
 	if _, err := m.setProvisionState(cleanupCtx, id, domain.SessionProvisionFailed, message); err != nil {
 		m.logger.Error("spawn: record failed start", "sessionID", id, "error", err)
 	}
+	// A transient provider-side failure retries on its own, with a visible
+	// attempt counter, instead of waiting for the user to hammer Resume (#439).
+	m.scheduleLaunchRetry(id, cause)
 }
 
 // retryFailedChatSpawn reuses the published session and durable turn queue.

@@ -1452,6 +1452,47 @@ describe("terminal restore", () => {
 		} finally { view.restore(); }
 	});
 
+	// #439: while the daemon retries a start, the pane shows the attempt
+	// counter and the countdown instead of reading as a dead session.
+	it("shows the automatic retry episode while a launch failure retries", () => {
+		terminalState.value = "exited";
+		const view = renderPane({
+			...worker,
+			activity: { state: "exited", lastActivityAt: "2026-06-10T00:00:00Z" },
+			provisionState: "failed",
+			provisionAttempts: { attempts: 1, limit: 3, lastError: "workspace routing discovery timed out", nextRetryAt: new Date(Date.now() + 5000).toISOString() },
+		});
+		try {
+			expect(screen.getByText("Retrying launch — attempt 1 of 3 · next retry in 5s · workspace routing discovery timed out")).toBeInTheDocument();
+		} finally { view.restore(); }
+	});
+
+	// A running attempt has no countdown either; it must not read as exhausted.
+	it("shows a running attempt as in progress", () => {
+		terminalState.value = "exited";
+		const view = renderPane({
+			...worker,
+			activity: { state: "exited", lastActivityAt: "2026-06-10T00:00:00Z" },
+			provisionAttempts: { attempts: 2, limit: 3, lastError: "workspace routing discovery timed out" },
+		});
+		try {
+			expect(screen.getByText("Retrying launch — attempt 2 of 3 · workspace routing discovery timed out")).toBeInTheDocument();
+			expect(screen.queryByText("Automatic retries exhausted; Resume to start it yourself")).not.toBeInTheDocument();
+		} finally { view.restore(); }
+	});
+
+	it("shows exhausted retries without a countdown", () => {
+		terminalState.value = "exited";
+		const view = renderPane({
+			...worker,
+			activity: { state: "exited", lastActivityAt: "2026-06-10T00:00:00Z" },
+			provisionAttempts: { attempts: 3, limit: 3, lastError: "workspace routing discovery timed out", done: true },
+		});
+		try {
+			expect(screen.getByText("Automatic retries exhausted; Resume to start it yourself · workspace routing discovery timed out")).toBeInTheDocument();
+		} finally { view.restore(); }
+	});
+
 	it("preserves Restore controls after a cached attachment reports a fatal pane error", async () => {
 		terminalState.value = "error";
 		terminalError.value = "terminal handle missing";

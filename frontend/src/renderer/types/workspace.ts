@@ -105,6 +105,21 @@ export type SessionProvisionStep = {
 	endedAt?: string;
 };
 
+/**
+ * The launch-retry supervisor's visible state: automatic start attempts
+ * measured against their limit, the last failure, and when the next automatic
+ * attempt fires. Absent while no automatic retry is in play.
+ */
+export type SessionProvisionAttempts = {
+	attempts: number;
+	limit: number;
+	lastError?: string;
+	/** ISO timestamp of the next automatic attempt, while one is scheduled. */
+	nextRetryAt?: string | null;
+	/** The episode has closed (budget spent, or a failure no retry can fix). */
+	done?: boolean;
+};
+
 	/** The session's current launch still runs a harness release an update has replaced. */
 export type SessionStaleBinary = { version: string; since: string; switchFailedAt?: string };
 
@@ -178,6 +193,12 @@ export type WorkspaceSession = {
 	 * "running" on a failed session is the step that failed.
 	 */
 	provisionSteps?: SessionProvisionStep[];
+	/**
+	 * Automatic start retries the daemon is running for this session: how many
+	 * attempts have run against the limit, the last error, and when the next
+	 * one fires. Present only while the launch-retry supervisor has an episode.
+	 */
+	provisionAttempts?: SessionProvisionAttempts;
 	/** Set while the task's generated branch name is on the way; keep `branch` private meanwhile. */
 	branchNaming?: boolean;
 	/** Set while this launch runs a harness release an update replaced; it moves to `version` when idle. */

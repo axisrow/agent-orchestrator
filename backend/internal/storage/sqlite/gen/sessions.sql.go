@@ -223,7 +223,7 @@ SELECT id, project_id, num, issue_id, kind, harness,
     conversation_checkpoint_unsettled, conversation_checkpoint_turn_id, native_checkpoint_evidence,
     native_transcript_path, auto_inject_review, auto_inject_ci, auto_review_enabled, review_only, model, effort, session_permissions,
     requested_output,
-    provision_state, provision_error, provision_steps, branch_naming, temporary_branch, is_task_preparation, automation_run_id, automation_launch_completed,
+    provision_state, provision_error, provision_steps, provision_attempts, branch_naming, temporary_branch, is_task_preparation, automation_run_id, automation_launch_completed,
     provider_base_url, provider_model, claude_activity_facts, codex_activity_facts,
     hibernated_at, stale_binary_since, stale_binary_version, stale_binary_launch, stale_binary_switch_failed_at,
     client_request_id, client_request_hash, client_request_committed,
@@ -294,6 +294,7 @@ type GetSessionRow struct {
 	ProvisionState                   domain.SessionProvisionState
 	ProvisionError                   string
 	ProvisionSteps                   string
+	ProvisionAttempts                sql.NullString
 	BranchNaming                     bool
 	TemporaryBranch                  string
 	IsTaskPreparation                bool
@@ -380,6 +381,7 @@ func (q *Queries) GetSession(ctx context.Context, id domain.SessionID) (GetSessi
 		&i.ProvisionState,
 		&i.ProvisionError,
 		&i.ProvisionSteps,
+		&i.ProvisionAttempts,
 		&i.BranchNaming,
 		&i.TemporaryBranch,
 		&i.IsTaskPreparation,
@@ -417,7 +419,7 @@ SELECT id, project_id, num, issue_id, kind, harness,
     conversation_checkpoint_unsettled, conversation_checkpoint_turn_id, native_checkpoint_evidence,
     native_transcript_path, auto_inject_review, auto_inject_ci, auto_review_enabled, review_only, model, effort, session_permissions,
     requested_output,
-    provision_state, provision_error, provision_steps, branch_naming, temporary_branch, is_task_preparation, automation_run_id, automation_launch_completed,
+    provision_state, provision_error, provision_steps, provision_attempts, branch_naming, temporary_branch, is_task_preparation, automation_run_id, automation_launch_completed,
     provider_base_url, provider_model, claude_activity_facts, codex_activity_facts,
     hibernated_at, stale_binary_since, stale_binary_version, stale_binary_launch, stale_binary_switch_failed_at,
     client_request_id, client_request_hash, client_request_committed,
@@ -488,6 +490,7 @@ type GetSessionByAutomationRunIDRow struct {
 	ProvisionState                   domain.SessionProvisionState
 	ProvisionError                   string
 	ProvisionSteps                   string
+	ProvisionAttempts                sql.NullString
 	BranchNaming                     bool
 	TemporaryBranch                  string
 	IsTaskPreparation                bool
@@ -574,6 +577,7 @@ func (q *Queries) GetSessionByAutomationRunID(ctx context.Context, automationRun
 		&i.ProvisionState,
 		&i.ProvisionError,
 		&i.ProvisionSteps,
+		&i.ProvisionAttempts,
 		&i.BranchNaming,
 		&i.TemporaryBranch,
 		&i.IsTaskPreparation,
@@ -776,7 +780,7 @@ SELECT id, project_id, num, issue_id, kind, harness,
     conversation_checkpoint_unsettled, conversation_checkpoint_turn_id, native_checkpoint_evidence,
     native_transcript_path, auto_inject_review, auto_inject_ci, auto_review_enabled, review_only, model, effort, session_permissions,
     requested_output,
-    provision_state, provision_error, provision_steps, branch_naming, temporary_branch, is_task_preparation, automation_run_id, automation_launch_completed,
+    provision_state, provision_error, provision_steps, provision_attempts, branch_naming, temporary_branch, is_task_preparation, automation_run_id, automation_launch_completed,
     provider_base_url, provider_model, claude_activity_facts, codex_activity_facts,
     hibernated_at, stale_binary_since, stale_binary_version, stale_binary_launch, stale_binary_switch_failed_at,
     client_request_id, client_request_hash, client_request_committed,
@@ -847,6 +851,7 @@ type ListAllSessionsRow struct {
 	ProvisionState                   domain.SessionProvisionState
 	ProvisionError                   string
 	ProvisionSteps                   string
+	ProvisionAttempts                sql.NullString
 	BranchNaming                     bool
 	TemporaryBranch                  string
 	IsTaskPreparation                bool
@@ -939,6 +944,7 @@ func (q *Queries) ListAllSessions(ctx context.Context) ([]ListAllSessionsRow, er
 			&i.ProvisionState,
 			&i.ProvisionError,
 			&i.ProvisionSteps,
+			&i.ProvisionAttempts,
 			&i.BranchNaming,
 			&i.TemporaryBranch,
 			&i.IsTaskPreparation,
@@ -983,6 +989,46 @@ ORDER BY id
 
 func (q *Queries) ListChatHibernationCandidates(ctx context.Context) ([]domain.SessionID, error) {
 	rows, err := q.db.QueryContext(ctx, listChatHibernationCandidates)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []domain.SessionID{}
+	for rows.Next() {
+		var id domain.SessionID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listLaunchRetryCandidates = `-- name: ListLaunchRetryCandidates :many
+SELECT id FROM sessions
+WHERE is_terminated = 0 AND is_task_preparation = 0 AND hibernated_at IS NULL
+    AND kind IN ('worker', 'orchestrator')
+    AND session_mode IN ('chat', 'tui')
+    AND (provision_state = 'failed'
+        OR (activity_state = 'exited'
+            AND NOT (COALESCE(runtime_launch_id, '') <> ''
+                AND runtime_released_launch_id = runtime_launch_id)))
+ORDER BY id
+`
+
+// Sessions the launch-retry sweep may have to restart: not terminated, not a
+// hidden preparation, no pending hibernation, and either a failed start or an
+// agent that exited without AO having released its terminal on purpose (a
+// released launch is a deliberate stop, not a crash). Kind, mode, attempt
+// budget and error class are re-checked in Go against the full record.
+func (q *Queries) ListLaunchRetryCandidates(ctx context.Context) ([]domain.SessionID, error) {
+	rows, err := q.db.QueryContext(ctx, listLaunchRetryCandidates)
 	if err != nil {
 		return nil, err
 	}
@@ -1061,7 +1107,7 @@ SELECT id, project_id, num, issue_id, kind, harness,
     conversation_checkpoint_unsettled, conversation_checkpoint_turn_id, native_checkpoint_evidence,
     native_transcript_path, auto_inject_review, auto_inject_ci, auto_review_enabled, review_only, model, effort, session_permissions,
     requested_output,
-    provision_state, provision_error, provision_steps, branch_naming, temporary_branch, is_task_preparation, automation_run_id, automation_launch_completed,
+    provision_state, provision_error, provision_steps, provision_attempts, branch_naming, temporary_branch, is_task_preparation, automation_run_id, automation_launch_completed,
     provider_base_url, provider_model, claude_activity_facts, codex_activity_facts,
     hibernated_at, stale_binary_since, stale_binary_version, stale_binary_launch, stale_binary_switch_failed_at,
     client_request_id, client_request_hash, client_request_committed,
@@ -1132,6 +1178,7 @@ type ListSessionsByProjectRow struct {
 	ProvisionState                   domain.SessionProvisionState
 	ProvisionError                   string
 	ProvisionSteps                   string
+	ProvisionAttempts                sql.NullString
 	BranchNaming                     bool
 	TemporaryBranch                  string
 	IsTaskPreparation                bool
@@ -1224,6 +1271,7 @@ func (q *Queries) ListSessionsByProject(ctx context.Context, projectID *domain.P
 			&i.ProvisionState,
 			&i.ProvisionError,
 			&i.ProvisionSteps,
+			&i.ProvisionAttempts,
 			&i.BranchNaming,
 			&i.TemporaryBranch,
 			&i.IsTaskPreparation,
@@ -1860,6 +1908,34 @@ type SetSessionPreviewURLParams struct {
 // trigger and the desktop browser panel re-navigates / refreshes.
 func (q *Queries) SetSessionPreviewURL(ctx context.Context, arg SetSessionPreviewURLParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, setSessionPreviewURL, arg.PreviewURL, arg.UpdatedAt, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const setSessionProvisionAttempts = `-- name: SetSessionProvisionAttempts :execrows
+UPDATE sessions SET
+    provision_attempts = ?1,
+    updated_at = ?2
+WHERE id = ?3
+  AND (provision_attempts IS NOT NULL OR ?1 IS NOT NULL)
+`
+
+type SetSessionProvisionAttemptsParams struct {
+	ProvisionAttempts sql.NullString
+	UpdatedAt         time.Time
+	ID                domain.SessionID
+}
+
+// Publish the launch-retry supervisor's visible attempt state. As narrow as
+// SetSessionProvisionState: the supervisor races spawns and resumes that own
+// the rest of the row, so it writes only its own column. A NULL payload clears
+// the state. A clear of an already-clear row writes nothing, so the manual
+// resume path can call it unconditionally without touching updated_at (and
+// with it the CDC session_updated event) on sessions that never retried.
+func (q *Queries) SetSessionProvisionAttempts(ctx context.Context, arg SetSessionProvisionAttemptsParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setSessionProvisionAttempts, arg.ProvisionAttempts, arg.UpdatedAt, arg.ID)
 	if err != nil {
 		return 0, err
 	}

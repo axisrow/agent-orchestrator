@@ -273,6 +273,35 @@ func (s *Store) SetSessionProvisionSteps(
 	return nil
 }
 
+// SetSessionProvisionAttempts publishes the launch-retry supervisor's visible
+// attempt state. Like SetSessionProvisionState it writes only its own column,
+// so a stale session snapshot on another writer cannot revert it. Nil clears.
+func (s *Store) SetSessionProvisionAttempts(
+	ctx context.Context,
+	id domain.SessionID,
+	attempts *domain.SessionProvisionAttempts,
+	now time.Time,
+) error {
+	var raw []byte
+	if attempts != nil {
+		encoded, err := json.Marshal(attempts)
+		if err != nil {
+			return fmt.Errorf("encode provision attempts for %s: %w", id, err)
+		}
+		raw = encoded
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if _, err := s.qw.SetSessionProvisionAttempts(ctx, gen.SetSessionProvisionAttemptsParams{
+		ProvisionAttempts: sql.NullString{String: string(raw), Valid: len(raw) > 0},
+		UpdatedAt:         now,
+		ID:                id,
+	}); err != nil {
+		return fmt.Errorf("set provision attempts for %s: %w", id, err)
+	}
+	return nil
+}
+
 // PromoteTaskPreparation makes a hidden speculative row visible without
 // touching workspace facts that may be published by the preparation goroutine.
 func (s *Store) PromoteTaskPreparation(ctx context.Context, id domain.SessionID, rec domain.SessionRecord) (bool, error) {
@@ -911,6 +940,17 @@ func (s *Store) ListChatHibernationCandidates(ctx context.Context) ([]domain.Ses
 	return ids, nil
 }
 
+// ListLaunchRetryCandidates names sessions the launch-retry supervisor may
+// have to restart. The query filters to the cheap durable facts; eligibility
+// is re-checked against the full record.
+func (s *Store) ListLaunchRetryCandidates(ctx context.Context) ([]domain.SessionID, error) {
+	ids, err := s.qr.ListLaunchRetryCandidates(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list launch retry candidates: %w", err)
+	}
+	return ids, nil
+}
+
 // ListTurnFailureCandidates returns the harness's live terminal sessions that
 // are in a turn and have a native transcript path, reading only the columns
 // the failed-turn observer needs.
@@ -1029,6 +1069,7 @@ func rowToRecord(row gen.GetSessionRow) domain.SessionRecord {
 		ProvisionState:    row.ProvisionState.WithDefault(),
 		ProvisionError:    row.ProvisionError,
 		ProvisionSteps:    decodeProvisionSteps(row.ProvisionSteps),
+		ProvisionAttempts: decodeProvisionAttempts(row.ProvisionAttempts),
 		BranchNaming:      row.BranchNaming,
 		TemporaryBranch:   row.TemporaryBranch,
 		IsTaskPreparation: row.IsTaskPreparation,
@@ -1067,6 +1108,23 @@ func decodeProvisionSteps(raw string) []domain.SessionProvisionStep {
 		return nil
 	}
 	return steps
+}
+
+// decodeProvisionAttempts reads the launch-retry supervisor's visible state. A
+// malformed or empty value reads as none; the in-memory supervisor state, not
+// this column, drives the retry loop.
+func decodeProvisionAttempts(raw sql.NullString) *domain.SessionProvisionAttempts {
+	if !raw.Valid || raw.String == "" {
+		return nil
+	}
+	var attempts domain.SessionProvisionAttempts
+	if err := json.Unmarshal([]byte(raw.String), &attempts); err != nil {
+		return nil
+	}
+	if attempts.Attempts <= 0 {
+		return nil
+	}
+	return &attempts
 }
 
 func getSessionRowToRecord(row gen.GetSessionRow) domain.SessionRecord {

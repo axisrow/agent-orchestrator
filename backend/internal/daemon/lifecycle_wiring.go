@@ -215,6 +215,11 @@ type sessionLifecycle interface {
 	ReconcileBackground(ctx context.Context) error
 	ReconcileOrphanedPtyHosts(ctx context.Context) error
 	HibernateIdleChats(ctx context.Context) error
+	// AutoRestartLaunches re-arms the launch-retry supervisor: failed starts
+	// whose backoff expired and agents that exited without a deliberate
+	// release. Its own ticker keeps the cadence independent of hibernation
+	// settings.
+	AutoRestartLaunches(ctx context.Context) error
 	RefreshStaleChats(ctx context.Context, minIdle time.Duration) error
 	RefreshStaleTerminals(ctx context.Context, minIdle time.Duration) error
 	BusyHarnessSessions(ctx context.Context, harness domain.AgentHarness) ([]domain.SessionWait, error)

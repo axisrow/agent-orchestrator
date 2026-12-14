@@ -291,7 +291,7 @@ SELECT id, project_id, num, issue_id, kind, harness,
     conversation_checkpoint_unsettled, conversation_checkpoint_turn_id, native_checkpoint_evidence,
     native_transcript_path, auto_inject_review, auto_inject_ci, auto_review_enabled, review_only, model, effort, session_permissions,
     requested_output,
-    provision_state, provision_error, provision_steps, branch_naming, temporary_branch, is_task_preparation, automation_run_id, automation_launch_completed,
+    provision_state, provision_error, provision_steps, provision_attempts, branch_naming, temporary_branch, is_task_preparation, automation_run_id, automation_launch_completed,
     provider_base_url, provider_model, claude_activity_facts, codex_activity_facts,
     hibernated_at, stale_binary_since, stale_binary_version, stale_binary_launch, stale_binary_switch_failed_at,
     client_request_id, client_request_hash, client_request_committed,
@@ -313,7 +313,7 @@ SELECT id, project_id, num, issue_id, kind, harness,
     conversation_checkpoint_unsettled, conversation_checkpoint_turn_id, native_checkpoint_evidence,
     native_transcript_path, auto_inject_review, auto_inject_ci, auto_review_enabled, review_only, model, effort, session_permissions,
     requested_output,
-    provision_state, provision_error, provision_steps, branch_naming, temporary_branch, is_task_preparation, automation_run_id, automation_launch_completed,
+    provision_state, provision_error, provision_steps, provision_attempts, branch_naming, temporary_branch, is_task_preparation, automation_run_id, automation_launch_completed,
     provider_base_url, provider_model, claude_activity_facts, codex_activity_facts,
     hibernated_at, stale_binary_since, stale_binary_version, stale_binary_launch, stale_binary_switch_failed_at,
     client_request_id, client_request_hash, client_request_committed,
@@ -335,7 +335,7 @@ SELECT id, project_id, num, issue_id, kind, harness,
     conversation_checkpoint_unsettled, conversation_checkpoint_turn_id, native_checkpoint_evidence,
     native_transcript_path, auto_inject_review, auto_inject_ci, auto_review_enabled, review_only, model, effort, session_permissions,
     requested_output,
-    provision_state, provision_error, provision_steps, branch_naming, temporary_branch, is_task_preparation, automation_run_id, automation_launch_completed,
+    provision_state, provision_error, provision_steps, provision_attempts, branch_naming, temporary_branch, is_task_preparation, automation_run_id, automation_launch_completed,
     provider_base_url, provider_model, claude_activity_facts, codex_activity_facts,
     hibernated_at, stale_binary_since, stale_binary_version, stale_binary_launch, stale_binary_switch_failed_at,
     client_request_id, client_request_hash, client_request_committed,
@@ -357,7 +357,7 @@ SELECT id, project_id, num, issue_id, kind, harness,
     conversation_checkpoint_unsettled, conversation_checkpoint_turn_id, native_checkpoint_evidence,
     native_transcript_path, auto_inject_review, auto_inject_ci, auto_review_enabled, review_only, model, effort, session_permissions,
     requested_output,
-    provision_state, provision_error, provision_steps, branch_naming, temporary_branch, is_task_preparation, automation_run_id, automation_launch_completed,
+    provision_state, provision_error, provision_steps, provision_attempts, branch_naming, temporary_branch, is_task_preparation, automation_run_id, automation_launch_completed,
     provider_base_url, provider_model, claude_activity_facts, codex_activity_facts,
     hibernated_at, stale_binary_since, stale_binary_version, stale_binary_launch, stale_binary_switch_failed_at,
     client_request_id, client_request_hash, client_request_committed,
@@ -522,6 +522,35 @@ UPDATE sessions SET
     provision_steps = sqlc.arg(provision_steps),
     updated_at = sqlc.arg(updated_at)
 WHERE id = sqlc.arg(id);
+
+-- name: SetSessionProvisionAttempts :execrows
+-- Publish the launch-retry supervisor's visible attempt state. As narrow as
+-- SetSessionProvisionState: the supervisor races spawns and resumes that own
+-- the rest of the row, so it writes only its own column. A NULL payload clears
+-- the state. A clear of an already-clear row writes nothing, so the manual
+-- resume path can call it unconditionally without touching updated_at (and
+-- with it the CDC session_updated event) on sessions that never retried.
+UPDATE sessions SET
+    provision_attempts = sqlc.arg(provision_attempts),
+    updated_at = sqlc.arg(updated_at)
+WHERE id = sqlc.arg(id)
+  AND (provision_attempts IS NOT NULL OR sqlc.arg(provision_attempts) IS NOT NULL);
+
+-- name: ListLaunchRetryCandidates :many
+-- Sessions the launch-retry sweep may have to restart: not terminated, not a
+-- hidden preparation, no pending hibernation, and either a failed start or an
+-- agent that exited without AO having released its terminal on purpose (a
+-- released launch is a deliberate stop, not a crash). Kind, mode, attempt
+-- budget and error class are re-checked in Go against the full record.
+SELECT id FROM sessions
+WHERE is_terminated = 0 AND is_task_preparation = 0 AND hibernated_at IS NULL
+    AND kind IN ('worker', 'orchestrator')
+    AND session_mode IN ('chat', 'tui')
+    AND (provision_state = 'failed'
+        OR (activity_state = 'exited'
+            AND NOT (COALESCE(runtime_launch_id, '') <> ''
+                AND runtime_released_launch_id = runtime_launch_id)))
+ORDER BY id;
 
 -- name: SessionIsSeed :one
 -- SessionIsSeed reports whether the session id matches a row still in seed

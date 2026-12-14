@@ -373,6 +373,11 @@ type SessionRecord struct {
 	// boundary, and kept after the start settles. A step still running when the
 	// session reads ProvisionState failed is the step that failed.
 	ProvisionSteps []SessionProvisionStep `json:"provisionSteps,omitempty"`
+	// ProvisionAttempts is the launch-retry supervisor's visible state: how many
+	// automatic attempts have run against the retry limit, what the last failure
+	// was, and when the next automatic attempt fires. Nil while no automatic
+	// retry is in play. Written only by the supervisor's narrow setter.
+	ProvisionAttempts *SessionProvisionAttempts `json:"provisionAttempts,omitempty"`
 	// BranchNaming is set while a task's generated branch name is on the way:
 	// from the start of naming until the background rename settles. Clients keep
 	// the temporary branch private meanwhile. Written only by its narrow setter.
@@ -449,6 +454,29 @@ type SessionProvisionStep struct {
 	Status    SessionProvisionStepStatus `json:"status" enum:"pending,running,done"`
 	StartedAt *time.Time                 `json:"startedAt,omitempty"`
 	EndedAt   *time.Time                 `json:"endedAt,omitempty"`
+}
+
+// SessionProvisionAttempts is the launch-retry supervisor's visible state:
+// automatic start attempts measured against their limit, the last failure, and
+// when the next automatic attempt fires. Clients render it as "attempt N of M"
+// with the error and the countdown, so a transient launch failure no longer
+// reads as a dead session.
+type SessionProvisionAttempts struct {
+	// Attempts is how many automatic attempts have been made in this episode.
+	Attempts int `json:"attempts"`
+	// Limit is the episode's attempt budget; the session is left for manual
+	// Resume once Attempts reaches it.
+	Limit int `json:"limit"`
+	// LastError is the most recent failure's message, in the user's terms.
+	LastError string `json:"lastError,omitempty"`
+	// NextRetryAt is when the next automatic attempt fires, while one is
+	// scheduled; nil while an attempt runs or the episode has closed.
+	NextRetryAt *time.Time `json:"nextRetryAt,omitempty"`
+	// Done closes the episode: the supervisor will not re-arm it, whatever the
+	// attempt count reads. Set when the budget ran out or the failure cannot
+	// succeed on a retry; absent while an episode is scheduled or running, so
+	// a daemon that died mid-attempt can be picked up again.
+	Done bool `json:"done,omitempty"`
 }
 
 // EligibleForChatHibernation is the cheap durable-fact filter. The chat service

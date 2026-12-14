@@ -90,6 +90,11 @@ const usageReconcileTick = 3 * time.Minute
 
 const chatHibernateSweepTick = 30 * time.Second
 
+// launchRetrySweepTick is how often the launch-retry supervisor looks for
+// sessions to restart. The backoff before each attempt is seconds, so the
+// sweep only has to be faster than that to keep restarts prompt.
+const launchRetrySweepTick = 2 * time.Second
+
 // daemonShutdownContext separates worker cancellation from signal cleanup.
 // Keep stopSignals deferred until restoration and all shutdown stages finish:
 // a second SIGTERM must not restore the default process-termination behavior.
@@ -1208,6 +1213,24 @@ func Run() error {
 					}
 					if err := sessMgr.HibernateIdleChats(ctx); err != nil && ctx.Err() == nil {
 						log.Warn("idle Chat hibernation failed", "err", err)
+					}
+				}
+			}
+		}()
+		go func() {
+			// The launch-retry sweep restarts sessions whose start failed on a
+			// transient provider error or whose agent exited on its own, with a
+			// visible attempt counter, so a flap never reads as a dead session
+			// (#439). Cheap by construction: the query returns only candidates.
+			ticker := time.NewTicker(launchRetrySweepTick)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					if err := sessMgr.AutoRestartLaunches(ctx); err != nil && ctx.Err() == nil {
+						log.Warn("launch retry sweep failed", "err", err)
 					}
 				}
 			}

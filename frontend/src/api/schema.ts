@@ -5018,6 +5018,7 @@ export interface components {
             previewRevision?: number;
             previewUrl?: string;
             projectId?: string;
+            provisionAttempts?: components["schemas"]["DomainSessionProvisionAttempts"];
             provisionError?: string;
             /** @enum {string} */
             provisionState?: "provisioning" | "ready" | "failed";
@@ -5518,6 +5519,14 @@ export interface components {
             harness: string;
             mode: string;
             reviewId: string;
+        };
+        DomainSessionProvisionAttempts: {
+            attempts: number;
+            done?: boolean;
+            lastError?: string;
+            limit: number;
+            /** Format: date-time */
+            nextRetryAt?: null | string;
         };
         EndpointsResponse: {
             endpoints: components["schemas"]["MobileEndpoint"][];
