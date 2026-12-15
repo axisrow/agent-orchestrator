@@ -16,6 +16,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -33,9 +34,14 @@ const (
 
 // hostIdleExit is how long a pty-host whose child has exited waits with no
 // attached client before shutting itself down (issue #5948: a daemon crash
-// must not leave an exited-child host alive forever). Package var: tests
+// must not leave an exited-child host alive forever). Atomic, not a plain
+// var: a watcher goroutine may briefly outlive its own test/host (the window
+// is read once per watcher), and tests retune it — the unsynchronized
+// global read/write raced under the race detector. Package var: tests
 // shorten it.
-var hostIdleExit = 5 * time.Minute
+var hostIdleExit atomic.Int64
+
+func init() { hostIdleExit.Store(int64(5 * time.Minute)) }
 
 // slowClientGrace is how long output waits on a viewer that frees no queue
 // space before dropping it (a variable so tests can shorten it).
@@ -374,7 +380,7 @@ func (h *host) pumpPTY() {
 // minutes on a leak reaper. The window is read once: tests mutate the var
 // between hosts, and watchers may briefly outlive their own Serve.
 func (h *host) idleExitWatch() {
-	window := hostIdleExit
+	window := time.Duration(hostIdleExit.Load())
 	emptySince := time.Time{}
 	for {
 		select {

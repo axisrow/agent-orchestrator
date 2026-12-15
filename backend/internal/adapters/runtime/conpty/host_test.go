@@ -935,8 +935,8 @@ func TestShutdownViaCtxCancel(t *testing.T) {
 // shut itself down instead of serving scrollback forever after a daemon
 // crash left it unowned.
 func TestIdleExitNoClientsAfterChildExitShutsDown(t *testing.T) {
-	hostIdleExit = 20 * time.Millisecond
-	t.Cleanup(func() { hostIdleExit = 5 * time.Minute })
+	hostIdleExit.Store(int64(20 * time.Millisecond))
+	t.Cleanup(func() { hostIdleExit.Store(int64(5 * time.Minute)) })
 
 	f := startServe(t, 108)
 	f.pty.signalExit(0)
@@ -955,8 +955,8 @@ func TestIdleExitNoClientsAfterChildExitShutsDown(t *testing.T) {
 // keep-alive contract: an attached viewer keeps the exited-child host up, and
 // the idle clock only runs from the last detach.
 func TestIdleExitKeepsHostWhileClientAttachedThenShutsDownAfterDetach(t *testing.T) {
-	hostIdleExit = 20 * time.Millisecond
-	t.Cleanup(func() { hostIdleExit = 5 * time.Minute })
+	hostIdleExit.Store(int64(20 * time.Millisecond))
+	t.Cleanup(func() { hostIdleExit.Store(int64(5 * time.Minute)) })
 
 	f := startServe(t, 109)
 	c := newTestViewer(t, f.addr)
