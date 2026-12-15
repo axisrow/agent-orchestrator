@@ -1974,6 +1974,7 @@
 	"settings.project.hideVariable": "Скрыть значение",
 	"settings.project.removeVariable": "Удалить переменную {{name}}",
 	"settings.project.saveFailed": "Не удалось сохранить",
+	"settings.project.saveTimeout": "Истекло время ожидания ответа AO; попробуйте ещё раз.",
 	"settings.project.saved": "Сохранено.",
 	"settings.project.saving": "Сохранение",
 	"settings.project.unsavedChanges": "Несохранённые изменения",

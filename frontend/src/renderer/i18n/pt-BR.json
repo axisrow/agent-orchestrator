@@ -1585,6 +1585,7 @@
 	"settings.project.hideVariable": "Hide value",
 	"settings.project.removeVariable": "Remove {{name}} variable",
 	"settings.project.saveFailed": "Falha ao salvar",
+	"settings.project.saveTimeout": "Tempo limite ao aguardar o AO; tente novamente.",
 	"settings.project.saved": "Salvo.",
 	"settings.project.saving": "Salvando…",
 	"settings.project.unsavedChanges": "Alterações não salvas",

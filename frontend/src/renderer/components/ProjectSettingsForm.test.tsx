@@ -1,6 +1,6 @@
 import { useState, type ReactElement } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render as rtlRender, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render as rtlRender, screen, waitFor, act } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { agentReadiness } from "../test/agent-readiness-fixtures";
@@ -149,6 +149,16 @@ async function expectReplacementWithoutNavigation() {
 	expect(closeSettingsMock).not.toHaveBeenCalled();
 }
 
+/** A request the daemon never answers: hangs until its own abort signal fires. */
+function mockHangingRequest(mock: ReturnType<typeof vi.fn>) {
+	mock.mockImplementation((_path: string, init: { signal?: AbortSignal }) =>
+		new Promise((_resolve, reject) => {
+			const signal = init.signal;
+			if (!signal) return;
+			signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+		}));
+}
+
 const agentCatalogResponse = {
 	data: {
 		agents: [
@@ -229,6 +239,41 @@ describe("ProjectSettingsForm", () => {
 		await waitFor(() => expect(putMock).toHaveBeenCalledWith("/api/v1/projects/{id}", expect.objectContaining({
 			body: expect.objectContaining({ config: expect.objectContaining({ autoReview: true }) }),
 		})));
+	});
+
+	it("stops showing Saving and reports a timeout when the daemon never answers the save", async () => {
+		mockProject({
+			id: "proj-1",
+			name: "Project One",
+			kind: "single_repo",
+			path: "/repo/project-one",
+			repo: "",
+			defaultBranch: "main",
+			config: {
+				worker: { agent: "codex" },
+				orchestrator: { agent: "claude-code" },
+				autoReview: false,
+			},
+		});
+		mockHangingRequest(putMock);
+
+		vi.useFakeTimers();
+		try {
+			renderSettings();
+			await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+			fireEvent.click(screen.getByRole("switch", { name: "Auto review PRs" }));
+			// The 650ms autosave debounce starts the save; its abort timer must be
+			// armed under these fake timers, so they are installed before the save.
+			await act(async () => { await vi.advanceTimersByTimeAsync(700); });
+			expect(putMock).toHaveBeenCalledTimes(1);
+			expect(putMock.mock.calls[0][1].signal).toBeInstanceOf(AbortSignal);
+
+			await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+			expect(screen.getByText("Timed out waiting for AO to respond; try again.")).toBeInTheDocument();
+			expect(screen.queryByText("Saved")).not.toBeInTheDocument();
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it.each([
@@ -428,10 +473,10 @@ describe("ProjectSettingsForm", () => {
 		submitSettings();
 
 		await waitFor(() => expect(putMock).toHaveBeenCalledTimes(1));
-		expect(putMock).toHaveBeenCalledWith("/api/v1/projects/{id}", {
+		expect(putMock).toHaveBeenCalledWith("/api/v1/projects/{id}", expect.objectContaining({
 			params: { path: { id: "tg_content_factory_5863f66be3" } },
 			body: expect.objectContaining({ displayName: "TG Content Factory" }),
-		});
+		}));
 		expect(screen.getByLabelText("Project name")).toHaveValue("TG Content Factory");
 	});
 
@@ -762,7 +807,7 @@ describe("ProjectSettingsForm", () => {
 		submitSettings();
 
 		await waitFor(() => expect(putMock).toHaveBeenCalled());
-		expect(putMock).toHaveBeenCalledWith("/api/v1/projects/{id}", {
+		expect(putMock).toHaveBeenCalledWith("/api/v1/projects/{id}", expect.objectContaining({
 			params: { path: { id: "proj-1" } },
 			body: {
 				displayName: "Project One",
@@ -785,7 +830,7 @@ describe("ProjectSettingsForm", () => {
 					agentConfig: undefined,
 				}),
 			},
-		});
+		}));
 		await waitFor(() => expect(postMock).toHaveBeenCalledTimes(1));
 		expect(await screen.findByText("Saved")).toBeInTheDocument();
 	}, 20_000);
@@ -1086,7 +1131,7 @@ describe("ProjectSettingsForm", () => {
 		submitSettings();
 
 		await waitFor(() => expect(putMock).toHaveBeenCalledTimes(1));
-		expect(putMock).toHaveBeenCalledWith("/api/v1/projects/{id}", {
+		expect(putMock).toHaveBeenCalledWith("/api/v1/projects/{id}", expect.objectContaining({
 			params: { path: { id: "proj-1" } },
 			body: expect.objectContaining({
 				config: expect.objectContaining({
@@ -1101,7 +1146,7 @@ describe("ProjectSettingsForm", () => {
 					],
 				}),
 			}),
-		});
+		}));
 	});
 
 	it("clears the saved reviewer model and reviewer-only config when switching the project reviewer harness", async () => {
@@ -1183,7 +1228,7 @@ describe("ProjectSettingsForm", () => {
 		submitSettings();
 
 		await waitFor(() => expect(putMock).toHaveBeenCalledTimes(1));
-		expect(putMock).toHaveBeenCalledWith("/api/v1/projects/{id}", {
+		expect(putMock).toHaveBeenCalledWith("/api/v1/projects/{id}", expect.objectContaining({
 			params: { path: { id: "proj-1" } },
 			body: expect.objectContaining({
 				config: expect.objectContaining({
@@ -1195,7 +1240,7 @@ describe("ProjectSettingsForm", () => {
 					],
 				}),
 			}),
-		});
+		}));
 	});
 
 	it("shows a warning when background model revalidation fails", async () => {
@@ -1817,7 +1862,7 @@ describe("ProjectSettingsForm", () => {
 		submitSettings();
 
 		await waitFor(() => expect(putMock).toHaveBeenCalledTimes(1));
-		expect(putMock).toHaveBeenCalledWith("/api/v1/projects/{id}", {
+		expect(putMock).toHaveBeenCalledWith("/api/v1/projects/{id}", expect.objectContaining({
 			params: { path: { id: "scratch" } },
 			body: {
 				displayName: "Scratch",
@@ -1832,7 +1877,7 @@ describe("ProjectSettingsForm", () => {
 					agentConfig: undefined,
 				},
 			},
-		});
+		}));
 		expect(postMock).not.toHaveBeenCalled();
 	});
 
@@ -2060,9 +2105,9 @@ describe("ProjectSettingsForm", () => {
 
 		await waitFor(() => expect(putMock).toHaveBeenCalledTimes(1));
 		await waitFor(() => expect(postMock).toHaveBeenCalledTimes(1));
-		expect(postMock).toHaveBeenCalledWith("/api/v1/orchestrators", {
+		expect(postMock).toHaveBeenCalledWith("/api/v1/orchestrators", expect.objectContaining({
 			body: { projectId: "proj-1", clean: true },
-		});
+		}));
 		await expectReplacementWithoutNavigation();
 	});
 
@@ -2141,5 +2186,41 @@ describe("ProjectSettingsForm", () => {
 			}),
 			"proj-1",
 		);
+	});
+
+	it("reports a replacement timeout instead of waiting for a spawn the daemon never answers", async () => {
+		mockProject({
+			id: "proj-1",
+			name: "Project One",
+			kind: "single_repo",
+			path: "/repo/project-one",
+			repo: "",
+			defaultBranch: "main",
+			config: {
+				worker: { agent: "codex" },
+				orchestrator: { agent: "claude-code" },
+			},
+		});
+		mockHangingRequest(postMock);
+
+		renderSettings("proj-1", undefined, "agents");
+
+		const orchestratorAgent = await screen.findByRole("button", { name: "Orchestrator agent" });
+		await chooseOption(orchestratorAgent, "Pi");
+		submitSettings();
+		// The replacement request starts in the microtasks after the PUT, so the
+		// fake timers must be live before that flush to own its abort timer.
+		vi.useFakeTimers();
+		try {
+			await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+			expect(postMock).toHaveBeenCalledTimes(1);
+			expect(postMock.mock.calls[0][1].signal).toBeInstanceOf(AbortSignal);
+
+			await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+			expect(screen.getByText("Orchestrator restart failed: Timed out waiting for AO to respond; try again.")).toBeInTheDocument();
+			expect(screen.getByText("Saved")).toBeInTheDocument();
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });

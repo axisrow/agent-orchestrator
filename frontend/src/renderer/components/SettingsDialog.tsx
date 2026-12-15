@@ -153,6 +153,12 @@ function useSettingsLayer(settingsModal: SettingsModal | null) {
 				closeSettings();
 				return;
 			}
+			// A save that already failed cannot be completed by closing: resubmitting
+			// would only wait again (#449). Drop the draft like an unsaveable one.
+			if (projectSaveState.phase === "failed") {
+				closeSettings();
+				return;
+			}
 			if (projectSaveState.dirty) {
 				const form = document.getElementById("project-settings-form") as HTMLFormElement | null;
 				if (form) {

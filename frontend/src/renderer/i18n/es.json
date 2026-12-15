@@ -1585,6 +1585,7 @@
 	"settings.project.hideVariable": "Hide value",
 	"settings.project.removeVariable": "Remove {{name}} variable",
 	"settings.project.saveFailed": "Error al guardar",
+	"settings.project.saveTimeout": "Se agotó el tiempo de espera de AO; inténtalo de nuevo.",
 	"settings.project.saved": "Guardado.",
 	"settings.project.saving": "Guardando…",
 	"settings.project.unsavedChanges": "Cambios sin guardar",

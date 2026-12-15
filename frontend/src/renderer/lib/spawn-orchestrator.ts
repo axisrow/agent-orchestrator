@@ -64,10 +64,14 @@ export async function spawnOrchestrator(
 	mode?: SessionMode,
 	approvalMode?: "default" | "accept-edits" | "auto" | "bypass-permissions",
 	hostId?: string,
+	// Aborts the spawn request when set (#449): callers that surface the wait
+	// to the user bound it so a daemon that never answers cannot hang them.
+	signal?: AbortSignal,
 ): Promise<string> {
 	try {
 		const { data, error, response } = await clientForSessionHost(hostId).POST("/api/v1/orchestrators", {
 			body: { projectId, clean, ...(mode ? { mode } : {}), ...(approvalMode ? { approvalMode } : {}) },
+			signal,
 		});
 
 		if (error || !data?.orchestrator?.id) {

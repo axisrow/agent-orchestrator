@@ -1544,6 +1544,7 @@
 	"settings.project.hideVariable": "Hide value",
 	"settings.project.removeVariable": "Remove {{name}} variable",
 	"settings.project.saveFailed": "保存失败",
+	"settings.project.saveTimeout": "等待 AO 响应超时，请重试。",
 	"settings.project.saved": "已保存。",
 	"settings.project.saving": "正在保存…",
 	"settings.project.unsavedChanges": "未保存的更改",

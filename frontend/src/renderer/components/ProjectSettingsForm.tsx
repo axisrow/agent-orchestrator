@@ -35,6 +35,32 @@ type TrackerIntakeConfig = components["schemas"]["TrackerIntakeConfig"];
 
 const DEFAULT_BRANCH_AUTO = "auto";
 
+// The save dialog reports "Saving" until both of its requests answer (#449).
+// A daemon that never answers must not hold the dialog forever, so each
+// request aborts: the config PUT is what actually persists the change, and a
+// replacement spawn that outlives its budget is reported as a replacement
+// error instead of blocking the dialog.
+const SAVE_TIMEOUT_MS = 15_000;
+const REPLACE_ORCHESTRATOR_TIMEOUT_MS = 30_000;
+
+/** An AbortSignal that fires `ms` from the request's start; the timer cleans
+ * itself up when the request finishes first. The explicit reason keeps the
+ * rejection an AbortError DOMException in every runtime (jsdom leaves an
+ * unreasoned abort's `reason` undefined), so the save flow can map it to the
+ * timeout message. */
+function abortAfter(ms: number): AbortSignal {
+	const controller = new AbortController();
+	const timer = setTimeout(() => controller.abort(new DOMException("Aborted", "AbortError")), ms);
+	controller.signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+	return controller.signal;
+}
+
+/** A plain abort carries no reason; fetch then rejects with the DOM AbortError
+ * the save flow maps to a user-facing timeout message. */
+function isRequestTimeout(error: unknown): boolean {
+	return error instanceof DOMException && error.name === "AbortError";
+}
+
 const projectQueryKey = (id: string, hostId?: string) => hostId ? ["project", hostId, id] as const : ["project", id] as const;
 
 type SettingsSaveResult = {
@@ -288,6 +314,7 @@ function SettingsBody({ project, projectId, hostId, hostConnected, onSaved, sect
 		const { error } = await (hostId ? clientForHost(hostId) : apiClient).PUT("/api/v1/projects/{id}", {
 			params: { path: { id: projectId } },
 			body: { displayName, config: next },
+			signal: abortAfter(SAVE_TIMEOUT_MS),
 		});
 		if (error) throw new Error(apiErrorMessage(error));
 		const replaceOrchestrator = replacementFailedRef.current || values.orchestratorAgent !== lastOrchestratorRef.current ||
@@ -298,7 +325,7 @@ function SettingsBody({ project, projectId, hostId, hostConnected, onSaved, sect
 			try {
 				const sessionId = hostId
 					? await openRemoteOrchestrator(hostId, projectId, undefined, undefined, true, "settings")
-					: await spawnOrchestrator(projectId, "settings", true);
+					: await spawnOrchestrator(projectId, "settings", true, undefined, undefined, undefined, abortAfter(REPLACE_ORCHESTRATOR_TIMEOUT_MS));
 				replacementFailedRef.current = false;
 				return {
 					replacementError: null,
@@ -310,7 +337,11 @@ function SettingsBody({ project, projectId, hostId, hostConnected, onSaved, sect
 			} catch (error) {
 				replacementFailedRef.current = true;
 				const replacementFailure: OrchestratorReplacementFailure = {
-					message: error instanceof Error ? error.message : t("settings.project.replaceOrchestratorFailed"),
+					message: isRequestTimeout(error)
+						? t("settings.project.saveTimeout")
+						: error instanceof Error
+							? error.message
+							: t("settings.project.replaceOrchestratorFailed"),
 					...(error instanceof OrchestratorSpawnError
 						? {
 								code: error.code,
@@ -350,7 +381,7 @@ function SettingsBody({ project, projectId, hostId, hostConnected, onSaved, sect
 			return { replacementError: result.replacementError };
 		} catch (error) {
 			void captureRendererEvent("ao.renderer.settings_save_failed", { project_id: projectId });
-			throw error;
+			throw isRequestTimeout(error) ? new Error(t("settings.project.saveTimeout")) : error;
 		}
 	};
 	return <ProjectSettingsEditor initialValues={initialValues} section={section} disabled={!hostConnected}

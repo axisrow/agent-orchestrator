@@ -126,10 +126,10 @@ it("saves the full Project form on its owning host", async () => {
 	await userEvent.clear(name);
 	await userEvent.type(name, "Renamed Beta");
 	fireEvent.submit(document.getElementById("project-settings-form")!);
-	await waitFor(() => expect(mocks.put).toHaveBeenCalledWith("box-b", "/api/v1/projects/{id}", {
+	await waitFor(() => expect(mocks.put).toHaveBeenCalledWith("box-b", "/api/v1/projects/{id}", expect.objectContaining({
 		params: { path: { id: "shared" } },
 		body: { displayName: "Renamed Beta", config: expect.objectContaining({ worker: { agent: "codex" }, orchestrator: { agent: "claude-code" } }) },
-	}));
+	})));
 	expect(mocks.localPut).not.toHaveBeenCalled();
 	await waitFor(() => expect(invalidate).toHaveBeenCalledWith({ queryKey: ["project-config", "box-b", "shared"] }));
 });

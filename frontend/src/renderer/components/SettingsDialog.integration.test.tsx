@@ -128,6 +128,22 @@ describe("Settings recovery modal integration", () => {
 		expect(useUiStore.getState().settingsModal).toEqual({ scope: "project", projectId: "proj-1" });
 	});
 
+	it("lets a second close drop a failed draft instead of resubmitting it", async () => {
+		vi.spyOn(apiClient, "PUT").mockResolvedValue({ error: { message: "Save rejected" } } as never);
+		useUiStore.getState().openProjectSettings("proj-1");
+		renderDialogs();
+		await userEvent.click(await screen.findByRole("button", { name: "Edit Project name" }));
+		const name = screen.getByRole("textbox", { name: "Project name" });
+		await userEvent.clear(name);
+		await userEvent.type(name, "Renamed project");
+		await userEvent.click(screen.getByRole("button", { name: "Close settings" }));
+		expect(await screen.findByRole("alert")).toHaveTextContent("Save rejected");
+
+		// The failed save cannot succeed by closing again; closing must win (#449).
+		await userEvent.click(screen.getByRole("button", { name: "Close settings" }));
+		await waitFor(() => expect(useUiStore.getState().settingsModal).toBeNull());
+	});
+
 	it("leaves focus on the targeted Harness action when readiness is already cached", async () => {
 		requireCodexLogin();
 		const client = renderDialogs();
