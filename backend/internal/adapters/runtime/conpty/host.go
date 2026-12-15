@@ -566,50 +566,55 @@ func (h *host) removeClient(conn net.Conn, client *clientState) {
 }
 
 // handleConn manages the lifecycle of a single client connection.
+//
+// A connection is registered on its first VIEWER frame (resize or terminal
+// input), not at connect. Status-only callers — the reaper's liveness probes,
+// kill, protocol negotiation, output polls — connect, send their request, and
+// are answered directly; registering them replayed the whole retained
+// scrollback to a client that never wanted terminal history (issue #455:
+// ~568 MiB of loopback output per 30 bytes in, one long-running terminal).
+// Their requests work unregistered because their responses are written
+// straight to the socket: an unregistered connection has no queued frames, so
+// a direct write cannot interleave with its writer goroutine.
+//
+// Registration and replay happen in ONE h.mu hold: record() appends to the
+// ring and queues to registered clients in one h.mu hold too, so any PTY
+// chunk is either already in this connection's replay or queued strictly
+// after it, never both, and Restore never sees a mode set by a chunk recorded
+// after the replay.
+//
+// The replay is prefixed with the modes the program has set that the replay
+// itself no longer carries. The ring is bounded, so the alternate-screen /
+// mouse / bracketed-paste handshake a full-screen program prints once at
+// startup is the first thing it forgets; without the prefix a late attacher
+// renders the replay in its normal buffer with mouse reporting off and cannot
+// scroll the program (#5039). tmux re-sends these on every attach, and the
+// mux layer relies on the runtime doing so (internal/terminal/attachment.go).
+//
+// Restore re-scans the replay under h.mu, so PTY output waits for it.
+// The scan is the tracker's byte loop (BenchmarkModeTracker: ~410 MB/s,
+// no allocation), linear in the replay: about half a millisecond for
+// 200 KB, on a path that already held this lock while EncodeMessage
+// copied the same bytes.
 func (h *host) handleConn(conn net.Conn) {
 	client := newClientState()
 	go h.writeClient(conn, client)
 
-	// Scrollback replay: take the ring snapshot, queue it for the conn's writer,
-	// and add the conn to the broadcast set, all under a SINGLE h.mu hold.
-	// record() appends to the ring and queues to clients in one h.mu hold too,
-	// so any PTY chunk is either already in this snapshot or queued strictly
-	// after it, never both. The writer goroutine keeps the socket itself
-	// outside this critical section.
-	//
-	// The snapshot is prefixed with the modes the program has set that the
-	// snapshot itself no longer carries. The ring is bounded, so the
-	// alternate-screen / mouse / bracketed-paste handshake a full-screen
-	// program prints once at startup is the first thing it forgets; without
-	// the prefix a late attacher renders the replay in its normal buffer with
-	// mouse reporting off and cannot scroll the program (#5039). tmux re-sends
-	// these on every attach, and the mux layer relies on the runtime doing so
-	// (internal/terminal/attachment.go).
-	//
-	// Restore re-scans the snapshot under h.mu, so PTY output waits for it.
-	// The scan is the tracker's byte loop (BenchmarkModeTracker: ~410 MB/s,
-	// no allocation), linear in the replay: about half a millisecond for
-	// 200 KB, on a path that already held this lock while EncodeMessage
-	// copied the same bytes.
-	h.mu.Lock()
-	snap := h.cfg.Ring.Replay()
-	if prefix := h.modes.Restore(snap); len(prefix) > 0 {
-		snap = append(prefix, snap...)
-	}
-	if len(snap) > 0 {
-		snapFrame, err := EncodeMessage(MsgTerminalData, snap)
-		if err != nil || !client.enqueue(snapFrame) {
-			h.mu.Unlock()
-			client.close(conn)
-			return
-		}
-	}
-	h.clients[conn] = client
-	h.mu.Unlock()
-
 	defer h.removeClient(conn, client)
 
+	registered := false
 	parser := NewMessageParser(func(msgType byte, payload []byte) {
+		if !registered {
+			if !isViewerFrame(msgType) {
+				// Status-only connection: answer without replay, unregistered.
+				h.handleClientMsg(conn, msgType, payload)
+				return
+			}
+			if !h.registerViewer(conn, client) {
+				return // replay enqueue failed; conn closed, read loop ends
+			}
+			registered = true
+		}
 		h.handleClientMsg(conn, msgType, payload)
 	})
 
@@ -623,6 +628,40 @@ func (h *host) handleConn(conn net.Conn) {
 			return
 		}
 	}
+}
+
+// isViewerFrame reports whether a client frame marks its connection as a
+// terminal viewer (scrollback replay + broadcast fan-out), as opposed to a
+// one-shot status-style request.
+func isViewerFrame(msgType byte) bool {
+	switch msgType {
+	case MsgResize, MsgTerminalInput, MsgTerminalInputSync:
+		return true
+	}
+	return false
+}
+
+// registerViewer snapshots the ring as the connection's replay and registers
+// it for broadcasts, in one h.mu hold (see handleConn for the invariant).
+// Returns false when the replay could not be queued; the connection is
+// closed in that case.
+func (h *host) registerViewer(conn net.Conn, client *clientState) bool {
+	h.mu.Lock()
+	snap := h.cfg.Ring.Replay()
+	if prefix := h.modes.Restore(snap); len(prefix) > 0 {
+		snap = append(prefix, snap...)
+	}
+	if len(snap) > 0 {
+		snapFrame, err := EncodeMessage(MsgTerminalData, snap)
+		if err != nil || !client.enqueue(snapFrame) {
+			h.mu.Unlock()
+			client.close(conn)
+			return false
+		}
+	}
+	h.clients[conn] = client
+	h.mu.Unlock()
+	return true
 }
 
 // handleClientMsg dispatches a decoded client message. Mirrors handleClientMessage
@@ -679,7 +718,7 @@ func (h *host) handleClientMsg(conn net.Conn, msgType byte, payload []byte) {
 		}
 		text := h.cfg.Ring.Tail(lines)
 		if frame, err := EncodeMessage(MsgGetOutputRes, []byte(text)); err == nil {
-			h.sendTo(conn, frame)
+			h.sendResponse(conn, frame)
 		}
 
 	case MsgGetStyledOutputReq:
@@ -690,7 +729,7 @@ func (h *host) handleClientMsg(conn net.Conn, msgType byte, payload []byte) {
 		}
 		text := h.surface.Tail(lines)
 		if frame, err := EncodeMessage(MsgGetStyledOutputRes, []byte(text)); err == nil {
-			h.sendTo(conn, frame)
+			h.sendResponse(conn, frame)
 		}
 
 	case MsgStatusReq:
@@ -701,12 +740,27 @@ func (h *host) handleClientMsg(conn net.Conn, msgType byte, payload []byte) {
 		if exited {
 			codePtr = &code
 		}
-		h.sendTo(conn, statusFrame(alive, pid, codePtr))
+		h.sendResponse(conn, statusFrame(alive, pid, codePtr))
 
 	case MsgKillReq:
 		// Trigger graceful shutdown; returns immediately (idempotent).
 		go h.shutdown()
 	}
+}
+
+// sendResponse delivers a request/response frame to a connection that may not
+// be registered: status-style connections (probes, output polls) are answered
+// without registration and therefore without scrollback replay. A registered
+// connection gets the frame through its queue, ordered behind its replay; an
+// unregistered one gets it straight on the socket, which cannot interleave
+// with its writer goroutine because an unregistered connection never has
+// queued frames.
+func (h *host) sendResponse(conn net.Conn, frame []byte) {
+	if h.clientStateFor(conn) == nil {
+		_, _ = conn.Write(frame)
+		return
+	}
+	h.sendTo(conn, frame)
 }
 
 // statusFrame builds a MsgStatusRes frame.
