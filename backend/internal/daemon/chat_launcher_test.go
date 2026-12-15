@@ -7,10 +7,23 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
 	chatsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/chat"
 	sessionmanager "github.com/aoagents/agent-orchestrator/backend/internal/session_manager"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
 )
+
+func TestReviewChatDisabledForEveryHarness(t *testing.T) {
+	// Fork gate (#446): chat is disabled in this fork, so the reviewer must run
+	// task mode only, whatever harness a project picks. Pins the gate so a sync
+	// cannot quietly re-offer reviewer Chat.
+	var launcher reviewcore.ReviewerChatController = chatLauncher{}
+	for _, harness := range domain.AllHarnesses {
+		if launcher.SupportsReviewChat(harness) {
+			t.Fatalf("reviewer %q offered Chat; review runs must stay in task mode", harness)
+		}
+	}
+}
 
 func TestChatLauncherForwardsSessionRelay(t *testing.T) {
 	// Exercise the production wrapper through the required launcher interface,
