@@ -680,8 +680,12 @@ func (c chatLauncher) PreflightChat(
 	return c.svc.PreflightChat(ctx, harness, permissions)
 }
 
-func (c chatLauncher) SupportsReviewChat(harness domain.AgentHarness) bool {
-	return c.svc.SupportsChat(harness)
+// SupportsReviewChat keeps every reviewer in task mode. Chat is disabled in
+// this fork, so a review run never opens a Chat surface, whichever harness the
+// project picks as its reviewer: trigger, restore, and recovery all demote to
+// the terminal reviewer (fork issue #446).
+func (c chatLauncher) SupportsReviewChat(domain.AgentHarness) bool {
+	return false
 }
 
 func (c chatLauncher) PreflightReviewChat(ctx context.Context, harness domain.AgentHarness) error {
