@@ -48,11 +48,16 @@ func (r *Runtime) Attach(ctx context.Context, handle ports.RuntimeHandle, rows, 
 		_ = s.Close()
 	}()
 
-	if rows > 0 && cols > 0 {
-		if err := s.Resize(rows, cols); err != nil {
-			_ = s.Close()
-			return nil, err
-		}
+	// Always send a resize frame first: with a known grid it sizes the shared
+	// PTY; with rows/cols unknown the host ignores it for the grid but still
+	// marks this connection as a viewer, so the scrollback replay is not
+	// withheld — viewer connections are registered (and replayed) on their
+	// first viewer frame, while status-only probes (a bare status request,
+	// no resize) get no replay (#455). An older host ignores the 0x0 resize
+	// the same way and replays at connect.
+	if err := s.Resize(rows, cols); err != nil {
+		_ = s.Close()
+		return nil, err
 	}
 	// A detached host deliberately survives its child for scrollback. Ask for
 	// the child status on every attach so a pane opened after process exit gets

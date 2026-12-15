@@ -182,6 +182,21 @@ func (tc *testClient) send(msgType byte, payload []byte) error {
 
 func (tc *testClient) close() { _ = tc.conn.Close() }
 
+// newTestViewer dials and marks the connection as a terminal viewer with one
+// resize frame — the registration trigger a real attach sends (attach.go
+// writes a resize before anything else). The host registers and replays a
+// connection on its first viewer frame; status-style clients (a bare status
+// request) keep using newTestClient and get no replay.
+func newTestViewer(t *testing.T, addr string) *testClient {
+	t.Helper()
+	tc := newTestClient(t, addr)
+	grid, _ := json.Marshal(ResizePayload{Cols: 220, Rows: 50})
+	if err := tc.send(MsgResize, grid); err != nil {
+		t.Fatalf("send viewer resize: %v", err)
+	}
+	return tc
+}
+
 // ---------------------------------------------------------------------------
 // Helper: start a Serve with a freshly created listener + fakePTY.
 // ---------------------------------------------------------------------------
@@ -248,7 +263,7 @@ func TestScrollbackReplay(t *testing.T) {
 	f.ring.Append([]byte("line1\nline2\n"))
 	snap := f.ring.Snapshot()
 
-	c := newTestClient(t, f.addr)
+	c := newTestViewer(t, f.addr)
 	defer c.close()
 
 	typ, payload := c.readFrame(t)
@@ -300,7 +315,7 @@ func TestScrollbackLiveOrdering_NoDrop(t *testing.T) {
 	}()
 
 	// Connect mid-stream so the snapshot is taken while chunks are in flight.
-	c := newTestClient(t, f.addr)
+	c := newTestViewer(t, f.addr)
 	defer c.close()
 
 	// Collect frames until the client's stream contains the final chunk (the
@@ -375,9 +390,9 @@ func TestFanOut(t *testing.T) {
 	f := startServe(t, 101)
 	defer f.cancel()
 
-	c1 := newTestClient(t, f.addr)
+	c1 := newTestViewer(t, f.addr)
 	defer c1.close()
-	c2 := newTestClient(t, f.addr)
+	c2 := newTestViewer(t, f.addr)
 	defer c2.close()
 
 	// Write PTY output after both clients have connected.
@@ -716,11 +731,10 @@ func TestGetOutputReq(t *testing.T) {
 
 	f.ring.Append([]byte("alpha\nbeta\ngamma\n"))
 
+	// A get-output request is a status-style connection: no scrollback replay
+	// is sent to it, the response arrives on its own.
 	c := newTestClient(t, f.addr)
 	defer c.close()
-
-	// Drain scrollback frame.
-	c.readFrame(t)
 
 	reqPayload, _ := json.Marshal(GetOutputReq{Lines: 2})
 	if err := c.send(MsgGetOutputReq, reqPayload); err != nil {
@@ -743,7 +757,9 @@ func TestStatusReq_AliveAndExited(t *testing.T) {
 	f := startServe(t, 105)
 	defer f.cancel()
 
-	c := newTestClient(t, f.addr)
+	// A viewer connection: it is registered for broadcasts, which the exit
+	// status broadcast below relies on.
+	c := newTestViewer(t, f.addr)
 	defer c.close()
 
 	// While running: expect alive:true.
@@ -805,6 +821,62 @@ func TestStatusReq_AliveAndExited(t *testing.T) {
 	_, _ = c2.readFrame(t) // just verify it didn't crash
 }
 
+// TestStatusFirstThenViewerFrameStillReplays: a connection that opens with a
+// status request gets no replay; the first viewer frame on it (the way a real
+// attach marks itself, and the way setPTY converges a zero-size pane) still
+// registers it and delivers the scrollback.
+func TestStatusFirstThenViewerFrameStillReplays(t *testing.T) {
+	f := startServe(t, 306)
+	defer f.cancel()
+
+	if _, err := f.pty.WriteOutput([]byte("$ prompt\n")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	waitRecorded(t, f, []byte("$ prompt\n"))
+
+	c := newTestClient(t, f.addr)
+	defer c.close()
+
+	// Status first: answered directly, no replay.
+	if err := c.send(MsgStatusReq, nil); err != nil {
+		t.Fatalf("send status: %v", err)
+	}
+	typ, payload := c.readFrame(t)
+	if typ != MsgStatusRes {
+		t.Fatalf("got type 0x%02x, want MsgStatusRes (no terminal data before it)", typ)
+	}
+	var sp StatusPayload
+	if err := json.Unmarshal(payload, &sp); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if !sp.Alive {
+		t.Fatal("expected alive=true")
+	}
+
+	// The viewer frame arrives late: the replay is delivered then.
+	grid, _ := json.Marshal(ResizePayload{Cols: 80, Rows: 24})
+	if err := c.send(MsgResize, grid); err != nil {
+		t.Fatalf("send resize: %v", err)
+	}
+	typ, payload = c.readFrame(t)
+	if typ != MsgTerminalData {
+		t.Fatalf("got type 0x%02x, want the replay after the viewer frame", typ)
+	}
+	if !bytes.Equal(payload, f.ring.Replay()) {
+		t.Fatalf("replay payload = %q, want %q", payload, f.ring.Replay())
+	}
+
+	// And the connection now receives live broadcasts.
+	live := []byte("more\n")
+	if _, err := f.pty.WriteOutput(live); err != nil {
+		t.Fatalf("write live: %v", err)
+	}
+	typ, payload = c.readFrame(t)
+	if typ != MsgTerminalData || !bytes.Equal(payload, live) {
+		t.Fatalf("after registration got type 0x%02x payload %q, want live %q", typ, payload, live)
+	}
+}
+
 // TestKillReq: MsgKillReq disposes the fakePTY, drops clients, closes
 // listener, and Serve returns.
 func TestKillReq(t *testing.T) {
@@ -863,8 +935,8 @@ func TestShutdownViaCtxCancel(t *testing.T) {
 // shut itself down instead of serving scrollback forever after a daemon
 // crash left it unowned.
 func TestIdleExitNoClientsAfterChildExitShutsDown(t *testing.T) {
-	hostIdleExit = 20 * time.Millisecond
-	t.Cleanup(func() { hostIdleExit = 5 * time.Minute })
+	hostIdleExit.Store(int64(20 * time.Millisecond))
+	t.Cleanup(func() { hostIdleExit.Store(int64(5 * time.Minute)) })
 
 	f := startServe(t, 108)
 	f.pty.signalExit(0)
@@ -883,11 +955,11 @@ func TestIdleExitNoClientsAfterChildExitShutsDown(t *testing.T) {
 // keep-alive contract: an attached viewer keeps the exited-child host up, and
 // the idle clock only runs from the last detach.
 func TestIdleExitKeepsHostWhileClientAttachedThenShutsDownAfterDetach(t *testing.T) {
-	hostIdleExit = 20 * time.Millisecond
-	t.Cleanup(func() { hostIdleExit = 5 * time.Minute })
+	hostIdleExit.Store(int64(20 * time.Millisecond))
+	t.Cleanup(func() { hostIdleExit.Store(int64(5 * time.Minute)) })
 
 	f := startServe(t, 109)
-	c := newTestClient(t, f.addr)
+	c := newTestViewer(t, f.addr)
 	defer c.close()
 
 	f.pty.signalExit(0)
@@ -944,7 +1016,7 @@ func TestLateAttachReceivesNegotiatedModes(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	c := newTestClient(t, f.addr)
+	c := newTestViewer(t, f.addr)
 	defer c.close()
 
 	typ, payload := c.readFrame(t)
@@ -983,7 +1055,7 @@ func TestAttachAfterProgramLeftAltScreen(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	c := newTestClient(t, f.addr)
+	c := newTestViewer(t, f.addr)
 	defer c.close()
 	typ, payload := c.readFrame(t)
 	if typ != MsgTerminalData {
@@ -1013,7 +1085,7 @@ func TestEarlyAttachGetsTheBareReplay(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	c := newTestClient(t, f.addr)
+	c := newTestViewer(t, f.addr)
 	defer c.close()
 	typ, payload := c.readFrame(t)
 	if typ != MsgTerminalData {
@@ -1130,7 +1202,7 @@ func TestOutputDuringAttachIsDeliveredOnce(t *testing.T) {
 			f.host.mu.Unlock()
 		}
 	}()
-	c := newTestClient(t, f.addr)
+	c := newTestViewer(t, f.addr)
 	defer c.close()
 	time.Sleep(50 * time.Millisecond) // let the attach queue on h.mu first
 
@@ -1219,7 +1291,7 @@ func TestOutputHeldForASlowViewerReachesANewAttachOnce(t *testing.T) {
 		t.Fatal("the chunk was recorded while a viewer's queue was full")
 	}
 
-	c := newTestClient(t, f.addr)
+	c := newTestViewer(t, f.addr)
 	defer c.close()
 	typ, snap := c.readFrame(t)
 	if typ != MsgTerminalData {

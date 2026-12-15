@@ -125,12 +125,67 @@ func TestRingSnapshotExcludesPartial(t *testing.T) {
 	}
 }
 
+// TestRingReplayIncludesPartialTUIOutput verifies the replay carries the
+// unterminated fragment a TUI is painting with.
 func TestRingReplayIncludesPartialTUIOutput(t *testing.T) {
 	r := NewRing()
 	r.Append([]byte("complete\n\x1b[?1049h\rcurrent tui"))
 
 	if got, want := string(r.Replay()), "complete\n\x1b[?1049h\rcurrent tui"; got != want {
 		t.Errorf("Replay = %q, want %q", got, want)
+	}
+}
+
+// TestRingByteCapBoundsNoLFFlood is the #455 regression: a TUI that repaints
+// with carriage returns and no newlines never completes lines, so a line cap
+// alone lets the unterminated fragment grow without bound — every attach and
+// probe paid for it. The byte cap must bound the whole retained stream
+// (fragment included) and drop oldest bytes first.
+func TestRingByteCapBoundsNoLFFlood(t *testing.T) {
+	r := NewRing()
+	chunk := []byte("\r\x1b[2K\x1b[1;1Hprogress step ")
+	for i := 0; i < (3*MaxOutputBytes)/len(chunk); i++ {
+		r.Append(chunk)
+	}
+
+	replay := r.Replay()
+	if len(replay) > MaxOutputBytes {
+		t.Errorf("replay = %d bytes, exceeds the %d-byte cap", len(replay), MaxOutputBytes)
+	}
+	if r.bytes > MaxOutputBytes || r.bytes != len(replay) {
+		t.Errorf("ring accounting drifted: bytes=%d, replay=%d", r.bytes, len(replay))
+	}
+	// Oldest bytes leave first: the retained window is the TAIL of the stream.
+	wantTail := "progress step "
+	if !strings.HasSuffix(string(replay), wantTail) {
+		t.Errorf("replay does not end with the most recent fragment %q", wantTail)
+	}
+}
+
+// TestRingByteCapKeepsBoundaryLineIntact checks the truncation boundary: a
+// completed line that fits within the cap survives whole, and the fragment
+// head-trim never splits the accounting between lines and partial.
+func TestRingByteCapKeepsBoundaryLineIntact(t *testing.T) {
+	r := NewRing()
+	r.Append([]byte("old head line\n"))
+	// A fragment longer than the cap: only its tail may survive.
+	r.Append([]byte(strings.Repeat("f", 2*MaxOutputBytes)))
+
+	replay := string(r.Replay())
+	if len(replay) > MaxOutputBytes {
+		t.Fatalf("replay = %d bytes, exceeds the byte cap", len(replay))
+	}
+	if strings.Contains(replay, "old head line") {
+		t.Error("a line that no longer fits the byte cap was retained")
+	}
+	if !strings.HasSuffix(replay, strings.Repeat("f", MaxOutputBytes/2)) {
+		t.Error("the fragment's most recent bytes were not retained")
+	}
+
+	// New output completes the trimmed fragment into a normal line.
+	r.Append([]byte("after\n"))
+	if got := r.Tail(1); !strings.HasSuffix(got, "after\n") {
+		t.Errorf("Tail(1) = %q, want it to end with %q", got[:min(len(got), 80)], "after\n")
 	}
 }
 
