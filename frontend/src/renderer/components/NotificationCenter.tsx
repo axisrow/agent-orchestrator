@@ -58,7 +58,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "./ui/popover";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 import { useCloudNotifications } from "../hooks/useCloudNotifications";
 import { clearRemoteNotification, clearRemoteNotifications, connectRemoteNotificationStreams, fetchRemoteNotificationsPage, markRemoteNotificationsRead, remoteNotificationsQueryKey, useRemoteNotificationHosts } from "../hooks/useRemoteNotifications";
-import { bellUnreadCount, isPendingInput, panelShowsNotification } from "../../shared/notification-signals";
+import { bellUnreadCount, isPendingInput, needsHumanFeedback, panelShowsNotification } from "../../shared/notification-signals";
 import { useSessionReadStore } from "../stores/session-read-store";
 import type { CloudCpNotification } from "../lib/cloud-cp/types";
 
@@ -368,6 +368,15 @@ export function NotificationCenter({ style }: NotificationCenterProps) {
 	const clearOne = useClearNotificationMutation();
 	const restoreSession = useRestoreSession();
 	const notifications = useMemo(() => getCachedNotifications(allQuery.data), [allQuery.data]);
+	// The badge counts the unread query while the feed lists the all query's
+	// loaded pages, and the quiet hide-list can strip those pages down to zero
+	// counted rows — a needs_input row deeper than pagination then holds the
+	// bell lit over an empty panel (fork issue #451). Feed the unread rows too,
+	// deduped against the all-list copy, so every counted row is visible.
+	const unreadRows = useMemo(() => {
+		const listed = new Set(notifications.map((item) => item.id));
+		return getCachedNotifications(unreadQuery.data).filter((item) => !listed.has(item.id));
+	}, [notifications, unreadQuery.data]);
 	const remoteItems = useMemo(() => remoteAll.hosts.map((host) => {
 		const seen = new Set<string>();
 		const unread = remoteUnread.hosts.find((item) => item.hostId === host.hostId)?.data;
@@ -394,6 +403,12 @@ export function NotificationCenter({ style }: NotificationCenterProps) {
 			setRemoteLoadingEarlierHost(null);
 		}
 	}, [remoteAll.hosts, remoteLoadingEarlierHost, remoteOlderPages]);
+	// Quiet by default: only human-feedback events ring the bell and badge the
+	// launcher, and the feed below keeps out everything that is not a decision
+	// or a failure (owner policy decision, fork issues #283 and #370). Loud
+	// mode (AO_NO_QUIET_NOTIFICATIONS) restores the upstream feed and counts
+	// every unread row.
+	const loud = useLoudNotifications();
 	// Hold older Cloud rows until the local pagination window reaches them.
 	const localHasMore = Boolean(allQuery.hasNextPage);
 	const visibleCloudItems = useMemo(() => {
@@ -402,20 +417,20 @@ export function NotificationCenter({ style }: NotificationCenterProps) {
 			(min, item) => Math.min(min, Date.parse(item.createdAt)),
 			Number.POSITIVE_INFINITY,
 		);
-		return cloudItems.filter((item) => Date.parse(item.createdAt) >= oldestLocal);
-	}, [cloudItems, localHasMore, notifications]);
+		// A row the quiet bell counts must reach the feed even when local
+		// pagination has not reached it yet, or the badge would point at a row
+		// the panel holds back (fork issue #451).
+		return cloudItems.filter((item) =>
+			Date.parse(item.createdAt) >= oldestLocal ||
+			(!loud && item.status === "unread" && needsHumanFeedback(item.type)));
+	}, [cloudItems, localHasMore, loud, notifications]);
 	const entries = useMemo(() => [
 		...notifications.map((notification) => ({ hostId: LOCAL_HOST, label: "", notification })),
+		...unreadRows.map((notification) => ({ hostId: LOCAL_HOST, label: "", notification })),
 		...remoteItems.flatMap((host) => host.notifications.map((notification) => ({
 			hostId: host.hostId, label: host.label, notification,
 		}))),
-	].sort((a, b) => b.notification.createdAt.localeCompare(a.notification.createdAt)), [notifications, remoteItems]);
-	// Quiet by default: only human-feedback events ring the bell and badge the
-	// launcher, and the feed below keeps out everything that is not a decision
-	// or a failure (owner policy decision, fork issues #283 and #370). Loud
-	// mode (AO_NO_QUIET_NOTIFICATIONS) restores the upstream feed and counts
-	// every unread row.
-	const loud = useLoudNotifications();
+	].sort((a, b) => b.notification.createdAt.localeCompare(a.notification.createdAt)), [notifications, remoteItems, unreadRows]);
 	const unreadCount = bellUnreadCount(getCachedNotifications(unreadQuery.data), loud) +
 		remoteUnread.hosts.reduce((count, host) => count + bellUnreadCount(host.data?.notifications ?? [], loud), 0) +
 		bellUnreadCount(cloudItems, loud);
@@ -748,8 +763,10 @@ export function NotificationCenter({ style }: NotificationCenterProps) {
 	// Local, remote, and Cloud rows interleave by creation time. Quiet mode
 	// drops the non-decision outcomes and review findings (fork issues #283
 	// and #370) from every surface at this one merge point, and the bell count
-	// above counts only the signal classes, so the counter can never point at
-	// a hidden row. Read parity (fork issue #376) also retires handled rows
+	// above counts only the signal classes — which reach this list from the
+	// unread sources even when the all pages have not reached them (fork
+	// issue #451) — so the counter can never point at a row the feed hides.
+	// Read parity (fork issue #376) also retires handled rows
 	// from the quiet feed: a row whose issue is resolved and that has been
 	// read has nothing left to decide. A row acknowledged during this panel
 	// opening keeps rendering (highlighted) so rows cannot vanish mid-viewing;

@@ -1149,6 +1149,54 @@ describe("NotificationCenter quiet feed", () => {
 		expect(screen.getByRole("button", { name: "1 unread notifications" })).toBeInTheDocument();
 	});
 
+	// Fork issue #451: the badge counts the unread query while the feed lists
+	// the all query's loaded pages, and the quiet hide-list can strip those
+	// pages down to zero counted rows — a pending needs_input row deeper than
+	// pagination then holds the bell lit over an empty panel. The unread
+	// source feeds the panel directly, so the invariant holds: unreadCount ⊆
+	// visible feed rows.
+	it("shows a pending needs_input row the badge counts even when the loaded pages hold only hidden rows", async () => {
+		const deepRow: NotificationDTO = {
+			id: "ntf_deep",
+			sessionId: "sess-11",
+			projectId: "proj-1",
+			prUrl: "",
+			type: "needs_input",
+			title: "Deep session needs input",
+			body: "Waiting deeper than the loaded pages.",
+			status: "unread",
+			createdAt: "2026-07-21T09:00:00Z",
+			target: { kind: "session", sessionId: "sess-11" },
+		};
+		// A day's worth of quiet-hidden outcomes filling the first page — none
+		// of them counts toward the bell.
+		const wave = informationalRows.filter((row) => row.type !== "delivery_died");
+		notificationQueryMock.mockImplementation((status: NotificationListStatus) =>
+			status === "unread"
+				? {
+						...notificationQueryResult(status),
+						data: {
+							pageParams: [""],
+							pages: [{ notifications: [deepRow], nextCursor: undefined, unreadCount: 1, unresolvedCount: 1 }],
+						},
+					}
+				: { ...queryWith(wave)(status), hasNextPage: true },
+		);
+		renderNotificationCenter();
+		await clickOpen();
+
+		expect(screen.getByRole("button", { name: "1 unread notifications" })).toBeInTheDocument();
+		expect(screen.getByText("Deep session needs input")).toBeInTheDocument();
+		expect(screen.queryByText("No notifications yet.")).not.toBeInTheDocument();
+		const rowTitles = within(screen.getByRole("list")).getAllByRole("listitem").map((row) => row.textContent);
+		for (const counted of [deepRow]) {
+			expect(rowTitles.some((title) => title?.includes(counted.title))).toBe(true);
+		}
+		for (const row of wave) {
+			expect(rowTitles.some((title) => title?.includes(row.title))).toBe(false);
+		}
+	});
+
 	it("lists every type again in loud mode", async () => {
 		useLoudMode();
 		notificationQueryMock.mockImplementation(queryWith([...allNotifications, ...informationalRows]));
@@ -1344,6 +1392,32 @@ describe("NotificationCenter cloud rows", () => {
 
 			const rows = within(screen.getByRole("list")).getAllByRole("listitem");
 			expect(within(rows[rows.length - 1]).getByText("acme/cloud#1 was merged.")).toBeInTheDocument();
+		});
+
+		// Quiet mode: a row the bell counts is not held back by the local
+		// pagination window — the badge must not point at a row the feed
+		// hides (fork issue #451).
+		it("shows a bell-counted cloud row older than the local window", async () => {
+			const olderSignal: CloudCpNotification = {
+				...cloudNotifications[1],
+				id: "cntf_old_signal",
+				type: "needs_input",
+				title: "Cloud sweep needs input",
+				body: "acme/cloud#1 is waiting for your response.",
+				status: "unread",
+				createdAt: "2026-07-18T09:00:00Z",
+				updatedAt: "2026-07-18T09:00:00Z",
+			};
+			cloudNotificationsMock.mockReturnValue(cloudNotificationsResult([...cloudNotifications, olderSignal]));
+			notificationQueryMock.mockImplementation((status: NotificationListStatus) =>
+				status === "all" ? notificationQueryResult(status, { hasNextPage: true }) : notificationQueryResult(status),
+			);
+			renderNotificationCenter();
+			await clickOpen();
+
+			expect(screen.getByText("acme/cloud#1 is waiting for your response.")).toBeInTheDocument();
+			// Both counted rows — the local pending one and this cloud one — render.
+			expect(screen.getByRole("button", { name: "2 unread notifications" })).toBeInTheDocument();
 		});
 	});
 
