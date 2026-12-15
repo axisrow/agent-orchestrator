@@ -21,6 +21,7 @@ import { topbarDragStyle } from "./ShellTopbar";
 import { useAppShortcut } from "../hooks/useAppShortcut";
 import { type GlobalSettingsSection, type HarnessDiagnosticsRequest, type ProjectSettingsSection, type SettingsModal, useUiStore } from "../stores/ui-store";
 import { cn } from "../lib/utils";
+import { modelFilterTakesEscape } from "./settings/harness/modelFilterEscape";
 import { DialogHeader, settingsDialogBodyClass, settingsDialogHeaderClass, settingsDialogSurfaceClass } from "./ui/dialog";
 import { NAV_ROW_HIGHLIGHT_HOST_CLASS, NavRowHighlight } from "./NavRowHighlight";
 import { labelForHost } from "../lib/host-clients";
@@ -383,6 +384,8 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
 			const focused = document.activeElement instanceof Element ? document.activeElement : null;
 			const popup = '[role="menu"], [role="listbox"], [role="dialog"], [data-radix-popper-content-wrapper]';
 			if ([target, focused].some((element) => element?.closest(popup))) return;
+			// A focused Models filter with text clears itself first; the next Escape closes Settings.
+			if (modelFilterTakesEscape(target, event.repeat)) return;
 			activeRef.current?.close();
 		};
 		// Capture phase so a field that handles its own Escape cannot swallow the close.

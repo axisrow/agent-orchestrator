@@ -266,6 +266,31 @@ describe("SettingsDialog", () => {
 		));
 	});
 
+	it("lets a populated Models filter take Escape before closing Settings", async () => {
+		useUiStore.getState().openGlobalSettings("general");
+		renderSettingsDialog();
+		await screen.findByTestId("global-settings-section");
+		const filter = document.createElement("input");
+		filter.setAttribute("data-settings-escape-filter", "");
+		filter.value = "model";
+		document.body.append(filter);
+		filter.focus();
+		try {
+			await userEvent.keyboard("{Escape}");
+			// Settings left itself alone: the filter owns this press.
+			expect(useUiStore.getState().settingsModal).not.toBeNull();
+			filter.value = "";
+			filter.dataset.escapeCleared = "true";
+			fireEvent.keyDown(filter, { key: "Escape", repeat: true });
+			expect(useUiStore.getState().settingsModal).not.toBeNull();
+			delete filter.dataset.escapeCleared;
+			await userEvent.keyboard("{Escape}");
+			expect(useUiStore.getState().settingsModal).toBeNull();
+		} finally {
+			filter.remove();
+		}
+	});
+
 	it("shows Remote hosts with Developer mode on even while the connection switch is off", async () => {
 		useUiStore.setState({ developerMode: true, remoteHosts: false });
 		useUiStore.getState().openGlobalSettings("remoteHosts");
