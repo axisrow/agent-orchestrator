@@ -1367,6 +1367,50 @@ describe("terminal restore", () => {
 			}
 		});
 
+		// Stopping the source agent is a step of a running switch, not a dead
+		// session: the generic "AGENT EXITED / Resume" strip would contradict the
+		// handoff progress shown next to it.
+		it("hides the strip and resume while an agent switch is in progress", () => {
+			terminalState.value = "exited";
+			const view = renderPane({
+				...worker,
+				...exited,
+				activeAgentSwitch: {
+					id: "switch-1",
+					agentHandoffStatus: "requested",
+					fromHarness: "claude-code",
+					targetHarness: "codex",
+					state: "starting_target",
+				},
+			});
+			try {
+				expect(screen.queryByText("Agent exited")).not.toBeInTheDocument();
+				expect(screen.queryByRole("button", { name: "Resume agent" })).not.toBeInTheDocument();
+			} finally {
+				view.restore();
+			}
+		});
+
+		it("shows the strip again once the switch fails", () => {
+			terminalState.value = "exited";
+			const view = renderPane({
+				...worker,
+				...exited,
+				activeAgentSwitch: {
+					id: "switch-1",
+					agentHandoffStatus: "requested",
+					fromHarness: "claude-code",
+					targetHarness: "codex",
+					state: "failed",
+				},
+			});
+			try {
+				expect(screen.getByText("Agent exited")).toBeInTheDocument();
+			} finally {
+				view.restore();
+			}
+		});
+
 		it.each([
 			["shell", { kind: "shell", handleId: "shell-1", generation: "2026-06-10T00:00:00Z", sessionId: worker.id, title: "Terminal 1" }],
 			["reviewer", { kind: "reviewer", handleId: "reviewer-1", harness: "codex", sessionId: worker.id }],

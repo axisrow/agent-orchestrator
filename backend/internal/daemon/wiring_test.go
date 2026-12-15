@@ -1044,6 +1044,7 @@ func (f *fakeSessionLifecycle) ReconcileBackground(_ context.Context) error {
 func (*fakeSessionLifecycle) ReconcileOrphanedPtyHosts(context.Context) error { return nil }
 func (*fakeSessionLifecycle) HibernateIdleChats(context.Context) error        { return nil }
 func (*fakeSessionLifecycle) AutoRestartLaunches(context.Context) error       { return nil }
+func (*fakeSessionLifecycle) ReconcileExitedWorkloads(context.Context) error  { return nil }
 func (*fakeSessionLifecycle) RefreshStaleChats(context.Context, time.Duration) error {
 	return nil
 }

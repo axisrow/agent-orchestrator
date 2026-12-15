@@ -220,6 +220,10 @@ type sessionLifecycle interface {
 	// release. Its own ticker keeps the cadence independent of hibernation
 	// settings.
 	AutoRestartLaunches(ctx context.Context) error
+	// ReconcileExitedWorkloads restores sessions a misread liveness
+	// observation parked in the exited state while their agent is provably
+	// alive; its own ticker keeps the cadence independent of other sweeps.
+	ReconcileExitedWorkloads(ctx context.Context) error
 	RefreshStaleChats(ctx context.Context, minIdle time.Duration) error
 	RefreshStaleTerminals(ctx context.Context, minIdle time.Duration) error
 	BusyHarnessSessions(ctx context.Context, harness domain.AgentHarness) ([]domain.SessionWait, error)

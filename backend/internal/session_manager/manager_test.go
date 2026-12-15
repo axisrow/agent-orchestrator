@@ -2605,6 +2605,42 @@ func TestResumeAgent_RefusesTUIWhoseLaunchedAgentIsStillAlive(t *testing.T) {
 	}
 }
 
+// A single misread workload scan parks a live agent behind the exited gate,
+// which drops every later hook. The sweep must restore the session without
+// user action when the exact supervisor probe proves the agent alive (#445).
+func TestReconcileExitedWorkloads_RestoresLiveAgentToIdle(t *testing.T) {
+	baseRuntime := &fakeRuntime{aliveByHandle: map[string]bool{"tmux-mer-1": true}}
+	runtime := &fakeRestartRuntime{fakeRuntime: baseRuntime}
+	agent := supervisedLaunchAgent{launchArgvAgent{argv: []string{"codex", "resume", "agent-x"}}}
+	m, st, _ := newExitedResumeManager(t, runtime, agent)
+	delete(baseRuntime.exitedLaunches, "launch-old")
+
+	if err := m.ReconcileExitedWorkloads(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := st.sessions["mer-1"].Activity.State; got != domain.ActivityIdle {
+		t.Fatalf("reconciled activity = %v, want %v", got, domain.ActivityIdle)
+	}
+	if runtime.restarted != 0 || baseRuntime.created != 0 || baseRuntime.destroyed != 0 {
+		t.Fatalf("reconcile replaced a live agent: restarted=%d created=%d destroyed=%d",
+			runtime.restarted, baseRuntime.created, baseRuntime.destroyed)
+	}
+}
+
+func TestReconcileExitedWorkloads_KeepsSettledExit(t *testing.T) {
+	baseRuntime := &fakeRuntime{aliveByHandle: map[string]bool{"tmux-mer-1": true}}
+	runtime := &fakeRestartRuntime{fakeRuntime: baseRuntime}
+	agent := supervisedLaunchAgent{launchArgvAgent{argv: []string{"codex", "resume", "agent-x"}}}
+	m, st, _ := newExitedResumeManager(t, runtime, agent)
+
+	if err := m.ReconcileExitedWorkloads(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := st.sessions["mer-1"].Activity.State; got != domain.ActivityExited {
+		t.Fatalf("reconciled activity = %v, want %v", got, domain.ActivityExited)
+	}
+}
+
 func TestResumeAgent_RejectsConcurrentRequest(t *testing.T) {
 	baseRuntime := &fakeRuntime{aliveByHandle: map[string]bool{"tmux-mer-1": true}}
 	runtime := &blockingRestartRuntime{

@@ -18,6 +18,7 @@ import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { terminalTargetBelongsToSession, type TerminalTarget } from "../types/terminal";
 import { sessionAgentExited, sessionIsActive, type WorkspaceSession } from "../types/workspace";
+import { deriveSessionAgentSwitchPresentation } from "../lib/agent-switch-presentation";
 import { ResumeAgentControl } from "./ResumeAgentControl";
 import type { Theme } from "../stores/ui-store";
 import {
@@ -1421,8 +1422,13 @@ function AttachedTerminal({
 	// Also when the agent exited but its pane survived on a keep-alive: the mux
 	// never reports "exited" there, so without this the strip — and the resume
 	// action on it — stays hidden in exactly the state that needs it (#3875).
+	// An in-progress switch stops the source agent on purpose, so the generic
+	// "AGENT EXITED / Resume" strip would contradict the running handoff; its
+	// failure outcome uncovers the strip again.
+	const switchInProgress = session ? deriveSessionAgentSwitchPresentation(session)?.outcome === "in_progress" : false;
 	const showEndedStatePreview =
-		state === "exited" || canRestoreSession || (terminalTarget?.kind === "worker" && sessionAgentExited(session));
+		!switchInProgress &&
+		(state === "exited" || canRestoreSession || (terminalTarget?.kind === "worker" && sessionAgentExited(session)));
 	const isCloudConnecting =
 		Boolean(attachSession?.cloud) &&
 		!isCloudConnectError &&

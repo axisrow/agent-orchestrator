@@ -531,6 +531,10 @@ func (m *Manager) ApplyRuntimeObservation(ctx context.Context, id domain.Session
 			if cur.Activity.State == domain.ActivityExited {
 				return cur, false
 			}
+			// The exited gate drops every later hook, so record which probe
+			// produced the flip: correlating it against hook traffic is the
+			// only way to tell a misread scan from a real exit afterwards.
+			slog.Default().Debug("lifecycle: workload probe reported agent exited", "session", id, "launch", currentLaunch, "observedAt", f.ObservedAt)
 			next := cur
 			next.Activity = domain.Activity{State: domain.ActivityExited, LastActivityAt: timeOr(f.ObservedAt, now)}
 			delete(m.flights, id)

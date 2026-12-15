@@ -90,6 +90,11 @@ const usageReconcileTick = 3 * time.Minute
 
 const chatHibernateSweepTick = 30 * time.Second
 
+// exitedReconcileTick is how often the exited-workload reconcile re-probes
+// sessions parked in the exited state: one misread scan must not outlive the
+// next probe that proves the agent alive (#445).
+const exitedReconcileTick = 30 * time.Second
+
 // launchRetrySweepTick is how often the launch-retry supervisor looks for
 // sessions to restart. The backoff before each attempt is seconds, so the
 // sweep only has to be faster than that to keep restarts prompt.
@@ -1260,6 +1265,24 @@ func Run() error {
 				case <-ticker.C:
 					if err := sessMgr.AutoRestartLaunches(ctx); err != nil && ctx.Err() == nil {
 						log.Warn("launch retry sweep failed", "err", err)
+					}
+				}
+			}
+		}()
+		go func() {
+			// The exited-workload reconcile heals sessions a misread liveness
+			// observation parked behind the exited gate while the agent is
+			// provably alive (#445). Cheap by construction: only exited rows
+			// are probed, and there are few of those.
+			ticker := time.NewTicker(exitedReconcileTick)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					if err := sessMgr.ReconcileExitedWorkloads(ctx); err != nil && ctx.Err() == nil {
+						log.Warn("exited workload reconcile failed", "err", err)
 					}
 				}
 			}
