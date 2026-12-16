@@ -3737,6 +3737,39 @@ describe("SessionInspector summary reviews", () => {
     );
   });
 
+  it("keeps the persisted reviewer across a panel reload and triggers with it", async () => {
+    mockCommonGets([], "reviewer-pane", [
+      reviewState(3, "needs_review", "sha-1"),
+    ]);
+    postMock.mockResolvedValue({
+      data: { reviewerHandleId: "", reviews: [] },
+      response: { status: 201 },
+    });
+
+    // A panel reopened later mounts with the reviewer a previous visit saved
+    // (opencode-v2), not the project default (codex).
+    renderWithQuery(
+      <SessionInspector session={session([pr(3, "open")], { reviewerHarness: "opencode-v2" })} />,
+    );
+    await openReviewsSection();
+
+    expect(screen.getByRole("button", { name: /Select reviewer agent/ })).toHaveTextContent("OpenCode 2");
+
+    await userEvent.click(
+      screen.getByRole("button", { name: "Review latest commit" }),
+    );
+    await waitFor(() =>
+      expect(postMock).toHaveBeenCalledWith(
+        "/api/v1/sessions/{sessionId}/reviews/trigger",
+        {
+          params: { path: { sessionId: "sess-1" } },
+          body: { harness: "opencode-v2" },
+        },
+      ),
+    );
+    expect(postCallsFor("/api/v1/sessions/{sessionId}/reviews/switch")).toHaveLength(0);
+  });
+
   it("preserves hidden reviewer config fields when saving a session reviewer model", async () => {
     getMock.mockImplementation(async (path: string, options?: { params?: { path?: { agent?: string } } }) => {
       if (path === "/api/v1/agents/{agent}/models" && options?.params?.path?.agent === "codex") {

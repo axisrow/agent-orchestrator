@@ -413,7 +413,7 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		return TriggerResult{}, fmt.Errorf("%w: reviewer config: %w", ErrInvalid, err)
 	}
 
-	harness, config, err := e.reviewerSelection(ctx, worker)
+	harness, config, implicitReviewer, err := e.reviewerSelection(ctx, worker)
 	if err != nil {
 		return TriggerResult{}, err
 	}
@@ -421,6 +421,12 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	resolvedConfig := config
 	hasHarnessOverride := override != ""
 	hasConfigOverride := false
+	// Nothing selected a reviewer on the session or its project, and the pass
+	// names none either: launch would be a claude-code guess nobody made (#463).
+	// Refuse with what to do instead, on every requested path.
+	if !hasHarnessOverride && implicitReviewer {
+		return TriggerResult{}, fmt.Errorf("%w: no reviewer selected for session %q: its %s agent cannot review itself — pick a reviewer in the session's Reviews panel, configure project reviewers, or pass --harness", ErrInvalid, workerID, worker.Harness)
+	}
 	if hasHarnessOverride {
 		harness = override
 		if override == resolvedHarness {
@@ -1035,7 +1041,7 @@ func (e *Engine) SwitchReviewer(
 	if !ok {
 		return SessionReviews{}, fmt.Errorf("%w: worker session %q", ErrNotFound, workerID)
 	}
-	previousSelected, previousConfig, err := e.reviewerSelection(ctx, worker)
+	previousSelected, previousConfig, _, err := e.reviewerSelection(ctx, worker)
 	if err != nil {
 		return SessionReviews{}, err
 	}
@@ -1046,7 +1052,7 @@ func (e *Engine) SwitchReviewer(
 	}
 	worker.ReviewerHarness = harness
 	worker.ReviewerConfig = config
-	selected, selectedConfig, err := e.reviewerSelection(ctx, worker)
+	selected, selectedConfig, _, err := e.reviewerSelection(ctx, worker)
 	if err != nil {
 		return SessionReviews{}, err
 	}
@@ -1165,7 +1171,7 @@ func (e *Engine) RestoreReviewer(ctx stdctx.Context, workerID domain.SessionID) 
 	if worker.IsTerminated || worker.Metadata.WorkspacePath == "" {
 		return RestoreReviewerResult{}, nil
 	}
-	harness, config, err := e.reviewerSelection(ctx, worker)
+	harness, config, _, err := e.reviewerSelection(ctx, worker)
 	if err != nil {
 		return RestoreReviewerResult{}, err
 	}
@@ -1305,7 +1311,7 @@ func (e *Engine) restorePersistedChatReviewerLocked(ctx stdctx.Context, worker d
 	// The relaunched reviewer must resolve its gateway the same way a fresh
 	// launch does: AO no longer writes Claude settings files, so AgentConfig's
 	// launch-env overlay is the only channel that carries it.
-	_, config, err := e.reviewerSelection(ctx, worker)
+	_, config, _, err := e.reviewerSelection(ctx, worker)
 	if err != nil {
 		return RestoreReviewerResult{}, err
 	}
@@ -1829,7 +1835,7 @@ func (e *Engine) List(ctx stdctx.Context, workerID domain.SessionID) (SessionRev
 	if !ok {
 		return SessionReviews{}, fmt.Errorf("%w: worker session %q", ErrNotFound, workerID)
 	}
-	selectedHarness, _, err := e.reviewerSelection(ctx, worker)
+	selectedHarness, _, _, err := e.reviewerSelection(ctx, worker)
 	if err != nil {
 		return SessionReviews{}, err
 	}
@@ -2040,7 +2046,7 @@ func (e *Engine) Cancel(ctx stdctx.Context, workerID domain.SessionID) (CancelRe
 	if !ok {
 		return CancelResult{}, fmt.Errorf("%w: worker session %q", ErrNotFound, workerID)
 	}
-	harness, _, err := e.reviewerSelection(ctx, worker)
+	harness, _, _, err := e.reviewerSelection(ctx, worker)
 	if err != nil {
 		return CancelResult{}, err
 	}
@@ -2363,17 +2369,19 @@ func (e *Engine) SendMessageToReviewerHandle(ctx stdctx.Context, ref, message st
 // reviewerSelection resolves which reviewer reviews the worker's PR: a
 // persisted session preference wins, then the project's reviewer config, then
 // the project's default worker config, then the worker's own harness when
-// supported, otherwise claude-code.
+// supported, otherwise claude-code. fallback reports that last case: nothing
+// selected a reviewer anywhere, so the claude-code pass is a default guess —
+// a trigger can refuse instead of launching it silently.
 func (e *Engine) reviewerSelection(
 	ctx stdctx.Context,
 	worker domain.SessionRecord,
-) (domain.ReviewerHarness, domain.AgentConfig, error) {
+) (domain.ReviewerHarness, domain.AgentConfig, bool, error) {
+	projectHarness, projectConfig, projectFallback, err := e.projectReviewerSelection(ctx, worker)
+	if err != nil {
+		return "", domain.AgentConfig{}, false, err
+	}
 	if worker.ReviewerHarness != "" || !worker.ReviewerConfig.IsZero() {
 		harness := worker.ReviewerHarness
-		projectHarness, projectConfig, err := e.projectReviewerSelection(ctx, worker)
-		if err != nil {
-			return "", domain.AgentConfig{}, err
-		}
 		if harness == "" {
 			harness = projectHarness
 		}
@@ -2381,9 +2389,9 @@ func (e *Engine) reviewerSelection(
 		if harness == projectHarness {
 			baseConfig = projectConfig
 		}
-		return harness, mergeReviewerAgentConfig(baseConfig, worker.ReviewerConfig), nil
+		return harness, mergeReviewerAgentConfig(baseConfig, worker.ReviewerConfig), worker.ReviewerHarness == "" && projectFallback, nil
 	}
-	return e.projectReviewerSelection(ctx, worker)
+	return projectHarness, projectConfig, projectFallback, nil
 }
 
 func mergeReviewerAgentConfig(base, override domain.AgentConfig) domain.AgentConfig {
@@ -2405,11 +2413,11 @@ func mergeReviewerAgentConfig(base, override domain.AgentConfig) domain.AgentCon
 func (e *Engine) projectReviewerSelection(
 	ctx stdctx.Context,
 	worker domain.SessionRecord,
-) (domain.ReviewerHarness, domain.AgentConfig, error) {
+) (domain.ReviewerHarness, domain.AgentConfig, bool, error) {
 	var cfg domain.ProjectConfig
 	if e.projects != nil {
 		if proj, ok, err := e.projects.GetProject(ctx, string(worker.ProjectID)); err != nil {
-			return "", domain.AgentConfig{}, err
+			return "", domain.AgentConfig{}, false, err
 		} else if ok {
 			cfg = proj.Config
 		}
@@ -2436,13 +2444,17 @@ func (e *Engine) projectReviewerSelection(
 			}
 			config.Env = env
 		}
-		return cfg.Reviewers[0].Harness, config, nil
+		return cfg.Reviewers[0].Harness, config, false, nil
 	}
 	harness, config := cfg.DefaultWorkerReviewer()
 	if harness != "" {
-		return harness, config, nil
+		return harness, config, false, nil
 	}
-	return cfg.ResolveReviewerHarness(worker.Harness), domain.AgentConfig{}, nil
+	resolved := cfg.ResolveReviewerHarness(worker.Harness)
+	// The explicit claude-code/codex mappings are a choice; FallbackReviewerHarness
+	// without one means nothing selected a reviewer.
+	fallback := resolved == domain.FallbackReviewerHarness && worker.Harness != domain.HarnessClaudeCode && worker.Harness != domain.HarnessCodex
+	return resolved, domain.AgentConfig{}, fallback, nil
 }
 
 func (e *Engine) projectEnv(ctx stdctx.Context, id domain.ProjectID) (map[string]string, error) {
