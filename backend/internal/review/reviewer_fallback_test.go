@@ -68,3 +68,23 @@ func TestTriggerEmptyHarnessKeepsTheWorkerAgentsOwnReviewer(t *testing.T) {
 		t.Fatalf("launched %q, want the codex worker's own codex reviewer", res.Run.Harness)
 	}
 }
+
+// A session-level reviewer config saved without a harness is still a choice:
+// the reviewer menu persists model/effort with an empty harness, so the
+// trigger launches the default reviewer with it instead of refusing.
+func TestTriggerRunsDefaultReviewerWithSavedSessionConfig(t *testing.T) {
+	store := &fakeStore{}
+	launcher := &fakeLauncher{handle: "review-mer-1"}
+	worker := liveWorker()
+	worker.Harness = domain.HarnessAgy
+	worker.ReviewerConfig = domain.AgentConfig{Model: "m1"}
+	eng := newEngineForTest(store, fakeSessions{rec: worker, ok: true}, prAt("sha1"), fakeProjects{}, launcher)
+
+	res, err := trigger(context.Background(), eng, "mer-1", "", domain.AgentConfig{})
+	if err != nil {
+		t.Fatalf("trigger: %v", err)
+	}
+	if res.Run.Harness != domain.ReviewerClaudeCode || launcher.gotSpec.AgentConfig.Model != "m1" {
+		t.Fatalf("launched %q model %q, want the default reviewer with the saved session config", res.Run.Harness, launcher.gotSpec.AgentConfig.Model)
+	}
+}

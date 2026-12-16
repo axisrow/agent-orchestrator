@@ -2389,7 +2389,10 @@ func (e *Engine) reviewerSelection(
 		if harness == projectHarness {
 			baseConfig = projectConfig
 		}
-		return harness, mergeReviewerAgentConfig(baseConfig, worker.ReviewerConfig), worker.ReviewerHarness == "" && projectFallback, nil
+		// A saved config without a harness is still a choice: the reviewer menu
+		// persists model/effort with an empty harness for the default reviewer.
+		implicit := worker.ReviewerHarness == "" && worker.ReviewerConfig.IsZero() && projectFallback
+		return harness, mergeReviewerAgentConfig(baseConfig, worker.ReviewerConfig), implicit, nil
 	}
 	return projectHarness, projectConfig, projectFallback, nil
 }
