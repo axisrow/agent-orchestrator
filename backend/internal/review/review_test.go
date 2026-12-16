@@ -1934,7 +1934,7 @@ func TestSwitchReviewerKeepsDefaultReviewerInheritanceWhenSavingConfig(t *testin
 	eng.projects = fakeProjects{cfg: domain.ProjectConfig{Reviewers: []domain.ReviewerConfig{{
 		Harness: domain.ReviewerOpenCodeV2,
 	}}}}
-	selected, selectedConfig, err := eng.reviewerSelection(context.Background(), worker)
+	selected, selectedConfig, _, err := eng.reviewerSelection(context.Background(), worker)
 	if err != nil {
 		t.Fatalf("reviewerSelection after project change: %v", err)
 	}
@@ -2569,7 +2569,7 @@ func TestReviewerSelectionMergesSessionConfigWithProjectReviewerConfig(t *testin
 		AgentConfig: domain.AgentConfig{Permissions: domain.PermissionModeBypassPermissions},
 	}}}}, &fakeLauncher{})
 
-	harness, config, err := eng.reviewerSelection(context.Background(), worker)
+	harness, config, _, err := eng.reviewerSelection(context.Background(), worker)
 	if err != nil {
 		t.Fatalf("reviewerSelection: %v", err)
 	}
