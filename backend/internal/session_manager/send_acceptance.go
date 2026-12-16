@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/prompttrace"
 	"github.com/aoagents/agent-orchestrator/backend/internal/sessionguard"
 )
 
@@ -70,6 +71,7 @@ func (m *Manager) awaitSessionDeliveryAccepted(ctx context.Context, id domain.Se
 		if paste >= m.sendAcceptance.maxPastes {
 			return fmt.Errorf("send %s: %w: delivery id %s was never accepted and the session stayed idle", id, ErrSendDeliveryUnconfirmed, deliveryID)
 		}
+		m.recordPromptDelivery(id, deliveryID, prompttrace.Retry)
 		outcome, deliverErr := m.messenger.Deliver(ctx, id, message)
 		if deliverErr != nil {
 			return fmt.Errorf("send %s: acceptance re-paste: %w", id, deliverErr)
@@ -136,5 +138,12 @@ func (m *Manager) awaitSessionDeliveryWindow(ctx context.Context, id domain.Sess
 			return false, ctx.Err()
 		case <-time.After(m.sendAcceptance.pollInterval):
 		}
+	}
+}
+
+// Optional only for diagnostic evidence; acceptance and retries do not depend on it.
+func (m *Manager) recordPromptDelivery(id domain.SessionID, delivery string, phase prompttrace.Phase) {
+	if journal, ok := m.lcm.(interface{ RecordPromptDelivery(prompttrace.Event) }); ok {
+		journal.RecordPromptDelivery(prompttrace.Event{At: m.clock(), Phase: phase, Session: string(id), Delivery: delivery})
 	}
 }

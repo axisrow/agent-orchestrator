@@ -230,3 +230,23 @@ it. We shell out once to the user's own shell and adopt its result.
   `backend/internal/lifecycle/runtime.go` - liveness -> termination
   (`ProbeFailed` never terminates, so a daemon that cannot run `tmux` strands
   sessions).
+
+## Local daemon log retention
+
+The daemon writes its structured runtime records to
+`<AO_DATA_DIR>/logs/daemon-YYYY-MM-DD.log` using UTC calendar days. It keeps
+seven uncompressed days (including today), then 23 more days in gzip. At startup
+and each UTC midnight it compresses eligible days and removes expired files,
+including after downtime. The existing stderr stream and launcher crash log
+remain in place for boot errors and raw output; the daily archive covers the
+daemon's structured log after it acquires its state-directory lock.
+
+For coordination deliveries into terminal sessions,
+`<AO_DATA_DIR>/prompt-delivery/YYYY-MM-DD.jsonl` holds 30 days of local
+diagnostic records. These contain timestamps, phases, and stable fingerprints
+of IDs, never prompt text or provider payloads. An attempt records intent to
+write into the pane, not acceptance. An accepted event comes from the
+correlated prompt hook. A stop is a separate observation: join it by session,
+runtime and provider-turn fingerprints when the harness supplies those IDs;
+without a matching turn ID, do not treat it as proof the delivery completed.
+These files are not uploaded.
