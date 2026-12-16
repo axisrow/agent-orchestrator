@@ -103,10 +103,18 @@ func insertBeforeLastArg(argv []string, extra ...string) []string {
 	if len(argv) == 0 {
 		return append([]string{}, extra...)
 	}
+	tail := len(argv)
+	// A resume carrying a run task ends in `-- <prompt>`; codex reads every
+	// token after that separator as prompt text (the resume grammar is the
+	// same on codex 0.177 and 0.178), so land the flags before the separator
+	// instead of before the last argument.
+	if tail >= 2 && argv[tail-2] == "--" {
+		tail--
+	}
 	out := make([]string, 0, len(argv)+len(extra))
-	out = append(out, argv[:len(argv)-1]...)
+	out = append(out, argv[:tail-1]...)
 	out = append(out, extra...)
-	return append(out, argv[len(argv)-1])
+	return append(out, argv[tail-1:]...)
 }
 
 func codexReadOnlyArgs(inv ports.ReviewInvocation) []string {
