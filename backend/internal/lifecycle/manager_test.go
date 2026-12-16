@@ -4648,7 +4648,6 @@ func TestActivity_LeavingNeedsInputResolvesNotification(t *testing.T) {
 	}{
 		{name: "answered", next: domain.ActivityActive},
 		{name: "went idle", next: domain.ActivityIdle},
-		{name: "agent exited", next: domain.ActivityExited},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			st := newFakeStore()
@@ -4673,6 +4672,141 @@ func TestActivity_LeavingNeedsInputResolvesNotification(t *testing.T) {
 				t.Fatalf("resolution = %+v", got)
 			}
 		})
+	}
+}
+
+// An agent crash leaves the question open (fork issue #462): the agent cannot
+// hear the answer until it relaunches, and relaunching is exactly the recovery
+// path — so the needs-input row survives the exit. Only a terminated session
+// (nothing left to answer into) still resolves it.
+func TestActivity_ExitKeepsNeedsInputNotificationOpen(t *testing.T) {
+	st := newFakeStore()
+	sink := &fakeNotificationSink{}
+	m := New(st, nil, WithNotificationSink(sink))
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	m.clock = func() time.Time { return now }
+	st.sessions["mer-1"] = domain.SessionRecord{
+		ID: "mer-1", ProjectID: "mer",
+		Activity:      domain.Activity{State: domain.ActivityWaitingInput, LastActivityAt: now.Add(-time.Minute)},
+		FirstSignalAt: now.Add(-time.Minute),
+	}
+
+	if err := m.ApplyActivitySignal(ctx, "mer-1", ports.ActivitySignal{Valid: true, State: domain.ActivityExited}); err != nil {
+		t.Fatal(err)
+	}
+	if len(sink.resolutions) != 0 {
+		t.Fatalf("resolutions = %+v, want none (the question is still unanswered)", sink.resolutions)
+	}
+
+	st.sessions["mer-1"] = domain.SessionRecord{
+		ID: "mer-1", ProjectID: "mer", IsTerminated: true,
+		Activity:      domain.Activity{State: domain.ActivityWaitingInput, LastActivityAt: now.Add(-time.Minute)},
+		FirstSignalAt: now.Add(-time.Minute),
+	}
+	sink.resolutions = nil
+	// A terminated session refuses activity signals, so its resolution runs
+	// through the mutation paths (MarkTerminated): assert the predicate that
+	// those paths consult.
+	terminated := st.sessions["mer-1"]
+	terminated.Activity = domain.Activity{State: domain.ActivityExited, LastActivityAt: now}
+	if got := needsInputResolutions(st.sessions["mer-1"], terminated, now); len(got) != 1 {
+		t.Fatalf("resolutions = %+v, want 1 (a terminated session ends the question)", got)
+	}
+	// Termination AFTER the crash: the crash-row keeps prev exited, so the
+	// input-arrived rule cannot match — the termination itself must end the
+	// question, or the row stays lit on a terminated session forever.
+	crashed := st.sessions["mer-1"]
+	crashed.Activity = domain.Activity{State: domain.ActivityExited, LastActivityAt: now.Add(-time.Minute)}
+	afterTerminate := crashed
+	afterTerminate.IsTerminated = true
+	if got := needsInputResolutions(crashed, afterTerminate, now); len(got) != 1 {
+		t.Fatalf("resolutions = %+v, want 1 (terminating a crashed session ends the question)", got)
+	}
+}
+
+// The relaunch recovery closes the question (fork issue #462): the crash left
+// the row open on an exited session, and from exited the input-arrived
+// transition never runs — so the relaunch itself resolves it. A relaunch
+// lands two ways: the spawn write (markSpawned) and a reconciled liveness
+// probe; both must resolve.
+func TestActivity_RelaunchAfterExitResolvesOpenNeedsInput(t *testing.T) {
+	t.Run("markSpawned", func(t *testing.T) {
+		st := newFakeStore()
+		sink := &fakeNotificationSink{}
+		m := New(st, nil, WithNotificationSink(sink))
+		now := time.Date(2026, 12, 16, 11, 0, 0, 0, time.UTC)
+		m.clock = func() time.Time { return now }
+		st.sessions["mer-1"] = domain.SessionRecord{
+			ID: "mer-1", ProjectID: "mer",
+			Activity:      domain.Activity{State: domain.ActivityWaitingInput, LastActivityAt: now.Add(-time.Minute)},
+			FirstSignalAt: now.Add(-time.Minute),
+		}
+		if err := m.ApplyActivitySignal(ctx, "mer-1", ports.ActivitySignal{Valid: true, State: domain.ActivityExited}); err != nil {
+			t.Fatal(err)
+		}
+		if len(sink.resolutions) != 0 {
+			t.Fatalf("resolutions after exit = %+v, want none (the question stays open)", sink.resolutions)
+		}
+
+		if err := m.MarkSpawned(ctx, "mer-1", domain.SessionMetadata{RuntimeLaunchID: "launch-new"}); err != nil {
+			t.Fatal(err)
+		}
+		if len(sink.resolutions) != 1 || sink.resolutions[0].Type != domain.NotificationNeedsInput || sink.resolutions[0].SessionID != "mer-1" {
+			t.Fatalf("resolutions after relaunch = %+v, want the needs_input row resolved", sink.resolutions)
+		}
+	})
+
+	t.Run("liveness probe", func(t *testing.T) {
+		st := newFakeStore()
+		sink := &fakeNotificationSink{}
+		m := New(st, nil, WithNotificationSink(sink))
+		now := time.Date(2026, 12, 16, 11, 0, 0, 0, time.UTC)
+		m.clock = func() time.Time { return now }
+		st.sessions["mer-1"] = domain.SessionRecord{
+			ID: "mer-1", ProjectID: "mer",
+			Activity:      domain.Activity{State: domain.ActivityWaitingInput, LastActivityAt: now.Add(-time.Minute)},
+			FirstSignalAt: now.Add(-time.Minute),
+		}
+		if err := m.ApplyActivitySignal(ctx, "mer-1", ports.ActivitySignal{Valid: true, State: domain.ActivityExited}); err != nil {
+			t.Fatal(err)
+		}
+		sink.resolutions = nil
+
+		if err := m.ApplyActivitySignal(ctx, "mer-1", ports.ActivitySignal{Valid: true, State: domain.ActivityIdle, Event: "liveness-probe"}); err != nil {
+			t.Fatal(err)
+		}
+		if len(sink.resolutions) != 1 || sink.resolutions[0].Type != domain.NotificationNeedsInput || sink.resolutions[0].SessionID != "mer-1" {
+			t.Fatalf("resolutions after live reconcile = %+v, want the needs_input row resolved", sink.resolutions)
+		}
+	})
+}
+
+// Killing a crashed worker ends its question (fork issue #462): the crash-row
+// kept the notification open on the exited session, and MarkTerminated is the
+// write that must now resolve it.
+func TestMarkTerminated_AfterExitResolvesOpenNeedsInput(t *testing.T) {
+	st := newFakeStore()
+	sink := &fakeNotificationSink{}
+	m := New(st, nil, WithNotificationSink(sink))
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	m.clock = func() time.Time { return now }
+	st.sessions["mer-1"] = domain.SessionRecord{
+		ID: "mer-1", ProjectID: "mer",
+		Activity:      domain.Activity{State: domain.ActivityWaitingInput, LastActivityAt: now.Add(-time.Minute)},
+		FirstSignalAt: now.Add(-time.Minute),
+	}
+	if err := m.ApplyActivitySignal(ctx, "mer-1", ports.ActivitySignal{Valid: true, State: domain.ActivityExited}); err != nil {
+		t.Fatal(err)
+	}
+	if len(sink.resolutions) != 0 {
+		t.Fatalf("resolutions after exit = %+v, want none (the question stays open)", sink.resolutions)
+	}
+
+	if err := m.MarkTerminated(ctx, "mer-1"); err != nil {
+		t.Fatal(err)
+	}
+	if len(sink.resolutions) != 1 || sink.resolutions[0].Type != domain.NotificationNeedsInput || sink.resolutions[0].SessionID != "mer-1" {
+		t.Fatalf("resolutions after termination = %+v, want the needs_input row resolved", sink.resolutions)
 	}
 }
 

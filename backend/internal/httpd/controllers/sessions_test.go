@@ -52,6 +52,7 @@ type fakeSessionService struct {
 	staleness                  []sessionsvc.ProviderStaleness
 	sent                       string
 	sendErr                    error
+	sentRelaunched             bool
 	sentAttachment             *ports.SpawnAttachment
 	sentDeliveryOptions        ports.MessageDeliveryOptions
 	delegationInput            sessionsvc.DelegateTaskInput
@@ -582,14 +583,14 @@ func (f *fakeSessionService) Send(_ context.Context, _ domain.SessionID, message
 	return nil
 }
 
-func (f *fakeSessionService) SendWithOptions(_ context.Context, _ domain.SessionID, message string, attachment *ports.SpawnAttachment, options ports.MessageDeliveryOptions) error {
+func (f *fakeSessionService) SendWithOptions(_ context.Context, _ domain.SessionID, message string, attachment *ports.SpawnAttachment, options ports.MessageDeliveryOptions) (bool, error) {
 	if f.sendErr != nil {
-		return f.sendErr
+		return false, f.sendErr
 	}
 	f.sent = message
 	f.sentAttachment = attachment
 	f.sentDeliveryOptions = options
-	return nil
+	return f.sentRelaunched, nil
 }
 
 func (f *fakeSessionService) DelegateTask(_ context.Context, in sessionsvc.DelegateTaskInput) (sessionsvc.DelegateTaskOutcome, error) {
@@ -5090,6 +5091,7 @@ func TestSessionsAPI_SendWithAttachment(t *testing.T) {
 
 func TestSessionsAPI_SendCarriesUserAuthorshipSeparatelyFromDelivery(t *testing.T) {
 	svc := newFakeSessionService()
+	svc.sentRelaunched = true
 	srv := newSessionTestServer(t, svc)
 
 	body, status, _ := doRequest(t, srv, "POST", "/api/v1/sessions/ao-1/send", `{"message":"Move this control.","userAuthored":true}`)
@@ -5098,6 +5100,10 @@ func TestSessionsAPI_SendCarriesUserAuthorshipSeparatelyFromDelivery(t *testing.
 	}
 	if !svc.sentDeliveryOptions.AuthoredByUser {
 		t.Fatal("send dropped user-authored delivery fact")
+	}
+	// A delivery that resumed an exited agent (fork issue #462) says so.
+	if !bytes.Contains(body, []byte(`"relaunched":true`)) {
+		t.Fatalf("body = %s, want relaunched reported", body)
 	}
 }
 

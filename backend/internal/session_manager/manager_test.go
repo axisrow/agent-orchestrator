@@ -1602,7 +1602,7 @@ func TestSend_DoesNotWrapOrchestratorMessage(t *testing.T) {
 	msg := &fakeMessenger{}
 	m := New(Deps{Store: st, Messenger: msg})
 
-	if err := m.SendWithOptions(ctx, "mer-1", "make the button red", nil, ports.MessageDeliveryOptions{AuthoredByUser: true}); err != nil {
+	if _, err := m.SendWithOptions(ctx, "mer-1", "make the button red", nil, ports.MessageDeliveryOptions{AuthoredByUser: true}); err != nil {
 		t.Fatal(err)
 	}
 	if got := msg.msgs[0]; got != "make the button red" {
@@ -1625,7 +1625,7 @@ func TestSend_WritesAttachmentAndAppendsReference(t *testing.T) {
 	m := New(Deps{Store: st, Messenger: msg, Workspace: ws, DataDir: t.TempDir()})
 
 	attachment := &ports.SpawnAttachment{Ext: ".png", Data: []byte("snapshot-bytes")}
-	if err := m.SendWithOptions(ctx, "mer-1", "Make the button blue.", attachment, ports.MessageDeliveryOptions{AuthoredByUser: true}); err != nil {
+	if _, err := m.SendWithOptions(ctx, "mer-1", "Make the button blue.", attachment, ports.MessageDeliveryOptions{AuthoredByUser: true}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1671,7 +1671,7 @@ func TestSend_WithoutAttachmentSkipsWorkspaceWrite(t *testing.T) {
 	ws := &fakeWorkspace{}
 	m := New(Deps{Store: st, Messenger: msg, Workspace: ws})
 
-	if err := m.SendWithOptions(ctx, "mer-1", "make the button red", nil, ports.MessageDeliveryOptions{AuthoredByUser: true}); err != nil {
+	if _, err := m.SendWithOptions(ctx, "mer-1", "make the button red", nil, ports.MessageDeliveryOptions{AuthoredByUser: true}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -2433,6 +2433,11 @@ func TestExitAgentStopsOnlyControllerAndPreservesSessionIdentity(t *testing.T) {
 
 func newExitedResumeManager(t *testing.T, runtime runtimeController, agent ports.Agent) (*Manager, *fakeStore, *fakeWorkspace) {
 	t.Helper()
+	return newExitedResumeManagerWithMessenger(t, runtime, agent, &fakeMessenger{})
+}
+
+func newExitedResumeManagerWithMessenger(t *testing.T, runtime runtimeController, agent ports.Agent, messenger ports.AgentMessenger) (*Manager, *fakeStore, *fakeWorkspace) {
+	t.Helper()
 	st := newFakeStore()
 	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Config: testRoleAgents()}
 	st.sessions["mer-1"] = domain.SessionRecord{
@@ -2453,7 +2458,7 @@ func newExitedResumeManager(t *testing.T, runtime runtimeController, agent ports
 	ws := &fakeWorkspace{}
 	m := New(Deps{
 		Runtime: runtime, Agents: singleAgent{agent: agent}, Workspace: ws, Store: st,
-		Messenger: &fakeMessenger{}, Lifecycle: &fakeLCM{store: st},
+		Messenger: messenger, Lifecycle: &fakeLCM{store: st},
 		DataDir:     t.TempDir(),
 		LookPath:    func(string) (string, error) { return "/bin/true", nil },
 		Executable:  func() (string, error) { return "/opt/ao", nil },
@@ -11529,7 +11534,7 @@ func TestSendSupersedesPendingWorkerReportsOnAuthoredPrompt(t *testing.T) {
 		st := newFakeStore()
 		st.sessions["s1"] = pastStartupGate(domain.SessionRecord{ID: "s1", Harness: "claude-code"})
 		m := newSendTestManager(t, fakeAgent{}, &fakeMessenger{}, st)
-		if err := m.SendWithOptions(context.Background(), "s1", "new task", nil, ports.MessageDeliveryOptions{AuthoredByUser: true}); err != nil {
+		if _, err := m.SendWithOptions(context.Background(), "s1", "new task", nil, ports.MessageDeliveryOptions{AuthoredByUser: true}); err != nil {
 			t.Fatalf("send: %v", err)
 		}
 		if len(st.supersedeCalls) != 1 || st.supersedeCalls[0].session != "s1" || st.supersedeCalls[0].reason != domain.ReportSupersededReason {
@@ -11551,7 +11556,7 @@ func TestSendSupersedesPendingWorkerReportsOnAuthoredPrompt(t *testing.T) {
 		st := newFakeStore()
 		st.sessions["s1"] = pastStartupGate(domain.SessionRecord{ID: "s1", Harness: "claude-code"})
 		m := newSendTestManager(t, fakeAgent{}, &fakeMessenger{}, st)
-		if err := m.SendWithOptions(context.Background(), "s1", "redirect", nil, ports.MessageDeliveryOptions{SenderSessionID: "orch"}); err != nil {
+		if _, err := m.SendWithOptions(context.Background(), "s1", "redirect", nil, ports.MessageDeliveryOptions{SenderSessionID: "orch"}); err != nil {
 			t.Fatalf("send: %v", err)
 		}
 		if len(st.supersedeCalls) != 1 {
@@ -11562,7 +11567,7 @@ func TestSendSupersedesPendingWorkerReportsOnAuthoredPrompt(t *testing.T) {
 		st := newFakeStore()
 		st.sessions["s1"] = pastStartupGate(domain.SessionRecord{ID: "s1", Harness: "claude-code", Mode: domain.SessionModeChat})
 		m := newChatManager(t, st)
-		if err := m.SendWithOptions(context.Background(), "s1", "new task", nil, ports.MessageDeliveryOptions{AuthoredByUser: true}); err != nil {
+		if _, err := m.SendWithOptions(context.Background(), "s1", "new task", nil, ports.MessageDeliveryOptions{AuthoredByUser: true}); err != nil {
 			t.Fatalf("send: %v", err)
 		}
 		if len(st.supersedeCalls) != 1 {
@@ -11574,7 +11579,7 @@ func TestSendSupersedesPendingWorkerReportsOnAuthoredPrompt(t *testing.T) {
 		st.sessions["s1"] = pastStartupGate(domain.SessionRecord{ID: "s1", Harness: "claude-code"})
 		st.supersedeErr = context.DeadlineExceeded
 		m := newSendTestManager(t, fakeAgent{}, &fakeMessenger{}, st)
-		if err := m.SendWithOptions(context.Background(), "s1", "new task", nil, ports.MessageDeliveryOptions{AuthoredByUser: true}); err != nil {
+		if _, err := m.SendWithOptions(context.Background(), "s1", "new task", nil, ports.MessageDeliveryOptions{AuthoredByUser: true}); err != nil {
 			t.Fatalf("send must survive a supersede failure: %v", err)
 		}
 	})
@@ -11692,7 +11697,7 @@ func TestSend_RecordsDeliveredUserInput(t *testing.T) {
 	messenger := &fakeMessenger{}
 	m := newSendTestManager(t, fakeAgent{}, messenger, st)
 
-	if err := m.SendWithOptions(context.Background(), "s1", "continue with the migration", nil, ports.MessageDeliveryOptions{AuthoredByUser: true}); err != nil {
+	if _, err := m.SendWithOptions(context.Background(), "s1", "continue with the migration", nil, ports.MessageDeliveryOptions{AuthoredByUser: true}); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	if len(messenger.msgs) != 1 || messenger.msgs[0] != "continue with the migration" {
@@ -11748,7 +11753,7 @@ func TestSend_PaneFallbackCannotPairLostPromptHookWithPriorTrustedAssistant(t *t
 		Runtime: &fakeRuntime{}, Agents: singleAgent{agent: fakeAgent{}}, Workspace: &fakeWorkspace{},
 		Store: st, Messenger: &fakeMessenger{}, Lifecycle: lcm,
 	})
-	if err := manager.SendWithOptions(ctx, created.ID, "new prompt whose UserPromptSubmit hook is lost", nil, ports.MessageDeliveryOptions{AuthoredByUser: true}); err != nil {
+	if _, err := manager.SendWithOptions(ctx, created.ID, "new prompt whose UserPromptSubmit hook is lost", nil, ports.MessageDeliveryOptions{AuthoredByUser: true}); err != nil {
 		t.Fatalf("send pane prompt: %v", err)
 	}
 	afterFallback, ok, err := st.GetSession(ctx, created.ID)
@@ -12015,7 +12020,7 @@ func TestSend_PaneFallbackWinsAgainstStaleLifecycleProjection(t *testing.T) {
 		t.Fatal("lifecycle projection did not reach the storage barrier")
 	}
 
-	if err := manager.SendWithOptions(ctx, created.ID, "pane prompt whose hook is lost", nil, ports.MessageDeliveryOptions{AuthoredByUser: true}); err != nil {
+	if _, err := manager.SendWithOptions(ctx, created.ID, "pane prompt whose hook is lost", nil, ports.MessageDeliveryOptions{AuthoredByUser: true}); err != nil {
 		t.Fatalf("send pane prompt: %v", err)
 	}
 	afterPane, ok, err := st.GetSession(ctx, created.ID)
@@ -12085,7 +12090,7 @@ func TestSend_ConfirmsAndNudgesUntilActive(t *testing.T) {
 	msg := &flipOnNudgeMessenger{sessionID: "s1", store: st}
 	m := newSendTestManager(t, signalingAgent{}, msg, st)
 
-	if err := m.SendWithOptions(context.Background(), "s1", "do the thing", nil, ports.MessageDeliveryOptions{AuthoredByUser: true}); err != nil {
+	if _, err := m.SendWithOptions(context.Background(), "s1", "do the thing", nil, ports.MessageDeliveryOptions{AuthoredByUser: true}); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	if len(msg.msgs) != 2 {
@@ -12151,14 +12156,48 @@ func TestSend_BlockedSessionRejectsDelivery(t *testing.T) {
 	}
 }
 
-func TestSend_ExitedAgentRejectsDelivery(t *testing.T) {
+// Send to an exited agent means resume: the delivery path relaunches the agent
+// (fork issue #462) and then delivers the message, instead of refusing what the
+// lifecycle already accepts (a user-prompt-submit lands on an exited session).
+func TestSend_ExitedAgentRelaunchesAndDelivers(t *testing.T) {
+	baseRuntime := &fakeRuntime{aliveByHandle: map[string]bool{"tmux-mer-1": true}}
+	runtime := &fakeRestartRuntime{fakeRuntime: baseRuntime}
+	agent := supervisedLaunchAgent{launchArgvAgent{argv: []string{"codex", "resume", "agent-x"}}}
+	msg := &fakeMessenger{}
+	m, st, _ := newExitedResumeManagerWithMessenger(t, runtime, agent, msg)
+	// Shrink the confirmation budget so the post-delivery loop runs in
+	// milliseconds, like newSendTestManager does.
+	m.sendConfirm = sendConfirmConfig{pollInterval: time.Millisecond, attemptDeadline: 2 * time.Millisecond, maxAttempts: 3}
+	m.sendAcceptance = sendAcceptanceConfig{pollInterval: time.Millisecond, wait: 4 * time.Millisecond, maxPastes: 2}
+
+	relaunched, err := m.SendWithOptions(context.Background(), "mer-1", "keep the fix, rerun the review", nil, ports.MessageDeliveryOptions{AuthoredByUser: true})
+	if err != nil {
+		t.Fatalf("SendWithOptions: %v", err)
+	}
+	if !relaunched {
+		t.Fatalf("relaunched = false, want true (the delivery resumed the exited agent)")
+	}
+	if runtime.restarted != 1 && runtime.created != 1 {
+		t.Fatalf("runtime relaunch did not run: restarted=%d created=%d", runtime.restarted, runtime.created)
+	}
+	if len(msg.msgs) != 1 || msg.msgs[0] != "keep the fix, rerun the review" {
+		t.Fatalf("messenger = %#v, want one delivery of the user's message", msg.msgs)
+	}
+	if got := st.sessions["mer-1"].Activity.State; got == domain.ActivityExited {
+		t.Fatalf("activity state = exited, want the resumed launch's state")
+	}
+}
+
+// The explicit opt-out keeps the old refusal: internal notices whose only
+// reader is the dying agent itself must not resurrect it.
+func TestSend_SkipAgentRelaunchRefusesExited(t *testing.T) {
 	st := newFakeStore()
 	st.sessions["s1"] = domain.SessionRecord{ID: "s1", Harness: "claude-code",
 		Activity: domain.Activity{State: domain.ActivityExited}}
 	msg := &fakeMessenger{}
 	m := newSendTestManager(t, signalingAgent{}, msg, st)
 
-	err := m.Send(context.Background(), "s1", "status update please", nil)
+	_, err := m.SendWithOptions(context.Background(), "s1", "stop coordinating", nil, ports.MessageDeliveryOptions{SkipAgentRelaunch: true})
 	if !errors.Is(err, ErrAgentExited) {
 		t.Fatalf("Send error = %v, want ErrAgentExited", err)
 	}
@@ -12742,7 +12781,7 @@ func TestSendAutomationDoesNotRecordHumanDirection(t *testing.T) {
 			st.sessions["s1"] = pastStartupGate(domain.SessionRecord{ID: "s1", Harness: "claude-code", Metadata: domain.SessionMetadata{LatestUserPrompt: "human task", LatestUserPromptAt: time.Unix(10, 0)}})
 			messenger := &fakeMessenger{}
 			m := newSendTestManager(t, fakeAgent{}, messenger, st)
-			if err := m.SendWithOptions(context.Background(), "s1", "automation direction", nil, ports.MessageDeliveryOptions{SenderSessionID: sender}); err != nil {
+			if _, err := m.SendWithOptions(context.Background(), "s1", "automation direction", nil, ports.MessageDeliveryOptions{SenderSessionID: sender}); err != nil {
 				t.Fatal(err)
 			}
 			got := st.sessions["s1"].Metadata

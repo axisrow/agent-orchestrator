@@ -484,10 +484,21 @@ type Manager struct {
 	agentAccounts       ports.AgentAccountLaunchEnv
 	accountOverrideMu   sync.Mutex
 	accountOverrides    map[domain.SessionID]string
-	attachments         *attachmentstore.Store
-	attachmentSuffix    func() (string, error)
-	dataDir             string
-	runFilePath         string
+	// relaunchFailures remembers the sessions whose latest relaunch attempt
+	// failed in THIS daemon. Send-means-resume refuses them (fork issue #462):
+	// a failed native relaunch quarantined the session against an unverified
+	// runtime, and a send must not paper over that. Cleared by a successful
+	// relaunch. Deliberately not durable, like status readiness: a new daemon
+	// re-verifies every session itself, so a stale quarantine cannot outlive
+	// the observation that produced it.
+	// ponytail: entries live until the process ends or a relaunch succeeds; a
+	// per-session TTL only matters if failed relaunches become routine.
+	relaunchFailuresMu sync.Mutex
+	relaunchFailures   map[domain.SessionID]struct{}
+	attachments        *attachmentstore.Store
+	attachmentSuffix   func() (string, error)
+	dataDir            string
+	runFilePath        string
 	// bootStartedAt pins this incarnation's start: orphan reaping only targets
 	// processes that predate it, because a process spawned by this daemon is
 	// not a leftover of a past one.
@@ -1025,6 +1036,7 @@ func New(d Deps) *Manager {
 		taskNamingSlots:                make(chan struct{}, 4),
 		asyncChatSpawns:                make(map[domain.SessionID]*asyncChatSpawnRun),
 		launchRetryPending:             make(map[domain.SessionID]bool),
+		relaunchFailures:               make(map[domain.SessionID]struct{}),
 		taskPreparationTTL:             defaultTaskPreparationTTL,
 		openTranscriptFile:             os.Open,
 		lookPath:                       d.LookPath,
@@ -3213,7 +3225,12 @@ func (m *Manager) retireWorkspaceProjectForReplacement(ctx context.Context, rec 
 // runs before any durable session write, so a failure never resurrects the row
 // or destroys the worktree (it may hold the agent's prior work).
 func (m *Manager) RestoreWithMode(ctx context.Context, id domain.SessionID) (result RestoreResult, err error) {
-	defer func() { m.logRelaunchFailure("restore", id, err) }()
+	defer func() {
+		if err == nil {
+			m.clearRelaunchFailure(id)
+		}
+		m.logRelaunchFailure("restore", id, err)
+	}()
 	if err := m.beginAgentOperation(ctx, id, agentOperationRestore); err != nil {
 		if errors.Is(err, errAgentOperationInProgress) {
 			err = ErrSwitchInProgress
@@ -3510,7 +3527,12 @@ func (m *Manager) ResumeAgentForProviderSwitch(ctx context.Context, id domain.Se
 // operation labels the relaunch for failure logs and the restored telemetry
 // trigger (see restoreTrigger).
 func (m *Manager) resumeAgentWithOperation(ctx context.Context, id domain.SessionID, requireNativeHistory bool, operation string) (result RestoreResult, err error) {
-	defer func() { m.logRelaunchFailure(operation, id, err) }()
+	defer func() {
+		if err == nil {
+			m.clearRelaunchFailure(id)
+		}
+		m.logRelaunchFailure(operation, id, err)
+	}()
 	if err := m.beginAgentResume(ctx, id); err != nil {
 		return RestoreResult{}, fmt.Errorf("resume agent %s: %w", id, err)
 	}
@@ -5209,12 +5231,15 @@ func (m *Manager) applyWorkspaceProjectPreserved(ctx context.Context, rows []por
 func (m *Manager) Send(ctx context.Context, id domain.SessionID, message string, attachment *ports.SpawnAttachment) error {
 	// Chat keeps its established automation relay attribution unless a trusted
 	// caller supplies the explicit user-authored fact through SendWithOptions.
-	return m.SendWithOptions(ctx, id, message, attachment, ports.MessageDeliveryOptions{})
+	_, err := m.SendWithOptions(ctx, id, message, attachment, ports.MessageDeliveryOptions{})
+	return err
 }
 
 // SendWithOptions delivers a message with caller-supplied authorship facts that
-// are independent of the mechanism AO uses to carry it.
-func (m *Manager) SendWithOptions(ctx context.Context, id domain.SessionID, message string, attachment *ports.SpawnAttachment, options ports.MessageDeliveryOptions) error {
+// are independent of the mechanism AO uses to carry it. The first result reports
+// whether the delivery relaunched an exited agent before landing (fork issue
+// #462), so the API can tell the user their message brought the agent back.
+func (m *Manager) SendWithOptions(ctx context.Context, id domain.SessionID, message string, attachment *ports.SpawnAttachment, options ports.MessageDeliveryOptions) (bool, error) {
 	if attachment != nil {
 		// Reuses StageAttachments rather than a bespoke writer: it already owns the
 		// empty-workspace guard (refusing beats writing under the daemon's cwd),
@@ -5222,12 +5247,12 @@ func (m *Manager) SendWithOptions(ctx context.Context, id domain.SessionID, mess
 		// creation, and the git-exclude step.
 		refs, err := m.StageAttachments(ctx, id, []ports.SpawnAttachment{*attachment})
 		if err != nil {
-			return fmt.Errorf("send %s: attachment: %w", id, err)
+			return false, fmt.Errorf("send %s: attachment: %w", id, err)
 		}
 		message = appendAttachmentReferences(message, refs)
 	}
 	options.InteractionAt = m.clock()
-	return m.send(ctx, id, message, "", options)
+	return m.sendRelaunching(ctx, id, message, "", options)
 }
 
 // SendSemantic delivers an internal message and returns only after the target
@@ -5365,14 +5390,21 @@ func (m *Manager) InterruptTUI(ctx context.Context, id domain.SessionID) error {
 // retries. Ordinary callers leave it empty; the outbox preserves the key across
 // restart, rollback, and even a second overlapping handoff.
 func (m *Manager) send(ctx context.Context, id domain.SessionID, message, clientMessageID string, options ports.MessageDeliveryOptions) error {
+	_, err := m.sendRelaunching(ctx, id, message, clientMessageID, options)
+	return err
+}
+
+// sendRelaunching is send, and reports whether the delivery brought an exited
+// agent back before landing.
+func (m *Manager) sendRelaunching(ctx context.Context, id domain.SessionID, message, clientMessageID string, options ports.MessageDeliveryOptions) (relaunched bool, err error) {
 	// A controller transition deliberately has a short interval with no writer.
 	// Queue internal/lifecycle sends durably instead of racing either controller
 	// or dropping coordination work; the transition worker drains this outbox
 	// only after the target controller is active.
 	if queued, err := m.queueDuringInterfaceTransition(ctx, id, message, clientMessageID, options); err != nil {
-		return fmt.Errorf("send %s: interface transition: %w", id, err)
+		return false, fmt.Errorf("send %s: interface transition: %w", id, err)
 	} else if queued {
-		return nil
+		return false, nil
 	}
 	// Chat mode has no pane to type into, so it does not go through the messenger
 	// at all. Without this branch the send reached the runtime guard and was
@@ -5384,7 +5416,7 @@ func (m *Manager) send(ctx context.Context, id domain.SessionID, message, client
 		if chatErr == nil {
 			m.supersedePendingReports(ctx, id, options)
 		}
-		return chatErr
+		return false, chatErr
 	}
 
 	deliveryID := ""
@@ -5412,21 +5444,49 @@ func (m *Manager) send(ctx context.Context, id domain.SessionID, message, client
 	}
 	outcome, err := m.messenger.DeliverWithPostWrite(ctx, id, message, afterWrite)
 	if err != nil {
-		return fmt.Errorf("send %s: %w", id, err)
+		return false, fmt.Errorf("send %s: %w", id, err)
+	}
+	// Send means resume (fork issue #462): a message addressed to a session
+	// whose agent exited relaunches the agent and delivers, instead of
+	// refusing what the lifecycle already accepts (a user-prompt-submit lands
+	// on an exited session and proves the agent is back). The redelivery runs
+	// the full guard again, so a session that terminated or hit a decision
+	// dialog in between is still refused with its typed error. Resume itself
+	// waits out prompt readiness for the new launch, so the redelivery lands
+	// on the same readiness the resume's own prompt delivery used. A session
+	// whose latest relaunch already failed stays refused: that relaunch
+	// quarantined it against an unverified runtime, and only a relaunch that
+	// proves the identity again (the strip's Resume) lifts the quarantine.
+	if outcome == sessionguard.SuppressedExited && !options.SkipAgentRelaunch && !m.relaunchRecentlyFailed(id) {
+		if _, resumeErr := m.ResumeAgentWithMode(ctx, id); resumeErr != nil {
+			// Another concurrent send may have resumed it first; the agent is
+			// back either way, so deliver. Every other resume failure is a
+			// typed condition (terminated, resume in progress, transition)
+			// that surfaces instead of a paste into an unknown state.
+			if !errors.Is(resumeErr, ErrAgentNotExited) {
+				return false, fmt.Errorf("send %s: relaunch exited agent: %w", id, resumeErr)
+			}
+		} else {
+			relaunched = true
+		}
+		outcome, err = m.messenger.DeliverWithPostWrite(ctx, id, message, afterWrite)
+		if err != nil {
+			return relaunched, fmt.Errorf("send %s: %w", id, err)
+		}
 	}
 	switch outcome {
 	case sessionguard.SuppressedNotFound:
-		return fmt.Errorf("send %s: %w", id, ErrNotFound)
+		return relaunched, fmt.Errorf("send %s: %w", id, ErrNotFound)
 	case sessionguard.SuppressedTerminated:
-		return fmt.Errorf("send %s: %w", id, ErrTerminated)
+		return relaunched, fmt.Errorf("send %s: %w", id, ErrTerminated)
 	case sessionguard.SuppressedExited:
-		return fmt.Errorf("send %s: %w", id, ErrAgentExited)
+		return relaunched, fmt.Errorf("send %s: %w", id, ErrAgentExited)
 	case sessionguard.SuppressedAwaitingUser:
-		return fmt.Errorf("send %s: %w", id, ErrAwaitingDecision)
+		return relaunched, fmt.Errorf("send %s: %w", id, ErrAwaitingDecision)
 	case sessionguard.SuppressedStartupPending:
-		return fmt.Errorf("send %s: %w", id, ErrStartupPending)
+		return relaunched, fmt.Errorf("send %s: %w", id, ErrStartupPending)
 	case sessionguard.SuppressedInputGated:
-		return fmt.Errorf("send %s: %w", id, ErrSwitchInProgress)
+		return relaunched, fmt.Errorf("send %s: %w", id, ErrSwitchInProgress)
 	}
 	// A prompt that reached the pane retires a worker session's undelivered
 	// reports (fork issue #240) below; pull-semantics delivery (fork issue
@@ -5438,7 +5498,7 @@ func (m *Manager) send(ctx context.Context, id domain.SessionID, message, client
 	if options.SenderSessionID != "" && clientMessageID == "" {
 		if recorder, ok := m.store.(ports.SessionInteractionRecorder); ok {
 			if err := recorder.RecordSessionInteraction(context.WithoutCancel(ctx), id, options.SenderSessionID, options.InteractionAt); err != nil {
-				return fmt.Errorf("record interaction: %w", err)
+				return relaunched, fmt.Errorf("record interaction: %w", err)
 			}
 		}
 	}
@@ -5455,10 +5515,10 @@ func (m *Manager) send(ctx context.Context, id domain.SessionID, message, client
 		// was already delivered above); log so a store error is not swallowed
 		// silently.
 		m.logger.Warn("send: confirm skipped, session lookup failed", "sessionID", id, "error", err)
-		return nil
+		return relaunched, nil
 	}
 	if !ok {
-		return nil
+		return relaunched, nil
 	}
 	if m.harnessNudgeSafe(rec.Harness) {
 		m.confirmActive(ctx, m.messenger, id)
@@ -5471,10 +5531,10 @@ func (m *Manager) send(ctx context.Context, id domain.SessionID, message, client
 	// no wrap id and keep today's behavior.
 	if deliveryID != "" && clientMessageID == "" {
 		if err := m.awaitSessionDeliveryAccepted(ctx, id, deliveryID, message); err != nil {
-			return err
+			return relaunched, err
 		}
 	}
-	return nil
+	return relaunched, nil
 }
 
 // pendingReportSuperseder is the optional report-store capability that retires
@@ -7814,5 +7874,25 @@ func (m *Manager) logRelaunchFailure(operation string, id domain.SessionID, err 
 	var relaunchErr *RelaunchError
 	if errors.As(err, &relaunchErr) {
 		m.logger.Warn(operation+": relaunch failed", "sessionID", id, "step", relaunchErr.Step, "error", err)
+		m.relaunchFailuresMu.Lock()
+		m.relaunchFailures[id] = struct{}{}
+		m.relaunchFailuresMu.Unlock()
 	}
+}
+
+// relaunchRecentlyFailed reports whether this daemon's latest relaunch attempt
+// for the session failed. Send-means-resume refuses such sessions: the failed
+// relaunch quarantined them against an unverified runtime, and a send must not
+// paper over that.
+func (m *Manager) relaunchRecentlyFailed(id domain.SessionID) bool {
+	m.relaunchFailuresMu.Lock()
+	defer m.relaunchFailuresMu.Unlock()
+	_, failed := m.relaunchFailures[id]
+	return failed
+}
+
+func (m *Manager) clearRelaunchFailure(id domain.SessionID) {
+	m.relaunchFailuresMu.Lock()
+	defer m.relaunchFailuresMu.Unlock()
+	delete(m.relaunchFailures, id)
 }
