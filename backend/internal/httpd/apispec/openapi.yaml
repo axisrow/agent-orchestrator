@@ -18220,6 +18220,8 @@ components:
           type: string
         ok:
           type: boolean
+        relaunched:
+          type: boolean
         sessionId:
           type: string
       required:

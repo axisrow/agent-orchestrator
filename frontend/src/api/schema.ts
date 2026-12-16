@@ -6526,6 +6526,7 @@ export interface components {
         SendSessionMessageResponse: {
             message: string;
             ok: boolean;
+            relaunched?: boolean;
             sessionId: string;
         };
         SessionActivityResponse: {

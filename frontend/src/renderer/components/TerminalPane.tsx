@@ -20,6 +20,10 @@ import { terminalTargetBelongsToSession, type TerminalTarget } from "../types/te
 import { sessionAgentExited, sessionIsActive, type WorkspaceSession } from "../types/workspace";
 import { deriveSessionAgentSwitchPresentation } from "../lib/agent-switch-presentation";
 import { ResumeAgentControl } from "./ResumeAgentControl";
+import { useCanResumeAgent } from "../hooks/useCanResumeAgent";
+import { apiErrorMessage } from "../lib/api-client";
+import { clientForSessionHost } from "../lib/host-clients";
+import { Button } from "./ui/button";
 import type { Theme } from "../stores/ui-store";
 import {
 	useTerminalSession,
@@ -1530,6 +1534,75 @@ function AttachedTerminal({
 	);
 }
 
+// Fork issue #462: a question the agent asked (needs_input) must stay
+// answerable even though its process died. Sending here is send-means-resume —
+// the daemon relaunches the agent and delivers the reply — so this input is the
+// answer path the exited strip offers next to Resume.
+function ExitedAgentAnswer({ session }: { session: WorkspaceSession }) {
+	const { t } = useTranslation();
+	const queryClient = useQueryClient();
+	const canResume = useCanResumeAgent(session);
+	const [draft, setDraft] = useState("");
+	const [pending, setPending] = useState(false);
+	const [outcome, setOutcome] = useState<"delivered" | "relaunched" | null>(null);
+	const [failure, setFailure] = useState<string | null>(null);
+	if (!canResume) return null;
+
+	const send = async () => {
+		const message = draft.trim();
+		if (!message || pending) return;
+		setPending(true);
+		setFailure(null);
+		setOutcome(null);
+		try {
+			const { data, error, response } = await clientForSessionHost(session.hostId).POST(
+				"/api/v1/sessions/{sessionId}/send",
+				{ params: { path: { sessionId: session.id } }, body: { message, userAuthored: true } },
+			);
+			if (error) {
+				setFailure(apiErrorMessage(error, `Unable to deliver the message (${response.status})`));
+				return;
+			}
+			setOutcome(data?.relaunched ? "relaunched" : "delivered");
+			setDraft("");
+			void queryClient.invalidateQueries({ queryKey: workspaceQueryKeyForHost(session.hostId) });
+		} finally {
+			setPending(false);
+		}
+	};
+
+	return (
+		<div className="flex min-w-0 flex-col gap-1">
+			<div className="flex items-center gap-2">
+				<input
+					aria-label={t("terminal.exitedAnswerPlaceholder")}
+					className="h-control-form w-72 max-w-full rounded-md border border-border bg-raised px-2 text-xs text-foreground placeholder:text-muted-foreground"
+					disabled={pending}
+					onChange={(event) => setDraft(event.target.value)}
+					onKeyDown={(event) => {
+						if (event.key === "Enter" && !event.nativeEvent.isComposing) void send();
+					}}
+					placeholder={t("terminal.exitedAnswerPlaceholder")}
+					value={draft}
+				/>
+				<Button disabled={pending || draft.trim() === ""} onClick={() => void send()} size="sm" type="button" variant="secondary">
+					{t("terminal.exitedAnswerSend")}
+				</Button>
+			</div>
+			{outcome ? (
+				<p className="text-xs leading-normal text-muted-foreground" role="status">
+					{outcome === "relaunched" ? t("terminal.exitedAnswerRelaunched") : t("terminal.exitedAnswerDelivered")}
+				</p>
+			) : null}
+			{failure ? (
+				<p className="text-xs leading-normal text-destructive" role="alert">
+					{failure}
+				</p>
+			) : null}
+		</div>
+	);
+}
+
 // Shown when a cloud terminal ticket was issued but the WebSocket permanently
 // failed to connect (proxy/firewall/CSP block). Distinct from a PTY error: it
 // is recoverable, so the user can retry once their network policy is fixed
@@ -1639,6 +1712,7 @@ function TerminalEndedStrip({ canRestore, error, isRestoring, onRestore, reviewS
 					) : null}
 				</div>
 				{error && <div className="max-w-content-max truncate text-xs text-destructive">{error}</div>}
+				{variant === "session" && session && agentExited ? <ExitedAgentAnswer session={session} /> : null}
 				{variant === "session" && session ? <ResumeAgentControl session={session} /> : null}
 				{canRestore && (
 					<Tooltip>

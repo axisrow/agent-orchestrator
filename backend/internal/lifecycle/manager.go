@@ -500,11 +500,17 @@ func (m *Manager) mutate(ctx context.Context, id domain.SessionID, fn func(domai
 // needsInputResolutions reports the needs-input notification a session write
 // just made stale. A session that stopped waiting on the user — because the
 // input arrived, or because the session ended — has nothing left to resolve.
+// A plain agent exit does not end anything (fork issue #462): the question is
+// still unanswered, the agent just cannot hear it until it relaunches, and
+// send-means-resume is that recovery path — so the notification stays open.
 func needsInputResolutions(prev, next domain.SessionRecord, now time.Time) []ports.NotificationResolution {
 	if !prev.Activity.State.NeedsInput() {
 		return nil
 	}
 	if next.Activity.State.NeedsInput() && !next.IsTerminated {
+		return nil
+	}
+	if next.Activity.State == domain.ActivityExited && !next.IsTerminated {
 		return nil
 	}
 	return []ports.NotificationResolution{{

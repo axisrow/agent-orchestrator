@@ -4648,7 +4648,6 @@ func TestActivity_LeavingNeedsInputResolvesNotification(t *testing.T) {
 	}{
 		{name: "answered", next: domain.ActivityActive},
 		{name: "went idle", next: domain.ActivityIdle},
-		{name: "agent exited", next: domain.ActivityExited},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			st := newFakeStore()
@@ -4673,6 +4672,45 @@ func TestActivity_LeavingNeedsInputResolvesNotification(t *testing.T) {
 				t.Fatalf("resolution = %+v", got)
 			}
 		})
+	}
+}
+
+// An agent crash leaves the question open (fork issue #462): the agent cannot
+// hear the answer until it relaunches, and relaunching is exactly the recovery
+// path — so the needs-input row survives the exit. Only a terminated session
+// (nothing left to answer into) still resolves it.
+func TestActivity_ExitKeepsNeedsInputNotificationOpen(t *testing.T) {
+	st := newFakeStore()
+	sink := &fakeNotificationSink{}
+	m := New(st, nil, WithNotificationSink(sink))
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	m.clock = func() time.Time { return now }
+	st.sessions["mer-1"] = domain.SessionRecord{
+		ID: "mer-1", ProjectID: "mer",
+		Activity:      domain.Activity{State: domain.ActivityWaitingInput, LastActivityAt: now.Add(-time.Minute)},
+		FirstSignalAt: now.Add(-time.Minute),
+	}
+
+	if err := m.ApplyActivitySignal(ctx, "mer-1", ports.ActivitySignal{Valid: true, State: domain.ActivityExited}); err != nil {
+		t.Fatal(err)
+	}
+	if len(sink.resolutions) != 0 {
+		t.Fatalf("resolutions = %+v, want none (the question is still unanswered)", sink.resolutions)
+	}
+
+	st.sessions["mer-1"] = domain.SessionRecord{
+		ID: "mer-1", ProjectID: "mer", IsTerminated: true,
+		Activity:      domain.Activity{State: domain.ActivityWaitingInput, LastActivityAt: now.Add(-time.Minute)},
+		FirstSignalAt: now.Add(-time.Minute),
+	}
+	sink.resolutions = nil
+	// A terminated session refuses activity signals, so its resolution runs
+	// through the mutation paths (MarkTerminated): assert the predicate that
+	// those paths consult.
+	terminated := st.sessions["mer-1"]
+	terminated.Activity = domain.Activity{State: domain.ActivityExited, LastActivityAt: now}
+	if got := needsInputResolutions(st.sessions["mer-1"], terminated, now); len(got) != 1 {
+		t.Fatalf("resolutions = %+v, want 1 (a terminated session ends the question)", got)
 	}
 }
 

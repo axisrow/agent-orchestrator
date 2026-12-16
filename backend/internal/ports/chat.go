@@ -495,6 +495,12 @@ type MessageDeliveryOptions struct {
 	// SenderSessionID is cooperative local identity, resolved from stored metadata.
 	SenderSessionID string
 	AuthoredByUser  bool
+	// SkipAgentRelaunch leaves an exited agent exited. Send otherwise means
+	// resume (fork issue #462): the delivery path relaunches the agent and
+	// delivers. Internal notices whose only reader is the dying agent itself
+	// — the orchestrator retire notice — must not resurrect a process just to
+	// tell it to stop.
+	SkipAgentRelaunch bool
 }
 
 // ChatTurnSettings are the per-turn choices a provider accepts alongside the

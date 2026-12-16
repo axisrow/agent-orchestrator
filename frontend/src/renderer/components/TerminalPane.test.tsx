@@ -1367,6 +1367,47 @@ describe("terminal restore", () => {
 			}
 		});
 
+		// Fork issue #462: the question the worker asked must stay answerable even
+		// though its process died. Sending from the strip relaunches the agent and
+		// delivers, and the strip says so.
+		it("offers the answer path: sending posts user-authored input and reports the relaunch", async () => {
+			terminalState.value = "exited";
+			postMock.mockResolvedValue({ data: { ok: true, sessionId: worker.id, message: "keep the fix", relaunched: true } });
+			const view = renderPane({ ...worker, ...exited });
+			try {
+				const input = screen.getByPlaceholderText("Reply to the agent — sending relaunches it");
+				await userEvent.type(input, "keep the fix, rerun the review");
+				await userEvent.click(screen.getByRole("button", { name: "Send" }));
+				await waitFor(() =>
+					expect(postMock).toHaveBeenCalledWith("/api/v1/sessions/{sessionId}/send", {
+						params: { path: { sessionId: worker.id } },
+						body: { message: "keep the fix, rerun the review", userAuthored: true },
+					}),
+				);
+				expect(await screen.findByText("Relaunched the agent — your message was delivered.")).toBeInTheDocument();
+			} finally {
+				view.restore();
+			}
+		});
+
+		it("reports a refused answer instead of dropping it", async () => {
+			terminalState.value = "exited";
+			postMock.mockResolvedValue({
+				error: { code: "AGENT_RESUME_FAILED", message: "Relaunch failed" },
+				response: { status: 500 },
+			});
+			const view = renderPane({ ...worker, ...exited });
+			try {
+				await userEvent.type(screen.getByPlaceholderText("Reply to the agent — sending relaunches it"), "hello");
+				await userEvent.click(screen.getByRole("button", { name: "Send" }));
+				// The suite's api-client mock folds every message into the fallback,
+				// so the refusal text here is that fallback.
+				expect(await screen.findByText("Unable to deliver the message (500)")).toBeInTheDocument();
+			} finally {
+				view.restore();
+			}
+		});
+
 		// Stopping the source agent is a step of a running switch, not a dead
 		// session: the generic "AGENT EXITED / Resume" strip would contradict the
 		// handoff progress shown next to it.

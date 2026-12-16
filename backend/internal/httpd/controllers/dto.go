@@ -1273,6 +1273,9 @@ type SendSessionMessageResponse struct {
 	OK        bool             `json:"ok"`
 	SessionID domain.SessionID `json:"sessionId"`
 	Message   string           `json:"message"`
+	// Relaunched reports a delivery that brought an exited agent back before
+	// landing (fork issue #462): the message resumed the agent.
+	Relaunched bool `json:"relaunched,omitempty"`
 }
 
 // DelegateTaskRequest is the body of POST /api/v1/orchestrators/delegate.
