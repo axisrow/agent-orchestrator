@@ -43,8 +43,9 @@ const DEFAULT_BRANCH_AUTO = "auto";
 const SAVE_TIMEOUT_MS = 15_000;
 const REPLACE_ORCHESTRATOR_TIMEOUT_MS = 30_000;
 
-/** An AbortSignal that fires `ms` from the request's start; the timer cleans
- * itself up when the request finishes first. The explicit reason keeps the
+/** An AbortSignal that fires `ms` from the request's start; on success the
+ * timer survives to completion and aborts an already-unused controller.
+ * The explicit reason keeps the
  * rejection an AbortError DOMException in every runtime (jsdom leaves an
  * unreasoned abort's `reason` undefined), so the save flow can map it to the
  * timeout message. */
@@ -324,7 +325,7 @@ function SettingsBody({ project, projectId, hostId, hostConnected, onSaved, sect
 			replacementAttemptedRef.current = true;
 			try {
 				const sessionId = hostId
-					? await openRemoteOrchestrator(hostId, projectId, undefined, undefined, true, "settings")
+					? await openRemoteOrchestrator(hostId, projectId, undefined, undefined, true, "settings", abortAfter(REPLACE_ORCHESTRATOR_TIMEOUT_MS))
 					: await spawnOrchestrator(projectId, "settings", true, undefined, undefined, undefined, abortAfter(REPLACE_ORCHESTRATOR_TIMEOUT_MS));
 				replacementFailedRef.current = false;
 				return {
