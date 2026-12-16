@@ -126,10 +126,10 @@ it("saves the full Project form on its owning host", async () => {
 	await userEvent.clear(name);
 	await userEvent.type(name, "Renamed Beta");
 	fireEvent.submit(document.getElementById("project-settings-form")!);
-	await waitFor(() => expect(mocks.put).toHaveBeenCalledWith("box-b", "/api/v1/projects/{id}", {
+	await waitFor(() => expect(mocks.put).toHaveBeenCalledWith("box-b", "/api/v1/projects/{id}", expect.objectContaining({
 		params: { path: { id: "shared" } },
 		body: { displayName: "Renamed Beta", config: expect.objectContaining({ worker: { agent: "codex" }, orchestrator: { agent: "claude-code" } }) },
-	}));
+	})));
 	expect(mocks.localPut).not.toHaveBeenCalled();
 	await waitFor(() => expect(invalidate).toHaveBeenCalledWith({ queryKey: ["project-config", "box-b", "shared"] }));
 });
@@ -148,10 +148,47 @@ it("replaces and retries the orchestrator on the selected host", async () => {
 	await userEvent.click(await screen.findByRole("menuitem", { name: /^Codex/ }));
 	fireEvent.submit(document.getElementById("project-settings-form")!);
 	await waitFor(() => expect(onSaveState.mock.lastCall?.[0].replacementError).toBe("startup failed"));
-	expect(mocks.post).toHaveBeenCalledWith("box-b", "/api/v1/orchestrators", { body: { projectId: "shared", clean: true } });
+	expect(mocks.post).toHaveBeenCalledWith("box-b", "/api/v1/orchestrators", expect.objectContaining({
+		body: { projectId: "shared", clean: true },
+	}));
 	fireEvent.submit(document.getElementById("project-settings-form")!);
 	await waitFor(() => expect(attempts).toBe(2));
 	expect(mocks.localPost).not.toHaveBeenCalled();
+});
+
+it("reports a replacement timeout on the owning host instead of waiting for a spawn it never answers", async () => {
+	connect("box-b");
+	// A host daemon that never answers the replacement spawn (#449): the save
+	// must bound the wait instead of holding the dialog on Saving forever.
+	mocks.post.mockImplementation(async (_hostId: string, path: string, init?: { signal?: AbortSignal }) => {
+		if (path === "/api/v1/agents/readiness/ensure") return { data: agents };
+		return new Promise((_resolve, reject) => {
+			const signal = init?.signal;
+			if (!signal) return;
+			signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+		});
+	});
+	const onSaveState = vi.fn<(state: ProjectSettingsSaveState) => void>();
+	renderForm("box-b", "agents", onSaveState);
+	await userEvent.click(await screen.findByRole("button", { name: "Orchestrator agent" }));
+	await userEvent.click(await screen.findByRole("menuitem", { name: /^Codex/ }));
+	fireEvent.submit(document.getElementById("project-settings-form")!);
+	// The replacement request starts in the microtasks after the PUT, so the
+	// fake timers must be live before that flush to own its abort timer.
+	vi.useFakeTimers();
+	try {
+		await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+		expect(mocks.post).toHaveBeenCalledWith("box-b", "/api/v1/orchestrators", expect.objectContaining({
+			body: { projectId: "shared", clean: true },
+			signal: expect.any(AbortSignal),
+		}));
+
+		await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+		expect(onSaveState.mock.lastCall?.[0].replacementError).toBe("Timed out waiting for AO to respond; try again.");
+		expect(onSaveState.mock.lastCall?.[0].phase).toBe("saved");
+	} finally {
+		vi.useRealTimers();
+	}
 });
 
 it("shows offline state without contacting the local daemon", () => {
