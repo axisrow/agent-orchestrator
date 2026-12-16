@@ -19,7 +19,10 @@ export function openRemoteOrchestrator(
 ): Promise<string> {
 	const key = `${refKey({ host: hostId, id: projectId })}:${clean ? "clean" : "ensure"}`;
 	const current = inFlight.get(key);
-	if (current) return current;
+	// A signal caller needs its own bounded request: the cached one may come
+	// from a caller without a signal (the restore dialog shares this clean
+	// key), and awaiting it would outlive the caller's budget (#449).
+	if (current && !signal) return current;
 	if (!clean && orchestrator && !sessionAgentExited(orchestrator)) return Promise.resolve(orchestrator.id);
 	const request = (async () => {
 		if (!clean && orchestrator) {
@@ -28,9 +31,11 @@ export function openRemoteOrchestrator(
 		}
 		return spawnOrchestrator(projectId, source, clean, mode, undefined, hostId, signal);
 	})();
-	inFlight.set(key, request);
-	void request.finally(() => {
-		if (inFlight.get(key) === request) inFlight.delete(key);
-	}).catch(() => undefined);
+	if (!signal) {
+		inFlight.set(key, request);
+		void request.finally(() => {
+			if (inFlight.get(key) === request) inFlight.delete(key);
+		}).catch(() => undefined);
+	}
 	return request;
 }
