@@ -284,7 +284,7 @@ func newSurfaceSendTestManager(t *testing.T, agent ports.Agent, messenger ports.
 	return m
 }
 
-func TestSendRepastesWhileSurfaceShowsRunningTurn(t *testing.T) {
+func TestSendEndsWaitWhenSurfaceShowsRunningTurn(t *testing.T) {
 	// The provider hook is slow or stalled (a Keychain prompt inside the hook
 	// CLI, daemon contention): the durable record stays idle with the
 	// checkpoint unchanged for the whole evidence window, so neither the
@@ -309,5 +309,60 @@ func TestSendRepastesWhileSurfaceShowsRunningTurn(t *testing.T) {
 	id, ok := domain.CoordinationDeliveryID(writes[0])
 	if !ok || !strings.HasPrefix(id, "session-send:") {
 		t.Fatalf("write = %q, want a wrapped session-send delivery", writes[0])
+	}
+}
+
+func TestSendIdleSurfaceKeepsSwallowRecoveryRepaste(t *testing.T) {
+	// The negative half of the surface guard: a readable surface that shows an
+	// idle pane is not busy-pane evidence, so the #6685 swallow-recovery keeps
+	// its re-paste and its bounded failure on an instrumented harness. If the
+	// guard ever reported true for unknown or idle surfaces, this fails.
+	st := newFakeStore()
+	rec := acceptedPastStartup("s1")
+	rec.Metadata.RuntimeHandleID = "runtime-1"
+	st.sessions["s1"] = rec
+	msg := &fakeMessenger{}
+	m := newSurfaceSendTestManager(t, surfaceInspectingAgent{}, msg, st, &surfaceRuntime{output: "surface-idle"})
+
+	err := m.Send(t.Context(), "s1", "anyone home?", nil)
+	if !errors.Is(err, ErrSendDeliveryUnconfirmed) {
+		t.Fatalf("Send error = %v, want ErrSendDeliveryUnconfirmed", err)
+	}
+	if writes := nonEmptyWrites(msg.msgs); len(writes) != m.sendAcceptance.maxPastes {
+		t.Fatalf("pane writes = %d (%q), want %d", len(writes), writes, m.sendAcceptance.maxPastes)
+	}
+}
+
+func TestSendIdleSurfaceAcceptedAfterRepaste(t *testing.T) {
+	// Swallow recovery on an instrumented harness: an idle surface re-pastes,
+	// the re-paste is accepted, and the send succeeds with exactly the two
+	// identical wrapped writes.
+	st := newFakeStore()
+	rec := acceptedPastStartup("s1")
+	rec.Metadata.RuntimeHandleID = "runtime-1"
+	st.sessions["s1"] = rec
+	pastes := 0
+	msg := &fakeMessenger{onSend: func(id domain.SessionID, message string) {
+		if strings.TrimSpace(message) == "" {
+			return
+		}
+		pastes++
+		if pastes >= 2 {
+			// Only the re-paste is accepted, like a TUI that dropped the
+			// first paste burst at a turn boundary.
+			acceptSessionSend(st, id, message)
+		}
+	}}
+	m := newSurfaceSendTestManager(t, surfaceInspectingAgent{}, msg, st, &surfaceRuntime{output: "surface-idle"})
+
+	if err := m.Send(t.Context(), "s1", "answer: yes, ship it", nil); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	writes := nonEmptyWrites(msg.msgs)
+	if len(writes) != 2 || writes[0] != writes[1] {
+		t.Fatalf("pane writes = %d (%q), want the swallowed paste plus one identical re-paste", len(writes), writes)
+	}
+	if id, ok := domain.CoordinationDeliveryID(writes[0]); !ok || st.sessions["s1"].Metadata.ConversationCheckpointTurnID != id {
+		t.Fatal("session must end up with the delivery id accepted")
 	}
 }
