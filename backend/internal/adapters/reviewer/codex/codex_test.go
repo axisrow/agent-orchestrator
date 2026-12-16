@@ -189,6 +189,46 @@ func TestReviewRestoreCommandUsesNativeSessionIDAndReadOnlySandbox(t *testing.T)
 	}
 }
 
+// A reviewer relaunched for an active run resumes with
+// `codex resume ... <session-id> -- <prompt>`. codex 0.177 and 0.178 share the
+// same resume grammar (`-s/--sandbox <SANDBOX_MODE>` plus the [SESSION_ID]
+// [PROMPT] positionals): every token after `--` is prompt text, so the sandbox
+// flags must land before the separator or the value after `--sandbox` fails
+// with "unexpected argument 'read-only'".
+func TestReviewRestoreCommandKeepsReadOnlyArgsBeforeResumePrompt(t *testing.T) {
+	binDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(binDir, "codex"), []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir)
+
+	got, ok, err := New().ReviewRestoreCommand(context.Background(), ports.ReviewInvocation{
+		ReviewerID:      "review-w1",
+		WorkerSessionID: "w1",
+		AgentSessionID:  "codex-native-1",
+		RunID:           "run-1",
+		Prompt:          "Start the AO review task.",
+		WorkspacePath:   "/ws/w1",
+	})
+	if err != nil {
+		t.Fatalf("ReviewRestoreCommand: %v", err)
+	}
+	if !ok {
+		t.Fatal("ReviewRestoreCommand ok = false, want true")
+	}
+	sep := slices.Index(got.Argv, "--")
+	if sep < 0 {
+		t.Fatalf("resume argv lost its prompt separator: %v", got.Argv)
+	}
+	sandbox := slices.Index(got.Argv, "--sandbox")
+	if sandbox < 0 || sandbox > sep {
+		t.Fatalf("--sandbox read-only must precede the prompt separator: %v", got.Argv)
+	}
+	if sep != len(got.Argv)-2 || got.Argv[len(got.Argv)-1] != "Start the AO review task." {
+		t.Fatalf("resume prompt must stay the final `-- <prompt>` tail: %v", got.Argv)
+	}
+}
+
 func TestReviewCommandClearsAmbientWorkerWhenInvocationHasNone(t *testing.T) {
 	t.Setenv("AO_REVIEW_WORKER_SESSION_ID", "wrong-worker")
 	r := &Reviewer{agent: &captureAgent{}}
