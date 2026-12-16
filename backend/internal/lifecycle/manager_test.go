@@ -4714,6 +4714,63 @@ func TestActivity_ExitKeepsNeedsInputNotificationOpen(t *testing.T) {
 	}
 }
 
+// The relaunch recovery closes the question (fork issue #462): the crash left
+// the row open on an exited session, and from exited the input-arrived
+// transition never runs — so the relaunch itself resolves it. A relaunch
+// lands two ways: the spawn write (markSpawned) and a reconciled liveness
+// probe; both must resolve.
+func TestActivity_RelaunchAfterExitResolvesOpenNeedsInput(t *testing.T) {
+	t.Run("markSpawned", func(t *testing.T) {
+		st := newFakeStore()
+		sink := &fakeNotificationSink{}
+		m := New(st, nil, WithNotificationSink(sink))
+		now := time.Date(2026, 12, 16, 11, 0, 0, 0, time.UTC)
+		m.clock = func() time.Time { return now }
+		st.sessions["mer-1"] = domain.SessionRecord{
+			ID: "mer-1", ProjectID: "mer",
+			Activity:      domain.Activity{State: domain.ActivityWaitingInput, LastActivityAt: now.Add(-time.Minute)},
+			FirstSignalAt: now.Add(-time.Minute),
+		}
+		if err := m.ApplyActivitySignal(ctx, "mer-1", ports.ActivitySignal{Valid: true, State: domain.ActivityExited}); err != nil {
+			t.Fatal(err)
+		}
+		if len(sink.resolutions) != 0 {
+			t.Fatalf("resolutions after exit = %+v, want none (the question stays open)", sink.resolutions)
+		}
+
+		if err := m.MarkSpawned(ctx, "mer-1", domain.SessionMetadata{RuntimeLaunchID: "launch-new"}); err != nil {
+			t.Fatal(err)
+		}
+		if len(sink.resolutions) != 1 || sink.resolutions[0].Type != domain.NotificationNeedsInput || sink.resolutions[0].SessionID != "mer-1" {
+			t.Fatalf("resolutions after relaunch = %+v, want the needs_input row resolved", sink.resolutions)
+		}
+	})
+
+	t.Run("liveness probe", func(t *testing.T) {
+		st := newFakeStore()
+		sink := &fakeNotificationSink{}
+		m := New(st, nil, WithNotificationSink(sink))
+		now := time.Date(2026, 12, 16, 11, 0, 0, 0, time.UTC)
+		m.clock = func() time.Time { return now }
+		st.sessions["mer-1"] = domain.SessionRecord{
+			ID: "mer-1", ProjectID: "mer",
+			Activity:      domain.Activity{State: domain.ActivityWaitingInput, LastActivityAt: now.Add(-time.Minute)},
+			FirstSignalAt: now.Add(-time.Minute),
+		}
+		if err := m.ApplyActivitySignal(ctx, "mer-1", ports.ActivitySignal{Valid: true, State: domain.ActivityExited}); err != nil {
+			t.Fatal(err)
+		}
+		sink.resolutions = nil
+
+		if err := m.ApplyActivitySignal(ctx, "mer-1", ports.ActivitySignal{Valid: true, State: domain.ActivityIdle, Event: "liveness-probe"}); err != nil {
+			t.Fatal(err)
+		}
+		if len(sink.resolutions) != 1 || sink.resolutions[0].Type != domain.NotificationNeedsInput || sink.resolutions[0].SessionID != "mer-1" {
+			t.Fatalf("resolutions after live reconcile = %+v, want the needs_input row resolved", sink.resolutions)
+		}
+	})
+}
+
 // An in-family escalation is still the same pause: nothing was answered, so
 // there is nothing to resolve.
 func TestActivity_WaitingInputToBlockedDoesNotResolve(t *testing.T) {

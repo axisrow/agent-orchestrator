@@ -1390,6 +1390,21 @@ describe("terminal restore", () => {
 			}
 		});
 
+		// A network failure rejects the client promise itself: the strip must
+		// show it, not crash the send with an unhandled rejection.
+		it("reports a network failure instead of dropping the answer silently", async () => {
+			terminalState.value = "exited";
+			postMock.mockRejectedValue(new TypeError("fetch failed"));
+			const view = renderPane({ ...worker, ...exited });
+			try {
+				await userEvent.type(screen.getByPlaceholderText("Reply to the agent — sending relaunches it"), "hello");
+				await userEvent.click(screen.getByRole("button", { name: "Send" }));
+				expect(await screen.findByText("Unable to deliver the message")).toBeInTheDocument();
+			} finally {
+				view.restore();
+			}
+		});
+
 		it("reports a refused answer instead of dropping it", async () => {
 			terminalState.value = "exited";
 			postMock.mockResolvedValue({

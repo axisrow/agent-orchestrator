@@ -503,7 +503,18 @@ func (m *Manager) mutate(ctx context.Context, id domain.SessionID, fn func(domai
 // A plain agent exit does not end anything (fork issue #462): the question is
 // still unanswered, the agent just cannot hear it until it relaunches, and
 // send-means-resume is that recovery path — so the notification stays open.
+// The relaunch itself is what closes it: from exited the input-arrived
+// transition never runs (prev is exited, not waiting), so an exited → live
+// write resolves the row the crash left open.
 func needsInputResolutions(prev, next domain.SessionRecord, now time.Time) []ports.NotificationResolution {
+	if prev.Activity.State == domain.ActivityExited && !next.IsTerminated &&
+		next.Activity.State != domain.ActivityExited && !next.Activity.State.NeedsInput() {
+		return []ports.NotificationResolution{{
+			Type:       domain.NotificationNeedsInput,
+			SessionID:  next.ID,
+			ResolvedAt: now,
+		}}
+	}
 	if !prev.Activity.State.NeedsInput() {
 		return nil
 	}
@@ -1781,23 +1792,25 @@ func (m *Manager) markSpawned(
 	prepare func(context.Context) error,
 ) error {
 	launchID := strings.TrimSpace(metadata.RuntimeLaunchID)
-	reactivator, err := func() (sessionUsageReactivator, error) {
+	reactivator, prevActivity, liveActivity, err := func() (sessionUsageReactivator, domain.Activity, domain.Activity, error) {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		defer m.finishLaunchLocked(id, launchID)
 		rec, ok, err := m.store.GetSession(ctx, id)
 		if err != nil {
-			return nil, err
+			return nil, domain.Activity{}, domain.Activity{}, err
 		}
 		if !ok {
-			return nil, fmt.Errorf("lifecycle: MarkSpawned for unknown session %q", id)
+			return nil, domain.Activity{}, domain.Activity{}, fmt.Errorf("lifecycle: MarkSpawned for unknown session %q", id)
 		}
 		now := m.clock()
+		prevActivity := rec.Activity
 		if rec.IsTerminated {
 			rec.CleanupGeneration++
 		}
 		rec.IsTerminated = false
 		rec.Activity = domain.Activity{State: domain.ActivityIdle, LastActivityAt: now}
+		liveActivity := rec.Activity
 		// Each spawn/restore must re-prove its hook pipeline: clear the receipt so
 		// a relaunch with broken hooks degrades to no_signal instead of inheriting
 		// a stale "signals worked once" fact.
@@ -1814,30 +1827,38 @@ func (m *Manager) markSpawned(
 		rec.UpdatedAt = now
 		if boundary == nil {
 			if err := m.store.UpdateSession(ctx, rec); err != nil {
-				return nil, err
+				return nil, domain.Activity{}, domain.Activity{}, err
 			}
 		} else if prepare == nil {
 			writer, ok := m.store.(chatSpawnStore)
 			if !ok {
-				return nil, errors.New("lifecycle: atomic Chat spawn persistence is unavailable")
+				return nil, domain.Activity{}, domain.Activity{}, errors.New("lifecycle: atomic Chat spawn persistence is unavailable")
 			}
 			if err := writer.CommitChatSpawn(ctx, rec, *boundary); err != nil {
-				return nil, err
+				return nil, domain.Activity{}, domain.Activity{}, err
 			}
 		} else {
 			writer, ok := m.store.(preparedChatSpawnStore)
 			if !ok {
-				return nil, errors.New("lifecycle: atomic Chat provider-history persistence is unavailable")
+				return nil, domain.Activity{}, domain.Activity{}, errors.New("lifecycle: atomic Chat provider-history persistence is unavailable")
 			}
 			if err := writer.CommitChatSpawnPrepared(ctx, rec, *boundary, handoff, prepare); err != nil {
-				return nil, err
+				return nil, domain.Activity{}, domain.Activity{}, err
 			}
 		}
-		return m.usageReactivator, nil
+		return m.usageReactivator, prevActivity, liveActivity, nil
 	}()
 	if err != nil {
 		return err
 	}
+	// Notification side effects run outside the reducer lock, like every other
+	// lifecycle write: a relaunch that brings a session back from exited is
+	// what resolves the needs-input row its crash left open (fork issue #462).
+	m.resolveNotifications(ctx, needsInputResolutions(
+		domain.SessionRecord{ID: id, Activity: prevActivity},
+		domain.SessionRecord{ID: id, Activity: liveActivity},
+		m.clock(),
+	)...)
 	reactivateSessionUsage(ctx, id, launchID, reactivator)
 	return nil
 }

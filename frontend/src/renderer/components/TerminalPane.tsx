@@ -1566,6 +1566,10 @@ function ExitedAgentAnswer({ session }: { session: WorkspaceSession }) {
 			setOutcome(data?.relaunched ? "relaunched" : "delivered");
 			setDraft("");
 			void queryClient.invalidateQueries({ queryKey: workspaceQueryKeyForHost(session.hostId) });
+		} catch (err) {
+			// A network failure rejects the client promise itself: show it, or
+			// the answer disappears with an unhandled rejection.
+			setFailure(apiErrorMessage(err, "Unable to deliver the message"));
 		} finally {
 			setPending(false);
 		}
