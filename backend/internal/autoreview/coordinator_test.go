@@ -103,6 +103,16 @@ func TestEvaluateSessionEligibility(t *testing.T) {
 		{name: "new head after cancelled review", want: true, mutate: func(f *fakeStore) {
 			f.runs = []domain.ReviewRun{{PRURL: "pr1", TargetSHA: "old", Status: domain.ReviewRunCancelled, CreatedAt: now}}
 		}},
+		{name: "another reviewer still running on the current head at the default cap", mutate: func(f *fakeStore) {
+			f.runs = []domain.ReviewRun{{PRURL: "pr1", TargetSHA: "sha1", Harness: domain.ReviewerClaudeCode, Status: domain.ReviewRunRunning, CreatedAt: now}}
+		}},
+		{name: "current head covered by another reviewer with a raised cap", want: true, mutate: func(f *fakeStore) {
+			f.project.Config.MaxReviewersPerHead = 2
+			f.runs = []domain.ReviewRun{{PRURL: "pr1", TargetSHA: "sha1", Harness: domain.ReviewerClaudeCode, Status: domain.ReviewRunComplete, Verdict: domain.VerdictChangesRequested, TriggerSource: domain.ReviewTriggerAgent, CreatedAt: now}}
+		}},
+		{name: "failed pass by another reviewer leaves the current head due", want: true, mutate: func(f *fakeStore) {
+			f.runs = []domain.ReviewRun{{PRURL: "pr1", TargetSHA: "sha1", Harness: domain.ReviewerClaudeCode, Status: domain.ReviewRunFailed, CreatedAt: now}}
+		}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -126,6 +136,28 @@ func TestEvaluateSessionEligibility(t *testing.T) {
 				t.Fatalf("harness=%q, want codex", trigger.harness)
 			}
 		})
+	}
+}
+
+// A head that another reviewer already covered is not due for the automatic
+// reviewer while the per-head cap leaves no slot. Planning only knows this
+// harness's runs, so without the cap check the engine refused the second
+// reviewer and the sweep logged that refusal every minute.
+func TestEvaluateSessionSkipsHeadCoveredByAnotherReviewerAtCap(t *testing.T) {
+	now := time.Date(2026, 8, 5, 12, 0, 0, 0, time.UTC)
+	store := &fakeStore{
+		session: domain.SessionRecord{ID: "s1", ProjectID: "p1", Kind: domain.KindWorker, Harness: domain.AgentHarness("codex"), AutoReviewEnabled: true, Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: now.Add(-time.Minute)}},
+		project: domain.ProjectRecord{ID: "p1"},
+		prs:     []domain.PullRequest{{URL: "pr1", Number: 1, HeadSHA: "sha1"}},
+		runs:    []domain.ReviewRun{{PRURL: "pr1", TargetSHA: "sha1", Harness: domain.ReviewerClaudeCode, Status: domain.ReviewRunComplete, Verdict: domain.VerdictChangesRequested, TriggerSource: domain.ReviewTriggerAgent, CreatedAt: now}},
+	}
+	trigger := &fakeTrigger{}
+	result, err := New(store, trigger, Config{Clock: func() time.Time { return now }}).EvaluateSession(context.Background(), "s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Triggered || result.Reason != "reviewer_limit_reached" || trigger.calls != 0 {
+		t.Fatalf("got %+v after %d trigger calls, want a skip that never reaches the trigger", result, trigger.calls)
 	}
 }
 
