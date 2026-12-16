@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/prompttrace"
 	"github.com/aoagents/agent-orchestrator/backend/internal/sessionguard"
 )
@@ -131,6 +132,17 @@ func (m *Manager) awaitSessionDeliveryWindow(ctx context.Context, id domain.Sess
 			return true, nil
 		}
 		if time.Now().After(deadline) {
+			// The durable facts ride the provider's prompt-submit hook, so a
+			// slow or stalled hook leaves the record idle with the checkpoint
+			// unchanged while the first paste's turn is already running. Read
+			// the rendered surface — the hook-independent evidence — once at
+			// the re-paste decision itself, with the store-active semantics
+			// above: a running turn or a pending decision ends the wait
+			// delivered instead of re-pasting a second ordinary turn into the
+			// busy pane.
+			if m.surfaceShowsBusyPane(ctx, rec) {
+				return true, nil
+			}
 			return false, nil
 		}
 		select {
@@ -145,5 +157,43 @@ func (m *Manager) awaitSessionDeliveryWindow(ctx context.Context, id domain.Sess
 func (m *Manager) recordPromptDelivery(id domain.SessionID, delivery string, phase prompttrace.Phase) {
 	if journal, ok := m.lcm.(interface{ RecordPromptDelivery(prompttrace.Event) }); ok {
 		journal.RecordPromptDelivery(prompttrace.Event{At: m.clock(), Phase: phase, Session: string(id), Delivery: delivery})
+	}
+}
+
+// surfaceShowsBusyPane reads the session's current rendered screen once and
+// reports a running turn or a pending decision on it. Only positive surface
+// evidence counts: an unknown, unreadable, or idle pane reports false, so the
+// swallow-recovery re-paste keeps its issue #6685 behavior.
+func (m *Manager) surfaceShowsBusyPane(ctx context.Context, rec domain.SessionRecord) bool {
+	if m.agents == nil {
+		return false
+	}
+	agent, ok := m.agents.Agent(rec.Harness)
+	if !ok {
+		return false
+	}
+	inspector, ok := agent.(ports.TerminalSurfaceInspector)
+	if !ok {
+		return false
+	}
+	styled, ok := m.runtime.(ports.StyledTerminalOutputReader)
+	if !ok || rec.Metadata.RuntimeHandleID == "" {
+		return false
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, interfaceInterruptSettle)
+	defer cancel()
+	output, err := styled.GetStyledOutput(
+		probeCtx,
+		runtimeHandle(rec.Metadata),
+		interfaceTransitionOutputLines,
+	)
+	if err != nil {
+		return false
+	}
+	switch inspector.InspectTerminalSurface(output).Work {
+	case ports.TerminalSurfaceWorkActive, ports.TerminalSurfaceWorkBlocked:
+		return true
+	default:
+		return false
 	}
 }
