@@ -48,14 +48,36 @@ func codexLastPromptMarker(output string) string {
 	return "›"
 }
 
-// DetectTerminalActivity reports idle only when Codex's composer and footer are visible.
+// codexStatusHintRows bounds how many hint rows Codex may paint between its
+// status row and the composer. Codex 0.160 paints one ("└ Tip: …").
+const codexStatusHintRows = 2
+
+// DetectTerminalActivity reports idle when Codex's composer and footer are
+// visible with no turn in progress, and active when Codex's interruptible
+// status row ("• Working (… • esc to interrupt)") is the current row above
+// that composer. An approval picker, or any frame without that structural
+// evidence, stays unknown: a durable waiting_input recorded by the
+// permission-request hook is only ever cleared on positive proof.
 func (p *Plugin) DetectTerminalActivity(output string) (domain.ActivityState, bool) {
-	observation := p.InspectTerminalSurface(output)
-	if observation.Work == ports.TerminalSurfaceWorkIdle {
+	switch p.InspectTerminalSurface(output).Work {
+	case ports.TerminalSurfaceWorkIdle:
 		return domain.ActivityIdle, true
+	case ports.TerminalSurfaceWorkActive:
+		return domain.ActivityActive, true
 	}
 	return "", false
 }
+
+// ContinuouslyDetectTerminalActivityWhileWaiting opts Codex into terminal
+// reconciliation after AO has recorded waiting_input. Codex's PermissionRequest
+// hook fires for every sandbox escalation, including the ones that the
+// `approvals_reviewer=auto_review` flag on AO's own launch command answers
+// without a human, and Codex installs no hook that reports the answer. Without
+// this opt-in a session that kept working after an automatic approval stays
+// "needs input" until its Stop hook. A real approval picker still reads as
+// waiting_input (codexConfirmationFrame), so the observer leaves genuine waits
+// alone. See ports.WaitingTerminalActivityDetector.
+func (p *Plugin) ContinuouslyDetectTerminalActivityWhileWaiting() bool { return true }
 
 // InspectTerminalSurface reports Codex work and composer facts separately.
 // A visible prompt can contain a draft, and Codex can render that prompt while
@@ -92,7 +114,7 @@ func (p *Plugin) InspectTerminalSurface(output string) ports.TerminalSurfaceObse
 	}
 	if prompt >= 0 {
 		observation.NativeConversationNotStarted = codexInitialComposer(lines, prompt)
-		if prompt > start && codexActiveStatusLine(lines[prompt-1]) {
+		if codexActiveStatusAbovePrompt(lines, start, prompt) {
 			observation.Work = ports.TerminalSurfaceWorkActive
 			observation.NativeConversationNotStarted = false
 			return observation
@@ -188,6 +210,23 @@ func codexPromptFooter(lines []string, start int) (int, int) {
 func codexActiveStatusLine(line string) bool {
 	line = strings.TrimSpace(line)
 	return strings.HasPrefix(line, "• ") && strings.Contains(strings.ToLower(line), "esc to interrupt")
+}
+
+// codexActiveStatusAbovePrompt reports whether Codex's interruptible status
+// row is the current row above the composer. Codex 0.160 paints a dim hint row
+// ("└ Tip: …") between the status row and the prompt; the hint belongs to the
+// status row, not to the transcript, so it must not hide a turn in progress.
+// Any other text between them is transcript, and a status row above it is a
+// stale copy from an earlier frame.
+func codexActiveStatusAbovePrompt(lines []string, start, prompt int) bool {
+	for i := prompt - 1; i >= start && i >= prompt-codexStatusHintRows-1; i-- {
+		line := strings.TrimSpace(lines[i])
+		if strings.HasPrefix(line, "└") {
+			continue
+		}
+		return codexActiveStatusLine(line)
+	}
+	return false
 }
 
 func codexConfirmationHint(line string) bool {
