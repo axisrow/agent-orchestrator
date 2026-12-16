@@ -73,7 +73,15 @@ fi
 # правит package.json/lock часто), а после мержа/дропа их надо чистить
 # вручную. Стамп только на время npm run package, откат — всегда, даже при
 # ошибке (trap EXIT), чтобы working tree после пересборки оставался чистым.
-STAMP_VERSION="0.10.$(date +%y%m%d)"
+# --- stamp: begin (extraction target for rebuild-ao.test.sh) ---
+# База штампа = major.minor из frontend/package.json, не константа: штамп
+# 0.10.<дата> пережил апстрим-бамп до 0.13.0, оказался НИЖЕ версии пакета, и
+# relocation.ts посчитал устаревшую копию 0.13.0 (запущенную вне /Applications)
+# «новее» установки — она вынесла свежую сборку в Корзину (2026-12-16).
+PKG_VERSION="$(node -p "require('$REPO_ROOT/frontend/package.json').version")"
+STAMP_VERSION="${PKG_VERSION%%-*}"
+STAMP_VERSION="${STAMP_VERSION%.*}.$(date +%y%m%d)"
+# --- stamp: end ---
 restore_package_json() {
   git -C "$REPO_ROOT" checkout -- frontend/package.json frontend/package-lock.json 2>/dev/null || true
 }
