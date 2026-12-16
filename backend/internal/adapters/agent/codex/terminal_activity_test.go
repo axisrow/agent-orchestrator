@@ -1,6 +1,7 @@
 package codex
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
@@ -23,6 +24,26 @@ func TestDetectTerminalActivity(t *testing.T) {
 		{
 			name:   "working composer",
 			output: "• Working (2m 10s • esc to interrupt)\n› Add tests\n\ngpt-5.6-sol low · ~/project\n",
+			want:   domain.ActivityActive,
+			ok:     true,
+		},
+		{
+			name:   "working status row with Codex 0.160 tip row below it",
+			output: codexWorkingFrameWithTipRow,
+			want:   domain.ActivityActive,
+			ok:     true,
+		},
+		{
+			name:   "working status row with tip row and a warnings shortcuts row",
+			output: strings.TrimSuffix(codexWorkingFrameWithTipRow, "  \x1b[1m?\x1b[m for shortcuts\n") + codexShortcutsRowWithWarnings,
+			want:   domain.ActivityActive,
+			ok:     true,
+		},
+		{
+			name:   "finished turn with Worked for row above the composer",
+			output: codexFinishedTurnFrame,
+			want:   domain.ActivityIdle,
+			ok:     true,
 		},
 		{
 			name:   "approval picker",
@@ -118,6 +139,25 @@ func TestInspectTerminalSurfaceSeparatesCodexWorkFromComposer(t *testing.T) {
 			name:       "active empty composer",
 			output:     "• Working (2m 10s • esc to interrupt)\n› \x1b[2mAdd tests\x1b[0m\n\ngpt-5.6-sol low · ~/project\n",
 			wantWork:   ports.TerminalSurfaceWorkActive,
+			wantEditor: ports.TerminalComposerEmpty,
+		},
+		{
+			name:       "active status row separated from the composer by Codex's tip row",
+			output:     codexWorkingFrameWithTipRow,
+			wantWork:   ports.TerminalSurfaceWorkActive,
+			wantEditor: ports.TerminalComposerEmpty,
+		},
+		{
+			name:       "finished turn renders Worked for above an idle composer",
+			output:     codexFinishedTurnFrame,
+			wantWork:   ports.TerminalSurfaceWorkIdle,
+			wantEditor: ports.TerminalComposerEmpty,
+		},
+		{
+			name: "stale active row above transcript and a tip row is not current chrome",
+			output: "• Working (2m 10s • esc to interrupt)\nThe work finished.\n  └ Tip: Use /review to get a code review.\n" +
+				"› \x1b[2mAdd tests\x1b[0m\n\ngpt-5.6-sol low · ~/project\n",
+			wantWork:   ports.TerminalSurfaceWorkIdle,
 			wantEditor: ports.TerminalComposerEmpty,
 		},
 		{
@@ -255,5 +295,50 @@ func TestInspectTerminalSurfaceOnlyProvesAnUnstartedConversationOnInitialFrame(t
 				t.Fatalf("NativeConversationNotStarted = %v, want %v; observation=%+v", got.NativeConversationNotStarted, tt.want, got)
 			}
 		})
+	}
+}
+
+// codexWorkingFrameWithTipRow is the tail of a real Codex 0.160.0 frame captured
+// through AO's pty host (2026-10-04) while a turn was in progress: the dim
+// "└ Tip:" hint row sits between the interruptible status row and the composer.
+const codexWorkingFrameWithTipRow = "    135 passed in 5.23s\n" +
+	"    + Show details\n" +
+	"\n" +
+	"\x1b[38;2;128;128;128;1m•\x1b[m \x1b[2mWorking\x1b[m \x1b[2m(19m 51s • \x1b[22;1mesc\x1b[22;2m to interrupt)\x1b[m\n" +
+	"\x1b[2m  └ \x1b[22;1mTip:\x1b[m Use \x1b[1m/export\x1b[m to save your conversation as Markdown.\n" +
+	"\n" +
+	"\n" +
+	"\x1b[1m›\x1b[m \x1b[2mAsk Codex to do anything\x1b[m\n" +
+	"\n" +
+	"  \x1b[38;2;246;226;183mGPT-6.1-Sol high\x1b[m · \x1b[38;2;242;181;144mContext 34% left\x1b[m · \x1b[38;2;171;223;167m~/.ao/data/worktrees/proj/proj-1159\x1b[m · \x1b[38;2;246;226;183mGPT-6.1-Sol\x1b[m\n" +
+	"  \x1b[1m?\x1b[m for shortcuts\n"
+
+// codexShortcutsRowWithWarnings is the same frame's last row when Codex has
+// warnings to show. Its middle dot makes this base's composer parser read the
+// model row as draft text (a separate defect), so the detector tests use it
+// only where work state alone is asserted.
+const codexShortcutsRowWithWarnings = "  \x1b[1m?\x1b[m for shortcuts                                        ⚠ \x1b[38;2;196;167;103m4 warnings\x1b[m · \x1b[1mf2\x1b[m to view\n"
+
+// codexFinishedTurnFrame is the tail of a real Codex 0.160.0 frame captured the
+// same way after the turn ended: Codex replaces the status row with a dim
+// "Worked for" row and the composer is idle.
+const codexFinishedTurnFrame = "  • No merge, deployment, or publication.\n" +
+	"\n" +
+	"\x1b[2m  Worked for 21m 41s • 5:25 PM                                   \x1b[m\n" +
+	"\n" +
+	"\n" +
+	"\x1b[1m›\x1b[m \x1b[2mAsk Codex to do anything\x1b[m\n" +
+	"\n" +
+	"  \x1b[38;2;246;226;183mGPT-6.1-Sol high\x1b[m · \x1b[38;2;242;181;144mContext 31% left\x1b[m · \x1b[38;2;171;223;167m~/.ao/data/worktrees/proj/proj-12\x1b[m · \x1b[38;2;246;226;183mGPT-6.1-Sol\x1b[m\n" +
+	"  \x1b[1m?\x1b[m for shortcuts\n"
+
+func TestCodexRecoversFromWaitingInputThroughTheTerminal(t *testing.T) {
+	var plugin ports.Agent = New()
+	waiting, ok := plugin.(ports.WaitingTerminalActivityDetector)
+	if !ok || !waiting.ContinuouslyDetectTerminalActivityWhileWaiting() {
+		t.Fatal("codex must opt into terminal reconciliation while waiting_input: its permission-request hook also fires for escalations that approvals_reviewer=auto_review answers without a human, and no hook reports the answer")
+	}
+	if state, authoritative := New().DetectTerminalActivity("› 1. Approve once\n  2. Deny\nPress enter to confirm or esc to go back\n"); authoritative || state != "" {
+		t.Fatalf("approval picker must stay unknown so a real wait is never cleared, got (%q, %v)", state, authoritative)
 	}
 }
