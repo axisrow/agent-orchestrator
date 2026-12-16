@@ -199,7 +199,7 @@ func Run() error {
 	// Keep the existing stderr path for launch diagnostics and panic output.
 	// The daemon also owns a persistent daily copy of its structured records.
 	archive := dailylog.New(filepath.Join(cfg.DataDir, "logs"), time.Now)
-	defer archive.Close()
+	defer func() { _ = archive.Close() }()
 	log = slog.New(slog.NewTextHandler(&daemonLogSink{archive: archive}, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	// Open the durable store and bring up the CDC substrate: DB triggers capture

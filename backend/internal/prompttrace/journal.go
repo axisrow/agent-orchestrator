@@ -14,8 +14,10 @@ import (
 
 const retentionDays = 30
 
+// Phase identifies an observed delivery boundary.
 type Phase string
 
+// The phases distinguish write attempts from confirmed provider activity.
 const (
 	Attempt      Phase = "attempt"
 	Retry        Phase = "retry"
@@ -23,6 +25,7 @@ const (
 	StopObserved Phase = "stop_observed"
 )
 
+// Event contains only metadata, never prompt contents.
 type Event struct {
 	At           time.Time `json:"at"`
 	Phase        Phase     `json:"phase"`
@@ -32,12 +35,14 @@ type Event struct {
 	ProviderTurn string    `json:"provider_turn,omitempty"`
 }
 
+// Journal appends local delivery metadata partitioned by UTC day.
 type Journal struct {
 	mu            sync.Mutex
 	dir           string
 	lastPrunedDay string
 }
 
+// New constructs a journal without touching the filesystem.
 func New(dir string) *Journal { return &Journal{dir: dir} }
 
 // Opaque ids can be supplied by callers. Fingerprint them instead of writing
@@ -50,6 +55,7 @@ func fingerprint(id string) string {
 	return hex.EncodeToString(sum[:16])
 }
 
+// Record fingerprints supplied IDs and appends the event to its UTC-day file.
 func (j *Journal) Record(event Event) error {
 	if j == nil || event.Session == "" {
 		return nil
@@ -75,7 +81,7 @@ func (j *Journal) Record(event Event) error {
 	event.ProviderTurn = fingerprint(event.ProviderTurn)
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if err := os.MkdirAll(j.dir, 0700); err != nil {
+	if err := os.MkdirAll(j.dir, 0o700); err != nil {
 		return err
 	}
 	day := event.At.Format(time.DateOnly)
@@ -85,7 +91,7 @@ func (j *Journal) Record(event Event) error {
 		}
 		j.lastPrunedDay = day
 	}
-	f, err := os.OpenFile(filepath.Join(j.dir, day+".jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	f, err := os.OpenFile(filepath.Join(j.dir, day+".jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}

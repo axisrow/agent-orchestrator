@@ -20,11 +20,11 @@ func (w *daemonLogSink) Write(p []byte) (int, error) {
 	// Don't lose a structured record merely because the desktop pipe is gone,
 	// and don't let a failed archive degrade the original stderr logging.
 	n, stderrErr := os.Stderr.Write(p)
-	if _, err := w.archive.Write(p); err == nil {
+	_, err := w.archive.Write(p)
+	if err == nil {
 		return len(p), nil
-	} else {
-		w.warn.Do(func() { _, _ = fmt.Fprintln(os.Stderr, "AO: daily log write failed:", err) })
 	}
+	w.warn.Do(func() { _, _ = fmt.Fprintln(os.Stderr, "AO: daily log write failed:", err) })
 	return n, stderrErr
 }
 

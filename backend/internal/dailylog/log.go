@@ -15,6 +15,7 @@ import (
 const hotDays = 7
 const archiveDays = 23
 
+// Log appends daemon records to private files partitioned by UTC day.
 type Log struct {
 	dir     string
 	clock   func() time.Time
@@ -23,6 +24,7 @@ type Log struct {
 	current *os.File
 }
 
+// New constructs a lazy writer without touching the filesystem.
 func New(dir string, clock func() time.Time) *Log {
 	return &Log{dir: dir, clock: clock}
 }
@@ -35,10 +37,10 @@ func (l *Log) Write(p []byte) (int, error) {
 		if err := l.close(); err != nil {
 			return 0, err
 		}
-		if err := os.MkdirAll(l.dir, 0700); err != nil {
+		if err := os.MkdirAll(l.dir, 0o700); err != nil {
 			return 0, err
 		}
-		file, err := os.OpenFile(filepath.Join(l.dir, fmt.Sprintf("daemon-%s.log", day)), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+		file, err := os.OpenFile(filepath.Join(l.dir, fmt.Sprintf("daemon-%s.log", day)), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 		if err != nil {
 			return 0, err
 		}
@@ -47,6 +49,7 @@ func (l *Log) Write(p []byte) (int, error) {
 	return l.current.Write(p)
 }
 
+// Close releases the current log file.
 func (l *Log) Close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -123,12 +126,12 @@ func compress(src string) error {
 	if err != nil {
 		return err
 	}
-	defer in.Close()
 	out, err := os.CreateTemp(filepath.Dir(src), ".daemon-gzip-*")
 	if err != nil {
+		_ = in.Close()
 		return err
 	}
-	defer os.Remove(out.Name())
+	defer func() { _ = os.Remove(out.Name()) }()
 	gz := gzip.NewWriter(out)
 	_, readErr := io.Copy(gz, in)
 	gzErr := gz.Close()
