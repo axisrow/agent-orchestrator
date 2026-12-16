@@ -121,5 +121,27 @@ else
   note_red T3 "блок инсталляции не извлечён — маркеров нет (фикс не применён?)"
 fi
 
+# T4 (поведенческий): major.minor штампа = major.minor из frontend/package.json.
+# Инцидент 2026-12-16: штамп 0.10.<дата> пережил апстрим-бамп до 0.13.0, оказался
+# ниже версии пакета, и relocation.ts посчитала устаревшую копию 0.13.0
+# (запущенную вне /Applications) «новее» установки — вынесла свежую сборку в Корзину.
+awk '/^# --- stamp: begin/,/^# --- stamp: end/' "$REBUILD" > "$TMP/stamp.sh"
+if [ -s "$TMP/stamp.sh" ] && grep -q STAMP_VERSION "$TMP/stamp.sh"; then
+  for pkg in 0.13.0 0.14.3-nightly.5; do
+    mkdir -p "$TMP/repo/frontend"
+    printf '{"name":"x","version":"%s"}\n' "$pkg" > "$TMP/repo/frontend/package.json"
+    REPO_ROOT="$TMP/repo" . "$TMP/stamp.sh"
+    want="${pkg%%-*}"
+    want="${want%.*}"
+    if [ "${STAMP_VERSION%.*}" = "$want" ]; then
+      note_green "T4 $pkg" "штамп $STAMP_VERSION не ниже версии пакета"
+    else
+      note_red "T4 $pkg" "штамп $STAMP_VERSION ниже версии пакета ($want.x)"
+    fi
+  done
+else
+  note_red T4 "маркеры stamp: begin/end не найдены"
+fi
+
 [ "$fail" = 0 ] && echo "ALL GREEN" || exit 1
 exit 0
