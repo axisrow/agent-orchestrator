@@ -139,6 +139,49 @@ func TestEvaluateSessionEligibility(t *testing.T) {
 	}
 }
 
+// Auto review skips a session whose reviewer is only the fallback guess: no
+// session preference or config, no project reviewers, and a worker agent that
+// is not a supported reviewer. Nothing selected a reviewer, so nothing
+// launches silently (#463).
+func TestEvaluateSessionSkipsImplicitReviewerFallback(t *testing.T) {
+	now := time.Date(2026, 8, 5, 12, 0, 0, 0, time.UTC)
+	store := &fakeStore{
+		session: domain.SessionRecord{ID: "s1", ProjectID: "p1", Kind: domain.KindWorker, Harness: domain.HarnessAgy, AutoReviewEnabled: true, Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: now.Add(-time.Minute)}},
+		project: domain.ProjectRecord{ID: "p1"},
+		prs:     []domain.PullRequest{{URL: "pr1", Number: 1, HeadSHA: "sha1"}},
+	}
+	trigger := &fakeTrigger{}
+	result, err := New(store, trigger, Config{Clock: func() time.Time { return now }}).EvaluateSession(context.Background(), "s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Triggered || trigger.calls != 0 {
+		t.Fatalf("triggered=%v calls=%d, want a skip (reason=%s)", result.Triggered, trigger.calls, result.Reason)
+	}
+	if result.Reason != "implicit_reviewer_fallback" {
+		t.Fatalf("reason=%q, want implicit_reviewer_fallback", result.Reason)
+	}
+}
+
+// A session-selected reviewer still launches auto review for an unmapped
+// worker agent.
+func TestEvaluateSessionLaunchesSelectedReviewerForUnmappedWorker(t *testing.T) {
+	now := time.Date(2026, 8, 5, 12, 0, 0, 0, time.UTC)
+	store := &fakeStore{
+		session: domain.SessionRecord{ID: "s1", ProjectID: "p1", Kind: domain.KindWorker, Harness: domain.HarnessAgy, ReviewerHarness: domain.ReviewerCodex, AutoReviewEnabled: true, Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: now.Add(-time.Minute)}},
+		project: domain.ProjectRecord{ID: "p1"},
+		prs:     []domain.PullRequest{{URL: "pr1", Number: 1, HeadSHA: "sha1"}},
+	}
+	trigger := &fakeTrigger{}
+	result, err := New(store, trigger, Config{Clock: func() time.Time { return now }}).EvaluateSession(context.Background(), "s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Triggered || trigger.calls != 1 || trigger.harness != domain.ReviewerCodex {
+		t.Fatalf("triggered=%v calls=%d harness=%q (reason=%s), want a codex pass", result.Triggered, trigger.calls, trigger.harness, result.Reason)
+	}
+}
+
 // A head that another reviewer already covered is not due for the automatic
 // reviewer while the per-head cap leaves no slot. Planning only knows this
 // harness's runs, so without the cap check the engine refused the second
@@ -315,12 +358,16 @@ func TestEvaluateSessionReviewerHarnessPrecedence(t *testing.T) {
 		project  domain.ReviewerHarness
 		worker   domain.AgentHarness
 		expected domain.ReviewerHarness
+		// non-empty: nothing launches; evaluate skips with this reason
+		skip string
 	}{
 		{name: "session wins", session: domain.ReviewerOpenCodeV2, project: domain.ReviewerClaudeCode, worker: domain.AgentHarness("codex"), expected: domain.ReviewerOpenCodeV2},
 		{name: "project fallback", project: domain.ReviewerOpenCodeV2, worker: domain.AgentHarness("codex"), expected: domain.ReviewerOpenCodeV2},
 		{name: "safe worker inheritance", worker: domain.HarnessCodex, expected: domain.ReviewerCodex},
-		{name: "cut reviewer-capable worker falls back", worker: domain.AgentHarness("kimi"), expected: domain.ReviewerClaudeCode},
-		{name: "non-reviewer worker fallback", worker: domain.AgentHarness("goose"), expected: domain.ReviewerClaudeCode},
+		// No one selected a reviewer for an unmapped worker: the fallback guess
+		// no longer launches silently, it skips (#463).
+		{name: "reviewer-capable worker without a selection skips", worker: domain.AgentHarness("kimi"), skip: "implicit_reviewer_fallback"},
+		{name: "non-reviewer worker without a selection skips", worker: domain.AgentHarness("goose"), skip: "implicit_reviewer_fallback"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -334,8 +381,17 @@ func TestEvaluateSessionReviewerHarnessPrecedence(t *testing.T) {
 			}
 			trigger := &fakeTrigger{}
 			result, err := New(store, trigger, Config{Clock: func() time.Time { return now }}).EvaluateSession(context.Background(), "s1")
-			if err != nil || !result.Triggered {
+			if err != nil {
 				t.Fatalf("result=%+v err=%v", result, err)
+			}
+			if tt.skip != "" {
+				if result.Triggered || trigger.calls != 0 || result.Reason != tt.skip {
+					t.Fatalf("result=%+v calls=%d, want skip %q", result, trigger.calls, tt.skip)
+				}
+				return
+			}
+			if !result.Triggered {
+				t.Fatalf("result=%+v", result)
 			}
 			if trigger.harness != tt.expected {
 				t.Fatalf("harness=%q, want %q", trigger.harness, tt.expected)

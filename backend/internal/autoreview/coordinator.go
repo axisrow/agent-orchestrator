@@ -209,6 +209,13 @@ func (c *Coordinator) evaluate(ctx context.Context, id domain.SessionID, heads m
 	if harness == "" {
 		return Result{Reason: "missing_reviewer_harness"}, nil
 	}
+	// The harness is only the fallback guess: nothing selected a reviewer on
+	// the session or its project, and the worker's agent is not a supported
+	// reviewer. Skip instead of silently launching claude-code (#463) — the
+	// same rule the requested-trigger path refuses on.
+	if implicitReviewerFallback(session, project.Config) {
+		return Result{Reason: "implicit_reviewer_fallback"}, nil
+	}
 	prs, err := c.store.ListPRsBySession(ctx, id)
 	if err != nil {
 		return Result{}, err
@@ -372,6 +379,21 @@ func effectiveReviewerHarness(session domain.SessionRecord, config domain.Projec
 		return session.ReviewerHarness
 	}
 	return config.ResolveReviewerHarness(session.Harness)
+}
+
+// implicitReviewerFallback reports that no one selected a reviewer: no session
+// preference or saved config, no project reviewers, no project default worker
+// reviewer, and the worker's own agent is not a supported reviewer — so the
+// resolved harness is just the fallback guess.
+func implicitReviewerFallback(session domain.SessionRecord, config domain.ProjectConfig) bool {
+	if session.ReviewerHarness != "" || !session.ReviewerConfig.IsZero() || len(config.Reviewers) > 0 {
+		return false
+	}
+	if harness, _ := config.DefaultWorkerReviewer(); harness != "" {
+		return false
+	}
+	resolved := config.ResolveReviewerHarness(session.Harness)
+	return resolved == domain.FallbackReviewerHarness && session.Harness != domain.HarnessClaudeCode && session.Harness != domain.HarnessCodex
 }
 
 func ineligibleReason(prs []domain.PullRequest, url string) string {
