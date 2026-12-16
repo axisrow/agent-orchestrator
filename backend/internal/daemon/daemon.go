@@ -41,10 +41,12 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/codexops"
 	"github.com/aoagents/agent-orchestrator/backend/internal/config"
 	"github.com/aoagents/agent-orchestrator/backend/internal/daemon/supervisor"
+	"github.com/aoagents/agent-orchestrator/backend/internal/dailylog"
 	"github.com/aoagents/agent-orchestrator/backend/internal/datadirlock"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/controllers"
+	"github.com/aoagents/agent-orchestrator/backend/internal/lifecycle"
 	"github.com/aoagents/agent-orchestrator/backend/internal/mobilebridge"
 	"github.com/aoagents/agent-orchestrator/backend/internal/notify"
 	usagepipeline "github.com/aoagents/agent-orchestrator/backend/internal/observe/usage"
@@ -53,6 +55,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/preview"
 	"github.com/aoagents/agent-orchestrator/backend/internal/previewserver"
 	"github.com/aoagents/agent-orchestrator/backend/internal/procinventory"
+	"github.com/aoagents/agent-orchestrator/backend/internal/prompttrace"
 	"github.com/aoagents/agent-orchestrator/backend/internal/push"
 	"github.com/aoagents/agent-orchestrator/backend/internal/pushwatch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/runfile"
@@ -193,6 +196,12 @@ func Run() error {
 	}
 	defer func() { _ = dataDirLock.Release() }()
 
+	// Keep the existing stderr path for launch diagnostics and panic output.
+	// The daemon also owns a persistent daily copy of its structured records.
+	archive := dailylog.New(filepath.Join(cfg.DataDir, "logs"), time.Now)
+	defer archive.Close()
+	log = slog.New(slog.NewTextHandler(&daemonLogSink{archive: archive}, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
 	// Open the durable store and bring up the CDC substrate: DB triggers capture
 	// changes into change_log, the poller tails it, and the broadcaster fans
 	// events out to live transports.
@@ -293,7 +302,14 @@ func Run() error {
 	// runtime pane. Keep this path small until durable inbox semantics are needed.
 	// Built before the Lifecycle Manager so the LCM can use it for SCM-driven
 	// agent nudges (CI failure, review feedback, merge conflict).
-	messenger := newSessionMessenger(store, runtimeAdapter, log)
+	promptJournal := prompttrace.New(filepath.Join(cfg.DataDir, "prompt-delivery"))
+	var promptJournalWarn sync.Once
+	recordPrompt := func(event prompttrace.Event) {
+		if err := promptJournal.Record(event); err != nil {
+			promptJournalWarn.Do(func() { log.Warn("prompt delivery journal unavailable", "error", err) })
+		}
+	}
+	messenger := newSessionMessenger(store, runtimeAdapter, log, recordPrompt)
 	lifecycleMessenger := newModeAwareMessenger()
 	notificationHub := notify.NewHub()
 	notificationBarrier := &sync.Mutex{}
@@ -336,7 +352,8 @@ func Run() error {
 	}
 	codexWorker.Proxy = codexProxy
 
-	lcStack := startLifecycle(ctx, cfg.DataDir, store, runtimeAdapter, lifecycleMessenger, notificationWriter, telemetrySink, agents, log)
+	lcStack := startLifecycle(ctx, cfg.DataDir, store, runtimeAdapter, lifecycleMessenger, notificationWriter, telemetrySink, agents, log, lifecycle.WithPromptTrace(recordPrompt))
+	go maintainLocalLogs(ctx, archive, promptJournal.Prune, log)
 
 	// Wire the controller-facing session service over the same store + LCM, the
 	// selected runtime, routed git/scratch workspaces, the per-session agent

@@ -16,6 +16,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/observe/ownership"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/internal/prompttrace"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reqid"
 	"github.com/aoagents/agent-orchestrator/backend/internal/sessionguard"
 )
@@ -210,6 +211,11 @@ func WithDataDir(dir string) Option {
 	return func(m *Manager) { m.dataDir = dir }
 }
 
+// WithPromptTrace enables optional local diagnostics of coordination delivery.
+func WithPromptTrace(record func(prompttrace.Event)) Option {
+	return func(m *Manager) { m.promptTrace = record }
+}
+
 // WithContainerReaper wires the container leg of #2652: MarkTerminated will
 // force-remove the terminated session's ao.session-labeled Docker containers,
 // unless the project opts out via ProjectConfig.ContainerReap.Disabled.
@@ -294,7 +300,8 @@ type Manager struct {
 	orchestratorNotices  orchestratorNotifier
 	// dataDir backs ReconcileSessionOutputType's artifact-dir fallback for
 	// sessions rows created before session_output_type/artifact_dir existed.
-	dataDir string
+	dataDir     string
+	promptTrace func(prompttrace.Event)
 
 	mu        sync.Mutex
 	window    time.Duration
@@ -1167,6 +1174,19 @@ retryProjection:
 	resolutions := needsInputResolutions(rec, next, now)
 	waitingEvents := m.waitingInputEvents(next, prevState, prevAt, now)
 	m.mu.Unlock()
+	if mode == domain.SessionModeTUI && ownerGeneration != "" {
+		event := prompttrace.Event{At: now, Session: string(id), Runtime: ownerGeneration, ProviderTurn: s.ProviderTurnID}
+		switch s.Event {
+		case "user-prompt-submit":
+			if s.ConversationCheckpointOrigin == domain.ConversationCheckpointOriginCoordination {
+				event.Phase, event.Delivery = prompttrace.Accepted, s.CoordinationID
+				m.RecordPromptDelivery(event)
+			}
+		case "stop":
+			event.Phase = prompttrace.StopObserved
+			m.RecordPromptDelivery(event)
+		}
+	}
 	if prevState != domain.ActivityIdle && next.Activity.State == domain.ActivityIdle {
 		m.operationGateMu.RLock()
 		gate := m.operationGate
@@ -1189,6 +1209,14 @@ retryProjection:
 	m.emitNotification(ctx, intent)
 	m.resolveNotifications(ctx, resolutions...)
 	return nil
+}
+
+// RecordPromptDelivery records local diagnostic evidence without affecting
+// delivery when logging or the disk is unavailable.
+func (m *Manager) RecordPromptDelivery(event prompttrace.Event) {
+	if m.promptTrace != nil {
+		m.promptTrace(event)
+	}
 }
 
 // stagePendingAgentSwitchNativeMetadata persists provider-assigned startup

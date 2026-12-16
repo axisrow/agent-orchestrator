@@ -30,6 +30,7 @@ import (
 	artifactsobserver "github.com/aoagents/agent-orchestrator/backend/internal/observe/artifacts"
 	"github.com/aoagents/agent-orchestrator/backend/internal/observe/reaper"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/internal/prompttrace"
 	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
 	chatsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/chat"
 	reviewsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/review"
@@ -72,8 +73,8 @@ type lifecycleStack struct {
 // reaper. The goroutine stops when ctx is cancelled; Stop waits for it to drain.
 // The messenger is the per-daemon agent messenger the LCM uses to nudge agents
 // in response to SCM observations (CI failure, review feedback, merge conflict).
-func startLifecycle(ctx context.Context, dataDir string, store *sqlite.Store, runtime ports.Runtime, messenger ports.AgentMessenger, notifier notificationSink, telemetry ports.EventSink, agents ports.AgentResolver, logger *slog.Logger) *lifecycleStack {
-	lcm := lifecycle.New(store, messenger,
+func startLifecycle(ctx context.Context, dataDir string, store *sqlite.Store, runtime ports.Runtime, messenger ports.AgentMessenger, notifier notificationSink, telemetry ports.EventSink, agents ports.AgentResolver, logger *slog.Logger, extra ...lifecycle.Option) *lifecycleStack {
+	options := []lifecycle.Option{
 		lifecycle.WithNotificationSink(notifier),
 		lifecycle.WithTelemetry(telemetry),
 		lifecycle.WithContainerReaper(dockerreap.New(), store),
@@ -81,7 +82,8 @@ func startLifecycle(ctx context.Context, dataDir string, store *sqlite.Store, ru
 		lifecycle.WithStartupSignalGate(startupSignalGatesInput(agents)),
 		lifecycle.WithUrgentNudgeGate(urgentNudgeWaitingInputSafe(agents)),
 		lifecycle.WithDataDir(dataDir),
-	)
+	}
+	lcm := lifecycle.New(store, messenger, append(options, extra...)...)
 	reaperStart := make(chan struct{})
 	rp := reaper.New(lcm, store, runtime, reaper.Config{Logger: logger, StartAfter: reaperStart})
 	activityPoller := activityobserver.New(store, lcm, runtime, agents, activityobserver.Config{Logger: logger})
@@ -463,6 +465,7 @@ type runtimeMessageSender interface {
 type runtimeMessenger struct {
 	store   *sqlite.Store
 	runtime runtimeMessageSender
+	trace   func(prompttrace.Event)
 }
 
 func (m runtimeMessenger) Send(ctx context.Context, id domain.SessionID, message string) error {
@@ -480,13 +483,22 @@ func (m runtimeMessenger) Send(ctx context.Context, id domain.SessionID, message
 	if handleID == "" {
 		return fmt.Errorf("session %s: %w", id, sessionmanager.ErrIncompleteHandle)
 	}
+	if m.trace != nil {
+		if delivery, ok := domain.CoordinationDeliveryID(message); ok {
+			m.trace(prompttrace.Event{At: time.Now(), Phase: prompttrace.Attempt, Session: string(id), Runtime: rec.Metadata.RuntimeLaunchID, Delivery: delivery})
+		}
+	}
 	return m.runtime.SendMessage(ctx, ports.RuntimeHandle{ID: handleID}, message)
 }
 
 // newSessionMessenger assembles the per-daemon agent messenger. For now, ao
 // send is intentionally minimal: submit the message to the live runtime pane.
-func newSessionMessenger(store *sqlite.Store, runtime runtimeMessageSender, _ *slog.Logger) ports.AgentMessenger {
-	return runtimeMessenger{store: store, runtime: runtime}
+func newSessionMessenger(store *sqlite.Store, runtime runtimeMessageSender, _ *slog.Logger, trace ...func(prompttrace.Event)) ports.AgentMessenger {
+	messenger := runtimeMessenger{store: store, runtime: runtime}
+	if len(trace) > 0 {
+		messenger.trace = trace[0]
+	}
+	return messenger
 }
 
 // modeAwareMessenger lets lifecycle start before the session manager while
