@@ -4712,6 +4712,16 @@ func TestActivity_ExitKeepsNeedsInputNotificationOpen(t *testing.T) {
 	if got := needsInputResolutions(st.sessions["mer-1"], terminated, now); len(got) != 1 {
 		t.Fatalf("resolutions = %+v, want 1 (a terminated session ends the question)", got)
 	}
+	// Termination AFTER the crash: the crash-row keeps prev exited, so the
+	// input-arrived rule cannot match — the termination itself must end the
+	// question, or the row stays lit on a terminated session forever.
+	crashed := st.sessions["mer-1"]
+	crashed.Activity = domain.Activity{State: domain.ActivityExited, LastActivityAt: now.Add(-time.Minute)}
+	afterTerminate := crashed
+	afterTerminate.IsTerminated = true
+	if got := needsInputResolutions(crashed, afterTerminate, now); len(got) != 1 {
+		t.Fatalf("resolutions = %+v, want 1 (terminating a crashed session ends the question)", got)
+	}
 }
 
 // The relaunch recovery closes the question (fork issue #462): the crash left
@@ -4769,6 +4779,35 @@ func TestActivity_RelaunchAfterExitResolvesOpenNeedsInput(t *testing.T) {
 			t.Fatalf("resolutions after live reconcile = %+v, want the needs_input row resolved", sink.resolutions)
 		}
 	})
+}
+
+// Killing a crashed worker ends its question (fork issue #462): the crash-row
+// kept the notification open on the exited session, and MarkTerminated is the
+// write that must now resolve it.
+func TestMarkTerminated_AfterExitResolvesOpenNeedsInput(t *testing.T) {
+	st := newFakeStore()
+	sink := &fakeNotificationSink{}
+	m := New(st, nil, WithNotificationSink(sink))
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	m.clock = func() time.Time { return now }
+	st.sessions["mer-1"] = domain.SessionRecord{
+		ID: "mer-1", ProjectID: "mer",
+		Activity:      domain.Activity{State: domain.ActivityWaitingInput, LastActivityAt: now.Add(-time.Minute)},
+		FirstSignalAt: now.Add(-time.Minute),
+	}
+	if err := m.ApplyActivitySignal(ctx, "mer-1", ports.ActivitySignal{Valid: true, State: domain.ActivityExited}); err != nil {
+		t.Fatal(err)
+	}
+	if len(sink.resolutions) != 0 {
+		t.Fatalf("resolutions after exit = %+v, want none (the question stays open)", sink.resolutions)
+	}
+
+	if err := m.MarkTerminated(ctx, "mer-1"); err != nil {
+		t.Fatal(err)
+	}
+	if len(sink.resolutions) != 1 || sink.resolutions[0].Type != domain.NotificationNeedsInput || sink.resolutions[0].SessionID != "mer-1" {
+		t.Fatalf("resolutions after termination = %+v, want the needs_input row resolved", sink.resolutions)
+	}
 }
 
 // An in-family escalation is still the same pause: nothing was answered, so

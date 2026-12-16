@@ -505,15 +505,19 @@ func (m *Manager) mutate(ctx context.Context, id domain.SessionID, fn func(domai
 // send-means-resume is that recovery path — so the notification stays open.
 // The relaunch itself is what closes it: from exited the input-arrived
 // transition never runs (prev is exited, not waiting), so an exited → live
-// write resolves the row the crash left open.
+// write resolves the row the crash left open — and so does the termination
+// that ends the session for good: nothing is left to answer into.
 func needsInputResolutions(prev, next domain.SessionRecord, now time.Time) []ports.NotificationResolution {
-	if prev.Activity.State == domain.ActivityExited && !next.IsTerminated &&
-		next.Activity.State != domain.ActivityExited && !next.Activity.State.NeedsInput() {
-		return []ports.NotificationResolution{{
-			Type:       domain.NotificationNeedsInput,
-			SessionID:  next.ID,
-			ResolvedAt: now,
-		}}
+	if prev.Activity.State == domain.ActivityExited {
+		if next.IsTerminated ||
+			(next.Activity.State != domain.ActivityExited && !next.Activity.State.NeedsInput()) {
+			return []ports.NotificationResolution{{
+				Type:       domain.NotificationNeedsInput,
+				SessionID:  next.ID,
+				ResolvedAt: now,
+			}}
+		}
+		return nil
 	}
 	if !prev.Activity.State.NeedsInput() {
 		return nil
