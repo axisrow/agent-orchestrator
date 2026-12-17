@@ -129,7 +129,7 @@ type conversation struct {
 	requireAdvertised bool
 	// restoredFrom maps each option markSettingsApplied moved to the value the
 	// snapshot had, until the provider accepts a value or reports its catalog.
-	restoredFrom map[string]string
+	restoredFrom      map[string]string
 	permissionMode    ports.PermissionMode
 	permissionFor     PermissionPolicy
 	initialPermission ports.PermissionMode
