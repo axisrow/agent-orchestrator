@@ -1122,6 +1122,33 @@ func (m *Manager) sendOnce(ctx context.Context, id domain.SessionID, prURL, key,
 		}
 		return sendOnceAccounted, nil
 	}
+	// Review feedback rechecks the session's live AutoInjectReview just before
+	// sending: the stored comment and review flags were captured at observation
+	// time, so a toggle flipped since then must win at delivery. CI and
+	// merge-conflict nudges stay outside this gate; they are not review
+	// feedback.
+	if strings.HasPrefix(key, "review:") || strings.HasPrefix(key, "review-comments:") {
+		rec, found, err := m.store.GetSession(ctx, id)
+		if err != nil {
+			return sendOnceSuppressed, err
+		}
+		if !found {
+			return sendOnceSuppressed, nil
+		}
+		if !rec.AutoInjectReview {
+			// Settle the key as seen so re-enabling AutoInjectReview later does
+			// not retro-inject suppressed feedback in bulk.
+			m.react.mu.Lock()
+			defer m.react.mu.Unlock()
+			m.react.seen[key] = sig
+			if prURL != "" {
+				if err := m.persistPRSignaturesLocked(ctx, prURL); err != nil {
+					return sendOnceAccounted, err
+				}
+			}
+			return sendOnceAccounted, nil
+		}
+	}
 	// The guard re-reads the session immediately before pasting: the caller's
 	// NeedsInput() entry check ran before this function's dedup/persist I/O, so
 	// a permission hook could have stored blocked (or the session could have
