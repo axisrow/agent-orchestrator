@@ -31,7 +31,8 @@ func TestSettleOpenItemsReadsACopyWhileUpdatesStillArrive(t *testing.T) {
 	drained := make(chan struct{})
 	go func() {
 		defer close(drained)
-		for range c.events {
+		for event := range c.events {
+			_ = event
 		}
 	}()
 
