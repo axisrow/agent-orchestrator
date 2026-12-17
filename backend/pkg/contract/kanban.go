@@ -105,10 +105,14 @@ func derivePRKanbanColumn(session KanbanSessionFacts, pr KanbanPRFacts) KanbanCo
 		return KanbanReady
 	case pr.Draft:
 		return KanbanValidating
-	case externallyApproved(pr):
+	case externallyApproved(pr) && !mergeBlockedByPR(pr):
 		return KanbanReady
 	case aoOwnsNextStep(session, pr):
 		return KanbanValidating
+	// Approved, but conflicts or failing CI keep it from merging and no AO
+	// loop is fixing that, so the next turn is a person's.
+	case externallyApproved(pr):
+		return KanbanNeedsReview
 	// Auto review owns this head until its own pass approves it. A head AO has
 	// not reviewed yet, a pass that failed or was cancelled, and a pass that
 	// asked for changes are all "not approved yet" -- auto review's job is to
@@ -145,6 +149,12 @@ func approvedByAO(pr KanbanPRFacts) bool {
 // honors dismissed reviews) and a surviving approval AO did not author.
 func externallyApproved(pr KanbanPRFacts) bool {
 	return pr.Review == ReviewApproved && pr.ExternalReview.Approved
+}
+
+// mergeBlockedByPR reports facts on the PR itself that stop it merging and
+// that someone has to fix: merge conflicts or failing CI.
+func mergeBlockedByPR(pr KanbanPRFacts) bool {
+	return pr.Mergeability == MergeConflicting || pr.CI == CIFailing
 }
 
 // aoOwnsNextStep reports whether AO itself is turning the PR's review-feedback

@@ -105,6 +105,37 @@ func TestDeriveKanbanColumnSinglePR(t *testing.T) {
 			want: contract.KanbanReady,
 		},
 		{
+			name: "human approval with merge conflicts is not ready",
+			pr: contract.KanbanPRFacts{
+				URL:            "pr/1",
+				Review:         contract.ReviewApproved,
+				Mergeability:   contract.MergeConflicting,
+				ExternalReview: contract.KanbanExternalReviewFacts{Approved: true},
+			},
+			want: contract.KanbanNeedsReview,
+		},
+		{
+			name: "human approval with failing ci is not ready",
+			pr: contract.KanbanPRFacts{
+				URL:            "pr/1",
+				Review:         contract.ReviewApproved,
+				CI:             contract.CIFailing,
+				ExternalReview: contract.KanbanExternalReviewFacts{Approved: true},
+			},
+			want: contract.KanbanNeedsReview,
+		},
+		{
+			name:    "human approval with failing ci ao is fixing is validating",
+			session: contract.KanbanSessionFacts{AutoInjectCI: true},
+			pr: contract.KanbanPRFacts{
+				URL:            "pr/1",
+				Review:         contract.ReviewApproved,
+				CI:             contract.CIFailing,
+				ExternalReview: contract.KanbanExternalReviewFacts{Approved: true},
+			},
+			want: contract.KanbanValidating,
+		},
+		{
 			name: "ao's own approval alone is not ready",
 			pr: contract.KanbanPRFacts{
 				URL:          "pr/1",
@@ -710,7 +741,9 @@ func TestDeriveKanbanPresentationSinglePR(t *testing.T) {
 			want:       contract.DisplayApproved,
 		},
 		{
-			name: "an approved pr blocked by checks says ci failing",
+			// Failing CI keeps an approved PR out of Ready (#7503): the phrase
+			// stays the worker's, but the column is a person's now.
+			name: "an approved pr blocked by checks waits in review as ci failing",
 			pr: contract.KanbanPRFacts{
 				URL:            "pr/1",
 				Review:         contract.ReviewApproved,
@@ -718,7 +751,7 @@ func TestDeriveKanbanPresentationSinglePR(t *testing.T) {
 				CI:             contract.CIFailing,
 				ExternalReview: contract.KanbanExternalReviewFacts{Approved: true},
 			},
-			wantColumn: contract.KanbanReady,
+			wantColumn: contract.KanbanNeedsReview,
 			want:       contract.DisplayCIFailing,
 		},
 		{
