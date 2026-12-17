@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
@@ -480,6 +481,24 @@ func (m *Manager) resumeChatController(
 	historyPolicy domain.SessionInterfaceTransitionHistoryPolicy,
 	awakeTargets ...domain.AwakeAgentTarget,
 ) (RestoreResult, error) {
+	return m.resumeChatControllerWithWorkspace(
+		ctx, operation, rec, project, ws, requireNativeHistory, reconnectOnly, false, controllerGeneration, historyPolicy, awakeTargets...,
+	)
+}
+
+func (m *Manager) resumeChatControllerWithWorkspace(
+	ctx context.Context,
+	operation string,
+	rec domain.SessionRecord,
+	project domain.ProjectRecord,
+	ws ports.WorkspaceInfo,
+	requireNativeHistory bool,
+	reconnectOnly bool,
+	prepareRestoredWorkspace bool,
+	controllerGeneration string,
+	historyPolicy domain.SessionInterfaceTransitionHistoryPolicy,
+	awakeTargets ...domain.AwakeAgentTarget,
+) (RestoreResult, error) {
 	if m.chat == nil {
 		return RestoreResult{}, fmt.Errorf("%s %s: %w: chat mode is not available in this build",
 			operation, rec.ID, ports.ErrChatUnsupported)
@@ -521,6 +540,24 @@ func (m *Manager) resumeChatController(
 	}
 	if err != nil {
 		return RestoreResult{}, relaunchFailed("provider ownership", fmt.Errorf("%s %s: recover provider ownership: %w", operation, rec.ID, err))
+	}
+	// The resume may have recreated a missing workspace: it is new to the
+	// provider, so install its hooks and pre-launch config before the ACP
+	// controller starts, and clear the owed marker only once that succeeded.
+	if agent, ok := m.agents.Agent(rec.Harness); ok && !reconnectOnly && prepareRestoredWorkspace {
+		systemPromptFile := ""
+		if m.dataDir != "" && strings.TrimSpace(systemPrompt) != "" {
+			var promptErr error
+			systemPromptFile, promptErr = m.prepareSystemPromptFile(rec.ID, rec.Harness, systemPrompt)
+			if promptErr != nil {
+				m.cleanupSystemPromptDir(rec.ID)
+				return RestoreResult{}, relaunchFailed("system prompt file", fmt.Errorf("%s %s: system prompt file: %w", operation, rec.ID, promptErr))
+			}
+		}
+		if err := m.prepareWorkspace(ctx, agent, rec.ID, ws.Path, systemPrompt, systemPromptFile, agentConfig, env); err != nil {
+			return RestoreResult{}, relaunchFailed("workspace preparation", fmt.Errorf("%s %s: %w", operation, rec.ID, err))
+		}
+		m.clearWorkspacePrepOwed(rec.ID)
 	}
 	freshIfMissing := !requireNativeHistory && !reconnectOnly && providerHandoff == nil && m.providerNeverPersisted(ctx, rec)
 	var awakeTarget *domain.AwakeAgentTarget
