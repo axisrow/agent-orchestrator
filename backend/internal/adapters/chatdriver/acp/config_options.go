@@ -142,9 +142,23 @@ func (c *conversation) replaceConfigOptions(options []acpsdk.SessionConfigOption
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.configOptions = normalized
+	c.restoredFrom = nil // the provider has stated every current value
 	if len(normalized) > 0 {
 		c.capabilities[ports.ChatCapabilityConfigOptions] = true
 	}
+}
+
+// configOptionCurrent is the selected value the live catalog claims for a
+// select option, or "" when the provider does not advertise it.
+func (c *conversation) configOptionCurrent(id string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i := range c.configOptions {
+		if c.configOptions[i].ID == id && c.configOptions[i].Type == ports.ChatConfigOptionSelect {
+			return c.configOptions[i].Current.Select
+		}
+	}
+	return ""
 }
 
 // applyAcceptedConfigOption records a value the agent accepted but did not echo
@@ -154,6 +168,7 @@ func (c *conversation) replaceConfigOptions(options []acpsdk.SessionConfigOption
 func (c *conversation) applyAcceptedConfigOption(id string, value ports.ChatConfigOptionValue) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	delete(c.restoredFrom, id)
 	for i := range c.configOptions {
 		if c.configOptions[i].ID != id {
 			continue
