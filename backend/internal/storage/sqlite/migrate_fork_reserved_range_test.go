@@ -72,6 +72,7 @@ var forkLocalMigrations = []string{
 	"conversation_turns_session_completed_index",
 	"review_run_publish_attempts",
 	"session_provision_attempts",
+	"pr_summary_cdc",
 	// "app_settings_scm_proxy_url" first shipped as 9014 in open PR #116; PR
 	// #113 claimed the same number in flight, so the file renumbered to 9015
 	// before merge (neither number reached an install).
