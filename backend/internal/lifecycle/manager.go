@@ -1053,6 +1053,18 @@ retryProjection:
 		checkpointChanged || subagentFacts != storedSubagentFacts
 	nativeEvents := m.nativeIdentityEvents(rec, s, now)
 	toolFlightBeforeProjection := cloneToolFlight(m.flights[id])
+	// Hooks post from their own processes and are stamped when they fire, so one
+	// can reach AO after a later one: a delivered prompt's user-prompt-submit
+	// landing after the Stop that ended its turn left the session active for
+	// good. Once a signal has made the session idle, one that fired before that
+	// idle keeps its metadata but cannot change the state: it is projected
+	// metadata-only below. The spawn's seeded idle is not a signal, so an early
+	// first hook still lands, and an exited session stays resumable.
+	if s.Valid && s.State != domain.ActivityExited && !s.Timestamp.IsZero() &&
+		rec.Activity.State == domain.ActivityIdle && !rec.FirstSignalAt.IsZero() &&
+		s.Timestamp.Before(rec.Activity.LastActivityAt) {
+		s.Valid = false
+	}
 	if s.Valid {
 		s = m.applyToolPrecedenceLocked(id, rec.Activity.State, s)
 	}
@@ -1125,7 +1137,11 @@ retryProjection:
 	// A scoped, newer completion is fresh idle proof even when the durable
 	// state stayed idle; otherwise terminal input permanently outlives it.
 	// Keep ordinary same-state notifications and unowned callbacks deduplicated.
-	completedIdleTurn := s.State == domain.ActivityIdle && s.Event == "post-agent" &&
+	// A Claude Stop is the same proof: recording a later turn end on an already
+	// idle row is what lets the ordering fence above reject that turn's
+	// late-arriving prompt.
+	turnEnd := s.Event == "post-agent" || s.Event == "stop" || s.Event == "stop-failure"
+	completedIdleTurn := s.State == domain.ActivityIdle && turnEnd &&
 		s.LaunchID != "" && s.LaunchID == rec.Metadata.RuntimeLaunchID &&
 		s.AgentSessionID != "" && s.AgentSessionID == rec.Metadata.AgentSessionID &&
 		act.LastActivityAt.After(rec.Activity.LastActivityAt)
