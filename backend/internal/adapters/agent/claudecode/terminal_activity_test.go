@@ -97,6 +97,48 @@ func TestDetectTerminalActivityWaitsForResendAfterLimitTurn(t *testing.T) {
 	}
 }
 
+// An older resend banner scrolled up by later activity must not read as a
+// current pause (#475): only the window directly above the current composer
+// is the provider's current frame. A running turn is not authoritative at
+// all; a later finished turn screen-proves idle.
+func TestDetectTerminalActivityResendFrameMustBeCurrent(t *testing.T) {
+	plugin := &Plugin{}
+	rule := strings.Repeat("─", 48)
+	banner := "⏺ API Error: Request rejected (429) · Resend your message to try again"
+	tests := []struct {
+		name   string
+		output string
+		want   domain.ActivityState
+		wantOK bool
+	}{
+		{
+			// The user resent; the retried turn is running. The echoed prompt
+			// and its response sit between the old banner and the spinner.
+			name: "old banner above a running turn",
+			output: banner + "\n❯ retry the merge now\n⏺ Checking the mergeability again.\n" +
+				"✻ Resending… (esc to interrupt · 2s)\n" + rule + "\n❯\n" + rule,
+			want:   "",
+			wantOK: false,
+		},
+		{
+			// The resend succeeded and a later turn finished normally.
+			name: "old banner above a later idle turn",
+			output: banner + "\n❯ retry the merge now\n⏺ Done — merged the stack.\n✻ Worked for 8s\n" + rule + "\n❯\n" + rule +
+				"\n\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n",
+			want:   domain.ActivityIdle,
+			wantOK: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			state, ok := plugin.DetectTerminalActivity(tt.output)
+			if ok != tt.wantOK || state != tt.want {
+				t.Fatalf("DetectTerminalActivity = (%q, %v), want (%q, %v)", state, ok, tt.want, tt.wantOK)
+			}
+		})
+	}
+}
+
 func TestDetectTerminalActivityFailsClosedOffIdle(t *testing.T) {
 	plugin := &Plugin{}
 	rule := strings.Repeat("─", 48)

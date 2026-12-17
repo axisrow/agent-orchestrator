@@ -27,8 +27,8 @@ func TestDeriveActivityState(t *testing.T) {
 		// resend (#475): waiting_input, so the needs-input family rings. Any
 		// other error class ends the turn like a Stop — idle at the prompt.
 		{"stop-failure rate_limit -> waiting_input", "stop-failure", `{"error":"rate_limit","error_details":"429"}`, domain.ActivityWaitingInput, true},
-		{"stop-failure usage_limit -> waiting_input", "stop-failure", `{"error":"usage_limit","error_details":"usage limit reached · resets 8pm"}`, domain.ActivityWaitingInput, true},
-		{"stop-failure limit folded into details -> waiting_input", "stop-failure", `{"error":"rate_limit","error_details":"429 usage limit","last_assistant_message":"API Error: usage limit reached"}`, domain.ActivityWaitingInput, true},
+		{"stop-failure usage_limit -> waiting_input", "stop-failure", `{"error":"usage_limit","error_details":"429"}`, domain.ActivityWaitingInput, true},
+		{"stop-failure limit folded into details -> waiting_input", "stop-failure", `{"error":"api_error","error_details":"429 usage limit","last_assistant_message":"API Error: usage limit reached"}`, domain.ActivityWaitingInput, true},
 		{"stop-failure other error -> idle", "stop-failure", `{"error":"invalid_model","error_details":"model not found"}`, domain.ActivityIdle, true},
 		{"stop-failure absent error -> idle", "stop-failure", `{}`, domain.ActivityIdle, true},
 		{"notification idle_prompt -> idle", "notification", `{"notification_type":"idle_prompt"}`, domain.ActivityIdle, true},
