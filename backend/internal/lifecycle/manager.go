@@ -1591,6 +1591,18 @@ func (m *Manager) applyToolPrecedenceLocked(id domain.SessionID, cur domain.Acti
 		}
 		return s
 
+	case cur == domain.ActivityWaitingInput && s.Event == "notification" && s.State == domain.ActivityIdle:
+		// An idle reminder (idle_prompt) carries no resolution fact: an agent
+		// at a waiting_input pause is already at its prompt. Letting it demote
+		// the pause would resolve the needs-input notification without the
+		// user answering — a rate-limit resend wait, pinged once, went quiet
+		// on Claude's next idle reminder and read idle again (#475). Only a
+		// prompt, a tool event, a turn boundary, or the user lifts the pause.
+		// agent_completed (the background-session turn end) rides the same
+		// suppression until then: the wire carries no notification sub-type,
+		// and a session that asked for input has no completed turn to report.
+		return suppressed
+
 	default:
 		if isTurnBoundaryEvent(s.Event) {
 			delete(m.flights, id)

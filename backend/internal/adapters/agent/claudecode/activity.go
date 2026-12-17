@@ -2,6 +2,7 @@ package claudecode
 
 import (
 	"encoding/json"
+	"strings"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
@@ -44,9 +45,16 @@ func DeriveActivityState(event string, payload []byte) (domain.ActivityState, bo
 		// observer reads it from the transcript (turn_interrupts.go).
 		return domain.ActivityIdle, true
 	case "stop-failure":
-		// StopFailure fires instead of Stop when an API error ended the turn
-		// (rate or usage limit, unknown model, expired login, server error).
-		// The agent is back at its prompt, so the turn ended like a Stop.
+		// StopFailure fires instead of Stop when an API error ended the turn.
+		// A rate or usage limit parks the agent at its prompt waiting for the
+		// user to resend once the limit clears (#475): waiting_input — the
+		// needs-input family, so the human-feedback bell rings — not a
+		// finished turn. Any other error class (unknown model, expired login,
+		// server error) keeps Stop semantics: the agent is back at its
+		// prompt, idle.
+		if stopFailureWaitsForResend(payload) {
+			return domain.ActivityWaitingInput, true
+		}
 		return domain.ActivityIdle, true
 	case "notification":
 		return notificationState(payload)
@@ -55,6 +63,26 @@ func DeriveActivityState(event string, payload []byte) (domain.ActivityState, bo
 	default:
 		return "", false
 	}
+}
+
+// stopFailureWaitsForResend reports whether a StopFailure payload names a
+// rate or usage limit. Those errors end the turn with Claude asking the user
+// to resend the message — a pause on the user, not a finished turn. The
+// payload's error field names the class (rate_limit, usage_limit);
+// error_details carries the same words when a CLI folds the limit into a
+// generic error class.
+func stopFailureWaitsForResend(payload []byte) bool {
+	var p struct {
+		Error        string `json:"error"`
+		ErrorDetails string `json:"error_details"`
+	}
+	_ = json.Unmarshal(payload, &p)
+	switch strings.ToLower(strings.TrimSpace(p.Error)) {
+	case "rate_limit", "usage_limit":
+		return true
+	}
+	low := strings.ToLower(p.ErrorDetails)
+	return strings.Contains(low, "usage limit") || strings.Contains(low, "rate limit")
 }
 
 // notificationState splits the notification types that mean "the agent is

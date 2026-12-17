@@ -642,11 +642,12 @@ func TestHooks_StopReportsIdle(t *testing.T) {
 	}
 }
 
-// Claude fires StopFailure instead of Stop when an API error (usage limit,
-// unknown model, expired login) ends the turn. It must report idle, tagged so
-// lifecycle treats it as a turn boundary, and must not certify the error text
-// as the turn's assistant answer.
-func TestHooks_ClaudeStopFailureReportsIdle(t *testing.T) {
+// Claude fires StopFailure instead of Stop when an API error (rate or usage
+// limit, unknown model, expired login) ends the turn. A limit parks the agent
+// at its prompt waiting for the user to resend (#475): waiting_input, so the
+// needs-input family rings — tagged so lifecycle treats it as a turn boundary,
+// and never certifying the error text as the turn's assistant answer.
+func TestHooks_ClaudeStopFailureLimitWaitsForUser(t *testing.T) {
 	t.Setenv("AO_SESSION_ID", "ao-7")
 	cfg := setConfigEnv(t)
 	srv, capture := activityServer(t, http.StatusOK, `{"ok":true}`)
@@ -664,11 +665,36 @@ func TestHooks_ClaudeStopFailureReportsIdle(t *testing.T) {
 	if err := json.Unmarshal([]byte(capture.body), &req); err != nil {
 		t.Fatal(err)
 	}
-	if req.State != "idle" || req.Event != "stop-failure" || req.AgentSessionID != "native-1" {
-		t.Fatalf("request = %#v, want idle stop-failure for native-1", req)
+	if req.State != "waiting_input" || req.Event != "stop-failure" || req.AgentSessionID != "native-1" {
+		t.Fatalf("request = %#v, want waiting_input stop-failure for native-1", req)
 	}
 	if req.LatestAssistantUpdate != "" || req.LatestUserPrompt != "" {
 		t.Fatalf("stop-failure reported conversation facts: %#v", req)
+	}
+}
+
+// A StopFailure from a non-limit API error (an unknown model here) ends the
+// turn like a Stop: idle at the prompt, no needs-input ping.
+func TestHooks_ClaudeStopFailureOtherErrorReportsIdle(t *testing.T) {
+	t.Setenv("AO_SESSION_ID", "ao-7")
+	cfg := setConfigEnv(t)
+	srv, capture := activityServer(t, http.StatusOK, `{"ok":true}`)
+	writeRunFileFor(t, cfg, srv)
+
+	payload := `{"session_id":"native-2","hook_event_name":"StopFailure","error":"invalid_model","error_details":"model not found"}`
+	_, _, err := executeCLI(t, Deps{
+		In:           strings.NewReader(payload),
+		ProcessAlive: func(int) bool { return true },
+	}, "hooks", "claude-code", "stop-failure")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	var req setActivityAPIRequest
+	if err := json.Unmarshal([]byte(capture.body), &req); err != nil {
+		t.Fatal(err)
+	}
+	if req.State != "idle" || req.Event != "stop-failure" || req.AgentSessionID != "native-2" {
+		t.Fatalf("request = %#v, want idle stop-failure for native-2", req)
 	}
 }
 

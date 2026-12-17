@@ -22,8 +22,15 @@ func TestDeriveActivityState(t *testing.T) {
 		{"post-tool-use-failure -> active", "post-tool-use-failure", `{"tool_name":"Bash","tool_use_id":"toolu_1"}`, domain.ActivityActive, true},
 		{"permission-request -> blocked", "permission-request", `{"tool_name":"Bash"}`, domain.ActivityBlocked, true},
 		{"stop -> idle", "stop", `{}`, domain.ActivityIdle, true},
-		// StopFailure replaces Stop when an API error ends the turn.
-		{"stop-failure -> idle", "stop-failure", `{"error":"rate_limit","error_details":"429"}`, domain.ActivityIdle, true},
+		// StopFailure replaces Stop when an API error ends the turn. A rate or
+		// usage limit parks the agent at its prompt waiting for the user to
+		// resend (#475): waiting_input, so the needs-input family rings. Any
+		// other error class ends the turn like a Stop — idle at the prompt.
+		{"stop-failure rate_limit -> waiting_input", "stop-failure", `{"error":"rate_limit","error_details":"429"}`, domain.ActivityWaitingInput, true},
+		{"stop-failure usage_limit -> waiting_input", "stop-failure", `{"error":"usage_limit","error_details":"429"}`, domain.ActivityWaitingInput, true},
+		{"stop-failure limit folded into details -> waiting_input", "stop-failure", `{"error":"api_error","error_details":"429 usage limit","last_assistant_message":"API Error: usage limit reached"}`, domain.ActivityWaitingInput, true},
+		{"stop-failure other error -> idle", "stop-failure", `{"error":"invalid_model","error_details":"model not found"}`, domain.ActivityIdle, true},
+		{"stop-failure absent error -> idle", "stop-failure", `{}`, domain.ActivityIdle, true},
 		{"notification idle_prompt -> idle", "notification", `{"notification_type":"idle_prompt"}`, domain.ActivityIdle, true},
 		{"notification permission_prompt -> blocked", "notification", `{"notification_type":"permission_prompt"}`, domain.ActivityBlocked, true},
 		{"notification agent_needs_input -> waiting_input", "notification", `{"notification_type":"agent_needs_input"}`, domain.ActivityWaitingInput, true},

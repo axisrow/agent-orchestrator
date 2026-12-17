@@ -4675,6 +4675,54 @@ func TestActivity_LeavingNeedsInputResolvesNotification(t *testing.T) {
 	}
 }
 
+// Claude's idle reminder must not close a rate-limit resend wait (#475): the
+// StopFailure hook parks the session waiting_input and pings the user once;
+// a following Notification(idle_prompt) restates that same pause, so it
+// suppresses, and the notification stays open until the user's prompt
+// actually resumes the agent.
+func TestActivity_LimitStopFailureSurvivesIdleReminderUntilPrompt(t *testing.T) {
+	st := newFakeStore()
+	sink := &fakeNotificationSink{}
+	m := New(st, nil, WithNotificationSink(sink))
+	now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	m.clock = func() time.Time { return now }
+	st.sessions["mer-1"] = domain.SessionRecord{
+		ID: "mer-1", ProjectID: "mer", DisplayName: "checkout-flow",
+		Activity:      domain.Activity{State: domain.ActivityActive, LastActivityAt: now.Add(-time.Minute)},
+		FirstSignalAt: now.Add(-time.Minute),
+	}
+
+	// The turn dies on a 429: waiting_input, and the bell rings once.
+	if err := m.ApplyActivitySignal(ctx, "mer-1", ports.ActivitySignal{Valid: true, State: domain.ActivityWaitingInput, Event: "stop-failure"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(sink.intents) != 1 || sink.intents[0].Type != domain.NotificationNeedsInput {
+		t.Fatalf("intents = %+v, want one needs-input", sink.intents)
+	}
+
+	// Claude's idle reminder restates the pause; it must not lift it.
+	if err := m.ApplyActivitySignal(ctx, "mer-1", ports.ActivitySignal{Valid: true, State: domain.ActivityIdle, Event: "notification"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := st.sessions["mer-1"].Activity.State; got != domain.ActivityWaitingInput {
+		t.Fatalf("state after the idle reminder = %q, want waiting_input", got)
+	}
+	if len(sink.resolutions) != 0 {
+		t.Fatalf("resolutions = %+v, want none (the resend is still pending)", sink.resolutions)
+	}
+
+	// The user resends: the prompt resumes the agent and closes the question.
+	if err := m.ApplyActivitySignal(ctx, "mer-1", ports.ActivitySignal{Valid: true, State: domain.ActivityActive, Event: "user-prompt-submit"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := st.sessions["mer-1"].Activity.State; got != domain.ActivityActive {
+		t.Fatalf("state after the prompt = %q, want active", got)
+	}
+	if len(sink.resolutions) != 1 || sink.resolutions[0].Type != domain.NotificationNeedsInput || sink.resolutions[0].SessionID != "mer-1" {
+		t.Fatalf("resolutions = %+v, want one needs-input resolution", sink.resolutions)
+	}
+}
+
 // An agent crash leaves the question open (fork issue #462): the agent cannot
 // hear the answer until it relaunches, and relaunching is exactly the recovery
 // path — so the needs-input row survives the exit. Only a terminated session
