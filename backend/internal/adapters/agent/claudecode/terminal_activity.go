@@ -20,8 +20,19 @@ import (
 // stay authoritative while they flow, and the composer draft state must never
 // promote or demote sticky states on its own.
 func (p *Plugin) DetectTerminalActivity(output string) (domain.ActivityState, bool) {
-	if strings.Contains(strings.ToLower(output), "login expired") &&
-		strings.Contains(strings.ToLower(output), "run /login") {
+	plain := strings.ToLower(output)
+	if strings.Contains(plain, "login expired") &&
+		strings.Contains(plain, "run /login") {
+		return domain.ActivityWaitingInput, true
+	}
+	// A turn that died on a rate or usage limit shows Claude's API-error banner
+	// asking the user to resend (#475): the agent waits for the user, like the
+	// expired-login prompt above. Checked before the composer proof, which the
+	// empty composer under the banner would otherwise pass.
+	// ponytail: the banner words also linger in a captured transcript tail
+	// after the user resends; hooks stay authoritative, this backstop only
+	// screens stale-active or delivery probes.
+	if strings.Contains(plain, "api error") && strings.Contains(plain, "resend your message") {
 		return domain.ActivityWaitingInput, true
 	}
 	if p.InspectTerminalSurface(output).Work == ports.TerminalSurfaceWorkIdle {

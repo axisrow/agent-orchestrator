@@ -54,6 +54,49 @@ func TestDetectTerminalActivityWaitsForLoginAfterAbortedTurn(t *testing.T) {
 	}
 }
 
+// claudeResendFrameScreen reproduces the live pane of a Claude Code session
+// whose turn died on an exhausted 429 retry loop (#475): the API-error banner
+// asks the user to resend, and the composer below it is empty, so the plain
+// composer proof alone would read idle.
+func claudeResendFrameScreen(draft string) string {
+	rule := strings.Repeat("─", 48)
+	return "⏺ API Error: Request rejected (429) · Resend your message to try again\n" +
+		"\n" +
+		"✻ Worked for 12s\n" +
+		"\n" +
+		rule + "\n" +
+		draft +
+		rule + "\n" +
+		"\n" +
+		"  ⏵⏵ bypass permissions on (shift+tab to cycle) · PR #4090\n" +
+		"  ⧉  scm-observer"
+}
+
+func TestDetectTerminalActivityWaitsForResendAfterLimitTurn(t *testing.T) {
+	plugin := &Plugin{}
+	tests := []struct {
+		name   string
+		output string
+	}{
+		{
+			name:   "429 resend frame with empty composer",
+			output: claudeResendFrameScreen("❯\n"),
+		},
+		{
+			name:   "resend frame with staged draft",
+			output: claudeResendFrameScreen("❯ continue the review\n"),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			state, ok := plugin.DetectTerminalActivity(tt.output)
+			if !ok || state != domain.ActivityWaitingInput {
+				t.Fatalf("DetectTerminalActivity = (%q, %v), want (waiting_input, true)", state, ok)
+			}
+		})
+	}
+}
+
 func TestDetectTerminalActivityFailsClosedOffIdle(t *testing.T) {
 	plugin := &Plugin{}
 	rule := strings.Repeat("─", 48)
