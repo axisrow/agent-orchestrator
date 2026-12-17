@@ -258,7 +258,8 @@ func setupRoute(req *http.Request) bool {
 		return false
 	}
 	switch chi.RouteContext(req.Context()).RoutePattern() {
-	case "/api/v1/sessions", "/api/v1/orchestrators", "/api/v1/sessions/{sessionId}/restore":
+	case "/api/v1/sessions", "/api/v1/orchestrators", "/api/v1/sessions/{sessionId}/restore",
+		"/api/v1/sessions/{sessionId}/resume-agent":
 		return true
 	}
 	return false
@@ -311,6 +312,9 @@ func (a *API) Register(root chi.Router) {
 						budget := timeout
 						if attachmentUploadRoute(req) {
 							budget = max(timeout, 10*time.Minute)
+						}
+						if chi.RouteContext(req.Context()).RoutePattern() == "/api/v1/sessions/{sessionId}/resume-agent" {
+							budget = max(budget, 3*ports.ChatStartLimit+time.Minute)
 						}
 						serveWithSetupBudget(next, w, req, budget)
 						return

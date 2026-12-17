@@ -26,9 +26,13 @@ type timeoutProbeSessionService struct {
 	uploadBudget  chan time.Duration
 	sendBudget    chan time.Duration
 	previewBudget chan time.Duration
+	resumeBudget  chan time.Duration
 	spawnSetup    time.Duration
 	spawnRuns     time.Duration
 	spawnLive     chan bool
+	// resumeSetup extends the request budget like a resume that recreates a
+	// missing workspace and runs the project's Setup; negative means none.
+	resumeSetup time.Duration
 }
 
 // Spawn extends the request's budget by spawnSetup (none when negative), runs
@@ -103,6 +107,17 @@ func remainingRequestBudget(ctx context.Context) time.Duration {
 	return time.Until(deadline)
 }
 
+// ResumeAgent reports the deadline the resume route handed the operation. A
+// setup-budget request carries no ctx deadline until extended (the guard is
+// wall-clock), so the probe extends it by resumeSetup and reads the resulting
+// deadline: base plus that much Setup.
+func (s *timeoutProbeSessionService) ResumeAgent(ctx context.Context, id domain.SessionID) (sessionsvc.ResumeAgentOutcome, error) {
+	ctx, cancel := ports.ExtendSpawnRequestBudget(ctx, s.resumeSetup)
+	defer cancel()
+	s.resumeBudget <- remainingRequestBudget(ctx)
+	return sessionsvc.ResumeAgentOutcome{Session: domain.Session{ID: id}}, nil
+}
+
 func TestSwitchAgentRouteUsesOrdinaryTimeoutAndReturnsAccepted(t *testing.T) {
 	const configuredTimeout = 250 * time.Millisecond
 	svc := &timeoutProbeSessionService{
@@ -166,6 +181,55 @@ func TestAttachmentUploadRouteUsesExtendedTimeout(t *testing.T) {
 	budget := <-svc.uploadBudget
 	if budget < 9*time.Minute || budget > 10*time.Minute {
 		t.Fatalf("attachment upload budget = %s, want about 10 minutes", budget)
+	}
+}
+
+// Resuming a chat replays the conversation's history under the start budget,
+// so the route's budget covers the worst start instead of the REST timeout.
+func TestResumeAgentRouteUsesExtendedTimeout(t *testing.T) {
+	svc := &timeoutProbeSessionService{
+		resumeBudget: make(chan time.Duration, 1),
+		resumeSetup:  0,
+	}
+	router := NewRouterWithControl(
+		config.Config{RequestTimeout: 250 * time.Millisecond},
+		discardLogger(),
+		nil,
+		APIDeps{Sessions: svc},
+		ControlDeps{},
+	)
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/v1/sessions/ao-1/resume-agent", nil))
+	if response.Code != http.StatusOK {
+		t.Fatalf("POST resume-agent status = %d, want 200; body=%s", response.Code, response.Body.String())
+	}
+	want := 3*ports.ChatStartLimit + time.Minute
+	budget := <-svc.resumeBudget
+	if budget < want-5*time.Second || budget > want {
+		t.Fatalf("resume-agent budget = %s, want about %s", budget, want)
+	}
+}
+
+func TestResumeAgentRouteExtendsBudgetForSetup(t *testing.T) {
+	svc := &timeoutProbeSessionService{
+		resumeBudget: make(chan time.Duration, 1),
+		resumeSetup:  20 * time.Minute,
+	}
+	router := NewRouterWithControl(
+		config.Config{RequestTimeout: 250 * time.Millisecond},
+		discardLogger(),
+		nil,
+		APIDeps{Sessions: svc},
+		ControlDeps{},
+	)
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/v1/sessions/ao-1/resume-agent", nil))
+	if response.Code != http.StatusOK {
+		t.Fatalf("POST resume-agent status = %d, want 200; body=%s", response.Code, response.Body.String())
+	}
+	want := 3*ports.ChatStartLimit + time.Minute + 20*time.Minute
+	if budget := <-svc.resumeBudget; budget < want-5*time.Second || budget > want {
+		t.Fatalf("resume-agent budget with 20 minutes of Setup = %s, want about %s", budget, want)
 	}
 }
 

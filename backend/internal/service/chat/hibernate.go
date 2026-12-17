@@ -563,8 +563,7 @@ var ErrChatWakeTimedOut = errors.New("the agent did not start in time")
 const chatWakeAttempts = 2
 
 // chatWakeLimit bounds one wake attempt. Tests shorten it.
-// ponytail: fork has no ports.ChatStartLimit; the pre-fix wake hardcoded 60s.
-var chatWakeLimit = 60 * time.Second
+var chatWakeLimit = ports.ChatStartLimit
 
 func (s *Service) wakeHibernated(ctx context.Context, id domain.SessionID) error {
 	if s.wakeChat == nil {
