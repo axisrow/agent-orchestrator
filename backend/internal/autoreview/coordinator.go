@@ -254,6 +254,14 @@ func (c *Coordinator) evaluate(ctx context.Context, id domain.SessionID, heads m
 				reason = blocked
 				continue
 			}
+			// The plan only knows this harness's runs, so a head another
+			// reviewer covered still looks due. At the per-head cap the engine
+			// refuses the second reviewer; treat that as not due instead of
+			// logging the refusal on every sweep.
+			if headAtReviewerCap(runs, state.PRURL, state.TargetSHA, harness, project.Config.MaxReviewersPerHeadLimit()) {
+				reason = "reviewer_limit_reached"
+				continue
+			}
 			eligible = true
 		}
 	}
@@ -300,6 +308,25 @@ func triggerResultReason(prs []domain.PullRequest, result reviewcore.TriggerResu
 		}
 	}
 	return "planner_up_to_date"
+}
+
+// headAtReviewerCap reports whether other reviewers already hold every
+// reviewer slot on a PR head, counting the same passes the review engine
+// counts toward maxReviewersPerHead: live ones and completed verdicts.
+func headAtReviewerCap(runs []domain.ReviewRun, prURL, targetSHA string, harness domain.ReviewerHarness, limit int) bool {
+	others := map[domain.ReviewerHarness]bool{}
+	for _, run := range runs {
+		if run.PRURL != prURL || run.TargetSHA != targetSHA {
+			continue
+		}
+		if run.Status != domain.ReviewRunRunning && run.Verdict != domain.VerdictApproved && run.Verdict != domain.VerdictChangesRequested {
+			continue
+		}
+		if run.Harness != "" && run.Harness != harness {
+			others[run.Harness] = true
+		}
+	}
+	return len(others) >= limit
 }
 
 func existingHeadReason(runs []domain.ReviewRun, prURL, targetSHA string) string {
