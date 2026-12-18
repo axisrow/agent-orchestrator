@@ -240,6 +240,9 @@ func (s *Service) activateBranchLocked(ctx context.Context, id domain.SessionID,
 	}
 	generation := s.newID()
 	conversation := source.conversation
+	// The snapshot holds the settings the source started with; the picker reads
+	// the replacement's, so give it the ones chosen since.
+	conversation.Settings = source.Settings()
 	conversation.ActiveBranchID = branch.ID
 	replacement := newController(id, source.owner(), conversation, generation, source.harness, provider, s.store, s.activity, s.log, s.newID, s.now, s.onAccountChanged, s.prChanged, s.prCreated, s.onCodexCapacityChanged, s.reader)
 	if err := s.store.ActivateConversationBranch(operationCtx, id, conversation.ID, branch.ID,
@@ -281,7 +284,13 @@ func (s *Service) branchLaunchConfig(
 	if err != nil {
 		return StartConfig{}, nil, fmt.Errorf("chat driver for %s: %w", cfg.Harness, err)
 	}
-	return cloneStartConfig(cfg), driver, nil
+	// The registered config is what the session was spawned with. A provider a
+	// branch launches, or a restored source, continues this conversation, so it
+	// runs with the model, effort and approval mode chosen since, as a
+	// controller rebuilt after a restart does.
+	launch := cloneStartConfig(cfg)
+	applyConversationSettings(&launch, source.Settings())
+	return launch, driver, nil
 }
 
 func (s *Service) prepareBranchControllerEnv(ctx context.Context, cfg StartConfig) (map[string]string, error) {
@@ -338,6 +347,7 @@ func (s *Service) restoreClosedSourceController(
 	}
 	generation := s.newID()
 	conversation := source.conversation
+	conversation.Settings = source.Settings() // as for an activation: the live settings
 	conversation.ActiveBranchID = branch.ID
 	replacement := newController(
 		id, source.owner(), conversation, generation, source.harness, provider, s.store, s.activity, s.log, s.newID, s.now, s.onAccountChanged, s.prChanged, s.prCreated, s.onCodexCapacityChanged, s.reader)
