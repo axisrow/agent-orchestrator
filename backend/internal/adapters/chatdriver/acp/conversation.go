@@ -131,6 +131,9 @@ type conversation struct {
 	// requireAdvertised refuses a config option the session did not advertise
 	// instead of sending it. See Config.RequireAdvertisedOptions.
 	requireAdvertised bool
+	// restoredFrom maps each option markSettingsApplied moved to the value the
+	// snapshot had, until the provider accepts a value or reports its catalog.
+	restoredFrom      map[string]string
 	permissionMode    ports.PermissionMode
 	permissionFor     PermissionPolicy
 	initialPermission ports.PermissionMode
@@ -509,6 +512,97 @@ func (c *conversation) DiscardDeferredTurn(providerTurnID string) {
 	c.mu.Unlock()
 }
 
+// markSettingsApplied records settings the live session already runs with as
+// the catalog's current values, without asking the provider.
+//
+// A live reconnect rebuilds the catalog from the host's session/new snapshot.
+// That snapshot predates initial_settings and every change since, so it names
+// the agent's launch defaults as current while the provider process is still
+// in the state AO last applied. The restored settings normally are that
+// state; a value the catalog does not offer is left where the snapshot had it.
+//
+// Fork note: this carries upstream #8685's catalog reconciliation. The
+// upstream reapply/validation halves ride on config-option machinery the fork
+// does not carry (no skip-if-current in applyTurnSettings, no model switch
+// validation, no split model variants), so the fork's turns always send the
+// configured settings and only the catalog view needs reconciling.
+func (c *conversation) markSettingsApplied(settings ports.ChatTurnSettings) {
+	c.mu.Lock()
+	modeFor, optionsFor := c.modeFor, c.optionsFor
+	c.mu.Unlock()
+	if modeFor != nil && settings.Approval != "" {
+		if mode := modeFor(settings.Approval); mode != "" {
+			if offered, known := c.configOptionOffers("mode", mode); known && offered {
+				c.markRestored("mode", mode)
+			}
+		}
+	}
+	if optionsFor == nil {
+		return
+	}
+	for _, option := range optionsFor(settings) {
+		value := option.Value
+		offered, known := c.configOptionOffers(option.ID, value)
+		if known && !offered && option.Name != "" {
+			if named := c.configOptionValueNamed(option.ID, option.Name); named != "" {
+				value = named
+				offered, known = c.configOptionOffers(option.ID, value)
+			}
+		}
+		if known && offered {
+			c.markRestored(option.ID, value)
+		}
+	}
+}
+
+// markRestored names value current for option id and remembers the snapshot's
+// value, so a provider that rejects the restored value gets it back.
+func (c *conversation) markRestored(id, value string) {
+	previous := c.configOptionCurrent(id)
+	if previous == value {
+		return
+	}
+	c.applyAcceptedConfigOption(id, ports.ChatConfigOptionValue{Select: value})
+	c.mu.Lock()
+	if c.restoredFrom == nil {
+		c.restoredFrom = make(map[string]string)
+	}
+	c.restoredFrom[id] = previous
+	c.mu.Unlock()
+}
+
+// revertRestored puts back the snapshot's value of an option whose restored
+// value the provider has just rejected. The catalog then no longer claims the
+// restored value.
+func (c *conversation) revertRestored(id string) {
+	c.mu.Lock()
+	previous, ok := c.restoredFrom[id]
+	c.mu.Unlock()
+	if ok {
+		c.applyAcceptedConfigOption(id, ports.ChatConfigOptionValue{Select: previous})
+	}
+}
+
+// configOptionValueNamed is the choice value whose display name matches name,
+// or "" when the option offers none.
+func (c *conversation) configOptionValueNamed(id, name string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i := range c.configOptions {
+		option := &c.configOptions[i]
+		if option.ID != id || option.Type != ports.ChatConfigOptionSelect {
+			continue
+		}
+		for _, choice := range option.Choices {
+			if choice.Name == name {
+				return choice.Value
+			}
+		}
+		return ""
+	}
+	return ""
+}
+
 func (c *conversation) applyTurnSettings(ctx context.Context, settings ports.ChatTurnSettings) error {
 	c.mu.Lock()
 	sessionID := c.sessionID
@@ -661,6 +755,7 @@ func (c *conversation) setSessionOption(ctx context.Context, sessionID string, o
 		// An optional setting the chosen model lacks is skipped; session/set_model
 		// does not return the new model's options to check in advance.
 		if option.Optional && isACPInvalidParams(err) {
+			c.revertRestored(option.ID)
 			return nil
 		}
 		if isACPMethodNotFound(err) {
