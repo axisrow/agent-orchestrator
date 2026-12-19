@@ -5319,6 +5319,7 @@ export interface components {
             sessionId: string;
             settings: components["schemas"]["ConversationTurnSettingsPayload"];
             supportsExcerpts?: boolean;
+            supportsRequireIdle?: boolean;
             threadState?: components["schemas"]["ConversationThreadStatePayload"];
             title?: string;
             turns: components["schemas"]["ConversationTurnResponse"][];
@@ -6507,7 +6508,9 @@ export interface components {
             clientMessageId?: string;
             continuation?: boolean;
             excerpts?: components["schemas"]["ConversationExcerptReferenceRequest"][];
+            requireIdle?: boolean;
             resources?: components["schemas"]["ConversationResourceContentRequest"][];
+            senderSessionId?: string;
             text: string;
         };
         SendConversationMessageResponse: {

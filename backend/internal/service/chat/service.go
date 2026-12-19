@@ -1278,7 +1278,11 @@ func (s *Service) Send(
 	if err != nil {
 		return domain.ConversationTurn{}, err
 	}
-	if s.switchBeforeSend(ctx, record) {
+	if msg.RequireIdle && (record.ProvisionState.IsProvisioning() || record.HibernatedAt != nil) {
+		return domain.ConversationTurn{}, ErrTurnRunning
+	}
+
+	if !msg.RequireIdle && s.switchBeforeSend(ctx, record) {
 		// The provider stopped on its old release. The hibernated path below
 		// queues this message and wakes the session on the installed one.
 		if record, err = s.requireChatSession(ctx, id); err != nil {
@@ -1287,6 +1291,10 @@ func (s *Service) Send(
 	}
 	behindAccountMove := !record.ProvisionState.IsProvisioning() && record.HibernatedAt == nil &&
 		s.accountMoveAwaitingTarget(ctx, id)
+	if msg.RequireIdle && (behindAccountMove || record.HibernatedAt != nil || record.ProvisionState.IsProvisioning()) {
+		return domain.ConversationTurn{}, ErrTurnRunning
+	}
+
 	if msg.ClientMessageID != "" && len(msg.Excerpts) > 0 {
 		if controller, controllerErr := s.Controller(id); controllerErr == nil {
 			if existing, found, lookupErr := controller.store.ConversationMessageByClientID(ctx, controller.conversation.ID, msg.ClientMessageID); lookupErr != nil {

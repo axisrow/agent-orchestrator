@@ -1546,7 +1546,18 @@ func (c *Controller) Capabilities() ports.ChatCapabilities {
 func (c *Controller) Send(ctx context.Context, msg ports.ChatUserMessage) (domain.ConversationTurn, error) {
 	c.sendMu.Lock()
 	defer c.sendMu.Unlock()
-	return c.sendLocked(ctx, msg, true)
+
+	if msg.RequireIdle {
+		if c.State() != ports.ChatControllerReady || c.busy() {
+			return domain.ConversationTurn{}, ErrTurnRunning
+		}
+		if _, err := c.store.NextQueuedTurn(ctx, c.conversation.ID); err == nil {
+			return domain.ConversationTurn{}, ErrTurnRunning
+		} else if !errors.Is(err, domain.ErrNoQueuedTurn) {
+			return domain.ConversationTurn{}, fmt.Errorf("check queued turns: %w", err)
+		}
+	}
+	return c.sendLocked(ctx, msg, !msg.RequireIdle)
 }
 
 func (c *Controller) sendLocked(
