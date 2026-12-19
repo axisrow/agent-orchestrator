@@ -14449,6 +14449,7 @@ components:
           - idle
           - terminated
           - no_signal
+          - unknown_error
           type: string
         statusReadiness:
           enum:
@@ -18936,6 +18937,16 @@ components:
           description: Provider process-kind marker (Claude's CLAUDE_CODE_ENTRYPOINT)
             of the process that fired the hook.
           type: string
+        errorClass:
+          description: 'Sanitized StopFailure error-class token (lowercase [a-z0-9_],
+            fork issue #498). Empty when the event arrived without a usable cause;
+            the payload''s free text never crosses this boundary.'
+          maxLength: 256
+          type: string
+        errorStatus:
+          description: Status code reliably parsed from a StopFailure payload's own
+            error details, 0 when none.
+          type: integer
         event:
           description: AO hook sub-command that produced this state (e.g. post-tool-use).
           type: string

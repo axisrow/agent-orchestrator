@@ -5051,7 +5051,7 @@ export interface components {
             scmStatus?: "pr_open" | "draft" | "ci_failed" | "review_pending" | "merge_blocked" | "changes_requested" | "commented" | "approved" | "mergeable" | "merged";
             staleBinary?: components["schemas"]["SessionStaleBinary"];
             /** @enum {string} */
-            status: "working" | "pr_open" | "draft" | "ci_failed" | "review_pending" | "merge_blocked" | "changes_requested" | "commented" | "approved" | "mergeable" | "merged" | "needs_input" | "exited" | "idle" | "terminated" | "no_signal";
+            status: "working" | "pr_open" | "draft" | "ci_failed" | "review_pending" | "merge_blocked" | "changes_requested" | "commented" | "approved" | "mergeable" | "merged" | "needs_input" | "exited" | "idle" | "terminated" | "no_signal" | "unknown_error";
             /** @enum {string} */
             statusReadiness: "checking" | "ready" | "unavailable";
             terminalGeneration?: string;
@@ -6802,6 +6802,10 @@ export interface components {
             createdPRs?: string[];
             /** @description Provider process-kind marker (Claude's CLAUDE_CODE_ENTRYPOINT) of the process that fired the hook. */
             entrypoint?: string;
+            /** @description Sanitized StopFailure error-class token (lowercase [a-z0-9_], fork issue #498). Empty when the event arrived without a usable cause; the payload's free text never crosses this boundary. */
+            errorClass?: string;
+            /** @description Status code reliably parsed from a StopFailure payload's own error details, 0 when none. */
+            errorStatus?: number;
             /** @description AO hook sub-command that produced this state (e.g. post-tool-use). */
             event?: string;
             /** @description Provider's own SessionStart sub-source when exposed (Claude's startup|resume|clear|compact|fork). */

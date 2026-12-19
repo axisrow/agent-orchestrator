@@ -698,6 +698,67 @@ func TestHooks_ClaudeStopFailureOtherErrorReportsIdle(t *testing.T) {
 	}
 }
 
+// An unclassified StopFailure carries only its SAFE cause facts across the
+// CLI→daemon boundary (fork issue #498): the sanitized class token and a
+// status code parsed from an explicit statement — never the payload's free
+// text, quoted examples, or ids.
+func TestHooks_ClaudeStopFailurePassesSafeFields(t *testing.T) {
+	t.Setenv("AO_SESSION_ID", "ao-7")
+	cfg := setConfigEnv(t)
+	srv, capture := activityServer(t, http.StatusOK, `{"ok":true}`)
+	writeRunFileFor(t, cfg, srv)
+
+	// An unseen 429 variant: class api_error, status stated in the details.
+	payload := `{"session_id":"native-3","hook_event_name":"StopFailure","error":"api_error","error_details":"upstream rejected the request: status 429 (req_91af)"}`
+	_, _, err := executeCLI(t, Deps{
+		In:           strings.NewReader(payload),
+		ProcessAlive: func(int) bool { return true },
+	}, "hooks", "claude-code", "stop-failure")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	var req setActivityAPIRequest
+	if err := json.Unmarshal([]byte(capture.body), &req); err != nil {
+		t.Fatal(err)
+	}
+	if req.State != "idle" || req.Event != "stop-failure" {
+		t.Fatalf("request = %#v, want idle stop-failure", req)
+	}
+	if req.ErrorClass != "api_error" || req.ErrorStatus != 429 {
+		t.Fatalf("safe fields = %q/%d, want api_error/429", req.ErrorClass, req.ErrorStatus)
+	}
+	if req.LatestAssistantUpdate != "" || req.LatestUserPrompt != "" {
+		t.Fatalf("stop-failure leaked conversation text: %#v", req)
+	}
+}
+
+// A cause-less StopFailure delivery: the event alone is the fact; both safe
+// fields stay empty and the daemon reads the turn journal itself.
+func TestHooks_ClaudeStopFailureWithoutCauseKeepsFieldsEmpty(t *testing.T) {
+	t.Setenv("AO_SESSION_ID", "ao-7")
+	cfg := setConfigEnv(t)
+	srv, capture := activityServer(t, http.StatusOK, `{"ok":true}`)
+	writeRunFileFor(t, cfg, srv)
+
+	_, _, err := executeCLI(t, Deps{
+		In:           strings.NewReader(`{}`),
+		ProcessAlive: func(int) bool { return true },
+	}, "hooks", "claude-code", "stop-failure")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	var req setActivityAPIRequest
+	if err := json.Unmarshal([]byte(capture.body), &req); err != nil {
+		t.Fatal(err)
+	}
+	if req.State != "idle" || req.Event != "stop-failure" {
+		t.Fatalf("request = %#v, want idle stop-failure", req)
+	}
+	if req.ErrorClass != "" || req.ErrorStatus != 0 {
+		t.Fatalf("safe fields = %q/%d, want both empty", req.ErrorClass, req.ErrorStatus)
+	}
+}
+
 func TestHooks_ClaudeStopCarriesRunningSubagents(t *testing.T) {
 	t.Setenv("AO_SESSION_ID", "ao-7")
 	t.Setenv("AO_RUNTIME_LAUNCH_ID", "launch-3")

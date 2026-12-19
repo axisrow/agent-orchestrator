@@ -82,6 +82,10 @@ func startLifecycle(ctx context.Context, dataDir string, store *sqlite.Store, ru
 		lifecycle.WithActiveSteering(activeTurnSteering(agents)),
 		lifecycle.WithStartupSignalGate(startupSignalGatesInput(agents)),
 		lifecycle.WithUrgentNudgeGate(urgentNudgeWaitingInputSafe(agents)),
+		// The one read-only diagnostic of an unclassified terminal failure
+		// (fork issue #498) reads the same turn journal the failed-turn
+		// observer polls.
+		lifecycle.WithTurnEndDiagnostics(turnEndDiagnostics(agents)),
 		lifecycle.WithDataDir(dataDir),
 	)
 	lcm := lifecycle.New(store, messenger, append(options, extra...)...)
@@ -117,6 +121,23 @@ func startupSignalGatesInput(agents ports.AgentResolver) func(domain.AgentHarnes
 		}
 		signaler, ok := agent.(ports.StartupInputReadinessSignaler)
 		return ok && signaler.FirstSignalProvesInputReady()
+	}
+}
+
+// turnEndDiagnostics resolves the harness's turn-journal detector for the
+// unclassified-failure diagnostic (fork issue #498). Unresolvable harnesses
+// leave the diagnostic unverified rather than invented.
+func turnEndDiagnostics(agents ports.AgentResolver) func(domain.AgentHarness) (ports.TranscriptTurnEndDetector, bool) {
+	return func(harness domain.AgentHarness) (ports.TranscriptTurnEndDetector, bool) {
+		if agents == nil {
+			return nil, false
+		}
+		agent, ok := agents.Agent(harness)
+		if !ok {
+			return nil, false
+		}
+		detector, ok := agent.(ports.TranscriptTurnEndDetector)
+		return detector, ok
 	}
 }
 

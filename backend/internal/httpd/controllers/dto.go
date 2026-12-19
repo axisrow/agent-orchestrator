@@ -1637,6 +1637,8 @@ type SetActivityRequest struct {
 	Usage                        *UsageHookMetadata                  `json:"usage,omitempty" description:"Provider transcript metadata used by the local usage pipeline."`
 	PRMayHaveChanged             bool                                `json:"prMayHaveChanged,omitempty" description:"The finished tool call probably changed the session's pull request (gh pr merge, git push), so AO re-reads it early."`
 	CreatedPRs                   []string                            `json:"createdPRs,omitempty" maxItems:"16" description:"Pull or merge request URLs the finished tool call opened (gh pr create, glab mr create). AO attaches each to the session in the background and never takes one from another active session."`
+	ErrorClass                   string                              `json:"errorClass,omitempty" maxLength:"256" description:"Sanitized StopFailure error-class token (lowercase [a-z0-9_], fork issue #498). Empty when the event arrived without a usable cause; the payload's free text never crosses this boundary."`
+	ErrorStatus                  int                                 `json:"errorStatus,omitempty" description:"Status code reliably parsed from a StopFailure payload's own error details, 0 when none."`
 }
 
 // UsageHookMetadata is the transcript metadata carried by supported Claude
