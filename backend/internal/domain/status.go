@@ -31,4 +31,11 @@ const (
 	// agent is working or stuck (broken hook pipeline, blocked interactive
 	// prompt). Rendered instead of a confident idle.
 	StatusNoSignal SessionStatus = "no_signal"
+	// StatusUnknownError marks a session whose latest terminal turn ended on
+	// an error no classifier recognized (fork issue #498): a confirmed
+	// failure rendered instead of a clean idle, with its one read-only
+	// diagnostic recorded beside it. A verified later successful turn clears
+	// it. It changes no automation semantics: the session still reads idle to
+	// senders.
+	StatusUnknownError SessionStatus = "unknown_error"
 )

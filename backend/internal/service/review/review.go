@@ -1045,57 +1045,75 @@ func (s *Service) submitOne(ctx context.Context, workerID domain.SessionID, revi
 	}
 
 	fresh := false
-	switch run.Status {
-	case domain.ReviewRunRunning:
-		session, found, err := s.store.GetSession(ctx, workerID)
-		if err != nil {
-			return domain.ReviewRun{}, false, err
-		}
-		if !found {
-			return domain.ReviewRun{}, false, fmt.Errorf("%w: worker session %q", ErrNotFound, workerID)
-		}
-		// A fresh result must carry something publishable: GitHub rejects a
-		// review with an empty body and no comments.
-		if body == "" && len(findings) == 0 {
-			return domain.ReviewRun{}, false, fmt.Errorf("%w: a review requires a body or at least one inline finding", ErrInvalid)
-		}
-		updated, err := s.store.UpdateReviewRunResult(ctx, run.ID, domain.ReviewRunComplete, verdict, body, string(findingsJSON), "", session.AutoInjectReview)
-		if err != nil {
-			return domain.ReviewRun{}, false, err
-		}
-		if !updated {
+	// One re-read after a lost transition: concurrent identical submissions of
+	// one run race this CAS, and the loser must fall through to the same
+	// idempotent acceptance a late reader gets — not report the run superseded.
+classifyRun:
+	for retry := 0; ; retry++ {
+		switch run.Status {
+		case domain.ReviewRunRunning:
+			session, found, err := s.store.GetSession(ctx, workerID)
+			if err != nil {
+				return domain.ReviewRun{}, false, err
+			}
+			if !found {
+				return domain.ReviewRun{}, false, fmt.Errorf("%w: worker session %q", ErrNotFound, workerID)
+			}
+			// A fresh result must carry something publishable: GitHub rejects a
+			// review with an empty body and no comments.
+			if body == "" && len(findings) == 0 {
+				return domain.ReviewRun{}, false, fmt.Errorf("%w: a review requires a body or at least one inline finding", ErrInvalid)
+			}
+			updated, err := s.store.UpdateReviewRunResult(ctx, run.ID, domain.ReviewRunComplete, verdict, body, string(findingsJSON), "", session.AutoInjectReview)
+			if err != nil {
+				return domain.ReviewRun{}, false, err
+			}
+			if !updated {
+				if retry > 0 {
+					return domain.ReviewRun{}, false, fmt.Errorf("%w: review run %q is not running", errRunSuperseded, runID)
+				}
+				reread, ok, err := s.store.GetReviewRun(ctx, runID)
+				if err != nil {
+					return domain.ReviewRun{}, false, err
+				}
+				if !ok {
+					return domain.ReviewRun{}, false, fmt.Errorf("%w: review run %q", ErrNotFound, runID)
+				}
+				run = reread
+				continue classifyRun
+			}
+			run.Status = domain.ReviewRunComplete
+			run.Verdict = verdict
+			run.Body = body
+			run.Findings = findings
+			run.GithubReviewID = ""
+			run.GithubReviewState = ""
+			run.AutoInjectReview = session.AutoInjectReview
+			fresh = true
+		case domain.ReviewRunComplete:
+			if run.Verdict != verdict {
+				return domain.ReviewRun{}, false, fmt.Errorf("%w: review run %q already recorded verdict %q", ErrInvalid, runID, run.Verdict)
+			}
+			if body != "" && body != run.Body {
+				return domain.ReviewRun{}, false, fmt.Errorf("%w: review run %q already recorded a different body", ErrInvalid, runID)
+			}
+			if !findingsEqual(run.Findings, findings) {
+				return domain.ReviewRun{}, false, fmt.Errorf("%w: review run %q already recorded different inline findings", ErrInvalid, runID)
+			}
+		case domain.ReviewRunDelivered:
+			if run.Verdict != verdict {
+				return domain.ReviewRun{}, false, fmt.Errorf("%w: review run %q already recorded verdict %q", ErrInvalid, runID, run.Verdict)
+			}
+			if body != "" && body != run.Body {
+				return domain.ReviewRun{}, false, fmt.Errorf("%w: review run %q already recorded a different body", ErrInvalid, runID)
+			}
+			if !findingsEqual(run.Findings, findings) {
+				return domain.ReviewRun{}, false, fmt.Errorf("%w: review run %q already recorded different inline findings", ErrInvalid, runID)
+			}
+		default:
 			return domain.ReviewRun{}, false, fmt.Errorf("%w: review run %q is not running", errRunSuperseded, runID)
 		}
-		run.Status = domain.ReviewRunComplete
-		run.Verdict = verdict
-		run.Body = body
-		run.Findings = findings
-		run.GithubReviewID = ""
-		run.GithubReviewState = ""
-		run.AutoInjectReview = session.AutoInjectReview
-		fresh = true
-	case domain.ReviewRunComplete:
-		if run.Verdict != verdict {
-			return domain.ReviewRun{}, false, fmt.Errorf("%w: review run %q already recorded verdict %q", ErrInvalid, runID, run.Verdict)
-		}
-		if body != "" && body != run.Body {
-			return domain.ReviewRun{}, false, fmt.Errorf("%w: review run %q already recorded a different body", ErrInvalid, runID)
-		}
-		if !findingsEqual(run.Findings, findings) {
-			return domain.ReviewRun{}, false, fmt.Errorf("%w: review run %q already recorded different inline findings", ErrInvalid, runID)
-		}
-	case domain.ReviewRunDelivered:
-		if run.Verdict != verdict {
-			return domain.ReviewRun{}, false, fmt.Errorf("%w: review run %q already recorded verdict %q", ErrInvalid, runID, run.Verdict)
-		}
-		if body != "" && body != run.Body {
-			return domain.ReviewRun{}, false, fmt.Errorf("%w: review run %q already recorded a different body", ErrInvalid, runID)
-		}
-		if !findingsEqual(run.Findings, findings) {
-			return domain.ReviewRun{}, false, fmt.Errorf("%w: review run %q already recorded different inline findings", ErrInvalid, runID)
-		}
-	default:
-		return domain.ReviewRun{}, false, fmt.Errorf("%w: review run %q is not running", errRunSuperseded, runID)
+		break
 	}
 	s.emitReviewNotification(ctx, run)
 	return run, fresh, nil

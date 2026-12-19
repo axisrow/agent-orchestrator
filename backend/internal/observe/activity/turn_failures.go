@@ -212,11 +212,26 @@ func (o *TurnFailureObserver) reconcile(ctx context.Context, session domain.Turn
 		return
 	}
 	event, what := TurnFailureEvent, "ended on an error"
+	// An error-ended turn carries the sanitized failure fact (fork issue
+	// #498): the journal read just performed IS the one diagnostic, so its
+	// outcome rides the signal — a reliably parsed status code when the
+	// boundary record names one, unknown otherwise. The raw end message never
+	// leaves this function.
+	var failure *domain.TurnFailure
 	switch {
 	case watch.end.Interrupted:
 		event, what = TurnInterruptEvent, "was interrupted"
 	case watch.end.Completed:
 		event, what = TurnCompletionEvent, "completed"
+	default:
+		failure = &domain.TurnFailure{
+			At:     watch.end.At,
+			Source: domain.TurnFailureSourceTranscript,
+			Status: domain.TurnDiagUnknown,
+		}
+		if code := domain.ParseTurnErrorStatus(watch.end.Message); code > 0 {
+			failure.Code, failure.Status = code, domain.TurnDiagIdentified
+		}
 	}
 	revision := session.Revision
 	err = o.sink.ApplyActivitySignal(ctx, session.ID, ports.ActivitySignal{
@@ -230,6 +245,7 @@ func (o *TurnFailureObserver) reconcile(ctx context.Context, session domain.Turn
 		ExpectedHarness:  session.Harness,
 		Event:            event,
 		LaunchID:         session.RuntimeLaunchID,
+		TurnFailure:      failure,
 	})
 	if err != nil {
 		if now := time.Now(); watch.errorKey != key || now.Sub(watch.errorLoggedAt) >= turnFailureErrorLogEvery {

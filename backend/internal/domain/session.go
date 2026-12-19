@@ -218,6 +218,11 @@ type SessionMetadata struct {
 	// active native agent session when its provider exposes one. Retained
 	// provider-specific paths also live on AgentNativeSession records.
 	NativeTranscriptPath string `json:"nativeTranscriptPath,omitempty"`
+	// TurnFailure is the sanitized record of the current terminal turn's
+	// unclassified failure (fork issue #498): the fact that the turn ended on
+	// an error plus one read-only diagnostic outcome. Cleared by a later turn
+	// boundary; never carries raw provider text.
+	TurnFailure *TurnFailure `json:"turnFailure,omitempty"`
 	// ClaudeActivityFacts records parent-turn and subagent hook facts for the
 	// current runtime launch. It is internal native evidence, not display status.
 	ClaudeActivityFacts string `json:"-"`
@@ -576,7 +581,7 @@ type Session struct {
 	// ChatProviderPreserved is a live-controller observation, never stored.
 	// False also covers recovery/unknown ownership; callers must not infer safety.
 	ChatProviderPreserved bool          `json:"chatProviderPreserved"`
-	Status                SessionStatus `json:"status" enum:"working,pr_open,draft,ci_failed,review_pending,merge_blocked,changes_requested,commented,approved,mergeable,merged,needs_input,exited,idle,terminated,no_signal"`
+	Status                SessionStatus `json:"status" enum:"working,pr_open,draft,ci_failed,review_pending,merge_blocked,changes_requested,commented,approved,mergeable,merged,needs_input,exited,idle,terminated,no_signal,unknown_error"`
 	SCMStatus             SessionStatus `json:"scmStatus,omitempty" enum:"pr_open,draft,ci_failed,review_pending,merge_blocked,changes_requested,commented,approved,mergeable,merged"`
 	// KanbanColumn is where the session sits in its delivery lifecycle and
 	// which loop is turning it: an AO-driven one (validating) or the

@@ -37,7 +37,19 @@ func toContractSessionFacts(rec domain.SessionRecord, signalCapable bool) contra
 		HasSignal:      hasGenerationSignal(rec),
 		SignalExpected: signalCapable && rec.Mode != domain.SessionModeChat,
 		IsTerminated:   rec.IsTerminated,
+		TurnFailureAt:  turnFailureVisibleAt(rec),
 	}
+}
+
+// turnFailureVisibleAt exposes the recorded unclassified-failure time to the
+// status derivation. A failure recorded by a NEWER signal than the one the
+// activity timestamp reflects cannot happen — the failing signal stamps both —
+// so presence plus the contract's freshness window is the whole rule.
+func turnFailureVisibleAt(rec domain.SessionRecord) time.Time {
+	if rec.Metadata.TurnFailure == nil {
+		return time.Time{}
+	}
+	return rec.Metadata.TurnFailure.At
 }
 
 // hasGenerationSignal reports whether the CURRENT runtime generation has
