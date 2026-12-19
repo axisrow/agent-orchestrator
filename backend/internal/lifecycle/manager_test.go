@@ -3203,6 +3203,62 @@ func TestPRObservation_AutoInjectReviewRequiresSessionAndFeedbackPolicy(t *testi
 	})
 }
 
+// The review-batch key carries AO-internal reviewer results into the worker
+// pane, so it must honor the same live AutoInjectReview recheck as the
+// comment: and review: feedback keys: the caller (service/review
+// deliverableRuns) filters by the policy stored on the run at trigger time,
+// so a toggle flipped off while the pass was running has to win here at
+// delivery.
+func TestApplyReviewBatch_AutoInjectReviewRequiresLiveSessionPolicy(t *testing.T) {
+	results := []ReviewResult{{RunID: "run-1", BatchID: "batch-1", WorkerID: "mer-1", PRURL: "pr1", Verdict: domain.VerdictChangesRequested, Body: "fix this"}}
+
+	t.Run("session toggle off before delivery is not injected and settles the key", func(t *testing.T) {
+		m, st, msg := newManager()
+		rec := working("mer-1")
+		rec.AutoInjectReview = false
+		st.sessions[rec.ID] = rec
+
+		outcome, err := m.ApplyReviewBatch(ctx, rec.ID, "batch-1", results)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if outcome != ReviewDeliverySent {
+			t.Fatalf("outcome = %v, want ReviewDeliverySent (settled as seen)", outcome)
+		}
+		if len(msg.msgs) != 0 {
+			t.Fatalf("messages = %v, want zero while AutoInjectReview is off", msg.msgs)
+		}
+
+		// Re-enabling the toggle must not retro-inject the suppressed batch.
+		rec.AutoInjectReview = true
+		st.sessions[rec.ID] = rec
+		if _, err := m.ApplyReviewBatch(ctx, rec.ID, "batch-1", results); err != nil {
+			t.Fatal(err)
+		}
+		if len(msg.msgs) != 0 {
+			t.Fatalf("messages = %v, want no retro-injection after re-enabling", msg.msgs)
+		}
+	})
+
+	t.Run("session on still injects the batch", func(t *testing.T) {
+		m, st, msg := newManager()
+		rec := working("mer-1")
+		rec.AutoInjectReview = true
+		st.sessions[rec.ID] = rec
+
+		outcome, err := m.ApplyReviewBatch(ctx, rec.ID, "batch-1", results)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if outcome != ReviewDeliverySent {
+			t.Fatalf("outcome = %v, want ReviewDeliverySent", outcome)
+		}
+		if len(msg.msgs) != 1 {
+			t.Fatalf("messages = %d (%v), want the review-batch nudge", len(msg.msgs), msg.msgs)
+		}
+	})
+}
+
 func TestPRObservation_CIFailingAndReviewBothNudge(t *testing.T) {
 	m, st, msg := newManager()
 	st.sessions["mer-1"] = working("mer-1")

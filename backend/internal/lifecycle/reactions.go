@@ -1124,10 +1124,12 @@ func (m *Manager) sendOnce(ctx context.Context, id domain.SessionID, prURL, key,
 	}
 	// Review feedback rechecks the session's live AutoInjectReview just before
 	// sending: the stored comment and review flags were captured at observation
-	// time, so a toggle flipped since then must win at delivery. CI and
-	// merge-conflict nudges stay outside this gate; they are not review
-	// feedback.
-	if strings.HasPrefix(key, "review:") || strings.HasPrefix(key, "review-comments:") {
+	// time, so a toggle flipped since then must win at delivery. review-batch:
+	// carries the AO-internal reviewer results whose caller filters by the
+	// policy stored on the run at trigger time, so the live recheck is the only
+	// guard against a toggle flipped off mid-pass. CI and merge-conflict nudges
+	// stay outside this gate; they are not review feedback.
+	if strings.HasPrefix(key, "review:") || strings.HasPrefix(key, "review-comments:") || strings.HasPrefix(key, "review-batch:") {
 		rec, found, err := m.store.GetSession(ctx, id)
 		if err != nil {
 			return sendOnceSuppressed, err
