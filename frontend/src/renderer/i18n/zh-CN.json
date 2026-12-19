@@ -1979,6 +1979,7 @@
 	"status.pr_open": "PR 已打开",
 	"status.review_pending": "等待评审",
 	"status.terminated": "已终止",
+	"status.unknown_error": "未知错误",
 	"status.unknown": "未知状态",
 	"status.working": "工作中",
 	"terminal.agent": "代理",

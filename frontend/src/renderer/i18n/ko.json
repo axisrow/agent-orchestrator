@@ -1936,6 +1936,7 @@
 	"status.pr_open": "PR 열림",
 	"status.review_pending": "리뷰 대기",
 	"status.terminated": "종료됨",
+	"status.unknown_error": "알 수 없는 오류",
 	"status.unknown": "알 수 없는 상태",
 	"status.working": "작업 중",
 	"terminal.agent": "agent",

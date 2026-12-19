@@ -64,6 +64,7 @@ describe("toSessionStatus", () => {
 	it("passes through a known status", () => {
 		expect(toSessionStatus("mergeable")).toBe("mergeable");
 		expect(toSessionStatus("no_signal")).toBe("no_signal");
+		expect(toSessionStatus("unknown_error")).toBe("unknown_error");
 		expect(toSessionStatus("exited")).toBe("exited");
 	});
 

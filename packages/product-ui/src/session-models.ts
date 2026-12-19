@@ -13,6 +13,7 @@ export const SESSION_STATUSES = [
 	"needs_input",
 	"exited",
 	"no_signal",
+	"unknown_error",
 	"idle",
 	"terminated",
 	"unknown",

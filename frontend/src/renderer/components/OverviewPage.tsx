@@ -25,7 +25,7 @@ import { formatBytes } from "../lib/format-bytes";
 import { formatTimeCompact, formatTimeTerse } from "../lib/format-time";
 import { projectNavigateTarget, sessionNavigateTarget } from "../lib/navigate-to-session";
 import { prCanMerge, sessionPRDisplaySummaries } from "../lib/pr-display";
-import { getOrchestratorStatusDotView, getSessionStatusDotView } from "../lib/session-presentation";
+import { getOrchestratorStatusDotView, getSessionStatusDotView, getSessionStatusView } from "../lib/session-presentation";
 import { hidesShellTopbar } from "../lib/platform";
 import { useUiStore } from "../stores/ui-store";
 import type { MessageKey } from "../i18n";
@@ -719,7 +719,11 @@ function SessionRow({
 	// when the session has no delivery facts to show instead — Building is a
 	// real lane (the daemon's "no PR yet"), never a lifecycle fallback, and
 	// provisioning already says Spawning below.
-	const lifecycle = sessionLifecycleStateView(sessionLifecycleState(session), (key) => t(key as MessageKey));
+	const lifecycleState = sessionLifecycleState(session);
+	const lifecycle = sessionLifecycleStateView(lifecycleState, (key) => t(key as MessageKey));
+	const stageError = lifecycleState === "idle" && session.status === "unknown_error"
+		? getSessionStatusView("unknown_error", t).label
+		: undefined;
 	const dot = getSessionStatusDotView(session);
 	const running = isSessionRunning(session);
 	const stage = getKanbanColumnView(session.kanbanColumn ?? "building", translator(t));
@@ -770,7 +774,7 @@ function SessionRow({
 					/>
 				)}
 			</span>
-			<span className="sr-only">{lifecycle.label}</span>
+			<span className="sr-only">{stageError ?? lifecycle.label}</span>
 			<button
 				type="button"
 				className={cn(
@@ -786,14 +790,12 @@ function SessionRow({
 					<BadgeCount count={undelivered} label={t("overview.undeliveredCount", { count: undelivered })} />
 				</span>
 			)}
-			<span className="relative z-[1] w-24 shrink-0 truncate text-xs text-muted-foreground" title={session.displayStatus}>
+			<span className="relative z-[1] w-24 shrink-0 truncate text-xs text-muted-foreground" title={stageError ?? session.displayStatus}>
 				{session.provisionState === "provisioning"
 					? t("overview.stageSpawning")
 					: mergedStage
 						? t("displayStatus.merged")
-						: pr
-							? stage.label
-							: lifecycle.label}
+						: (stageError ?? (pr ? stage.label : lifecycle.label))}
 			</span>
 			<span className="relative z-[1] w-12 shrink-0 text-right">
 				{pr ? (

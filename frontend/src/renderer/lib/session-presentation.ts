@@ -118,6 +118,11 @@ export function getSessionStatusDotView(
 			title: sessionLifecycleStateView("provisioning", (key) => t(key as MessageKey)).label,
 		};
 	}
+	// An explicitly failed idle turn is not the client-side unknown status.
+	if (lifecycle === "idle" && session.status === "unknown_error") {
+		const error = getSessionStatusView("unknown_error", t);
+		return { className: error.dotClassName, breathe: false, title: error.label };
+	}
 	// No SCM facts: the dot IS the lifecycle state (#355) — the same answer
 	// every other surface gives for this session. One documented exception:
 	// an idle session the daemon explicitly reports as silent (no_signal)

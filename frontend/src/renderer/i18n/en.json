@@ -2336,6 +2336,7 @@
 	"status.pr_open": "PR open",
 	"status.review_pending": "Review pending",
 	"status.terminated": "Terminated",
+	"status.unknown_error": "Unknown error",
 	"status.unknown": "Unknown status",
 	"status.working": "Working",
 	"terminal.agent": "agent",

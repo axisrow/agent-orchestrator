@@ -1963,6 +1963,7 @@
 	"status.pr_open": "PR aberto",
 	"status.review_pending": "Revisão pendente",
 	"status.terminated": "Encerrado",
+	"status.unknown_error": "Erro desconhecido",
 	"status.unknown": "Status desconhecido",
 	"status.working": "Em andamento",
 	"terminal.agent": "agente",
