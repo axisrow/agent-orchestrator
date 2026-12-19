@@ -44,6 +44,10 @@ const (
 	StatusIdle         SessionStatus = "idle"
 	StatusTerminated   SessionStatus = "terminated"
 	StatusNoSignal     SessionStatus = "no_signal"
+	// StatusUnknownError marks a confirmed terminal-turn failure no classifier
+	// recognized (fork issue #498): shown instead of a clean idle until a
+	// later turn clears it.
+	StatusUnknownError SessionStatus = "unknown_error"
 )
 
 // SessionFacts are the durable-agnostic facts used to derive session status.
@@ -53,6 +57,10 @@ type SessionFacts struct {
 	HasSignal      bool
 	SignalExpected bool
 	IsTerminated   bool
+	// TurnFailureAt is when the current turn's unclassified failure was
+	// recorded, zero when there is none. Visible only while no later activity
+	// signal has moved the session past it (fork issue #498).
+	TurnFailureAt time.Time
 }
 
 // CIState is the aggregate CI state of a pull request.
@@ -153,8 +161,21 @@ func DeriveStatus(
 	if silentPastGrace(session, now, noSignalGrace) {
 		return StatusNoSignal
 	}
+	// A recorded unclassified failure stays visible until a later activity
+	// signal moves past it (fork issue #498). The failing signal itself stamps
+	// LastActivityAt with the failure's time, so the small window only absorbs
+	// rounding; any verified later turn — or a fresh prompt — hides the stale
+	// failure and the session reads idle again.
+	if !session.TurnFailureAt.IsZero() &&
+		!session.LastActivityAt.After(session.TurnFailureAt.Add(turnFailureFreshWindow)) {
+		return StatusUnknownError
+	}
 	return StatusIdle
 }
+
+// turnFailureFreshWindow mirrors domain.TurnFailureFreshWindow: the contract
+// keeps its own copy so neither package depends on the other.
+const turnFailureFreshWindow = 2 * time.Second
 
 // silentPastGrace reports whether a session that should be reporting hook
 // activity has never reported and has been quiet longer than the grace period.

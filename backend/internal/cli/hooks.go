@@ -82,6 +82,15 @@ type setActivityAPIRequest struct {
 	// CreatedPRs are the pull requests a finished shell command opened (`gh pr
 	// create`, `glab mr create`), so the daemon attaches them to the session.
 	CreatedPRs []string `json:"createdPRs,omitempty"`
+	// ErrorClass is a StopFailure payload's sanitized error-class token
+	// (fork issue #498): lowercase [a-z0-9_], or empty when the event arrived
+	// without a usable cause. The payload's free text never crosses this
+	// boundary — only this token and ErrorStatus below.
+	ErrorClass string `json:"errorClass,omitempty"`
+	// ErrorStatus is a status code reliably parsed from the StopFailure
+	// payload's own error details (a stated status/code or a bare provider
+	// rate-limit code), 0 when nothing reliable is there.
+	ErrorStatus int `json:"errorStatus,omitempty"`
 }
 
 type usageHookMetadata struct {
@@ -389,6 +398,21 @@ func hookLaunchID(payload []byte) string {
 		return ""
 	}
 	return id
+}
+
+// hookStopFailureCause lifts the SAFE cause facts from a Claude StopFailure
+// payload (fork issue #498): the provider's error-class token, sanitized to
+// [a-z0-9_], and a status code parsed only from an explicit statement or a
+// bare provider rate-limit code in the error details. Everything else the
+// payload holds — free text, quoted error examples, request ids — stays on
+// this side of the boundary.
+func hookStopFailureCause(payload []byte) (string, int) {
+	var p struct {
+		Error        string `json:"error"`
+		ErrorDetails string `json:"error_details"`
+	}
+	_ = json.Unmarshal(payload, &p)
+	return domain.SanitizeTurnFailureClass(p.Error), domain.ParseTurnErrorStatus(p.ErrorDetails)
 }
 
 // hookUsageMetadata extracts provider-native usage metadata. It deliberately
@@ -838,6 +862,15 @@ func (c *commandContext) runHook(ctx context.Context, agent, event string) error
 	if prMayHaveChanged {
 		createdPRs = hookCreatedPRURLs(payload)
 	}
+	// A StopFailure no classifier recognized (state stayed idle) carries its
+	// safe cause facts on the wire (fork issue #498): the provider's sanitized
+	// class token and a reliably parsed status code, never the payload's free
+	// text. A cause-less delivery keeps both empty — the event alone is the
+	// fact, and the daemon reads the turn journal itself.
+	errorClass, errorStatus := "", 0
+	if domain.AgentHarness(agent) == domain.HarnessClaudeCode && event == "stop-failure" && state == domain.ActivityIdle {
+		errorClass, errorStatus = hookStopFailureCause(payload)
+	}
 	if !hasActivity && agentSessionID == "" && usage == nil && subagentID == "" && !prMayHaveChanged {
 		// Unknown agent, or an event carrying neither activity nor resumable
 		// session metadata: report nothing.
@@ -878,6 +911,8 @@ func (c *commandContext) runHook(ctx context.Context, agent, event string) error
 		Usage:                        usage,
 		PRMayHaveChanged:             prMayHaveChanged,
 		CreatedPRs:                   createdPRs,
+		ErrorClass:                   errorClass,
+		ErrorStatus:                  errorStatus,
 	}
 	if hasActivity {
 		req.State = string(state)

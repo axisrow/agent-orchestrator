@@ -79,6 +79,58 @@ func TestDeriveStatusNoSignalRules(t *testing.T) {
 	}
 }
 
+// An unclassified terminal failure (fork issue #498) replaces a clean idle
+// until a later activity signal moves past it — never over needs_input or an
+// open PR's status.
+func TestDeriveStatusUnknownErrorRules(t *testing.T) {
+	failedAt := statusNow.Add(-30 * time.Second)
+	idleWithFailure := contract.SessionFacts{
+		Activity:       contract.ActivityIdle,
+		LastActivityAt: failedAt,
+		HasSignal:      true,
+		TurnFailureAt:  failedAt,
+	}
+
+	tests := []struct {
+		name    string
+		session contract.SessionFacts
+		prs     []contract.PRFacts
+		want    contract.SessionStatus
+	}{
+		{"fresh failure", idleWithFailure, nil, contract.StatusUnknownError},
+		{"later turn cleared it", func() contract.SessionFacts {
+			f := idleWithFailure
+			f.LastActivityAt = failedAt.Add(time.Minute)
+			return f
+		}(), nil, contract.StatusIdle},
+		{"later working turn", func() contract.SessionFacts {
+			f := idleWithFailure
+			f.Activity = contract.ActivityActive
+			f.LastActivityAt = failedAt.Add(time.Minute)
+			return f
+		}(), nil, contract.StatusWorking},
+		{"known limit pauses on the user", func() contract.SessionFacts {
+			f := idleWithFailure
+			f.Activity = contract.ActivityWaitingInput
+			return f
+		}(), nil, contract.StatusNeedsInput},
+		{"open PR keeps its own status", idleWithFailure, []contract.PRFacts{{CI: contract.CIFailing}}, contract.StatusCIFailed},
+		{"exited hides the stale failure", func() contract.SessionFacts {
+			f := idleWithFailure
+			f.Activity = contract.ActivityExited
+			return f
+		}(), nil, contract.StatusExited},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := contract.DeriveStatus(tt.session, tt.prs, statusNow, 90*time.Second); got != tt.want {
+				t.Fatalf("DeriveStatus() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestDeriveSCMStatusPipelineAndWorstWins(t *testing.T) {
 	tests := []struct {
 		name string

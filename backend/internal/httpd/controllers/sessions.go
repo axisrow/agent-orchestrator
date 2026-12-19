@@ -2586,6 +2586,7 @@ func (c *SessionsController) activity(w http.ResponseWriter, r *http.Request) {
 		HookSource:                   capActivityMeta(domain.SanitizeControlChars(strings.TrimSpace(in.HookSource))),
 		NativeEntrypoint:             capActivityMeta(domain.SanitizeControlChars(strings.TrimSpace(in.Entrypoint))),
 		ProcessID:                    max(in.ProcessID, 0),
+		TurnFailure:                  turnFailureFromRequest(state, in),
 	}
 	if in.RunningSubagentIDs != nil && len(*in.RunningSubagentIDs) <= 128 {
 		running := make([]string, 0, len(*in.RunningSubagentIDs))
@@ -2694,6 +2695,35 @@ func capActivityMeta(v string) string {
 		return ""
 	}
 	return v
+}
+
+// turnFailureFromRequest folds a StopFailure delivery into the sanitized
+// unclassified-failure fact (fork issue #498). Only an idle stop-failure —
+// a failure no classifier recognized — records the fact; the known
+// rate/usage-limit classes keep their waiting_input semantics untouched.
+// The two wire fields are safe by construction: a validated class token and a
+// status code in the provider range. A cause-less delivery still records the
+// fact (source hook, no class, no code) — the event alone proves the failure,
+// and the daemon reads the turn journal itself.
+func turnFailureFromRequest(state domain.ActivityState, in SetActivityRequest) *domain.TurnFailure {
+	if in.Event != "stop-failure" || state != domain.ActivityIdle {
+		return nil
+	}
+	return &domain.TurnFailure{
+		At:     in.ObservedAt,
+		Source: domain.TurnFailureSourceHook,
+		Class:  domain.SanitizeTurnFailureClass(in.ErrorClass),
+		Code:   sanitizeTurnErrorStatus(in.ErrorStatus),
+	}
+}
+
+// sanitizeTurnErrorStatus keeps only a provider status code; anything else is
+// dropped rather than guessed.
+func sanitizeTurnErrorStatus(code int) int {
+	if code >= 400 && code < 600 {
+		return code
+	}
+	return 0
 }
 
 func capUsagePath(v string) string {

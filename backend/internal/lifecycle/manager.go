@@ -262,6 +262,18 @@ func WithUrgentNudgeGate(pred func(domain.AgentHarness) bool) Option {
 	}
 }
 
+// WithTurnEndDiagnostics supplies the adapter-resolved turn-journal detector
+// used for the one bounded, read-only diagnostic of an unclassified terminal
+// failure (fork issue #498). Without it a hook-reported unknown failure is
+// recorded as unverified: the fact stands, the journal is simply not read.
+func WithTurnEndDiagnostics(resolve func(domain.AgentHarness) (ports.TranscriptTurnEndDetector, bool)) Option {
+	return func(m *Manager) {
+		if resolve != nil {
+			m.turnEndDiagnostics = resolve
+		}
+	}
+}
+
 // Manager reduces runtime, activity, spawn, and termination observations into durable session facts.
 // It also owns agent nudges caused by PR observations, including merge-conflict, CI-failure, and review-feedback prompts.
 type Manager struct {
@@ -332,6 +344,10 @@ type Manager struct {
 	// adapter via WithUrgentNudgeGate; the default answers false, so an unknown
 	// harness never takes an urgent write while waiting_input.
 	urgentNudgeWaitingInputSafe func(domain.AgentHarness) bool
+	// turnEndDiagnostics resolves the turn-journal detector for the one
+	// read-only unknown-failure diagnostic (fork issue #498). Nil-unwired
+	// resolvers leave hook-reported failures unverified instead of invented.
+	turnEndDiagnostics func(domain.AgentHarness) (ports.TranscriptTurnEndDetector, bool)
 }
 
 // New builds a Lifecycle Manager over the session store it writes and the messenger it uses for agent nudges.
@@ -352,6 +368,7 @@ func New(store sessionStore, messenger ports.AgentMessenger, opts ...Option) *Ma
 		steerActive:                 func(domain.AgentHarness) bool { return false },
 		startupSignalGatesInput:     func(domain.AgentHarness) bool { return false },
 		urgentNudgeWaitingInputSafe: func(domain.AgentHarness) bool { return false },
+		turnEndDiagnostics:          func(domain.AgentHarness) (ports.TranscriptTurnEndDetector, bool) { return nil, false },
 	}
 	if messenger != nil {
 		m.guard = sessionguard.New(store, messenger, nil)
@@ -850,6 +867,9 @@ retryProjection:
 			checkpoint.NativeTranscriptPath = ""
 			checkpoint.ConversationCheckpointUnsettled = false
 			checkpoint.NativeCheckpointEvidence = ""
+			// A new native session owns the conversation now: a failure
+			// recorded for the previous one is history, not current status.
+			checkpoint.TurnFailure = nil
 		}
 	}
 	ownerGeneration := ""
@@ -1067,6 +1087,15 @@ retryProjection:
 	}
 	if s.Valid {
 		s = m.applyToolPrecedenceLocked(id, rec.Activity.State, s)
+	}
+	// The unclassified-failure record (fork issue #498) folds after every
+	// fence: a signal the fences rejected must not record a failure, and a
+	// cleared/recorded fact counts as a metadata change so the projection
+	// persists it even when the activity state itself is unchanged.
+	if s.Valid {
+		if m.foldTurnFailure(ctx, &checkpoint, rec, s, now) {
+			metadataChanged = true
+		}
 	}
 	if !s.Valid && !metadataChanged {
 		m.mu.Unlock()
