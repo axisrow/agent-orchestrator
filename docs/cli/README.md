@@ -84,6 +84,14 @@ addresses change on restart.
 | `ao browser ...`                    | `GET /api/v1/browser/status`, `POST /api/v1/browser/commands` |
 | `ao hooks <agent> <event>`          | `POST /api/v1/sessions/{id}/activity` (hidden) |
 
+With a compatible local daemon, `ao send --session <id> --message '…' --wait --json`
+sends to a ready **Chat-mode** session and returns the reply correlated to that
+Chat turn. A busy session is refused, not queued; failures and timeouts exit
+nonzero. A timeout does not cancel the accepted turn: do not resend automatically.
+`--timeout` defaults to 10 minutes. Terminal-mode sessions and reviewer panes
+still support ordinary `ao send`, but do not support waiting for a reply in this
+fork. `--wait` does not combine with steering or recovery.
+
 `ao agent ls` asks the daemon to ensure display readiness, then prints the
 existing table or legacy JSON projection. The daemon alone decides whether a
 native check is needed. `--refresh` is a deprecated compatibility flag that

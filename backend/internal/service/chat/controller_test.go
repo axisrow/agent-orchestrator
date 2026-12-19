@@ -4460,6 +4460,12 @@ func TestSendWhileBusyQueuesUntilTheTurnEnds(t *testing.T) {
 		return len(s.Turns) == 1 && s.Turns[0].State == domain.TurnStateRunning
 	})
 
+	if _, err := h.svc.Send(ctx, testSession, ports.ChatUserMessage{
+		Text: "refused", ClientMessageID: "refused", Origin: domain.MessageOriginHuman, RequireIdle: true,
+	}); !errors.Is(err, chatsvc.ErrTurnRunning) {
+		t.Fatalf("idle-only send error = %v, want ErrTurnRunning", err)
+	}
+
 	queued, err := h.svc.Send(ctx, testSession, ports.ChatUserMessage{
 		Text: "second", ClientMessageID: "c2", Origin: domain.MessageOriginHuman,
 	})
@@ -4486,6 +4492,9 @@ func TestSendWhileBusyQueuesUntilTheTurnEnds(t *testing.T) {
 		return turnStateByText(t, s)["second"] == domain.TurnStateRunning
 	})
 	states := turnStateByText(t, snapshot)
+	if _, found := states["refused"]; found {
+		t.Fatal("refused message was recorded")
+	}
 	if states["first"] != domain.TurnStateCompleted {
 		t.Errorf("first turn = %q, want completed", states["first"])
 	}
