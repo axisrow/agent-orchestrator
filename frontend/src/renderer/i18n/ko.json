@@ -2704,7 +2704,7 @@
 	"pr.merge.checkingDetail": "Waiting for the latest checks and review state.",
 	"pr.merge.checkingReadiness": "Checking merge readiness",
 	"pr.merge.draftOnlyBlocker": "Draft is the only blocker",
-	"pr.merge.draftOnlyBlockerDetail": "Approved with passing checks — mark it ready for review to merge.",
+	"pr.merge.draftOnlyBlockerDetail": "승인됨 — 병합하려면 리뷰 준비됨으로 표시하세요.",
 	"pr.merge.checkFailed": "Readiness check failed",
 	"pr.merge.checkRetryIn": "Next retry in {{seconds}}s",
 	"pr.merge.notMergeableYet": "Not mergeable yet",

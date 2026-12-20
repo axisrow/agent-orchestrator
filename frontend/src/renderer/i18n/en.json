@@ -1091,7 +1091,7 @@
 	"pr.merge.checkingDetail": "Waiting for the latest checks and review state.",
 	"pr.merge.checkingReadiness": "Checking merge readiness",
 	"pr.merge.draftOnlyBlocker": "Draft is the only blocker",
-	"pr.merge.draftOnlyBlockerDetail": "Approved with passing checks — mark it ready for review to merge.",
+	"pr.merge.draftOnlyBlockerDetail": "Approved — mark it ready for review to merge.",
 	"pr.merge.checkFailed": "Readiness check failed",
 	"pr.merge.checkRetryIn": "Next retry in {{seconds}}s",
 	"pr.card.checksCancelled": "Checks cancelled",

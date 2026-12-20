@@ -1250,7 +1250,7 @@
 	"pr.merge.checkingDetail": "Ожидание последних проверок и состояния ревью.",
 	"pr.merge.checkingReadiness": "Проверка готовности к слиянию",
 	"pr.merge.draftOnlyBlocker": "Блокирует только черновик",
-	"pr.merge.draftOnlyBlockerDetail": "Ревью одобрено, проверки зелёные — снимите черновик и мержите.",
+	"pr.merge.draftOnlyBlockerDetail": "Одобрено — снимите черновик и мержите.",
 	"pr.card.checksCancelled": "Checks cancelled",
 	"pr.merge.checksCancelledDetail": "A check was cancelled and nothing replaced it. Re-run it to get a result.",
 	"pr.card.checksUnavailable": "Проверки недоступны",

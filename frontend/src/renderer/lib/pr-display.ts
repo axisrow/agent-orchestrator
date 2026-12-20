@@ -317,13 +317,17 @@ export function prCardPresentation(pr: SessionPRSummary, aoReview?: PRReviewStat
 		// An approved, settled draft with nothing else in the way: the provider
 		// blocks the merge only because the PR is a draft, so the verdict names
 		// that instead of reading as a failure, and says what unblocks it and
-		// who acts (issue #503).
+		// who acts (issue #503). The provider's own reason list is the authority
+		// on "only": behind_base, ci_failing or discussions_unresolved beside
+		// "draft" keep the plain not-mergeable verdict, matching the merge row
+		// that links those reasons. An empty list (older daemons) passes.
 		const draftOnlyBlocker = pr.state === "draft"
 			&& !checkingReadiness
 			&& reviewAllowsMerge(pr.review.decision)
 			&& !pr.review.hasUnresolvedHumanComments
 			&& !pr.readinessCheck
 			&& pr.mergeability.state !== "conflicting"
+			&& visibleMergeReasons(pr).every((reason) => reason === "draft")
 			&& (pr.ci.state === "passing" || pr.ci.state === "none");
 		return { primary, supporting, statusRows, readiness: {
 			label: appI18n.t(draftOnlyBlocker ? "pr.merge.draftOnlyBlocker" : checkingReadiness ? "pr.merge.checkingReadiness" : mergeable ? "pr.merge.mergeable" : "pr.merge.notMergeableYet"),

@@ -661,7 +661,7 @@ describe("prCardPresentation for a draft", () => {
 			href: "https://github.com/acme/repo/pull/7#pullrequestreview-1",
 		});
 		expect(presentation.readiness).toMatchObject({ label: "Draft is the only blocker", tone: "neutral" });
-		expect(presentation.readiness?.detail).toBe("Approved with passing checks — mark it ready for review to merge.");
+		expect(presentation.readiness?.detail).toBe("Approved — mark it ready for review to merge.");
 		// Nothing else blocks, so the rows say it all and no failure is claimed.
 		expect(presentation.primary).toMatchObject({ key: "merge", label: "Merge blocked", tone: "warning" });
 	});
@@ -695,6 +695,25 @@ describe("prCardPresentation for a draft", () => {
 		);
 
 		expect(presentation.readiness).toMatchObject({ label: "Draft is the only blocker", tone: "neutral" });
+	});
+
+	// The provider's reason list is the authority on "only": a draft that also
+	// reports behind_base (GitHub BEHIND, GitLab need_rebase), ci_failing or
+	// discussions_unresolved keeps the plain verdict, matching the merge row
+	// that links that reason.
+	it("keeps another provider reason beside the draft a blocker of its own", () => {
+		const presentation = prCardPresentation(
+			summary(draft({
+				mergeability: {
+					state: "blocked",
+					reasons: ["draft", "behind_base"],
+					prUrl: "https://github.com/acme/repo/pull/7",
+					conflictFiles: [],
+				},
+			})),
+		);
+
+		expect(presentation.readiness).toMatchObject({ label: "Not mergeable yet", tone: "error" });
 	});
 
 	it("shows requested changes as a blocker beside the draft", () => {
