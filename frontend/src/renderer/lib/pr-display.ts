@@ -221,8 +221,13 @@ export function prCardPresentation(pr: SessionPRSummary, aoReview?: PRReviewStat
 	// the snapshot said, the badge names the facts' age until a refresh lands.
 	if (stale) primary = staleFactsStatus(pr);
 
+	// A draft is an open PR to the readiness rules: the provider reports it
+	// blocked, and the facts below (checks, review verdict, AO review) say what
+	// stands between it and a merge. A draft card used to stop at the
+	// "Merge blocked" headline with none of that (issue #503).
+	const readinessState = pr.state === "open" || pr.state === "draft";
 	const supporting: PRCardStatus[] = [];
-	if (pr.state === "open" && primary.key !== "ci") {
+	if (readinessState && primary.key !== "ci") {
 		if (pr.ci.state === "passing") {
 			supporting.push(cardStatus("ci", "pr.card.checksPassing", "success", undefined, [], prChecksUrl(pr)));
 		} else if (pr.ci.state === "pending") {
@@ -237,7 +242,7 @@ export function prCardPresentation(pr: SessionPRSummary, aoReview?: PRReviewStat
 			supporting.push(cardStatus("ci", "pr.card.noChecks", "passive", undefined, [], prChecksUrl(pr)));
 		}
 	}
-	if (pr.state === "open") {
+	if (readinessState) {
 		const statusRows: PRCardStatus[] = [];
 		if (pr.mergeability.state === "conflicting") {
 			statusRows.push(cardStatus("merge", "pr.card.mergeConflict", "error", undefined, mergeLinks(pr)));
@@ -259,7 +264,7 @@ export function prCardPresentation(pr: SessionPRSummary, aoReview?: PRReviewStat
 				? cardStatus("ci", "pr.card.checkFailed", "error", readinessCheckDetail(pr), [], prChecksUrl(pr))
 				: cardStatus("ci", pr.ci.state === "pending" ? "pr.card.checksPending" : "pr.card.checksLoading", pr.ci.state === "pending" ? "validating" : "passive", undefined, [], prChecksUrl(pr), true, pr.ci.state === "pending" ? pr.ciPendingSince ?? undefined : undefined));
 		}
-		statusRows.push(cardStatus("review", "pr.card.reviewStatus", reviewTone(pr.review.decision, pr.review.hasUnresolvedHumanComments), reviewStatusDetail(pr)));
+		statusRows.push(reviewVerdictRow(pr));
 		// Independent of the review status above: the GitHub requirement and the
 		// AO reviewer verdict are separate facts and never merge into one row.
 		const aoRow = aoReviewCardRow(pr, aoReview);
@@ -309,10 +314,23 @@ export function prCardPresentation(pr: SessionPRSummary, aoReview?: PRReviewStat
 			} };
 		}
 		const checkingReadiness = pr.ci.state === "pending" || pr.ci.state === "unknown" || pr.mergeability.state === "unknown";
+		// An approved, settled draft with nothing else in the way: the provider
+		// blocks the merge only because the PR is a draft, so the verdict names
+		// that instead of reading as a failure, and says what unblocks it and
+		// who acts (issue #503).
+		const draftOnlyBlocker = pr.state === "draft"
+			&& !checkingReadiness
+			&& reviewAllowsMerge(pr.review.decision)
+			&& !pr.review.hasUnresolvedHumanComments
+			&& !pr.readinessCheck
+			&& pr.mergeability.state !== "conflicting"
+			&& (pr.ci.state === "passing" || pr.ci.state === "none");
 		return { primary, supporting, statusRows, readiness: {
-			label: appI18n.t(checkingReadiness ? "pr.merge.checkingReadiness" : mergeable ? "pr.merge.mergeable" : "pr.merge.notMergeableYet"),
-			detail: checkingReadiness ? appI18n.t("pr.merge.checkingDetail") : mergeReadinessDetail(pr),
-			tone: checkingReadiness ? "neutral" : mergeable ? "success" : "error",
+			label: appI18n.t(draftOnlyBlocker ? "pr.merge.draftOnlyBlocker" : checkingReadiness ? "pr.merge.checkingReadiness" : mergeable ? "pr.merge.mergeable" : "pr.merge.notMergeableYet"),
+			detail: draftOnlyBlocker
+				? appI18n.t("pr.merge.draftOnlyBlockerDetail")
+				: checkingReadiness ? appI18n.t("pr.merge.checkingDetail") : mergeReadinessDetail(pr),
+			tone: draftOnlyBlocker ? "neutral" : checkingReadiness ? "neutral" : mergeable ? "success" : "error",
 		} };
 	}
 	return { primary, supporting };
@@ -415,6 +433,58 @@ function reviewStatusDetail(pr: SessionPRSummary): string {
 		case "review_required": return appI18n.t("pr.review.requiredNotSubmitted");
 		case "none": return appI18n.t("pr.review.notRequired");
 	}
+}
+
+type PRReviewEntry = NonNullable<SessionPRSummary["review"]["reviews"]>[number];
+
+// Each listed reviewer's newest counted verdict (a later comment or re-request
+// of the other kind replaces their earlier one), and the buckets split by that
+// newest verdict, oldest first, so the row's link and age name the newest one.
+function latestVerdicts(reviews: PRReviewEntry[] = []): { approvedBy: PRReviewEntry[]; changesRequestedBy: PRReviewEntry[] } {
+	const latest = new Map<string, PRReviewEntry>();
+	for (const review of reviews) {
+		if (review.verdict !== "approved" && review.verdict !== "changes_requested") continue;
+		const seen = latest.get(review.reviewerId);
+		if (!seen || Date.parse(review.submittedAt) >= Date.parse(seen.submittedAt)) latest.set(review.reviewerId, review);
+	}
+	const entries = [...latest.values()].sort((a, b) => Date.parse(a.submittedAt) - Date.parse(b.submittedAt));
+	return {
+		approvedBy: entries.filter((review) => review.verdict === "approved"),
+		changesRequestedBy: entries.filter((review) => review.verdict === "changes_requested"),
+	};
+}
+
+// The review row states what happened, not that a review column exists: the
+// verdict in words, who gave it, how long ago, linked to that review (issue
+// #503). Without listed reviews the verdict stands alone with its requirement
+// detail; a pending or no-rule review has nothing to name or date yet.
+function reviewVerdictRow(pr: SessionPRSummary): PRCardStatus {
+	if (pr.review.decision !== "approved" && pr.review.decision !== "changes_requested") {
+		return cardStatus("review", "pr.card.reviewStatus", reviewTone(pr.review.decision, pr.review.hasUnresolvedHumanComments), reviewStatusDetail(pr));
+	}
+	const changes = pr.review.decision === "changes_requested";
+	const { approvedBy, changesRequestedBy } = latestVerdicts(pr.review.reviews);
+	const verdicts = changes ? changesRequestedBy : approvedBy;
+	const latest = verdicts.at(-1);
+	const displayName = (review: PRReviewEntry) => (review.isBot ? appI18n.t("pr.botSuffix", { name: review.reviewerId }) : review.reviewerId);
+	return {
+		key: "review",
+		label: verdicts.length > 0
+			? appI18n.t(changes ? "pr.review.changesRequestedBy" : "pr.review.approvedBy", { names: verdicts.map(displayName).join(", ") })
+			: appI18n.t(changes ? "pr.review.changesRequested" : "pr.review.approved"),
+		detail: latest ? verdictAge(latest.submittedAt) : reviewStatusDetail(pr),
+		href: latest?.reviewUrl || undefined,
+		breathe: false,
+		links: [],
+		tone: changes ? "warning" : "success",
+	};
+}
+
+// "2h ago", terse like the facts-age badge beside it; a verdict seconds old
+// reads "just now" rather than "now ago".
+function verdictAge(submittedAt: string): string {
+	const age = formatTimeTerse(submittedAt);
+	return appI18n.t(age === "now" ? "pr.review.verdictJustNow" : "pr.review.verdictAge", { age });
 }
 
 // A run recorded against a different head than the summary's current one is

@@ -711,6 +711,64 @@ describe("SessionInspector PR section", () => {
     ).toBeInTheDocument();
   });
 
+  // Issue #503: a draft reads as "Merge blocked · draft" to the provider
+  // whatever else is true, and the card used to stop there — an approved,
+  // green draft was indistinguishable from one nobody had looked at.
+  it("tells an approved draft from an unseen one: verdict, checks, and the draft as the only blocker", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const respond = commonGetsResponder();
+    const summary = prSummary(8, "draft", {
+      review: {
+        decision: "approved",
+        hasUnresolvedHumanComments: false,
+        unresolvedBy: [],
+        reviews: [{
+          autoInjectReview: false,
+          reviewUrl: "https://github.com/acme/repo/pull/8#pullrequestreview-2",
+          reviewerId: "ada",
+          submittedAt: new Date(Date.now() - 7_200_000).toISOString(),
+          verdict: "approved",
+        }],
+      },
+      mergeability: {
+        state: "blocked",
+        reasons: ["draft"],
+        prUrl: "https://github.com/acme/repo/pull/8",
+        conflictFiles: [],
+      },
+    });
+    getMock.mockImplementation(async (path: string) => path === "/api/v1/sessions/{sessionId}/pr"
+      ? { data: { prs: [summary], linkedPrs: [] } }
+      : respond(path));
+    // The workspace list agrees with the summaries, so the facts-convergence
+    // effect (#336) has nothing to reconcile during the test.
+    const fact = pr(8, "draft", { mergeability: "blocked" });
+    const workspaces: WorkspaceSummary[] = [{
+      id: "ws-1",
+      name: "my-app",
+      kind: "single_repo",
+      path: "/repo",
+      sessions: [session([fact])],
+    }];
+    renderWithQuery(<SessionInspector session={session([fact])} />, workspaces);
+    // Let the reads a mount starts land before asserting.
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+    const card = prSection("Pull request");
+    // The compact card renders the fact rows and the verdict line; the
+    // "Merge blocked · draft" headline stays at the presentation level, which
+    // the pr-display unit tests pin.
+    expect(card.getByText("Draft is the only blocker")).toBeInTheDocument();
+    expect(card.getByText("Checks passing")).toBeInTheDocument();
+    expect(card.getByText("2h ago")).toBeInTheDocument();
+    expect(card.getByRole("link", { name: /Approved by ada/ })).toHaveAttribute(
+      "href",
+      "https://github.com/acme/repo/pull/8#pullrequestreview-2",
+    );
+    // A draft is not mergeable from the card: the owner marks it ready first.
+    expect(card.queryByRole("button", { name: /Merge/ })).not.toBeInTheDocument();
+  });
+
   // Issue #403's live case on the real card: a card left open while the
   // provider went away kept its green verdict and Merge button on facts that
   // had gone stale underneath it, because nothing re-rendered it. The card

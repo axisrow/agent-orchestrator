@@ -257,7 +257,7 @@ describe("prCardPresentation", () => {
 	it.each(priorityCases)("renders the priority stack for %s", (_name, overrides, readiness) => {
 		const presentation = prCardPresentation(summary(overrides));
 		expect(presentation.statusRows?.map((status) => status.label)).toEqual(
-			readiness === "Mergeable" ? ["Checks passing", "Review status"] : overrides.mergeability?.state === "conflicting" ? ["Merge conflict", "Checks passing", "Review status"] : ["Checks failing", "Review status"],
+			readiness === "Mergeable" ? ["Checks passing", "Approved"] : overrides.mergeability?.state === "conflicting" ? ["Merge conflict", "Checks passing", "Approved"] : ["Checks failing", "Approved"],
 		);
 		expect(presentation.readiness?.label).toBe(readiness);
 		// The rows already state the conflict, checks, and approval, so the
@@ -625,6 +625,119 @@ describe("prCardPresentation", () => {
 
 		expect(presentation.primary.detail).toBe("GitLab currently reports this pull request can't be merged.");
 		expect(presentation.readiness?.detail).toBe("GitLab currently reports this pull request can't be merged.");
+	});
+});
+
+// A draft reads as blocked to the provider whatever else is true, so its card
+// used to stop at the "Merge blocked" headline (issue #503): no review
+// verdict, no checks, no verdict line naming what actually stands between it
+// and a merge.
+describe("prCardPresentation for a draft", () => {
+	const draft = (overrides: Partial<SessionPRSummary> = {}): Partial<SessionPRSummary> => ({
+		state: "draft",
+		mergeability: { state: "blocked", reasons: ["draft"], prUrl: "https://github.com/acme/repo/pull/7", conflictFiles: [] },
+		...overrides,
+	});
+	const adaApproval = {
+		reviews: [{
+			autoInjectReview: false,
+			reviewUrl: "https://github.com/acme/repo/pull/7#pullrequestreview-1",
+			reviewerId: "ada",
+			submittedAt: new Date(Date.now() - 7_200_000).toISOString(),
+			verdict: "approved" as const,
+		}],
+	};
+
+	it("names the verdict and the checks, and says the draft alone blocks", () => {
+		const presentation = prCardPresentation(
+			summary(draft({ review: { decision: "approved", hasUnresolvedHumanComments: false, unresolvedBy: [], ...adaApproval } })),
+		);
+
+		expect(presentation.statusRows?.map((row) => row.label)).toEqual(["Checks passing", "Approved by ada"]);
+		const reviewRow = presentation.statusRows?.find((row) => row.key === "review");
+		expect(reviewRow).toMatchObject({
+			tone: "success",
+			detail: "2h ago",
+			href: "https://github.com/acme/repo/pull/7#pullrequestreview-1",
+		});
+		expect(presentation.readiness).toMatchObject({ label: "Draft is the only blocker", tone: "neutral" });
+		expect(presentation.readiness?.detail).toBe("Approved with passing checks — mark it ready for review to merge.");
+		// Nothing else blocks, so the rows say it all and no failure is claimed.
+		expect(presentation.primary).toMatchObject({ key: "merge", label: "Merge blocked", tone: "warning" });
+	});
+
+	it("keeps a waiting review a blocker of its own", () => {
+		const presentation = prCardPresentation(
+			summary(draft({ review: { decision: "review_required", hasUnresolvedHumanComments: false, unresolvedBy: [] } })),
+		);
+
+		expect(presentation.statusRows?.find((row) => row.key === "review")).toMatchObject({
+			label: "Review status",
+			detail: "Required review not submitted",
+		});
+		expect(presentation.readiness?.label).toBe("Not mergeable yet");
+	});
+
+	it("keeps waiting for unread checks instead of calling the draft the only blocker", () => {
+		const presentation = prCardPresentation(
+			summary(draft({ ci: { autoInjectCI: true, state: "unknown", failingChecks: [] } })),
+		);
+
+		expect(presentation.readiness).toMatchObject({ label: "Checking merge readiness", tone: "neutral" });
+	});
+
+	it("reads a head nothing checks as blocked by the draft alone", () => {
+		const presentation = prCardPresentation(
+			summary(draft({
+				ci: { autoInjectCI: true, state: "none", failingChecks: [] },
+				review: { decision: "approved", hasUnresolvedHumanComments: false, unresolvedBy: [] },
+			})),
+		);
+
+		expect(presentation.readiness).toMatchObject({ label: "Draft is the only blocker", tone: "neutral" });
+	});
+
+	it("shows requested changes as a blocker beside the draft", () => {
+		const presentation = prCardPresentation(
+			summary(draft({
+				review: {
+					decision: "changes_requested",
+					hasUnresolvedHumanComments: false,
+					unresolvedBy: [],
+					reviews: [{
+						autoInjectReview: false,
+						reviewerId: "grace",
+						submittedAt: new Date(Date.now() - 86_400_000).toISOString(),
+						verdict: "changes_requested" as const,
+					}],
+				},
+			})),
+		);
+
+		expect(presentation.statusRows?.find((row) => row.key === "review")).toMatchObject({
+			label: "Changes requested by grace",
+			tone: "warning",
+			detail: "1d ago",
+		});
+		expect(presentation.readiness).toMatchObject({ label: "Not mergeable yet", tone: "error" });
+	});
+
+	it("reads a reviewer's newest verdict, so an approval after requested changes counts alone", () => {
+		const presentation = prCardPresentation(
+			summary(draft({
+				review: {
+					decision: "approved",
+					hasUnresolvedHumanComments: false,
+					unresolvedBy: [],
+					reviews: [
+						{ autoInjectReview: false, reviewerId: "grace", submittedAt: new Date(Date.now() - 86_400_000).toISOString(), verdict: "changes_requested" as const },
+						{ autoInjectReview: false, reviewerId: "grace", submittedAt: new Date(Date.now() - 3_600_000).toISOString(), verdict: "approved" as const },
+					],
+				},
+			})),
+		);
+
+		expect(presentation.statusRows?.map((row) => row.label)).toEqual(["Checks passing", "Approved by grace"]);
 	});
 });
 

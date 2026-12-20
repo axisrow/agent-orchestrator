@@ -166,7 +166,8 @@ describe("PRSummaryParts", () => {
 
 		expect(screen.getAllByText("Merge conflict")).toHaveLength(1);
 		expect(screen.getByText("Checks passing")).toBeInTheDocument();
-		expect(screen.getByText("Review status")).toBeInTheDocument();
+		// The review row carries the verdict in words, not a column label.
+		expect(screen.getByText("Approved")).toBeInTheDocument();
 		expect(screen.getByText("Not mergeable yet")).toBeInTheDocument();
 		expect(
 			screen.queryByText("One approval is sufficient, but the merge conflict still blocks this PR."),
