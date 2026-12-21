@@ -301,6 +301,45 @@ func TestSessionList_EnrichesPRColumnsAndKeepsFallbackFacts(t *testing.T) {
 	}
 }
 
+func TestSessionList_ShowsHarnessModelAndEffort(t *testing.T) {
+	cfg := setConfigEnv(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/sessions" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Query().Get("active") == "false" {
+			_, _ = io.WriteString(w, `{"sessions":[]}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"sessions":[
+			{"id":"demo-1","projectId":"demo","kind":"worker","harness":"claude-code","model":"claude-sonnet-5-5","effort":"high","activity":{"state":"working","lastActivityAt":"2026-06-02T12:00:00Z"},"isTerminated":false,"status":"working","prs":[]},
+			{"id":"demo-2","projectId":"demo","kind":"worker","harness":"codex","model":"gpt-6.1-sol","effort":"low","activity":{"state":"idle","lastActivityAt":"2026-06-02T11:55:00Z"},"isTerminated":false,"status":"idle","prs":[]},
+			{"id":"demo-3","projectId":"demo","kind":"worker","harness":"codex","model":"gpt-6.1-sol","activity":{"state":"idle","lastActivityAt":"2026-06-02T11:50:00Z"},"isTerminated":false,"status":"idle","prs":[]}
+		]}`)
+	}))
+	t.Cleanup(srv.Close)
+	writeRunFileFor(t, cfg, srv)
+
+	out, errOut, err := executeCLI(t, Deps{
+		ProcessAlive: func(int) bool { return true },
+		Now:          func() time.Time { return time.Date(2026, 6, 2, 12, 5, 0, 0, time.UTC) },
+	}, "session", "ls", "--project", "demo")
+	if err != nil {
+		t.Fatalf("session ls failed: %v\nstderr=%s", err, errOut)
+	}
+	want := `demo:
+  SESSION  ROLE    HARNESS      MODEL              EFFORT  BRANCH  PR  CI  REVIEW  THREADS  ACTIVITY  AGE
+  demo-1   worker  claude-code  claude-sonnet-5-5  high    -       -   -   -       0        working   5m ago
+  demo-2   worker  codex        gpt-6.1-sol        low     -       -   -   -       0        idle      10m ago
+  demo-3   worker  codex        gpt-6.1-sol        -       -       -   -   -       0        idle      15m ago
+`
+	if out != want {
+		t.Fatalf("session ls table =\n%s\nwant:\n%s", out, want)
+	}
+}
+
 func TestSessionList_ThreadCountUnknownVersusObservedZero(t *testing.T) {
 	cfg := setConfigEnv(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
