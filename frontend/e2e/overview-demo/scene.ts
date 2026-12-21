@@ -79,12 +79,12 @@ export const milestones = [
 ] as const;
 
 export function plannedCount(time: number) {
-	return Math.min(plan.length, Math.max(0, Math.round((time - 15) * 2.5)));
+	return Math.min(plan.length, Math.max(0, Math.floor(time * 2.5 - 15 * 2.5)));
 }
 
 export function snapshot(time: number) {
 	if (time < 15) return background;
-	const started = Math.max(0, Math.round((time - 20) * 3) + 1);
+	const started = Math.max(0, Math.floor(time * 3 - 20 * 3) + 1);
 	const sessions = plan.slice(0, started).map((title, i): WorkspaceSession => {
 		const payment = i === 2;
 		const number = 501 + i;
