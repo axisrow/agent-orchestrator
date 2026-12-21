@@ -342,6 +342,26 @@ describe("prCardPresentation", () => {
 		expect(presentation.readiness?.detail).toBe("Waiting for the latest checks and review state.");
 	});
 
+	// Only a verdict still being reached shows live progress (issue #387). A
+	// reached verdict, a failed readiness check and a stale snapshot stay still
+	// (#170, #306, #403).
+	const readinessBreatheCases: Array<[string, Partial<SessionPRSummary>, string, boolean]> = [
+		["checks running", { ci: { autoInjectCI: true, state: "pending", failingChecks: [] }, mergeability: { state: "unknown", reasons: [], prUrl: "https://github.com/acme/repo/pull/7" } }, "Checking merge readiness", true],
+		["checks loading", { ci: { autoInjectCI: true, state: "unknown", failingChecks: [] } }, "Checking merge readiness", true],
+		["checks passed and approved, mergeability still unknown", { mergeability: { state: "unknown", reasons: [], prUrl: "https://github.com/acme/repo/pull/7" } }, "Checking merge readiness", true],
+		["mergeable", {}, "Mergeable", false],
+		["review required", { review: { decision: "review_required", hasUnresolvedHumanComments: false, unresolvedBy: [] } }, "Not mergeable yet", false],
+		["checks failing", { ci: { autoInjectCI: true, state: "failing", failingChecks: [] } }, "Not mergeable yet", false],
+		["readiness check failed", { ci: { autoInjectCI: true, state: "unknown", failingChecks: [] }, mergeability: { state: "unknown", reasons: [], prUrl: "https://github.com/acme/repo/pull/7" }, readinessCheck: { attempts: 3, lastError: "connection reset by peer", lastFailedAt: new Date(Date.now() - 30_000).toISOString(), nextRetryAt: new Date(Date.now() + 45_000).toISOString() } }, "Readiness check failed", false],
+		["stale facts", { ci: { autoInjectCI: true, state: "pending", failingChecks: [] }, mergeability: { state: "unknown", reasons: [], prUrl: "https://github.com/acme/repo/pull/7" }, lastSeenAt: new Date(Date.now() - 41 * 60_000).toISOString() }, "Facts 41m old", false],
+	];
+	it.each(readinessBreatheCases)("shows live progress on the readiness line only while it is being reached: %s", (_name, overrides, label, breathe) => {
+		const presentation = prCardPresentation(summary(overrides));
+
+		expect(presentation.readiness?.label).toBe(label);
+		expect(Boolean(presentation.readiness?.breathe)).toBe(breathe);
+	});
+
 	it("shows an explicit readiness-check failure with the reason and retry schedule (issue #306)", () => {
 		const presentation = prCardPresentation(
 			summary({
