@@ -568,6 +568,14 @@ func (r SessionRecord) ControllerOwner() SessionControllerOwner {
 	}
 }
 
+// LaunchClaimed reports whether a start has committed to this row, or is still
+// running: the rollback of an earlier failed start must then leave it alone.
+func (r SessionRecord) LaunchClaimed() bool {
+	return r.ProvisionState.IsProvisioning() ||
+		r.Metadata.RuntimeHandleID != "" || r.Metadata.RuntimeLaunchID != "" ||
+		r.Metadata.ProviderConversationID != "" || r.Metadata.ControllerGeneration != ""
+}
+
 // Session is the read-model returned across the API boundary: a SessionRecord
 // plus derived display facts. None of Status, SCMStatus, or KanbanColumn is
 // persisted.

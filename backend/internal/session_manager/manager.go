@@ -286,6 +286,7 @@ type lifecycleRecorder interface {
 	ActivateChatAgentSwitchTarget(ctx context.Context, activation domain.AgentSwitchChatTargetActivation) (bool, error)
 	ApplyActivitySignal(ctx context.Context, id domain.SessionID, signal ports.ActivitySignal) error
 	MarkTerminated(ctx context.Context, id domain.SessionID) error
+	MarkTerminatedIfUnlaunched(ctx context.Context, id domain.SessionID) (terminated bool, err error)
 }
 
 // ShellTerminalCloser gates a session's scoped shell terminals around every
@@ -2727,29 +2728,11 @@ func (m *Manager) retrySpawnFailedTerminated(id domain.SessionID, cause error) {
 // parkUnlaunchedSpawn retries parking a failed spawn's row unless a later
 // start has taken the row over or there is nothing left to park.
 func (m *Manager) parkUnlaunchedSpawn(ctx context.Context, id domain.SessionID) error {
-	rec, found, err := m.store.GetSession(ctx, id)
-	if err != nil {
-		return err
+	parked, err := m.lcm.MarkTerminatedIfUnlaunched(ctx, id)
+	if err == nil && !parked && m.logger != nil {
+		m.logger.Info("spawn rollback: nothing left to park; the session is terminal, gone, or a later start owns it", "sessionID", id)
 	}
-	if !found || rec.IsTerminated {
-		return nil
-	}
-	if launchClaimed(rec) {
-		if m.logger != nil {
-			m.logger.Info("spawn rollback: a later start owns the session; leaving it as is", "sessionID", id)
-		}
-		return nil
-	}
-	return m.lcm.MarkTerminated(ctx, id)
-}
-
-// launchClaimed reports whether a row carries what a start commits, or says a
-// start is still running: the rollback of an earlier failed start must then
-// leave the row alone.
-func launchClaimed(rec domain.SessionRecord) bool {
-	return rec.ProvisionState.IsProvisioning() ||
-		rec.Metadata.RuntimeHandleID != "" || rec.Metadata.RuntimeLaunchID != "" ||
-		rec.Metadata.ProviderConversationID != "" || rec.Metadata.ControllerGeneration != ""
+	return err
 }
 
 // markSpawnFailedTerminatedWithoutWorkspace parks a spawn failure after the

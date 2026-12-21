@@ -2107,18 +2107,35 @@ func (m *Manager) ActivateChatAgentSwitchTarget(
 // session's Docker containers via the optional ContainerReaper (#2652) as its one
 // built-in external side effect.
 func (m *Manager) MarkTerminated(ctx context.Context, id domain.SessionID) error {
+	_, err := m.terminate(ctx, id, false)
+	return err
+}
+
+// MarkTerminatedIfUnlaunched is MarkTerminated for a row that no start has
+// committed to. Once a later start has claimed the row it leaves the row alone,
+// deciding that on the row it is about to write, under the lifecycle lock, so a
+// start cannot land between the check and the write. terminated is false when
+// the row was already terminal, had vanished, or is claimed.
+func (m *Manager) MarkTerminatedIfUnlaunched(ctx context.Context, id domain.SessionID) (bool, error) {
+	return m.terminate(ctx, id, true)
+}
+
+func (m *Manager) terminate(ctx context.Context, id domain.SessionID, unlessLaunched bool) (bool, error) {
 	for {
 		if err := ctx.Err(); err != nil {
-			return err
+			return false, err
 		}
 		rec, ok, err := m.store.GetSession(ctx, id)
 		if err != nil || !ok {
-			return err
+			return false, err
 		}
 		if rec.IsTerminated {
 			m.reapSessionContainers(ctx, id)
 			m.teardownReviewer(ctx, id)
-			return nil
+			return false, nil
+		}
+		if unlessLaunched && rec.LaunchClaimed() {
+			return false, nil
 		}
 
 		launchID := rec.Metadata.RuntimeLaunchID
@@ -2133,12 +2150,16 @@ func (m *Manager) MarkTerminated(ctx context.Context, id domain.SessionID) error
 			terminationApplied
 			terminationAlreadyApplied
 			terminationLaunchChanged
+			terminationClaimed
 		)
 		outcome := terminationChanged
 		err = m.mutate(ctx, id, func(cur domain.SessionRecord, now time.Time) (domain.SessionRecord, bool) {
 			switch {
 			case cur.IsTerminated:
 				outcome = terminationAlreadyApplied
+				return cur, false
+			case unlessLaunched && cur.LaunchClaimed():
+				outcome = terminationClaimed
 				return cur, false
 			case cur.Metadata.RuntimeLaunchID != launchID:
 				outcome = terminationLaunchChanged
@@ -2155,16 +2176,18 @@ func (m *Manager) MarkTerminated(ctx context.Context, id domain.SessionID) error
 			}
 		})
 		if err != nil {
-			return err
+			return false, err
 		}
 		switch outcome {
 		case terminationApplied, terminationAlreadyApplied:
 			m.reapSessionContainers(ctx, id)
 			m.teardownReviewer(ctx, id)
 			m.finalizeTerminatedReports(ctx, id)
-			return nil
+			return outcome == terminationApplied, nil
 		case terminationLaunchChanged:
-			return fmt.Errorf("lifecycle: runtime launch changed while terminating session %q", id)
+			return false, fmt.Errorf("lifecycle: runtime launch changed while terminating session %q", id)
+		case terminationClaimed:
+			return false, nil
 		default:
 			// A same-launch session write changed revision after usage was
 			// finalized. Retry from a fresh snapshot so termination and usage

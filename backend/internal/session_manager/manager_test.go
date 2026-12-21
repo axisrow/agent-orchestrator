@@ -728,6 +728,14 @@ func (l *fakeLCM) MarkTerminated(ctx context.Context, id domain.SessionID) error
 	return nil
 }
 
+func (l *fakeLCM) MarkTerminatedIfUnlaunched(ctx context.Context, id domain.SessionID) (bool, error) {
+	rec, ok := l.store.sessions[id]
+	if !ok || rec.IsTerminated || rec.LaunchClaimed() {
+		return false, nil
+	}
+	return true, l.MarkTerminated(ctx, id)
+}
+
 type fakeRuntime struct {
 	createErr          error
 	createErrSequence  []error
@@ -3544,6 +3552,15 @@ type stallThenParkLCM struct {
 }
 
 func (l *stallThenParkLCM) MarkTerminated(ctx context.Context, id domain.SessionID) error {
+	return l.park(ctx, id)
+}
+
+func (l *stallThenParkLCM) MarkTerminatedIfUnlaunched(ctx context.Context, id domain.SessionID) (bool, error) {
+	err := l.park(ctx, id)
+	return err == nil, err
+}
+
+func (l *stallThenParkLCM) park(ctx context.Context, id domain.SessionID) error {
 	if l.stalls > 0 {
 		l.stalls--
 		l.timedOut++
@@ -3594,46 +3611,45 @@ func TestSpawn_FailedRollbackTerminationIsRetriedInBackground(t *testing.T) {
 	}
 }
 
-// relaunchRace replays, while the rollback's own termination write is stalled,
-// what a later start or a kill commits on the same row, then reports the
-// background retry's row read: the first one after that stall.
-type relaunchRace struct {
-	relaunch  func(*domain.SessionRecord)
-	inspected chan struct{}
-	reads     int
-}
-
-type relaunchRaceStore struct {
-	*fakeStore
-	race *relaunchRace
-}
-
-func (s *relaunchRaceStore) GetSession(ctx context.Context, id domain.SessionID) (domain.SessionRecord, bool, error) {
-	rec, found, err := s.fakeStore.GetSession(ctx, id)
-	if s.race.relaunch == nil {
-		s.race.reads++
-		if s.race.reads == 1 {
-			close(s.race.inspected)
-		}
-	}
-	return rec, found, err
-}
-
-type relaunchRaceLCM struct {
+// lateStartLCM stalls the rollback's own termination write. The retry's write
+// then replays, on the same row, what a later start or a kill commits.
+type lateStartLCM struct {
 	*fakeLCM
-	race *relaunchRace
+	commit    func(*domain.SessionRecord)
+	inspected chan struct{}
+	signal    sync.Once
+	stalled   bool
+	calls     int
 }
 
-func (l *relaunchRaceLCM) MarkTerminated(ctx context.Context, id domain.SessionID) error {
-	if l.race.relaunch == nil {
-		return l.fakeLCM.MarkTerminated(ctx, id)
+func (l *lateStartLCM) MarkTerminated(ctx context.Context, id domain.SessionID) error {
+	if !l.stalled {
+		l.stalled = true
+		<-ctx.Done()
+		return ctx.Err()
 	}
+	l.commitOn(id)
+	err := l.fakeLCM.MarkTerminated(ctx, id)
+	l.report()
+	return err
+}
+
+func (l *lateStartLCM) MarkTerminatedIfUnlaunched(ctx context.Context, id domain.SessionID) (bool, error) {
+	l.commitOn(id)
+	parked, err := l.fakeLCM.MarkTerminatedIfUnlaunched(ctx, id)
+	l.report()
+	return parked, err
+}
+
+func (l *lateStartLCM) commitOn(id domain.SessionID) {
+	l.calls++
 	rec := l.store.sessions[id]
-	l.race.relaunch(&rec)
+	l.commit(&rec)
 	l.store.sessions[id] = rec
-	<-ctx.Done()
-	l.race.relaunch = nil
-	return ctx.Err()
+}
+
+func (l *lateStartLCM) report() {
+	l.signal.Do(func() { close(l.inspected) })
 }
 
 func TestSpawn_FailedRollbackRetryLeavesRelaunchedRowAlone(t *testing.T) {
@@ -3656,15 +3672,14 @@ func TestSpawn_FailedRollbackRetryLeavesRelaunchedRowAlone(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			base := newFakeStore()
 			base.projects["mer"] = domain.ProjectRecord{ID: "mer", Config: testRoleAgents()}
-			lcm := &fakeLCM{store: base}
-			race := &relaunchRace{relaunch: tc.relaunch, inspected: make(chan struct{})}
+			lcm := &lateStartLCM{fakeLCM: &fakeLCM{store: base}, commit: tc.relaunch, inspected: make(chan struct{})}
 			m := New(Deps{
 				Runtime:   &fakeRuntime{createErr: errors.New("pty host unavailable")},
 				Agents:    singleAgent{agent: &recordingAgent{}},
 				Workspace: &fakeWorkspace{destroyErr: errors.New("worktree locked")},
-				Store:     &relaunchRaceStore{fakeStore: base, race: race},
+				Store:     base,
 				Messenger: &fakeMessenger{},
-				Lifecycle: &relaunchRaceLCM{fakeLCM: lcm, race: race},
+				Lifecycle: lcm,
 				DataDir:   t.TempDir(),
 				LookPath:  func(string) (string, error) { return "/bin/true", nil },
 			})
@@ -3674,13 +3689,13 @@ func TestSpawn_FailedRollbackRetryLeavesRelaunchedRowAlone(t *testing.T) {
 				t.Fatalf("Spawn err = %v, want runtime failure", err)
 			}
 			select {
-			case <-race.inspected:
+			case <-lcm.inspected:
 			case <-time.After(5 * time.Second):
-				t.Fatal("background retry never re-read the row before parking it")
+				t.Fatal("background retry never reached its termination write")
 			}
 			time.Sleep(50 * time.Millisecond)
-			if race.reads != 1 {
-				t.Fatalf("background retry row reads = %d, want it to stop after one", race.reads)
+			if lcm.calls != 1 {
+				t.Fatalf("background retry termination writes = %d, want it to stop after one", lcm.calls)
 			}
 			if lcm.terminated["mer-1"] != 0 {
 				t.Fatalf("background retry parked a row a later start owns: MarkTerminated calls = %d", lcm.terminated["mer-1"])
