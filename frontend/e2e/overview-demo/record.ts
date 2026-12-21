@@ -42,7 +42,7 @@ test("Обзор · 100 агентов", async ({ page, baseURL }) => {
 	const controls = page.getByRole("group", { name: "Воркеры" }).getByRole("button");
 	const waitButton = controls.filter({ hasText: "Ждут ответа" });
 	const reviewLink = page.locator('[data-session-row][data-session-id="worker-2"]').getByRole("link");
-	const list = page.locator("main").filter({ has: controls });
+	const list = page.locator("main:has(> .overview-sticky-titlebar)");
 
 	// The footer and pointer are recording annotations. All status cells and filters belong to AO.
 	await page.addStyleTag({
