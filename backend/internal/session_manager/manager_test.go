@@ -3534,6 +3534,164 @@ func TestSpawn_RollbackGivesEachCleanupStepAFreshDeadline(t *testing.T) {
 	}
 }
 
+// stallThenParkLCM fails MarkTerminated the way the real lifecycle manager does
+// when the session read outlasts the caller's budget, then parks normally.
+type stallThenParkLCM struct {
+	*fakeLCM
+	stalls   int
+	timedOut int
+	parked   chan struct{}
+}
+
+func (l *stallThenParkLCM) MarkTerminated(ctx context.Context, id domain.SessionID) error {
+	if l.stalls > 0 {
+		l.stalls--
+		l.timedOut++
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	err := l.fakeLCM.MarkTerminated(ctx, id)
+	if err == nil {
+		close(l.parked)
+	}
+	return err
+}
+
+func TestSpawn_FailedRollbackTerminationIsRetriedInBackground(t *testing.T) {
+	previousBudget, previousDelay := spawnRollbackBudget, spawnRollbackRetryDelay
+	spawnRollbackBudget, spawnRollbackRetryDelay = 10*time.Millisecond, time.Millisecond
+	t.Cleanup(func() { spawnRollbackBudget, spawnRollbackRetryDelay = previousBudget, previousDelay })
+
+	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Config: testRoleAgents()}
+	lcm := &stallThenParkLCM{fakeLCM: &fakeLCM{store: st}, stalls: 1, parked: make(chan struct{})}
+	m := New(Deps{
+		Runtime:   &fakeRuntime{createErr: errors.New("pty host unavailable")},
+		Agents:    singleAgent{agent: &recordingAgent{}},
+		Workspace: &fakeWorkspace{destroyErr: errors.New("worktree locked")},
+		Store:     st,
+		Messenger: &fakeMessenger{},
+		Lifecycle: lcm,
+		DataDir:   t.TempDir(),
+		LookPath:  func(string) (string, error) { return "/bin/true", nil },
+	})
+
+	_, _, _, err := m.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker})
+	if !errors.Is(err, ErrRuntimeCreate) {
+		t.Fatalf("Spawn err = %v, want runtime failure", err)
+	}
+	if lcm.timedOut != 1 {
+		t.Fatalf("rollback termination timeouts = %d, want 1", lcm.timedOut)
+	}
+	select {
+	case <-lcm.parked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("failed spawn stayed live after its rollback timed out")
+	}
+	rec := st.sessions["mer-1"]
+	if !rec.IsTerminated || rec.Activity.State != domain.ActivityExited {
+		t.Fatalf("session terminated = %t, activity = %s, want terminated and exited", rec.IsTerminated, rec.Activity.State)
+	}
+}
+
+// relaunchRace replays, while the rollback's own termination write is stalled,
+// what a later start or a kill commits on the same row, then reports the
+// background retry's row read: the first one after that stall.
+type relaunchRace struct {
+	relaunch  func(*domain.SessionRecord)
+	inspected chan struct{}
+	reads     int
+}
+
+type relaunchRaceStore struct {
+	*fakeStore
+	race *relaunchRace
+}
+
+func (s *relaunchRaceStore) GetSession(ctx context.Context, id domain.SessionID) (domain.SessionRecord, bool, error) {
+	rec, found, err := s.fakeStore.GetSession(ctx, id)
+	if s.race.relaunch == nil {
+		s.race.reads++
+		if s.race.reads == 1 {
+			close(s.race.inspected)
+		}
+	}
+	return rec, found, err
+}
+
+type relaunchRaceLCM struct {
+	*fakeLCM
+	race *relaunchRace
+}
+
+func (l *relaunchRaceLCM) MarkTerminated(ctx context.Context, id domain.SessionID) error {
+	if l.race.relaunch == nil {
+		return l.fakeLCM.MarkTerminated(ctx, id)
+	}
+	rec := l.store.sessions[id]
+	l.race.relaunch(&rec)
+	l.store.sessions[id] = rec
+	<-ctx.Done()
+	l.race.relaunch = nil
+	return ctx.Err()
+}
+
+func TestSpawn_FailedRollbackRetryLeavesRelaunchedRowAlone(t *testing.T) {
+	previousBudget, previousDelay := spawnRollbackBudget, spawnRollbackRetryDelay
+	spawnRollbackBudget, spawnRollbackRetryDelay = 10*time.Millisecond, time.Millisecond
+	t.Cleanup(func() { spawnRollbackBudget, spawnRollbackRetryDelay = previousBudget, previousDelay })
+
+	for _, tc := range []struct {
+		name       string
+		relaunch   func(*domain.SessionRecord)
+		terminated bool
+	}{
+		{name: "runtime handle", relaunch: func(rec *domain.SessionRecord) { rec.Metadata.RuntimeHandleID = "relaunched" }},
+		{name: "launch id", relaunch: func(rec *domain.SessionRecord) { rec.Metadata.RuntimeLaunchID = "launch-2" }},
+		{name: "provider conversation", relaunch: func(rec *domain.SessionRecord) { rec.Metadata.ProviderConversationID = "thread-2" }},
+		{name: "controller generation", relaunch: func(rec *domain.SessionRecord) { rec.Metadata.ControllerGeneration = "generation-2" }},
+		{name: "start in progress", relaunch: func(rec *domain.SessionRecord) { rec.ProvisionState = domain.SessionProvisionProvisioning }},
+		{name: "already terminated", relaunch: func(rec *domain.SessionRecord) { rec.IsTerminated = true }, terminated: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := newFakeStore()
+			base.projects["mer"] = domain.ProjectRecord{ID: "mer", Config: testRoleAgents()}
+			lcm := &fakeLCM{store: base}
+			race := &relaunchRace{relaunch: tc.relaunch, inspected: make(chan struct{})}
+			m := New(Deps{
+				Runtime:   &fakeRuntime{createErr: errors.New("pty host unavailable")},
+				Agents:    singleAgent{agent: &recordingAgent{}},
+				Workspace: &fakeWorkspace{destroyErr: errors.New("worktree locked")},
+				Store:     &relaunchRaceStore{fakeStore: base, race: race},
+				Messenger: &fakeMessenger{},
+				Lifecycle: &relaunchRaceLCM{fakeLCM: lcm, race: race},
+				DataDir:   t.TempDir(),
+				LookPath:  func(string) (string, error) { return "/bin/true", nil },
+			})
+
+			_, _, _, err := m.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker})
+			if !errors.Is(err, ErrRuntimeCreate) {
+				t.Fatalf("Spawn err = %v, want runtime failure", err)
+			}
+			select {
+			case <-race.inspected:
+			case <-time.After(5 * time.Second):
+				t.Fatal("background retry never re-read the row before parking it")
+			}
+			time.Sleep(50 * time.Millisecond)
+			if race.reads != 1 {
+				t.Fatalf("background retry row reads = %d, want it to stop after one", race.reads)
+			}
+			if lcm.terminated["mer-1"] != 0 {
+				t.Fatalf("background retry parked a row a later start owns: MarkTerminated calls = %d", lcm.terminated["mer-1"])
+			}
+			if rec := base.sessions["mer-1"]; rec.IsTerminated != tc.terminated {
+				t.Fatalf("row terminated = %t, want %t", rec.IsTerminated, tc.terminated)
+			}
+		})
+	}
+}
+
 type cancelingCreateWorkspace struct {
 	*fakeWorkspace
 	cancel context.CancelFunc

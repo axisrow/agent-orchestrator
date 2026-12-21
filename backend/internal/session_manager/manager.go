@@ -2407,6 +2407,10 @@ func (m *Manager) destroySpawnWorkspace(ctx context.Context, ws ports.WorkspaceI
 
 var spawnRollbackBudget = 30 * time.Second
 
+// spawnRollbackRetryDelay starts the backoff between background attempts to
+// park a failed spawn whose rollback write did not land.
+var spawnRollbackRetryDelay = time.Second
+
 func spawnRollbackContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -2687,8 +2691,65 @@ func (m *Manager) markSpawnFailedTerminated(ctx context.Context, id domain.Sessi
 	// (#296's leftover row). Log so that failure is diagnosable.
 	if err := m.lcm.MarkTerminated(ctx, id); err != nil {
 		m.logger.Warn("spawn rollback: mark seed row terminated failed", "session", id, "err", err)
+		m.retrySpawnFailedTerminated(id, err)
 	}
 	m.cleanupSystemPromptDir(id)
+}
+
+// retrySpawnFailedTerminated parks a failed spawn in the background until the
+// write lands: the rollback budget can expire on a stalled store, and nothing
+// else revisits a row the rollback left un-terminated.
+func (m *Manager) retrySpawnFailedTerminated(id domain.SessionID, cause error) {
+	bg := m.backgroundContext
+	if bg == nil {
+		bg = context.Background()
+	}
+	if m.logger != nil {
+		m.logger.Warn("spawn rollback: parking failed spawn as terminated failed; retrying in the background", "sessionID", id, "error", cause)
+	}
+	// Read here, not in the goroutine: tests swap both while a retry is pending.
+	delay, budget := spawnRollbackRetryDelay, spawnRollbackBudget
+	go func() {
+		for ; ; delay = min(2*delay, budget) {
+			if sleepContext(bg, delay) != nil {
+				return
+			}
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(bg), budget)
+			err := m.parkUnlaunchedSpawn(ctx, id)
+			cancel()
+			if err == nil {
+				return
+			}
+		}
+	}()
+}
+
+// parkUnlaunchedSpawn retries parking a failed spawn's row unless a later
+// start has taken the row over or there is nothing left to park.
+func (m *Manager) parkUnlaunchedSpawn(ctx context.Context, id domain.SessionID) error {
+	rec, found, err := m.store.GetSession(ctx, id)
+	if err != nil {
+		return err
+	}
+	if !found || rec.IsTerminated {
+		return nil
+	}
+	if launchClaimed(rec) {
+		if m.logger != nil {
+			m.logger.Info("spawn rollback: a later start owns the session; leaving it as is", "sessionID", id)
+		}
+		return nil
+	}
+	return m.lcm.MarkTerminated(ctx, id)
+}
+
+// launchClaimed reports whether a row carries what a start commits, or says a
+// start is still running: the rollback of an earlier failed start must then
+// leave the row alone.
+func launchClaimed(rec domain.SessionRecord) bool {
+	return rec.ProvisionState.IsProvisioning() ||
+		rec.Metadata.RuntimeHandleID != "" || rec.Metadata.RuntimeLaunchID != "" ||
+		rec.Metadata.ProviderConversationID != "" || rec.Metadata.ControllerGeneration != ""
 }
 
 // markSpawnFailedTerminatedWithoutWorkspace parks a spawn failure after the
