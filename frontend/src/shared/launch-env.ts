@@ -38,3 +38,20 @@ export function linksExternalPreloadArgs(env: Record<string, string | undefined>
 export function linksExternalFromArgv(argv: readonly string[]): boolean {
 	return argv.includes(LINKS_EXTERNAL_ARG);
 }
+
+/** AO_TERMINAL_READ_ONLY=1: render worker terminals view-only; manual input never reaches the worker. */
+export const TERMINAL_READ_ONLY_ARG = "--ao-terminal-read-only";
+
+export function terminalReadOnlyFromEnv(env: Record<string, string | undefined>): boolean {
+	return env.AO_TERMINAL_READ_ONLY === "1";
+}
+
+/** Main process: the additionalArguments list to hand the shell WebContentsView. */
+export function terminalReadOnlyPreloadArgs(env: Record<string, string | undefined>): string[] {
+	return terminalReadOnlyFromEnv(env) ? [TERMINAL_READ_ONLY_ARG] : [];
+}
+
+/** Preload: whether the main process passed the flag through webPreferences. */
+export function terminalReadOnlyFromArgv(argv: readonly string[]): boolean {
+	return argv.includes(TERMINAL_READ_ONLY_ARG);
+}

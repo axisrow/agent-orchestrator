@@ -2401,6 +2401,7 @@
 	"terminal.preparingOrchestrator": "Preparing the orchestrator terminal. This can take a moment while AO creates the workspace and starts the agent.",
 	"terminal.preparingWorker": "Preparing the worker terminal. This can take a moment while AO creates the workspace and starts the agent.",
 	"terminal.reattaching": "Terminal disconnected — reattaching…",
+	"terminal.readOnlyNotice": "View only — input disabled",
 	"terminal.restoreSession": "Restore session",
 	"terminal.restoreToContinue": "Restore the session to attach a live terminal and continue writing.",
 	"terminal.reviewerEnded": "This reviewer terminal has ended. Re-run review from the summary panel, or switch back to the agent terminal.",

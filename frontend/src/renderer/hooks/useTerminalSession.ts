@@ -27,8 +27,18 @@ import { recordDirectWorkerInteraction } from "../lib/session-management-telemet
  * The slice of xterm's Terminal the attachment needs. Structural, so tests can
  * drive the hook with a tiny fake instead of a real xterm + DOM.
  */
-export type TerminalUserInputSource = "keyboard" | "paste" | "composition" | "shortcut" | "wheel" | "protocol";
+export type TerminalUserInputSource = "keyboard" | "paste" | "composition" | "shortcut" | "app" | "wheel" | "protocol";
 export type TerminalWriteSource = "live" | "replay";
+
+// Human channels a view-only worker terminal must refuse. Wheel keeps scrolling
+// alive, protocol replies keep the TUI healthy, and "app" is AO's own
+// programmatic delivery (sendUserInput callers).
+const MANUAL_INPUT_SOURCES: ReadonlySet<TerminalUserInputSource> = new Set([
+	"keyboard",
+	"paste",
+	"composition",
+	"shortcut",
+]);
 
 export type AttachableTerminal = {
 	cols: number;
@@ -83,6 +93,8 @@ export type UseTerminalSessionOptions = {
 	daemonReady: boolean;
 	/** Refuse user bytes without detaching while a controller handoff owns input. */
 	inputDisabled?: boolean;
+	/** View-only mode: refuse manual input (typing, paste, shortcuts, mouse reports) while output, scrolling, and AO's own sends continue. */
+	readOnly?: boolean;
 	/** Coalesce and cover the initial replay. Disable for non-retained reviewer panes. */
 	coverInitialReplay?: boolean;
 	/** Keep the initial cover up until the terminal emits its first bytes. */
@@ -895,6 +907,11 @@ export function useTerminalSession(session: WorkspaceSession | undefined, option
 			// Agent color-scheme bytes are not human input — forwarding them must not
 			// flush the replay gate or reveal the tail (that was the theme-toggle jank).
 			if (optionsRef.current.inputDisabled || optionsRef.current.isVisible === false) {
+				return false;
+			}
+			// View-only mode reads the option live from optionsRef, so it holds across
+			// every reconnect of this attachment without any state to restore.
+			if (optionsRef.current.readOnly && MANUAL_INPUT_SOURCES.has(source)) {
 				return false;
 			}
 			// Input is accepted from `opened`, which lands before the replay — so a
