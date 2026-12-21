@@ -736,6 +736,10 @@ func (l *fakeLCM) MarkTerminatedIfUnlaunched(ctx context.Context, id domain.Sess
 	return true, l.MarkTerminated(ctx, id)
 }
 
+func (l *fakeLCM) WriteSessionRow(ctx context.Context, write func(context.Context) error) error {
+	return write(ctx)
+}
+
 type fakeRuntime struct {
 	createErr          error
 	createErrSequence  []error

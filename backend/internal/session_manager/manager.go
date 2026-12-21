@@ -287,6 +287,7 @@ type lifecycleRecorder interface {
 	ApplyActivitySignal(ctx context.Context, id domain.SessionID, signal ports.ActivitySignal) error
 	MarkTerminated(ctx context.Context, id domain.SessionID) error
 	MarkTerminatedIfUnlaunched(ctx context.Context, id domain.SessionID) (terminated bool, err error)
+	WriteSessionRow(ctx context.Context, write func(context.Context) error) error
 }
 
 // ShellTerminalCloser gates a session's scoped shell terminals around every
