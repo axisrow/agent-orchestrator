@@ -1,8 +1,12 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useTranslation } from "react-i18next";
-import { Archive, ChevronRight, Folder, FolderOpen, GitPullRequest, Loader2, Trash2, TriangleAlert, X } from "lucide-react";
-import { getKanbanColumnView, sessionLifecycleRunning, sessionLifecycleState, sessionLifecycleStateView } from "@aoagents/product-ui";
+import {
+	Archive, ChevronRight, CircleCheck, CircleHelp, CircleX, Clock3, Eye, Folder, FolderOpen,
+	GitMerge, GitPullRequest, GitPullRequestClosed, GitPullRequestDraft, Loader2,
+	MessageCircleQuestion, PencilLine, ShieldQuestion, Trash2, TriangleAlert, X,
+} from "lucide-react";
+import { getKanbanColumnView, sessionLifecycleState, sessionLifecycleStateView } from "@aoagents/product-ui";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { OverviewOrphans, OverviewResources } from "./OverviewResources";
 import { OrchestratorIcon } from "./icons";
@@ -13,25 +17,35 @@ import { Button } from "./ui/button";
 import { Checkbox } from "./ui/checkbox";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select";
 import { Skeleton } from "./ui/skeleton";
+import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
+import type { SessionPRSummary } from "../hooks/useSessionScmSummary";
 import { useTerminateSession } from "../hooks/useTerminateSession";
 import { useCleanupWorktrees, useWorktreesQuery, type WorktreeUsage } from "../hooks/useWorktrees";
 import { useStuckDeliveriesBySession } from "../hooks/useStuckDeliveries";
 import { useProcessInventoryQuery } from "../hooks/useProcessInventoryQuery";
 import { useWorkspaceQuery } from "../hooks/useWorkspaceQuery";
 import type { KanbanColumn, WorkspaceSession, WorkspaceSummary } from "../types/workspace";
-import { sortedPRs } from "../types/workspace";
 import { apiErrorMessage } from "../lib/api-client";
 import { formatBytes } from "../lib/format-bytes";
 import { formatTimeCompact, formatTimeTerse } from "../lib/format-time";
 import { projectNavigateTarget, sessionNavigateTarget } from "../lib/navigate-to-session";
 import { prCanMerge, sessionPRDisplaySummaries } from "../lib/pr-display";
-import { getOrchestratorStatusDotView, getSessionStatusDotView } from "../lib/session-presentation";
+import { getOrchestratorStatusDotView } from "../lib/session-presentation";
 import { hidesShellTopbar } from "../lib/platform";
 import { useUiStore } from "../stores/ui-store";
 import type { MessageKey } from "../i18n";
 import { cn } from "../lib/utils";
 
-type StatusFilter = "all" | "working" | "idle" | "blocked" | "exited";
+const WORKER_FILTERS = [
+	["working", "overview.filterWorking"],
+	["blocked", "overview.filterBlocked"],
+	["idle", "overview.filterIdle"],
+	["unknown", "activity.unknown"],
+	["exited", "overview.filterExited"],
+] as const;
+
+type WorkerFilter = (typeof WORKER_FILTERS)[number][0];
+type StatusFilter = "all" | WorkerFilter;
 
 // One column of the issue's lifecycle: what the daemon's kanbanColumn already
 // answers. Spawning is the pre-worktree provisioning slice of "building".
@@ -44,55 +58,55 @@ const STAGE_FILTERS: KanbanColumn[] = ["building", "validating", "needs_review",
 const ROW_ACTION_BUTTON_CLASS =
 	"sidebar-icon-action grid size-6 shrink-0 place-items-center rounded-md !bg-transparent text-passive hover:!bg-interactive-hover focus:!bg-transparent focus-visible:!bg-interactive-hover active:!bg-interactive-hover data-[state=open]:!bg-interactive-hover hover:text-foreground focus-visible:text-foreground disabled:pointer-events-none disabled:opacity-50 data-[state=open]:text-foreground [&_svg]:size-icon-md";
 
-// The activity-level status the table scans by. Read through the session
-// lifecycle contract (#355) — the same derivation the sidebar dot, the tray
-// badge and the Running filter answer to — so the filters cannot disagree
-// with what the rows show. "Blocked" deliberately keeps matching both
-// waiting_input and blocked: both are the agent waiting on the user, which is
-// the one bucket the old status filter already lumped together. A session
-// still provisioning matches no status bucket: it is not idle yet.
-function overviewLifecycle(session: WorkspaceSession) {
-	return sessionLifecycleState(session);
+// Keep explicit lifecycle facts, but don't present an unreliable activity
+// signal as evidence that the worker is idle or executing a live turn.
+function overviewLifecycle(session: WorkspaceSession): ReturnType<typeof sessionLifecycleState> | "unknown" {
+	const state = sessionLifecycleState(session);
+	if (state === "waiting_input" && session.activity?.state === "blocked") return "blocked";
+	if (state !== "running" && state !== "idle") return state;
+	const activity = session.activity;
+	if (
+		(session.statusReadiness !== undefined && session.statusReadiness !== "ready") ||
+		session.status === "no_signal" ||
+		!activity ||
+		activity.state === "unknown" ||
+		(activity.state === "active" && activity.turnStalled)
+	) return "unknown";
+	return state;
 }
 
-function matchesStatusFilter(session: WorkspaceSession, filter: StatusFilter): boolean {
-	if (filter === "all") return true;
+// Each worker belongs to exactly one bucket. The row retains the more
+// specific input, decision and spawning labels.
+function activityBucket(session: WorkspaceSession): WorkerFilter {
 	const state = overviewLifecycle(session);
-	if (filter === "blocked") return state === "blocked" || state === "waiting_input";
-	return filter === "working" ? state === "running" : filter === "idle" ? state === "idle" : state === "exited";
+	if (state === "running") return "working";
+	if (state === "waiting_input") return "blocked";
+	if (state === "provisioning") return "unknown";
+	return state;
 }
 
-// A session is running when its agent is executing a turn right now: the
-// contract's running state — the daemon's hook-reported activity fact, never
-// the stage/SCM chrome a row otherwise carries, and never a terminated or
-// still-provisioning session however fresh its last stage looks (issue #342).
-// One predicate for the filter, the counter, and the row marker so all three
-// answer the same question.
-function isSessionRunning(session: WorkspaceSession): boolean {
-	return sessionLifecycleRunning(session);
-}
+const REVIEW_ICONS = {
+	approved: { Icon: CircleCheck, label: "pr.review.approved", color: "text-emerald-700 dark:text-emerald-300" },
+	changes_requested: { Icon: PencilLine, label: "overview.gateChanges", color: "text-orange-700 dark:text-orange-300" },
+	review_required: { Icon: Clock3, label: "overview.gateReview", color: "text-amber-700 dark:text-amber-300" },
+	reviewing: { Icon: Eye, label: "displayStatus.reviewing", color: "text-status-working" },
+	none: undefined,
+} as const;
 
-// Whether the session's merge gate is open, and the one fact holding it shut
-// when it is not. Reads the same facts the PR card's ao merge flow reads:
-// PR open, checks green, no conflicts, review approved (or not required), no
-// unresolved comments. Returns undefined when no fact holds a verdict —
-// a closed PR shows the split-archive phrase, and an unknown CI state (the
-// fork maps cancelled checks to unknown) must not read as provider-blocked.
-function overviewMergeGate(session: WorkspaceSession, t: (key: MessageKey, values?: Record<string, unknown>) => string): { open: boolean; label: string } | undefined {
-	const [pr] = sessionPRDisplaySummaries(session);
-	if (!pr) return undefined;
-	if (pr.state === "merged") return { open: true, label: t("displayStatus.merged") };
-	if (pr.state === "closed") return { open: false, label: t("displayStatus.closedWithoutMerge") };
-	if (pr.state === "draft") return { open: false, label: t("overview.gateDraft") };
-	if (prCanMerge(pr)) return { open: true, label: t("overview.gateOpen") };
-	if (pr.review.decision === "changes_requested") return { open: false, label: t("overview.gateChanges") };
-	if (pr.review.decision === "review_required") return { open: false, label: t("overview.gateReview") };
-	if (pr.review.hasUnresolvedHumanComments) return { open: false, label: t("overview.gateComments") };
-	if (pr.ci.state === "failing") return { open: false, label: t("overview.gateCi") };
-	if (pr.mergeability.state === "conflicting") return { open: false, label: t("overview.gateConflicts") };
-	if (pr.ci.state === "pending") return { open: false, label: t("overview.gateChecks") };
-	if (pr.ci.state === "unknown") return undefined;
-	return { open: false, label: t("overview.gateProvider") };
+function overviewMergeGate(
+	pr: SessionPRSummary,
+	ready: boolean,
+	t: (key: MessageKey) => string,
+): string | undefined {
+	if (pr.state === "merged") return t("displayStatus.merged");
+	if (pr.state === "closed") return t("displayStatus.closedWithoutMerge");
+	if (pr.state === "draft") return t("overview.gateDraft");
+	if (prCanMerge(pr)) return ready ? t("overview.gateOpen") : undefined;
+	if (pr.review.hasUnresolvedHumanComments) return t("overview.gateComments");
+	if (pr.mergeability.state === "conflicting") return t("overview.gateConflicts");
+	if (pr.ci.state === "pending") return t("overview.gateChecks");
+	if (pr.ci.state === "unknown" || pr.ci.state === "failing" || pr.review.decision === "changes_requested" || pr.review.decision === "review_required") return undefined;
+	return t("overview.gateProvider");
 }
 
 // A terminated session is history, whatever signals it still carries (issue
@@ -126,7 +140,7 @@ export function OverviewPage() {
 	const [projectFilter, setProjectFilter] = useState("all");
 	const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
 	const [stageFilter, setStageFilter] = useState<KanbanColumn | "all">("all");
-	const [runningOnly, setRunningOnly] = useState(false);
+	const [workerFilter, setWorkerFilter] = useState<WorkerFilter | null>(null);
 	const [showArchived, setShowArchived] = useState(false);
 	const [collapsedProjects, setCollapsedProjects] = useState<ReadonlySet<string>>(new Set());
 	const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(new Set());
@@ -150,27 +164,25 @@ export function OverviewPage() {
 	// visibility rule below keeps archived rows off the default view.
 	const archivesVisible = showArchived || statusFilter === "exited" || stageFilter === "archive";
 
-	const groups = useMemo(() => {
+	const { groups, workerCounts } = useMemo(() => {
+		const workerCounts: Record<WorkerFilter, number> = { working: 0, blocked: 0, idle: 0, unknown: 0, exited: 0 };
 		const visible = workspaces.filter((project) => projectFilter === "all" || project.id === projectFilter);
-		return visible.map((project) => {
+		const groups = visible.map((project) => {
 			let hiddenArchived = 0;
-			let running = 0;
 			const matches = project.sessions.filter((session) => {
-				if (!matchesStatusFilter(session, statusFilter)) return false;
 				if (stageFilter !== "all" && (session.kanbanColumn ?? "building") !== stageFilter) return false;
-				// Running only narrows (issue #342): it never re-reveals a row the
-				// visibility rule hides, and running sessions are never terminated
-				// so the rule below cannot hide one of them.
-				if (runningOnly && !isSessionRunning(session)) return false;
+				const bucket = activityBucket(session);
+				const worker = session.kind !== "orchestrator" && !isArchivedRow(session);
+				// Count before narrowing the list so switching filters keeps the same scope.
+				if (worker) workerCounts[bucket] += 1;
+				if (workerFilter !== null && (!worker || bucket !== workerFilter)) return false;
+				if (statusFilter !== "all" && bucket !== statusFilter) return false;
 				if (!archivesVisible && isArchivedRow(session)) {
 					hiddenArchived += 1;
 					return false;
 				}
 				return true;
 			});
-			for (const session of matches) {
-				if (isSessionRunning(session)) running += 1;
-			}
 			const orchestrators = matches.filter((session) => session.kind === "orchestrator");
 			const workers = matches.filter((session) => session.kind !== "orchestrator");
 			let bytes = 0;
@@ -191,20 +203,24 @@ export function OverviewPage() {
 				undelivered,
 				dirtyWorktrees: dirtyWorktreeCount(project.sessions),
 				hiddenArchived,
-				running,
 			};
 		});
-	}, [workspaces, projectFilter, statusFilter, stageFilter, runningOnly, archivesVisible, stuckBySession, worktreesBySession]);
+		return {
+			groups: workerFilter === null ? groups : groups.filter((group) => group.sessions.length > 0),
+			workerCounts,
+		};
+	}, [workspaces, projectFilter, statusFilter, stageFilter, workerFilter, archivesVisible, stuckBySession, worktreesBySession]);
 	const hiddenArchivedCount = groups.reduce((total, group) => total + group.hiddenArchived, 0);
-	const runningCount = groups.reduce((total, group) => total + group.running, 0);
 
 	// Only rows the screen currently shows may join a batch: the selection is
 	// intersected with the visible (filtered, non-terminated) session ids, so a
 	// filter change or a termination silently drops the row instead of letting
 	// Terminate reach a session the user can no longer see.
 	const selectableIds = useMemo(
-		() => groups.flatMap((group) => group.sessions.filter((session) => !session.isTerminated).map((session) => session.id)),
-		[groups],
+		() => groups.flatMap((group) => collapsedProjects.has(group.project.id)
+			? []
+			: group.sessions.filter((session) => !session.isTerminated).map((session) => session.id)),
+		[groups, collapsedProjects],
 	);
 	const selectableIdSet = useMemo(() => new Set(selectableIds), [selectableIds]);
 	const selectedSessions = useMemo(
@@ -288,20 +304,10 @@ export function OverviewPage() {
 		void navigate(sessionNavigateTarget(session.workspaceId, session.id));
 	};
 
-	// The PR card lives in the session inspector's summary view: navigate to the
-	// session with that view forced open, the same ui-store state a manual
-	// inspector toggle writes.
-	const openPrCard = (session: WorkspaceSession) => {
-		const ui = useUiStore.getState();
-		ui.setInspectorView(session.id, "summary");
-		ui.setInspectorOpen(session.id, true);
-		void navigate(sessionNavigateTarget(session.workspaceId, session.id));
-	};
-
 	const filterSelect = (value: string, onChange: (next: string) => void, label: string, items: { value: string; label: string }[]) => (
 		<Select value={value} onValueChange={onChange}>
-			<SelectTrigger className="h-8 w-36 text-xs" aria-label={label}>
-				<SelectValue />
+			<SelectTrigger className="h-7 w-28 min-w-0 shrink gap-1 px-2 text-xs [&>span]:truncate" aria-label={label}>
+				<SelectValue>{value === "all" ? label : items.find((item) => item.value === value)?.label}</SelectValue>
 			</SelectTrigger>
 			<SelectContent>
 				{items.map((item) => (
@@ -332,7 +338,7 @@ export function OverviewPage() {
 			<main className="scrollbar-none min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain">
 				<header className="overview-sticky-titlebar workspace-topbar-container center-panel-titlebar sticky top-0 z-20 flex h-toolbar items-center justify-between gap-3 border-b border-border-strong bg-background pr-2">
 					<h1 className={showPageTitle ? "text-base font-semibold" : "sr-only"}>{t("overview.title")}</h1>
-					<div className="flex shrink-0 items-center gap-2">
+					<div className="flex min-w-0 flex-1 items-center justify-end gap-1">
 						{selectedSessions.length > 0 && (
 							<div className="flex items-center gap-1" data-testid="overview-bulk-bar">
 								<span className="text-xs text-muted-foreground">{t("overview.selectedCount", { count: selectedSessions.length })}</span>
@@ -367,7 +373,10 @@ export function OverviewPage() {
 							size="sm"
 							className="h-7 px-2 text-xs"
 							aria-pressed={showArchived}
-							onClick={() => setShowArchived((current) => !current)}
+							onClick={() => {
+								setWorkerFilter(null);
+								setShowArchived((current) => !current);
+							}}
 						>
 							{showArchived ? t("overview.hideArchived") : t("overview.showArchived")}
 						</Button>
@@ -380,34 +389,16 @@ export function OverviewPage() {
 								{t("overview.archivedCount", { count: hiddenArchivedCount })}
 							</span>
 						)}
-						<Button
-							variant="ghost"
-							size="sm"
-							className="h-7 px-2 text-xs"
-							aria-pressed={runningOnly}
-							onClick={() => setRunningOnly((current) => !current)}
-						>
-							{t("overview.filterRunning")}
-						</Button>
-						{(runningCount > 0 || runningOnly) && (
-							<span
-								data-testid="overview-running-count"
-								className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground"
-								title={t("overview.runningCount", { count: runningCount })}
-							>
-								{t("overview.runningCount", { count: runningCount })}
-							</span>
-						)}
 						{filterSelect(projectFilter, setProjectFilter, t("overview.filterProject"), [
 							{ value: "all", label: t("overview.filterAll") },
 							...workspaces.map((project) => ({ value: project.id, label: project.name })),
 						])}
-						{filterSelect(statusFilter, (next) => setStatusFilter(next as StatusFilter), t("overview.columnStatus"), [
+						{filterSelect(statusFilter, (next) => {
+							setWorkerFilter(null);
+							setStatusFilter(next as StatusFilter);
+						}, t("overview.columnStatus"), [
 							{ value: "all", label: t("overview.filterAll") },
-							{ value: "working", label: t("overview.filterWorking") },
-							{ value: "idle", label: t("overview.filterIdle") },
-							{ value: "blocked", label: t("overview.filterBlocked") },
-							{ value: "exited", label: t("overview.filterExited") },
+							...WORKER_FILTERS.map(([value, key]) => ({ value, label: t(key) })),
 						])}
 						{filterSelect(stageFilter, (next) => setStageFilter(next as KanbanColumn | "all"), t("overview.columnStage"), [
 							{ value: "all", label: t("overview.filterAll") },
@@ -416,6 +407,33 @@ export function OverviewPage() {
 					</div>
 				</header>
 				<OverviewResources />
+				{!workspacesQuery.isLoading && !workspacesQuery.isError && workspaces.length > 0 && (
+					<div role="group" aria-label={t("inspector.workers")} className="flex flex-wrap items-center gap-1 border-b border-border-strong px-4 py-1.5">
+						<span className="mr-1 text-xs font-medium text-muted-foreground">{t("inspector.workers")}</span>
+						{WORKER_FILTERS.map(([filter, key]) => (
+							<Button
+								key={filter}
+								variant="ghost"
+								size="sm"
+								className={cn(
+									"h-7 gap-1.5 px-2 text-xs text-muted-foreground aria-pressed:bg-interactive-hover aria-pressed:ring-1 aria-pressed:ring-border-strong",
+									filter === "working" && "text-status-working",
+									filter === "blocked" && workerCounts.blocked > 0 && "text-status-needs-you",
+								)}
+								aria-pressed={workerFilter === filter}
+								onClick={() => {
+									setStatusFilter("all");
+									setWorkerFilter((current) => current === filter ? null : filter);
+								}}
+							>
+								{t(key)}
+								<span className="min-w-5 rounded bg-current/10 px-1 text-center font-mono font-semibold tabular-nums">
+									{workerCounts[filter]}
+								</span>
+							</Button>
+						))}
+					</div>
+				)}
 				<div className="px-4 py-3">
 					{workspacesQuery.isError ? (
 						<p role="alert" className="p-4 text-sm text-error">{t("shell.couldNotLoadProjects")}</p>
@@ -435,6 +453,7 @@ export function OverviewPage() {
 									<OverviewOrphans trees={orphanTrees} onKilled={refreshInventory} />
 								</div>
 							)}
+							{groups.length === 0 && <p className="px-2 py-3 text-xs text-muted-foreground">{t("overview.projectEmpty")}</p>}
 							{groups.map(({ project, sessions, bytes, reclaimable, undelivered, dirtyWorktrees }) => (
 								<ProjectGroup
 									key={project.id}
@@ -450,7 +469,6 @@ export function OverviewPage() {
 									dirtyWorktrees={dirtyWorktrees}
 									worktreesBySession={worktreesBySession}
 									onCleanup={() => setCleanupTarget(project)}
-									onOpenPrCard={openPrCard}
 									onOpenSession={openSession}
 									onSelect={toggleSelect}
 									selectedIds={selectedIds}
@@ -556,7 +574,6 @@ function ProjectGroup({
 	stuckBySession,
 	onCleanup,
 	onOpenSession,
-	onOpenPrCard,
 	onSelect,
 	onTerminate,
 }: {
@@ -575,7 +592,6 @@ function ProjectGroup({
 	stuckBySession: Map<string, number>;
 	onCleanup: () => void;
 	onOpenSession: (session: WorkspaceSession) => void;
-	onOpenPrCard: (session: WorkspaceSession) => void;
 	onSelect: (id: string) => void;
 	onTerminate: (session: WorkspaceSession) => void;
 }) {
@@ -597,7 +613,6 @@ function ProjectGroup({
 				<NavRowHighlight />
 				<button
 					type="button"
-					tabIndex={-1}
 					aria-label={t("overview.toggleProject", { name: project.name })}
 					aria-expanded={!collapsed}
 					className="relative z-[1] -ml-1 grid size-6 shrink-0 place-items-center rounded-md text-passive hover:text-foreground focus-visible:text-foreground"
@@ -679,7 +694,6 @@ function ProjectGroup({
 								undelivered={stuckBySession.get(session.id) ?? 0}
 								worktree={worktreesBySession.get(session.id)}
 								onOpen={onOpenSession}
-								onOpenPrCard={onOpenPrCard}
 								onSelect={onSelect}
 								onTerminate={onTerminate}
 							/>
@@ -691,16 +705,13 @@ function ProjectGroup({
 	);
 }
 
-// One session as a sidebar-style row: checkbox, status dot, title, then the
-// overview's facts as quiet right-aligned suffixes (undelivered count, stage,
-// PR link, merge gate, worktree size, last touch), then the row actions.
+// Keep delivery details on the PR link and worker activity visible in the row.
 function SessionRow({
 	session,
 	selected,
 	undelivered,
 	worktree,
 	onOpen,
-	onOpenPrCard,
 	onSelect,
 	onTerminate,
 }: {
@@ -709,23 +720,21 @@ function SessionRow({
 	undelivered: number;
 	worktree: WorktreeUsage | undefined;
 	onOpen: (session: WorkspaceSession) => void;
-	onOpenPrCard: (session: WorkspaceSession) => void;
 	onSelect: (id: string) => void;
 	onTerminate: (session: WorkspaceSession) => void;
 }) {
 	const { t } = useTranslation();
-	// The lifecycle label comes from the contract (#355): the same state the
-	// sidebar dot and the tray badge read. It only reaches the Stage column
-	// when the session has no delivery facts to show instead — Building is a
-	// real lane (the daemon's "no PR yet"), never a lifecycle fallback, and
-	// provisioning already says Spawning below.
-	const lifecycle = sessionLifecycleStateView(sessionLifecycleState(session), (key) => t(key as MessageKey));
-	const dot = getSessionStatusDotView(session);
-	const running = isSessionRunning(session);
-	const stage = getKanbanColumnView(session.kanbanColumn ?? "building", translator(t));
-	const gate = overviewMergeGate(session, t);
-	const pr = sortedPRs(session)[0];
-	const mergedStage = pr?.state === "merged" || session.status === "merged";
+	const state = overviewLifecycle(session);
+	const lifecycle = state === "unknown"
+		? { label: t("activity.unknown"), dotClassName: "bg-passive" }
+		: sessionLifecycleStateView(state, translator(t));
+	const running = state === "running";
+	const activityLabel = state === "provisioning" ? t("overview.stageSpawning") : lifecycle.label;
+	const prs = sessionPRDisplaySummaries(session);
+	const open = prs.filter((pr) => pr.state === "open" || pr.state === "draft");
+	const visiblePRs = open.length ? open : prs.slice(0, 1);
+	const Marker = state === "unknown" ? CircleHelp
+		: state === "blocked" ? ShieldQuestion : state === "waiting_input" ? MessageCircleQuestion : null;
 	const lastTouchAt = session.lastInteractionAt ?? session.lastUserMessageAt;
 	return (
 		<div
@@ -742,7 +751,7 @@ function SessionRow({
 					className="relative z-[1] mr-0.5 shrink-0"
 				/>
 			)}
-			<span className="relative z-[1] inline-flex shrink-0 items-center justify-center px-1" title={dot.title}>
+			<span className="relative z-[1] inline-flex w-5 shrink-0 items-center justify-center" title={activityLabel}>
 				{session.kind === "orchestrator" ? (
 					// The orchestrator carries its own glyph in the status slot so an
 					// orchestrator row never reads as a worker at a glance (issue
@@ -761,87 +770,95 @@ function SessionRow({
 						data-session-marker="running"
 						className="size-3.5 shrink-0 animate-spin text-status-working motion-reduce:animate-none"
 					/>
+				) : Marker ? (
+					<Marker aria-hidden="true" className={cn("size-4", state === "unknown" ? "text-muted-foreground" : "text-status-needs-you")} />
 				) : (
 					<span
 						aria-hidden="true"
-						className={cn("size-2 rounded-full", dot.className, dot.breathe && "animate-status-pulse")}
+						className={cn("size-2 rounded-full", lifecycle.dotClassName)}
 						data-session-status={session.status}
 						data-session-marker="dot"
 					/>
 				)}
 			</span>
-			<span className="sr-only">{lifecycle.label}</span>
 			<button
 				type="button"
 				className={cn(
-					"relative z-[1] h-8 min-w-0 flex-1 truncate text-left text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-					session.isTerminated ? "text-muted-foreground" : "text-muted-foreground group-hover/nav-row:text-foreground",
+					"relative z-[1] h-8 min-w-0 truncate text-left text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+					running ? "font-medium text-foreground" : "text-muted-foreground group-hover/nav-row:text-foreground",
 				)}
+				title={session.title}
 				onClick={() => onOpen(session)}
 			>
 				<span className="truncate">{session.title}</span>
 			</button>
+			{visiblePRs.map((pr) => {
+				const Icon = pr.state === "merged" ? GitMerge : pr.state === "closed" ? GitPullRequestClosed
+					: pr.state === "draft" ? GitPullRequestDraft : GitPullRequest;
+				// Reviewing is a session fact. Never apply it to unrelated PRs in a stack.
+				const reviewing = pr.state === "open" && open.length === 1 && session.displayStatus === "Reviewing";
+				const review = pr.state === "open" || pr.state === "draft"
+					? REVIEW_ICONS[reviewing ? "reviewing" : pr.review.decision] : undefined;
+				const label = [
+					`#${pr.number}`,
+					pr.state === "open" && open.length === 1 && session.kanbanColumn && getKanbanColumnView(session.kanbanColumn, translator(t)).label,
+					review && t(review.label),
+					overviewMergeGate(pr, !reviewing && open.length === 1 && session.kanbanColumn === "ready", t),
+					pr.ci.state === "failing" && t("overview.gateCi"),
+				].filter(Boolean).join(" · ");
+				return (
+					<Tooltip key={pr.url}>
+						<TooltipTrigger asChild>
+							<span className="relative z-[1] inline-flex shrink-0">
+								<ProductExternalLink
+									href={pr.url}
+									ariaLabel={`${t("overview.openPR")} ${label}`}
+									stopPropagation
+									className={cn(
+										"flex h-6 items-center gap-1 rounded-md border px-1.5 hover:brightness-125 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+										pr.state === "open" && "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+										pr.state === "draft" && "border-dashed border-border-strong bg-surface text-muted-foreground",
+										pr.state === "merged" && "border-violet-500/30 bg-violet-500/10 text-violet-700 dark:text-violet-300",
+										pr.state === "closed" && "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300",
+									)}
+								>
+									<Icon aria-hidden="true" className="size-4" strokeWidth={2.2} />
+									{review && <review.Icon aria-hidden="true" className={cn("size-4", review.color)} />}
+									{pr.state === "open" && pr.ci.state === "failing" && <CircleX className="size-3.5 text-error" aria-hidden="true" />}
+								</ProductExternalLink>
+							</span>
+						</TooltipTrigger>
+						<TooltipContent side="right" sideOffset={6}>{label}</TooltipContent>
+					</Tooltip>
+				);
+			})}
+			<span aria-hidden="true" className="flex-1" />
 			{undelivered > 0 && (
 				<span className="relative z-[1] shrink-0">
 					<BadgeCount count={undelivered} label={t("overview.undeliveredCount", { count: undelivered })} />
 				</span>
 			)}
-			<span className="relative z-[1] w-24 shrink-0 truncate text-xs text-muted-foreground" title={session.displayStatus}>
-				{session.provisionState === "provisioning"
-					? t("overview.stageSpawning")
-					: mergedStage
-						? t("displayStatus.merged")
-						: pr
-							? stage.label
-							: lifecycle.label}
-			</span>
-			<span className="relative z-[1] w-12 shrink-0 text-right">
-				{pr ? (
-					<ProductExternalLink
-						href={pr.url}
-						stopPropagation
-						className="rounded-xs font-mono text-xs text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-					>
-						#{pr.number}
-					</ProductExternalLink>
-				) : (
-					<span className="text-xs text-passive">—</span>
+			<span
+				className={cn(
+					"relative z-[1] w-36 shrink-0 truncate text-xs text-muted-foreground",
+					running && "font-medium text-status-working",
+					(state === "waiting_input" || state === "blocked") && "text-status-needs-you",
 				)}
-			</span>
-			<span className="relative z-[1] w-36 shrink-0 truncate text-xs" title={gate?.label}>
-				{gate ? (
-					<span className="inline-flex max-w-full items-center gap-1.5">
-						<span aria-hidden="true" className={cn("size-1.5 shrink-0 rounded-full", gate.open ? "bg-status-ready" : "bg-passive")} />
-						<span className={cn("truncate", gate.open ? "text-status-ready" : "text-muted-foreground")}>{gate.label}</span>
-					</span>
-				) : (
-					<span className="text-passive">—</span>
-				)}
+				title={activityLabel}
+			>
+				{activityLabel}
 			</span>
 			<span className="relative z-[1] w-16 shrink-0 text-right">
-				{worktree ? (
+				{worktree && (
 					<span className="font-mono text-xs tabular-nums text-muted-foreground" title={worktree.path}>
 						{formatBytes(worktree.bytes)}
 					</span>
-				) : (
-					<span className="text-xs text-passive">—</span>
 				)}
 			</span>
 			<span className="relative z-[1] w-10 shrink-0 text-right font-sans text-micro tabular-nums text-passive">
 				{lastTouchAt ? <time dateTime={lastTouchAt} title={t("shell.lastMessageAt", { time: formatTimeCompact(lastTouchAt) })}>{formatTimeTerse(lastTouchAt)}</time> : null}
 			</span>
-			<span className="relative z-[1] ml-1 flex shrink-0 items-center gap-0.5">
-				{pr && (
-					<button
-						type="button"
-						aria-label={t("overview.openPR")}
-						title={t("overview.openPR")}
-						className={ROW_ACTION_BUTTON_CLASS}
-						onClick={() => onOpenPrCard(session)}
-					>
-						<GitPullRequest aria-hidden="true" />
-					</button>
-				)}
+			<span className="relative z-[1] ml-1 flex w-6 shrink-0 items-center">
 				{!session.isTerminated && (
 					<button
 						type="button"

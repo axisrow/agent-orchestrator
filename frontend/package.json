@@ -22,6 +22,7 @@
 		"predev": "npm run build:daemon -- --dev && node ./scripts/build-wake-helper.mjs --if-supported && node ./scripts/ensure-browser-runtime.mjs && npm run build:acp-runtime",
 		"dev": "electron-forge start",
 		"dev:web": "node ./scripts/dev-web.mjs",
+		"demo:overview": "playwright test --config e2e/overview-demo/config.ts",
 		"build": "npm run package",
 		"prepackage": "node ./scripts/check-package-node.mjs && npm run build:daemon && npm run build:tmux && npm run browser-runtime:prepare && npm run build:acp-runtime",
 		"package": "electron-forge package",

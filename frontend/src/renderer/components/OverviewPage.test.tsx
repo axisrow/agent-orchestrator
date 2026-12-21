@@ -16,8 +16,6 @@ const h = vi.hoisted(() => ({
 	terminateMutate: vi.fn(),
 	terminatePending: false,
 	terminateError: null as unknown,
-	setInspectorView: vi.fn(),
-	setInspectorOpen: vi.fn(),
 	processKill: vi.fn(),
 }));
 
@@ -61,17 +59,7 @@ vi.mock("../hooks/useTerminateSession", () => ({
 }));
 
 vi.mock("../stores/ui-store", () => ({
-	useUiStore: Object.assign(
-		(selector: (state: { showGlobalToast: unknown; setInspectorView: unknown; setInspectorOpen: unknown }) => unknown) =>
-			selector({ showGlobalToast: h.toast, setInspectorView: h.setInspectorView, setInspectorOpen: h.setInspectorOpen }),
-		{
-			getState: () => ({
-				showGlobalToast: h.toast,
-				setInspectorView: h.setInspectorView,
-				setInspectorOpen: h.setInspectorOpen,
-			}),
-		},
-	),
+	useUiStore: (selector: (state: { showGlobalToast: unknown }) => unknown) => selector({ showGlobalToast: h.toast }),
 }));
 
 vi.mock("../lib/api-client", () => ({
@@ -83,8 +71,8 @@ vi.mock("../lib/api-client", () => ({
 }));
 
 vi.mock("./ProductExternalLink", () => ({
-	ProductExternalLink: ({ children, href }: { children: React.ReactNode; href: string }) => (
-		<a href={href}>{children}</a>
+	ProductExternalLink: ({ children, href, ariaLabel }: { children: React.ReactNode; href: string; ariaLabel?: string }) => (
+		<a href={href} aria-label={ariaLabel}>{children}</a>
 	),
 }));
 
@@ -244,8 +232,6 @@ afterEach(() => {
 	h.toast.mockReset();
 	h.cleanupMutate.mockReset();
 	h.terminateMutate.mockReset();
-	h.setInspectorView.mockReset();
-	h.setInspectorOpen.mockReset();
 	h.processKill.mockReset();
 	h.stuckBySession = new Map();
 	h.inventory = undefined;
@@ -266,34 +252,77 @@ describe("OverviewPage", () => {
 		expect(screen.getByText("No sessions.")).toBeInTheDocument();
 	});
 
-	it("renders the lifecycle stage and merge gate per session row", () => {
-		h.workspaces = workspaces();
-		h.worktrees = worktrees();
-		renderPage();
+	it("keeps PR details on the link while activity and counts change (#511)", async () => {
+		const project = workspaces()[0];
+		const idle = project.sessions.find((item) => item.id === "s-gate-open")!;
+		h.workspaces = [{ ...project, sessions: [{ ...idle, activity: { state: "active", lastActivityAt: "" } }] }];
+		const { container, rerender } = renderPage();
+		const row = () => container.querySelector<HTMLElement>("[data-session-row]")!;
+		const link = () => within(row()).getByRole("link", { name: /#1.*Ready/i });
+		expect(within(row()).getByText("Working")).toBeVisible();
+		expect(row().textContent).not.toMatch(/Ready|Gate open|#1/);
+		expect(link()).toHaveAttribute("href", idle.prs[0].url);
+		expect(link()).toHaveAccessibleName(/Gate open/);
+		expect(screen.getByRole("button", { name: /Working.*1/ })).toBeVisible();
+		link().focus();
+		expect(await screen.findByRole("tooltip")).toHaveTextContent(/#1.*Ready/i);
 
-		// Stages from kanbanColumn/status: building → Working, ready → Ready,
-		// provisioning → Spawning; a merged PR reads as Merged, and the one
-		// archive-column survivor (closed PR, not terminated) stays Archive.
-		expect(screen.getByText("Spawning")).toBeInTheDocument();
-		expect(screen.getAllByText("Working").length).toBeGreaterThan(0);
-		expect(screen.getAllByText("Ready").length).toBeGreaterThan(0);
-		expect(screen.getAllByText("Merged").length).toBeGreaterThan(0);
-		expect(screen.getAllByText("Archive").length).toBeGreaterThanOrEqual(1);
-
-		// Merge gate: open only when the PR facts allow a merge; a closed PR
-		// shows the split-archive phrase, and unknown CI (cancelled checks on
-		// the fork) renders no verdict instead of a false provider-block.
-		expect(screen.getAllByText("Gate open").length).toBeGreaterThanOrEqual(1);
-		expect(screen.getByText("Checks running")).toBeInTheDocument();
-		expect(screen.getByText("Changes requested")).toBeInTheDocument();
-		expect(screen.getByText("Closed without merge")).toBeInTheDocument();
-		expect(screen.getByText("#1")).toBeInTheDocument();
-		const unknownCiRow = screen.getByRole("button", { name: "cancelled checks" }).closest("div")!;
-		expect(unknownCiRow.textContent).toContain("#5");
-		expect(unknownCiRow.textContent).not.toContain("Blocked by provider");
+		h.workspaces = [{ ...project, sessions: [idle] }];
+		rerender(<QueryClientProvider client={new QueryClient()}><TooltipProvider><OverviewPage /></TooltipProvider></QueryClientProvider>);
+		expect(within(row()).getByText("Idle")).toBeVisible();
+		expect(row().querySelector('[data-session-marker="running"]')).toBeNull();
+		expect(screen.getByRole("button", { name: /Working.*0/ })).toBeVisible();
+		expect(link()).toHaveAccessibleName(/Gate open/);
 	});
 
-	it("shows an idle orchestrator as Idle, not Building, in the Stage column (#355)", () => {
+	it("does not mistake a pending check or review for worker activity", () => {
+		h.workspaces = workspaces();
+		renderPage();
+		expect(screen.getByRole("link", { name: /#2.*Checks running/ })).toBeInTheDocument();
+		expect(screen.getByRole("link", { name: /#3.*Changes requested/ })).toBeInTheDocument();
+		expect(screen.getByRole("link", { name: /#4.*Closed without merge/ })).toBeInTheDocument();
+		expect(screen.getByRole("link", { name: /#5/ })).not.toHaveAccessibleName(/Blocked by provider/);
+		expect(screen.getByRole("link", { name: /#6.*Merged/ })).toBeInTheDocument();
+		expect(screen.getByRole("button", { name: "checks running" }).closest("[data-session-row]")).toHaveTextContent("Idle");
+	});
+
+	it.each([
+		["approved", "Approved", "circle-check"],
+		["changes_requested", "Changes requested", "pencil-line"],
+		["review_required", "Review required", "clock-3"],
+	])("shows the %s verdict without changing worker activity", (review, label, icon) => {
+		const pull = pr({ number: 42, url: "https://github.com/x/y/pull/42", review });
+		h.workspaces = [{ ...workspaces()[0], sessions: [session({ id: "worker", prs: [pull] })] }];
+		renderPage();
+		const link = screen.getByRole("link", { name: new RegExp(label) });
+		expect(link.querySelector(".lucide-" + icon)).toBeInTheDocument();
+		expect(screen.getByRole("button", { name: /Idle.*1/ })).toBeVisible();
+	});
+
+	it("keeps a running review distinct from a ready PR and a running worker", () => {
+		const pull = pr({ number: 42, url: "https://github.com/x/y/pull/42" });
+		h.workspaces = [{ ...workspaces()[0], sessions: [session({
+			id: "worker", prs: [pull], displayStatus: "Reviewing", kanbanColumn: "validating",
+		})] }];
+		renderPage();
+		const link = screen.getByRole("link");
+		expect(link.querySelector(".lucide-eye")).toBeInTheDocument();
+		expect(link).not.toHaveAccessibleName(/Gate open|Approved/);
+		expect(screen.getByRole("button", { name: /Working.*0/ })).toBeVisible();
+	});
+
+	it("links both open PRs with independent review facts", () => {
+		const prs = [pr({ number: 1, url: "https://github.com/x/y/pull/1" }),
+			pr({ number: 2, url: "https://github.com/x/y/pull/2", review: "none" })];
+		h.workspaces = [{ ...workspaces()[0], sessions: [session({ id: "worker", prs, displayStatus: "Reviewing" })] }];
+		renderPage();
+		expect(screen.getByRole("link", { name: /#1.*Approved/ })).toHaveAttribute("href", prs[0].url);
+		const second = screen.getByRole("link", { name: /#2/ });
+		expect(second).toHaveAttribute("href", prs[1].url);
+		expect(second.querySelectorAll("svg")).toHaveLength(1);
+	});
+
+	it("shows an idle orchestrator as Idle, not Building (#355)", () => {
 		// The live case behind the issue: an orchestrator's aggregated status
 		// stays "working" for its whole life, and the old cell fell back to the
 		// building lane, so idle orchestrators read as Building for weeks while
@@ -313,20 +342,13 @@ describe("OverviewPage", () => {
 		expect(row.textContent).not.toContain("Building");
 	});
 
-	it("keeps Building for sessions with real delivery facts and Spawning for provisioning", () => {
+	it("keeps provisioning distinct and omits the link on workers without PRs", () => {
 		h.workspaces = workspaces();
-		h.worktrees = worktrees();
 		renderPage();
-
-		// A worker with a PR still shows its lane; the running check row stays
-		// in its delivery lane; only a real in-flight start says Spawning.
-		const checksRow = screen.getByRole("button", { name: "cancelled checks" }).closest("div")!;
-		expect(checksRow.textContent).toContain("Building");
-		expect(screen.getByText("Spawning")).toBeInTheDocument();
-		// A PR-less worker executing a turn says Working, not Building.
-		const idleRow = screen.getByRole("button", { name: "executing worker" }).closest("div")!;
-		expect(idleRow.textContent).toContain("Working");
-		expect(idleRow.textContent).not.toContain("Building");
+		expect(screen.getByText("Spawning")).toBeVisible();
+		const row = screen.getByRole("button", { name: "executing worker" }).closest("[data-session-row]")!;
+		expect(row).toHaveTextContent("Working");
+		expect(row.querySelector("a")).toBeNull();
 	});
 
 	it("matches the Blocked status filter for waiting-input and blocked states alike", async () => {
@@ -468,22 +490,6 @@ describe("OverviewPage", () => {
 		});
 	});
 
-	it("opens the PR card by navigating with the inspector summary forced open", () => {
-		h.workspaces = workspaces();
-		h.worktrees = worktrees();
-		renderPage();
-
-		// The first PR row is s-gate-open; its card action navigates and opens
-		// the inspector's summary view where the PR card lives.
-		fireEvent.click(screen.getAllByRole("button", { name: "Open pull request" })[0]);
-		expect(h.setInspectorView).toHaveBeenCalledWith("s-gate-open", "summary");
-		expect(h.setInspectorOpen).toHaveBeenCalledWith("s-gate-open", true);
-		expect(h.navigate).toHaveBeenCalledWith({
-			to: "/projects/$projectId/sessions/$sessionId",
-			params: { projectId: "proj-beam", sessionId: "s-gate-open" },
-		});
-	});
-
 	it("filters by status without losing the project bands", async () => {
 		const user = userEvent.setup();
 		h.workspaces = workspaces();
@@ -498,64 +504,66 @@ describe("OverviewPage", () => {
 		expect(screen.getByText("beamcraft")).toBeInTheDocument();
 	});
 
-	it("counts running sessions and narrows the list to them under the Running filter", async () => {
+	it("partitions current workers and filters to exactly the counted rows, even with archives visible", async () => {
 		const user = userEvent.setup();
-		h.workspaces = workspaces();
-		h.worktrees = worktrees();
-		renderPage();
-
-		// Two live agents in the fixture: the executing worker and the project
-		// orchestrator. The counter reads the same before and after the toggle,
-		// so it always answers "how many sessions are executing right now".
-		expect(screen.getByTestId("overview-running-count").textContent).toBe("Running (2)");
-
-		await user.click(screen.getByRole("button", { name: "Running" }));
-
-		expect(screen.getByRole("button", { name: "executing worker" })).toBeInTheDocument();
-		expect(screen.getByRole("button", { name: "orchestrator" })).toBeInTheDocument();
-		expect(screen.queryByRole("button", { name: "gate open" })).not.toBeInTheDocument();
-		expect(screen.queryByRole("button", { name: "needs you" })).not.toBeInTheDocument();
-		expect(screen.queryByRole("button", { name: "merged worker" })).not.toBeInTheDocument();
-		expect(screen.getByTestId("overview-running-count").textContent).toBe("Running (2)");
-		expect(screen.getByText("beamcraft")).toBeInTheDocument();
-	});
-
-	it("never counts a terminated session as running, however fresh its stage", async () => {
-		const user = userEvent.setup();
-		h.workspaces = workspaces();
-		h.worktrees = worktrees();
-		renderPage();
-
-		// Show archived first so the terminated rows are visible at all: the
-		// old worker still carries a stale "active" activity fact, but Running
-		// only ever follows a live agent (issue #342 acceptance).
+		const active = { state: "active" as const, lastActivityAt: "" };
+		h.workspaces = [{ ...workspaces()[0], sessions: [
+			session({ id: "orch", kind: "orchestrator", activity: active }),
+			session({ id: "history", isTerminated: true, activity: active }),
+			session({ id: "live", activity: active }),
+			session({ id: "input", activity: { ...active, state: "waiting_input" } }),
+			session({ id: "decision", activity: { ...active, state: "blocked" } }),
+			session({ id: "free" }),
+			session({ id: "lost", activity: undefined, statusReadiness: "unavailable" }),
+			session({ id: "silent", activity: { ...active, turnStalled: true } }),
+			session({ id: "no-signal", status: "no_signal" }),
+			session({ id: "starting", provisionState: "provisioning" }),
+			session({ id: "done", activity: { ...active, state: "exited" } }),
+		] }];
+		const { container } = renderPage();
 		await user.click(screen.getByRole("button", { name: "Show archived" }));
-		await user.click(screen.getByRole("button", { name: "Running" }));
-
-		expect(screen.queryByRole("button", { name: "old worker" })).not.toBeInTheDocument();
-		expect(screen.queryByRole("button", { name: "stale review" })).not.toBeInTheDocument();
-		expect(screen.queryByRole("button", { name: "archive with pr" })).not.toBeInTheDocument();
-		expect(screen.getByTestId("overview-running-count").textContent).toBe("Running (2)");
+		const buckets = {
+			Working: ["live"], Blocked: ["input", "decision"], Idle: ["free"],
+			Unknown: ["lost", "silent", "no-signal", "starting"], Exited: ["done"],
+		};
+		for (const [label, ids] of Object.entries(buckets)) {
+			const button = screen.getByRole("button", { name: new RegExp(label + ".*" + ids.length) });
+			await user.click(button);
+			expect(button).toHaveAttribute("aria-pressed", "true");
+			const rows = Array.from(container.querySelectorAll<HTMLElement>("[data-session-row]"));
+			expect(rows.map((row) => row.dataset.sessionId).sort()).toEqual([...ids].sort());
+			if (label === "Unknown") expect(screen.getAllByText("Unknown").length).toBeGreaterThanOrEqual(3);
+		}
 	});
 
-	it("passes an orchestrator through Running only while its agent is live", async () => {
+	it("withholds activity when telemetry is unknown even with a stale working signal", () => {
+		const activity = { state: "active" as const, lastActivityAt: "" };
+		h.workspaces = [{ ...workspaces()[0], sessions: [
+			session({ id: "missing", activity: undefined }),
+			session({ id: "unsupported", activity: { ...activity, state: "unknown" } }),
+			session({ id: "checking", activity, statusReadiness: "checking" }),
+			session({ id: "unavailable", activity, statusReadiness: "unavailable" }),
+			session({ id: "no-signal", activity, status: "no_signal" }),
+			session({ id: "stalled", activity: { ...activity, turnStalled: true } }),
+			session({ id: "stopped", activity: { ...activity, state: "exited" }, statusReadiness: "unavailable" }),
+		] }];
+		const { container } = renderPage();
+		expect(screen.getByRole("button", { name: /Unknown.*6/ })).toBeVisible();
+		expect(screen.getByRole("button", { name: /Exited.*1/ })).toBeVisible();
+		expect(screen.getByRole("button", { name: /Working.*0/ })).toBeVisible();
+		expect(container.querySelector('[data-session-marker="running"]')).toBeNull();
+	});
+
+	it("drops collapsed rows from bulk termination and select-all", async () => {
 		const user = userEvent.setup();
-		const spaces = workspaces();
-		for (const project of spaces) {
-			for (const item of project.sessions) {
-				if (item.kind === "orchestrator") item.activity = { state: "idle", lastActivityAt: "" };
-			}
-		}
-		h.workspaces = spaces;
-		h.worktrees = worktrees();
+		h.workspaces = workspaces();
 		renderPage();
-
-		expect(screen.getByTestId("overview-running-count").textContent).toBe("Running (1)");
-
-		await user.click(screen.getByRole("button", { name: "Running" }));
-
-		expect(screen.queryByRole("button", { name: "orchestrator" })).not.toBeInTheDocument();
-		expect(screen.getByRole("button", { name: "executing worker" })).toBeInTheDocument();
+		await user.click(screen.getByRole("checkbox", { name: "Select executing worker" }));
+		expect(screen.getByTestId("overview-bulk-bar")).toBeVisible();
+		await user.click(screen.getByRole("button", { name: "Toggle sessions of beamcraft" }));
+		expect(screen.queryByTestId("overview-bulk-bar")).not.toBeInTheDocument();
+		await user.click(screen.getByRole("checkbox", { name: "Select sessions" }));
+		expect(screen.queryByTestId("overview-bulk-bar")).not.toBeInTheDocument();
 	});
 
 	it("marks executing workers with the working spinner and orchestrators with their own glyph", () => {
