@@ -29,12 +29,46 @@ section[data-project-id="super-app"] > .pl-0\.5:not(:has([data-session-row])) { 
 .run-card b { display:block; font-size:18px; font-weight:600; line-height:1.5 }
 .run-card em { font:15px var(--font-mono); color:#c6cfdb }
 .run-card small { font-size:14px; color:#cad2df; line-height:1.5 }
-.run-card strong:first-of-type, .pipeline { margin-left:auto }
+.run-card strong:first-of-type { margin-left:auto }
 .run-card strong { font-size:15px; font-weight:500; font-variant-numeric:tabular-nums }
-.pipeline, .pipeline span { display:flex; align-items:center; gap:7px }
-.pipeline span { color:#9ba6b7; padding:6px 10px; font-size:13px; border-radius:7px }
-.pipeline .failed { color:#ff948b; background:#422725 }
-.pipeline .done { color:#66e6b2; background:#19332e }
-.pipeline .current { background:color-mix(in srgb,var(--tone) 12%,transparent); color:var(--tone) }
 [data-session-id="super-503"]:has(a) { background:#202a38 }
 #demo { z-index: 2147483645; pointer-events:none }
+.question, .review-panel {
+	margin: 6px 0; border-radius: 12px; padding: 16px 21px;
+	background: linear-gradient(110deg, #212021, #181a20);
+	border: 1px solid #57412f;
+}
+.question b { display:block; font-size:19px; line-height:1.4; margin:9px 0 12px; font-weight:550 }
+.speaker, .choices, .question form, .review-head, .review-head span, .file div, .response {
+	display:flex; align-items:center; gap:9px;
+}
+.speaker { color:#ffb26d; font-weight:600; font-size:15px }
+.speaker span { font-size:13px; font-weight:400; margin-left:6px; color:#d5b396 }
+.choices button { height:34px; padding:0 16px; border-color:#535662; background:#282931 }
+.choices button:hover { border-color:#82b5ff; background:#233952; color:#bcd8ff }
+.question input {
+	background:#111316; border:1px solid #4d5160; color:white; border-radius:7px;
+	width:490px; height:38px; padding:0 12px; font-size:16px;
+}
+.question input:focus { outline:1px solid #78b9ff }
+.question form button { height:38px; padding:0 14px }
+.review-panel { border-color:#3e5069; background:#191f29 }
+.review-head { color:#e7f0ff; font-size:19px; font-weight:600; gap:12px }
+.review-head svg { color:#9cc8ff }
+.review-panel em { font:14px var(--font-mono); color:#aab8cf }
+.review-head span { margin-left:auto; background:#233a57; color:#9cc8ff; font-size:15px; padding:5px 12px; border-radius:8px }
+.review-head span svg { color:inherit }
+.review-head .ok { color:#70e1ae; background:#193d34 }
+.review-head .warn { color:#ffbf81; background:#483023 }
+.review-body { display:grid; grid-template-columns: 1fr 1.15fr; align-items:stretch; gap:24px; margin-top:13px }
+.file { border:1px solid #343e4a; border-radius:9px; background:#10141a; overflow:hidden }
+.file div { padding:7px 14px; border-bottom:1px solid #333a44; color:#c8d3e2; font:13px var(--font-mono) }
+.file em { margin-left:auto; font-size:12px }
+.file pre { font:15px/1.5 var(--font-mono); padding:7px 0; color:#b9c9e2; text-indent:0 }
+.file pre span { display:inline-block; width:100% }
+.removed { color:#ffb4ae; background:#41282f }
+.added { color:#85e7b6; background:#16352b }
+.discussion .speaker { color:#adcaff }
+.discussion p { font-size:16px; line-height:1.42; color:#eff3ff; margin:6px 0 10px; max-width:56ch }
+.response { border-top:1px solid #38404c; padding-top:9px; color:#b6d6ff; font-size:14px }
+[data-verdict="Approved"] .response { color:#79e3b2 }

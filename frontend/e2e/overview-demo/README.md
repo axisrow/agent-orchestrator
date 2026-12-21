@@ -1,13 +1,11 @@
-# Overview · One prompt, ten new agents
+# Overview · 100 sessions, one new project
 
-A 60-second English video of Agent Orchestrator. Nine projects already have
-90 active workers. The user clicks **New task**, types **I want a super app.**
-and clicks **Start task**. The orchestrator plans ten tasks and launches ten
-more workers. The demo follows Payments PR #503 through a failed retry test,
-a fix, a passing test run, review, approval, merge and automatic archiving.
-All ten new workers close. The original 90 keep working.
+An 80-second English demo of Agent Orchestrator. The initial 90 sessions
+include working, idle, blocked, unknown and exited workers. Only 26 are
+working in the opening frame. Other projects change state while the new
+project runs. The total reaches 100 sessions, not 100 simultaneous turns.
 
-## Run locally
+## Record the video
 
 Use Node.js 24 or later, npm, Playwright Chromium and FFmpeg with libx264.
 From the root of a clean checkout of this branch, install the dependencies.
@@ -18,30 +16,48 @@ npm ci --prefix frontend
 (cd frontend && npx playwright install chromium)
 ```
 
-Record the video from the repository root.
+Record from the repository root.
 
 ```sh
 npm --prefix frontend run demo:overview
 ```
 
-The silent H.264 video is saved to `frontend/test-results/overview-super-app.mp4`
-at 1920×1080, 30 fps. Copy it elsewhere before recording again or running
-other Playwright tests. The server binds to 127.0.0.1. Set `AO_E2E_PORT` to
-choose a port other than 15513, or `AO_DEMO_CHROMIUM` to point to a local
-Chromium executable.
+The silent H.264 video is written to
+`frontend/test-results/overview-super-app-review.mp4` at 1920×1080, 30 fps.
+Copy it elsewhere before recording again or running other Playwright tests.
+The server binds to 127.0.0.1. Set `AO_E2E_PORT` to choose another port
+instead of 15513, or `AO_DEMO_CHROMIUM` to use an existing browser executable.
 
-## How it works
+## Timeline
 
-The recorder loads the real Overview in dev:web with the sidebar closed.
-It injects a demo-only New task dialog, a planning view, progress details
-and a final summary from `prototype.tsx`. The English prompt triggers a
-scripted scenario. The prototype is loaded only during recording.
+- **00:00–00:22** — The user opens New task and enters “I want a super app.”
+  Ten tasks appear and start at different times.
+- **00:22–00:28** — Authentication asks how users should sign in. The user
+  chooses Email link and the worker resumes.
+- **00:28–00:38** — A failed retry test sends Payments back to work.
+- **00:38–00:54** — The review of PR #503 shows the code diff. The reviewer
+  requests a change to the retry key. The worker adds the store ID and a
+  regression test, then the reviewer approves the revision.
+- **00:54–01:05** — Payments merges. Notifications has been waiting for
+  input. The user types “Order updates only.” and sends the reply.
+- **01:05–01:20** — Integration tests finish last. Ten new workers have
+  archived automatically, leaving the original 90 sessions.
 
-`scene.ts` supplies deterministic, simulated snapshots to the fake bridge.
-The timeline is compressed. No real model, daemon, GitHub or payment service
-is used. The scenario demonstrates a proposed workflow, not a benchmark.
-The DEMO footer, worker grid and cursor are video annotations. The last
-row of the grid tracks the ten new workers, turning green as they archive.
+The first new worker archives at 29.5 seconds and the last at 75 seconds.
+The scene uses explicit event times so a replay preserves the same sequence.
+The two workers waiting for input cannot complete without their answers.
 
-`record.ts` checks the prompt, worker IDs, counts, PR states, sidebar and
-archive. It assembles 1,800 frames and checks the DEMO badge in the MP4.
+## What is simulated
+
+Playwright runs the real Overview in dev:web with the sidebar closed. The
+recorder mounts a demo-only prompt, questions, review panel, and project
+summary from `prototype.tsx`. The user interactions are scripted. Fixture
+data from `scene.ts` drives the real session rows, PR icons and counters.
+No live models, repositories, payment services or daemon are involved.
+The time is compressed. This is a workflow prototype, not a benchmark.
+
+The bottom grid has one dot per session. Blue is working, gray is idle,
+orange needs input or approval, purple is unknown and red is exited.
+The last ten slots turn green as Super App workers archive. The recorder
+checks all five counts, worker identities, both replies, review verdicts,
+merge and archive order, sidebar state and the DEMO badge on all 2,400 frames.
