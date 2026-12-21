@@ -2455,6 +2455,30 @@ func TestSessionsAPI_SetPreviewExplicitURLPersists(t *testing.T) {
 	}
 }
 
+func TestSessionsAPI_SessionViewPublishesEffort(t *testing.T) {
+	svc := newFakeSessionService()
+	srv := newSessionTestServer(t, svc)
+
+	sess := svc.sessions["ao-1"]
+	sess.Metadata.Effort = "high"
+	svc.sessions["ao-1"] = sess
+	for _, path := range []string{"/api/v1/sessions", "/api/v1/sessions/ao-1"} {
+		body, status, _ := doRequest(t, srv, http.MethodGet, path, "")
+		if status != http.StatusOK || !strings.Contains(string(body), `"effort":"high"`) {
+			t.Fatalf("GET %s = %d, want effort high; body=%s", path, status, body)
+		}
+	}
+
+	sess.Metadata.Effort = ""
+	svc.sessions["ao-1"] = sess
+	for _, path := range []string{"/api/v1/sessions", "/api/v1/sessions/ao-1"} {
+		body, status, _ := doRequest(t, srv, http.MethodGet, path, "")
+		if status != http.StatusOK || strings.Contains(string(body), `"effort"`) {
+			t.Fatalf("GET %s = %d, want no effort for the provider default; body=%s", path, status, body)
+		}
+	}
+}
+
 func TestSessionsAPI_SetPreviewEmptyURLAutodetectsIndex(t *testing.T) {
 	svc := newFakeSessionService()
 	workspace := t.TempDir()
