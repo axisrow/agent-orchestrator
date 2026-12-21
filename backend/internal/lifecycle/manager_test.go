@@ -2635,6 +2635,69 @@ func TestMarkTerminatedRetriesFinalizationAfterSameLaunchRevisionChange(t *testi
 	}
 }
 
+func TestMarkTerminatedIfUnlaunchedStandsDownWhenAStartCommitsAfterTheRead(t *testing.T) {
+	for name, commit := range map[string]domain.SessionMetadata{
+		"runtime handle":        {RuntimeHandleID: "relaunched", RuntimeLaunchID: "launch-2"},
+		"controller generation": {ControllerGeneration: "generation-2"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, st, _ := newManager()
+			rec := working("mer-1")
+			rec.Activity = domain.Activity{State: domain.ActivityIdle, LastActivityAt: time.Now()}
+			rec.FirstSignalAt = time.Time{}
+			st.sessions[rec.ID] = rec
+			// The start commits after the first read and before the write.
+			finalizer := &fakeUsageFinalizer{store: st}
+			finalizer.onFinalize = func(id domain.SessionID, _ string, _ int64) error {
+				return m.MarkSpawned(ctx, id, commit)
+			}
+			m.SetUsageFinalizer(finalizer)
+
+			terminated, err := m.MarkTerminatedIfUnlaunched(ctx, rec.ID)
+			if terminated || err != nil {
+				t.Fatalf("MarkTerminatedIfUnlaunched() = %t, %v; want it to stand down", terminated, err)
+			}
+			if got := st.sessions[rec.ID]; got.IsTerminated {
+				t.Fatalf("a start that committed after the read was terminated: %+v", got)
+			}
+		})
+	}
+}
+
+func TestMarkTerminatedIfUnlaunchedOnlyTerminatesARowNoStartCommittedTo(t *testing.T) {
+	neverStarted := working("mer-1")
+	neverStarted.Activity = domain.Activity{State: domain.ActivityIdle, LastActivityAt: time.Now()}
+	neverStarted.FirstSignalAt = time.Time{}
+	alreadyTerminated := neverStarted
+	alreadyTerminated.IsTerminated = true
+	claimed := neverStarted
+	claimed.Metadata.RuntimeHandleID = "live"
+
+	for name, tc := range map[string]struct {
+		row        domain.SessionRecord
+		terminated bool
+	}{
+		"never started":      {row: neverStarted, terminated: true},
+		"already terminated": {row: alreadyTerminated},
+		"claimed":            {row: claimed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, st, _ := newManager()
+			st.sessions[tc.row.ID] = tc.row
+
+			terminated, err := m.MarkTerminatedIfUnlaunched(ctx, tc.row.ID)
+			if terminated != tc.terminated || err != nil {
+				t.Fatalf("MarkTerminatedIfUnlaunched() = %t, %v, want %t, nil", terminated, err, tc.terminated)
+			}
+			wantRowTerminated := tc.terminated || tc.row.IsTerminated
+			got := st.sessions[tc.row.ID]
+			if got.IsTerminated != wantRowTerminated || got.Metadata != tc.row.Metadata {
+				t.Fatalf("row terminated = %t, metadata kept = %t; want %t, true", got.IsTerminated, got.Metadata == tc.row.Metadata, wantRowTerminated)
+			}
+		})
+	}
+}
+
 func TestMarkSpawnedStoresRuntimeMetadata(t *testing.T) {
 	m, st, _ := newManager()
 	st.sessions["mer-1"] = working("mer-1")

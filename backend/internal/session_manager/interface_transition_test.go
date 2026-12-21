@@ -674,6 +674,22 @@ func (l *sqliteTransitionLifecycle) MarkTerminated(
 	rec.IsTerminated = true
 	return l.store.UpdateSession(ctx, rec)
 }
+func (l *sqliteTransitionLifecycle) MarkTerminatedIfUnlaunched(
+	ctx context.Context,
+	id domain.SessionID,
+) (bool, error) {
+	rec, ok, err := l.store.GetSession(ctx, id)
+	if err != nil || !ok {
+		if err != nil {
+			return false, err
+		}
+		return false, ErrNotFound
+	}
+	if rec.IsTerminated || rec.LaunchClaimed() {
+		return false, nil
+	}
+	return true, l.MarkTerminated(ctx, id)
+}
 
 func (c *historyPolicyTransitionChat) StartChat(ctx context.Context, cfg ChatStart) (ChatStarted, error) {
 	c.policies = append(c.policies, cfg.HistoryPolicy)
