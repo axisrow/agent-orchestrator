@@ -1,12 +1,13 @@
-# Overview · 100 agents
+# Overview · One prompt, ten new agents
 
-Record a 25-second English demo of Agent Orchestrator in dark mode. The real
-dev:web renderer displays 100 simulated workers across 10 projects. Playwright
-supplies test data through the fake bridge. Recording uses no live sessions,
-model calls or GitHub data. This video demonstrates the interface and does
-not measure agent throughput.
+A 60-second English video of Agent Orchestrator. Nine projects already have
+90 active workers. The user clicks **New task**, types **I want a super app.**
+and clicks **Start task**. The orchestrator plans ten tasks and launches ten
+more workers. The demo follows Payments PR #503 through a failed retry test,
+a fix, a passing test run, review, approval, merge and automatic archiving.
+All ten new workers close. The original 90 keep working.
 
-## Record the video
+## Run locally
 
 Use Node.js 24 or later, npm, Playwright Chromium and FFmpeg with libx264.
 From the root of a clean checkout of this branch, install the dependencies.
@@ -17,29 +18,30 @@ npm ci --prefix frontend
 (cd frontend && npx playwright install chromium)
 ```
 
-Run the recorder from the repository root.
+Record the video from the repository root.
 
 ```sh
 npm --prefix frontend run demo:overview
 ```
 
-The output is `frontend/test-results/overview-100-en.mp4`, a silent H.264
-video at 1920×1080 and 30 fps. Copy it elsewhere before recording again
-or running other Playwright tests. The local server binds to 127.0.0.1.
-Set `AO_E2E_PORT` if port 15513 is busy. To use an existing Chromium
-installation, set `AO_DEMO_CHROMIUM` to the browser executable.
+The silent H.264 video is saved to `frontend/test-results/overview-super-app.mp4`
+at 1920×1080, 30 fps. Copy it elsewhere before recording again or running
+other Playwright tests. The server binds to 127.0.0.1. Set `AO_E2E_PORT` to
+choose a port other than 15513, or `AO_DEMO_CHROMIUM` to point to a local
+Chromium executable.
 
-## What the recording shows
+## How it works
 
-`scene.ts` defines the tasks and status changes. `record.ts` drives the
-interface and encodes 750 frames. The DEMO badge, captions, pointer and grid
-of 100 dots appear only in the video. The counters, filters, review icons
-and tooltips are part of Overview.
+The recorder loads the real Overview in dev:web with the sidebar closed.
+It injects a demo-only New task dialog, a planning view, progress details
+and a final summary from `prototype.tsx`. The English prompt triggers a
+scripted scenario. The prototype is loaded only during recording.
 
-A clock means a review is required. An eye indicates a review in progress,
-a pencil marks requested changes and a check mark indicates approval.
+`scene.ts` supplies deterministic, simulated snapshots to the fake bridge.
+The timeline is compressed. No real model, daemon, GitHub or payment service
+is used. The scenario demonstrates a proposed workflow, not a benchmark.
+The DEMO footer, worker grid and cursor are video annotations. The last
+row of the grid tracks the ten new workers, turning green as they archive.
 
-The recorder checks the worker list, counters, review transition and Blocked
-filter. All 100 agents start working. The final view shows 62 working,
-12 waiting for input, 18 idle and 8 exited. The recorder also checks the
-language of each chapter and the DEMO badge in every encoded frame.
+`record.ts` checks the prompt, worker IDs, counts, PR states, sidebar and
+archive. It assembles 1,800 frames and checks the DEMO badge in the MP4.
