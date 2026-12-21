@@ -11,7 +11,7 @@ export default defineConfig({
 		baseURL,
 		viewport: { width: 1280, height: 720 },
 		deviceScaleFactor: 1.5,
-		locale: "ru-RU",
+		locale: "en-US",
 		colorScheme: "dark",
 		launchOptions: { executablePath: process.env.AO_DEMO_CHROMIUM },
 	},

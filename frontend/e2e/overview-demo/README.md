@@ -1,15 +1,15 @@
-# Обзор · 100 агентов
+# Overview · 100 agents
 
-25-секундная демонстрация русского интерфейса AO в тёмной теме. Настоящий
-рендерер dev:web получает тестовые снимки через Playwright и fake-bridge.
-Сто воркеров в десяти проектах симулируются. Модели, рабочий демон, реальные
-репозитории и пользовательские данные для записи не нужны. Это демонстрация
-интерфейса, а не измерение производительности.
+Record a 25-second English demo of Agent Orchestrator in dark mode. The real
+dev:web renderer displays 100 simulated workers across 10 projects. Playwright
+supplies test data through the fake bridge. Recording uses no live sessions,
+model calls or GitHub data. This video demonstrates the interface and does
+not measure agent throughput.
 
-## Запись
+## Record the video
 
-Нужны Node.js 24+, npm, Chromium для Playwright и FFmpeg с libx264 в PATH.
-Из корня этой ветки на чистой машине установите зависимости.
+Use Node.js 24 or later, npm, Playwright Chromium and FFmpeg with libx264.
+From the root of a clean checkout of this branch, install the dependencies.
 
 ```sh
 npm ci --prefix packages/product-ui
@@ -17,26 +17,29 @@ npm ci --prefix frontend
 (cd frontend && npx playwright install chromium)
 ```
 
-Запуск из корня проекта
+Run the recorder from the repository root.
 
 ```sh
 npm --prefix frontend run demo:overview
 ```
 
-Файл `frontend/test-results/overview-100.mp4` перезаписывается при повторной
-записи. Сохраните его отдельно перед запуском других тестов Playwright.
-Видео без звука, H.264, 1920×1080, 30 кадров/с. Сервер работает только на
-127.0.0.1. Если порт 15513 занят, задайте `AO_E2E_PORT`. Для уже установленного
-Chromium можно указать путь к исполняемому файлу в `AO_DEMO_CHROMIUM`.
+The output is `frontend/test-results/overview-100-en.mp4`, a silent H.264
+video at 1920×1080 and 30 fps. Copy it elsewhere before recording again
+or running other Playwright tests. The local server binds to 127.0.0.1.
+Set `AO_E2E_PORT` if port 15513 is busy. To use an existing Chromium
+installation, set `AO_DEMO_CHROMIUM` to the browser executable.
 
-## Сценарий
+## What the recording shows
 
-`scene.ts` задаёт задачи и состояния, `record.ts` управляет интерфейсом и
-собирает 750 кадров. Нижняя полоса, указатель и карта из ста точек добавляются
-только при записи. Кнопки фильтров, значки, подсказки и счётчики принадлежат
-самому «Обзору». Часы обозначают запрос ревью, глаз — проверку в процессе,
-карандаш — запрошенные изменения, галочка — одобрение.
+`scene.ts` defines the tasks and status changes. `record.ts` drives the
+interface and encodes 750 frames. The DEMO badge, captions, pointer and grid
+of 100 dots appear only in the video. The counters, filters, review icons
+and tooltips are part of Overview.
 
-Сценарий сверяет состав списка и счётчики с каждым снимком, проверяет
-переход ревью к одобрению и фильтр ожидающих. В начале все 100 работают.
-В конце 62 работают, 12 ждут ответа, 18 простаивают, 8 завершили работу.
+A clock means a review is required. An eye indicates a review in progress,
+a pencil marks requested changes and a check mark indicates approval.
+
+The recorder checks the worker list, counters, review transition and Blocked
+filter. All 100 agents start working. The final view shows 62 working,
+12 waiting for input, 18 idle and 8 exited. The recorder also checks the
+language of each chapter and the DEMO badge in every encoded frame.

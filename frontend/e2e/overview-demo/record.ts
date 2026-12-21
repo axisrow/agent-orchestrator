@@ -9,15 +9,15 @@ import { snapshot } from "./scene";
 const fps = 30;
 const seconds = 25;
 const chapters = [
-	[0, "100 агентов работают одновременно", "Симуляция в 10 проектах. Каждая точка справа — один агент."],
-	[3, "У каждого PR свой статус", "Часы — нужно ревью. Глаз — идёт проверка. Карандаш — нужны правки."],
-	[9, "Как меняется загрузка команды", "Одни агенты заканчивают работу, другие ждут вашего ответа."],
-	[15, "12 агентов ждут ответа", "Фильтр оставляет только тех, кто ждёт решения или ввода."],
-	[18, "Ревью пройдено, но агент ждёт решения", "Галочка — одобрение PR. Щит — запрос разрешения."],
-	[21, "100 агентов в одном обзоре", "62 работают, 12 ждут ответа, 18 простаивают, 8 завершили работу."],
+	[0, "100 agents working in parallel", "Each dot represents one of 100 simulated agents across 10 projects."],
+	[3, "Track pull request reviews", "A clock means pending, an eye means in review, and a pencil means changes requested."],
+	[9, "Watch the workload change", "Some agents finish their tasks. Others pause for your input."],
+	[15, "12 agents need your input", "Select Blocked to see who needs a decision or a reply."],
+	[18, "PR approved. Agent still waiting.", "The check mark shows approval. The shield means the agent needs permission."],
+	[21, "100 agents in one view", "62 working, 12 waiting for input, 18 idle, 8 exited."],
 ] as const;
 
-test("Обзор · 100 агентов", async ({ page, baseURL }) => {
+test("Overview · 100 agents", async ({ page, baseURL }) => {
 	execFileSync("ffmpeg", ["-version"]);
 	const errors: string[] = [];
 	page.on("pageerror", (e) => errors.push(e.message));
@@ -33,14 +33,9 @@ test("Обзор · 100 агентов", async ({ page, baseURL }) => {
 	await page.addInitScript(() => localStorage.setItem("ao.theme", "dark"));
 	await page.goto("/#/overview");
 	await page.getByRole("heading", { name: "Overview" }).waitFor();
-	await page.evaluate(async () => {
-		const { appI18n } = await import("/src/renderer/i18n/instance.ts" as string);
-		await appI18n.changeLanguage("ru");
-		await document.fonts.ready;
-	});
 	const rows = page.locator("[data-session-row]");
-	const controls = page.getByRole("group", { name: "Воркеры" }).getByRole("button");
-	const waitButton = controls.filter({ hasText: "Ждут ответа" });
+	const controls = page.getByRole("group", { name: "Workers" }).getByRole("button");
+	const waitButton = controls.filter({ hasText: "Blocked" });
 	const reviewLink = page.locator('[data-session-row][data-session-id="worker-2"]').getByRole("link");
 	const list = page.locator("main:has(> .overview-sticky-titlebar)");
 
@@ -64,7 +59,7 @@ test("Обзор · 100 агентов", async ({ page, baseURL }) => {
 		document.body.insertAdjacentHTML(
 			"beforeend",
 			`
-			<footer id="demo"><strong>ДЕМО</strong><div><b></b><small></small></div>
+			<footer id="demo"><strong>DEMO</strong><div><b></b><small></small></div>
 				<section>${"<i></i>".repeat(100)}</section></footer>
 			<svg id="pointer" viewBox="0 0 20 26"><path d="M1 1L18 15H11L15 23L11 25L7 16L1 21Z"
 				fill="white" stroke="#131a26" stroke-width="1.5" stroke-linejoin="round"/></svg>`,
@@ -155,13 +150,14 @@ test("Обзор · 100 агентов", async ({ page, baseURL }) => {
 			if (time >= 17 && time < 18) await moveTo(reviewLink, 1 / (18 * fps - frame));
 			if (time === 18) {
 				await expect(reviewLink.locator(".lucide-circle-check")).toBeVisible();
-				await expect(page.getByRole("tooltip")).toContainText("Одобрено");
+				await expect(page.getByRole("tooltip")).toContainText("Approved");
 			}
 			if (time >= 20 && time < 21) await moveTo(waitButton, 1 / (21 * fps - frame));
 			if (time === 21) {
 				await waitButton.click();
 				await expect(rows).toHaveCount(100);
 			}
+			if (chapter) await expect(page.locator("body")).not.toContainText(/\p{Script=Cyrillic}/u);
 			// Seek the spinners per frame so recording speed doesn't change playback.
 			await page.evaluate(
 				({ x, y, time }) => {
@@ -180,7 +176,7 @@ test("Обзор · 100 агентов", async ({ page, baseURL }) => {
 			await page.screenshot({ path: join(frames, `${frame}.jpg`), quality: 96, type: "jpeg" });
 		}
 		expect(errors).toEqual([]);
-		const output = resolve("test-results/overview-100.mp4");
+		const output = resolve("test-results/overview-100-en.mp4");
 		execFileSync("ffmpeg", [
 			"-v",
 			"error",
@@ -211,7 +207,7 @@ test("Обзор · 100 агентов", async ({ page, baseURL }) => {
 		], { encoding: "utf8" });
 		const peaks = Array.from(badge.matchAll(/YMAX=(\d+)/g), (match) => Number(match[1]));
 		expect(peaks).toHaveLength(fps * seconds);
-		expect(Math.min(...peaks), "Missing ДЕМО badge in the encoded video").toBeGreaterThan(90);
+		expect(Math.min(...peaks), "Missing DEMO badge in the encoded video").toBeGreaterThan(90);
 		console.log(output);
 	} finally {
 		await rm(frames, { recursive: true, force: true });

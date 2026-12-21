@@ -1,29 +1,29 @@
 import type { WorkspaceSession, WorkspaceSummary } from "../../src/renderer/types/workspace";
 
 const projects = [
-	"Карты",
-	"Аналитика",
-	"Доставка",
-	"Каталог",
-	"Сборка",
-	"Алерты",
-	"Дизайн",
-	"События",
-	"Облако",
-	"Данные",
+	"Maps",
+	"Analytics",
+	"Delivery",
+	"Catalog",
+	"Builds",
+	"Alerts",
+	"Design",
+	"Events",
+	"Cloud",
+	"Data",
 ];
 
 const tasks = [
-	"Поиск адресов|Импорт маршрутов|Слои карты|Права на геоданные|Масштабирование|Тайлы без сети|Кэш координат|Фильтр по региону|Экспорт треков|Стили меток",
-	"Отчёт за неделю|Формат выгрузки|Воронка продаж|Фильтр по дате|Точность метрик|Сегменты аудитории|График выручки|Поиск аномалий|Сводная таблица|Скорость отчёта",
-	"Окна доставки|Подтверждение заказа|Загрузка курьеров|Журнал событий|Поиск склада|Расчёт тарифа|Печать накладных|Тест маршрутов|Зоны покрытия|Срок возврата",
-	"Карточки товаров|Поля каталога|Похожие товары|Сортировка цен|Обложки|Остатки|Поисковые подсказки|Метки скидок|Пагинация|Фото товаров",
-	"Очередь сборок|Выбор платформы|Время тестов|Образ приложения|Публикация отчёта|Сборка пакета|Запуск линтера|Архив сборки|Проверка версий|Кэш зависимостей",
-	"Статус сервиса|Канал оповещений|Задержка доставки|Тихие часы|Группировка ошибок|История событий|Маршрут дежурного|Сводка сбоев|Повтор уведомлений|Порог ошибок",
-	"Палитра|Контраст кнопок|Поля форм|Набор иконок|Мобильное меню|Тёмная тема|Панель поиска|Клавиатура|Подсказки|Проверка шрифтов",
-	"Буфер событий|Схема сообщения|Повтор отправки|Сброс очереди|Порядок доставки|Синхронизация|Пакетный импорт|Тест вебхуков|Обработка дублей|Подписки",
-	"Загрузка файлов|Лимиты хранилища|Сжатие данных|Время отклика|Выбор региона|Доступ к папкам|Квоты проектов|Снимки дисков|Миграция файлов|Резервная копия",
-	"Индекс заказов|Правила очистки|Новые столбцы|Сравнение версий|Проверка CSV|Перенос таблиц|Удаление дублей|Сверка итогов|История изменений|Словарь полей",
+	"Address search|Route imports|Map layers|Location permissions|Zoom controls|Offline tiles|Coordinate cache|Region filters|Track exports|Marker styles",
+	"Weekly report|Export format|Sales funnel|Date filters|Metric accuracy|Audience segments|Revenue chart|Anomaly detection|Pivot table|Report speed",
+	"Delivery windows|Order confirmation|Courier capacity|Event log|Warehouse lookup|Shipping rates|Packing slips|Route tests|Service areas|Return window",
+	"Product cards|Catalog fields|Related products|Price sorting|Cover images|Stock levels|Search suggestions|Discount labels|Pagination|Product photos",
+	"Build queue|Platform selection|Test duration|Container image|Report publishing|Package build|Lint checks|Build archive|Version checks|Dependency cache",
+	"Service health|Alert channel|Delivery latency|Quiet hours|Error grouping|Event history|On-call routing|Incident summary|Notification retries|Error threshold",
+	"Color palette|Button contrast|Form fields|Icon set|Mobile menu|Dark mode|Search bar|Keyboard navigation|Tooltips|Font checks",
+	"Event buffer|Message schema|Retry policy|Queue reset|Delivery order|Synchronization|Batch import|Webhook tests|Duplicate handling|Subscriptions",
+	"File uploads|Storage limits|Compression|Response time|Region selection|Folder access|Project quotas|Disk snapshots|File migration|Backups",
+	"Order index|Retention rules|New columns|Version comparison|CSV validation|Table migration|Deduplication|Total reconciliation|Change history|Data dictionary",
 ];
 
 export function snapshot(step: number): WorkspaceSummary[] {
