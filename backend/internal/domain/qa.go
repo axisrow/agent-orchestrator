@@ -8,11 +8,23 @@ type QAVerdict string
 
 // QA verdicts.
 const (
-	QAVerdictNone    QAVerdict = ""
-	QAVerdictPassed  QAVerdict = "passed"
-	QAVerdictFailed  QAVerdict = "failed"
+	QAVerdictNone QAVerdict = ""
+	// QAVerdictPassed means every scenario did what the user expects.
+	QAVerdictPassed QAVerdict = "passed"
+	// QAVerdictFailed means a user step did not do what it should.
+	QAVerdictFailed QAVerdict = "failed"
+	// QAVerdictBlocked means the pass could not walk its scenarios: the test
+	// stand was unavailable, the build was not ready, or the requirements were
+	// unclear. It is not a success and says nothing about the commit.
 	QAVerdictBlocked QAVerdict = "blocked"
 )
+
+// JudgesCommit reports whether the verdict says the commit does or does not
+// work for the user. A blocked pass judges nothing, so it does not hold the
+// commit against another attempt.
+func (v QAVerdict) JudgesCommit() bool {
+	return v == QAVerdictPassed || v == QAVerdictFailed
+}
 
 // QAScenario is one user scenario a QA pass walked: the user's action, what
 // was expected, what actually happened, and the evidence for it.

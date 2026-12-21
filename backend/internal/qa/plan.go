@@ -7,7 +7,8 @@ import (
 	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
 )
 
-// Mode selects who starts a QA pass once a PR head is approved.
+// Mode selects who starts a QA pass once a PR head is approved. Any value
+// other than ModeManual and ModeAuto, including the empty one, keeps QA off.
 type Mode string
 
 // QA modes.
@@ -26,8 +27,8 @@ const (
 	QAReasonDisabled = "disabled"
 	// QAReasonNotApproved marks a head without an AO approval of that commit.
 	QAReasonNotApproved = "not_approved"
-	// QAReasonRunExists marks a head whose QA pass is running or already has
-	// a verdict.
+	// QAReasonRunExists marks a head whose QA pass is running or has already
+	// judged the commit.
 	QAReasonRunExists = "run_exists"
 )
 
@@ -36,9 +37,11 @@ type PRQAState struct {
 	PRURL string `json:"prUrl"`
 	// TargetSHA is the PR's current head commit.
 	TargetSHA string `json:"targetSha"`
-	// CanStart reports that the head is approved and holds no settled QA pass.
+	// CanStart reports that a person may start a pass now: the head is
+	// approved and its latest pass is neither running nor a verdict.
 	CanStart bool `json:"canStart"`
-	// AutoStart reports that the daemon itself starts the pass now.
+	// AutoStart reports that the daemon starts the pass now. It starts at most
+	// one pass per head, so a pass that judged nothing is repeated by hand.
 	AutoStart bool `json:"autoStart"`
 	// Reason says why a pass cannot start; empty when one can.
 	Reason string `json:"reason"`
@@ -63,33 +66,27 @@ func Plan(mode Mode, prs []domain.PullRequest, reviews []domain.ReviewRun, runs 
 			Run:       latestQARun(runs, pr.PRURL, pr.TargetSHA, false),
 			StaleRun:  latestQARun(runs, pr.PRURL, pr.TargetSHA, true),
 		}
+		approved := pr.Status == reviewcore.ReviewStateUpToDate
 		switch {
-		case mode == ModeOff:
+		case mode != ModeManual && mode != ModeAuto:
 			state.Reason = QAReasonDisabled
-		case pr.Status != reviewcore.ReviewStateUpToDate:
+		case !approved:
 		case holdsHead(state.Run):
 			state.Reason = QAReasonRunExists
 		default:
 			state.CanStart, state.Reason = true, ""
 		}
-		state.AutoStart = mode == ModeAuto && state.CanStart
+		state.AutoStart = mode == ModeAuto && approved && state.Run == nil
 		states = append(states, state)
 	}
 	return states
 }
 
 // holdsHead reports whether a pass still holds its PR head: it is running or
-// it reported a verdict. A failed or cancelled pass releases the head for
-// another attempt.
+// it judged the commit. A pass that judged nothing releases the head for
+// another attempt by hand.
 func holdsHead(run *domain.QARun) bool {
-	if run == nil {
-		return false
-	}
-	switch run.Status {
-	case domain.ReviewRunRunning, domain.ReviewRunComplete, domain.ReviewRunDelivered:
-		return true
-	}
-	return false
+	return run != nil && (run.Status == domain.ReviewRunRunning || run.Verdict.JudgesCommit())
 }
 
 // latestQARun picks the newest pass for one PR head, or for every other head

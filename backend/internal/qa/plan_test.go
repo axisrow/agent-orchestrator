@@ -124,6 +124,53 @@ func TestPlan(t *testing.T) {
 			want:    `sha=2222 can=true auto=false reason="" run=2222:failed: stale=-`,
 		},
 		{
+			name: "failed pass is not repeated by the daemon", mode: ModeAuto, pr: openPR(newSHA),
+			reviews: []domain.ReviewRun{approval(newSHA)},
+			runs:    []domain.QARun{pass(newSHA, domain.ReviewRunFailed, "")},
+			want:    `sha=2222 can=true auto=false reason="" run=2222:failed: stale=-`,
+		},
+		{
+			name: "cancelled pass releases the head for another attempt", mode: ModeManual, pr: openPR(newSHA),
+			reviews: []domain.ReviewRun{approval(newSHA)},
+			runs:    []domain.QARun{pass(newSHA, domain.ReviewRunCancelled, "")},
+			want:    `sha=2222 can=true auto=false reason="" run=2222:cancelled: stale=-`,
+		},
+		{
+			name: "blocked pass may be repeated by hand", mode: ModeManual, pr: openPR(newSHA),
+			reviews: []domain.ReviewRun{approval(newSHA)},
+			runs:    []domain.QARun{pass(newSHA, domain.ReviewRunComplete, domain.QAVerdictBlocked)},
+			want:    `sha=2222 can=true auto=false reason="" run=2222:complete:blocked stale=-`,
+		},
+		{
+			name: "blocked pass is not repeated by the daemon", mode: ModeAuto, pr: openPR(newSHA),
+			reviews: []domain.ReviewRun{approval(newSHA)},
+			runs:    []domain.QARun{pass(newSHA, domain.ReviewRunDelivered, domain.QAVerdictBlocked)},
+			want:    `sha=2222 can=true auto=false reason="" run=2222:delivered:blocked stale=-`,
+		},
+		{
+			name: "passed verdict is final in manual", mode: ModeManual, pr: openPR(newSHA),
+			reviews: []domain.ReviewRun{approval(newSHA)},
+			runs:    []domain.QARun{pass(newSHA, domain.ReviewRunComplete, domain.QAVerdictPassed)},
+			want:    `sha=2222 can=false auto=false reason="run_exists" run=2222:complete:passed stale=-`,
+		},
+		{
+			name: "empty mode keeps the gate closed on an approved head", mode: Mode(""), pr: openPR(newSHA),
+			reviews: []domain.ReviewRun{approval(newSHA)},
+			want:    `sha=2222 can=false auto=false reason="disabled" run=- stale=-`,
+		},
+		{
+			name: "unknown mode keeps the gate closed even where a retry would be due", mode: Mode("yolo"), pr: openPR(newSHA),
+			reviews: []domain.ReviewRun{approval(newSHA)},
+			runs:    []domain.QARun{pass(newSHA, domain.ReviewRunComplete, domain.QAVerdictBlocked)},
+			want:    `sha=2222 can=false auto=false reason="disabled" run=2222:complete:blocked stale=-`,
+		},
+		{
+			name: "blocked pass on the old head stays stale and is not inherited", mode: ModeAuto, pr: openPR(newSHA),
+			reviews: []domain.ReviewRun{approval(newSHA)},
+			runs:    []domain.QARun{pass(oldSHA, domain.ReviewRunComplete, domain.QAVerdictBlocked)},
+			want:    `sha=2222 can=true auto=true reason="" run=- stale=1111:complete:blocked`,
+		},
+		{
 			name: "new head inherits neither the old verdict nor the old approval", mode: ModeAuto, pr: openPR(newSHA),
 			reviews: []domain.ReviewRun{approval(oldSHA)},
 			runs:    []domain.QARun{pass(oldSHA, domain.ReviewRunComplete, domain.QAVerdictFailed)},
