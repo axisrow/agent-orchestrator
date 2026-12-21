@@ -56,7 +56,6 @@ test("Обзор · 100 агентов", async ({ page, baseURL }) => {
 		#demo small { font-size:15px; line-height:1.6; color:#c6d3e6 }
 		#demo section { margin-left:auto; display:grid; grid-template-columns:repeat(10,6px); gap:2px }
 		#demo i { width:6px; height:6px; border-radius:50% }
-		#demo aside { position:absolute; bottom:0; left:0; width:100%; height:3px; background:#64b2ff; transform-origin:left }
 		#pointer { position:fixed; width:20px; height:26px; pointer-events:none; z-index:2147483647;
 			filter:drop-shadow(0 1px 3px #000); top:0; left:0; display:none }
 	`,
@@ -66,7 +65,7 @@ test("Обзор · 100 агентов", async ({ page, baseURL }) => {
 			"beforeend",
 			`
 			<footer id="demo"><strong>ДЕМО</strong><div><b></b><small></small></div>
-				<section>${"<i></i>".repeat(100)}</section><aside></aside></footer>
+				<section>${"<i></i>".repeat(100)}</section></footer>
 			<svg id="pointer" viewBox="0 0 20 26"><path d="M1 1L18 15H11L15 23L11 25L7 16L1 21Z"
 				fill="white" stroke="#131a26" stroke-width="1.5" stroke-linejoin="round"/></svg>`,
 		);
@@ -165,7 +164,7 @@ test("Обзор · 100 агентов", async ({ page, baseURL }) => {
 			}
 			// Seek the spinners per frame so recording speed doesn't change playback.
 			await page.evaluate(
-				({ x, y, time, seconds }) => {
+				({ x, y, time }) => {
 					for (const animation of document.getAnimations()) {
 						if (animation instanceof CSSAnimation && animation.animationName === "spin") {
 							animation.pause();
@@ -175,9 +174,8 @@ test("Обзор · 100 агентов", async ({ page, baseURL }) => {
 					const pointer = document.getElementById("pointer")!;
 					pointer.style.display = time >= 15 && time < 21.3 ? "block" : "none";
 					pointer.style.transform = `translate(${x}px,${y}px)`;
-					document.querySelector<HTMLElement>("#demo aside")!.style.transform = `scaleX(${time / seconds})`;
 				},
-				{ x, y, time, seconds },
+				{ x, y, time },
 			);
 			await page.screenshot({ path: join(frames, `${frame}.jpg`), quality: 96, type: "jpeg" });
 		}
@@ -205,6 +203,15 @@ test("Обзор · 100 агентов", async ({ page, baseURL }) => {
 			"+faststart",
 			output,
 		]);
+		// Chromium can drop a composited footer tile even when its DOM is visible.
+		const badge = execFileSync("ffmpeg", [
+			"-v", "error", "-i", output, "-vf",
+			"crop=138:72:38:970,signalstats,metadata=print:key=lavfi.signalstats.YMAX:file=-",
+			"-f", "null", "-",
+		], { encoding: "utf8" });
+		const peaks = Array.from(badge.matchAll(/YMAX=(\d+)/g), (match) => Number(match[1]));
+		expect(peaks).toHaveLength(fps * seconds);
+		expect(Math.min(...peaks), "Missing ДЕМО badge in the encoded video").toBeGreaterThan(90);
 		console.log(output);
 	} finally {
 		await rm(frames, { recursive: true, force: true });
