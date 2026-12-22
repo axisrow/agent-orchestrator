@@ -4274,3 +4274,151 @@ func TestFreshSpawnClearsStaleHandleBeforeLaunch(t *testing.T) {
 		t.Fatalf("handle after spawn = %q, want the live pane handle", store.review.ReviewerHandleID)
 	}
 }
+
+// TestReconcileStalledReviewerTurn pins the stopped-turn facts: a pass served
+// by a live pane whose review turn verifiably stopped — idle or blocked past
+// the grace, or past the run time budget — fails with no verdict, while fresh
+// signals and a healthy pane keep the pass running (#501, #502).
+func TestReconcileStalledReviewerTurn(t *testing.T) {
+	base := time.Unix(1_000_000, 0).UTC()
+	runAt := func(status domain.ReviewRunStatus, createdAt time.Time) domain.ReviewRun {
+		return domain.ReviewRun{ID: "run-1", ReviewID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerCodex,
+			PRURL: "https://github.com/o/r/pull/1", TargetSHA: "sha1", Status: status, CreatedAt: createdAt}
+	}
+	cases := []struct {
+		name       string
+		state      domain.ActivityState
+		updatedAt  time.Time
+		run        domain.ReviewRun
+		wantStatus domain.ReviewRunStatus
+		wantBody   string
+	}{
+		{"idle past the grace fails the pass", domain.ActivityIdle, base.Add(-3 * time.Minute),
+			runAt(domain.ReviewRunRunning, base.Add(-time.Minute)), domain.ReviewRunFailed, reviewerIdleTurnStalled},
+		{"blocked past the grace fails the pass", domain.ActivityBlocked, base.Add(-3 * time.Minute),
+			runAt(domain.ReviewRunRunning, base.Add(-time.Minute)), domain.ReviewRunFailed, reviewerBlockedTurnStalled},
+		{"idle inside the grace waits", domain.ActivityIdle, base.Add(-time.Minute),
+			runAt(domain.ReviewRunRunning, base.Add(-time.Minute)), domain.ReviewRunRunning, ""},
+		{"fresh activity keeps the pass", domain.ActivityActive, base.Add(-30 * time.Second),
+			runAt(domain.ReviewRunRunning, base.Add(-5 * time.Minute)), domain.ReviewRunRunning, ""},
+		{"a pass past the budget fails under a healthy pane", domain.ActivityActive, base.Add(-30 * time.Second),
+			runAt(domain.ReviewRunRunning, base.Add(-61 * time.Minute)), domain.ReviewRunFailed, reviewerRunExpired},
+		{"an exited row stays with the exited path", domain.ActivityExited, base.Add(-3 * time.Hour),
+			runAt(domain.ReviewRunRunning, base.Add(-61 * time.Minute)), domain.ReviewRunRunning, ""},
+		{"a completed run is never rewritten", domain.ActivityIdle, base.Add(-3 * time.Minute),
+			runAt(domain.ReviewRunComplete, base.Add(-61 * time.Minute)), domain.ReviewRunComplete, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := &fakeStore{}
+			review := domain.Review{ID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerCodex,
+				ReviewerHandleID: "h-1", ReviewerActivityState: tc.state, CreatedAt: base, UpdatedAt: tc.updatedAt}
+			if err := store.UpsertReview(ctx, review); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.InsertReviewRun(ctx, tc.run); err != nil {
+				t.Fatal(err)
+			}
+			eng := New(Deps{Store: store, Launcher: &fakeLauncher{alive: true}, Clock: func() time.Time { return base }})
+			runs, err := store.ListRunningReviewRunsBySession(ctx, "mer-1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := eng.reconcileStalledReviewerTurn(ctx, review, runs); err != nil {
+				t.Fatal(err)
+			}
+			saved, _, err := store.GetReviewRun(ctx, tc.run.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if saved.Status != tc.wantStatus || (tc.wantBody != "" && saved.Body != tc.wantBody) {
+				t.Fatalf("run status = %s body = %q, want %s %q", saved.Status, saved.Body, tc.wantStatus, tc.wantBody)
+			}
+			if saved.Verdict != domain.VerdictNone {
+				t.Fatalf("verdict = %s, want none", saved.Verdict)
+			}
+		})
+	}
+}
+
+// TestReconcileStalledReviewerTurnsSweepsSessions converges a stalled session's
+// pass from the periodic pass without touching the live pane or the healthy
+// session next to it (#501, #502).
+func TestReconcileStalledReviewerTurnsSweepsSessions(t *testing.T) {
+	ctx := context.Background()
+	base := time.Unix(1_000_000, 0).UTC()
+	store := &fakeStore{}
+	stalled := domain.Review{ID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerCodex,
+		ReviewerHandleID: "h-1", ReviewerActivityState: domain.ActivityBlocked, CreatedAt: base, UpdatedAt: base.Add(-5 * time.Minute)}
+	healthy := domain.Review{ID: "rev-2", SessionID: "mer-2", Harness: domain.ReviewerClaudeCode,
+		ReviewerHandleID: "h-2", ReviewerActivityState: domain.ActivityActive, CreatedAt: base, UpdatedAt: base.Add(-30 * time.Second)}
+	for _, review := range []domain.Review{stalled, healthy} {
+		if err := store.UpsertReview(ctx, review); err != nil {
+			t.Fatal(err)
+		}
+		run := domain.ReviewRun{ID: "run-" + review.ID, ReviewID: review.ID, SessionID: review.SessionID, Harness: review.Harness,
+			PRURL: "https://github.com/o/r/pull/1", TargetSHA: "sha1", Status: domain.ReviewRunRunning, CreatedAt: base.Add(-time.Minute)}
+		if err := store.InsertReviewRun(ctx, run); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store.liveHandles = []domain.ReviewerHandle{
+		{ReviewID: stalled.ID, SessionID: stalled.SessionID, Harness: stalled.Harness, HandleID: stalled.ReviewerHandleID},
+		{ReviewID: healthy.ID, SessionID: healthy.SessionID, Harness: healthy.Harness, HandleID: healthy.ReviewerHandleID},
+	}
+	launcher := &fakeLauncher{alive: true}
+	eng := New(Deps{Store: store, Launcher: launcher, Clock: func() time.Time { return base }})
+	if err := eng.ReconcileStalledReviewerTurns(ctx); err != nil {
+		t.Fatal(err)
+	}
+	failed, _, err := store.GetReviewRun(ctx, "run-rev-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failed.Status != domain.ReviewRunFailed || failed.Body != reviewerBlockedTurnStalled {
+		t.Fatalf("stalled run = %+v, want failed with the blocked reason", failed)
+	}
+	kept, _, err := store.GetReviewRun(ctx, "run-rev-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kept.Status != domain.ReviewRunRunning {
+		t.Fatalf("healthy run status = %s, want running", kept.Status)
+	}
+	if launcher.cancelled || launcher.destroyed {
+		t.Fatal("the reconcile must not touch a live pane")
+	}
+}
+
+// TestListFailsStalledReviewerTurn converges the stopped turn on the same lazy
+// read the PR card uses, so an open card never shows a phantom running pass.
+func TestListFailsStalledReviewerTurn(t *testing.T) {
+	ctx := context.Background()
+	base := time.Unix(1_000_000, 0).UTC()
+	store := &fakeStore{}
+	worker := liveWorker()
+	worker.ReviewerHarness = domain.ReviewerCodex
+	review := domain.Review{ID: "rev-1", SessionID: worker.ID, Harness: domain.ReviewerCodex,
+		ReviewerHandleID: "h-1", ReviewerActivityState: domain.ActivityIdle, CreatedAt: base, UpdatedAt: base.Add(-3 * time.Minute)}
+	if err := store.UpsertReview(ctx, review); err != nil {
+		t.Fatal(err)
+	}
+	run := domain.ReviewRun{ID: "run-1", ReviewID: review.ID, SessionID: worker.ID, Harness: review.Harness,
+		PRURL: "https://github.com/o/r/pull/1", TargetSHA: "sha1", Status: domain.ReviewRunRunning, CreatedAt: base.Add(-time.Minute)}
+	if err := store.InsertReviewRun(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	eng := New(Deps{Store: store, Sessions: fakeSessions{rec: worker, ok: true}, PRs: prAt("sha1"), Projects: fakeProjects{},
+		Launcher: &fakeLauncher{alive: true}, Clock: func() time.Time { return base }})
+	res, err := eng.List(ctx, worker.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Runs[0].Status != domain.ReviewRunFailed || res.Runs[0].Body != reviewerIdleTurnStalled {
+		t.Fatalf("listed run = %+v, want failed with the idle reason", res.Runs[0])
+	}
+	if res.Reviews[0].Status != ReviewStateNeedsReview {
+		t.Fatalf("review state = %s, want needs_review", res.Reviews[0].Status)
+	}
+}

@@ -70,6 +70,7 @@ func reviewErrorKind(err error) string {
 type Manager interface {
 	RecoverChatReviewers(ctx context.Context) error
 	SweepDaemonRestartOrphans(ctx context.Context) error
+	ReconcileStalledReviewerTurns(ctx context.Context) error
 	TriggerRequested(ctx context.Context, workerID domain.SessionID, req TriggerRequest) (TriggerOutcome, error)
 	RequestRereview(ctx context.Context, workerID domain.SessionID, prURL, reviewer string) error
 	ResolveReviewComment(ctx context.Context, workerID domain.SessionID, prURL, commentURL string) error
@@ -147,6 +148,13 @@ func (s *Service) RecoverChatReviewers(ctx context.Context) error {
 // the required manager contract so startup wiring cannot silently omit it.
 func (s *Service) SweepDaemonRestartOrphans(ctx context.Context) error {
 	return s.engine.SweepDaemonRestartOrphans(ctx)
+}
+
+// ReconcileStalledReviewerTurns ends running review passes whose reviewer turn
+// has verifiably stopped — a quota-blocked or idle pane past its grace, or a
+// pass past the run time budget — without touching any pane.
+func (s *Service) ReconcileStalledReviewerTurns(ctx context.Context) error {
+	return s.engine.ReconcileStalledReviewerTurns(ctx)
 }
 
 // Store is the review_run persistence surface owned by the service submit path.
