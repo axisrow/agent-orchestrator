@@ -32,6 +32,10 @@ const (
 	// DefaultReviewInterval is the minimum interval between review-thread polls
 	// for a PR whose review state warrants thread refresh.
 	DefaultReviewInterval = 2 * time.Minute
+	// DefaultUnresolvedThreadRecheckInterval bounds re-reads on an open PR
+	// with a stored unresolved thread. Resolving a thread need not move the
+	// PR's updated_at or its review decision.
+	DefaultUnresolvedThreadRecheckInterval = 5 * time.Minute
 	// DefaultCacheMax bounds each in-memory ETag/review cache map.
 	DefaultCacheMax = 512
 	// DefaultPRMaxAge bounds how long a locally-open tracked PR may go without a
@@ -118,6 +122,7 @@ type Store interface {
 	ListWorkspaceRepos(ctx context.Context, projectID string) ([]domain.WorkspaceRepoRecord, error)
 	ListPRsBySession(ctx context.Context, sessionID domain.SessionID) ([]domain.PullRequest, error)
 	ListChecks(ctx context.Context, prURL string) ([]domain.PullRequestCheck, error)
+	ListPRReviewThreads(ctx context.Context, prURL string) ([]domain.PullRequestReviewThread, error)
 	TouchPRSeen(ctx context.Context, prURL string, at time.Time) error
 	WriteSCMObservation(ctx context.Context, pr domain.PullRequest, checks []domain.PullRequestCheck, reviews []domain.PullRequestReview, threads []domain.PullRequestReviewThread, comments []domain.PullRequestComment, reviewMode ports.ReviewWriteMode) error
 	RecordRepositoryRename(ctx context.Context, r domain.RepositoryRename) error
@@ -818,6 +823,12 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 			prRefreshOK[key] = true
 		case dispatchFailed:
 			markRepoRefreshFailed(selection.subjectsByPR[key].repo)
+			if reviewModes[key] != ports.ReviewWritePreserve {
+				// The fetched review was not acknowledged. A successful write
+				// can already have made every thread resolved, so the idle
+				// recheck cannot drive the lifecycle retry on its own.
+				o.cacheSetBool(o.Cache.ReviewRefreshFailed, &o.Cache.reviewFailedOrder, key, true)
+			}
 		case dispatchApplied:
 			// If this observation came from terminal reconciliation, a
 			// successful terminal persistence (merged/closed transition
@@ -2094,7 +2105,11 @@ func (o *Observer) refreshReviews(ctx context.Context, subjects map[string]*subj
 			decision = obs.Review.Decision
 		}
 		updatedAtProvider := obs.PR.UpdatedAtProvider
-		if !o.needsReviewRefresh(pkey, s.known, decision, hasObs, updatedAtProvider, now) {
+		if o.inRateLimitCooldown(now, s.repo.Provider) {
+			continue
+		}
+		if !o.needsReviewRefresh(pkey, s.known, decision, hasObs, updatedAtProvider, now) &&
+			!o.unresolvedThreadsDue(ctx, pkey, s.known, now) {
 			continue
 		}
 		pending = append(pending, pendingReview{pkey: pkey, s: s, obs: obs, hasObs: hasObs})
@@ -2111,6 +2126,9 @@ func (o *Observer) refreshReviews(ctx context.Context, subjects map[string]*subj
 		review := results[i]
 		if review.Error != nil {
 			o.logger.Error("scm observer: review refresh failed", "pr", p.s.known.URL, "err", review.Error)
+			if cooldown, ok := rateLimitCooldown(now, review.Error); ok {
+				o.setRateLimitCooldown(now, p.s.repo.Provider, cooldown)
+			}
 			o.cacheSetBool(o.Cache.ReviewRefreshFailed, &o.Cache.reviewFailedOrder, p.pkey, true)
 			if p.hasObs {
 				obs := p.obs
@@ -2242,6 +2260,33 @@ func (o *Observer) needsReviewRefresh(key string, local domain.PullRequest, deci
 	}
 	if hasObs && !updatedAtProvider.IsZero() && updatedAtProvider.After(local.ReviewObservedAt) {
 		return true
+	}
+	return false
+}
+
+// unresolvedThreadsDue is the fallback for a quiet open PR that still has
+// unresolved threads locally. A new process uses the persisted read time;
+// within one process even an unchanged successful read advances the cache.
+func (o *Observer) unresolvedThreadsDue(ctx context.Context, key string, local domain.PullRequest, now time.Time) bool {
+	if local.URL == "" {
+		return false
+	}
+	last := o.Cache.LastReviewPollAt[key]
+	if local.ReviewObservedAt.After(last) {
+		last = local.ReviewObservedAt
+	}
+	if !last.IsZero() && now.Sub(last) < DefaultUnresolvedThreadRecheckInterval {
+		return false
+	}
+	threads, err := o.store.ListPRReviewThreads(ctx, local.URL)
+	if err != nil {
+		o.logger.Warn("scm observer: list stored review threads failed", "pr", local.URL, "err", err)
+		return false
+	}
+	for _, thread := range threads {
+		if !thread.Resolved {
+			return true
+		}
 	}
 	return false
 }

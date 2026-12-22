@@ -36,6 +36,7 @@ type fakeStore struct {
 	workspaceRepos map[string][]domain.WorkspaceRepoRecord
 	prs            map[domain.SessionID][]domain.PullRequest
 	checks         map[string][]domain.PullRequestCheck
+	threads        map[string][]domain.PullRequestReviewThread
 	seenAt         map[string]time.Time
 	writeErr       error
 
@@ -108,6 +109,12 @@ func (s *fakeStore) ListChecks(_ context.Context, prURL string) ([]domain.PullRe
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]domain.PullRequestCheck(nil), s.checks[prURL]...), nil
+}
+
+func (s *fakeStore) ListPRReviewThreads(_ context.Context, url string) ([]domain.PullRequestReviewThread, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]domain.PullRequestReviewThread(nil), s.threads[url]...), nil
 }
 
 func (s *fakeStore) TouchPRSeen(_ context.Context, prURL string, at time.Time) error {
