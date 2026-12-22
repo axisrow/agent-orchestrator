@@ -111,6 +111,63 @@ type Client struct {
 // map forever.
 const cacheMaxEntries = 512
 
+// readRetryAttempts bounds the extra attempts a failed idempotent read
+// (GET/HEAD) gets on a transient failure. Mutations never retry here, and
+// rate limits keep their observer-level cooldown — this covers only blips
+// a second request can plausibly survive (connection resets, 5xx).
+const (
+	readRetryAttempts  = 2
+	readRetryBaseDelay = 250 * time.Millisecond
+)
+
+func readRetryDelay(attempt int) time.Duration {
+	return readRetryBaseDelay << attempt
+}
+
+func transientStatus(code int) bool {
+	switch code {
+	case http.StatusRequestTimeout, http.StatusInternalServerError,
+		http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	}
+	return false
+}
+
+// retryableRead reports whether a failed request may be attempted again:
+// idempotent reads only, with a live context, on a transport blip (resp
+// untouched) or a transient status. Auth failures, not-founds, and rate
+// limits fail fast — a retry cannot fix them and the observer owns the
+// rate-limit cooldown.
+func retryableRead(ctx context.Context, method string, resp RESTResponse, err error) bool {
+	if ctx.Err() != nil || (method != http.MethodGet && method != http.MethodHead) {
+		return false
+	}
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrRateLimited) || errors.Is(err, ErrAuthFailed) || errors.Is(err, ErrNotFound) {
+		return false
+	}
+	return resp.StatusCode == 0 || transientStatus(resp.StatusCode)
+}
+
+// restReadRetry loop wraps one-attempt fetches with the bounded read retry.
+func (c *Client) restReadRetry(ctx context.Context, method string, once func() (RESTResponse, error)) (RESTResponse, error) {
+	for attempt := 0; ; attempt++ {
+		resp, err := once()
+		if !retryableRead(ctx, method, resp, err) || attempt >= readRetryAttempts {
+			return resp, err
+		}
+		timer := time.NewTimer(readRetryDelay(attempt))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return RESTResponse{}, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
 // NewClient returns a Client. It is intentionally tolerant of nil
 // dependencies: production passes a TokenSource; tests sometimes leave it
 // nil and supply Bearer-less fakes.
@@ -153,8 +210,15 @@ type RESTResponse struct {
 // doRESTWithETag performs one REST GET or HEAD with an explicit caller-owned ETag.
 // Unlike doREST, it does not replay cached bodies or mutate the client's
 // internal compatibility cache; it exists for the provider-neutral SCM observer,
-// whose ETag cache belongs to the observer orchestration layer.
+// whose ETag cache belongs to the observer orchestration layer. Transient
+// failures get the bounded read retry (see retryableRead).
 func (c *Client) doRESTWithETag(ctx context.Context, method, path string, q url.Values, etag string) (RESTResponse, error) {
+	return c.restReadRetry(ctx, method, func() (RESTResponse, error) {
+		return c.doRESTWithETagOnce(ctx, method, path, q, etag)
+	})
+}
+
+func (c *Client) doRESTWithETagOnce(ctx context.Context, method, path string, q url.Values, etag string) (RESTResponse, error) {
 	u, err := c.restURL(path, q)
 	if err != nil {
 		return RESTResponse{}, errors.Errorf("github scm: build %s URL: %w", path, err)
@@ -204,7 +268,15 @@ func (c *Client) doRESTWithETag(ctx context.Context, method, path string, q url.
 // against the same endpoint replay from the cache while observations of a
 // different PR don't share state. Only GET requests participate in the
 // cache — mutating methods would mis-replay 304s as the previous payload.
+// GETs retry transient failures with the bounded read retry (see
+// retryableRead); mutations never replay.
 func (c *Client) doREST(ctx context.Context, method, path string, q url.Values, body any) (RESTResponse, error) {
+	return c.restReadRetry(ctx, method, func() (RESTResponse, error) {
+		return c.doRESTOnce(ctx, method, path, q, body)
+	})
+}
+
+func (c *Client) doRESTOnce(ctx context.Context, method, path string, q url.Values, body any) (RESTResponse, error) {
 	cacheable := method == http.MethodGet
 	cacheKey := method + " " + path + "?" + q.Encode()
 	var prevETag string
