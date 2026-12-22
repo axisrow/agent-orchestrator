@@ -182,6 +182,7 @@ type SetupOptions = {
 	attachedSession?: WorkspaceSession;
 	isVisible?: boolean;
 	inputDisabled?: boolean;
+	readOnly?: boolean;
 	hasMeasuredGrid?: boolean;
 };
 
@@ -193,6 +194,7 @@ function setup({
 	attachedSession = session as WorkspaceSession | undefined,
 	isVisible = true,
 	inputDisabled = false,
+	readOnly = false,
 	hasMeasuredGrid = true,
 }: SetupOptions = {}) {
 	const muxes: FakeMux[] = [];
@@ -206,13 +208,14 @@ function setup({
 	const wrapper = ({ children }: { children: ReactNode }) => (
 		<QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
 	);
-	const initialProps: { daemonReady: boolean; isVisible?: boolean; inputDisabled?: boolean } = {
+	const initialProps: { daemonReady: boolean; isVisible?: boolean; inputDisabled?: boolean; readOnly?: boolean } = {
 		daemonReady,
 		isVisible,
 		inputDisabled,
+		readOnly,
 	};
 	const view = renderHook(
-		({ daemonReady: ready, isVisible: visible = true, inputDisabled: blocked = false }: { daemonReady: boolean; isVisible?: boolean; inputDisabled?: boolean }) =>
+		({ daemonReady: ready, isVisible: visible = true, inputDisabled: blocked = false, readOnly: viewOnly = false }: { daemonReady: boolean; isVisible?: boolean; inputDisabled?: boolean; readOnly?: boolean }) =>
 			useTerminalSession(attachedSession, {
 				coverInitialReplay,
 				waitForInitialOutput,
@@ -220,6 +223,7 @@ function setup({
 				daemonReady: ready,
 				createMux,
 				inputDisabled: blocked,
+				readOnly: viewOnly,
 				isVisible: visible,
 			}),
 		{ initialProps, wrapper },
@@ -366,6 +370,61 @@ describe("useTerminalSession", () => {
 		view.rerender({ daemonReady: true, isVisible: true, inputDisabled: false });
 		terminal.typeKeys("safe now\r");
 		expect(muxes[0].inputs).toEqual([["handle-1", "safe now\r"]]);
+	});
+
+	it("blocks manual input in view-only mode while scroll and protocol replies still reach the PTY", () => {
+		const { view, terminal, muxes } = setup({ readOnly: true });
+		act(() => muxes[0].emitOpened("handle-1"));
+		expect(view.result.current.state).toBe("attached");
+
+		terminal.typeKeys("ls\r");
+		terminal.paste("echo pasted\r");
+		terminal.compose("é");
+		terminal.shortcut("\x1b[1;5D");
+		expect(muxes[0].inputs).toEqual([]);
+		expect(view.result.current.state).toBe("attached");
+
+		// Wheel scrolling a pane and TUI protocol replies are not commands.
+		terminal.wheel("\x1b[<64;1;1M");
+		terminal.protocol("\x1b[?997;2n");
+		expect(muxes[0].inputs).toEqual([
+			["handle-1", "\x1b[<64;1;1M"],
+			["handle-1", "\x1b[?997;2n"],
+		]);
+
+		// AO's own programmatic delivery (sendUserInput) is not manual input.
+		expect(terminal.sendUserInput("yes\r", "app")).toBe(true);
+		expect(muxes[0].inputs.at(-1)).toEqual(["handle-1", "yes\r"]);
+	});
+
+	it("keeps manual input blocked across a reconnect in view-only mode, and AO's sends flowing", () => {
+		const { view, terminal, muxes } = setup({ readOnly: true });
+		act(() => muxes[0].emitOpened("handle-1"));
+
+		// The socket drops and the backoff loop reattaches on a fresh mux.
+		act(() => muxes[0].emitConnection("closed"));
+		act(() => void vi.advanceTimersByTime(600));
+		expect(muxes).toHaveLength(2);
+		act(() => muxes[1].emitOpened("handle-1"));
+
+		terminal.typeKeys("still blocked\r");
+		terminal.paste("still blocked\r");
+		expect(muxes[1].inputs).toEqual([]);
+
+		expect(terminal.sendUserInput("approve\r", "app")).toBe(true);
+		expect(muxes[1].inputs).toEqual([["handle-1", "approve\r"]]);
+		expect(view.result.current.state).toBe("attached");
+	});
+
+	it("forwards manual input again once view-only mode is off", () => {
+		const { view, terminal, muxes } = setup({ readOnly: true });
+		act(() => muxes[0].emitOpened("handle-1"));
+		terminal.typeKeys("blocked\r");
+		expect(muxes[0].inputs).toEqual([]);
+
+		view.rerender({ daemonReady: true, isVisible: true, inputDisabled: false, readOnly: false });
+		terminal.typeKeys("interactive again\r");
+		expect(muxes[0].inputs).toEqual([["handle-1", "interactive again\r"]]);
 	});
 
 	it("forwards protocol bytes while hidden or while a controller owns typing", () => {

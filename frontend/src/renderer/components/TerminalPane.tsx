@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { RotateCcw } from "lucide-react";
+import { Eye, RotateCcw } from "lucide-react";
 import {
 	createContext,
 	lazy,
@@ -41,6 +41,7 @@ import {
 	type TerminalMuxPool,
 } from "../lib/terminal-mux";
 import { cn } from "../lib/utils";
+import { aoBridge } from "../lib/bridge";
 import { useWorkspaceQuery, workspaceQueryKeyForHost } from "../hooks/useWorkspaceQuery";
 import { useRestoreSession } from "../hooks/useRestoreSession";
 import { useShellTerminals } from "../hooks/useShellTerminals";
@@ -1169,6 +1170,13 @@ function AttachedTerminal({
 	// A shell pane has no session, so it hands the hook its handle directly
 	// instead of reading one off `attachSession`.
 	const shellTerminalHandleId = terminalTarget?.kind === "shell" ? terminalTarget.handleId : undefined;
+	// View-only worker terminals, enabled by AO_TERMINAL_READ_ONLY=1 on the desktop
+	// app process. Shell and reviewer panes are not worker terminals, and the
+	// orchestrator session stays interactive: it is the user's own agent.
+	const workerReadOnly =
+		aoBridge.launch.terminalReadOnly === true &&
+		(terminalTarget?.kind ?? "worker") === "worker" &&
+		session?.kind !== "orchestrator";
 	const { attach, state, error, replaySettled, hasAttached, syncVisibleSize } = useTerminalSession(attachSession, {
 		coverInitialReplay: terminalTarget?.kind !== "reviewer",
 		// Cloud workers can acknowledge a terminal before the coding agent emits
@@ -1183,6 +1191,7 @@ function AttachedTerminal({
 					? undefined
 					: "",
 		inputDisabled,
+		readOnly: workerReadOnly,
 		isVisible,
 		shellTerminalHandleId,
 	});
@@ -1233,7 +1242,7 @@ function AttachedTerminal({
 	useEffect(() => {
 		if (!terminal || state !== "attached" || !inputRequest) return;
 		if (lastInputRequestIdRef.current === inputRequest.id) return;
-		const accepted = terminal.sendUserInput(inputRequest.data);
+		const accepted = terminal.sendUserInput(inputRequest.data, "app");
 		if (accepted) lastInputRequestIdRef.current = inputRequest.id;
 		onInputRequestResult?.(inputRequest.id, accepted);
 	}, [inputRequest, onInputRequestResult, state, terminal]);
@@ -1514,9 +1523,22 @@ function AttachedTerminal({
 					<ReplayCover message={attachSession?.cloud ? t("terminal.connecting") : undefined} />
 				)}
 				{isCloudConnectError && <CloudConnectError onRetry={handleRetry} />}
-				{banner && !showEndedState && (
-					<div className="absolute inset-x-3 top-2 rounded-md border border-border bg-surface/95 px-3 py-1.5 font-mono text-caption text-muted-foreground">
-						{banner}
+				{(banner || workerReadOnly) && !showEndedState && (
+					<div className="absolute inset-x-3 top-2 flex flex-col items-start gap-1">
+						{banner && (
+							<div className="rounded-md border border-border bg-surface/95 px-3 py-1.5 font-mono text-caption text-muted-foreground">
+								{banner}
+							</div>
+						)}
+						{workerReadOnly && (
+							<div
+								className="flex items-center gap-1.5 rounded-md border border-border bg-surface/95 px-3 py-1.5 font-mono text-caption text-muted-foreground"
+								data-testid="terminal-readonly-banner"
+							>
+								<Eye className="size-icon-xs" aria-hidden="true" />
+								{t("terminal.readOnlyNotice")}
+							</div>
+						)}
 					</div>
 				)}
 			</div>
