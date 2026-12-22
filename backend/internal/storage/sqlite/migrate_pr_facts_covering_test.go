@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -16,6 +17,8 @@ type prFactsPlanDB struct {
 	*sql.DB
 	plan []string
 }
+
+var errPRFactsPlanCaptured = errors.New("PR facts query plan captured")
 
 func (db *prFactsPlanDB) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
 	rows, err := db.DB.QueryContext(ctx, "EXPLAIN QUERY PLAN "+query, args...)
@@ -40,7 +43,7 @@ func (db *prFactsPlanDB) QueryContext(ctx context.Context, query string, args ..
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
-	return db.DB.QueryContext(ctx, query, args...)
+	return nil, errPRFactsPlanCaptured
 }
 
 func TestMigrationPRFactsCoveringIndexes(t *testing.T) {
@@ -75,7 +78,11 @@ func TestMigrationPRFactsCoveringIndexes(t *testing.T) {
 	explain := &prFactsPlanDB{DB: db}
 	read := func() ([]gen.ListPRFactsBySessionsRow, string) {
 		t.Helper()
-		facts, err := gen.New(explain).ListPRFactsBySessions(ctx, `["session"]`)
+		const sessionIDs = `["session"]`
+		if _, err := gen.New(explain).ListPRFactsBySessions(ctx, sessionIDs); !errors.Is(err, errPRFactsPlanCaptured) {
+			t.Fatalf("capture generated PR facts plan: %v", err)
+		}
+		facts, err := gen.New(db).ListPRFactsBySessions(ctx, sessionIDs)
 		if err != nil {
 			t.Fatal(err)
 		}
