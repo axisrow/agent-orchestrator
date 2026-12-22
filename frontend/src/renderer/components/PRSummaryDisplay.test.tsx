@@ -112,7 +112,7 @@ describe("PRSummaryParts", () => {
 			"href",
 			"https://github.com/acme/repo/pull/7/checks",
 		);
-		expect(container.querySelector(".animate-spin")).toBeInTheDocument();
+		expect(container.querySelector(".motion-safe\\:animate-spin")).toBeInTheDocument();
 		expect(container.querySelector(".text-status-validating")).toBeInTheDocument();
 		expect(container.querySelector(".text-error")).not.toBeInTheDocument();
 	});
