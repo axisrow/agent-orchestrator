@@ -131,13 +131,13 @@ func sessionJSON(id, project, kind, status string, terminated bool) string {
 
 func sessionSelectionJSON(id, harness, model, effort string) string {
 	b, _ := json.Marshal(map[string]any{
-		"id":        id,
-		"projectId": "demo",
-		"kind":      "worker",
-		"harness":   harness,
-		"model":     model,
-		"effort":    effort,
-		"activity":  map[string]any{"state": "idle", "lastActivityAt": "2026-06-02T12:00:00Z"},
+		"id":           id,
+		"projectId":    "demo",
+		"kind":         "worker",
+		"harness":      harness,
+		"model":        model,
+		"effort":       effort,
+		"activity":     map[string]any{"state": "idle", "lastActivityAt": "2026-06-02T12:00:00Z"},
 		"isTerminated": false,
 		"createdAt":    "2026-06-02T11:00:00Z",
 		"updatedAt":    "2026-06-02T12:00:00Z",
@@ -276,18 +276,17 @@ func TestSessionList_ShowsHarnessModelEffortPerWorker(t *testing.T) {
 	if err != nil {
 		t.Fatalf("session ls failed: %v\nstderr=%s", err, errOut)
 	}
-	for _, want := range []string{"HARNESS", "MODEL", "EFFORT"} {
-		if !strings.Contains(out, want) {
-			t.Fatalf("header missing %s:\n%s", want, out)
-		}
-	}
-	for id, want := range map[string]string{
-		"demo-1": "claude-code\topus-4\thigh",
-		"demo-2": "codex\tgpt-6.1-sol\tmedium",
-		"demo-3": "agy\t-\t-",
+	// The table writer pads columns with spaces; compare parsed fields so the
+	// assertion does not depend on the rendered padding.
+	norm := strings.Join(strings.Fields(out), " ")
+	for _, want := range []string{
+		"SESSION ROLE HARNESS MODEL EFFORT",
+		"demo-1 worker claude-code opus-4 high",
+		"demo-2 worker codex gpt-6.1-sol medium",
+		"demo-3 worker agy - -",
 	} {
-		if !strings.Contains(out, want) {
-			t.Fatalf("%s must show %q:\n%s", id, want, out)
+		if !strings.Contains(norm, want) {
+			t.Fatalf("session ls output missing %q:\n%s", want, out)
 		}
 	}
 }
