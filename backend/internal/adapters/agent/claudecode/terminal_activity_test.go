@@ -104,6 +104,7 @@ func TestDetectTerminalActivityWaitsForResendAfterLimitTurn(t *testing.T) {
 const (
 	claudeUsageLimitBanner = "⏺ API Error: Request rejected (429) · [1308][Usage limit reached for 5 hour. Your limit will reset at 7am]"
 	claudeRateLimitBanner  = "⏺ API Error: Request rejected (429) · [1302][Rate limit reached for requests]"
+	claudeModelPlanBanner  = "⏺ API Error: Request rejected (429) · [1311][Your current subscription plan does not yet include access to GLM-5.3-FlashX]"
 )
 
 // claudeLimitStopScreen renders the pane under a limit banner that ended the
@@ -132,12 +133,21 @@ func TestDetectTerminalActivityWaitsAfterLimitStopTurn(t *testing.T) {
 		{name: "usage limit with empty composer", output: claudeLimitStopScreen(claudeUsageLimitBanner, "❯\n")},
 		{name: "usage limit with staged draft", output: claudeLimitStopScreen(claudeUsageLimitBanner, "❯ continue the review\n")},
 		{name: "rate limit without a reset time", output: claudeLimitStopScreen(claudeRateLimitBanner, "❯\n")},
+		{name: "model not available on the plan", output: claudeLimitStopScreen(claudeModelPlanBanner, "❯\n")},
 		{
 			// A narrow pane wraps the banner: its first row, the one naming the
 			// API error, sits two rows above the work-status line.
 			name: "usage limit wrapped on a narrow pane",
 			output: claudeLimitStopScreen(
 				"⏺ API Error: Request rejected (429) · [1308][Usage limit reached for 5 hour. Your limit\n  will reset at 7am]",
+				"❯\n"),
+		},
+		{
+			// The same wrap on a rate limit: the reason continues on the second
+			// row, and no reset time is ever supplied (#497).
+			name: "rate limit wrapped on a narrow pane",
+			output: claudeLimitStopScreen(
+				"⏺ API Error: Request rejected (429) · [1302][Rate limit reached for\n  requests]",
 				"❯\n"),
 		},
 	}
