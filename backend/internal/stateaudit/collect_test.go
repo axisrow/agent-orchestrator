@@ -242,7 +242,7 @@ func TestTerminalsLookWhereTheRuntimeLooks(t *testing.T) {
 			terminals, err := c.Terminals(context.Background(), []Session{worker("direct-1", "idle"), legacy})
 			// A direct session never reaches tmux, nothing is enumerated, and
 			// each server is asked at most once, about the exact session name.
-			sameCalls := slices.EqualFunc(script.calls, tt.wantArgs, slices.Equal[[]string, string])
+			sameCalls := slices.EqualFunc(script.calls, tt.wantArgs, func(a, b []string) bool { return slices.Equal(a, b) })
 			if !sameCalls {
 				t.Fatalf("tmux calls = %q, want %q", script.calls, tt.wantArgs)
 			}
