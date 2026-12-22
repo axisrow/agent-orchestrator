@@ -436,74 +436,6 @@ func (q *Queries) ListPendingDeliveryProjects(ctx context.Context) ([]string, er
 	return items, nil
 }
 
-const markRecipientlessPendingReports = `-- name: MarkRecipientlessPendingReports :many
-UPDATE deliveries
-SET last_error = ?1
-WHERE project_id = ?2 AND kind = 'report'
-  AND delivery_state = 'pending'
-  AND (last_error IS NULL OR last_error <> ?1)
-RETURNING id, kind, session_id, project_id, recipient_session_id, state, note, message, created_at, delivery_state, available_at, settlement_deadline, repeat_count, claim_token, claimed_at, delivery_attempts, acknowledged_at, last_error, emitted_at, delivery_batch_id
-`
-
-type MarkRecipientlessPendingReportsParams struct {
-	Reason    string
-	ProjectID string
-}
-
-// Stamp why a project's unread report rows are not being delivered (fork
-// issue #541): a drain pass with no live recipient leaves the rows unread
-// under pull semantics, and this records that on the rows themselves, so the
-// API and the board show a recipient-less wait immediately instead of an
-// unlabeled one. Absence is never terminal: a later claim clears last_error,
-// so the label never survives a real attempt. A repeat stamp with the same
-// reason touches no rows.
-func (q *Queries) MarkRecipientlessPendingReports(ctx context.Context, arg MarkRecipientlessPendingReportsParams) ([]Delivery, error) {
-	rows, err := q.db.QueryContext(ctx, markRecipientlessPendingReports,
-		arg.Reason,
-		arg.ProjectID,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []Delivery{}
-	for rows.Next() {
-		var i Delivery
-		if err := rows.Scan(
-			&i.ID,
-			&i.Kind,
-			&i.SessionID,
-			&i.ProjectID,
-			&i.RecipientSessionID,
-			&i.State,
-			&i.Note,
-			&i.Message,
-			&i.CreatedAt,
-			&i.DeliveryState,
-			&i.AvailableAt,
-			&i.SettlementDeadline,
-			&i.RepeatCount,
-			&i.ClaimToken,
-			&i.ClaimedAt,
-			&i.DeliveryAttempts,
-			&i.AcknowledgedAt,
-			&i.LastError,
-			&i.EmittedAt,
-			&i.DeliveryBatchID,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
 const listPendingReportsByProjectSchedule = `-- name: ListPendingReportsByProjectSchedule :many
 SELECT id, kind, session_id, project_id, recipient_session_id, state, note, message, created_at, delivery_state, available_at, settlement_deadline, repeat_count, claim_token, claimed_at, delivery_attempts, acknowledged_at, last_error, emitted_at, delivery_batch_id FROM deliveries
 WHERE project_id = ? AND delivery_state = 'pending'
@@ -770,6 +702,71 @@ func (q *Queries) ListStuckDeliveryCandidates(ctx context.Context, arg ListStuck
 			&i.DeliveryAttempts,
 			&i.LastError,
 			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const markRecipientlessPendingReports = `-- name: MarkRecipientlessPendingReports :many
+UPDATE deliveries
+SET last_error = ?1
+WHERE project_id = ?2 AND kind = 'report'
+  AND delivery_state = 'pending'
+  AND (last_error IS NULL OR last_error <> ?1)
+RETURNING id, kind, session_id, project_id, recipient_session_id, state, note, message, created_at, delivery_state, available_at, settlement_deadline, repeat_count, claim_token, claimed_at, delivery_attempts, acknowledged_at, last_error, emitted_at, delivery_batch_id
+`
+
+type MarkRecipientlessPendingReportsParams struct {
+	Reason    string
+	ProjectID string
+}
+
+// Stamp why a project's unread report rows are not being delivered (fork
+// issue #541): a drain pass with no live recipient leaves the rows unread
+// under pull semantics, and this records that on the rows themselves, so the
+// API and the board show a recipient-less wait immediately instead of an
+// unlabeled one. Absence is never terminal: a later claim clears last_error,
+// so the label never survives a real attempt. A repeat stamp with the same
+// reason touches no rows.
+func (q *Queries) MarkRecipientlessPendingReports(ctx context.Context, arg MarkRecipientlessPendingReportsParams) ([]Delivery, error) {
+	rows, err := q.db.QueryContext(ctx, markRecipientlessPendingReports, arg.Reason, arg.ProjectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Delivery{}
+	for rows.Next() {
+		var i Delivery
+		if err := rows.Scan(
+			&i.ID,
+			&i.Kind,
+			&i.SessionID,
+			&i.ProjectID,
+			&i.RecipientSessionID,
+			&i.State,
+			&i.Note,
+			&i.Message,
+			&i.CreatedAt,
+			&i.DeliveryState,
+			&i.AvailableAt,
+			&i.SettlementDeadline,
+			&i.RepeatCount,
+			&i.ClaimToken,
+			&i.ClaimedAt,
+			&i.DeliveryAttempts,
+			&i.AcknowledgedAt,
+			&i.LastError,
+			&i.EmittedAt,
+			&i.DeliveryBatchID,
 		); err != nil {
 			return nil, err
 		}
