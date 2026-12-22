@@ -10,11 +10,17 @@ import (
 	"os/exec"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/errors"
 
 	aoprocess "github.com/aoagents/agent-orchestrator/backend/internal/process"
 )
+
+// commandWaitDelay bounds how long a finished git command waits for output
+// pipes a lingering child still holds. Ordinary git exits close its own pipes,
+// so this only caps the pathological case.
+const commandWaitDelay = time.Second
 
 const (
 	defaultGitBinary             = "git"
@@ -556,7 +562,18 @@ func unresolvedf(format string, args ...any) error {
 func runCommand(ctx context.Context, binary string, args ...string) ([]byte, error) {
 	cmd := aoprocess.CommandContext(ctx, binary, args...)
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=Never")
+	// A deadline-canceled git can leave its transport child alive holding the
+	// output pipes; without a tree kill and a pipe-wait bound, the caller blocks
+	// past its deadline for as long as that child stalls (minutes against an
+	// unreachable remote), so every spawn on the path waits with it.
+	aoprocess.ConfigureTreeCancellation(cmd)
+	cmd.WaitDelay = commandWaitDelay
 	out, err := cmd.CombinedOutput()
+	if errors.Is(err, exec.ErrWaitDelay) && ctx.Err() == nil {
+		// Git exited successfully and only a lingering child kept the pipes
+		// open; the output collected so far is complete.
+		err = nil
+	}
 	if err != nil {
 		return out, commandError{command: binary + " " + strings.Join(args, " "), output: strings.TrimSpace(string(out)), err: err}
 	}

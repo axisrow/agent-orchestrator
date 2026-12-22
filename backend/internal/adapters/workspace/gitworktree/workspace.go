@@ -31,6 +31,10 @@ const (
 	// at once and the lookup runs again in the background, so a remote that
 	// renames its default branch is picked up by the start after that.
 	automaticDefaultRecheck = 10 * time.Minute
+	// commandWaitDelay bounds how long a finished git command waits for output
+	// pipes a lingering child still holds. Ordinary git exits close its own
+	// pipes, so this only caps the pathological case.
+	commandWaitDelay = time.Second
 )
 
 // ErrUnsafePath is returned when a resolved worktree path escapes the managed
@@ -2730,7 +2734,19 @@ func runCommand(ctx context.Context, binary string, args ...string) ([]byte, err
 		cmd.Env = untranslatedGitEnv(cmd.Env)
 	}
 	cmd.Env = append(cmd.Env, "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=Never")
+	// A deadline-canceled git can leave its transport child alive holding the
+	// output pipes; without a tree kill and a pipe-wait bound, the caller blocks
+	// past its deadline for as long as that child stalls (minutes against an
+	// unreachable remote), so a spawn's branch fetch or remote-HEAD lookup waits
+	// with it even though its own budget already expired.
+	aoprocess.ConfigureTreeCancellation(cmd)
+	cmd.WaitDelay = commandWaitDelay
 	out, err := cmd.CombinedOutput()
+	if errors.Is(err, exec.ErrWaitDelay) && ctx.Err() == nil {
+		// Git exited successfully and only a lingering child kept the pipes
+		// open; the output collected so far is complete.
+		err = nil
+	}
 	if err != nil {
 		return out, commandError{args: append([]string{binary}, args...), output: string(out), err: err}
 	}
