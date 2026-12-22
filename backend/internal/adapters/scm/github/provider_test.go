@@ -3171,3 +3171,129 @@ func TestListOpenPRsByBranchEmptyWithoutATransfer(t *testing.T) {
 		})
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Synthetic transport tests: a fake RoundTripper proves the client's limited
+// retry/backoff for idempotent read refreshes with no network at all.
+// ---------------------------------------------------------------------------
+
+type transportStep struct {
+	err    error
+	status int
+	body   string
+}
+
+type scriptedTransport struct {
+	mu    sync.Mutex
+	steps []transportStep
+	calls int
+}
+
+func (s *scriptedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls++
+	i := s.calls - 1
+	if i >= len(s.steps) {
+		i = len(s.steps) - 1
+	}
+	step := s.steps[i]
+	if step.err != nil {
+		return nil, step.err
+	}
+	return &http.Response{
+		StatusCode: step.status,
+		Body:       io.NopCloser(strings.NewReader(step.body)),
+		Header:     http.Header{},
+		Request:    r,
+	}, nil
+}
+
+func (s *scriptedTransport) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls
+}
+
+func newScriptedClient(t *testing.T, steps []transportStep) (*Client, *scriptedTransport) {
+	t.Helper()
+	tr := &scriptedTransport{steps: steps}
+	c := NewClient(ClientOptions{
+		HTTPClient: &http.Client{Transport: tr},
+		Token:      StaticTokenSource("tkn-test"),
+	})
+	return c, tr
+}
+
+func TestClientReadRetryRecoversFromTransportError(t *testing.T) {
+	c, tr := newScriptedClient(t, []transportStep{
+		{err: errors.New("read: connection reset by peer")},
+		{status: http.StatusOK, body: `[{"number":1}]`},
+	})
+	resp, err := c.doRESTWithETag(context.Background(), "/repos/o/r/pulls", nil, "")
+	if err != nil {
+		t.Fatalf("doRESTWithETag err = %v, want recovery on the retry", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("StatusCode = %d, want 200", resp.StatusCode)
+	}
+	if got := tr.count(); got != 2 {
+		t.Fatalf("round trips = %d, want 2", got)
+	}
+}
+
+func TestClientReadRetryRecoversFromTransient5xx(t *testing.T) {
+	c, tr := newScriptedClient(t, []transportStep{
+		{status: http.StatusServiceUnavailable, body: `{"message":"Server error"}`},
+		{status: http.StatusOK, body: `[{"number":2}]`},
+	})
+	resp, err := c.doREST(context.Background(), http.MethodGet, "/repos/o/r/pulls", nil, nil)
+	if err != nil {
+		t.Fatalf("doREST err = %v, want recovery on the retry", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("StatusCode = %d, want 200", resp.StatusCode)
+	}
+	if got := tr.count(); got != 2 {
+		t.Fatalf("round trips = %d, want 2", got)
+	}
+}
+
+func TestClientMutationIsNotRetriedOnTransient5xx(t *testing.T) {
+	c, tr := newScriptedClient(t, []transportStep{
+		{status: http.StatusServiceUnavailable, body: `{"message":"Server error"}`},
+	})
+	_, err := c.doREST(context.Background(), http.MethodPost, "/repos/o/r/pulls/42/comments", nil, map[string]any{"body": "hi"})
+	if err == nil {
+		t.Fatalf("doREST POST err = nil, want the 503 to surface")
+	}
+	if got := tr.count(); got != 1 {
+		t.Fatalf("round trips = %d, want 1 (mutations never retry)", got)
+	}
+}
+
+func TestClientReadIsNotRetriedOnRateLimit(t *testing.T) {
+	c, tr := newScriptedClient(t, []transportStep{
+		{status: http.StatusTooManyRequests, body: `{"message":"API rate limit exceeded"}`},
+	})
+	_, err := c.doRESTWithETag(context.Background(), "/repos/o/r/pulls", nil, "")
+	if !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("err = %v, want ErrRateLimited", err)
+	}
+	if got := tr.count(); got != 1 {
+		t.Fatalf("round trips = %d, want 1 (rate-limit backoff belongs to the caller's cooldown)", got)
+	}
+}
+
+func TestClientReadIsNotRetriedOnNotFound(t *testing.T) {
+	c, tr := newScriptedClient(t, []transportStep{
+		{status: http.StatusNotFound, body: `{"message":"Not Found"}`},
+	})
+	_, err := c.doRESTWithETag(context.Background(), "/repos/o/r/pulls", nil, "")
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("err = %v, want ErrNotFound", err)
+	}
+	if got := tr.count(); got != 1 {
+		t.Fatalf("round trips = %d, want 1", got)
+	}
+}
