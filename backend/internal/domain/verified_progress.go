@@ -19,13 +19,17 @@ func (p VerifiedProgress) Empty() bool {
 
 // Record confirms the result unit id at now and returns the new state. A
 // repeat of an already confirmed id is a no-op, so replayed events never move
-// the last-verified time. An empty id or an unknown time is not a result and
-// changes nothing.
+// the last-verified time, and a strictly older time changes nothing, so an
+// out-of-order or partial replay never moves At backwards. An empty id or an
+// unknown time is not a result and changes nothing.
 func (p VerifiedProgress) Record(id string, at time.Time) VerifiedProgress {
 	if id == "" || at.IsZero() {
 		return p
 	}
 	if id == p.LastID {
+		return p
+	}
+	if !p.At.IsZero() && at.Before(p.At) {
 		return p
 	}
 	return VerifiedProgress{LastID: id, At: at}

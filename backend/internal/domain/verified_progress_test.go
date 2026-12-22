@@ -27,6 +27,12 @@ func TestVerifiedProgressOnlyConfirmedEventsMoveIt(t *testing.T) {
 	if p.LastID != "run-2" || !p.At.Equal(base.Add(30*time.Minute)) {
 		t.Fatalf("a new result did not move the state: %+v", p)
 	}
+	if p = p.Record("run-0", base.Add(time.Second)); p.LastID != "run-2" || !p.At.Equal(base.Add(30*time.Minute)) {
+		t.Fatalf("a late id moved the state backwards: %+v", p)
+	}
+	if p = p.Record("run-3", base.Add(30*time.Minute)); p.LastID != "run-3" || !p.At.Equal(base.Add(30*time.Minute)) {
+		t.Fatalf("a result at the same instant was dropped: %+v", p)
+	}
 }
 
 func TestVerifiedProgressRecordKeepsOldValueUnchanged(t *testing.T) {
