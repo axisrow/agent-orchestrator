@@ -579,6 +579,7 @@ func TestRunNamesWhyAListedSessionHasNoTerminal(t *testing.T) {
 		{name: "registry unreadable", session: worker("s", "idle"), err: fmt.Errorf("%w: permission denied", ErrRegistryUnreadable), wantWhy: "terminal_inventory_unavailable"},
 		{name: "tmux handle without a session", session: withHandle(worker("s", "idle"), "s"), wantWhy: "tmux_session_missing"},
 		{name: "tmux could not be asked", session: withHandle(worker("s", "idle"), "s"), err: fmt.Errorf("%w: protocol version mismatch", ErrTmuxUnavailable), wantWhy: "tmux_unavailable"},
+		{name: "tmux socket not known, so tmux was not asked", session: withHandle(worker("s", "idle"), "s"), err: ErrTmuxSocketUnknown, wantWhy: "tmux_socket_unknown"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

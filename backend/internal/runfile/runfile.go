@@ -39,6 +39,12 @@ type Info struct {
 	// address selected by the backend for this daemon launch. It is a locator,
 	// not an authentication secret; the runtime token stays out of this file.
 	BrowserRuntimeAddress string `json:"browserRuntimeAddress,omitempty"`
+	// TmuxSocketName is the tmux socket the daemon runs its tmux-backed
+	// sessions on; an empty string is the machine's default socket. Only the
+	// daemon's own environment carries it, so this is how a CLI launched from
+	// an unrelated shell learns where to look. Nil in a file written by a
+	// daemon that predates the field: the socket is then not known.
+	TmuxSocketName *string `json:"tmuxSocketName,omitempty"`
 }
 
 // Write atomically writes running.json at path, creating parent directories

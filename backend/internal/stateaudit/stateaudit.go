@@ -15,8 +15,9 @@
 //	terminal_inventory_unavailable  the pty-host registry could not be read
 //	no_runtime_handle               AO holds no terminal handle for the session
 //	pty_not_registered              a direct handle with no registry entry
-//	tmux_session_missing            a tmux handle whose session does not exist
+//	tmux_session_missing            a tmux handle with no session on the daemon's tmux server
 //	tmux_unavailable                tmux could not be asked
+//	tmux_socket_unknown             neither the daemon nor the environment names the tmux server
 //	chat_mode, provisioning         the session has no terminal state to compare
 //	host_not_live                   the registered pty-host process is gone
 //	duplicate_terminals             more than one terminal claims the session
@@ -64,12 +65,14 @@ const (
 	reviewerHandlePrefix = "review-"
 )
 
-// ErrRegistryUnreadable and ErrTmuxUnavailable are returned by a terminal
-// inventory that could be read only in part. The rows that depended on the
-// missing part are then unverified, never "no terminal".
+// Sentinel errors of a terminal inventory that could be read only in part.
+// The rows that depended on the missing part are then unverified, never "no
+// terminal". ErrTmuxSocketUnknown means the inventory could not learn which
+// tmux server the daemon runs sessions on, so tmux was not asked at all.
 var (
 	ErrRegistryUnreadable = errors.New("pty-host registry unreadable")
 	ErrTmuxUnavailable    = errors.New("tmux panes unavailable")
+	ErrTmuxSocketUnknown  = errors.New("tmux socket unknown")
 )
 
 // Session is one row of AO's advertised state at a snapshot instant.
@@ -651,6 +654,8 @@ func missingTerminalReason(s Session, inventoryErr error) string {
 		return "pty_not_registered"
 	case errors.Is(inventoryErr, ErrTmuxUnavailable):
 		return "tmux_unavailable"
+	case errors.Is(inventoryErr, ErrTmuxSocketUnknown):
+		return "tmux_socket_unknown"
 	default:
 		return "tmux_session_missing"
 	}

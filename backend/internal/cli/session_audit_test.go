@@ -13,8 +13,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/runtime/conpty"
+	"github.com/aoagents/agent-orchestrator/backend/internal/runfile"
 	"github.com/aoagents/agent-orchestrator/backend/internal/stateaudit"
 )
 
@@ -107,8 +109,20 @@ type auditWorld struct {
 	// mu guards what the audit touched: the daemon stub answers on its own
 	// goroutines.
 	mu        sync.Mutex
+	port      int      // the daemon stub's loopback port
 	requests  []string // daemon requests, in order
 	tmuxCalls [][]string
+}
+
+// nameTmuxSocket republishes the daemon's handshake with its tmux socket
+// named, the way a current daemon does; "" is the machine's default socket.
+func (w *auditWorld) nameTmuxSocket(t *testing.T, cfg testConfig, socket string) {
+	t.Helper()
+	if err := runfile.Write(cfg.runFile, runfile.Info{
+		PID: os.Getpid(), Port: w.port, StartedAt: time.Unix(100, 0).UTC(), TmuxSocketName: &socket,
+	}); err != nil {
+		t.Fatalf("write run-file: %v", err)
+	}
 }
 
 func (w *auditWorld) recordRequest(request string) {
@@ -147,7 +161,10 @@ func newAuditWorld(t *testing.T) (*auditWorld, testConfig, Deps) {
 		}, ",")+`]}`)
 	}))
 	t.Cleanup(srv.Close)
+	world.port = serverPort(t, srv.URL)
 	cfg := setConfigEnv(t)
+	// A daemon older than the tmux socket field: its handshake leaves the
+	// name out, so the environment is all the audit has.
 	writeRunFileFor(t, cfg, srv)
 	t.Setenv("AO_TMUX_SOCKET_NAME", "ao")
 	t.Setenv("AO_TMUX_BINARY", "")
@@ -231,7 +248,7 @@ func TestSessionAudit_JSONReport(t *testing.T) {
 	if strings.Contains(out+errOut, auditSentinel) {
 		t.Fatalf("the report leaked terminal text:\n%s%s", out, errOut)
 	}
-	assertAuditReadOnly(t, world)
+	assertAuditReadOnly(t, world, "ao")
 }
 
 func TestSessionAudit_Summary(t *testing.T) {
@@ -269,24 +286,81 @@ func TestSessionAudit_Summary(t *testing.T) {
 	if strings.Contains(out+errOut, auditSentinel) {
 		t.Fatalf("the summary leaked terminal text:\n%s%s", out, errOut)
 	}
-	assertAuditReadOnly(t, world)
+	assertAuditReadOnly(t, world, "ao")
+}
+
+// The daemon is the only process that holds its tmux socket name. An auditor
+// started from a shell without it takes the name from the daemon's handshake,
+// and the daemon's word wins over whatever the shell says.
+func TestSessionAudit_TakesTheTmuxSocketFromTheDaemon(t *testing.T) {
+	for name, socket := range map[string]string{"private": "ao", "default": ""} {
+		t.Run(name, func(t *testing.T) {
+			world, cfg, deps := newAuditWorld(t)
+			world.nameTmuxSocket(t, cfg, socket)
+			t.Setenv("AO_TMUX_SOCKET_NAME", "not-the-daemons")
+
+			if _, _, err := executeCLI(t, deps, "session", "audit", "--json"); err != nil {
+				t.Fatal(err)
+			}
+			assertAuditReadOnly(t, world, socket)
+		})
+	}
+}
+
+// A daemon older than the socket field leaves it out of its handshake. Without
+// the name the audit must not guess a tmux server: a person's own session
+// there could be read as evidence. It runs no tmux command and says why.
+func TestSessionAudit_DoesNotGuessATmuxSocket(t *testing.T) {
+	world, _, deps := newAuditWorld(t)
+	t.Setenv("AO_TMUX_SOCKET_NAME", "")
+
+	out, errOut, err := executeCLI(t, deps, "session", "audit", "--json")
+	if err != nil {
+		t.Fatalf("session audit failed: %v\nstderr=%s", err, errOut)
+	}
+	var report stateaudit.Report
+	if err := json.Unmarshal([]byte(out), &report); err != nil {
+		t.Fatalf("invalid json: %v\n%s", err, out)
+	}
+	var row *stateaudit.Row
+	for i := range report.Rows {
+		if report.Rows[i].SessionID == "t-1" {
+			row = &report.Rows[i]
+		}
+	}
+	if row == nil || row.Result != stateaudit.ResultUnverified || strings.Join(row.Reasons, ",") != "tmux_socket_unknown" {
+		t.Fatalf("a session on an unknown tmux server is unverified: %+v", row)
+	}
+	if _, tmuxCalls := world.recorded(); len(tmuxCalls) != 0 {
+		t.Fatalf("tmux was asked without knowing the daemon's server: %q", tmuxCalls)
+	}
+	if !strings.Contains(report.Sources["terminals"], "tmux socket unknown") {
+		t.Fatalf("the report must say why tmux was not asked: %v", report.Sources)
+	}
 }
 
 // assertAuditReadOnly is the proof at the wire level: the daemon is only asked
 // to list sessions, each host only for its status and its screen, and tmux
-// only whether an exact AO session exists and for its pane.
-func assertAuditReadOnly(t *testing.T, world *auditWorld) {
+// only on the daemon's socket, whether an exact AO session exists and for its
+// pane.
+func assertAuditReadOnly(t *testing.T, world *auditWorld, socket string) {
 	t.Helper()
 	requests, tmuxCalls := world.recorded()
 	if want := []string{"GET /api/v1/sessions?active=true", "GET /api/v1/sessions?active=true"}; !slices.Equal(requests, want) {
 		t.Fatalf("daemon requests = %q, want %q", requests, want)
 	}
+	onSocket := func(args ...string) []string {
+		if socket == "" {
+			return args
+		}
+		return append([]string{"-L", socket}, args...)
+	}
 	var probes, captures int
 	for _, call := range tmuxCalls {
 		switch {
-		case slices.Equal(call, []string{"-L", "ao", "has-session", "-t", "=t-1"}):
+		case slices.Equal(call, onSocket("has-session", "-t", "=t-1")):
 			probes++
-		case slices.Equal(call, []string{"-L", "ao", "capture-pane", "-e", "-t", "t-1", "-p", "-S", "-40"}):
+		case slices.Equal(call, onSocket("capture-pane", "-e", "-t", "t-1", "-p", "-S", "-40")):
 			captures++
 		default:
 			t.Fatalf("unexpected tmux command %q", call)

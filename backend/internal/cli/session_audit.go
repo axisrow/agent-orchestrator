@@ -14,6 +14,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/config"
+	"github.com/aoagents/agent-orchestrator/backend/internal/runfile"
 	"github.com/aoagents/agent-orchestrator/backend/internal/stateaudit"
 	"github.com/aoagents/agent-orchestrator/backend/internal/tmuxbin"
 )
@@ -64,13 +65,14 @@ func (c *commandContext) auditSessions(ctx context.Context, cmd *cobra.Command, 
 	if err != nil {
 		return err
 	}
-	// The daemon passes its tmux socket name on to the sessions it launches.
+	socket, socketKnown := auditTmuxSocket(cfg.RunFilePath)
 	collector := &stateaudit.Collector{
-		RunFilePath: cfg.RunFilePath,
-		TmuxSocket:  strings.TrimSpace(os.Getenv("AO_TMUX_SOCKET_NAME")),
-		PidAlive:    c.deps.ProcessAlive,
-		Tmux:        c.auditTmux,
-		Now:         c.deps.Now,
+		RunFilePath:     cfg.RunFilePath,
+		TmuxSocket:      socket,
+		TmuxSocketKnown: socketKnown,
+		PidAlive:        c.deps.ProcessAlive,
+		Tmux:            c.auditTmux,
+		Now:             c.deps.Now,
 	}
 	report, err := stateaudit.Run(ctx, stateaudit.Sources{
 		Sessions:  c.auditSessionSnapshot,
@@ -85,6 +87,22 @@ func (c *commandContext) auditSessions(ctx context.Context, cmd *cobra.Command, 
 		return writeJSON(cmd.OutOrStdout(), report)
 	}
 	return writeSessionAudit(cmd.OutOrStdout(), report)
+}
+
+// auditTmuxSocket says which tmux server the daemon runs its tmux-backed
+// sessions on. The daemon names it in running.json. A daemon older than that
+// field leaves it out, and then the environment is the fallback, because a
+// daemon passes its own on to the sessions it launches. From any other shell
+// the socket is not known, and the audit must not guess: the default socket
+// is shared with the person at the machine.
+func auditTmuxSocket(runFilePath string) (socket string, known bool) {
+	if info, err := runfile.Read(runFilePath); err == nil && info != nil && info.TmuxSocketName != nil {
+		return *info.TmuxSocketName, true
+	}
+	if socket := strings.TrimSpace(os.Getenv("AO_TMUX_SOCKET_NAME")); socket != "" {
+		return socket, true
+	}
+	return "", false
 }
 
 // auditSessionSnapshot lists the non-terminated sessions once.

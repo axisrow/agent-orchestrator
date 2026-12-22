@@ -18,9 +18,6 @@ const (
 	// defaultLines is how much of a viewport is read, the same tail the
 	// activity observer looks at.
 	defaultLines = 40
-	// tmuxLegacySocket is where sessions that predate AO's private tmux
-	// socket live; the tmux runtime probes it the same way.
-	tmuxLegacySocket = "default"
 
 	sourcePTY  = "pty-host"
 	sourceTMux = "tmux"
@@ -29,14 +26,19 @@ const (
 // Collector reads live AO state for the audit and changes none of it. It is
 // meant for a process of its own beside a daemon that keeps running: it reads
 // the pty-host registry without pruning it, asks each host only for its status
-// and its rendered screen, and asks tmux only for sessions AO names.
+// and its rendered screen, and asks tmux, only on the server the daemon names,
+// for sessions AO names.
 type Collector struct {
 	// RunFilePath is the daemon's running.json. The pty-host registry lives
 	// beside it, one per AO instance.
 	RunFilePath string
-	// TmuxSocket is AO's private tmux socket name (AO_TMUX_SOCKET_NAME); empty
-	// is the machine's default socket.
+	// TmuxSocket is the tmux socket the daemon runs its tmux-backed sessions
+	// on, as the daemon names it; empty is the machine's default socket.
 	TmuxSocket string
+	// TmuxSocketKnown is false when neither the daemon nor the environment
+	// says which tmux server that is. tmux is then not asked at all: a guess
+	// could read a person's own session as evidence.
+	TmuxSocketKnown bool
 	// PidAlive reports whether a pty-host process still exists.
 	PidAlive func(int) bool
 	// Tmux runs one tmux command and returns its combined output.
@@ -49,8 +51,8 @@ type Collector struct {
 
 // Terminals enumerates the terminals AO hosts: every pty-host the registry
 // lists, live or not, and the tmux session of each session whose handle routes
-// to tmux. A tmux session is looked up by exact name only, so a person's own
-// tmux session is never listed or read.
+// to tmux. A tmux session is looked up by exact name on the daemon's tmux
+// server only, so a person's own tmux session is never listed or read.
 func (c *Collector) Terminals(ctx context.Context, sessions []Session) ([]Terminal, error) {
 	ptyregistry.SetRunFilePath(c.RunFilePath)
 	entries, complete, err := ptyregistry.Read(ctx)
@@ -72,6 +74,11 @@ func (c *Collector) Terminals(ctx context.Context, sessions []Session) ([]Termin
 		if s.Handle == "" || directHandle(s.Handle) {
 			continue
 		}
+		if !c.TmuxSocketKnown {
+			// One answer for every tmux-routed session, and no command run.
+			inventoryErr = errors.Join(inventoryErr, ErrTmuxSocketUnknown)
+			break
+		}
 		terminal, found, probeErr := c.tmuxTerminal(ctx, s.Handle)
 		if found {
 			terminal.SessionID = s.ID
@@ -89,21 +96,15 @@ func directHandle(handle string) bool { return runtimeselect.IsDirectHandle(hand
 // alive reports whether a registered pty-host process is really running.
 func (c *Collector) alive(pid int) bool { return c.PidAlive != nil && c.PidAlive(pid) }
 
-// tmuxTerminal looks for the tmux session a handle names, on AO's private
-// socket first and then on the legacy default one.
+// tmuxTerminal looks for the tmux session a handle names on the daemon's tmux
+// server, and nowhere else.
 func (c *Collector) tmuxTerminal(ctx context.Context, name string) (Terminal, bool, error) {
-	sockets := []string{""}
-	if c.TmuxSocket != "" {
-		sockets = []string{c.TmuxSocket, tmuxLegacySocket}
+	out, err := c.Tmux(ctx, tmuxArgs(c.TmuxSocket, "has-session", "-t", "="+name)...)
+	if err == nil {
+		return Terminal{Kind: KindTMux, Ref: "tmux " + socketLabel(c.TmuxSocket) + " session " + name, Socket: c.TmuxSocket, Name: name, Live: true}, true, nil
 	}
-	for _, socket := range sockets {
-		out, err := c.Tmux(ctx, tmuxArgs(socket, "has-session", "-t", "="+name)...)
-		if err == nil {
-			return Terminal{Kind: KindTMux, Ref: "tmux " + socketLabel(socket) + " session " + name, Socket: socket, Name: name, Live: true}, true, nil
-		}
-		if !tmuxAbsent(string(out)) {
-			return Terminal{}, false, fmt.Errorf("has-session %q on socket %q: %w: %s", name, socketLabel(socket), err, strings.TrimSpace(string(out)))
-		}
+	if !tmuxAbsent(string(out)) {
+		return Terminal{}, false, fmt.Errorf("has-session %q on socket %q: %w: %s", name, socketLabel(c.TmuxSocket), err, strings.TrimSpace(string(out)))
 	}
 	return Terminal{}, false, nil
 }

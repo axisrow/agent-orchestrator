@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -109,6 +110,9 @@ func (s *Server) RunWithReady(ctx context.Context, onReady func()) error {
 }
 
 func (s *Server) run(ctx context.Context, onReady func()) error {
+	// Named for the CLI the same way the tmux runtime reads it, so a process
+	// outside this daemon finds the sessions where the daemon put them.
+	tmuxSocket := strings.TrimSpace(os.Getenv("AO_TMUX_SOCKET_NAME"))
 	info := runfile.Info{
 		PID:                   os.Getpid(),
 		Port:                  s.boundPort(),
@@ -116,6 +120,7 @@ func (s *Server) run(ctx context.Context, onReady func()) error {
 		Owner:                 os.Getenv("AO_OWNER"),
 		AppRunID:              s.cfg.AppRunID,
 		BrowserRuntimeAddress: os.Getenv("AO_BROWSER_RUNTIME_ADDRESS"),
+		TmuxSocketName:        &tmuxSocket,
 	}
 	if err := runfile.Write(s.cfg.RunFilePath, info); err != nil {
 		_ = s.listen.Close()
