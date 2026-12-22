@@ -1144,6 +1144,49 @@ describe("SessionInspector PR section", () => {
     expect(screen.queryByRole("button", { name: "Merge PR #7" })).not.toBeInTheDocument();
   });
 
+  // Issue #514: AO requested changes, the worker pushed a fix, and the provider
+  // is satisfied (no checks, no review rule, no open threads). The verdict no
+  // review has lifted yet keeps the card's Merge down until AO approves the new
+  // head, and the card says what lifts it.
+  const renderAfterPushedFix = (ao: Record<string, unknown>) => {
+    mockCommonGets([], "reviewer-pane", [ao]);
+    renderWithQuery(<SessionInspector session={session([pr(7, "open")])} />, undefined, (client) => {
+      seedPRSummaries(client, [
+        prSummary(7, "open", {
+          url: "https://example.com/pr/7",
+          headSha: "def456",
+          ci: { autoInjectCI: true, state: "none", failingChecks: [] },
+        }),
+      ]);
+    });
+  };
+  const changesRequestedOnOldHead = {
+    ...approvedReview,
+    id: "run-old",
+    prUrl: "https://example.com/pr/7",
+    status: "delivered",
+    verdict: "changes_requested",
+    targetSha: "abc123",
+  };
+
+  it("does not offer Merge while AO changes_requested awaits a re-review of the new head", async () => {
+    renderAfterPushedFix({ ...reviewState(7, "needs_review", "def456"), previousRun: changesRequestedOnOldHead });
+
+    expect(
+      await screen.findByText("AO review requested changes. A re-review must approve the latest commit before this PR can merge."),
+    ).toBeInTheDocument();
+    const section = prSection("Pull request");
+    expect(section.getByText("Not mergeable yet")).toBeInTheDocument();
+    expect(section.queryByRole("button", { name: "Merge PR #7" })).not.toBeInTheDocument();
+  });
+
+  it("offers Merge once AO approves the new head", async () => {
+    renderAfterPushedFix({ ...reviewState(7, "up_to_date", "def456"), previousRun: changesRequestedOnOldHead });
+
+    expect(await screen.findByRole("button", { name: "Merge PR #7" })).toBeEnabled();
+    expect(screen.queryByText("Not mergeable yet")).not.toBeInTheDocument();
+  });
+
   it("uses the state chip as the single merged-state indicator", () => {
     renderWithQuery(
       <SessionInspector
