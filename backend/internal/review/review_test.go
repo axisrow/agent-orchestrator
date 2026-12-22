@@ -4300,13 +4300,13 @@ func TestReconcileStalledReviewerTurn(t *testing.T) {
 		{"idle inside the grace waits", domain.ActivityIdle, base.Add(-time.Minute),
 			runAt(domain.ReviewRunRunning, base.Add(-time.Minute)), domain.ReviewRunRunning, ""},
 		{"fresh activity keeps the pass", domain.ActivityActive, base.Add(-30 * time.Second),
-			runAt(domain.ReviewRunRunning, base.Add(-5 * time.Minute)), domain.ReviewRunRunning, ""},
+			runAt(domain.ReviewRunRunning, base.Add(-5*time.Minute)), domain.ReviewRunRunning, ""},
 		{"a pass past the budget fails under a healthy pane", domain.ActivityActive, base.Add(-30 * time.Second),
-			runAt(domain.ReviewRunRunning, base.Add(-61 * time.Minute)), domain.ReviewRunFailed, reviewerRunExpired},
+			runAt(domain.ReviewRunRunning, base.Add(-61*time.Minute)), domain.ReviewRunFailed, reviewerRunExpired},
 		{"an exited row stays with the exited path", domain.ActivityExited, base.Add(-3 * time.Hour),
-			runAt(domain.ReviewRunRunning, base.Add(-61 * time.Minute)), domain.ReviewRunRunning, ""},
+			runAt(domain.ReviewRunRunning, base.Add(-61*time.Minute)), domain.ReviewRunRunning, ""},
 		{"a completed run is never rewritten", domain.ActivityIdle, base.Add(-3 * time.Minute),
-			runAt(domain.ReviewRunComplete, base.Add(-61 * time.Minute)), domain.ReviewRunComplete, ""},
+			runAt(domain.ReviewRunComplete, base.Add(-61*time.Minute)), domain.ReviewRunComplete, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
