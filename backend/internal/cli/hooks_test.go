@@ -709,6 +709,8 @@ func TestHooks_ClaudeStopFailurePassesSafeFields(t *testing.T) {
 	writeRunFileFor(t, cfg, srv)
 
 	// An unseen 429 variant: class api_error, status stated in the details.
+	// A 429 refused the turn whatever its reason wording, so it pauses for the
+	// user (waiting_input, fork issue #496); the free text still never crosses.
 	payload := `{"session_id":"native-3","hook_event_name":"StopFailure","error":"api_error","error_details":"upstream rejected the request: status 429 (req_91af)"}`
 	_, _, err := executeCLI(t, Deps{
 		In:           strings.NewReader(payload),
@@ -721,8 +723,8 @@ func TestHooks_ClaudeStopFailurePassesSafeFields(t *testing.T) {
 	if err := json.Unmarshal([]byte(capture.body), &req); err != nil {
 		t.Fatal(err)
 	}
-	if req.State != "idle" || req.Event != "stop-failure" {
-		t.Fatalf("request = %#v, want idle stop-failure", req)
+	if req.State != "waiting_input" || req.Event != "stop-failure" {
+		t.Fatalf("request = %#v, want waiting_input stop-failure", req)
 	}
 	if req.ErrorClass != "api_error" || req.ErrorStatus != 429 {
 		t.Fatalf("safe fields = %q/%d, want api_error/429", req.ErrorClass, req.ErrorStatus)
