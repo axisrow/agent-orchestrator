@@ -280,10 +280,7 @@ func countOnce(text, find string) (count, position int) {
 
 // splitTerminator mirrors Rust str::split_terminator('\n').
 func splitTerminator(s string) []string {
-	if strings.HasSuffix(s, "\n") {
-		s = s[:len(s)-1]
-	}
-	return strings.Split(s, "\n")
+	return strings.Split(strings.TrimSuffix(s, "\n"), "\n")
 }
 
 // cutBody mirrors writer_body: consume exactly size bytes as the body, then
@@ -320,9 +317,10 @@ func caseID(path string) bool {
 	}
 	for i := 0; i < len(id); i++ {
 		b := id[i]
-		if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '-' || b == '_') {
-			return false
+		if b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '-' || b == '_' {
+			continue
 		}
+		return false
 	}
 	return true
 }
@@ -335,10 +333,11 @@ func projectPath(path string) bool {
 		}
 		for i := 0; i < len(part); i++ {
 			b := part[i]
-			if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' ||
-				b == '.' || b == '_' || b == '-') {
-				return false
+			if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' ||
+				b == '.' || b == '_' || b == '-' {
+				continue
 			}
+			return false
 		}
 	}
 	return true
