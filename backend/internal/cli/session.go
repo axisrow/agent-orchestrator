@@ -62,6 +62,13 @@ type sessionDTO struct {
 	// foreign PRs; ordinary sessions omit it.
 	ReviewOnly bool           `json:"reviewOnly,omitempty"`
 	PRs        []sessionPRDTO `json:"prs"`
+
+	// StatusReadiness is the daemon's verdict on Status and Activity: ready,
+	// checking or unavailable.
+	StatusReadiness string `json:"statusReadiness,omitempty"`
+	ProvisionState  string `json:"provisionState,omitempty"`
+	// LastUserMessageAt is when the session last received a person's direction.
+	LastUserMessageAt *time.Time `json:"lastUserMessageAt,omitempty"`
 }
 
 type sessionActivity struct {
@@ -216,6 +223,7 @@ func newSessionCommand(ctx *commandContext) *cobra.Command {
 	cmd.AddCommand(newSessionResumeAgentCommand(ctx))
 	cmd.AddCommand(newSessionRenameCommand(ctx))
 	cmd.AddCommand(newSessionCleanupCommand(ctx))
+	cmd.AddCommand(newSessionArchiveCommand(ctx))
 	cmd.AddCommand(newSessionClaimPRCommand(ctx))
 	cmd.AddCommand(newSessionSwitchAgentCommand(ctx))
 	cmd.AddCommand(newSessionAgentSwitchCommand(ctx))
