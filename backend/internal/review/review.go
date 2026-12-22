@@ -2043,29 +2043,39 @@ const (
 	// reviewerIdleTurnStalled is the failed-run reason when the reviewer's own
 	// hook reported its turn ended and no result followed (#501).
 	reviewerIdleTurnStalled = "reviewer turn ended without submitting a result"
+	// reviewerWaitingTurnStalled is the failed-run reason when the reviewer
+	// stayed reported waiting for input: a reviewer pass never waits on the
+	// user mid-turn, so this is where a Claude quota stop parks the pane
+	// (#475, #528).
+	reviewerWaitingTurnStalled = "reviewer turn stopped waiting for input without submitting a result"
 	// reviewerBlockedTurnStalled is the failed-run reason when the reviewer
-	// stayed reported blocked — a quota stop — without submitting (#501).
+	// stayed reported blocked without submitting (#501).
 	reviewerBlockedTurnStalled = "reviewer turn stalled on a blocked reviewer without submitting a result"
 	// reviewerRunExpired is the failed-run reason when a pass outlived the run
-	// time budget without submitting, whatever the pane reported (#502).
+	// time budget while nothing verified its turn — a never-picked-up pass on
+	// a hookless, stale-active pane (#502), not a pass a working reviewer
+	// still serves.
 	reviewerRunExpired = "review pass did not submit a result within an hour"
 )
 
 const (
-	// reviewStalledTurnGrace is how long a reviewer turn may stay reported
-	// idle or blocked while a pass it serves is still running before the pass
-	// counts as stopped. A fresh signal of any state refreshes the stamp, so
-	// only a turn nothing verifies for the whole grace reaches it.
+	// reviewStalledTurnGrace is how long a reviewer turn may sit reported
+	// idle, waiting for input, or blocked while a pass it serves is still
+	// running before the pass counts as stopped. A fresh signal of any state
+	// refreshes the stamp, so only a turn nothing verifies for the whole
+	// grace reaches it.
 	reviewStalledTurnGrace = 2 * time.Minute
-	// reviewRunMaxDuration bounds a running pass with no result at all: a pass
-	// the reviewer never picked up, or a turn parked past a provider reset.
+	// reviewRunMaxDuration bounds a running pass whose turn nothing verified
+	// for at least the stall grace.
 	reviewRunMaxDuration = time.Hour
 )
 
 // reconcileStalledReviewerTurn ends a live reviewer's running passes whose
-// review turn has verifiably stopped: the pane reports idle or blocked longer
-// than the grace ago, or the pass outlived the run time budget with no result.
-// The pane stays untouched — no cancel, no relaunch — and no verdict is
+// review turn has verifiably stopped: the pane reports idle, waiting for
+// input, or blocked past the grace (#501), or the pass outlived the run time
+// budget while nothing verified the turn for the grace (#502 — a stale,
+// hookless pane; a working reviewer's pass is never failed under it). The
+// pane stays untouched — no cancel, no relaunch — and no verdict is
 // recorded: the pass failed, the PR returns to needs_review, and recovery is
 // an explicit trigger. Probe errors never fail a pass; only hook facts and
 // elapsed time do.
@@ -2074,15 +2084,16 @@ func (e *Engine) reconcileStalledReviewerTurn(ctx stdctx.Context, review domain.
 		return false, nil
 	}
 	now := e.clock()
+	stale := !review.UpdatedAt.IsZero() && now.Sub(review.UpdatedAt) >= reviewStalledTurnGrace
 	stalledBody := ""
-	switch review.ReviewerActivityState {
-	case domain.ActivityIdle, domain.ActivityBlocked:
-		if !review.UpdatedAt.IsZero() && now.Sub(review.UpdatedAt) >= reviewStalledTurnGrace {
-			if review.ReviewerActivityState == domain.ActivityIdle {
-				stalledBody = reviewerIdleTurnStalled
-			} else {
-				stalledBody = reviewerBlockedTurnStalled
-			}
+	if stale {
+		switch review.ReviewerActivityState {
+		case domain.ActivityIdle:
+			stalledBody = reviewerIdleTurnStalled
+		case domain.ActivityWaitingInput:
+			stalledBody = reviewerWaitingTurnStalled
+		case domain.ActivityBlocked:
+			stalledBody = reviewerBlockedTurnStalled
 		}
 	}
 	changed := false
@@ -2092,7 +2103,7 @@ func (e *Engine) reconcileStalledReviewerTurn(ctx stdctx.Context, review domain.
 			continue
 		}
 		body := stalledBody
-		if body == "" && !run.CreatedAt.IsZero() && now.Sub(run.CreatedAt) >= reviewRunMaxDuration {
+		if body == "" && stale && !run.CreatedAt.IsZero() && now.Sub(run.CreatedAt) >= reviewRunMaxDuration {
 			body = reviewerRunExpired
 		}
 		if body == "" {

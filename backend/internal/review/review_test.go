@@ -4295,13 +4295,15 @@ func TestReconcileStalledReviewerTurn(t *testing.T) {
 	}{
 		{"idle past the grace fails the pass", domain.ActivityIdle, base.Add(-3 * time.Minute),
 			runAt(domain.ReviewRunRunning, base.Add(-time.Minute)), domain.ReviewRunFailed, reviewerIdleTurnStalled},
+		{"waiting for input past the grace fails the pass", domain.ActivityWaitingInput, base.Add(-3 * time.Minute),
+			runAt(domain.ReviewRunRunning, base.Add(-time.Minute)), domain.ReviewRunFailed, reviewerWaitingTurnStalled},
 		{"blocked past the grace fails the pass", domain.ActivityBlocked, base.Add(-3 * time.Minute),
 			runAt(domain.ReviewRunRunning, base.Add(-time.Minute)), domain.ReviewRunFailed, reviewerBlockedTurnStalled},
 		{"idle inside the grace waits", domain.ActivityIdle, base.Add(-time.Minute),
-			runAt(domain.ReviewRunRunning, base.Add(-time.Minute)), domain.ReviewRunRunning, ""},
-		{"fresh activity keeps the pass", domain.ActivityActive, base.Add(-30 * time.Second),
-			runAt(domain.ReviewRunRunning, base.Add(-5*time.Minute)), domain.ReviewRunRunning, ""},
-		{"a pass past the budget fails under a healthy pane", domain.ActivityActive, base.Add(-30 * time.Second),
+			runAt(domain.ReviewRunRunning, base.Add(-61*time.Minute)), domain.ReviewRunRunning, ""},
+		{"fresh activity protects an old pass", domain.ActivityActive, base.Add(-30 * time.Second),
+			runAt(domain.ReviewRunRunning, base.Add(-61*time.Minute)), domain.ReviewRunRunning, ""},
+		{"a stale pane past the budget fails the pass", domain.ActivityActive, base.Add(-3 * time.Minute),
 			runAt(domain.ReviewRunRunning, base.Add(-61*time.Minute)), domain.ReviewRunFailed, reviewerRunExpired},
 		{"an exited row stays with the exited path", domain.ActivityExited, base.Add(-3 * time.Hour),
 			runAt(domain.ReviewRunRunning, base.Add(-61*time.Minute)), domain.ReviewRunRunning, ""},
@@ -4350,7 +4352,7 @@ func TestReconcileStalledReviewerTurnsSweepsSessions(t *testing.T) {
 	base := time.Unix(1_000_000, 0).UTC()
 	store := &fakeStore{}
 	stalled := domain.Review{ID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerCodex,
-		ReviewerHandleID: "h-1", ReviewerActivityState: domain.ActivityBlocked, CreatedAt: base, UpdatedAt: base.Add(-5 * time.Minute)}
+		ReviewerHandleID: "h-1", ReviewerActivityState: domain.ActivityWaitingInput, CreatedAt: base, UpdatedAt: base.Add(-5 * time.Minute)}
 	healthy := domain.Review{ID: "rev-2", SessionID: "mer-2", Harness: domain.ReviewerClaudeCode,
 		ReviewerHandleID: "h-2", ReviewerActivityState: domain.ActivityActive, CreatedAt: base, UpdatedAt: base.Add(-30 * time.Second)}
 	for _, review := range []domain.Review{stalled, healthy} {
@@ -4376,8 +4378,8 @@ func TestReconcileStalledReviewerTurnsSweepsSessions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if failed.Status != domain.ReviewRunFailed || failed.Body != reviewerBlockedTurnStalled {
-		t.Fatalf("stalled run = %+v, want failed with the blocked reason", failed)
+	if failed.Status != domain.ReviewRunFailed || failed.Body != reviewerWaitingTurnStalled {
+		t.Fatalf("stalled run = %+v, want failed with the waiting-input reason", failed)
 	}
 	kept, _, err := store.GetReviewRun(ctx, "run-rev-2")
 	if err != nil {
