@@ -8619,8 +8619,26 @@ func TestSpawn_RejectsExplicitEffortForUnsupportedHarnessBeforeSessionRow(t *tes
 // with an explicit effort override resolves and validates it against the model
 // catalog and persists the resolved selection durably, so a later rebuild can
 // keep the choice instead of reverting to the project default.
+type selectionRecordingStore struct {
+	*fakeStore
+	createdRows  []domain.SessionRecord
+	promotedRows []domain.SessionRecord
+}
+
+func (s *selectionRecordingStore) CreateSession(ctx context.Context, rec domain.SessionRecord) (domain.SessionRecord, error) {
+	s.createdRows = append(s.createdRows, rec)
+	return s.fakeStore.CreateSession(ctx, rec)
+}
+
+func (s *selectionRecordingStore) PromoteTaskPreparation(ctx context.Context, id domain.SessionID, rec domain.SessionRecord) (bool, error) {
+	s.promotedRows = append(s.promotedRows, rec)
+	return s.fakeStore.PromoteTaskPreparation(ctx, id, rec)
+}
+
 func TestSpawn_TUICodexEffortIsResolvedAndPersisted(t *testing.T) {
 	m, st, rt, _ := newManager()
+	recording := &selectionRecordingStore{fakeStore: st}
+	m.store = recording
 	agent := &recordingAgent{}
 	m.agents = singleAgent{agent: agent}
 	m.SetModelCatalog(tuningCatalog{catalog: ports.AgentModelCatalog{Models: []ports.AgentModelInfo{
@@ -8633,7 +8651,7 @@ func TestSpawn_TUICodexEffortIsResolvedAndPersisted(t *testing.T) {
 		Harness:        domain.HarnessCodex,
 		RequestedMode:  domain.SessionModeTUI,
 		Prompt:         "do the work",
-		AgentConfig:    ports.AgentConfig{Effort: "high"},
+		AgentConfig:    ports.AgentConfig{Model: "gpt-5.6-sol", Effort: "high"},
 		EffortOverride: true,
 	})
 	if err != nil {
@@ -8651,6 +8669,10 @@ func TestSpawn_TUICodexEffortIsResolvedAndPersisted(t *testing.T) {
 	}
 	if stored.Metadata.Effort != "high" {
 		t.Fatalf("persisted effort = %q, want high (explicit override must be durable for a TUI rebuild)", stored.Metadata.Effort)
+	}
+
+	if len(recording.createdRows) != 1 || recording.createdRows[0].Metadata.Model != "gpt-5.6-sol" || recording.createdRows[0].Metadata.Effort != "high" {
+		t.Fatalf("initial selection missing: %+v", recording.createdRows)
 	}
 }
 
@@ -13077,6 +13099,9 @@ func TestSpawn_PersistsArtifactDirOnSessionRow(t *testing.T) {
 
 func TestSpawn_PreparedSessionPersistsArtifactDir(t *testing.T) {
 	m, st, _, _ := newManager()
+	recording := &selectionRecordingStore{fakeStore: st}
+	m.store = recording
+	m.SetModelCatalog(tuningCatalog{catalog: ports.AgentModelCatalog{Models: []ports.AgentModelInfo{{ID: "gpt-5.6-sol", IsDefault: true, Efforts: []string{"high"}}}}})
 	m.runBackground = func(work func()) { work() }
 	dataDir := t.TempDir()
 	m.dataDir = dataDir
@@ -13084,13 +13109,17 @@ func TestSpawn_PreparedSessionPersistsArtifactDir(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec, _, _, err := m.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode, Prompt: "go", TaskPreparation: token})
+	rec, _, _, err := m.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, Prompt: "go", TaskPreparation: token, RequestedMode: domain.SessionModeTUI, AgentConfig: ports.AgentConfig{Model: "gpt-5.6-sol", Effort: "high"}, EffortOverride: true})
 	if err != nil {
 		t.Fatalf("spawn: %v", err)
 	}
 	want := filepath.Join(dataDir, "artifacts", string(rec.ID))
 	if got := st.sessions[rec.ID].Metadata.ArtifactDir; got != want {
 		t.Fatalf("persisted ArtifactDir = %q, want %q", got, want)
+	}
+
+	if len(recording.promotedRows) != 1 || recording.promotedRows[0].Metadata.Model != "gpt-5.6-sol" || recording.promotedRows[0].Metadata.Effort != "high" {
+		t.Fatalf("prepared selection missing: %+v", recording.promotedRows)
 	}
 }
 

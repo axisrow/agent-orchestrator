@@ -64,8 +64,8 @@ addresses change on restart.
 | `ao automation create/list/get/update/delete/runs` | `POST/GET/PATCH/DELETE /api/v1/automations` |
 | `ao cue create/list`                | `POST/GET /api/v1/projects/{id}/cues`         |
 | `ao spawn`                          | Targeted launch ensure, then `POST /api/v1/sessions` |
-| `ao session ls`                     | `GET /api/v1/sessions` plus per-session PR summaries; shows harness, model, effort, branch, PR, CI, review, unresolved threads, activity, and age. |
-| `ao session get <id>`               | `GET /api/v1/sessions/{id}`                    |
+| `ao session ls`                     | `GET /api/v1/sessions` plus per-session PR summaries; shows harness, recorded model and effort, branch, PR, CI, review, unresolved threads, activity, and age. With `--json`, unknown model/effort are omitted rather than inferred from current defaults. |
+| `ao session get <id>`               | `GET /api/v1/sessions/{id}`; shows the recorded model and effort. |
 | `ao session kill <id>`              | `POST /api/v1/sessions/{id}/kill`              |
 | `ao session restore <id>`           | `POST /api/v1/sessions/{id}/restore`           |
 | `ao session exit-agent <id>`        | `POST /api/v1/sessions/{id}/exit-agent`        |

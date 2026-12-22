@@ -305,6 +305,10 @@ func TestSessionList_ShowsHarnessModelAndEffort(t *testing.T) {
 	cfg := setConfigEnv(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/sessions/demo-1" {
+			_, _ = io.WriteString(w, `{"session":{"id":"demo-1","projectId":"demo","kind":"worker","harness":"claude-code","model":"claude-sonnet-5-5","effort":"high","prs":[]}}`)
+			return
+		}
 		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/sessions" {
 			http.NotFound(w, r)
 			return
@@ -316,7 +320,7 @@ func TestSessionList_ShowsHarnessModelAndEffort(t *testing.T) {
 		_, _ = io.WriteString(w, `{"sessions":[
 			{"id":"demo-1","projectId":"demo","kind":"worker","harness":"claude-code","model":"claude-sonnet-5-5","effort":"high","activity":{"state":"working","lastActivityAt":"2026-06-02T12:00:00Z"},"isTerminated":false,"status":"working","prs":[]},
 			{"id":"demo-2","projectId":"demo","kind":"worker","harness":"codex","model":"gpt-6.1-sol","effort":"low","activity":{"state":"idle","lastActivityAt":"2026-06-02T11:55:00Z"},"isTerminated":false,"status":"idle","prs":[]},
-			{"id":"demo-3","projectId":"demo","kind":"worker","harness":"codex","model":"gpt-6.1-sol","activity":{"state":"idle","lastActivityAt":"2026-06-02T11:50:00Z"},"isTerminated":false,"status":"idle","prs":[]}
+			{"id":"demo-3","projectId":"demo","kind":"worker","harness":"codex","activity":{"state":"idle","lastActivityAt":"2026-06-02T11:50:00Z"},"isTerminated":false,"status":"idle","prs":[]}
 		]}`)
 	}))
 	t.Cleanup(srv.Close)
@@ -333,10 +337,37 @@ func TestSessionList_ShowsHarnessModelAndEffort(t *testing.T) {
   SESSION  ROLE    HARNESS      MODEL              EFFORT  BRANCH  PR  CI  REVIEW  THREADS  ACTIVITY  AGE
   demo-1   worker  claude-code  claude-sonnet-5-5  high    -       -   -   -       0        working   5m ago
   demo-2   worker  codex        gpt-6.1-sol        low     -       -   -   -       0        idle      10m ago
-  demo-3   worker  codex        gpt-6.1-sol        -       -       -   -   -       0        idle      15m ago
+  demo-3   worker  codex        -                  -       -       -   -   -       0        idle      15m ago
 `
 	if out != want {
 		t.Fatalf("session ls table =\n%s\nwant:\n%s", out, want)
+	}
+
+	jsonOut, errOut, err := executeCLI(t, Deps{ProcessAlive: func(int) bool { return true }}, "session", "ls", "--project", "demo", "--json")
+	if err != nil {
+		t.Fatalf("session ls JSON: %v: %s", err, errOut)
+	}
+	var data struct {
+		Data []struct{ ID, Harness, Model, Effort string }
+	}
+	if err := json.Unmarshal([]byte(jsonOut), &data); err != nil {
+		t.Fatal(err)
+	}
+	if len(data.Data) != 3 || data.Data[0].Model != "claude-sonnet-5-5" || data.Data[0].Effort != "high" || data.Data[1].Model != "gpt-6.1-sol" || data.Data[1].Effort != "low" || data.Data[2].Model != "" || data.Data[2].Effort != "" {
+		t.Fatalf("unexpected list JSON: %s", jsonOut)
+	}
+	for _, asJSON := range []bool{false, true} {
+		args := []string{"session", "get", "demo-1", "--project", "demo"}
+		if asJSON {
+			args = append(args, "--json")
+		}
+		getOut, errOut, err := executeCLI(t, Deps{ProcessAlive: func(int) bool { return true }}, args...)
+		if err != nil {
+			t.Fatalf("get: %v: %s", err, errOut)
+		}
+		if !strings.Contains(getOut, "claude-sonnet-5-5") || !strings.Contains(getOut, "high") {
+			t.Fatalf("get model/effort missing: %s", getOut)
+		}
 	}
 }
 
