@@ -174,43 +174,63 @@ func (s *tmuxScript) run(ctx context.Context, args ...string) ([]byte, error) {
 	return []byte(output), nil
 }
 
-// The daemon names one tmux server. The audit asks that server, by exact
-// session name, and no other: a same-named session on a server the person
-// also uses must never be found, let alone read.
-func TestTerminalsAskOnlyTheDaemonsTmuxServer(t *testing.T) {
+// A tmux-routed session is looked up the way the tmux runtime looks for it:
+// on the daemon's socket and, once that server definitively lacks it and the
+// daemon has a private socket, once on the machine's default socket, where
+// sessions older than the private socket live. Every command names its server.
+func TestTerminalsLookWhereTheRuntimeLooks(t *testing.T) {
 	legacy := withHandle(worker("demo-9", "idle"), "demo-9")
 	onAO := []string{"-L", "ao", "has-session", "-t", "=demo-9"}
-	onDefault := []string{"has-session", "-t", "=demo-9"}
+	onDefault := []string{"-L", "default", "has-session", "-t", "=demo-9"}
+	absent := "can't find session: demo-9|exit status 1"
+	privateGone := "no server running on /tmp/tmux-501/ao|exit status 1"
+	mismatch := "protocol version mismatch (client 8, server 6)|exit status 1"
 	tests := []struct {
 		name     string
 		socket   string // the daemon's tmux socket; "" is the machine default
 		replies  []string
-		wantArgs []string // the one tmux command that is made
+		wantArgs [][]string // the tmux commands that are made, in order
 		wantRef  string
-		wantErr  error
+		// wantSocket is where the found session lives; "" is the default socket.
+		wantSocket string
+		wantErr    error
 	}{
 		{
-			name: "found on the daemon's private socket", socket: "ao", replies: []string{""},
-			wantArgs: onAO, wantRef: "tmux ao session demo-9",
+			name: "on the daemon's private socket", socket: "ao", replies: []string{""},
+			wantArgs: [][]string{onAO}, wantRef: "tmux ao session demo-9", wantSocket: "ao",
 		},
 		{
-			name: "found on the default socket when that is the daemon's own", socket: "", replies: []string{""},
-			wantArgs: onDefault, wantRef: "tmux default session demo-9",
+			name: "on the default socket when that is the daemon's own", socket: "", replies: []string{""},
+			wantArgs: [][]string{onDefault}, wantRef: "tmux default session demo-9",
 		},
 		{
-			name:   "absent from the daemon's server, though a same-named one may sit on another",
-			socket: "ao", replies: []string{"can't find session: demo-9|exit status 1"},
-			wantArgs: onAO,
+			name: "older than the private socket, so on the default one", socket: "ao",
+			replies:  []string{absent, ""},
+			wantArgs: [][]string{onAO, onDefault}, wantRef: "tmux default session demo-9",
 		},
 		{
-			name: "the daemon's server is not running", socket: "ao",
-			replies:  []string{"no server running on /tmp/tmux-501/ao|exit status 1"},
-			wantArgs: onAO,
+			name: "private server gone, session left on the default one", socket: "ao",
+			replies:  []string{privateGone, ""},
+			wantArgs: [][]string{onAO, onDefault}, wantRef: "tmux default session demo-9",
+		},
+		{
+			name: "on neither server", socket: "ao",
+			replies:  []string{absent, "no server running on /tmp/tmux-501/default|exit status 1"},
+			wantArgs: [][]string{onAO, onDefault},
+		},
+		{
+			name: "the default socket is the daemon's own and the session is gone", socket: "", replies: []string{absent},
+			wantArgs: [][]string{onDefault},
 		},
 		{
 			name: "a server that cannot be asked is not an absent session", socket: "ao",
-			replies:  []string{"protocol version mismatch (client 8, server 6)|exit status 1"},
-			wantArgs: onAO, wantErr: ErrTmuxUnavailable,
+			replies:  []string{mismatch},
+			wantArgs: [][]string{onAO}, wantErr: ErrTmuxUnavailable,
+		},
+		{
+			name: "absent from the private socket, the default one cannot be asked", socket: "ao",
+			replies:  []string{absent, mismatch},
+			wantArgs: [][]string{onAO, onDefault}, wantErr: ErrTmuxUnavailable,
 		},
 	}
 	for _, tt := range tests {
@@ -221,28 +241,29 @@ func TestTerminalsAskOnlyTheDaemonsTmuxServer(t *testing.T) {
 
 			terminals, err := c.Terminals(context.Background(), []Session{worker("direct-1", "idle"), legacy})
 			// A direct session never reaches tmux, nothing is enumerated, and
-			// exactly one server is asked about the exact session name.
-			if len(script.calls) != 1 || !slices.Equal(script.calls[0], tt.wantArgs) {
-				t.Fatalf("tmux calls = %q, want exactly %q", script.calls, tt.wantArgs)
+			// each server is asked at most once, about the exact session name.
+			sameCalls := slices.EqualFunc(script.calls, tt.wantArgs, slices.Equal[[]string, string])
+			if !sameCalls {
+				t.Fatalf("tmux calls = %q, want %q", script.calls, tt.wantArgs)
+			}
+			var found []Terminal
+			for _, terminal := range terminals {
+				if terminal.Kind == KindTMux {
+					found = append(found, terminal)
+				}
 			}
 			switch {
 			case tt.wantErr != nil:
-				if !errors.Is(err, tt.wantErr) || len(terminals) != 0 {
-					t.Fatalf("Terminals = %+v, %v, want %v", terminals, err, tt.wantErr)
+				if !errors.Is(err, tt.wantErr) || len(found) != 0 {
+					t.Fatalf("tmux terminals = %+v, %v, want none and %v", found, err, tt.wantErr)
 				}
 			case tt.wantRef != "":
-				var found []Terminal
-				for _, terminal := range terminals {
-					if terminal.Kind == KindTMux {
-						found = append(found, terminal)
-					}
-				}
-				if err != nil || len(found) != 1 || found[0].SessionID != "demo-9" || found[0].Ref != tt.wantRef || found[0].Socket != tt.socket || !found[0].Live {
+				if err != nil || len(found) != 1 || found[0].SessionID != "demo-9" || found[0].Ref != tt.wantRef || found[0].Socket != tt.wantSocket || !found[0].Live {
 					t.Fatalf("tmux terminal = %+v, %v, want %q", found, err, tt.wantRef)
 				}
 			default:
-				if err != nil || len(terminals) != 0 {
-					t.Fatalf("an absent tmux session is no terminal and no error: %+v, %v", terminals, err)
+				if err != nil || len(found) != 0 {
+					t.Fatalf("an absent tmux session is no terminal and no error: %+v, %v", found, err)
 				}
 			}
 		})
@@ -348,6 +369,17 @@ func TestReadTmuxPane(t *testing.T) {
 		}
 		if want := []string{"-L", "ao", "capture-pane", "-e", "-t", "demo-9", "-p", "-S", "-40"}; !slices.Equal(script.calls[0], want) {
 			t.Fatalf("tmux args = %q, want %q: print to stdout, no buffer, no input", script.calls[0], want)
+		}
+	})
+	t.Run("names the default socket for a session older than the private one", func(t *testing.T) {
+		script := &tmuxScript{replies: []string{idleViewport("")}}
+		c, _ := newCollector(t)
+		c.Tmux = script.run
+		if _, err := c.Read(context.Background(), Terminal{Kind: KindTMux, Name: "demo-9"}); err != nil {
+			t.Fatalf("Read: %v", err)
+		}
+		if want := []string{"-L", "default", "capture-pane", "-e", "-t", "demo-9", "-p", "-S", "-40"}; !slices.Equal(script.calls[0], want) {
+			t.Fatalf("tmux args = %q, want %q: the server is named, never inherited", script.calls[0], want)
 		}
 	})
 	t.Run("reports a failed capture", func(t *testing.T) {

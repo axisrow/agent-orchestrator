@@ -15,7 +15,7 @@
 //	terminal_inventory_unavailable  the pty-host registry could not be read
 //	no_runtime_handle               AO holds no terminal handle for the session
 //	pty_not_registered              a direct handle with no registry entry
-//	tmux_session_missing            a tmux handle with no session on the daemon's tmux server
+//	tmux_session_missing            a tmux handle with no session where the runtime would look for it
 //	tmux_unavailable                tmux could not be asked
 //	tmux_socket_unknown             neither the daemon nor the environment names the tmux server
 //	chat_mode, provisioning         the session has no terminal state to compare

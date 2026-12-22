@@ -26,8 +26,8 @@ const (
 // Collector reads live AO state for the audit and changes none of it. It is
 // meant for a process of its own beside a daemon that keeps running: it reads
 // the pty-host registry without pruning it, asks each host only for its status
-// and its rendered screen, and asks tmux, only on the server the daemon names,
-// for sessions AO names.
+// and its rendered screen, and asks tmux for a session only where the tmux
+// runtime itself would look for it.
 type Collector struct {
 	// RunFilePath is the daemon's running.json. The pty-host registry lives
 	// beside it, one per AO instance.
@@ -36,8 +36,9 @@ type Collector struct {
 	// on, as the daemon names it; empty is the machine's default socket.
 	TmuxSocket string
 	// TmuxSocketKnown is false when neither the daemon nor the environment
-	// says which tmux server that is. tmux is then not asked at all: a guess
-	// could read a person's own session as evidence.
+	// says which tmux server that is. tmux is then not asked at all: without
+	// the daemon's socket there is no telling a runtime's session from a
+	// person's own on the default one.
 	TmuxSocketKnown bool
 	// PidAlive reports whether a pty-host process still exists.
 	PidAlive func(int) bool
@@ -51,8 +52,9 @@ type Collector struct {
 
 // Terminals enumerates the terminals AO hosts: every pty-host the registry
 // lists, live or not, and the tmux session of each session whose handle routes
-// to tmux. A tmux session is looked up by exact name on the daemon's tmux
-// server only, so a person's own tmux session is never listed or read.
+// to tmux. A tmux session is looked up by exact name, on the servers the tmux
+// runtime looks on for that session and on no other, so a person's own tmux
+// sessions are never listed or read.
 func (c *Collector) Terminals(ctx context.Context, sessions []Session) ([]Terminal, error) {
 	ptyregistry.SetRunFilePath(c.RunFilePath)
 	entries, complete, err := ptyregistry.Read(ctx)
@@ -96,28 +98,40 @@ func directHandle(handle string) bool { return runtimeselect.IsDirectHandle(hand
 // alive reports whether a registered pty-host process is really running.
 func (c *Collector) alive(pid int) bool { return c.PidAlive != nil && c.PidAlive(pid) }
 
-// tmuxTerminal looks for the tmux session a handle names on the daemon's tmux
-// server, and nowhere else.
+// tmuxTerminal finds the tmux session a handle names the way the runtime does
+// (socketForSession in the tmux adapter): on the daemon's socket and, only
+// once that server definitively lacks it and the daemon has a private socket,
+// once more on the machine's default socket. Sessions that predate the
+// private socket live there, and the runtime operates them as its own.
+// An inconclusive answer never counts as absence, so it never redirects.
 func (c *Collector) tmuxTerminal(ctx context.Context, name string) (Terminal, bool, error) {
-	out, err := c.Tmux(ctx, tmuxArgs(c.TmuxSocket, "has-session", "-t", "="+name)...)
+	terminal, found, err := c.tmuxTerminalOn(ctx, c.TmuxSocket, name)
+	if found || err != nil || c.TmuxSocket == "" {
+		return terminal, found, err
+	}
+	return c.tmuxTerminalOn(ctx, "", name)
+}
+
+// tmuxTerminalOn asks one tmux server for the session by exact name.
+func (c *Collector) tmuxTerminalOn(ctx context.Context, socket, name string) (Terminal, bool, error) {
+	out, err := c.Tmux(ctx, tmuxArgs(socket, "has-session", "-t", "="+name)...)
 	if err == nil {
-		return Terminal{Kind: KindTMux, Ref: "tmux " + socketLabel(c.TmuxSocket) + " session " + name, Socket: c.TmuxSocket, Name: name, Live: true}, true, nil
+		return Terminal{Kind: KindTMux, Ref: "tmux " + socketName(socket) + " session " + name, Socket: socket, Name: name, Live: true}, true, nil
 	}
 	if !tmuxAbsent(string(out)) {
-		return Terminal{}, false, fmt.Errorf("has-session %q on socket %q: %w: %s", name, socketLabel(c.TmuxSocket), err, strings.TrimSpace(string(out)))
+		return Terminal{}, false, fmt.Errorf("has-session %q on socket %q: %w: %s", name, socketName(socket), err, strings.TrimSpace(string(out)))
 	}
 	return Terminal{}, false, nil
 }
 
-// tmuxArgs places a command on a socket the way the tmux runtime does.
+// tmuxArgs places a command on a tmux socket. The machine's default socket is
+// named too: a bare tmux honors an inherited TMUX, so an auditor working
+// inside a tmux pane would otherwise be answered by that nested server.
 func tmuxArgs(socket string, args ...string) []string {
-	if socket == "" {
-		return args
-	}
-	return append([]string{"-L", socket}, args...)
+	return append([]string{"-L", socketName(socket)}, args...)
 }
 
-func socketLabel(socket string) string {
+func socketName(socket string) string {
 	if socket == "" {
 		return "default"
 	}

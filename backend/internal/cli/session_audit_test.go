@@ -349,11 +349,13 @@ func assertAuditReadOnly(t *testing.T, world *auditWorld, socket string) {
 	if want := []string{"GET /api/v1/sessions?active=true", "GET /api/v1/sessions?active=true"}; !slices.Equal(requests, want) {
 		t.Fatalf("daemon requests = %q, want %q", requests, want)
 	}
+	// Every tmux command names its server, the machine's default included.
+	named := socket
+	if named == "" {
+		named = "default"
+	}
 	onSocket := func(args ...string) []string {
-		if socket == "" {
-			return args
-		}
-		return append([]string{"-L", socket}, args...)
+		return append([]string{"-L", named}, args...)
 	}
 	var probes, captures int
 	for _, call := range tmuxCalls {
