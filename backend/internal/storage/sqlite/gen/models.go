@@ -626,6 +626,20 @@ type Project struct {
 	Kind          string
 }
 
+type QaRun struct {
+	ID            string
+	SessionID     string
+	PRURL         string
+	TargetSha     string
+	TriggerSource string
+	Status        string
+	Verdict       string
+	Scenarios     string
+	FailureReason string
+	CreatedAt     time.Time
+	EndedAt       sql.NullTime
+}
+
 type ReportOutput struct {
 	ReportID  string
 	Position  int64

@@ -1,6 +1,9 @@
 package domain
 
-import "time"
+import (
+	"errors"
+	"time"
+)
 
 // QAVerdict is the outcome a QA pass reports. The empty verdict marks a pass
 // that has not produced an outcome yet.
@@ -49,6 +52,11 @@ type QARun struct {
 	Status        ReviewRunStatus     `json:"status"`
 	Verdict       QAVerdict           `json:"verdict"`
 	Scenarios     []QAScenario        `json:"scenarios"`
+	FailureReason string              `json:"failureReason,omitempty"`
 	CreatedAt     time.Time           `json:"createdAt"`
 	EndedAt       *time.Time          `json:"endedAt,omitempty"`
 }
+
+// ErrDuplicateQARun is returned by InsertQARun when another pass already
+// holds the same PR head: it is running or has judged the commit.
+var ErrDuplicateQARun = errors.New("domain: QA run already holds this PR head")
