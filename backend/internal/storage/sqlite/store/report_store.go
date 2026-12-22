@@ -153,6 +153,25 @@ func (s *Store) runDeliveryBatchTransition(ctx context.Context, what string, at 
 	return rows, err
 }
 
+// MarkPendingReportsRecipientless records why a project's unread report rows
+// are not being delivered: the drain found no live recipient and left the rows
+// unread under pull semantics. No state transition, so no journal event; the
+// rows' last_error is the readable reason, and a later claim clears it.
+func (s *Store) MarkPendingReportsRecipientless(ctx context.Context, projectID domain.ProjectID, reason string) (int, error) {
+	if projectID == "" || reason == "" {
+		return 0, domain.ErrInvalidReport
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	rows, err := s.qw.MarkRecipientlessPendingReports(ctx, gen.MarkRecipientlessPendingReportsParams{
+		ProjectID: string(projectID), Reason: reason,
+	})
+	if err != nil {
+		return 0, fmt.Errorf("mark recipient-less pending reports: %w", err)
+	}
+	return len(rows), nil
+}
+
 // AcknowledgeReportBatch completes only the project batch holding token.
 func (s *Store) AcknowledgeReportBatch(ctx context.Context, projectID domain.ProjectID, token string, at time.Time) (int, error) {
 	if projectID == "" || token == "" || at.IsZero() {
