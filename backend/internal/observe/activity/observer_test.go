@@ -13,6 +13,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/omp"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/pkg/contract"
 )
 
 type fakeSessions struct {
@@ -200,6 +201,64 @@ func TestPollReconcilesStaleClaudeCodeAfterAbortedTurn(t *testing.T) {
 	}
 	if signal.ExpectedRevision == nil || *signal.ExpectedRevision != session.Revision || signal.LaunchID != "launch-1" {
 		t.Fatalf("reconciliation fence = %+v, want revision=%d launch=launch-1", signal, session.Revision)
+	}
+}
+
+// claudeQuotaStopScreen is a synthetic rendered Claude Code surface after a
+// turn ended on a usage limit (fork issue #528): the API-error banner names the
+// exhausted window and its reset time, the composer under it is empty, and the
+// StopFailure hook never reached AO, so the session is still durably "active".
+// Built from the issue's masked sample; no request id, no captured log text.
+const claudeQuotaStopScreen = "⏺ API Error: Request rejected (429) · [1308][Usage limit reached for 5 hour. Your limit will reset at 07:00]\n" +
+	"\n" +
+	"✻ Worked for 12s\n" +
+	"\n" +
+	"────────────────────────────────────────────────\n" +
+	"❯\n" +
+	"────────────────────────────────────────────────\n"
+
+// A worker whose turn stopped on a usage limit must not read idle, whatever
+// its PR looks like: an empty composer under the banner is not a finished
+// turn. The reset time on the banner is already half an hour past at now — the
+// quota window rolled over — and that continues nothing: the stop stays until
+// the user resends. Before the fix the same screen emitted terminal-idle, and
+// a mergeable PR then read "mergeable" for a worker nobody was driving.
+func TestPollReconcilesStaleClaudeCodeAfterQuotaStop(t *testing.T) {
+	now := time.Date(2026, 12, 22, 7, 30, 0, 0, time.UTC)
+	session := activeSession(now, domain.HarnessClaudeCode)
+	sink := &fakeSink{}
+	observer := New(
+		fakeSessions{rows: []domain.SessionRecord{session}},
+		sink,
+		&fakeRuntime{output: claudeQuotaStopScreen},
+		fakeAgents{domain.HarnessClaudeCode: claudecode.New()},
+		Config{Clock: func() time.Time { return now }, Logger: testLogger()},
+	)
+
+	if err := observer.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(sink.signals) != 1 {
+		t.Fatalf("signals = %d, want 1", len(sink.signals))
+	}
+	signal := sink.signals[0]
+	if sink.id != session.ID || signal.State != domain.ActivityWaitingInput || signal.Event != "terminal-waiting-input" {
+		t.Fatalf("unexpected reconciliation: id=%q signal=%+v", sink.id, signal)
+	}
+	if signal.ExpectedRevision == nil || *signal.ExpectedRevision != session.Revision || signal.LaunchID != "launch-1" {
+		t.Fatalf("reconciliation fence = %+v, want revision=%d launch=launch-1", signal, session.Revision)
+	}
+
+	// The emitted state is what the dashboard derives the status from. An open,
+	// mergeable PR must not cover the stop.
+	status := contract.DeriveStatus(
+		contract.SessionFacts{Activity: contract.ActivityState(signal.State), LastActivityAt: now, HasSignal: true},
+		[]contract.PRFacts{{CI: contract.CIPassing, Mergeability: contract.MergeMergeable}},
+		now,
+		90*time.Second,
+	)
+	if status != contract.StatusNeedsInput {
+		t.Fatalf("status of a quota-stopped worker with a mergeable PR = %q, want %q", status, contract.StatusNeedsInput)
 	}
 }
 
