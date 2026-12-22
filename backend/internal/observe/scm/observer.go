@@ -827,7 +827,7 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 				// The fetched review was not acknowledged. A successful write
 				// can already have made every thread resolved, so the idle
 				// recheck cannot drive the lifecycle retry on its own.
-				o.cacheSetBool(o.Cache.ReviewRefreshFailed, &o.Cache.reviewFailedOrder, key, true)
+				o.cacheMarkReviewRefreshFailed(key)
 			}
 		case dispatchApplied:
 			// If this observation came from terminal reconciliation, a
@@ -2129,7 +2129,7 @@ func (o *Observer) refreshReviews(ctx context.Context, subjects map[string]*subj
 			if cooldown, ok := rateLimitCooldown(now, review.Error); ok {
 				o.setRateLimitCooldown(now, p.s.repo.Provider, cooldown)
 			}
-			o.cacheSetBool(o.Cache.ReviewRefreshFailed, &o.Cache.reviewFailedOrder, p.pkey, true)
+			o.cacheMarkReviewRefreshFailed(p.pkey)
 			if p.hasObs {
 				obs := p.obs
 				obs.Review.Decision = string(p.s.known.Review)
@@ -2900,7 +2900,7 @@ func scrubLine(s string) string {
 	return strings.TrimSpace(s)
 }
 
-// cacheSetString / cacheSetTime / cacheSetBool are thin wrappers around the
+// cacheSetString / cacheSetTime / cacheMarkReviewRefreshFailed are thin wrappers around the
 // generic observe.CacheSet helper, kept on Observer so callers don't need to
 // thread o.Cache.max through every invocation. The single shared
 // implementation lives in the observe package.
@@ -2912,8 +2912,8 @@ func (o *Observer) cacheSetTime(m map[string]time.Time, order *[]string, key str
 	observe.CacheSet(m, order, o.Cache.max, key, value)
 }
 
-func (o *Observer) cacheSetBool(m map[string]bool, order *[]string, key string, value bool) {
-	observe.CacheSet(m, order, o.Cache.max, key, value)
+func (o *Observer) cacheMarkReviewRefreshFailed(key string) {
+	observe.CacheSet(o.Cache.ReviewRefreshFailed, &o.Cache.reviewFailedOrder, o.Cache.max, key, true)
 }
 
 func cacheDelete[V any](m map[string]V, order *[]string, key string) {
