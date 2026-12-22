@@ -21,6 +21,10 @@ const directHandlePrefix = "ptyhost-v1:"
 // scheme so a hybrid runtime routes it to the direct backend.
 func DirectHandleID(id string) string { return directHandlePrefix + id }
 
+// IsDirectHandle reports whether a persisted runtime handle routes to the
+// direct PTY host rather than to tmux.
+func IsDirectHandle(handleID string) bool { return strings.HasPrefix(handleID, directHandlePrefix) }
+
 // routedBackend captures the capabilities the daemon conditionally consumes.
 // Both tmux and the detached PTY host provide them; keeping them on the router
 // avoids silently disabling styled-output safety checks or process supervision.
@@ -207,7 +211,7 @@ func (r *hybridRuntime) ProcessRootPIDs(ctx context.Context, handle ports.Runtim
 }
 
 func (r *hybridRuntime) route(handle ports.RuntimeHandle) (routedBackend, ports.RuntimeHandle) {
-	if strings.HasPrefix(handle.ID, directHandlePrefix) {
+	if IsDirectHandle(handle.ID) {
 		handle.ID = strings.TrimPrefix(handle.ID, directHandlePrefix)
 		return r.direct, handle
 	}

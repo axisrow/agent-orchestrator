@@ -1,0 +1,346 @@
+package stateaudit
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/runtime/conpty"
+)
+
+// fakeHost is a loopback pty-host that answers the two read-only requests and
+// records every frame it is sent.
+type fakeHost struct {
+	addr     string
+	alive    bool
+	protocol int
+	screen   string
+	// silent leaves the screen request unanswered, like a hung host.
+	silent bool
+
+	mu      sync.Mutex
+	frames  []byte   // request types, in arrival order
+	payload []string // the JSON body of each screen request
+}
+
+func startFakeHost(t *testing.T, alive bool, protocol int, screen string) *fakeHost {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &fakeHost{addr: listener.Addr().String(), alive: alive, protocol: protocol, screen: screen}
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go h.serve(conn)
+		}
+	}()
+	t.Cleanup(func() { _ = listener.Close() })
+	return h
+}
+
+func (h *fakeHost) serve(conn net.Conn) {
+	defer func() { _ = conn.Close() }()
+	parser := conpty.NewMessageParser(func(kind byte, payload []byte) {
+		h.mu.Lock()
+		h.frames = append(h.frames, kind)
+		h.mu.Unlock()
+		switch kind {
+		case conpty.MsgStatusReq:
+			status := fmt.Sprintf(`{"alive":%t,"pid":1,"protocolVersion":%d}`, h.alive, h.protocol)
+			frame, _ := conpty.EncodeMessage(conpty.MsgStatusRes, []byte(status))
+			_, _ = conn.Write(frame)
+		case conpty.MsgGetStyledOutputReq:
+			h.mu.Lock()
+			h.payload = append(h.payload, string(payload))
+			h.mu.Unlock()
+			if h.silent {
+				return
+			}
+			frame, _ := conpty.EncodeMessage(conpty.MsgGetStyledOutputRes, []byte(h.screen))
+			_, _ = conn.Write(frame)
+		}
+	})
+	buf := make([]byte, 4096)
+	for {
+		n, err := conn.Read(buf)
+		if n > 0 {
+			parser.Feed(buf[:n])
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (h *fakeHost) requests() []byte {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.frames)
+}
+
+func (h *fakeHost) screenRequests() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.payload)
+}
+
+func newCollector(t *testing.T) (*Collector, string) {
+	t.Helper()
+	runFile := filepath.Join(t.TempDir(), "running.json")
+	c := &Collector{
+		RunFilePath: runFile,
+		PidAlive:    func(pid int) bool { return pid == os.Getpid() },
+		Tmux: func(context.Context, ...string) ([]byte, error) {
+			t.Fatalf("tmux must not be run for this case")
+			return nil, nil
+		},
+		Now: func() time.Time { return auditNow },
+	}
+	return c, filepath.Join(filepath.Dir(runFile), "windows-pty-hosts.json")
+}
+
+func TestTerminalsReadTheRegistryWithoutPruning(t *testing.T) {
+	c, registry := newCollector(t)
+	host := startFakeHost(t, true, 3, idleViewport(""))
+	raw := fmt.Sprintf(`[{"sessionId":"s-live","ptyHostPid":%d,"pipePath":%q,"registeredAt":"2026-12-22T00:00:00Z"},`+
+		`{"sessionId":"s-dead","ptyHostPid":2147483646,"pipePath":"127.0.0.1:1","registeredAt":"2026-12-22T00:00:00Z"}]`,
+		os.Getpid(), host.addr)
+	if err := os.WriteFile(registry, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	terminals, err := c.Terminals(context.Background(), []Session{worker("s-live", "idle")})
+	if err != nil {
+		t.Fatalf("Terminals: %v", err)
+	}
+	want := []Terminal{
+		{SessionID: "s-live", Kind: KindPTY, Ref: "pty-host pid " + fmt.Sprint(os.Getpid()), Addr: host.addr, Live: true},
+		{SessionID: "s-dead", Kind: KindPTY, Ref: "pty-host pid 2147483646", Addr: "127.0.0.1:1", Live: false},
+	}
+	if !slices.Equal(terminals, want) {
+		t.Fatalf("terminals = %+v, want %+v", terminals, want)
+	}
+	// Scan would have rewritten the file without the dead entry. The audit
+	// leaves it exactly as the daemon wrote it.
+	if after, err := os.ReadFile(registry); err != nil || string(after) != raw {
+		t.Fatalf("registry changed under the audit: %q %v", after, err)
+	}
+	if len(host.requests()) != 0 {
+		t.Fatalf("enumerating terminals must not talk to a host, got requests %v", host.requests())
+	}
+}
+
+func TestTerminalsReportAnUnreadableRegistry(t *testing.T) {
+	c, registry := newCollector(t)
+	if err := os.WriteFile(registry, []byte(`[{"sessionId":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	terminals, err := c.Terminals(context.Background(), nil)
+	if !errors.Is(err, ErrRegistryUnreadable) || len(terminals) != 0 {
+		t.Fatalf("Terminals = %+v, %v, want no terminals and ErrRegistryUnreadable", terminals, err)
+	}
+}
+
+// tmuxScript answers each tmux command from a queue and records every call.
+type tmuxScript struct {
+	replies []string // "output" or "output|error"
+	calls   [][]string
+}
+
+func (s *tmuxScript) run(ctx context.Context, args ...string) ([]byte, error) {
+	s.calls = append(s.calls, args)
+	if len(s.replies) == 0 {
+		return nil, errors.New("unexpected tmux call: " + strings.Join(args, " "))
+	}
+	reply := s.replies[0]
+	s.replies = s.replies[1:]
+	output, failure, _ := strings.Cut(reply, "|")
+	if failure != "" {
+		return []byte(output), errors.New(failure)
+	}
+	return []byte(output), nil
+}
+
+func TestTerminalsLookUpTmuxSessionsByExactNameOnly(t *testing.T) {
+	legacy := withHandle(worker("demo-9", "idle"), "demo-9")
+	tests := []struct {
+		name      string
+		replies   []string
+		wantCalls int
+		wantRef   string
+		wantErr   error
+	}{
+		{
+			name: "found on the private socket", replies: []string{""},
+			wantCalls: 1, wantRef: "tmux ao session demo-9",
+		},
+		{
+			name:      "found on the legacy default socket",
+			replies:   []string{"no server running on /tmp/tmux-501/ao|exit status 1", ""},
+			wantCalls: 2, wantRef: "tmux default session demo-9",
+		},
+		{
+			name:      "no such session on either socket",
+			replies:   []string{"no server running on /tmp/tmux-501/ao|exit status 1", "can't find session: demo-9|exit status 1"},
+			wantCalls: 2,
+		},
+		{
+			name:    "a server that cannot be asked is not an absent session",
+			replies: []string{"protocol version mismatch (client 8, server 6)|exit status 1"},
+			wantErr: ErrTmuxUnavailable, wantCalls: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, _ := newCollector(t)
+			script := &tmuxScript{replies: tt.replies}
+			c.TmuxSocket, c.Tmux = "ao", script.run
+
+			terminals, err := c.Terminals(context.Background(), []Session{worker("direct-1", "idle"), legacy})
+			// A direct session never reaches tmux, nothing is enumerated, and
+			// each socket is asked about the exact session name only.
+			if len(script.calls) != tt.wantCalls {
+				t.Fatalf("tmux calls = %q, want %d", script.calls, tt.wantCalls)
+			}
+			for _, call := range script.calls {
+				if len(call) != 5 || call[0] != "-L" || !slices.Contains([]string{"ao", "default"}, call[1]) || !slices.Equal(call[2:], []string{"has-session", "-t", "=demo-9"}) {
+					t.Fatalf("tmux was asked something other than the exact session: %q", call)
+				}
+			}
+			switch {
+			case tt.wantErr != nil:
+				if !errors.Is(err, tt.wantErr) || len(terminals) != 0 {
+					t.Fatalf("Terminals = %+v, %v, want %v", terminals, err, tt.wantErr)
+				}
+			case tt.wantRef != "":
+				var found []Terminal
+				for _, terminal := range terminals {
+					if terminal.Kind == KindTMux {
+						found = append(found, terminal)
+					}
+				}
+				if err != nil || len(found) != 1 || found[0].SessionID != "demo-9" || found[0].Ref != tt.wantRef || !found[0].Live {
+					t.Fatalf("tmux terminal = %+v, %v, want %q", found, err, tt.wantRef)
+				}
+			default:
+				if err != nil || len(terminals) != 0 {
+					t.Fatalf("an absent tmux session is no terminal and no error: %+v, %v", terminals, err)
+				}
+			}
+		})
+	}
+}
+
+func TestReadPtyHost(t *testing.T) {
+	t.Run("renders the screen through status-style requests only", func(t *testing.T) {
+		host := startFakeHost(t, true, 3, idleViewport(""))
+		c, _ := newCollector(t)
+		screen, err := c.Read(context.Background(), Terminal{Kind: KindPTY, Addr: host.addr})
+		if err != nil {
+			t.Fatalf("Read: %v", err)
+		}
+		if screen.Text != idleViewport("") || !screen.ChildAlive || screen.Source != sourcePTY || !screen.ReadAt.Equal(auditNow) {
+			t.Fatalf("screen = %+v", screen)
+		}
+		if want := []byte{conpty.MsgStatusReq, conpty.MsgGetStyledOutputReq}; !slices.Equal(host.requests(), want) {
+			t.Fatalf("requests = %v, want only %v: no input, resize or kill", host.requests(), want)
+		}
+		if want := []string{`{"lines":40}`}; !slices.Equal(host.screenRequests(), want) {
+			t.Fatalf("screen requests = %q, want %q", host.screenRequests(), want)
+		}
+	})
+	t.Run("reports the hosted command exited", func(t *testing.T) {
+		host := startFakeHost(t, false, 3, "")
+		c, _ := newCollector(t)
+		screen, err := c.Read(context.Background(), Terminal{Kind: KindPTY, Addr: host.addr})
+		if err != nil || screen.ChildAlive {
+			t.Fatalf("screen = %+v, %v, want ChildAlive false", screen, err)
+		}
+	})
+	tests := []struct {
+		name    string
+		host    func(t *testing.T) *fakeHost
+		wantWhy string
+	}{
+		{name: "nothing listens at the address", wantWhy: "host_unreachable", host: func(t *testing.T) *fakeHost {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			addr := listener.Addr().String()
+			if err := listener.Close(); err != nil {
+				t.Fatal(err)
+			}
+			return &fakeHost{addr: addr}
+		}},
+		{name: "host too old to render a screen", wantWhy: "styled_output_unsupported", host: func(t *testing.T) *fakeHost {
+			return startFakeHost(t, true, 1, "")
+		}},
+		{name: "host never answers the screen request", wantWhy: "screen_read_timeout", host: func(t *testing.T) *fakeHost {
+			return startFakeHost(t, true, 3, "")
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			host := tt.host(t)
+			if tt.wantWhy == "screen_read_timeout" {
+				host.silent = true
+			}
+			c, _ := newCollector(t)
+			_, err := c.Read(context.Background(), Terminal{Kind: KindPTY, Addr: host.addr})
+			var readErr *ReadError
+			if !errors.As(err, &readErr) || readErr.Reason != tt.wantWhy {
+				t.Fatalf("Read error = %v, want %s", err, tt.wantWhy)
+			}
+			if tt.wantWhy == "styled_output_unsupported" && len(host.requests()) != 1 {
+				t.Fatalf("a host that cannot render must not be asked for a screen: %v", host.requests())
+			}
+		})
+	}
+	t.Run("unknown kind", func(t *testing.T) {
+		c, _ := newCollector(t)
+		_, err := c.Read(context.Background(), Terminal{Kind: "serial"})
+		var readErr *ReadError
+		if !errors.As(err, &readErr) || readErr.Reason != "screen_read_failed" {
+			t.Fatalf("Read error = %v", err)
+		}
+	})
+}
+
+func TestReadTmuxPane(t *testing.T) {
+	t.Run("captures the pane on its socket", func(t *testing.T) {
+		script := &tmuxScript{replies: []string{idleViewport("")}}
+		c, _ := newCollector(t)
+		c.Tmux = script.run
+		screen, err := c.Read(context.Background(), Terminal{Kind: KindTMux, Socket: "ao", Name: "demo-9"})
+		if err != nil || screen.Text != idleViewport("") || !screen.ChildAlive || screen.Source != sourceTMux {
+			t.Fatalf("screen = %+v, %v", screen, err)
+		}
+		if want := []string{"-L", "ao", "capture-pane", "-e", "-t", "demo-9", "-p", "-S", "-40"}; !slices.Equal(script.calls[0], want) {
+			t.Fatalf("tmux args = %q, want %q: print to stdout, no buffer, no input", script.calls[0], want)
+		}
+	})
+	t.Run("reports a failed capture", func(t *testing.T) {
+		script := &tmuxScript{replies: []string{"can't find session: demo-9|exit status 1"}}
+		c, _ := newCollector(t)
+		c.Tmux = script.run
+		_, err := c.Read(context.Background(), Terminal{Kind: KindTMux, Name: "demo-9"})
+		var readErr *ReadError
+		if !errors.As(err, &readErr) || readErr.Reason != "tmux_unreadable" {
+			t.Fatalf("Read error = %v", err)
+		}
+	})
+}
