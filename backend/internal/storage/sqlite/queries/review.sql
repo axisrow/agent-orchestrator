@@ -118,6 +118,16 @@ WHERE status = 'complete' AND verdict != ''
   AND publish_state IN ('uncertain', 'publishing')
 ORDER BY created_at ASC, id ASC;
 
+-- name: ListReviewRunsForDelivery :many
+-- Candidate set for the undelivered-verdict retry pass (fork issue #539):
+-- completed runs with a saved verdict that no worker nudge has reached yet.
+-- Staleness and the session's auto-inject policy are re-checked at delivery
+-- time, so the pass stays a work list, not a delivery decision.
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, publish_attempts, findings, publish_state, publish_error
+FROM review_run
+WHERE status = 'complete' AND verdict != '' AND delivered_at IS NULL AND auto_inject_review = 1
+ORDER BY created_at ASC, id ASC;
+
 -- name: SupersedeStaleRunningReviewRuns :execrows
 UPDATE review_run SET status = 'failed', body = ? WHERE session_id = ? AND pr_url = ? AND target_sha != ? AND status = 'running' AND verdict = '';
 
