@@ -39,7 +39,7 @@ section[data-project-id="super-app"] > .pl-0\.5:not(:has([data-session-row])) { 
 	border: 1px solid #57412f;
 }
 .question b { display:block; font-size:19px; line-height:1.4; margin:9px 0 12px; font-weight:550 }
-.speaker, .choices, .question form, .review-head, .review-head span, .file div, .response {
+.speaker, .choices, .question form, .review-head, .review-head span, .review-meta {
 	display:flex; align-items:center; gap:9px;
 }
 .speaker { color:#ffb26d; font-weight:600; font-size:15px }
@@ -60,15 +60,14 @@ section[data-project-id="super-app"] > .pl-0\.5:not(:has([data-session-row])) { 
 .review-head span svg { color:inherit }
 .review-head .ok { color:#70e1ae; background:#193d34 }
 .review-head .warn { color:#ffbf81; background:#483023 }
-.review-body { display:grid; grid-template-columns: 1fr 1.15fr; align-items:stretch; gap:24px; margin-top:13px }
-.file { border:1px solid #343e4a; border-radius:9px; background:#10141a; overflow:hidden }
-.file div { padding:7px 14px; border-bottom:1px solid #333a44; color:#c8d3e2; font:13px var(--font-mono) }
-.file em { margin-left:auto; font-size:12px }
-.file pre { font:15px/1.5 var(--font-mono); padding:7px 0; color:#b9c9e2; text-indent:0 }
-.file pre span { display:inline-block; width:100% }
-.removed { color:#ffb4ae; background:#41282f }
-.added { color:#85e7b6; background:#16352b }
-.discussion .speaker { color:#adcaff }
-.discussion p { font-size:16px; line-height:1.42; color:#eff3ff; margin:6px 0 10px; max-width:56ch }
-.response { border-top:1px solid #38404c; padding-top:9px; color:#b6d6ff; font-size:14px }
-[data-verdict="Approved"] .response { color:#79e3b2 }
+.review-panel p { margin: 8px 0 12px; color: #edf2fb; font-size: 17px; line-height: 1.4 }
+.review-meta { border-top: 1px solid #354050; padding-top: 9px; gap: 20px; font-size: 14px; color: #b6c4d9 }
+.review-meta b { color: #e7effe; font-weight: 500; margin-left: 6px }
+.review-meta span:last-child { margin-left: auto }
+[data-verdict="AO approved"] .review-meta span:last-child { color:#f6cb86 }
+[role="group"][aria-label="Workers"]::after {
+	content: "Demo branch only · #511"; margin-left: auto; font-size: 12px; color: #99bfff;
+}
+[data-testid="overview-archived-count"]::after {
+	content: " · Auto-archive simulated"; color: #eab879; font: 12px var(--font-sans);
+}

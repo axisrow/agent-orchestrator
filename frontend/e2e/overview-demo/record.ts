@@ -8,40 +8,111 @@ import { plan, plannedCount, prompt, reply, snapshot, timings as at } from "./sc
 
 const fps = 30;
 const seconds = 80;
+const labels = {
+	available: "Available in AO",
+	branch: "Demo branch only",
+	concept: "Not in AO yet",
+};
 const chapters = [
 	[
 		0,
-		"90 agents across nine projects",
-		"Some are working. Others are idle, waiting for input or missing a recent signal.",
+		"branch",
+		"#511",
+		"Worker counters and PR icons",
+		"90 simulated sessions across nine projects. Only 26 agents are working.",
 	],
-	[5, "Start a new project", "The existing sessions stay in place."],
-	[8, "One prompt", "The orchestrator will plan the work."],
-	[12, "Super App takes shape", "Ten tasks, from sign-in to integration tests."],
+	[5, "concept", "#534", "Start a group from Overview", "Today, New task opens a single worker in a selected project."],
+	[
+		12,
+		"concept",
+		"#512",
+		"Turn one prompt into a plan",
+		"The proposed queue needs plan approval. This demo assumes it was granted.",
+	],
 	[
 		17,
-		"Workers start as tasks become ready",
-		"Watch the session count rise to 100. Only some agents are actively working.",
+		"concept",
+		"#512",
+		"Launch workers as tasks become ready",
+		"AO can start individual workers. Group scheduling is simulated.",
 	],
-	[22, "Authentication needs a decision", "The sign-in worker pauses. The rest of the team keeps going."],
-	[26, "Use an email link", "The answer goes back to the worker that asked."],
-	[28, "Payments opens PR #503", "User profiles is already merging. Payments is just starting its checks."],
-	[30, "A test catches a duplicate charge", "Retrying one order would have charged the customer twice."],
-	[33, "The worker fixes the retry logic", "It updates the same pull request and runs the tests again."],
-	[38, "Code review starts", "The tests pass. A reviewer checks the change against a different scenario."],
-	[41, "Changes requested", "Order numbers can repeat across stores."],
-	[45, "The worker revises the code", "A regression test now covers two stores with the same order number."],
-	[48, "A second review", "The reviewer checks the new code and the additional test."],
-	[51, "Approved after revision", "The same pull request is ready to merge."],
-	[54, "Payments is merged", "The worker closes automatically."],
-	[56, "Notifications has a question", "This worker has been waiting while the payment review finished."],
-	[62, "The worker resumes", "The reply sets the default for new accounts."],
+	[
+		22,
+		"concept",
+		"#535",
+		"Answer a worker in Overview",
+		"Chat already supports questions. Here, you can reply without leaving the list.",
+	],
+	[
+		28,
+		"available",
+		"",
+		"Track pull requests and CI",
+		"AO tracks checks on linked PRs. This payment failure is simulated.",
+	],
+	[
+		33,
+		"available",
+		"",
+		"Send failed checks to the worker",
+		"With CI feedback enabled, the worker can fix the issue and push again.",
+	],
+	[
+		38,
+		"concept",
+		"#536",
+		"Review at a glance",
+		"AO already runs reviews. This summary would bring the result into Overview.",
+	],
+	[
+		45,
+		"concept",
+		"#536",
+		"Follow the fix without opening the PR",
+		"See who owns the next step and whether you need to act.",
+	],
+	[
+		51,
+		"concept",
+		"#531",
+		"Unattended merge",
+		"Merge is simulated. AO approval alone cannot authorize it.",
+	],
+	[
+		56,
+		"concept",
+		"#535",
+		"Reply from the same queue",
+		"Notifications paused for your answer while the other workers continued.",
+	],
+	[
+		62,
+		"concept",
+		"#535",
+		"Confirm the worker resumed",
+		"The question clears after delivery. A new turn confirms work has resumed.",
+	],
 	[
 		65,
-		"Two workers are still on the project",
-		"Eight workers have closed. Notifications and Integration tests are still open.",
+		"concept",
+		"#532",
+		"Archive only eligible workers",
+		"The proposed policy requires confirmed idle status and no open PRs.",
 	],
-	[70, "One task left", "Integration tests are the last to finish."],
-	[75, "10 tasks completed. 90 sessions remain.", "Super App is complete. The other nine projects continue."],
+	[
+		70,
+		"concept",
+		"#532",
+		"One task left",
+		"Ending a session after merge is an existing option. Archiving without stopping it is proposed.",
+	],
+	[
+		75,
+		"concept",
+		"#534",
+		"10 tasks completed. 90 sessions remain.",
+		"This group report is a prototype. All results in the demo are simulated.",
+	],
 ] as const;
 
 test("Overview · 100 agents", async ({ page, baseURL }) => {
@@ -84,7 +155,12 @@ test("Overview · 100 agents", async ({ page, baseURL }) => {
 			display:flex; align-items:center; gap:26px; padding:0 32px; border-top:1px solid #2e405b }
 		#demo strong { font:700 14px system-ui; letter-spacing:2px; color:#9dcaff;
 			border:1px solid #456a94; padding:6px 12px; border-radius:8px }
-		#demo b { display:block; font-size:24px; line-height:1.35; letter-spacing:-.4px }
+		#demo div { min-width:0 }
+		#demo b { display:flex; align-items:center; gap:14px; font-size:22px; line-height:1.5; letter-spacing:-.35px }
+		#demo em { font:600 14px/1.5 system-ui; letter-spacing:.1px; padding:2px 9px;
+			color:#ffcf8b; background:#47321f; border-radius:6px; white-space:nowrap }
+		#demo em[data-kind="available"] { color:#82edbe; background:#163d34 }
+		#demo em[data-kind="branch"] { color:#bcd8ff; background:#203e61 }
 		#demo small { font-size:15px; line-height:1.6; color:#c6d3e6 }
 		#demo output { margin-left:auto; text-align:right; color:#b5c8e3; font-size:14px; font-variant-numeric:tabular-nums }
 		#demo output span { display:block; font-size:22px; font-weight:600; color:white }
@@ -98,7 +174,7 @@ test("Overview · 100 agents", async ({ page, baseURL }) => {
 		document.body.insertAdjacentHTML(
 			"beforeend",
 			`
-			<footer id="demo"><strong>DEMO</strong><div><b></b><small></small></div>
+			<footer id="demo"><strong>DEMO</strong><div><b><em></em><span></span></b><small></small></div>
 				<output><span></span>sessions</output><section>${"<i></i>".repeat(100)}</section></footer>
 			<svg id="pointer" viewBox="0 0 20 26"><path d="M1 1L18 15H11L15 23L11 25L7 16L1 21Z"
 				fill="white" stroke="#131a26" stroke-width="1.5" stroke-linejoin="round"/></svg>`,
@@ -179,35 +255,40 @@ test("Overview · 100 agents", async ({ page, baseURL }) => {
 		if (time === 62) await expect(notifications).toContainText("Working");
 		if (time >= 28 && time < 56) {
 			await expect(payment.getByRole("link")).toHaveAttribute("href", "https://example.invalid/super-app/pull/503");
-			const icon =
-				time < 30
-					? "clock-3"
-					: time < 35
-						? "circle-x"
-						: time < 38
-							? "clock-3"
-							: time < 41
-								? "eye"
-								: time < 48
-									? "pencil-line"
-									: time < 51
-										? "eye"
-										: time < 54
-											? "circle-check"
-											: "git-merge";
-			await expect(payment.locator(".lucide-" + icon)).toBeVisible();
+			const icon = [
+				[at.failed, "clock-3"],
+				[at.recheck, "circle-x"],
+				[at.review, "clock-3"],
+				[at.changes, "eye"],
+				[at.secondReview, "pencil-line"],
+				[at.approved, "eye"],
+				[at.github, "clock-3"],
+				[at.merged, "circle-check"],
+			] as const;
+			const expectedIcon = icon.find(([until]) => time < until)?.[1] ?? "git-merge";
+			await expect(payment.locator(".lucide-" + expectedIcon)).toBeVisible();
 		}
 		if (time >= at.review && time < at.merged) {
 			await expect(review).toBeInViewport({ ratio: 1 });
 			const verdict =
-				time < 41 ? "In review" : time < 48 ? "Changes requested" : time < 51 ? "Reviewing revision" : "Approved";
+				time < at.changes
+					? "In review"
+					: time < at.revision
+						? "Changes requested"
+						: time < at.secondReview
+							? "Fix in progress"
+							: time < at.approved
+								? "Reviewing revision"
+								: "AO approved";
 			await expect(review).toHaveAttribute("data-verdict", verdict);
-			await expect(review.locator(".added")).toContainText(time < 45 ? "retryKey: order.id" : "store.id");
+			await expect(review.locator("pre,code")).toHaveCount(0);
+			if (time === at.approved) await expect(review).toContainText("GitHub approval pending");
+			if (time === at.github) await expect(review).toContainText("GitHub approval received");
 		}
 		if (archived.length)
 			await expect(page.getByTestId("overview-archived-count")).toHaveText(`Archived (${archived.length})`);
-		if (time === 41) await expect(review).toContainText("Include the store ID");
-		if (time === 48) await expect(review).toContainText("All 25 tests pass");
+		if (time === 41) await expect(review).toContainText("block each other");
+		if (time === 48) await expect(review).toContainText("All 25 tests passed");
 		if (time === 70) await expect(page.locator(".run-card")).toContainText("checkout");
 		if (time === at.complete) {
 			expect(finishOrder).toEqual([
@@ -223,7 +304,7 @@ test("Overview · 100 agents", async ({ page, baseURL }) => {
 				"super-510",
 			]);
 			expect(visible.map((s) => s.id)).toEqual(originalIds);
-			await expect(page.getByText("Super App complete", { exact: true })).toBeVisible();
+			await expect(page.getByText("Super App · 10 tasks complete", { exact: true })).toBeVisible();
 			await expect(page.getByText("10 PRs merged", { exact: true })).toBeVisible();
 			await expect(page.getByText("10 workers archived", { exact: true })).toBeVisible();
 		}
@@ -263,11 +344,20 @@ test("Overview · 100 agents", async ({ page, baseURL }) => {
 			const time = frame / fps;
 			const chapter = chapters.find(([start]) => time === start);
 			if (chapter) {
-				console.log(chapter[1]);
-				await page.evaluate(([, title, subtitle]) => {
-					document.querySelector("#demo b")!.textContent = title;
-					document.querySelector("#demo small")!.textContent = subtitle;
-				}, chapter);
+				const [, kind, issue, title, subtitle] = chapter;
+				const label = [labels[kind], issue].filter(Boolean).join(" · ");
+				console.log(label, title);
+				await page.evaluate(
+					({ kind, label, title, subtitle }) => {
+						const badge = document.querySelector<HTMLElement>("#demo em")!;
+						badge.textContent = label;
+						badge.dataset.kind = kind;
+						document.querySelector("#demo b span")!.textContent = title;
+						document.querySelector("#demo small")!.textContent = subtitle;
+					},
+					{ kind, label, title, subtitle },
+				);
+				await expect(page.locator("#demo em")).toHaveText(label);
 			}
 			if (time >= 0.5 && time <= 4.5) {
 				const scroll = 370 * Math.sin((Math.PI * (time - 0.5)) / 4) ** 2;
@@ -308,6 +398,13 @@ test("Overview · 100 agents", async ({ page, baseURL }) => {
 			// Seek the spinners per frame so recording speed doesn't change playback.
 			await page.evaluate(
 				({ x, y, time }) => {
+					const badge = document.querySelector<HTMLElement>("#demo em")!;
+					if (
+						!badge.innerText ||
+						badge.parentElement!.scrollWidth > badge.parentElement!.clientWidth ||
+						badge.parentElement!.parentElement!.offsetHeight > 90
+					)
+						throw new Error("Missing or clipped feature label");
 					if (!document.querySelector("main.sidebar-hidden")) throw new Error("Sidebar reopened");
 					for (const animation of document.getAnimations()) {
 						if (animation instanceof CSSAnimation && animation.animationName === "spin") {
@@ -325,7 +422,7 @@ test("Overview · 100 agents", async ({ page, baseURL }) => {
 			await page.screenshot({ path: join(frames, `${frame}.jpg`), quality: 96, type: "jpeg" });
 		}
 		expect(errors).toEqual([]);
-		const output = resolve("test-results/overview-super-app-review.mp4");
+		const output = resolve("test-results/overview-availability.mp4");
 		execFileSync("ffmpeg", [
 			"-v",
 			"error",
@@ -338,6 +435,8 @@ test("Overview · 100 agents", async ({ page, baseURL }) => {
 			"scale=in_range=full:out_range=tv",
 			"-c:v",
 			"libx264",
+			"-threads",
+			"4",
 			"-crf",
 			"16",
 			"-pix_fmt",

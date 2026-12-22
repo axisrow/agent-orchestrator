@@ -15,8 +15,6 @@ import {
 	MessageCircleQuestion,
 	GitPullRequest,
 	Send,
-	Bot,
-	FileCode2,
 	PencilLine,
 } from "lucide-react";
 import { Button } from "../../src/renderer/components/ui/button";
@@ -112,62 +110,57 @@ function Question({ login }: { login: boolean }) {
 	);
 }
 
-function CodeReview({ time }: { time: number }) {
-	const requested = time >= at.changes;
-	const fixed = time >= at.revision;
-	const recheck = time >= at.secondReview;
-	const approved = time >= at.approved;
-	const verdict = approved
-		? "Approved"
-		: recheck
-			? "Reviewing revision"
-			: requested
-				? "Changes requested"
-				: "In review";
-	const Icon = approved ? CircleCheck : requested && !recheck ? PencilLine : Eye;
+function ReviewSummary({ time }: { time: number }) {
+	const [verdict, risk, owner, Icon] =
+		time < at.changes
+			? ["In review", "Checking whether retries can affect other stores.", "AO reviewer", Eye]
+			: time < at.revision
+				? [
+						"Changes requested",
+						"Two stores with the same order number could block each other’s payments.",
+						"Payments worker",
+						PencilLine,
+					]
+				: time < at.secondReview
+					? [
+							"Fix in progress",
+							"The worker is separating payments by store and adding a regression test.",
+							"Payments worker",
+							Wrench,
+						]
+					: time < at.approved
+						? [
+								"Reviewing revision",
+								"All 25 tests passed. The reviewer is checking the new version.",
+								"AO reviewer",
+								Eye,
+							]
+						: [
+								"AO approved",
+								"Both stores can now accept payment for the same order number.",
+								"Check merge permissions",
+								CircleCheck,
+							];
 	return (
 		<div className="review-panel" data-verdict={verdict}>
 			<div className="review-head">
-				<GitPullRequest size={20} /> Code review <em>Payments · PR #503</em>
-				<span className={approved ? "ok" : requested && !recheck ? "warn" : ""}>
+				<GitPullRequest size={20} /> Payments <em>PR #503</em>
+				<span className={time >= at.approved ? "ok" : time >= at.changes && time < at.secondReview ? "warn" : ""}>
 					<Icon size={16} /> {verdict}
 				</span>
 			</div>
-			<div className="review-body">
-				<div className="file">
-					<div>
-						<FileCode2 size={15} /> src/payments/charge.ts <em>Line 42</em>
-					</div>
-					<pre>
-						{"  await charge({"}
-						{"\n"}
-						<span className="removed">- retryKey: {fixed ? "order.id" : "randomUUID()"},</span>
-						{"\n"}
-						<span className="added">+ retryKey: {fixed ? "`${store.id}:${order.id}`" : "order.id"},</span>
-						{"\n"}
-						{"  });"}
-					</pre>
-				</div>
-				<div className="discussion">
-					<div className="speaker">
-						<Bot size={18} /> AO reviewer
-					</div>
-					<p>
-						{requested
-							? "Two stores can both have order #42. Include the store ID so one payment cannot block the other."
-							: "Retries now reuse the order ID. Checking what happens when two stores share an order number…"}
-					</p>
-					{fixed && (
-						<div className="response">
-							{approved ? <CircleCheck size={17} /> : <Wrench size={17} />}
-							{approved
-								? "Approved. Both stores can charge order #42 safely."
-								: recheck
-									? "Worker: Added the store ID. All 25 tests pass."
-									: "Worker: Updating the key and adding a two-store test."}
-						</div>
-					)}
-				</div>
+			<p>{risk}</p>
+			<div className="review-meta">
+				<span>
+					Next step <b>{owner}</b>
+				</span>
+				<span>
+					{time < at.approved
+						? "No action needed from you"
+						: time < at.github
+							? "GitHub approval pending"
+							: "GitHub approval received"}
+				</span>
 			</div>
 		</div>
 	);
@@ -181,8 +174,8 @@ function Run({ time, workers }: { time: number; workers: WorkspaceSession[] }) {
 			<div className="run-card complete">
 				<CircleCheck size={32} />
 				<div>
-					<b>Super App complete</b>
-					<small>All ten tasks passed their checks and reviews.</small>
+					<b>Super App · 10 tasks complete</b>
+					<small>All ten tasks met their demo acceptance criteria.</small>
 				</div>
 				<strong>{merged} PRs merged</strong>
 				<strong>{archived} workers archived</strong>
@@ -228,7 +221,7 @@ function Run({ time, workers }: { time: number; workers: WorkspaceSession[] }) {
 				: time < at.fixing
 					? [CircleX, "CI failed", "Retry test failed. One order produced two charges.", "failure"]
 					: time < at.recheck
-						? [Wrench, "Fixing duplicate charges", "The worker now uses the order ID as the retry key.", ""]
+						? [Wrench, "Fixing duplicate charges", "The worker is preventing duplicate charges on retries.", ""]
 						: time < at.passed
 							? [ListTree, "Running tests again", "Replaying the same payment request twice.", ""]
 							: [CircleCheck, "Checks passed", "Two requests, one charge. All 24 tests passed.", "complete"];
@@ -241,18 +234,18 @@ function Run({ time, workers }: { time: number; workers: WorkspaceSession[] }) {
 					</b>
 					<small>{detail}</small>
 				</div>
-				<strong>{archived} / 10 archived</strong>
+				<strong>Progress card · Prototype</strong>
 			</div>
 		);
 	}
-	if (time < at.merged) return <CodeReview time={time} />;
+	if (time < at.merged) return <ReviewSummary time={time} />;
 	if (time < at.showQuestion)
 		return (
 			<div className="run-card merged">
 				<GitMerge />
 				<div>
 					<b>Payments #503 merged</b>
-					<small>All 25 checks passed. The review thread is resolved.</small>
+					<small>GitHub approval and merge permission are simulated.</small>
 				</div>
 				<strong>{merged} PRs merged</strong>
 			</div>

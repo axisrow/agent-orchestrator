@@ -5,7 +5,7 @@ const baseURL = `http://127.0.0.1:${port}`;
 
 export default defineConfig({
 	testMatch: "record.ts",
-	timeout: 300_000,
+	timeout: 900_000,
 	outputDir: "../../test-results/overview-frames",
 	use: {
 		baseURL,

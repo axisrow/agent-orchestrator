@@ -37,7 +37,7 @@ const schedule = [
 	// start, PR, review, approval, merge, archive
 	[17, 33, 41, 49, 51, 52.5], // Authentication
 	[17.5, 22, 25, 27, 28, 29.5], // User profiles
-	[18, 28, 38, 51, 54, 56], // Payments
+	[18, 28, 38, 53, 54, 56], // Payments
 	[18.5, 27, 33, 36, 38, 39], // Messaging
 	[19.5, 25, 31, 35, 36, 37.5], // Maps
 	[20, 36, 40, 45, 47, 48.5], // Marketplace
@@ -60,6 +60,7 @@ export const timings = {
 	revision: 45,
 	secondReview: 48,
 	approved: 51,
+	github: 53,
 	merged: 54,
 	notifications: 46,
 	showQuestion: 56,
@@ -196,7 +197,8 @@ export function snapshot(time: number, answers: Answers = {}) {
 			const revising = payment && time >= timings.revision && time < timings.secondReview;
 			const changes = payment && time >= timings.changes && time < timings.secondReview;
 			const approved = hasPR && time >= approvedAt;
-			const reviewing = hasPR && !changes && !approved && time >= reviewAt;
+			// AO's internal verdict does not grant GitHub approval.
+			const reviewing = hasPR && !changes && time >= reviewAt && time < (payment ? timings.approved : approvedAt);
 			const silent = i === 6 && time >= 26 && time < 32;
 			const active = !hasPR || revising || (failed && time >= timings.fixing);
 			const state = archived ? "exited" : waiting ? "waiting_input" : silent ? "unknown" : active ? "active" : "idle";
