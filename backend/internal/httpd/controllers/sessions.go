@@ -82,6 +82,14 @@ const (
 	// already be gone (agent hook runners kill `ao hooks` on their own
 	// timeouts), and it must win against transient store contention.
 	activityHookBudget = 2 * time.Minute
+
+	// usageHookWaitBudget bounds how long the activity hook POST waits for the
+	// usage collector before answering. The collector does its session reads,
+	// binding lookups and transcript discovery inline, so a wedged store would
+	// otherwise hold every session's hook POST for the length of the stall
+	// while /healthz keeps answering. Past the wait the observation finishes
+	// detached from the request; the fast path keeps the unknown-session 404.
+	usageHookWaitBudget = 250 * time.Millisecond
 )
 
 // blockedAttachmentMimes contains MIME types that are explicitly rejected for
@@ -2639,17 +2647,45 @@ func (c *SessionsController) activity(w http.ResponseWriter, r *http.Request) {
 			usageSignal.SubagentID = capActivityMeta(domain.SanitizeControlChars(strings.TrimSpace(in.Usage.SubagentID)))
 			usageSignal.SubagentTranscriptPath = capUsagePath(domain.SanitizeControlChars(strings.TrimSpace(in.Usage.SubagentTranscriptPath)))
 		}
-		if err := c.Usage.RecordHook(hookCtx, sessionID(r), usageSignal); err != nil {
+		sid := sessionID(r)
+		// The observation must outlive this request: the hook client can hang
+		// up and the wait below can give up while the collector is still mid
+		// store operation. WithoutCancel detaches it from both, activityHookBudget
+		// bounds it the same way the detached activity projection is bounded.
+		usageCtx, usageCancel := context.WithTimeout(context.WithoutCancel(r.Context()), activityHookBudget)
+		usageErr := make(chan error, 1)
+		go func() {
+			defer usageCancel()
+			usageErr <- c.Usage.RecordHook(usageCtx, sid, usageSignal)
+		}()
+		select {
+		case err := <-usageErr:
 			if errors.Is(err, usagesvc.ErrUsageSessionNotFound) {
 				envelope.WriteAPIError(w, r, http.StatusNotFound, "not_found", "SESSION_NOT_FOUND", "Unknown session", nil)
 				return
 			}
-			slog.Default().Warn(
-				"usage hook processing failed",
-				"session", sessionID(r),
-				"event", sig.Event,
-				"err", err,
-			)
+			if err != nil {
+				slog.Default().Warn(
+					"usage hook processing failed",
+					"session", sid,
+					"event", sig.Event,
+					"err", err,
+				)
+			}
+		case <-time.After(usageHookWaitBudget):
+			// The store is wedged; answer the hook now. The observation still
+			// lands; only its failure is logged here — usage is warn-only and
+			// hooks never branch on this response.
+			go func() {
+				if err := <-usageErr; err != nil && !errors.Is(err, usagesvc.ErrUsageSessionNotFound) {
+					slog.Default().Warn(
+						"usage hook processing failed",
+						"session", sid,
+						"event", sig.Event,
+						"err", err,
+					)
+				}
+			}()
 		}
 	}
 	if activityErr != nil {
