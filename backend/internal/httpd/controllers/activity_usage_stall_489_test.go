@@ -89,7 +89,7 @@ func TestActivityUsageStallAnswersHooksWithinBudget(t *testing.T) {
 
 	healthzMax := make(chan time.Duration, 1)
 	go func() {
-		var max time.Duration
+		var maxSeen time.Duration
 		for i := 0; i < 60; i++ {
 			start := time.Now()
 			resp, err := http.Get(srv.URL + "/healthz")
@@ -97,12 +97,12 @@ func TestActivityUsageStallAnswersHooksWithinBudget(t *testing.T) {
 				_, _ = io.Copy(io.Discard, resp.Body)
 				resp.Body.Close()
 			}
-			if d := time.Since(start); d > max {
-				max = d
+			if d := time.Since(start); d > maxSeen {
+				maxSeen = d
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
-		healthzMax <- max
+		healthzMax <- maxSeen
 	}()
 
 	latencies := make(chan time.Duration, hooks+1)
@@ -165,8 +165,8 @@ func TestActivityUsageStallAnswersHooksWithinBudget(t *testing.T) {
 			t.Fatalf("hook POST answered in %v; a wedged usage collector still holds the activity POST past the issue's p99 budget", d)
 		}
 	}
-	if max := <-healthzMax; max > 500*time.Millisecond {
-		t.Fatalf("/healthz max latency %v under the same load; the daemon boundary is broadly stalled, test setup broken", max)
+	if maxSeen := <-healthzMax; maxSeen > 500*time.Millisecond {
+		t.Fatalf("/healthz max latency %v under the same load; the daemon boundary is broadly stalled, test setup broken", maxSeen)
 	}
 
 	deadline := time.Now().Add(15 * time.Second)
