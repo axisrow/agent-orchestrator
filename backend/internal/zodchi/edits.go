@@ -287,10 +287,11 @@ func splitTerminator(s string) []string {
 }
 
 // cutBody mirrors writer_body: consume exactly size bytes as the body, then
-// one LF. The size is a decimal byte count; a cut must not split a UTF-8
-// sequence.
+// one LF. The size is a decimal byte count without a leading zero, as in
+// upstream decimal(); a cut must not split a UTF-8 sequence.
 func cutBody(rest, size string) (body, tail string, ok bool) {
-	if size == "" || strings.IndexFunc(size, func(r rune) bool { return r < '0' || r > '9' }) >= 0 {
+	if size == "" || (len(size) > 1 && size[0] == '0') ||
+		strings.IndexFunc(size, func(r rune) bool { return r < '0' || r > '9' }) >= 0 {
 		return "", "", false
 	}
 	n, err := strconv.Atoi(size)

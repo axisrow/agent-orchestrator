@@ -47,6 +47,8 @@ func TestParseSourcesCorrupt(t *testing.T) {
 		{"body short", "x\n\n%%brief 5\nhi\n%%end\n"},
 		{"body unterminated", "x\n\n%%brief 2\nhiX\n%%end\n"},
 		{"negative size", "x\n\n%%brief 2\nhi\n%%file a -1\nx\n\n%%end\n"},
+		{"leading zero brief size", "x\n\n%%brief 06\nhi\n%%end\n"},
+		{"leading zero file size", "x\n\n%%brief 2\nhi\n%%file a 007\nxxxxxxx\n\n%%end\n"},
 		{"no end", "x\n\n%%brief 2\nhi\n%%file a 1\nx\n"},
 	}
 	for _, tc := range cases {
