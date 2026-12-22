@@ -117,12 +117,31 @@ func sessionJSON(id, project, kind, status string, terminated bool) string {
 		"projectId":    project,
 		"kind":         kind,
 		"harness":      "codex",
+		"model":        "gpt-6.1-sol",
+		"effort":       "high",
 		"displayName":  "Current Name",
 		"activity":     map[string]any{"state": "idle", "lastActivityAt": "2026-06-02T12:00:00Z"},
 		"isTerminated": terminated,
 		"createdAt":    "2026-06-02T11:00:00Z",
 		"updatedAt":    "2026-06-02T12:00:00Z",
 		"status":       status,
+	})
+	return string(b)
+}
+
+func sessionSelectionJSON(id, harness, model, effort string) string {
+	b, _ := json.Marshal(map[string]any{
+		"id":        id,
+		"projectId": "demo",
+		"kind":      "worker",
+		"harness":   harness,
+		"model":     model,
+		"effort":    effort,
+		"activity":  map[string]any{"state": "idle", "lastActivityAt": "2026-06-02T12:00:00Z"},
+		"isTerminated": false,
+		"createdAt":    "2026-06-02T11:00:00Z",
+		"updatedAt":    "2026-06-02T12:00:00Z",
+		"status":       "idle",
 	})
 	return string(b)
 }
@@ -225,6 +244,51 @@ func TestSessionList_JSONOutputDecodes(t *testing.T) {
 	// `session get --json` already carries the display name; `ls --json` must too so scripts can tell sessions apart.
 	if got.Data[0].DisplayName != "Current Name" {
 		t.Fatalf("displayName = %q, want %q", got.Data[0].DisplayName, "Current Name")
+	}
+	if got.Data[0].Model != "gpt-6.1-sol" || got.Data[0].Effort != "high" {
+		t.Fatalf("list selection = %q/%q, want gpt-6.1-sol/high", got.Data[0].Model, got.Data[0].Effort)
+	}
+}
+
+func TestSessionList_ShowsHarnessModelEffortPerWorker(t *testing.T) {
+	cfg := setConfigEnv(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/sessions" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Query().Get("active") == "false" {
+			_, _ = io.WriteString(w, `{"sessions":[]}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"sessions":[`+
+			sessionSelectionJSON("demo-1", "claude-code", "opus-4", "high")+`,`+
+			sessionSelectionJSON("demo-2", "codex", "gpt-6.1-sol", "medium")+`,`+
+			sessionSelectionJSON("demo-3", "agy", "", "")+`]}`)
+	}))
+	t.Cleanup(srv.Close)
+	writeRunFileFor(t, cfg, srv)
+
+	out, errOut, err := executeCLI(t, Deps{
+		ProcessAlive: func(int) bool { return true },
+	}, "session", "ls", "--project", "demo")
+	if err != nil {
+		t.Fatalf("session ls failed: %v\nstderr=%s", err, errOut)
+	}
+	for _, want := range []string{"HARNESS", "MODEL", "EFFORT"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("header missing %s:\n%s", want, out)
+		}
+	}
+	for id, want := range map[string]string{
+		"demo-1": "claude-code\topus-4\thigh",
+		"demo-2": "codex\tgpt-6.1-sol\tmedium",
+		"demo-3": "agy\t-\t-",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("%s must show %q:\n%s", id, want, out)
+		}
 	}
 }
 
@@ -400,7 +464,8 @@ func TestSessionGet_SuccessWithProjectScope(t *testing.T) {
 	if err != nil {
 		t.Fatalf("session get failed: %v\nstderr=%s", err, errOut)
 	}
-	if !strings.Contains(out, "id: demo-1") || !strings.Contains(out, "project: demo") {
+	if !strings.Contains(out, "id: demo-1") || !strings.Contains(out, "project: demo") ||
+		!strings.Contains(out, "model: gpt-6.1-sol") || !strings.Contains(out, "effort: high") {
 		t.Fatalf("unexpected get output:\n%s", out)
 	}
 	want := []string{"GET /api/v1/sessions/demo-1"}
@@ -424,7 +489,8 @@ func TestSessionGet_JSONOutputDecodes(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &got); err != nil {
 		t.Fatalf("session get --json output is not decodable: %v\noutput=%s", err, out)
 	}
-	if got.Session.ID != "demo-1" || got.Session.ProjectID != "demo" || got.Session.Status != "working" {
+	if got.Session.ID != "demo-1" || got.Session.ProjectID != "demo" || got.Session.Status != "working" ||
+		got.Session.Model != "gpt-6.1-sol" || got.Session.Effort != "high" {
 		t.Fatalf("unexpected session JSON: %#v", got.Session)
 	}
 }
