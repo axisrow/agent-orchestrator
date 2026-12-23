@@ -51,6 +51,7 @@ type fakeStore struct {
 	cleanupMu                          sync.Mutex
 	cleanupFacts                       map[domain.SessionID]domain.SessionCleanupRecord
 	sessions                           map[domain.SessionID]domain.SessionRecord
+	createdRows                        []domain.SessionRecord
 	pr                                 map[domain.SessionID]domain.PRFacts
 	projects                           map[string]domain.ProjectRecord
 	conversations                      map[domain.SessionID]domain.ConversationRecord
@@ -125,6 +126,7 @@ func (f *fakeStore) CreateSession(_ context.Context, rec domain.SessionRecord) (
 		prefix = "standalone"
 	}
 	rec.ID = domain.SessionID(fmt.Sprintf("%s-%d", prefix, f.num))
+	f.createdRows = append(f.createdRows, rec)
 	f.sessions[rec.ID] = rec
 	return rec, nil
 }
@@ -241,6 +243,18 @@ func (f *fakeStore) UpdateSessionModel(_ context.Context, id domain.SessionID, m
 		return false, nil
 	}
 	rec.Metadata.Model = model
+	f.sessions[id] = rec
+	return true, nil
+}
+func (f *fakeStore) UpdateSessionEffort(_ context.Context, id domain.SessionID, effort string) (bool, error) {
+	if f.updateSessionErr != nil {
+		return false, f.updateSessionErr
+	}
+	rec, ok := f.sessions[id]
+	if !ok {
+		return false, nil
+	}
+	rec.Metadata.Effort = effort
 	f.sessions[id] = rec
 	return true, nil
 }
@@ -2141,6 +2155,28 @@ func TestSpawnModelPersisted(t *testing.T) {
 	}
 	if stored.Metadata.Model != "spawn-model" {
 		t.Fatalf("stored metadata model = %q, want spawn-model", stored.Metadata.Model)
+	}
+}
+
+func TestSpawnTUISelectionPersistedAtRowCreation(t *testing.T) {
+	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Config: domain.ProjectConfig{
+		Worker: domain.RoleOverride{Harness: domain.HarnessCodex, AgentConfig: domain.AgentConfig{Model: "role-model", Effort: "high"}},
+	}}
+	agent := &recordingAgent{}
+	rt := &fakeRuntime{}
+	ws := &fakeWorkspace{}
+	m := New(Deps{Runtime: rt, Agents: singleAgent{agent: agent}, Workspace: ws, Store: st, Messenger: &fakeMessenger{}, Lifecycle: &fakeLCM{store: st}, LookPath: func(string) (string, error) { return "/bin/true", nil }})
+
+	rec, _, _, err := m.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, RequestedMode: domain.SessionModeTUI, Prompt: "do the work"})
+	if err != nil {
+		t.Fatalf("spawn failed: %v", err)
+	}
+	if rec.Metadata.Model != "role-model" || rec.Metadata.Effort != "high" {
+		t.Fatalf("spawn selection = %q/%q, want role-model/high", rec.Metadata.Model, rec.Metadata.Effort)
+	}
+	if len(st.createdRows) != 1 || st.createdRows[0].Metadata.Model != "role-model" || st.createdRows[0].Metadata.Effort != "high" {
+		t.Fatalf("initial rows = %+v, want one row with role-model/high", st.createdRows)
 	}
 }
 
