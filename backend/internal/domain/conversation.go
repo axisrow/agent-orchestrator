@@ -551,8 +551,8 @@ type ConversationTurn struct {
 	HasRetryAttempt bool `json:"hasRetryAttempt,omitempty"`
 	// Source is a snapshot-only attribution of what prompted the turn, derived
 	// at read time from durable message origins. Empty is unknown.
-	Source    TurnSource `json:"source,omitempty"`
-	State     TurnState  `json:"state"`
+	Source TurnSource `json:"source,omitempty"`
+	State  TurnState  `json:"state"`
 	// ErrorMessage is set for failed turns. Interrupted turns are not errors.
 	ErrorMessage string                  `json:"errorMessage,omitempty"`
 	FailureCode  ConversationFailureCode `json:"failureCode,omitempty"`
