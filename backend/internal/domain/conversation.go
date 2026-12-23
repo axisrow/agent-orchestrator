@@ -100,6 +100,19 @@ func (s TurnState) Terminal() bool {
 	}
 }
 
+// TurnSource attributes the prompt that started a turn to a human message or
+// to an automation event. It is a snapshot-only fact derived at read time from
+// durable message origins and never stored. Empty is unknown: the turn has no
+// durable human or automation prompt evidence, and absence must not be guessed
+// into either source.
+type TurnSource string
+
+// Turn sources.
+const (
+	TurnSourceHuman TurnSource = "human"
+	TurnSourceEvent TurnSource = "event"
+)
+
 // MessageRole distinguishes what the reader sees as their own text from the
 // agent's.
 type MessageRole string
@@ -535,8 +548,11 @@ type ConversationTurn struct {
 	RetryOfTurnID string `json:"retryOfTurnId,omitempty"`
 	// HasRetryAttempt is a snapshot-only fact derived from every durable retry
 	// relation, including attempts outside the active provider branch.
-	HasRetryAttempt bool      `json:"hasRetryAttempt,omitempty"`
-	State           TurnState `json:"state"`
+	HasRetryAttempt bool `json:"hasRetryAttempt,omitempty"`
+	// Source is a snapshot-only attribution of what prompted the turn, derived
+	// at read time from durable message origins. Empty is unknown.
+	Source    TurnSource `json:"source,omitempty"`
+	State     TurnState  `json:"state"`
 	// ErrorMessage is set for failed turns. Interrupted turns are not errors.
 	ErrorMessage string                  `json:"errorMessage,omitempty"`
 	FailureCode  ConversationFailureCode `json:"failureCode,omitempty"`
