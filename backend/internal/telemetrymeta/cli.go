@@ -157,7 +157,12 @@ var legacyActorlessUserCLICommands = map[string]struct{}{
 	"ao project set-config":     {},
 	// Fork-only command (ao ps), slotted alphabetically like the user-config
 	// entries below.
-	"ao ps":                  {},
+	"ao ps": {},
+	// Fork-only command (ao qa, issue #524), slotted after ao ps.
+	"ao qa":                  {},
+	"ao qa list":             {},
+	"ao qa submit":           {},
+	"ao qa trigger":          {},
 	"ao remote-host":         {},
 	"ao remote-host status":  {},
 	"ao remote-host enable":  {},
