@@ -6339,7 +6339,7 @@ func seedRecord(cfg ports.SpawnConfig, projectConfig domain.ProjectConfig, userC
 		Metadata:          domain.SessionMetadata{Permissions: permissions},
 		RequestedOutput:   cfg.RequestedOutput,
 		OutputType:        domain.SessionOutputNone,
-		AutoReviewEnabled: projectConfig.AutoReview || cfg.ReviewOnly,
+		AutoReviewEnabled: (projectConfig.AutoReview || cfg.ReviewOnly) && !cfg.AutoReviewOff,
 		// The merge-completion lifecycle default: project default over the
 		// user-scope default over hardcoded false (fork #285). Seeded once here;
 		// the per-session toggle (SetTerminateOnPRMerge) stays authoritative

@@ -33,7 +33,7 @@ commit. Never post the report to GitHub yourself.
 ## Modes and the QA session
 
 - QA is off until the project config sets `qaMode` to `manual` or `auto`.
-- `trigger` starts one QA worker session per pass. It is review-only: it cannot commit, push or merge, and it checks out the PR commit detached in its own worktree.
+- `trigger` starts one QA worker session per pass. It is review-only: it cannot commit, push or merge, automatic code review stays off for it, and it checks out the PR commit detached in its own worktree.
 - In `auto` the daemon starts one pass per approved PR head by itself.
 
 **Examples:**

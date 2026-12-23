@@ -155,3 +155,57 @@ func TestSpawnReviewOnlyLaunchCarriesDenyList(t *testing.T) {
 			stored.ReviewOnly, stored.AutoReviewEnabled, stored.AutoInjectReview)
 	}
 }
+
+// A QA pass session keeps the review-only deny list but never gets automatic
+// code review, even when the project turns it on by default: a QA pass must
+// not start a second review of the commit it tests.
+func TestSpawnQASessionKeepsDenyListWithoutAutoReview(t *testing.T) {
+	st := newFakeStore()
+	st.projects["fork"] = domain.ProjectRecord{ID: "fork", Config: domain.ProjectConfig{
+		Worker:     domain.RoleOverride{Harness: domain.HarnessClaudeCode},
+		AutoReview: true,
+	}}
+	agent := &recordingAgent{}
+	m := New(Deps{
+		Runtime:   &fakeRuntime{},
+		Agents:    singleAgent{agent: agent},
+		Workspace: &fakeWorkspace{},
+		Store:     st,
+		Messenger: &fakeMessenger{},
+		Lifecycle: &fakeLCM{store: st},
+		LookPath:  func(string) (string, error) { return "/bin/true", nil },
+	})
+	rec, _, _, err := m.Spawn(ctx, ports.SpawnConfig{
+		ProjectID:     "fork",
+		Kind:          domain.KindWorker,
+		ReviewOnly:    true,
+		AutoReviewOff: true,
+		RequestedMode: domain.SessionModeTUI,
+	})
+	if err != nil {
+		t.Fatalf("QA session spawn failed: %v", err)
+	}
+	if agent.lastLaunch.Permissions != ports.PermissionModeAuto {
+		t.Fatalf("launch Permissions = %q, want %q", agent.lastLaunch.Permissions, ports.PermissionModeAuto)
+	}
+	for _, tool := range []string{"Edit", "Write", "NotebookEdit", "Bash(git push:*)", "Bash(git commit:*)", "Bash(gh pr merge:*)"} {
+		found := false
+		for _, denied := range agent.lastLaunch.DisallowedTools {
+			if denied == tool {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("launch DisallowedTools %v misses %q", agent.lastLaunch.DisallowedTools, tool)
+		}
+	}
+	stored, ok, err := st.GetSession(ctx, rec.ID)
+	if err != nil || !ok {
+		t.Fatalf("stored session lookup failed: ok=%v err=%v", ok, err)
+	}
+	if !stored.ReviewOnly || stored.AutoReviewEnabled || stored.AutoInjectReview {
+		t.Fatalf("stored QA session policy wrong: reviewOnly=%t autoReview=%t autoInject=%t, want the deny list with code review off",
+			stored.ReviewOnly, stored.AutoReviewEnabled, stored.AutoInjectReview)
+	}
+}

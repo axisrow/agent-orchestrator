@@ -81,20 +81,22 @@ func (l SessionLauncher) Launch(ctx context.Context, run domain.QARun) error {
 }
 
 // QASpawnConfig is the QA worker session started for one pass. It is
-// review-only, so it can never commit, push or merge, and its prompt carries
-// the pass, PR and commit it tests and the command that submits the report.
+// review-only with automatic code review off, so it can never commit, push or
+// merge and never starts a second review of the commit it tests. Its prompt
+// carries the pass, the PR and the commit it tests and the submit command.
 func QASpawnConfig(worker domain.SessionRecord, project domain.ProjectRecord, run domain.QARun) ports.SpawnConfig {
 	harness := project.Config.Worker.Harness
 	if harness == "" {
 		harness = worker.Harness
 	}
 	return ports.SpawnConfig{
-		ProjectID:   worker.ProjectID,
-		Kind:        domain.KindWorker,
-		Harness:     harness,
-		Prompt:      qaPrompt(run),
-		ReviewOnly:  true,
-		DisplayName: "QA " + shortSHA(run.TargetSHA),
+		ProjectID:     worker.ProjectID,
+		Kind:          domain.KindWorker,
+		Harness:       harness,
+		Prompt:        qaPrompt(run),
+		ReviewOnly:    true,
+		AutoReviewOff: true,
+		DisplayName:   "QA " + shortSHA(run.TargetSHA),
 	}
 }
 
