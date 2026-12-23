@@ -177,7 +177,7 @@ func TestQARunSubmitIsRecordedOnce(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			<-start
-			ok, err := s.CompleteQARun(ctx, "qa-1", domain.QAVerdict(domain.QAVerdictPassed), nil, now)
+			ok, err := s.CompleteQARun(ctx, "qa-1", domain.QAVerdictPassed, nil, now)
 			if err != nil {
 				t.Errorf("submit %d err = %v", i, err)
 			}
