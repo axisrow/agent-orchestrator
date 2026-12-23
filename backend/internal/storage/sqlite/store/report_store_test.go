@@ -82,6 +82,45 @@ func TestReportStoreRejectsInvalidRecord(t *testing.T) {
 	}
 }
 
+// TestReportStoreMarksRecipientlessPending pins fork issue #541: a drain pass
+// with no recipient stamps the no-recipient reason on a project's unread rows
+// without claiming them - attempts stay zero, the label repeats as a no-op,
+// and the first real claim clears it again.
+func TestReportStoreMarksRecipientlessPending(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	seedProject(t, s, "ao")
+	sess, err := s.CreateSession(ctx, sampleRecord("ao"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	rec := domain.ReportRecord{ID: "rpt_lone", SessionID: sess.ID, ProjectID: sess.ProjectID, Message: "information", CreatedAt: now, DeliveryState: domain.ReportPending, AvailableAt: now, RepeatCount: 1}
+	if _, err = s.CreateReport(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.MarkPendingReportsRecipientless(ctx, sess.ProjectID, "project has no active orchestrator"); err != nil || n != 1 {
+		t.Fatalf("stamped=%d err=%v", n, err)
+	}
+	if n, err := s.MarkPendingReportsRecipientless(ctx, sess.ProjectID, "project has no active orchestrator"); err != nil || n != 0 {
+		t.Fatalf("repeat stamp touched=%d err=%v, want a no-op", n, err)
+	}
+	got, ok, err := s.GetReport(ctx, rec.ID)
+	if err != nil || !ok {
+		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+	if got.DeliveryState != domain.ReportPending || got.DeliveryAttempts != 0 || got.ClaimToken != "" ||
+		got.LastError != "project has no active orchestrator" {
+		t.Fatalf("got=%+v, want pending, zero attempts, and the reason", got)
+	}
+	if _, err = s.ClaimPendingReportBatch(ctx, sess.ProjectID, "real-attempt", now); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, _ = s.GetReport(ctx, rec.ID); got.DeliveryAttempts != 1 || got.LastError != "" {
+		t.Fatalf("claimed=%+v, want one attempt and the label cleared", got)
+	}
+}
+
 // TestReportStoreSupersedesUndeliveredOnNewPrompt pins fork issue #240: a new
 // prompt on a worker session retires that session's undelivered reports
 // terminally, so the delivery schedule can never present a previous task's

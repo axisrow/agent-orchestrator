@@ -47,6 +47,7 @@ type DeliveryStore interface {
 	ReleaseReportBatch(context.Context, domain.ProjectID, string, time.Time, string) (int, error)
 	FailReportBatchTerminally(ctx context.Context, projectID domain.ProjectID, token, cause, lastError string) (int, error)
 	ExpireStaleReportDeliveries(context.Context, time.Time) (int, error)
+	MarkPendingReportsRecipientless(context.Context, domain.ProjectID, string) (int, error)
 }
 
 // Delivery submits accepted semantic context and interrupts active work.
@@ -247,6 +248,14 @@ func (c *Coordinator) deliverProject(ctx context.Context, projectID domain.Proje
 		return true, err
 	}
 	if !ok {
+		// Absence is never a terminal outcome, but an unlabeled wait hides the
+		// incident: stamp the reason on the unread rows, so the API and the
+		// board show a recipient-less report immediately instead of waiting
+		// for the stuck sweep or the ledger expiry (fork issue #541). A later
+		// claim clears the label, so it never survives a real attempt.
+		if _, err := c.store.MarkPendingReportsRecipientless(ctx, projectID, "project has no active orchestrator"); err != nil {
+			c.log.Warn("report: recipient-less stamp failed", "project", projectID, "err", err)
+		}
 		return true, nil
 	}
 	if !deliverableActivity(target.Activity.State) {
