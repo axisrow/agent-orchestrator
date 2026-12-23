@@ -3476,6 +3476,10 @@ func (s *Store) LoadConversationSnapshotPage(
 	if err != nil {
 		return ConversationSnapshot{}, err
 	}
+	turnSources, err := s.conversationTurnSources(ctx, conversationID)
+	if err != nil {
+		return ConversationSnapshot{}, err
+	}
 
 	snapshot := ConversationSnapshot{
 		Conversation:                     conversationToDomain(conv),
@@ -3493,6 +3497,7 @@ func (s *Store) LoadConversationSnapshotPage(
 		}
 		turn := turnToDomain(row)
 		turn.HasRetryAttempt = retriedSources[turn.ID]
+		turn.Source = turnSources[turn.ID]
 		presentation.filterInactiveProviderTurn(&turn)
 		snapshot.Turns = append(snapshot.Turns, turn)
 	}
@@ -3611,6 +3616,10 @@ func (s *Store) LoadConversationSnapshot(
 	if err != nil {
 		return ConversationSnapshot{}, err
 	}
+	turnSources, err := s.conversationTurnSources(ctx, conversationID)
+	if err != nil {
+		return ConversationSnapshot{}, err
+	}
 	// Messages and activities exclude anything attached to a rolled-back turn: the
 	// agent has forgotten those, and a timeline that still showed them would be
 	// describing a conversation the agent is not in.
@@ -3635,6 +3644,7 @@ func (s *Store) LoadConversationSnapshot(
 	for _, row := range turnRows {
 		turn := turnToDomain(row)
 		turn.HasRetryAttempt = retriedSources[turn.ID]
+		turn.Source = turnSources[turn.ID]
 		presentation.filterInactiveProviderTurn(&turn)
 		snapshot.Turns = append(snapshot.Turns, turn)
 	}
@@ -3645,6 +3655,27 @@ func (s *Store) LoadConversationSnapshot(
 		snapshot.Activities = append(snapshot.Activities, activityToDomain(row))
 	}
 	return snapshot, nil
+}
+
+// conversationTurnSources attributes each turn to the durable prompt that
+// started it, independent of timeline pagination. A human prompt wins over an
+// automation one; a turn with neither stays out of the map and reads as unknown.
+func (s *Store) conversationTurnSources(ctx context.Context, conversationID string) (map[string]domain.TurnSource, error) {
+	rows, err := s.qr.SelectConversationTurnPromptOrigins(ctx, conversationID)
+	if err != nil {
+		return nil, fmt.Errorf("select conversation turn prompt origins: %w", err)
+	}
+	sources := make(map[string]domain.TurnSource, len(rows))
+	for _, row := range rows {
+		if row.Origin == domain.MessageOriginHuman {
+			sources[row.TurnID] = domain.TurnSourceHuman
+			continue
+		}
+		if sources[row.TurnID] == "" {
+			sources[row.TurnID] = domain.TurnSourceEvent
+		}
+	}
+	return sources, nil
 }
 
 func (s *Store) conversationRetriedSources(ctx context.Context, conversationID string) (map[string]bool, error) {

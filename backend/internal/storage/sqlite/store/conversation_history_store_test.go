@@ -98,6 +98,51 @@ func TestConversationFailureCodeSurvivesSnapshotReload(t *testing.T) {
 	}
 }
 
+func TestConversationSnapshotAttributesTurnSource(t *testing.T) {
+	s, session, conversation := conversationFixture(t)
+	ctx := context.Background()
+	for _, prompt := range []struct {
+		turnID string
+		origin domain.MessageOrigin
+	}{
+		{"turn-human", domain.MessageOriginHuman},
+		{"turn-event", domain.MessageOriginAutomation},
+		// A daemon-origin prompt is durable evidence of neither a human message
+		// nor an automation event, so the turn must read as unknown, not guessed.
+		{"turn-unknown", domain.MessageOriginDaemon},
+	} {
+		created, err := s.AppendUserMessage(ctx, conversation, session, "gen-1",
+			domain.ConversationMessage{ID: prompt.turnID + "-msg", Text: "prompt", Origin: prompt.origin},
+			prompt.turnID, histClock)
+		if err != nil || !created {
+			t.Fatalf("append %s prompt: created=%v err=%v", prompt.origin, created, err)
+		}
+	}
+	want := map[string]domain.TurnSource{
+		"turn-human":   domain.TurnSourceHuman,
+		"turn-event":   domain.TurnSourceEvent,
+		"turn-unknown": "",
+	}
+	full, err := s.LoadConversationSnapshot(ctx, conversation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err := s.LoadConversationSnapshotPage(ctx, conversation, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, snapshot := range []struct {
+		name  string
+		turns []domain.ConversationTurn
+	}{{"full", full.Turns}, {"paged", page.Turns}} {
+		for _, turn := range snapshot.turns {
+			if want[turn.ID] != turn.Source {
+				t.Errorf("%s turn %s source = %q, want %q", snapshot.name, turn.ID, turn.Source, want[turn.ID])
+			}
+		}
+	}
+}
+
 func TestAppendUserMessageRejectsChangedPayloadForSameClientID(t *testing.T) {
 	s, session, conversation := conversationFixture(t)
 	ctx := context.Background()
