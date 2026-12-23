@@ -29,6 +29,25 @@ func (v QAVerdict) JudgesCommit() bool {
 	return v == QAVerdictPassed || v == QAVerdictFailed
 }
 
+// ReportVerdict derives the verdict of a pass from its scenarios: any failed
+// scenario fails the pass, otherwise any blocked one blocks it, otherwise the
+// pass passed. A report without scenarios has no verdict.
+func ReportVerdict(scenarios []QAScenario) QAVerdict {
+	if len(scenarios) == 0 {
+		return QAVerdictNone
+	}
+	verdict := QAVerdictPassed
+	for _, scenario := range scenarios {
+		switch scenario.Outcome {
+		case QAVerdictFailed:
+			return QAVerdictFailed
+		case QAVerdictBlocked:
+			verdict = QAVerdictBlocked
+		}
+	}
+	return verdict
+}
+
 // QAScenario is one user scenario a QA pass walked: the user's action, what
 // was expected, what actually happened, and the evidence for it.
 type QAScenario struct {

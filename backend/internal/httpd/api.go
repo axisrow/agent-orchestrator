@@ -20,6 +20,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/presence"
 	prsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/pr"
 	projectsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/project"
+	qasvc "github.com/aoagents/agent-orchestrator/backend/internal/service/qa"
 	reviewsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/review"
 	userconfigsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/userconfig"
 )
@@ -52,6 +53,7 @@ type APIDeps struct {
 	SessionSteps       controllers.SessionStepsReader
 	PRs                prsvc.ActionManager
 	Reviews            reviewsvc.Manager
+	QA                 qasvc.Manager
 	Notifications      controllers.NotificationService
 	Reports            controllers.ReportService
 	NotificationStream controllers.NotificationStream
@@ -159,6 +161,7 @@ type API struct {
 	usage         *controllers.UsageController
 	prs           *controllers.PRsController
 	reviews       *controllers.ReviewsController
+	qa            *controllers.QAController
 	notifications *controllers.NotificationsController
 	reports       *controllers.ReportsController
 	push          *controllers.PushController
@@ -228,6 +231,7 @@ func newAPIWithLogger(cfg config.Config, deps APIDeps, log *slog.Logger) *API {
 		usage:         &controllers.UsageController{Log: loggerOrDefault(log), Memory: deps.SessionMemory, Steps: deps.SessionSteps, Pressure: memoryPressure(deps.SessionMemory)},
 		prs:           &controllers.PRsController{Svc: deps.PRs},
 		reviews:       &controllers.ReviewsController{Svc: deps.Reviews},
+		qa:            &controllers.QAController{Svc: deps.QA},
 		notifications: &controllers.NotificationsController{Svc: deps.Notifications, Stream: deps.NotificationStream},
 		reports:       &controllers.ReportsController{Svc: deps.Reports},
 		push:          &controllers.PushController{Registry: deps.Push},
@@ -347,6 +351,7 @@ func (a *API) Register(root chi.Router) {
 			a.usage.Register(r)
 			a.prs.Register(r)
 			a.reviews.Register(r)
+			a.qa.Register(r)
 			a.notifications.Register(r)
 			a.reports.Register(r)
 			a.push.Register(r)

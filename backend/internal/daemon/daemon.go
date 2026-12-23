@@ -74,6 +74,7 @@ import (
 	notificationsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/notification"
 	prsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/pr"
 	projectsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/project"
+	qasvc "github.com/aoagents/agent-orchestrator/backend/internal/service/qa"
 	reportsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/report"
 	settingssvc "github.com/aoagents/agent-orchestrator/backend/internal/service/settings"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/systemcheck"
@@ -1076,6 +1077,7 @@ func Run() error {
 	hookActivity := controllers.NewActivityIngest(
 		hookprocess.New(lcStack.LCM, store, runtimeAdapter, nil, log), log)
 	go hookActivity.Run(ctx)
+	qaSvc := qasvc.New(store)
 	srv, err := httpd.NewWithDeps(cfg, log, termMgr, httpd.APIDeps{
 		Awake:              awakeSvc,
 		Projects:           projectSvc,
@@ -1096,6 +1098,7 @@ func Run() error {
 		DesktopWorkspaces:  sessionSvc,
 		PRs:                prActions,
 		Reviews:            reviewSvc,
+		QA:                 qaSvc,
 		Notifications:      notifier,
 		Reports:            reportSvc,
 		NotificationStream: notificationHub,

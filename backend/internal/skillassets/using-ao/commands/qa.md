@@ -1,0 +1,44 @@
+# ao qa
+
+QA acceptance passes for a worker's PR. A pass answers "can the user do what
+this PR was opened for?" by walking user scenarios. It does not replace the
+code review.
+
+## Syntax
+
+```text
+ao qa list [worker-session-id] [--session <id>]
+ao qa trigger [worker-session-id] [--session <id>] [--pr <url>]
+ao qa submit [worker-session-id] --run <run-id> --pr <url> --sha <commit> --report <file|->
+```
+
+## Gate
+
+A pass starts only after an actual approval of exactly the PR's current head,
+and never while the review loop is still running or requesting changes. One
+pass holds a PR commit at a time: a repeated trigger returns the pass that
+already holds it. A push retires the pass recorded for the earlier commit and
+its report is no longer accepted. A blocked, failed or cancelled pass can be
+repeated by hand; the daemon never repeats a pass on its own.
+
+## Commands
+
+- `list`: the worker's QA mode, the gate decision per PR and every recorded pass.
+- `trigger`: start a pass for the current commit. When it may not start, the daemon answers `QA_GATE_CLOSED` with the reason.
+- `submit`: record a QA report for one running pass. `--report` is a JSON array of scenarios, each with `action`, `expected`, `actual`, `evidence` (a screenshot path or a short log) and `outcome` (`passed`, `failed` or `blocked`). The verdict follows from the scenarios: any failed scenario fails the pass, otherwise any blocked one blocks it. The same report may be sent twice; a different one is rejected.
+
+Submit with `ao qa submit` only: AO records the report with its pass, PR and
+commit. Never post the report to GitHub yourself.
+
+## Limits
+
+- QA stays off until a mode is configured for the session; until then every trigger is refused.
+- Starting a QA worker is not wired yet: `trigger` answers `QA_UNAVAILABLE` and records nothing.
+
+**Examples:**
+
+```bash
+ao qa list mer-1
+ao qa trigger mer-1 --pr https://github.com/owner/repo/pull/42
+ao qa submit mer-1 --run <run-id> --pr https://github.com/owner/repo/pull/42 --sha <commit> --report report.json
+```
