@@ -180,3 +180,83 @@ func TestManagedStagingRequiresVerifiedSettledBaseline(t *testing.T) {
 		t.Fatal("unsettled baseline admitted")
 	}
 }
+
+// A failed staging worker has released the launch gate. Its job must remain
+// reserved until the terminal record is durable, or a late write can erase a
+// newly started operation from recovery's latest-job row.
+func TestManagedStagingFailureReservesJobUntilPersisted(t *testing.T) {
+	f := newManagedCodexFixture(t, nil)
+	if job := f.update(t, "1.1.0"); job.Status != StatusSucceeded {
+		t.Fatalf("baseline managed release: %+v", job)
+	}
+	s := f.s
+	store := newInstallJobStoreFake()
+	entered, finish := make(chan struct{}), make(chan struct{})
+	var once, unblockOnce sync.Once
+	unblock := func() { unblockOnce.Do(func() { close(finish) }) }
+	defer func() { unblock(); s.workers.Wait() }()
+	store.upsert = func(ctx context.Context, record ports.AgentInstallJobRecord) error {
+		block := false
+		if record.Status == string(StatusFailed) {
+			once.Do(func() { block = true; close(entered) })
+		}
+		if block {
+			select {
+			case <-finish:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		store.records[record.Target] = record
+		store.history = append(store.history, record)
+		return nil
+	}
+	s.jobStore = store
+	runner := s.installCommands
+	s.installCommands = installCommandRunnerFunc(func(ctx context.Context, cmd ports.InstallCommand, stdout, stderr io.Writer) error {
+		if err := runner.RunInstall(ctx, cmd, stdout, stderr); err != nil {
+			return err
+		}
+		return io.ErrUnexpectedEOF
+	})
+	s.mu.Lock()
+	s.updateAdvisories = map[Target]UpdateAdvisory{TargetCodex: {AgentID: string(TargetCodex), Status: UpdateStatusBehindLatest, LatestVersion: "1.2.0", MaintenanceMethod: "npm", CheckedAt: time.Now()}}
+	s.mu.Unlock()
+	if _, err := s.StartAgentOperation(context.Background(), TargetCodex, "npm", AgentOperationUpdate, ""); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("terminal write was not reached")
+	}
+	release, err := s.TryBeginHarnessUse(domain.HarnessCodex)
+	if err != nil {
+		t.Fatalf("ordinary launch blocked while terminal write pending: %v", err)
+	}
+	if got := readFile(filepath.Join(f.root, "bin", "codex")); got != "1.1.0\n" {
+		release()
+		t.Fatalf("launch did not see old release: %q", got)
+	}
+	release()
+	if _, err := s.StartAgentOperation(context.Background(), TargetCodex, "npm", AgentOperationUpdate, ""); !errors.Is(err, ErrInstallActive) {
+		t.Fatalf("second operation admitted before failed job persisted: %v", err)
+	}
+	if status, _ := s.Status(context.Background(), TargetCodex); !activeStatus(status.Status) {
+		t.Fatalf("terminal status exposed before durability: %q", status.Status)
+	}
+	unblock()
+	s.workers.Wait()
+	if record, ok, _ := store.GetAgentInstallJob(context.Background(), string(TargetCodex)); !ok || record.Status != string(StatusFailed) {
+		t.Fatalf("expected failed durable record: %+v", record)
+	}
+	s.installCommands = runner
+	if job := f.update(t, "1.2.0"); job.Status != StatusSucceeded {
+		t.Fatalf("retry after durability: %+v", job)
+	}
+	if record, ok, _ := store.GetAgentInstallJob(context.Background(), string(TargetCodex)); !ok || record.Status != string(StatusSucceeded) {
+		t.Fatalf("retry did not retain its durable record: %+v", record)
+	}
+}

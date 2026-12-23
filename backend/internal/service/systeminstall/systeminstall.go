@@ -1494,29 +1494,38 @@ func (s *Service) transitionAgentJob(job *Job, status Status, output, errorMessa
 func (s *Service) finishAgentJob(job *Job, status Status, output, errorMessage, resolvedPath string) {
 	now := time.Now().UTC()
 	s.mu.Lock()
-	job.Status = status
-	job.Output = combineOutput(job.Output, output)
-	job.Error = errorMessage
+	// Keep the target reserved by its active in-memory job until its terminal
+	// snapshot is written. Managed staging may not hold the launch gate, so
+	// exposing a terminal status early lets a new operation overwrite its
+	// durable row before this worker's older final write reaches the store.
+	snapshot := *job
+	snapshot.Status = status
+	snapshot.Output = combineOutput(snapshot.Output, output)
+	snapshot.Error = errorMessage
 	if resolvedPath != "" {
-		job.ExpectedDestination = resolvedPath
+		snapshot.ExpectedDestination = resolvedPath
 	}
-	job.FinishedAt = &now
-	job.UpdatedAt = &now
+	snapshot.FinishedAt = &now
+	snapshot.UpdatedAt = &now
+	s.mu.Unlock()
+
+	persistErr := s.persistJobBestEffort(snapshot)
+	s.mu.Lock()
+	if persistErr != nil {
+		snapshot.Status = StatusFailed
+		snapshot.Error = fmt.Sprintf("persist terminal operation state: %v", persistErr)
+	}
+	*job = snapshot
 	level, wasUpdate := s.updateLevels[job.Target]
 	delete(s.updateLevels, job.Target)
 	delete(s.updateAdvisories, job.Target)
 	delete(s.updateAdvisoryCalls, job.Target)
 	// The next advisory re-derives the owner of whatever binary now runs.
 	delete(s.derivedOwners, job.Target)
-	snapshot := *job
 	callback := s.onSucceeded
 	target := job.Target
 	s.mu.Unlock()
-	if err := s.persistJobBestEffort(snapshot); err != nil {
-		s.mu.Lock()
-		job.Status = StatusFailed
-		job.Error = fmt.Sprintf("persist terminal operation state: %v", err)
-		s.mu.Unlock()
+	if persistErr != nil {
 		return
 	}
 	if wasUpdate {
