@@ -129,6 +129,27 @@ func (s *Service) readManagedRecord(target Target) (managedRecord, bool) {
 	return record, true
 }
 
+// canStageAlongsideManagedRelease is conservative: only a verified, settled
+// managed release is eligible. First installs and unknown/partially committed
+// releases retain the original exclusive gate.
+func (s *Service) canStageAlongsideManagedRelease(target Target, baseline *installedBaseline) bool {
+	if baseline == nil || !baseline.verified || baseline.version == "" || !s.isManagedPath(baseline.path) {
+		return false
+	}
+	record, ok := s.readManagedRecord(target)
+	dir := s.managedTargetDir(target)
+	if !ok || record.Dir != s.currentManagedRelease(dir) {
+		return false
+	}
+	resolved, err := filepath.EvalSymlinks(baseline.path)
+	expected, expectedErr := filepath.EvalSymlinks(filepath.Join(dir, "versions", record.Dir, record.BinRel))
+	if err != nil || expectedErr != nil || resolved != expected {
+		return false
+	}
+	_, err = os.Stat(filepath.Join(dir, unsettledMarker))
+	return os.IsNotExist(err)
+}
+
 // managedCLINames fixes the executable a managed install puts in bin/ for
 // targets whose resolved binary has another name: OpenCode v2 resolves its own
 // opencode-v2 launcher but installs bin/opencode.
@@ -279,15 +300,18 @@ func managedInstallCommand(method, pkg, pin, dir string) (argv, env []string) {
 
 // nextManagedDir allocates the next unused release directory name (v1, v2, …).
 // Short names keep Windows paths well under MAX_PATH.
-func nextManagedDir(versionsDir string) string {
+func nextManagedDir(versionsDir string) (string, error) {
 	highest := 0
-	entries, _ := os.ReadDir(versionsDir)
+	entries, err := os.ReadDir(versionsDir)
+	if err != nil {
+		return "", fmt.Errorf("enumerate managed releases: %w", err)
+	}
 	for _, entry := range entries {
 		if n, err := strconv.Atoi(strings.TrimPrefix(entry.Name(), "v")); err == nil && strings.HasPrefix(entry.Name(), "v") && n > highest {
 			highest = n
 		}
 	}
-	return "v" + strconv.Itoa(highest+1)
+	return "v" + strconv.Itoa(highest+1), nil
 }
 
 const (
@@ -320,9 +344,15 @@ func (s *Service) runManagedInstall(ctx context.Context, plan Plan, baseline *in
 	if err := os.MkdirAll(versionsDir, 0o750); err != nil {
 		return installFailed("Could not create the install folder.", fmt.Errorf("create managed install directory: %w", err))
 	}
-	name := nextManagedDir(versionsDir)
+	name, err := nextManagedDir(versionsDir)
+	if err != nil {
+		return installFailed("Could not create the install folder.", err)
+	}
 	dir := filepath.Join(versionsDir, name)
-	if err := os.MkdirAll(dir, 0o750); err != nil {
+	// Never reuse a release directory, even if an external process creates it
+	// between enumeration and allocation. Cleanup is registered only after
+	// a successful exclusive creation, so the active release cannot be removed.
+	if err := os.Mkdir(dir, 0o750); err != nil {
 		return installFailed("Could not create the install folder.", fmt.Errorf("create release directory: %w", err))
 	}
 	keep := false
@@ -376,6 +406,11 @@ func (s *Service) runManagedInstall(ctx context.Context, plan Plan, baseline *in
 		wanted, okWanted := scheme.parse(pin)
 		if comparison, okCompare := scheme.compare(installed, wanted); okInstalled && okWanted && okCompare && comparison < 0 {
 			return installFailed(fmt.Sprintf("The new %s reports %s, not %s.", cli, version, pin), nil)
+		}
+	}
+	if plan.beforeManagedActivation != nil {
+		if err := plan.beforeManagedActivation(ctx); err != nil {
+			return installFailed("Could not acquire the launch gate to activate the staged release.", err)
 		}
 	}
 	previous := s.currentManagedRelease(targetDir)
@@ -625,6 +660,15 @@ func (s *Service) ensureManagedLauncher(target Target, record managedRecord) err
 	return os.Rename(tmp, launcher)
 }
 
+// managedUpdateActive detects an accepted installation or update, including
+// side-by-side staging that does not hold the launch gate.
+func (s *Service) managedUpdateActive(target Target) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	job, exists := s.jobs[target]
+	return exists && activeStatus(job.Status)
+}
+
 // RemoveUnusedManagedReleases deletes every release directory that is neither
 // current (per managed.json or the current link) nor run by a live session. What a session runs is recorded per
 // launch in the database, so a daemon restart, or a Chat that reconnected to
@@ -650,8 +694,22 @@ func (s *Service) RemoveUnusedManagedReleases(ctx context.Context) {
 			continue
 		}
 		target := Target(entry.Name())
+		// An active staging job must not briefly block ordinary launches when
+		// the janitor has nothing safe to remove. Recheck under the gate in
+		// case an update was accepted between these two checks.
 		gate := s.harnessGate(domain.AgentHarness(target))
-		if !gate.TryLock() {
+		// Check admission and attempt the gate in one short critical section:
+		// an update cannot register and begin staging between the check and
+		// gate acquisition. TryLock never waits while holding mu.
+		s.mu.Lock()
+		job, exists := s.jobs[target]
+		locked := (!exists || !activeStatus(job.Status)) && gate.TryLock()
+		s.mu.Unlock()
+		if !locked {
+			continue
+		}
+		if s.managedUpdateActive(target) {
+			gate.Unlock()
 			continue
 		}
 		// Read with launches and updates held off, so neither the current

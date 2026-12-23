@@ -3304,6 +3304,7 @@ func (m *Manager) RestoreWithMode(ctx context.Context, id domain.SessionID) (res
 	if err != nil {
 		return RestoreResult{}, fmt.Errorf("restore %s: %w", id, err)
 	}
+	releaseHarness = sync.OnceFunc(releaseHarness)
 	defer releaseHarness()
 	if !rec.IsTerminated {
 		return RestoreResult{}, fmt.Errorf("restore %s: %w", id, ErrNotRestorable)
@@ -3333,13 +3334,18 @@ func (m *Manager) RestoreWithMode(ctx context.Context, id domain.SessionID) (res
 	if err != nil {
 		return RestoreResult{}, fmt.Errorf("restore %s: workspace: %w", id, err)
 	}
-	return m.relaunchRestoredSession(ctx, rec, project, ws)
+	return m.relaunchRestoredSession(ctx, rec, project, ws, releaseHarness)
 }
 
-func (m *Manager) relaunchRestoredSession(ctx context.Context, rec domain.SessionRecord, project domain.ProjectRecord, ws ports.WorkspaceInfo) (RestoreResult, error) {
+func (m *Manager) relaunchRestoredSession(ctx context.Context, rec domain.SessionRecord, project domain.ProjectRecord, ws ports.WorkspaceInfo, releaseHarness func()) (RestoreResult, error) {
 	result, err := m.relaunchSession(ctx, "restore", rec, project, ws, nil)
 	if err != nil {
 		return RestoreResult{}, err
+	}
+	// The worker launch is committed; a same-harness reviewer must acquire
+	// its own lease without keeping a pending activation waiting on ours.
+	if releaseHarness != nil {
+		releaseHarness()
 	}
 	if rec.Kind == domain.KindWorker {
 		if restoredReviewer, err := m.restoreReviewer(ctx, rec.ID); err != nil {
@@ -4366,7 +4372,7 @@ func (m *Manager) reconcileLive(ctx context.Context, rec domain.SessionRecord) e
 		ws, restoreErr = m.restoreSessionWorkspace(ctx, project, rec)
 	}
 	if restoreErr == nil {
-		_, relaunchErr := m.relaunchRestoredSession(ctx, rec, project, ws)
+		_, relaunchErr := m.relaunchRestoredSession(ctx, rec, project, ws, nil)
 		if relaunchErr == nil {
 			return nil
 		}
@@ -4907,7 +4913,7 @@ func (m *Manager) restoreAllSession(ctx context.Context, rec domain.SessionRecor
 	}
 
 	// Step 3: relaunch the agent in the restored workspace.
-	if _, err := m.relaunchRestoredSession(ctx, rec, project, ws); err != nil {
+	if _, err := m.relaunchRestoredSession(ctx, rec, project, ws, nil); err != nil {
 		switch {
 		case errors.Is(err, ErrNotResumable):
 			// A promptless, unresumable worker is intentionally left terminated:
