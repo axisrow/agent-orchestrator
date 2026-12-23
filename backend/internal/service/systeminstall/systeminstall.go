@@ -712,8 +712,7 @@ func (s *Service) StartAgentOperation(ctx context.Context, target Target, method
 		}
 		s.setHarnessChanging(target, true)
 		releaseHarness = func() {
-			s.setHarnessChanging(target, false)
-			gate.Unlock()
+			s.releaseHarnessChange(target, gate)
 		}
 		defer func() {
 			if releaseHarness != nil {
@@ -911,8 +910,7 @@ func (s *Service) StartAgentOperation(ctx context.Context, target Target, method
 					return &HarnessActiveError{Target: target, Starting: true, Level: UpdateWhileRunningBlocked}
 				}
 				workerRelease = func() {
-					s.setHarnessChanging(target, false)
-					gate.Unlock()
+					s.releaseHarnessChange(target, gate)
 				}
 				return ctx.Err()
 			}
@@ -972,6 +970,25 @@ func (s *Service) harnessGate(harness domain.AgentHarness) *sync.RWMutex {
 	return gate
 }
 
+// tryHarnessLaunch checks the pending writer and takes the read lease under
+// the same service mutex. An activation that has announced its intent may not
+// be starved by later readers while it waits for already admitted launches.
+// TryRLock is non-blocking, so this never holds mu while waiting on a gate.
+func (s *Service) tryHarnessLaunch(target Target, gate *sync.RWMutex) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.changing[target] && gate.TryRLock()
+}
+
+// releaseHarnessChange clears the admission fence and unlocks atomically
+// from the perspective of tryHarnessLaunch.
+func (s *Service) releaseHarnessChange(target Target, gate *sync.RWMutex) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.changing, target)
+	gate.Unlock()
+}
+
 // TryBeginHarnessUse prevents session launches from racing replacement of the
 // selected harness executable. The returned release must be called after launch.
 // A launch waits briefly for a running job to finish (harnessUseWait) and then
@@ -981,7 +998,7 @@ func (s *Service) harnessGate(harness domain.AgentHarness) *sync.RWMutex {
 func (s *Service) TryBeginHarnessUse(harness domain.AgentHarness) (func(), error) {
 	gate := s.harnessGate(harness)
 	waitStart := time.Now()
-	if !gate.TryRLock() && !s.waitForHarnessChange(Target(harness), gate) {
+	if !s.tryHarnessLaunch(Target(harness), gate) && !s.waitForHarnessChange(Target(harness), gate) {
 		return nil, s.harnessInstallActiveError(Target(harness), time.Since(waitStart))
 	}
 	if IsAgentTarget(Target(harness)) {
