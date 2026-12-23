@@ -89,6 +89,10 @@ type ProjectConfig struct {
 	// after spawn.
 	AutoReview bool `json:"autoReview,omitempty"`
 
+	// QAMode is the project's QA mode for worker sessions (fork #524): off,
+	// manual or auto. Empty is off: nothing starts until a project opts in.
+	QAMode string `json:"qaMode,omitempty"`
+
 	// TerminateOnPRMerge is the project-scope default for the terminate-on-merge
 	// lifecycle policy (fork #285). Like AutoReview it seeds each new worker
 	// session at spawn time (project default over the user-scope
@@ -283,6 +287,11 @@ func (c ProjectConfig) IsZero() bool {
 // Validate rejects values outside the typed vocabulary so a bad config is
 // refused when it is set (CLI/API) rather than surfacing at spawn.
 func (c ProjectConfig) Validate() error {
+	switch c.QAMode {
+	case "", "off", "manual", "auto":
+	default:
+		return fmt.Errorf("qaMode: unknown mode %q", c.QAMode)
+	}
 	if c.CanonicalRepoURL != "" {
 		if err := c.ValidateCanonicalRepository(c.CanonicalRepoURL); err != nil {
 			return err
