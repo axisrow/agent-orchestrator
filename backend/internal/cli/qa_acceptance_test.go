@@ -22,17 +22,39 @@ import (
 )
 
 // recordingLauncher stands in for the QA worker: it counts the passes it is
-// asked to start per implementation worker.
+// asked to start per implementation worker and records a QA session for each,
+// the way a real spawn does.
 type recordingLauncher struct {
 	mu       sync.Mutex
 	launched map[string]int
+	store    *sqlite.Store
 }
 
-func (l *recordingLauncher) Launch(_ context.Context, run domain.QARun) error {
+func (l *recordingLauncher) Launch(ctx context.Context, run domain.QARun) (domain.SessionID, error) {
+	worker, _, err := l.store.GetSession(ctx, run.SessionID)
+	if err != nil {
+		return "", err
+	}
+	now := time.Now().UTC()
+	rec, err := l.store.CreateSession(ctx, domain.SessionRecord{
+		ProjectID: worker.ProjectID, Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode,
+		Metadata:  domain.SessionMetadata{Branch: "qa/" + run.ID, WorkspacePath: "/ws/qa"},
+		CreatedAt: now, UpdatedAt: now,
+	})
+	if err != nil {
+		return "", err
+	}
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	l.launched[string(run.SessionID)]++
-	return nil
+	l.mu.Unlock()
+	return rec.ID, nil
+}
+
+// anyCommit stands in for worker checkouts that hold the commits under test.
+type anyCommit struct{}
+
+func (anyCommit) CommitExists(context.Context, domain.SessionRecord, string) (bool, error) {
+	return true, nil
 }
 
 func (l *recordingLauncher) count(worker domain.SessionID) int {
@@ -96,9 +118,9 @@ func approveQAHead(t *testing.T, store *sqlite.Store, worker domain.SessionID, p
 func TestQACLIStartsOneTestQAPerApprovedHead(t *testing.T) {
 	ctx := context.Background()
 	store := sqlitetest.MustOpenAt(t, t.TempDir())
-	launcher := &recordingLauncher{launched: map[string]int{}}
+	launcher := &recordingLauncher{launched: map[string]int{}, store: store}
 	modes := qasvc.ProjectModeResolver{Projects: store}
-	svc := qasvc.New(store, qasvc.WithMode(modes), qasvc.WithLauncher(launcher))
+	svc := qasvc.New(store, qasvc.WithMode(modes), qasvc.WithLauncher(launcher), qasvc.WithSHAChecker(anyCommit{}))
 	coordinator := qasvc.NewCoordinator(store, modes, svc, slog.New(slog.NewTextHandler(io.Discard, nil)))
 
 	srv := httptest.NewServer(httpd.NewRouterWithControl(config.Config{}, slog.New(slog.NewTextHandler(io.Discard, nil)), nil, httpd.APIDeps{QA: svc}, httpd.ControlDeps{}))
@@ -145,7 +167,7 @@ func TestQACLIStartsOneTestQAPerApprovedHead(t *testing.T) {
 		t.Fatalf("repeated manual trigger err=%v output=%q launched=%d, want the same pass", err, out, launcher.count(manual))
 	}
 	out, err = run("qa", "list", string(manual))
-	if err != nil || !strings.Contains(out, "running (run_exists)") {
+	if err != nil || !strings.Contains(out, "running (qa session ") || !strings.Contains(out, "(run_exists)") {
 		t.Fatalf("list after the trigger err=%v output=%q", err, out)
 	}
 
@@ -171,5 +193,25 @@ func TestQACLIStartsOneTestQAPerApprovedHead(t *testing.T) {
 	sweep()
 	if launcher.count(auto) != 2 {
 		t.Fatalf("after the approval of the new commit launched=%d, want 2", launcher.count(auto))
+	}
+
+	// A pass left running by a crash before its QA session was recorded is
+	// ended by the next sweep. The daemon does not repeat a pass on its own,
+	// even after a crash: the repeat is by hand.
+	crashed, crashedPR := seedQAWorker(t, store, "crashed-project", "auto", approved)
+	approveQAHead(t, store, crashed, crashedPR, "crashed", approved)
+	orphan := domain.QARun{ID: "qa-crash", SessionID: crashed, PRURL: crashedPR, TargetSHA: approved, TriggerSource: domain.ReviewTriggerAuto, Status: domain.ReviewRunRunning, CreatedAt: time.Now().UTC()}
+	if err := store.InsertQARun(ctx, orphan); err != nil {
+		t.Fatalf("seed the pass a crash left behind: %v", err)
+	}
+	sweep()
+	sweep()
+	out, err = run("qa", "list", string(crashed))
+	if err != nil || !strings.Contains(out, "failed (launch_interrupted) (can start)") || launcher.count(crashed) != 0 {
+		t.Fatalf("after the crash: list err=%v launched=%d output=%q, want the orphan ended and no automatic repeat", err, launcher.count(crashed), out)
+	}
+	out, err = run("qa", "trigger", string(crashed))
+	if err != nil || !strings.Contains(out, "started QA pass ") || launcher.count(crashed) != 1 {
+		t.Fatalf("manual repeat after the crash err=%v output=%q launched=%d, want exactly one new pass", err, out, launcher.count(crashed))
 	}
 }

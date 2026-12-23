@@ -17813,6 +17813,8 @@ components:
           type: string
         prUrl:
           type: string
+        qaSessionId:
+          type: string
         scenarios:
           items:
             $ref: '#/components/schemas/QAScenario'

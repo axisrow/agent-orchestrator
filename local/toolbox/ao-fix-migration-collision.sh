@@ -125,7 +125,8 @@ conversation_turns_session_completed_index:20261106094908275
 review_run_publish_attempts:20261204194446023
 session_provision_attempts:9019
 app_settings_codex_proxy_url:20261214104948241
-qa_run:20261222155917961"
+qa_run:20261222155917961
+qa_run_session:20261223060330647"
 
 is_fork_suffix() {
   printf '%s\n' "$FORK_SUFFIXES" | grep -qx "$1"

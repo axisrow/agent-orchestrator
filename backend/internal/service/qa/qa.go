@@ -29,8 +29,10 @@ var (
 
 // Reasons recorded on a pass that ended without a report.
 const (
-	FailureLaunchFailed = "launch_failed"
-	FailureSuperseded   = "superseded by a newer commit"
+	FailureLaunchFailed      = "launch_failed"
+	FailureLaunchInterrupted = "launch_interrupted"
+	FailureQASessionEnded    = "qa_session_ended"
+	FailureSuperseded        = "superseded by a newer commit"
 )
 
 // ReasonRepeatByHand is the gate reason when a person may repeat a pass that
@@ -57,12 +59,22 @@ type Store interface {
 	ListQARunsBySession(ctx context.Context, id domain.SessionID) ([]domain.QARun, error)
 	CompleteQARun(ctx context.Context, id string, verdict domain.QAVerdict, scenarios []domain.QAScenario, endedAt time.Time) (bool, error)
 	FailQARun(ctx context.Context, id, reason string, endedAt time.Time) (bool, error)
+	SetQARunSession(ctx context.Context, runID string, sessionID domain.SessionID) (bool, error)
+	ListRunningQARuns(ctx context.Context) ([]domain.QARun, error)
 }
 
-// Launcher starts the QA worker for a new pass. Without one every trigger
-// stays closed: no pass is recorded without a worker to run it.
+// Launcher starts the QA worker for a new pass and returns its session.
+// Without one every trigger stays closed: no pass is recorded without a
+// worker to run it.
 type Launcher interface {
-	Launch(ctx context.Context, run domain.QARun) error
+	Launch(ctx context.Context, run domain.QARun) (domain.SessionID, error)
+}
+
+// SHAChecker reports whether the commit a pass tests is available in the
+// worker's checkout. Without one no pass starts: a QA worker must be able to
+// check the exact commit out.
+type SHAChecker interface {
+	CommitExists(ctx context.Context, worker domain.SessionRecord, sha string) (bool, error)
 }
 
 // ModeResolver reports the QA mode a worker runs under. Without one the mode
@@ -83,6 +95,7 @@ type Service struct {
 	store    Store
 	launcher Launcher
 	mode     ModeResolver
+	sha      SHAChecker
 	newID    func() string
 	clock    func() time.Time
 
@@ -96,6 +109,11 @@ type Option func(*Service)
 // WithLauncher sets the QA worker launcher.
 func WithLauncher(launcher Launcher) Option {
 	return func(s *Service) { s.launcher = launcher }
+}
+
+// WithSHAChecker sets the commit availability check.
+func WithSHAChecker(sha SHAChecker) Option {
+	return func(s *Service) { s.sha = sha }
 }
 
 // WithMode sets the mode resolver.
@@ -165,6 +183,17 @@ func (s *Service) Trigger(ctx context.Context, workerID domain.SessionID, prURL 
 	if err != nil {
 		return TriggerResult{}, err
 	}
+	// Under the worker lock a running pass without a session is an orphan no
+	// launch can still complete, so it is ended before the decision.
+	ended, err := s.endOrphans(ctx, eval.runs)
+	if err != nil {
+		return TriggerResult{}, err
+	}
+	if ended > 0 {
+		if eval, err = s.evaluate(ctx, workerID); err != nil {
+			return TriggerResult{}, err
+		}
+	}
 	if len(eval.states) == 0 {
 		return TriggerResult{Mode: eval.mode}, &GateError{Reason: ReasonNoPR}
 	}
@@ -195,6 +224,16 @@ func (s *Service) Trigger(ctx context.Context, workerID domain.SessionID, prURL 
 	if s.launcher == nil {
 		return closed, ErrQAUnavailable
 	}
+	if s.sha == nil {
+		return closed, &GateError{Reason: ReasonSHAUnavailable}
+	}
+	available, err := s.sha.CommitExists(ctx, eval.worker, state.TargetSHA)
+	if err != nil {
+		return closed, err
+	}
+	if !available {
+		return closed, &GateError{Reason: ReasonSHAUnavailable}
+	}
 	run := domain.QARun{
 		ID: s.newID(), SessionID: workerID, PRURL: state.PRURL, TargetSHA: state.TargetSHA,
 		TriggerSource: source, Status: domain.ReviewRunRunning, CreatedAt: s.clock(),
@@ -205,11 +244,16 @@ func (s *Service) Trigger(ctx context.Context, workerID domain.SessionID, prURL 
 		}
 		return existingResult(closed, eval.runs, state)
 	}
-	if err := s.launcher.Launch(ctx, run); err != nil {
+	sessionID, err := s.launcher.Launch(ctx, run)
+	if err != nil {
 		run.Status, run.FailureReason = domain.ReviewRunFailed, FailureLaunchFailed
 		_, _ = s.store.FailQARun(ctx, run.ID, FailureLaunchFailed, s.clock())
 		closed.PR.Run = &run
 		return closed, fmt.Errorf("launch QA worker for run %s: %w", run.ID, err)
+	}
+	run.QASessionID = sessionID
+	if _, err := s.store.SetQARunSession(ctx, run.ID, sessionID); err != nil {
+		return closed, fmt.Errorf("record the QA session of run %s: %w", run.ID, err)
 	}
 	state.Run, state.Reason, state.CanStart, state.AutoStart = &run, qacore.QAReasonRunExists, false, false
 	return TriggerResult{Mode: eval.mode, PR: state, Run: run, Created: true}, nil
@@ -257,6 +301,73 @@ func (s *Service) Submit(ctx context.Context, workerID domain.SessionID, runID, 
 	endedAt := s.clock()
 	run.Status, run.Verdict, run.Scenarios, run.EndedAt = domain.ReviewRunComplete, verdict, scenarios, &endedAt
 	return run, nil
+}
+
+// ReconcileOrphans ends every running pass that can no longer get a report:
+// one whose QA session was never recorded, or whose QA session is gone or
+// terminated. A pass with a live session is left alone, so a live QA worker
+// is never duplicated.
+func (s *Service) ReconcileOrphans(ctx context.Context) error {
+	runs, err := s.store.ListRunningQARuns(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = s.reconcileRuns(ctx, runs)
+	return err
+}
+
+// reconcileRuns ends the orphaned passes among runs. It takes each worker's
+// lock in turn, so it waits for a launch in flight and judges the pass as it
+// is after that launch.
+func (s *Service) reconcileRuns(ctx context.Context, runs []domain.QARun) (int, error) {
+	ended := 0
+	for _, run := range runs {
+		if run.Status != domain.ReviewRunRunning {
+			continue
+		}
+		unlock := s.lockWorker(run.SessionID)
+		n, err := s.endOrphans(ctx, []domain.QARun{run})
+		unlock()
+		ended += n
+		if err != nil {
+			return ended, err
+		}
+	}
+	return ended, nil
+}
+
+// endOrphans ends the orphaned passes among runs. The caller holds each
+// pass's worker lock, so a launch in flight is never mistaken for an orphan.
+func (s *Service) endOrphans(ctx context.Context, runs []domain.QARun) (int, error) {
+	ended := 0
+	for _, run := range runs {
+		current, ok, err := s.store.GetQARun(ctx, run.ID)
+		if err != nil {
+			return ended, err
+		}
+		reason := ""
+		switch {
+		case !ok || current.Status != domain.ReviewRunRunning:
+		case current.QASessionID == "":
+			reason = FailureLaunchInterrupted
+		default:
+			session, found, err := s.store.GetSession(ctx, current.QASessionID)
+			if err != nil {
+				return ended, err
+			}
+			if !found || session.IsTerminated {
+				reason = FailureQASessionEnded
+			}
+		}
+		if reason == "" {
+			continue
+		}
+		if _, err := s.store.FailQARun(ctx, run.ID, reason, s.clock()); err != nil {
+			return ended, err
+		}
+		ended++
+	}
+	return ended, nil
 }
 
 func (s *Service) evaluate(ctx context.Context, workerID domain.SessionID) (evaluation, error) {

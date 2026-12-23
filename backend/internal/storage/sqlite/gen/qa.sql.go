@@ -56,7 +56,7 @@ func (q *Queries) FailQARun(ctx context.Context, arg FailQARunParams) (int64, er
 }
 
 const getQARun = `-- name: GetQARun :one
-SELECT id, session_id, pr_url, target_sha, trigger_source, status, verdict, scenarios, failure_reason, created_at, ended_at
+SELECT id, session_id, pr_url, target_sha, trigger_source, status, verdict, scenarios, failure_reason, created_at, ended_at, qa_session_id
 FROM qa_run WHERE id = ?
 `
 
@@ -75,13 +75,14 @@ func (q *Queries) GetQARun(ctx context.Context, id string) (QaRun, error) {
 		&i.FailureReason,
 		&i.CreatedAt,
 		&i.EndedAt,
+		&i.QaSessionID,
 	)
 	return i, err
 }
 
 const insertQARun = `-- name: InsertQARun :exec
-INSERT INTO qa_run (id, session_id, pr_url, target_sha, trigger_source, status, verdict, scenarios, failure_reason, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO qa_run (id, session_id, pr_url, target_sha, trigger_source, status, verdict, scenarios, failure_reason, created_at, qa_session_id)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `
 
 type InsertQARunParams struct {
@@ -95,6 +96,7 @@ type InsertQARunParams struct {
 	Scenarios     string
 	FailureReason string
 	CreatedAt     time.Time
+	QaSessionID   string
 }
 
 func (q *Queries) InsertQARun(ctx context.Context, arg InsertQARunParams) error {
@@ -109,12 +111,13 @@ func (q *Queries) InsertQARun(ctx context.Context, arg InsertQARunParams) error 
 		arg.Scenarios,
 		arg.FailureReason,
 		arg.CreatedAt,
+		arg.QaSessionID,
 	)
 	return err
 }
 
 const listQARunsBySession = `-- name: ListQARunsBySession :many
-SELECT id, session_id, pr_url, target_sha, trigger_source, status, verdict, scenarios, failure_reason, created_at, ended_at
+SELECT id, session_id, pr_url, target_sha, trigger_source, status, verdict, scenarios, failure_reason, created_at, ended_at, qa_session_id
 FROM qa_run WHERE session_id = ? ORDER BY created_at DESC, id DESC
 `
 
@@ -139,6 +142,7 @@ func (q *Queries) ListQARunsBySession(ctx context.Context, sessionID string) ([]
 			&i.FailureReason,
 			&i.CreatedAt,
 			&i.EndedAt,
+			&i.QaSessionID,
 		); err != nil {
 			return nil, err
 		}
@@ -151,4 +155,62 @@ func (q *Queries) ListQARunsBySession(ctx context.Context, sessionID string) ([]
 		return nil, err
 	}
 	return items, nil
+}
+
+const listRunningQARuns = `-- name: ListRunningQARuns :many
+SELECT id, session_id, pr_url, target_sha, trigger_source, status, verdict, scenarios, failure_reason, created_at, ended_at, qa_session_id
+FROM qa_run WHERE status = 'running' ORDER BY created_at ASC, id ASC
+`
+
+func (q *Queries) ListRunningQARuns(ctx context.Context) ([]QaRun, error) {
+	rows, err := q.db.QueryContext(ctx, listRunningQARuns)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []QaRun{}
+	for rows.Next() {
+		var i QaRun
+		if err := rows.Scan(
+			&i.ID,
+			&i.SessionID,
+			&i.PRURL,
+			&i.TargetSha,
+			&i.TriggerSource,
+			&i.Status,
+			&i.Verdict,
+			&i.Scenarios,
+			&i.FailureReason,
+			&i.CreatedAt,
+			&i.EndedAt,
+			&i.QaSessionID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const setQARunSession = `-- name: SetQARunSession :execrows
+UPDATE qa_run SET qa_session_id = ? WHERE id = ? AND status = 'running'
+`
+
+type SetQARunSessionParams struct {
+	QaSessionID string
+	ID          string
+}
+
+func (q *Queries) SetQARunSession(ctx context.Context, arg SetQARunSessionParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setQARunSession, arg.QaSessionID, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }

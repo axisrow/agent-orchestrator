@@ -27,20 +27,35 @@ type fixedMode qacore.Mode
 
 func (m fixedMode) QAMode(context.Context, domain.SessionRecord) qacore.Mode { return qacore.Mode(m) }
 
-type fakeLauncher struct {
-	mu    sync.Mutex
-	runs  []domain.QARun
-	fails bool
+// allowSHA stands in for a worker checkout that has every commit.
+type allowSHA struct{}
+
+func (allowSHA) CommitExists(context.Context, domain.SessionRecord, string) (bool, error) {
+	return true, nil
 }
 
-func (l *fakeLauncher) Launch(_ context.Context, run domain.QARun) error {
+type fakeLauncher struct {
+	mu      sync.Mutex
+	runs    []domain.QARun
+	fails   bool
+	session domain.SessionID
+	spawn   func(run domain.QARun) domain.SessionID
+}
+
+func (l *fakeLauncher) Launch(_ context.Context, run domain.QARun) (domain.SessionID, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.runs = append(l.runs, run)
 	if l.fails {
-		return errors.New("qa worker could not start")
+		return "", errors.New("qa worker could not start")
 	}
-	return nil
+	if l.spawn != nil {
+		return l.spawn(run), nil
+	}
+	if l.session == "" {
+		return "qa-session", nil
+	}
+	return l.session, nil
 }
 
 func (l *fakeLauncher) count() int {
@@ -77,13 +92,33 @@ func newFixture(t *testing.T) *fixture {
 	}
 	f.worker = rec.ID
 	f.seedPR(oldSHA)
+	// A real spawn records the QA session before the trigger stores the link;
+	// the stub launcher does the same so reconcile can find it.
+	f.launcher.spawn = func(domain.QARun) domain.SessionID {
+		qa, err := f.createQA()
+		if err != nil {
+			t.Errorf("create QA session: %v", err)
+		}
+		return qa
+	}
 	return f
+}
+
+// createQA records the QA worker session a real spawn would create.
+func (f *fixture) createQA() (domain.SessionID, error) {
+	now := time.Now().UTC()
+	rec, err := f.store.CreateSession(f.ctx, domain.SessionRecord{
+		ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode,
+		Metadata:  domain.SessionMetadata{Branch: "qa/qa-1", WorkspacePath: "/ws/qa"},
+		CreatedAt: now, UpdatedAt: now,
+	})
+	return rec.ID, err
 }
 
 // service builds a service on store with a fixed mode and the given launcher.
 func (f *fixture) service(store qasvc.Store, mode qacore.Mode, launcher qasvc.Launcher) *qasvc.Service {
 	f.t.Helper()
-	return qasvc.New(store, qasvc.WithMode(fixedMode(mode)), qasvc.WithLauncher(launcher), qasvc.WithClock(time.Now, func() string {
+	return qasvc.New(store, qasvc.WithMode(fixedMode(mode)), qasvc.WithLauncher(launcher), qasvc.WithSHAChecker(allowSHA{}), qasvc.WithClock(time.Now, func() string {
 		f.ids++
 		return fmt.Sprintf("qa-run-%d", f.ids)
 	}))
@@ -290,7 +325,7 @@ func TestTriggerOnePassUnderRacesAndRestart(t *testing.T) {
 		t.Fatalf("reopen store: %v", err)
 	}
 	defer reopened.Close()
-	next := qasvc.New(reopened, qasvc.WithMode(fixedMode(qacore.ModeManual)), qasvc.WithLauncher(f.launcher))
+	next := qasvc.New(reopened, qasvc.WithMode(fixedMode(qacore.ModeManual)), qasvc.WithLauncher(f.launcher), qasvc.WithSHAChecker(allowSHA{}))
 	res, err := next.Trigger(f.ctx, f.worker, "", domain.ReviewTriggerManual)
 	if err != nil || res.Created || len(runsOf(t, reopened, f.worker)) != 1 || f.launcher.count() != 1 {
 		t.Fatalf("trigger after restart created=%t err=%v runs=%d launched=%d, want the one recorded pass",

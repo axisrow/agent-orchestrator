@@ -19,6 +19,7 @@ type qaRun struct {
 	ID            string              `json:"id"`
 	PRURL         string              `json:"prUrl"`
 	TargetSHA     string              `json:"targetSha"`
+	QASessionID   string              `json:"qaSessionId"`
 	TriggerSource string              `json:"triggerSource"`
 	Status        string              `json:"status"`
 	Verdict       string              `json:"verdict"`
@@ -171,6 +172,15 @@ func (c *commandContext) submitQA(cmd *cobra.Command, args []string, opts qaSubm
 			return usageError{fmt.Errorf("usage: %s is required", flag.name)}
 		}
 	}
+	// The report describes the commit it is submitted from: a checkout at any
+	// other commit cannot vouch for the pass.
+	head, err := c.deps.CommandOutput(cmd.Context(), "git", "rev-parse", "--verify", "HEAD")
+	if err != nil {
+		return usageError{fmt.Errorf("--sha %s: this directory has no git checkout to submit from: %w", shortReviewSHA(targetSHA), err)}
+	}
+	if actual := strings.TrimSpace(string(head)); actual != targetSHA {
+		return usageError{fmt.Errorf("--sha %s: this checkout is at %s, submit from the exact commit", targetSHA, actual)}
+	}
 	var raw []byte
 	switch report := strings.TrimSpace(opts.report); report {
 	case "-":
@@ -248,6 +258,8 @@ func qaRunText(run qaRun) string {
 		return run.Verdict + " (" + strconv.Itoa(len(run.Scenarios)) + " scenario(s))"
 	case run.Status == string(domain.ReviewRunFailed):
 		return "failed (" + run.FailureReason + ")"
+	case run.QASessionID != "":
+		return run.Status + " (qa session " + run.QASessionID + ")"
 	default:
 		return run.Status
 	}
