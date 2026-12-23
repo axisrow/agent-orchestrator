@@ -7,3 +7,5 @@ ALTER TABLE qa_run ADD COLUMN qa_session_id TEXT NOT NULL DEFAULT '';
 CREATE INDEX qa_run_session_idx ON qa_run (qa_session_id) WHERE qa_session_id != '';
 
 -- +goose Down
+DROP INDEX IF EXISTS qa_run_session_idx;
+ALTER TABLE qa_run DROP COLUMN qa_session_id;
