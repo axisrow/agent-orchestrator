@@ -149,6 +149,9 @@ type projectConfig struct {
 	Orchestrator               roleOverride         `json:"orchestrator,omitempty"`
 	TrackerIntake              trackerIntakeConfig  `json:"trackerIntake,omitempty"`
 	AutoReview                 bool                 `json:"autoReview,omitempty"`
+	// QAMode must round-trip through set-config so a CLI edit of another
+	// field never silently turns a project's QA mode back off.
+	QAMode string `json:"qaMode,omitempty"`
 	// TerminateOnPRMerge must round-trip through set-config so a CLI edit of
 	// another field never silently turns the merge-teardown default off.
 	TerminateOnPRMerge bool `json:"terminateOnPrMerge,omitempty"`

@@ -76,15 +76,15 @@ func (l SessionLauncher) Launch(ctx context.Context, run domain.QARun) error {
 	if err != nil {
 		return err
 	}
-	_, _, _, err = l.Sessions.Spawn(ctx, QASpawnConfig(worker, project, run))
+	_, _, _, err = l.Sessions.Spawn(ctx, SpawnConfig(worker, project, run))
 	return err
 }
 
-// QASpawnConfig is the QA worker session started for one pass. It is
+// SpawnConfig is the QA worker session started for one pass. It is
 // review-only with automatic code review off, so it can never commit, push or
 // merge and never starts a second review of the commit it tests. Its prompt
 // carries the pass, the PR and the commit it tests and the submit command.
-func QASpawnConfig(worker domain.SessionRecord, project domain.ProjectRecord, run domain.QARun) ports.SpawnConfig {
+func SpawnConfig(worker domain.SessionRecord, project domain.ProjectRecord, run domain.QARun) ports.SpawnConfig {
 	harness := project.Config.Worker.Harness
 	if harness == "" {
 		harness = worker.Harness
