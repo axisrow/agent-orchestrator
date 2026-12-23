@@ -703,7 +703,7 @@ func (s *Service) RemoveUnusedManagedReleases(ctx context.Context) {
 		// gate acquisition. TryLock never waits while holding mu.
 		s.mu.Lock()
 		job, exists := s.jobs[target]
-		locked := !(exists && activeStatus(job.Status)) && gate.TryLock()
+		locked := (!exists || !activeStatus(job.Status)) && gate.TryLock()
 		s.mu.Unlock()
 		if !locked {
 			continue
