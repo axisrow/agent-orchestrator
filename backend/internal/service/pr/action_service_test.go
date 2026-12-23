@@ -24,6 +24,19 @@ type fakeActionStore struct {
 	published   []string
 }
 
+// Ordinary action fixtures model workers without a project QA policy.
+func (f *fakeActionStore) GetSession(context.Context, domain.SessionID) (domain.SessionRecord, bool, error) {
+	return domain.SessionRecord{}, true, nil
+}
+
+func (f *fakeActionStore) GetProject(context.Context, string) (domain.ProjectRecord, bool, error) {
+	return domain.ProjectRecord{}, false, nil
+}
+
+func (f *fakeActionStore) ListQARunsBySession(context.Context, domain.SessionID) ([]domain.QARun, error) {
+	return nil, nil
+}
+
 func (f *fakeActionStore) GetPR(context.Context, string) (domain.PullRequest, bool, error) {
 	return f.pr, f.ok, nil
 }

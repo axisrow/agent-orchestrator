@@ -305,8 +305,9 @@ func (s *Service) Submit(ctx context.Context, workerID domain.SessionID, runID, 
 
 // ReconcileOrphans ends every running pass that can no longer get a report:
 // one whose QA session was never recorded, or whose QA session is gone or
-// terminated. A pass with a live session is left alone, so a live QA worker
-// is never duplicated.
+// terminated, or whose exited QA session has a closed automatic retry
+// episode. A pass with a live or retrying session is left alone, so a QA
+// worker is never duplicated.
 func (s *Service) ReconcileOrphans(ctx context.Context) error {
 	runs, err := s.store.ListRunningQARuns(ctx)
 	if err != nil {
@@ -355,7 +356,12 @@ func (s *Service) endOrphans(ctx context.Context, runs []domain.QARun) (int, err
 			if err != nil {
 				return ended, err
 			}
-			if !found || session.IsTerminated {
+			// Exited alone is not final: the launch supervisor may be
+			// starting or waiting to restart the session. A closed episode
+			// is durable evidence it cannot return without manual action.
+			retryEnded := session.Activity.State == domain.ActivityExited &&
+				session.ProvisionAttempts != nil && session.ProvisionAttempts.Done
+			if !found || session.IsTerminated || retryEnded {
 				reason = FailureQASessionEnded
 			}
 		}
