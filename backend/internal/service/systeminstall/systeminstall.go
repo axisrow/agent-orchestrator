@@ -163,6 +163,9 @@ type Plan struct {
 	// managed installs this update side by side in AO's versioned directory
 	// (see managed.go) instead of rewriting the installed copy.
 	managed bool
+	// beforeManagedActivation acquires the launch gate after isolated staging.
+	// It is set only for a daemon-owned update of an already verified release.
+	beforeManagedActivation func(context.Context) error
 	// managedPin is the release a managed reinstall installs again.
 	managedPin string
 	// alsoChanges are other harnesses whose executable the run makes
@@ -884,11 +887,41 @@ func (s *Service) StartAgentOperation(ctx context.Context, target Target, method
 	}
 	workerRelease := releaseHarness
 	releaseHarness = nil
+	// The persisted active job reserves the target against other installers.
+	// An already verified managed release can keep serving launches while the
+	// replacement is staged; only its activation needs the exclusive gate.
+	stageAlongside := workerRelease != nil && operation == AgentOperationUpdate &&
+		plan.managed && len(plan.alsoChanges) == 0 && s.effectiveUpdateLevel(plan.UpdateWhileRunning) == UpdateWhileRunningSafe &&
+		s.canStageAlongsideManagedRelease(target, baseline)
+	if stageAlongside {
+		workerRelease()
+		workerRelease = nil
+	}
 	go func() { //nolint:gosec // bounded daemon-owned worker intentionally outlives the request.
 		defer s.workers.Done()
-		if workerRelease != nil {
-			defer workerRelease()
+		if stageAlongside {
+			plan.beforeManagedActivation = func(ctx context.Context) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				gate := s.harnessGate(domain.AgentHarness(target))
+				s.setHarnessChanging(target, true)
+				if !tryLockFor(gate, 2*time.Second) {
+					s.setHarnessChanging(target, false)
+					return &HarnessActiveError{Target: target, Starting: true, Level: UpdateWhileRunningBlocked}
+				}
+				workerRelease = func() {
+					s.setHarnessChanging(target, false)
+					gate.Unlock()
+				}
+				return ctx.Err()
+			}
 		}
+		defer func() {
+			if workerRelease != nil {
+				workerRelease()
+			}
+		}()
 		s.runAgentOperation(s.backgroundContext, plan, operation, job, baseline)
 	}()
 	return initial, nil

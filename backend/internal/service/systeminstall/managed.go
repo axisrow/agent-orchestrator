@@ -129,6 +129,27 @@ func (s *Service) readManagedRecord(target Target) (managedRecord, bool) {
 	return record, true
 }
 
+// canStageAlongsideManagedRelease is conservative: only a verified, settled
+// managed release is eligible. First installs and unknown/partially committed
+// releases retain the original exclusive gate.
+func (s *Service) canStageAlongsideManagedRelease(target Target, baseline *installedBaseline) bool {
+	if baseline == nil || !baseline.verified || baseline.version == "" || !s.isManagedPath(baseline.path) {
+		return false
+	}
+	record, ok := s.readManagedRecord(target)
+	dir := s.managedTargetDir(target)
+	if !ok || record.Dir != s.currentManagedRelease(dir) {
+		return false
+	}
+	resolved, err := filepath.EvalSymlinks(baseline.path)
+	expected, expectedErr := filepath.EvalSymlinks(filepath.Join(dir, "versions", record.Dir, record.BinRel))
+	if err != nil || expectedErr != nil || resolved != expected {
+		return false
+	}
+	_, err = os.Stat(filepath.Join(dir, unsettledMarker))
+	return os.IsNotExist(err)
+}
+
 // managedCLINames fixes the executable a managed install puts in bin/ for
 // targets whose resolved binary has another name: OpenCode v2 resolves its own
 // opencode-v2 launcher but installs bin/opencode.
@@ -376,6 +397,11 @@ func (s *Service) runManagedInstall(ctx context.Context, plan Plan, baseline *in
 		wanted, okWanted := scheme.parse(pin)
 		if comparison, okCompare := scheme.compare(installed, wanted); okInstalled && okWanted && okCompare && comparison < 0 {
 			return installFailed(fmt.Sprintf("The new %s reports %s, not %s.", cli, version, pin), nil)
+		}
+	}
+	if plan.beforeManagedActivation != nil {
+		if err := plan.beforeManagedActivation(ctx); err != nil {
+			return installFailed("Could not acquire the launch gate to activate the staged release.", err)
 		}
 	}
 	previous := s.currentManagedRelease(targetDir)
@@ -652,6 +678,16 @@ func (s *Service) RemoveUnusedManagedReleases(ctx context.Context) {
 		target := Target(entry.Name())
 		gate := s.harnessGate(domain.AgentHarness(target))
 		if !gate.TryLock() {
+			continue
+		}
+		// A managed update can stage under an active job without the launch
+		// gate. Do not remove its not-yet-current release directory.
+		s.mu.Lock()
+		job, exists := s.jobs[target]
+		active := exists && activeStatus(job.Status)
+		s.mu.Unlock()
+		if active {
+			gate.Unlock()
 			continue
 		}
 		// Read with launches and updates held off, so neither the current
