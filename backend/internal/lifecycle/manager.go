@@ -2197,6 +2197,16 @@ func (m *Manager) terminate(ctx context.Context, id domain.SessionID, unlessLaun
 	}
 }
 
+// WriteSessionRow runs a session row write under the lifecycle lock, so it
+// cannot interleave with a lifecycle decision being made for the same row,
+// such as MarkTerminatedIfUnlaunched. write must not call back into this
+// manager.
+func (m *Manager) WriteSessionRow(ctx context.Context, write func(context.Context) error) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return write(ctx)
+}
+
 // finalizeTerminatedReports retires a terminated session's undelivered report
 // batches terminally (fork issue #279): a source that will never turn again
 // must not leave its reports cycling through the recipient's safe-point drain

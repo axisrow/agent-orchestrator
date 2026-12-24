@@ -2635,6 +2635,14 @@ func TestMarkTerminatedRetriesFinalizationAfterSameLaunchRevisionChange(t *testi
 	}
 }
 
+// unlaunched seeds a row that no start has committed to.
+func unlaunched(id domain.SessionID) domain.SessionRecord {
+	rec := working(id)
+	rec.Activity = domain.Activity{State: domain.ActivityIdle, LastActivityAt: time.Now()}
+	rec.FirstSignalAt = time.Time{}
+	return rec
+}
+
 func TestMarkTerminatedIfUnlaunchedStandsDownWhenAStartCommitsAfterTheRead(t *testing.T) {
 	for name, commit := range map[string]domain.SessionMetadata{
 		"runtime handle":        {RuntimeHandleID: "relaunched", RuntimeLaunchID: "launch-2"},
@@ -2642,10 +2650,7 @@ func TestMarkTerminatedIfUnlaunchedStandsDownWhenAStartCommitsAfterTheRead(t *te
 	} {
 		t.Run(name, func(t *testing.T) {
 			m, st, _ := newManager()
-			rec := working("mer-1")
-			rec.Activity = domain.Activity{State: domain.ActivityIdle, LastActivityAt: time.Now()}
-			rec.FirstSignalAt = time.Time{}
-			st.sessions[rec.ID] = rec
+			st.sessions["mer-1"] = unlaunched("mer-1")
 			// The start commits after the first read and before the write.
 			finalizer := &fakeUsageFinalizer{store: st}
 			finalizer.onFinalize = func(id domain.SessionID, _ string, _ int64) error {
@@ -2653,11 +2658,11 @@ func TestMarkTerminatedIfUnlaunchedStandsDownWhenAStartCommitsAfterTheRead(t *te
 			}
 			m.SetUsageFinalizer(finalizer)
 
-			terminated, err := m.MarkTerminatedIfUnlaunched(ctx, rec.ID)
+			terminated, err := m.MarkTerminatedIfUnlaunched(ctx, "mer-1")
 			if terminated || err != nil {
 				t.Fatalf("MarkTerminatedIfUnlaunched() = %t, %v; want it to stand down", terminated, err)
 			}
-			if got := st.sessions[rec.ID]; got.IsTerminated {
+			if got := st.sessions["mer-1"]; got.IsTerminated {
 				t.Fatalf("a start that committed after the read was terminated: %+v", got)
 			}
 		})
@@ -2665,9 +2670,7 @@ func TestMarkTerminatedIfUnlaunchedStandsDownWhenAStartCommitsAfterTheRead(t *te
 }
 
 func TestMarkTerminatedIfUnlaunchedOnlyTerminatesARowNoStartCommittedTo(t *testing.T) {
-	neverStarted := working("mer-1")
-	neverStarted.Activity = domain.Activity{State: domain.ActivityIdle, LastActivityAt: time.Now()}
-	neverStarted.FirstSignalAt = time.Time{}
+	neverStarted := unlaunched("mer-1")
 	alreadyTerminated := neverStarted
 	alreadyTerminated.IsTerminated = true
 	claimed := neverStarted
@@ -2695,6 +2698,67 @@ func TestMarkTerminatedIfUnlaunchedOnlyTerminatesARowNoStartCommittedTo(t *testi
 				t.Fatalf("row terminated = %t, metadata kept = %t; want %t, true", got.IsTerminated, got.Metadata == tc.row.Metadata, wantRowTerminated)
 			}
 		})
+	}
+}
+
+// parkedWriteStore holds the lifecycle manager's first row write inside the
+// lifecycle lock until the test releases it, and persists provisioning state.
+type parkedWriteStore struct {
+	*fakeStore
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (s *parkedWriteStore) UpdateSession(ctx context.Context, rec domain.SessionRecord) error {
+	s.once.Do(func() {
+		close(s.entered)
+		<-s.release
+	})
+	return s.fakeStore.UpdateSession(ctx, rec)
+}
+
+func (s *parkedWriteStore) SetSessionProvisionState(_ context.Context, id domain.SessionID, state domain.SessionProvisionState, _ string, _ time.Time) (bool, error) {
+	rec := s.sessions[id]
+	rec.ProvisionState = state
+	s.sessions[id] = rec
+	return true, nil
+}
+
+func TestWriteSessionRowWaitsForATerminationBeingDecided(t *testing.T) {
+	st := &parkedWriteStore{fakeStore: newFakeStore(), entered: make(chan struct{}), release: make(chan struct{})}
+	st.sessions["mer-1"] = unlaunched("mer-1")
+	m := New(st, &fakeMessenger{})
+
+	terminated := make(chan error, 1)
+	go func() {
+		_, err := m.MarkTerminatedIfUnlaunched(ctx, "mer-1")
+		terminated <- err
+	}()
+	<-st.entered
+
+	provisioned := make(chan error, 1)
+	go func() {
+		provisioned <- m.WriteSessionRow(ctx, func(ctx context.Context) error {
+			_, err := st.SetSessionProvisionState(ctx, "mer-1", domain.SessionProvisionProvisioning, "", time.Now())
+			return err
+		})
+	}()
+	select {
+	case err := <-provisioned:
+		t.Fatalf("a start's provisioning write landed inside the termination's write: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(st.release)
+	if err := <-terminated; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-provisioned; err != nil {
+		t.Fatal(err)
+	}
+	got := st.sessions["mer-1"]
+	if !got.IsTerminated || got.ProvisionState != domain.SessionProvisionProvisioning {
+		t.Fatalf("row terminated = %t, provision state = %q; want the termination and, after it, the provisioning write", got.IsTerminated, got.ProvisionState)
 	}
 }
 

@@ -1997,6 +1997,7 @@
 	"terminal.preparingOrchestrator": "Orchestrator-Terminal wird vorbereitet. Das kann einen Moment dauern, während AO den Workspace erstellt und den Agent startet.",
 	"terminal.preparingWorker": "Worker-Terminal wird vorbereitet. Das kann einen Moment dauern, während AO den Workspace erstellt und den Agent startet.",
 	"terminal.reattaching": "Terminal getrennt — wird erneut verbunden…",
+	"terminal.readOnlyNotice": "Nur Ansehen — Eingabe deaktiviert",
 	"terminal.restoreSession": "Sitzung wiederherstellen",
 	"terminal.restoreToContinue": "Stellen Sie die Sitzung wieder her, um ein Live-Terminal anzubinden und weiterzuschreiben.",
 	"terminal.reviewerEnded": "Dieses Reviewer-Terminal wurde beendet. Führen Sie das Review im Zusammenfassungs-Panel erneut aus oder wechseln Sie zurück zum Agent-Terminal.",

@@ -3484,6 +3484,43 @@ func (q *Queries) SelectConversationTurnByProviderID(ctx context.Context, arg Se
 	return i, err
 }
 
+const selectConversationTurnPromptOrigins = `-- name: SelectConversationTurnPromptOrigins :many
+SELECT DISTINCT CAST(turn_id AS TEXT) AS turn_id, origin
+FROM conversation_messages
+WHERE conversation_id = ?1
+  AND turn_id IS NOT NULL AND role = 'user' AND origin IN ('human', 'automation')
+`
+
+type SelectConversationTurnPromptOriginsRow struct {
+	TurnID string
+	Origin domain.MessageOrigin
+}
+
+// What prompted each turn, independent of timeline pagination: a page boundary
+// must not erase the fact that a turn was started by a human or an event.
+func (q *Queries) SelectConversationTurnPromptOrigins(ctx context.Context, conversationID string) ([]SelectConversationTurnPromptOriginsRow, error) {
+	rows, err := q.db.QueryContext(ctx, selectConversationTurnPromptOrigins, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []SelectConversationTurnPromptOriginsRow{}
+	for rows.Next() {
+		var i SelectConversationTurnPromptOriginsRow
+		if err := rows.Scan(&i.TurnID, &i.Origin); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const selectConversationTurns = `-- name: SelectConversationTurns :many
 WITH RECURSIVE active_path(branch_id, max_sequence) AS (
     SELECT conversations.active_branch_id, CAST(NULL AS INTEGER)

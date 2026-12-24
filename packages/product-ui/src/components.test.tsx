@@ -145,7 +145,7 @@ describe("portable leaf components", () => {
 
 		expect(screen.getByText("Review required")).toBeInTheDocument();
 		expect(screen.getByRole("link", { name: "Checks running" })).toBeInTheDocument();
-		expect(container.querySelector(".animate-spin")).toBeInTheDocument();
+		expect(container.querySelector(".motion-safe\\:animate-spin")).toBeInTheDocument();
 		expect(container.querySelector(".animate-status-pulse")).not.toBeInTheDocument();
 		expect(container.querySelector(".text-status-validating")).toBeInTheDocument();
 	});
@@ -201,7 +201,7 @@ describe("portable leaf components", () => {
 		const cases: Array<{ tone: PRDisplayTone; breathe?: boolean; glyph: string; toneClass: string }> = [
 			{ tone: "success", glyph: ".size-dot-sm", toneClass: ".text-success" },
 			{ tone: "error", glyph: ".size-dot-sm", toneClass: ".text-error" },
-			{ tone: "validating", breathe: true, glyph: ".animate-spin", toneClass: ".text-status-validating" },
+			{ tone: "validating", breathe: true, glyph: ".motion-safe\\:animate-spin", toneClass: ".text-status-validating" },
 		];
 		for (const c of cases) {
 			const { container } = render(

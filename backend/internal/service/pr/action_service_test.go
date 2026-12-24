@@ -288,6 +288,56 @@ func TestActionServiceMerge_FailsClosedForStaleHeadOrReadiness(t *testing.T) {
 	if !errors.Is(err, ErrPRPreconditions) || scm.mergeCalls != 0 {
 		t.Fatalf("pending CI error = %v, calls = %d", err, scm.mergeCalls)
 	}
+
+	pr, scm = mergeableActionFixture()
+	scm.observation.CI.HeadSHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	svc = NewActionService(ActionDeps{Store: &fakeActionStore{pr: pr, ok: true}, Reader: scm, Merger: scm})
+	_, err = svc.Merge(context.Background(), MergeRequest{PRID: "42", PRURL: pr.URL, ExpectedHeadSHA: pr.HeadSHA})
+	if !errors.Is(err, ErrPRPreconditions) || scm.mergeCalls != 0 {
+		t.Fatalf("CI of another head error = %v, calls = %d", err, scm.mergeCalls)
+	}
+}
+
+// GitHub keeps an approval in force after later pushes unless the branch
+// dismisses stale reviews, so an approved decision counts only with an
+// approving review of the head being merged.
+func TestActionServiceMerge_ApprovedDecisionNeedsAnApprovalOfTheHead(t *testing.T) {
+	const (
+		head      = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		earlier   = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		approved  = string(domain.ReviewApproved)
+		commented = string(domain.ReviewNone)
+	)
+	for _, tc := range []struct {
+		name    string
+		reviews []ports.SCMReviewSummaryObservation
+		merges  bool
+	}{
+		{name: "approved on the head", merges: true, reviews: []ports.SCMReviewSummaryObservation{{ID: "r1", State: approved, TargetSHA: strings.ToUpper(head)}}},
+		{name: "re-approved after a push", merges: true, reviews: []ports.SCMReviewSummaryObservation{{ID: "r1", State: approved, TargetSHA: earlier}, {ID: "r2", State: approved, TargetSHA: head}}},
+		{name: "approved on an earlier head", reviews: []ports.SCMReviewSummaryObservation{{ID: "r1", State: approved, TargetSHA: earlier}}},
+		{name: "approval missing from the listed reviews"},
+		{name: "only a comment on the head", reviews: []ports.SCMReviewSummaryObservation{{ID: "r1", State: commented, TargetSHA: head}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pr, scm := mergeableActionFixture()
+			scm.observation.Provider = "github"
+			scm.review = ports.SCMReviewObservation{Decision: approved, Reviews: tc.reviews}
+			svc := NewActionService(ActionDeps{Store: &fakeActionStore{pr: pr, ok: true}, Reader: scm, Merger: scm})
+			_, err := svc.Merge(context.Background(), MergeRequest{PRID: "42", PRURL: pr.URL, ExpectedHeadSHA: pr.HeadSHA})
+			if tc.merges != (err == nil) || tc.merges != (scm.mergeCalls == 1) {
+				t.Fatalf("err = %v, calls = %d, want merged = %v", err, scm.mergeCalls, tc.merges)
+			}
+		})
+	}
+
+	pr, scm := mergeableActionFixture()
+	scm.observation.Provider = "gitlab"
+	scm.review = ports.SCMReviewObservation{Decision: approved}
+	svc := NewActionService(ActionDeps{Store: &fakeActionStore{pr: pr, ok: true}, Reader: scm, Merger: scm})
+	if _, err := svc.Merge(context.Background(), MergeRequest{PRID: "42", PRURL: pr.URL, ExpectedHeadSHA: pr.HeadSHA}); err != nil || scm.mergeCalls != 1 {
+		t.Fatalf("an approval without review commits still merges off GitLab: err = %v, calls = %d", err, scm.mergeCalls)
+	}
 }
 
 // A failed provider refresh (network outage, rate limit, timeout) arrives as an
