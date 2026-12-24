@@ -42,7 +42,7 @@ func (m *Manager) noteInterruptedTerminalRecovery(rec domain.SessionRecord) erro
 		rec.Metadata.AgentSessionID == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
 	// Do not refresh an existing intent's age.
@@ -59,12 +59,12 @@ func (m *Manager) noteInterruptedTerminalRecovery(rec domain.SessionRecord) erro
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
-	if _, err = f.Write(b); err != nil {
+	defer func() { _ = os.Remove(f.Name()) }()
+	if _, err := f.Write(b); err != nil {
 		_ = f.Close()
 		return err
 	}
-	if err = f.Close(); err != nil {
+	if err := f.Close(); err != nil {
 		return err
 	}
 	return os.Rename(f.Name(), path)
