@@ -884,7 +884,49 @@ describe("prCardPresentation AO review verdict", () => {
 				previousRun: aoRun({ id: "run-0", verdict: "changes_requested" }),
 			}),
 		);
-		expect(aoRow(presentation)).toMatchObject({ label: "AO review outdated", detail: "AO review: changes requested" });
+		// The stale verdict holds the merge gate (issue #514), so it is no passive row.
+		expect(aoRow(presentation)).toMatchObject({ label: "AO review outdated", detail: "AO review: changes requested", tone: "warning" });
+	});
+
+	// Issue #514: AO requested changes, the worker pushed a fix, and nothing has
+	// reviewed the new head. The provider is satisfied (no checks, no review rule,
+	// mergeable, no open threads), so the AO verdict is the only fact left that
+	// can hold the merge, and it must until AO approves the head that is there now.
+	describe("Merge gate after AO requested changes", () => {
+		const pr = summary({
+			headSha: "def456",
+			ci: { autoInjectCI: true, state: "none", failingChecks: [] },
+			...noReviewRequired,
+		});
+		const delivered = (id: string, targetSha: string, verdict: ReviewRunFacts["verdict"]) =>
+			aoRun({ id, targetSha, verdict, status: "delivered", publishState: "published" });
+		const changesRequested = delivered("run-old", "abc123", "changes_requested");
+		const card = (ao: PRReviewState) => prCardPresentation(pr, ao);
+
+		it("stays closed on a new head no review has run against, and says why", () => {
+			const ao = aoReview({ status: "needs_review", targetSha: "def456", previousRun: changesRequested });
+			expect(prCanMerge(pr, ao)).toBe(false);
+			expect(card(ao).primary).toMatchObject({ label: "Merge blocked", tone: "warning" });
+			expect(card(ao).readiness).toMatchObject({
+				label: "Not mergeable yet",
+				detail: "AO review requested changes. A re-review must approve the latest commit before this PR can merge.",
+			});
+			expect(aoRow(card(ao))).toMatchObject({ label: "AO review outdated", tone: "warning" });
+		});
+
+		it("stays closed on the head that got the verdict, open threads or not", () => {
+			const ao = aoReview({ status: "changes_requested", targetSha: "def456", latestRun: delivered("run-new", "def456", "changes_requested") });
+			expect(prCanMerge(pr, ao)).toBe(false);
+			// Right after a push the reviews query still shows the old head as current.
+			expect(prCanMerge(pr, aoReview({ status: "changes_requested", targetSha: "abc123", latestRun: changesRequested }))).toBe(false);
+		});
+
+		it("opens once AO approves the current head", () => {
+			const ao = aoReview({ status: "up_to_date", targetSha: "def456", latestRun: delivered("run-new", "def456", "approved"), previousRun: changesRequested });
+			expect(prCanMerge(pr, ao)).toBe(true);
+			expect(card(ao).primary).toMatchObject({ label: "Ready to merge" });
+			expect(card(ao).readiness).toMatchObject({ label: "Mergeable", tone: "success" });
+		});
 	});
 
 	it("omits the AO row when the session has no review-run data", () => {
