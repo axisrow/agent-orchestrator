@@ -67,6 +67,8 @@ func TestCoordinatorDrainsUnreadIntoOneBatchImmediately(t *testing.T) {
 // Pull semantics leave a temporarily recipient-less project unread — absence
 // claims nothing and never terminalizes — while other projects drain in the
 // same pass, and delivery resumes once a replacement orchestrator is back.
+// The unread rows carry the readable no-recipient reason meanwhile (fork
+// issue #541), and the first real claim clears it again.
 func TestCoordinatorNoOrchestratorLeavesUnreadWithoutStarvingOthers(t *testing.T) {
 	now := time.Date(2026, 9, 14, 11, 0, 0, 0, time.UTC)
 	store := newCoordinatorStore(now)
@@ -85,11 +87,13 @@ func TestCoordinatorNoOrchestratorLeavesUnreadWithoutStarvingOthers(t *testing.T
 	if len(delivery.submissions) != 1 || delivery.submissions[0].target != "orch-q" {
 		t.Fatalf("starved submissions = %#v", delivery.submissions)
 	}
-	if rec := store.reports[0]; rec.DeliveryState != domain.ReportPending || rec.DeliveryAttempts != 0 || rec.LastError != "" {
-		t.Fatalf("absent-recipient record = %+v, want untouched unread", rec)
+	if rec := store.reports[0]; rec.DeliveryState != domain.ReportPending || rec.DeliveryAttempts != 0 ||
+		rec.LastError != "project has no active orchestrator" {
+		t.Fatalf("absent-recipient record = %+v, want unread with the no-recipient reason", rec)
 	}
 
-	// The orchestrator returns and the mailbox drains at the next pass.
+	// The orchestrator returns and the mailbox drains at the next pass; the
+	// claim clears the no-recipient label it never had to survive.
 	store.sessions = append(store.sessions, domain.SessionRecord{ID: "replacement", ProjectID: "p", Kind: domain.KindOrchestrator, Mode: domain.SessionModeChat, CreatedAt: now.Add(time.Second), Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: now}})
 	if _, err := c.RunDue(ctx); err != nil {
 		t.Fatal(err)
@@ -99,6 +103,9 @@ func TestCoordinatorNoOrchestratorLeavesUnreadWithoutStarvingOthers(t *testing.T
 	}
 	if store.acked != 2 {
 		t.Fatalf("acked = %d, want 2", store.acked)
+	}
+	if rec := store.reports[0]; rec.DeliveryState != domain.ReportAcknowledged || rec.LastError != "" {
+		t.Fatalf("delivered record = %+v, want acknowledged with the label cleared", rec)
 	}
 }
 
@@ -805,6 +812,7 @@ func (s *coordinatorStore) ClaimPendingReportBatch(_ context.Context, project do
 			s.reports[i].DeliveryBatchID = batchID
 			s.reports[i].DeliveryAttempts++
 			s.reports[i].DeliveryState, s.reports[i].ClaimToken, s.reports[i].ClaimedAt = domain.ReportClaimed, token, at
+			s.reports[i].LastError = ""
 			claimed = append(claimed, s.reports[i])
 		}
 	}
@@ -874,6 +882,21 @@ func (s *coordinatorStore) ExpireStaleReportDeliveries(_ context.Context, cutoff
 		if s.reports[i].DeliveryState == domain.ReportPending && s.reports[i].CreatedAt.Before(cutoff) {
 			s.reports[i].DeliveryState = domain.ReportStale
 			s.reports[i].LastError = "expired unread past the delivery ledger window"
+			count++
+		}
+	}
+	return count, nil
+}
+
+// MarkPendingReportsRecipientless mirrors the store: unread rows take the
+// reason without a claim, and a repeat stamp with the same reason is a no-op.
+func (s *coordinatorStore) MarkPendingReportsRecipientless(_ context.Context, project domain.ProjectID, reason string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	count := 0
+	for i := range s.reports {
+		if s.reports[i].ProjectID == project && s.reports[i].DeliveryState == domain.ReportPending && s.reports[i].LastError != reason {
+			s.reports[i].LastError = reason
 			count++
 		}
 	}

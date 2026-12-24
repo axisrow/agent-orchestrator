@@ -1997,6 +1997,7 @@
 	"terminal.preparingOrchestrator": "オーケストレーターターミナルを準備中です。AO がワークスペースを作成しエージェントを起動する間、少し時間がかかることがあります。",
 	"terminal.preparingWorker": "ワーカーターミナルを準備中です。AO がワークスペースを作成しエージェントを起動する間、少し時間がかかることがあります。",
 	"terminal.reattaching": "ターミナルが切断されました — 再接続中…",
+	"terminal.readOnlyNotice": "表示のみ — 入力は無効",
 	"terminal.restoreSession": "セッションを復元",
 	"terminal.restoreToContinue": "セッションを復元してライブターミナルを接続し、入力を続けてください。",
 	"terminal.reviewerEnded": "このレビュアーターミナルは終了しました。サマリーパネルからレビューを再実行するか、エージェントターミナルに戻ってください。",

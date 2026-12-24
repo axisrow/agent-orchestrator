@@ -163,6 +163,9 @@ type Plan struct {
 	// managed installs this update side by side in AO's versioned directory
 	// (see managed.go) instead of rewriting the installed copy.
 	managed bool
+	// beforeManagedActivation acquires the launch gate after isolated staging.
+	// It is set only for a daemon-owned update of an already verified release.
+	beforeManagedActivation func(context.Context) error
 	// managedPin is the release a managed reinstall installs again.
 	managedPin string
 	// alsoChanges are other harnesses whose executable the run makes
@@ -709,8 +712,7 @@ func (s *Service) StartAgentOperation(ctx context.Context, target Target, method
 		}
 		s.setHarnessChanging(target, true)
 		releaseHarness = func() {
-			s.setHarnessChanging(target, false)
-			gate.Unlock()
+			s.releaseHarnessChange(target, gate)
 		}
 		defer func() {
 			if releaseHarness != nil {
@@ -884,11 +886,40 @@ func (s *Service) StartAgentOperation(ctx context.Context, target Target, method
 	}
 	workerRelease := releaseHarness
 	releaseHarness = nil
+	// The persisted active job reserves the target against other installers.
+	// An already verified managed release can keep serving launches while the
+	// replacement is staged; only its activation needs the exclusive gate.
+	stageAlongside := workerRelease != nil && operation == AgentOperationUpdate &&
+		plan.managed && len(plan.alsoChanges) == 0 && s.effectiveUpdateLevel(plan.UpdateWhileRunning) == UpdateWhileRunningSafe &&
+		s.canStageAlongsideManagedRelease(target, baseline)
+	if stageAlongside {
+		workerRelease()
+		workerRelease = nil
+	}
 	go func() { //nolint:gosec // bounded daemon-owned worker intentionally outlives the request.
 		defer s.workers.Done()
-		if workerRelease != nil {
-			defer workerRelease()
+		if stageAlongside {
+			plan.beforeManagedActivation = func(ctx context.Context) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				gate := s.harnessGate(domain.AgentHarness(target))
+				s.setHarnessChanging(target, true)
+				if !tryLockFor(gate, 2*time.Second) {
+					s.setHarnessChanging(target, false)
+					return &HarnessActiveError{Target: target, Starting: true, Level: UpdateWhileRunningBlocked}
+				}
+				workerRelease = func() {
+					s.releaseHarnessChange(target, gate)
+				}
+				return ctx.Err()
+			}
 		}
+		defer func() {
+			if workerRelease != nil {
+				workerRelease()
+			}
+		}()
 		s.runAgentOperation(s.backgroundContext, plan, operation, job, baseline)
 	}()
 	return initial, nil
@@ -939,6 +970,25 @@ func (s *Service) harnessGate(harness domain.AgentHarness) *sync.RWMutex {
 	return gate
 }
 
+// tryHarnessLaunch checks the pending writer and takes the read lease under
+// the same service mutex. An activation that has announced its intent may not
+// be starved by later readers while it waits for already admitted launches.
+// TryRLock is non-blocking, so this never holds mu while waiting on a gate.
+func (s *Service) tryHarnessLaunch(target Target, gate *sync.RWMutex) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.changing[target] && gate.TryRLock()
+}
+
+// releaseHarnessChange clears the admission fence and unlocks atomically
+// from the perspective of tryHarnessLaunch.
+func (s *Service) releaseHarnessChange(target Target, gate *sync.RWMutex) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.changing, target)
+	gate.Unlock()
+}
+
 // TryBeginHarnessUse prevents session launches from racing replacement of the
 // selected harness executable. The returned release must be called after launch.
 // A launch waits briefly for a running job to finish (harnessUseWait) and then
@@ -948,7 +998,7 @@ func (s *Service) harnessGate(harness domain.AgentHarness) *sync.RWMutex {
 func (s *Service) TryBeginHarnessUse(harness domain.AgentHarness) (func(), error) {
 	gate := s.harnessGate(harness)
 	waitStart := time.Now()
-	if !gate.TryRLock() && !s.waitForHarnessChange(Target(harness), gate) {
+	if !s.tryHarnessLaunch(Target(harness), gate) && !s.waitForHarnessChange(Target(harness), gate) {
 		return nil, s.harnessInstallActiveError(Target(harness), time.Since(waitStart))
 	}
 	if IsAgentTarget(Target(harness)) {
@@ -1461,29 +1511,38 @@ func (s *Service) transitionAgentJob(job *Job, status Status, output, errorMessa
 func (s *Service) finishAgentJob(job *Job, status Status, output, errorMessage, resolvedPath string) {
 	now := time.Now().UTC()
 	s.mu.Lock()
-	job.Status = status
-	job.Output = combineOutput(job.Output, output)
-	job.Error = errorMessage
+	// Keep the target reserved by its active in-memory job until its terminal
+	// snapshot is written. Managed staging may not hold the launch gate, so
+	// exposing a terminal status early lets a new operation overwrite its
+	// durable row before this worker's older final write reaches the store.
+	snapshot := *job
+	snapshot.Status = status
+	snapshot.Output = combineOutput(snapshot.Output, output)
+	snapshot.Error = errorMessage
 	if resolvedPath != "" {
-		job.ExpectedDestination = resolvedPath
+		snapshot.ExpectedDestination = resolvedPath
 	}
-	job.FinishedAt = &now
-	job.UpdatedAt = &now
+	snapshot.FinishedAt = &now
+	snapshot.UpdatedAt = &now
+	s.mu.Unlock()
+
+	persistErr := s.persistJobBestEffort(snapshot)
+	s.mu.Lock()
+	if persistErr != nil {
+		snapshot.Status = StatusFailed
+		snapshot.Error = fmt.Sprintf("persist terminal operation state: %v", persistErr)
+	}
+	*job = snapshot
 	level, wasUpdate := s.updateLevels[job.Target]
 	delete(s.updateLevels, job.Target)
 	delete(s.updateAdvisories, job.Target)
 	delete(s.updateAdvisoryCalls, job.Target)
 	// The next advisory re-derives the owner of whatever binary now runs.
 	delete(s.derivedOwners, job.Target)
-	snapshot := *job
 	callback := s.onSucceeded
 	target := job.Target
 	s.mu.Unlock()
-	if err := s.persistJobBestEffort(snapshot); err != nil {
-		s.mu.Lock()
-		job.Status = StatusFailed
-		job.Error = fmt.Sprintf("persist terminal operation state: %v", err)
-		s.mu.Unlock()
+	if persistErr != nil {
 		return
 	}
 	if wasUpdate {

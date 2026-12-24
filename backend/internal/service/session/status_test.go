@@ -169,6 +169,33 @@ func TestDeriveStatusActivityPrecedence(t *testing.T) {
 	}
 }
 
+// A turn stopped by a quota error is a pause on the user, not a finished turn
+// (fork issue #528). The state reaches the store through the limit StopFailure
+// hook (#475) or through the terminal backstop, and here it must outrank the
+// PR's own status: a background CI run finishing on the PR is not a new model
+// turn, and only a real new turn of the same session lifts the stop.
+func TestDeriveStatusQuotaStopOutranksPRUntilNewTurn(t *testing.T) {
+	stopped := statusRec(domain.ActivityWaitingInput, false)
+	tests := []struct {
+		name string
+		rec  domain.SessionRecord
+		pr   []domain.PRFacts
+		want domain.SessionStatus
+	}{
+		{"stopped worker, CI still running on the PR", stopped, statusPR(domain.PRFacts{CI: domain.CIPending}), domain.StatusNeedsInput},
+		{"stopped worker, CI finished in the background", stopped, statusPR(domain.PRFacts{CI: domain.CIPassing, Mergeability: domain.MergeMergeable}), domain.StatusNeedsInput},
+		{"real new turn started", statusRec(domain.ActivityActive, false), statusPR(domain.PRFacts{CI: domain.CIPassing, Mergeability: domain.MergeMergeable}), domain.StatusWorking},
+		{"new turn finished, PR status is honest again", statusRec(domain.ActivityIdle, false), statusPR(domain.PRFacts{CI: domain.CIPassing, Mergeability: domain.MergeMergeable}), domain.StatusMergeable},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := deriveStatus(tt.rec, tt.pr, nil, statusNow, true); got != tt.want {
+				t.Fatalf("got %q want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestDeriveSCMStatusRemainsAvailableWhileAgentIsActive(t *testing.T) {
 	tests := []struct {
 		name string

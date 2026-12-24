@@ -770,6 +770,48 @@ describe("NotificationCenter", () => {
 		});
 	});
 
+	// A projectless session (legacy standalone rows) has no page: the click says
+	// so instead of navigating to an address no route matches (fork issue #406).
+	it("does not open a session that has no project and explains why", async () => {
+		const projectless: NotificationDTO = {
+			id: "ntf_projectless",
+			sessionId: "standalone-1",
+			projectId: "",
+			prUrl: "",
+			type: "needs_input",
+			title: "Standalone notes needs input",
+			body: "The agent is still waiting for your response.",
+			status: "unread",
+			createdAt: "2026-07-21T09:30:00Z",
+			target: { kind: "session", sessionId: "standalone-1" },
+		};
+		notificationQueryMock.mockImplementation((status: NotificationListStatus) =>
+			status === "all"
+				? {
+					...stableAllQuery,
+					data: {
+						pageParams: [""],
+						pages: [{
+							notifications: [projectless, ...allNotifications],
+							nextCursor: undefined,
+							unreadCount: 3,
+							unresolvedCount: 3,
+						}],
+					},
+				}
+				: notificationQueryResult(status),
+		);
+		useUiStore.setState({ globalToast: null, globalToasts: [], globalToastSequence: 0 });
+		renderNotificationCenter();
+		await clickOpen();
+
+		await userEvent.click(screen.getByText("Standalone notes needs input"));
+		expect(navigateMock).not.toHaveBeenCalled();
+		expect(useUiStore.getState().globalToasts.map((toast) => toast.title)).toContain(
+			"Session standalone-1 has no project and cannot be opened here",
+		);
+	});
+
 	// The PR-row mechanics below exercise a ready_to_merge row, which the quiet
 	// feed keeps out (fork issue #370), so they run in loud mode.
 	it("opens the session from the non-link portion of a PR row title", async () => {

@@ -2024,6 +2024,7 @@
 	"terminal.preparingOrchestrator": "Preparando o terminal do orchestrator. Isso pode levar um momento enquanto o AO cria o workspace e inicia o agente.",
 	"terminal.preparingWorker": "Preparando o terminal do worker. Isso pode levar um momento enquanto o AO cria o workspace e inicia o agente.",
 	"terminal.reattaching": "Terminal desconectado — reconectando…",
+	"terminal.readOnlyNotice": "Somente visualização — entrada desativada",
 	"terminal.restoreSession": "Restaurar sessão",
 	"terminal.restoreToContinue": "Restaure a sessão para anexar um terminal ao vivo e continuar escrevendo.",
 	"terminal.reviewerEnded": "Este terminal de revisor foi encerrado. Execute a revisão novamente no painel de resumo ou volte ao terminal do agente.",

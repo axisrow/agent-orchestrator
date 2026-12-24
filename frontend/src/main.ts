@@ -73,7 +73,7 @@ import { type DaemonLaunchSpec, bundledDaemonIdentityError, resolveDaemonLaunch 
 import { createListenPortScanner, defaultRunFilePath, parseRunFile } from "./shared/daemon-discovery";
 import type { DaemonStatus } from "./shared/daemon-status";
 import { canonicalPathInside, sameCanonicalPath } from "./shared/path-identity";
-import { linksExternalPreloadArgs, rightPanelPreloadArgs } from "./shared/launch-env";
+import { linksExternalPreloadArgs, rightPanelPreloadArgs, terminalReadOnlyPreloadArgs } from "./shared/launch-env";
 import {
 	refreshSlowDaemonStartupDetails,
 	slowDaemonStartupStatus,
@@ -818,7 +818,7 @@ async function createWindowInternal(): Promise<void> {
 		WebContentsView,
 		preload: preloadPath(),
 		platform: process.platform,
-		additionalArguments: [...rightPanelPreloadArgs(process.env), ...linksExternalPreloadArgs(process.env)],
+		additionalArguments: [...rightPanelPreloadArgs(process.env), ...linksExternalPreloadArgs(process.env), ...terminalReadOnlyPreloadArgs(process.env)],
 		hasLivePageBelow: () => browserViewHost?.hasVisiblePanel() ?? false,
 	});
 	windowComposition = composition;

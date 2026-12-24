@@ -54,6 +54,7 @@ const {
 			exitNotice?: string;
 			waitForInitialOutput?: boolean;
 			shellTerminalHandleId?: string;
+			readOnly?: boolean;
 		}>,
 		cloudMuxOptions: [] as Array<{
 			kind: "agent" | "workspace";
@@ -148,7 +149,7 @@ vi.mock("./XtermTerminal", () => ({
 vi.mock("../hooks/useTerminalSession", () => ({
 	useTerminalSession: (
 		_session: WorkspaceSession | undefined,
-		options: { coverInitialReplay?: boolean; createMux?: () => unknown; exitNotice?: string; waitForInitialOutput?: boolean; shellTerminalHandleId?: string },
+		options: { coverInitialReplay?: boolean; createMux?: () => unknown; exitNotice?: string; waitForInitialOutput?: boolean; shellTerminalHandleId?: string; readOnly?: boolean },
 	) => {
 		terminalSessionOptions.push(options);
 		return {
@@ -160,6 +161,23 @@ vi.mock("../hooks/useTerminalSession", () => ({
 		};
 	},
 }));
+
+const bridgeReadOnly = vi.hoisted(() => ({ value: false }));
+vi.mock("../lib/bridge", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("../lib/bridge")>();
+	return {
+		...actual,
+		aoBridge: {
+			...actual.aoBridge,
+			launch: {
+				...actual.aoBridge.launch,
+				get terminalReadOnly() {
+					return bridgeReadOnly.value;
+				},
+			},
+		},
+	};
+});
 
 const worker = {
 	id: "sess-1",
@@ -185,6 +203,7 @@ beforeEach(() => {
 	getMock.mockClear();
 	postMock.mockReset();
 	postMock.mockResolvedValue({ data: {} });
+	bridgeReadOnly.value = false;
 	terminalError.value = undefined;
 	terminalState.value = "idle";
 	replaySettled.value = true;
@@ -204,6 +223,56 @@ beforeEach(() => {
 	xtermFocusRequests.value = 0;
 	visibleContentCallback.value = undefined;
 	useUiStore.setState({ inspectorSessions: {} });
+});
+
+describe("TerminalPane view-only mode", () => {
+	it("marks a worker terminal view-only and passes readOnly to the attachment", () => {
+		bridgeReadOnly.value = true;
+		const view = renderPane(worker);
+		try {
+			expect(screen.getByTestId("terminal-readonly-banner")).toBeInTheDocument();
+			expect(terminalSessionOptions.at(-1)?.readOnly).toBe(true);
+		} finally {
+			view.restore();
+		}
+	});
+
+	it("leaves the orchestrator session terminal interactive", () => {
+		bridgeReadOnly.value = true;
+		const view = renderPane(orchestrator);
+		try {
+			expect(screen.queryByTestId("terminal-readonly-banner")).not.toBeInTheDocument();
+			expect(terminalSessionOptions.at(-1)?.readOnly).toBe(false);
+		} finally {
+			view.restore();
+		}
+	});
+
+	it("leaves shell panes untouched and everything untouched while the flag is off", () => {
+		bridgeReadOnly.value = true;
+		const shellTarget = {
+			kind: "shell",
+			handleId: "shell-1",
+			generation: "2026-09-01T00:00:00Z",
+			sessionId: worker.id,
+			title: "Terminal 1",
+		} satisfies TerminalTarget;
+		const shellView = renderPane(worker, undefined, undefined, shellTarget);
+		try {
+			expect(screen.queryByTestId("terminal-readonly-banner")).not.toBeInTheDocument();
+			expect(terminalSessionOptions.at(-1)?.readOnly).toBe(false);
+		} finally {
+			shellView.restore();
+		}
+		bridgeReadOnly.value = false;
+		const off = renderPane(worker);
+		try {
+			expect(screen.queryByTestId("terminal-readonly-banner")).not.toBeInTheDocument();
+			expect(terminalSessionOptions.at(-1)?.readOnly).toBe(false);
+		} finally {
+			off.restore();
+		}
+	});
 });
 
 describe("cloud terminal routing", () => {
@@ -608,7 +677,7 @@ describe("TerminalPane empty states", () => {
 			onInputRequestResult,
 		);
 		try {
-			await waitFor(() => expect(sendUserInputMock).toHaveBeenCalledWith("/login\r"));
+			await waitFor(() => expect(sendUserInputMock).toHaveBeenCalledWith("/login\r", "app"));
 			expect(onInputRequestResult).toHaveBeenCalledWith(1, true);
 		} finally {
 			view.restore();

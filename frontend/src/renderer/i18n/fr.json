@@ -2024,6 +2024,7 @@
 	"terminal.preparingOrchestrator": "Préparation du terminal de l'orchestrateur. Cela peut prendre un moment pendant qu'AO crée l'espace de travail et démarre l'agent.",
 	"terminal.preparingWorker": "Préparation du terminal du worker. Cela peut prendre un moment pendant qu'AO crée l'espace de travail et démarre l'agent.",
 	"terminal.reattaching": "Terminal déconnecté — reconnexion…",
+	"terminal.readOnlyNotice": "Lecture seule — saisie désactivée",
 	"terminal.restoreSession": "Restaurer la session",
 	"terminal.restoreToContinue": "Restaurez la session pour attacher un terminal actif et continuer à écrire.",
 	"terminal.reviewerEnded": "Ce terminal de relecteur est terminé. Relancez la revue depuis le panneau de résumé, ou revenez au terminal de l'agent.",

@@ -97,17 +97,98 @@ func TestDetectTerminalActivityWaitsForResendAfterLimitTurn(t *testing.T) {
 	}
 }
 
-// An older resend banner scrolled up by later activity must not read as a
-// current pause (#475): only the window directly above the current composer
-// is the provider's current frame. A running turn is not authoritative at
-// all; a later finished turn screen-proves idle.
-func TestDetectTerminalActivityResendFrameMustBeCurrent(t *testing.T) {
-	plugin := &Plugin{}
+// A limit banner names the limit that refused the turn instead of asking to
+// resend: a usage window and its reset time (#528), or a request rate with no
+// reset time at all. Synthetic, built from the masked samples of fork issues
+// #528 and #496; neither carries a request id.
+const (
+	claudeUsageLimitBanner = "⏺ API Error: Request rejected (429) · [1308][Usage limit reached for 5 hour. Your limit will reset at 7am]"
+	claudeRateLimitBanner  = "⏺ API Error: Request rejected (429) · [1302][Rate limit reached for requests]"
+	claudeModelPlanBanner  = "⏺ API Error: Request rejected (429) · [1311][Your current subscription plan does not yet include access to GLM-5.3-FlashX]"
+)
+
+// claudeLimitStopScreen renders the pane under a limit banner that ended the
+// turn: the banner is the turn's last row above the work-status line, and the
+// composer holds draft. With an empty composer the composer proof alone reads
+// idle, which is how a stopped worker came to look finished (#528).
+func claudeLimitStopScreen(banner, draft string) string {
 	rule := strings.Repeat("─", 48)
-	banner := "⏺ API Error: Request rejected (429) · Resend your message to try again"
+	return banner + "\n" +
+		"\n" +
+		"✻ Worked for 12s\n" +
+		"\n" +
+		rule + "\n" +
+		draft +
+		rule + "\n" +
+		"\n" +
+		"  ⏵⏵ bypass permissions on (shift+tab to cycle)\n"
+}
+
+func TestDetectTerminalActivityWaitsAfterLimitStopTurn(t *testing.T) {
+	plugin := &Plugin{}
 	tests := []struct {
 		name   string
 		output string
+	}{
+		{name: "usage limit with empty composer", output: claudeLimitStopScreen(claudeUsageLimitBanner, "❯\n")},
+		{name: "usage limit with staged draft", output: claudeLimitStopScreen(claudeUsageLimitBanner, "❯ continue the review\n")},
+		{name: "rate limit without a reset time", output: claudeLimitStopScreen(claudeRateLimitBanner, "❯\n")},
+		{name: "model not available on the plan", output: claudeLimitStopScreen(claudeModelPlanBanner, "❯\n")},
+		{
+			// A narrow pane wraps the banner: its first row, the one naming the
+			// API error, sits two rows above the work-status line.
+			name: "usage limit wrapped on a narrow pane",
+			output: claudeLimitStopScreen(
+				"⏺ API Error: Request rejected (429) · [1308][Usage limit reached for 5 hour. Your limit\n  will reset at 7am]",
+				"❯\n"),
+		},
+		{
+			// The same wrap on a rate limit: the reason continues on the second
+			// row, and no reset time is ever supplied (#497).
+			name: "rate limit wrapped on a narrow pane",
+			output: claudeLimitStopScreen(
+				"⏺ API Error: Request rejected (429) · [1302][Rate limit reached for\n  requests]",
+				"❯\n"),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			state, ok := plugin.DetectTerminalActivity(tt.output)
+			if !ok || state != domain.ActivityWaitingInput {
+				t.Fatalf("DetectTerminalActivity = (%q, %v), want (waiting_input, true)", state, ok)
+			}
+		})
+	}
+
+	// The status is what matches, not the words: another API error without the
+	// resend advice is not a limit stop, and a longer number is not the code.
+	for _, banner := range []string{
+		"⏺ API Error: Request rejected (500) · Internal server error",
+		"⏺ API Error: Request rejected (500) · upstream job 42901 failed",
+	} {
+		state, ok := plugin.DetectTerminalActivity(claudeLimitStopScreen(banner, "❯\n"))
+		if !ok || state != domain.ActivityIdle {
+			t.Fatalf("DetectTerminalActivity(%q) = (%q, %v), want (idle, true)", banner, state, ok)
+		}
+	}
+}
+
+// An older API-error banner scrolled up by later activity must not read as a
+// current pause (#475): only the window directly above the current composer
+// is the provider's current frame. A running turn is not authoritative at
+// all; a later finished turn screen-proves idle. The rule holds for every
+// banner wording, so a real new turn after a limit stop lifts it even while
+// the old line is still on screen (#528).
+func TestDetectTerminalActivityResendFrameMustBeCurrent(t *testing.T) {
+	plugin := &Plugin{}
+	rule := strings.Repeat("─", 48)
+	banners := map[string]string{
+		"resend": "⏺ API Error: Request rejected (429) · Resend your message to try again",
+		"limit":  claudeUsageLimitBanner,
+	}
+	tests := []struct {
+		name   string
+		output func(banner string) string
 		want   domain.ActivityState
 		wantOK bool
 	}{
@@ -115,27 +196,33 @@ func TestDetectTerminalActivityResendFrameMustBeCurrent(t *testing.T) {
 			// The user resent; the retried turn is running. The echoed prompt
 			// and its response sit between the old banner and the spinner.
 			name: "old banner above a running turn",
-			output: banner + "\n❯ retry the merge now\n⏺ Checking the mergeability again.\n" +
-				"✻ Resending… (esc to interrupt · 2s)\n" + rule + "\n❯\n" + rule,
+			output: func(banner string) string {
+				return banner + "\n❯ retry the merge now\n⏺ Checking the mergeability again.\n" +
+					"✻ Resending… (esc to interrupt · 2s)\n" + rule + "\n❯\n" + rule
+			},
 			want:   "",
 			wantOK: false,
 		},
 		{
 			// The resend succeeded and a later turn finished normally.
 			name: "old banner above a later idle turn",
-			output: banner + "\n❯ retry the merge now\n⏺ Done — merged the stack.\n✻ Worked for 8s\n" + rule + "\n❯\n" + rule +
-				"\n\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n",
+			output: func(banner string) string {
+				return banner + "\n❯ retry the merge now\n⏺ Done — merged the stack.\n✻ Worked for 8s\n" + rule + "\n❯\n" + rule +
+					"\n\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n"
+			},
 			want:   domain.ActivityIdle,
 			wantOK: true,
 		},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			state, ok := plugin.DetectTerminalActivity(tt.output)
-			if ok != tt.wantOK || state != tt.want {
-				t.Fatalf("DetectTerminalActivity = (%q, %v), want (%q, %v)", state, ok, tt.want, tt.wantOK)
-			}
-		})
+	for bannerName, banner := range banners {
+		for _, tt := range tests {
+			t.Run(bannerName+"/"+tt.name, func(t *testing.T) {
+				state, ok := plugin.DetectTerminalActivity(tt.output(banner))
+				if ok != tt.wantOK || state != tt.want {
+					t.Fatalf("DetectTerminalActivity = (%q, %v), want (%q, %v)", state, ok, tt.want, tt.wantOK)
+				}
+			})
+		}
 	}
 }
 

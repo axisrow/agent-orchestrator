@@ -29,6 +29,17 @@ func TestDeriveActivityState(t *testing.T) {
 		{"stop-failure rate_limit -> waiting_input", "stop-failure", `{"error":"rate_limit","error_details":"429"}`, domain.ActivityWaitingInput, true},
 		{"stop-failure usage_limit -> waiting_input", "stop-failure", `{"error":"usage_limit","error_details":"429"}`, domain.ActivityWaitingInput, true},
 		{"stop-failure limit folded into details -> waiting_input", "stop-failure", `{"error":"api_error","error_details":"429 usage limit","last_assistant_message":"API Error: usage limit reached"}`, domain.ActivityWaitingInput, true},
+		// The three masked 429 samples of fork issue #496, plus an unknown 429:
+		// any HTTP 429 refused the turn, whatever its reason wording — a rate
+		// (1302), a usage window (1308), or a plan without the model (1311).
+		// An unrecognized 429 still leaves the agent at its prompt waiting for
+		// the user, not idle.
+		{"stop-failure 429 rate limit, no reset time -> waiting_input", "stop-failure", `{"error":"api_error","error_details":"API Error: Request rejected (429) · [1302][Rate limit reached for requests]"}`, domain.ActivityWaitingInput, true},
+		{"stop-failure 429 usage limit with reset time -> waiting_input", "stop-failure", `{"error":"api_error","error_details":"API Error: Request rejected (429) · [1308][Usage limit reached for 5 hour. Your limit will reset at 7am]"}`, domain.ActivityWaitingInput, true},
+		{"stop-failure 429 model not on plan -> waiting_input", "stop-failure", `{"error":"api_error","error_details":"API Error: Request rejected (429) · [1311][Your current subscription plan does not yet include access to GLM-5.3-FlashX]"}`, domain.ActivityWaitingInput, true},
+		{"stop-failure 429 without a recognized reason -> waiting_input", "stop-failure", `{"error":"api_error","error_details":"API Error: Request rejected (429)"}`, domain.ActivityWaitingInput, true},
+		{"stop-failure non-429 server error -> idle", "stop-failure", `{"error":"api_error","error_details":"API Error: Request rejected (500) · Internal server error"}`, domain.ActivityIdle, true},
+		{"stop-failure 429 inside a longer number -> idle", "stop-failure", `{"error":"api_error","error_details":"upstream job 42901 failed"}`, domain.ActivityIdle, true},
 		{"stop-failure other error -> idle", "stop-failure", `{"error":"invalid_model","error_details":"model not found"}`, domain.ActivityIdle, true},
 		{"stop-failure absent error -> idle", "stop-failure", `{}`, domain.ActivityIdle, true},
 		{"notification idle_prompt -> idle", "notification", `{"notification_type":"idle_prompt"}`, domain.ActivityIdle, true},

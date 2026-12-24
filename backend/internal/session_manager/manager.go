@@ -287,6 +287,7 @@ type lifecycleRecorder interface {
 	ApplyActivitySignal(ctx context.Context, id domain.SessionID, signal ports.ActivitySignal) error
 	MarkTerminated(ctx context.Context, id domain.SessionID) error
 	MarkTerminatedIfUnlaunched(ctx context.Context, id domain.SessionID) (terminated bool, err error)
+	WriteSessionRow(ctx context.Context, write func(context.Context) error) error
 }
 
 // ShellTerminalCloser gates a session's scoped shell terminals around every
@@ -385,6 +386,7 @@ type Store interface {
 	CommitClientRequestSession(ctx context.Context, id domain.SessionID) error
 	UpdateSession(ctx context.Context, rec domain.SessionRecord) error
 	UpdateSessionModel(ctx context.Context, id domain.SessionID, model string) (bool, error)
+	UpdateSessionEffort(ctx context.Context, id domain.SessionID, effort string) (bool, error)
 	RenameSessionIfDisplayName(ctx context.Context, id domain.SessionID, currentDisplayName, displayName string, updatedAt time.Time) (bool, error)
 	// UpdateSessionArtifactOutput is the only write that changes artifact_dir
 	// and session_output_type on an existing row; UpdateSession leaves them
@@ -1330,6 +1332,13 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 	timings.set("async", asyncChat)
 	timings.mark("resolve")
 
+	resolvedSelection := agentConfig
+	if mode == domain.SessionModeChat {
+		resolvedSelection = cfg.AgentConfig
+	} else {
+		resolvedSelection.Model = resolvedModelForMetadata(cfg.Harness, agentConfig, adapterConfig)
+	}
+
 	var prep *taskPreparation
 	if cfg.AutomationRunID == nil && cfg.Branch == "" {
 		prep = m.claimTaskPreparation(cfg.TaskPreparation, cfg.ProjectID)
@@ -1339,10 +1348,8 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 		rec = prep.record
 	} else {
 		seed := seedRecord(cfg, project.Config, m.userConfigForSeed(ctx), m.clock())
-		if mode == domain.SessionModeChat {
-			seed.Metadata.Model = cfg.AgentConfig.Model
-			seed.Metadata.Effort = cfg.AgentConfig.Effort
-		}
+		seed.Metadata.Model = resolvedSelection.Model
+		seed.Metadata.Effort = resolvedSelection.Effort
 		// Visible from its first row: without this, a view that opens the session
 		// before beginAsyncChatSpawn reads a ready session with no controller.
 		if asyncChat {
@@ -1444,10 +1451,8 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 		seed := seedRecord(cfg, project.Config, m.userConfigForSeed(ctx), m.clock())
 		seed.ID = id
 		seed.Metadata.ArtifactDir = artifactDir
-		if mode == domain.SessionModeChat {
-			seed.Metadata.Model = cfg.AgentConfig.Model
-			seed.Metadata.Effort = cfg.AgentConfig.Effort
-		}
+		seed.Metadata.Model = resolvedSelection.Model
+		seed.Metadata.Effort = resolvedSelection.Effort
 		if asyncChat {
 			seed.ProvisionState = domain.SessionProvisionProvisioning
 		}
@@ -3299,6 +3304,7 @@ func (m *Manager) RestoreWithMode(ctx context.Context, id domain.SessionID) (res
 	if err != nil {
 		return RestoreResult{}, fmt.Errorf("restore %s: %w", id, err)
 	}
+	releaseHarness = sync.OnceFunc(releaseHarness)
 	defer releaseHarness()
 	if !rec.IsTerminated {
 		return RestoreResult{}, fmt.Errorf("restore %s: %w", id, ErrNotRestorable)
@@ -3328,13 +3334,18 @@ func (m *Manager) RestoreWithMode(ctx context.Context, id domain.SessionID) (res
 	if err != nil {
 		return RestoreResult{}, fmt.Errorf("restore %s: workspace: %w", id, err)
 	}
-	return m.relaunchRestoredSession(ctx, rec, project, ws)
+	return m.relaunchRestoredSession(ctx, rec, project, ws, releaseHarness)
 }
 
-func (m *Manager) relaunchRestoredSession(ctx context.Context, rec domain.SessionRecord, project domain.ProjectRecord, ws ports.WorkspaceInfo) (RestoreResult, error) {
+func (m *Manager) relaunchRestoredSession(ctx context.Context, rec domain.SessionRecord, project domain.ProjectRecord, ws ports.WorkspaceInfo, releaseHarness func()) (RestoreResult, error) {
 	result, err := m.relaunchSession(ctx, "restore", rec, project, ws, nil)
 	if err != nil {
 		return RestoreResult{}, err
+	}
+	// The worker launch is committed; a same-harness reviewer must acquire
+	// its own lease without keeping a pending activation waiting on ours.
+	if releaseHarness != nil {
+		releaseHarness()
 	}
 	if rec.Kind == domain.KindWorker {
 		if restoredReviewer, err := m.restoreReviewer(ctx, rec.ID); err != nil {
@@ -4170,6 +4181,19 @@ func (m *Manager) PersistChatModel(ctx context.Context, id domain.SessionID, mod
 	return nil
 }
 
+// PersistChatEffort keeps the session's durable selection in sync with the
+// effort chosen for the next Chat turn, including clearing the override.
+func (m *Manager) PersistChatEffort(ctx context.Context, id domain.SessionID, effort string) error {
+	updated, err := m.store.UpdateSessionEffort(ctx, id, strings.TrimSpace(effort))
+	if err != nil {
+		return fmt.Errorf("persist chat effort %s: %w", id, err)
+	}
+	if !updated {
+		return fmt.Errorf("persist chat effort %s: %w", id, ErrNotFound)
+	}
+	return nil
+}
+
 // SaveAndTeardownAll captures uncommitted work and tears down every live
 // session that has a workspace path. It is the shutdown path for the daemon:
 // each session's uncommitted work is stashed into a preserve ref, the ref is
@@ -4348,7 +4372,7 @@ func (m *Manager) reconcileLive(ctx context.Context, rec domain.SessionRecord) e
 		ws, restoreErr = m.restoreSessionWorkspace(ctx, project, rec)
 	}
 	if restoreErr == nil {
-		_, relaunchErr := m.relaunchRestoredSession(ctx, rec, project, ws)
+		_, relaunchErr := m.relaunchRestoredSession(ctx, rec, project, ws, nil)
 		if relaunchErr == nil {
 			return nil
 		}
@@ -4889,7 +4913,7 @@ func (m *Manager) restoreAllSession(ctx context.Context, rec domain.SessionRecor
 	}
 
 	// Step 3: relaunch the agent in the restored workspace.
-	if _, err := m.relaunchRestoredSession(ctx, rec, project, ws); err != nil {
+	if _, err := m.relaunchRestoredSession(ctx, rec, project, ws, nil); err != nil {
 		switch {
 		case errors.Is(err, ErrNotResumable):
 			// A promptless, unresumable worker is intentionally left terminated:

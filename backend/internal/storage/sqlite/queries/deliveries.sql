@@ -37,6 +37,21 @@ SELECT DISTINCT project_id FROM deliveries
 WHERE kind = 'report' AND delivery_state = 'pending'
 ORDER BY project_id;
 
+-- name: MarkRecipientlessPendingReports :many
+-- Stamp why a project's unread report rows are not being delivered (fork
+-- issue #541): a drain pass with no live recipient leaves the rows unread
+-- under pull semantics, and this records that on the rows themselves, so the
+-- API and the board show a recipient-less wait immediately instead of an
+-- unlabeled one. Absence is never terminal: a later claim clears last_error,
+-- so the label never survives a real attempt. A repeat stamp with the same
+-- reason touches no rows.
+UPDATE deliveries
+SET last_error = sqlc.arg(reason)
+WHERE project_id = sqlc.arg(project_id) AND kind = 'report'
+  AND delivery_state = 'pending'
+  AND (last_error IS NULL OR last_error <> sqlc.arg(reason))
+RETURNING *;
+
 -- name: ListPendingReportsByProjectSchedule :many
 SELECT * FROM deliveries
 WHERE project_id = ? AND delivery_state = 'pending'

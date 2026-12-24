@@ -137,6 +137,7 @@ if (typeof window !== "undefined") {
 		launch: {
 			rightPanelExpanded: false,
 			linksExternal: false,
+			terminalReadOnly: false,
 		},
 		app: {
 			getVersion: async () => "0.0.0-test",

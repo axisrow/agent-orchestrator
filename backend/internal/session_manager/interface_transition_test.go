@@ -690,6 +690,9 @@ func (l *sqliteTransitionLifecycle) MarkTerminatedIfUnlaunched(
 	}
 	return true, l.MarkTerminated(ctx, id)
 }
+func (l *sqliteTransitionLifecycle) WriteSessionRow(ctx context.Context, write func(context.Context) error) error {
+	return write(ctx)
+}
 
 func (c *historyPolicyTransitionChat) StartChat(ctx context.Context, cfg ChatStart) (ChatStarted, error) {
 	c.policies = append(c.policies, cfg.HistoryPolicy)
