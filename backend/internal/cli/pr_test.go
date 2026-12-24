@@ -300,6 +300,20 @@ func (gateStore) ListPublishedReviewGitHubIDsByPR(context.Context, string) ([]st
 	return nil, nil
 }
 
+// This merge fixture deliberately tracks a PR without an owning worker. The
+// QA policy must not be inferred for it; missing rows remain missing.
+func (gateStore) GetSession(context.Context, domain.SessionID) (domain.SessionRecord, bool, error) {
+	return domain.SessionRecord{}, false, nil
+}
+
+func (gateStore) GetProject(context.Context, string) (domain.ProjectRecord, bool, error) {
+	return domain.ProjectRecord{}, false, nil
+}
+
+func (gateStore) ListQARunsBySession(context.Context, domain.SessionID) ([]domain.QARun, error) {
+	return nil, nil
+}
+
 func (gateStore) ListChecks(context.Context, string) ([]domain.PullRequestCheck, error) {
 	return nil, nil
 }
