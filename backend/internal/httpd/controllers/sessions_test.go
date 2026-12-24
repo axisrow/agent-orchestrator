@@ -45,6 +45,7 @@ import (
 )
 
 type fakeSessionService struct {
+	archiveProof               *domain.ArchiveWorkspace
 	cleanupPending             bool
 	artifactsDeleted           []domain.SessionID
 	deleteArtifactsErr         error
@@ -710,6 +711,10 @@ func (f *fakeSessionService) StageAttachments(
 	}
 	f.staged = attachments
 	return f.stagedPaths, nil
+}
+
+func (f *fakeSessionService) ReadArchiveWorkspace(_ context.Context, _ domain.SessionID) (*domain.ArchiveWorkspace, error) {
+	return f.archiveProof, nil
 }
 
 func (f *fakeSessionService) ListWorkspaceFiles(ctx context.Context, id domain.SessionID) (sessionsvc.WorkspaceFiles, error) {
@@ -3970,6 +3975,21 @@ func TestSessionsAPI_KillLeavesPreviewTeardownToSessionLifecycle(t *testing.T) {
 	}
 	if managed.stopCalls != 0 {
 		t.Fatalf("controller duplicated managed preview teardown: stop calls = %d", managed.stopCalls)
+	}
+}
+
+func TestSessionsAPI_ArchiveGitSnapshot(t *testing.T) {
+	svc := newFakeSessionService()
+	svc.archiveProof = &domain.ArchiveWorkspace{HeadSHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Branch: "worker-branch", Dirty: true}
+	srv := newSessionTestServer(t, svc)
+	body, status, _ := doRequest(t, srv, http.MethodGet, "/api/v1/sessions/ao-1/workspace/archive-proof", "")
+	if status != http.StatusOK {
+		t.Fatalf("GET archive proof = %d: %s", status, body)
+	}
+	var got controllers.ArchiveWorkspaceResponse
+	mustJSON(t, body, &got)
+	if got.SessionID != "ao-1" || got.ArchiveGit == nil || *got.ArchiveGit != *svc.archiveProof {
+		t.Fatalf("archive proof: %+v", got)
 	}
 }
 

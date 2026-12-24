@@ -18,6 +18,8 @@ import (
 )
 
 const archiveRepo = "https://github.com/acme/widgets"
+const archiveHead = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const archiveBranch = "worker-branch"
 
 var archiveClockNow = time.Date(2026, 12, 22, 8, 0, 0, 0, time.UTC)
 
@@ -55,7 +57,7 @@ func (f archiveFixture) sessionJSON() string {
 func (f archiveFixture) listingJSON() string {
 	prs := make([]map[string]any, len(f.prs))
 	for i, state := range f.prs {
-		prs[i] = map[string]any{"url": archivePRURL(i), "number": i + 9, "state": state}
+		prs[i] = map[string]any{"url": archivePRURL(i), "number": i + 9, "state": state, "headSha": archiveHead, "sourceBranch": archiveBranch, "stateChangedAt": archiveClockNow.Add(-time.Minute)}
 	}
 	linked := make([]map[string]any, len(f.linked))
 	for i, state := range f.linked {
@@ -68,13 +70,14 @@ func (f archiveFixture) listingJSON() string {
 // archiveDaemon serves the session reads the dry-run makes and records every
 // request. A request that could change anything is counted and refused.
 type archiveDaemon struct {
-	mu        sync.Mutex
-	requests  []string
-	mutations int
-	list      []string
-	byID      map[string]string
-	prReads   map[string][]string
-	failPRs   map[string]bool
+	mu             sync.Mutex
+	requests       []string
+	mutations      int
+	list           []string
+	byID           map[string]string
+	prReads        map[string][]string
+	failPRs        map[string]bool
+	workspaceReads map[string][]string
 	// onPRRead runs before a pull-request listing is answered.
 	onPRRead func()
 }
@@ -88,11 +91,12 @@ func archiveMutation(request string) bool {
 
 func newArchiveDaemon(t *testing.T, fixtures ...archiveFixture) (*archiveDaemon, *httptest.Server) {
 	t.Helper()
-	d := &archiveDaemon{byID: map[string]string{}, prReads: map[string][]string{}, failPRs: map[string]bool{}}
+	d := &archiveDaemon{byID: map[string]string{}, prReads: map[string][]string{}, failPRs: map[string]bool{}, workspaceReads: map[string][]string{}}
 	for _, f := range fixtures {
 		d.list = append(d.list, f.sessionJSON())
 		d.byID[f.id] = f.sessionJSON()
 		d.prReads[f.id] = []string{f.listingJSON()}
+		d.workspaceReads[f.id] = []string{archiveWorkspaceJSON(f.id, archiveHead, false)}
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		d.mu.Lock()
@@ -131,6 +135,17 @@ func (d *archiveDaemon) response(r *http.Request) (string, int) {
 		return `{"sessions":[` + strings.Join(d.list, ",") + `]}`, http.StatusOK
 	}
 	id = strings.TrimPrefix(id, "/")
+	if strings.HasSuffix(id, "/workspace/archive-proof") {
+		id = strings.TrimSuffix(id, "/workspace/archive-proof")
+		reads := d.workspaceReads[id]
+		if len(reads) == 0 {
+			return `{"sessionId":"` + id + `"}`, http.StatusOK
+		}
+		if len(reads) > 1 {
+			d.workspaceReads[id] = reads[1:]
+		}
+		return reads[0], http.StatusOK
+	}
 	if strings.HasSuffix(id, "/pr") {
 		id = strings.TrimSuffix(id, "/pr")
 		if d.failPRs[id] {
@@ -197,8 +212,8 @@ func TestSessionArchive_DryRunJudgesWorkersAndMutatesNothing(t *testing.T) {
 		archiveWorker("w-idle-open", "pr_open", "open"),
 		archiveWorker("w-idle-draft", "draft", "draft"),
 		archiveWorker("w-idle-several", "pr_open", "merged", "open"),
-		archiveWorker("w-reopened", "idle", "closed"),
-		archiveWorker("w-started", "idle"),
+		archiveWorker("w-reopened", "idle", "merged"),
+		archiveWorker("w-started", "idle", "merged"),
 		archiveFixture{"w-working", "worker", "active", "working", "ready", 0, nil, nil, false},
 		archiveFixture{"w-waiting", "worker", "waiting_input", "needs_input", "ready", 0, nil, nil, false},
 		archiveFixture{"w-unverified", "worker", "idle", "idle", "unavailable", 10 * time.Minute, nil, nil, false},
@@ -212,7 +227,7 @@ func TestSessionArchive_DryRunJudgesWorkersAndMutatesNothing(t *testing.T) {
 	d.change(func(d *archiveDaemon) {
 		delete(d.byID, "w-vanished")
 		d.failPRs["w-pr-failed"] = true
-		d.prReads["w-reopened"] = []string{archiveWorker("w-reopened", "idle", "closed").listingJSON(), archiveWorker("w-reopened", "pr_open", "open").listingJSON()}
+		d.prReads["w-reopened"] = []string{archiveWorker("w-reopened", "idle", "merged").listingJSON(), archiveWorker("w-reopened", "pr_open", "open").listingJSON()}
 		d.byID["w-started"] = archiveFixture{"w-started", "worker", "active", "working", "ready", 0, nil, nil, false}.sessionJSON()
 	})
 	writeRunFileFor(t, cfg, srv)
@@ -392,5 +407,39 @@ func TestSessionArchive_WithoutDryRunIsAUsageError(t *testing.T) {
 		if strings.HasPrefix(request, "GET /api/v1/") {
 			t.Fatalf("a refused run reached the daemon: %q in %q", request, d.requests)
 		}
+	}
+}
+
+func archiveWorkspaceJSON(id, head string, dirty bool) string {
+	b, _ := json.Marshal(map[string]any{"sessionId": id, "archiveGit": map[string]any{"headSha": head, "branch": archiveBranch, "dirty": dirty}})
+	return string(b)
+}
+
+// #577: local work must not be stranded by an idle/old-PR verdict.
+func TestSessionArchive_DirtyWorktreeCannotBeEligible(t *testing.T) {
+	cfg := setConfigEnv(t)
+	d, srv := newArchiveDaemon(t,
+		archiveWorker("w-dirty", "idle"), archiveWorker("w-new-commit", "merged", "merged"),
+		archiveWorker("w-unknown", "idle", "merged"), archiveWorker("w-empty", "idle"),
+		archiveWorker("w-clean", "merged", "merged"), archiveWorker("w-race", "merged", "merged"),
+		archiveWorker("w-missing-dirty", "merged", "merged"))
+	d.workspaceReads["w-dirty"] = []string{archiveWorkspaceJSON("w-dirty", archiveHead, true)}
+	d.workspaceReads["w-new-commit"] = []string{archiveWorkspaceJSON("w-new-commit", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", false)}
+	delete(d.workspaceReads, "w-unknown")
+	d.workspaceReads["w-race"] = []string{archiveWorkspaceJSON("w-race", archiveHead, false), archiveWorkspaceJSON("w-race", archiveHead, true)}
+	d.workspaceReads["w-missing-dirty"] = []string{`{"sessionId":"w-missing-dirty","archiveGit":{"headSha":"` + archiveHead + `","branch":"` + archiveBranch + `"}}`}
+	writeRunFileFor(t, cfg, srv)
+	out, errOut, err := executeCLI(t, Deps{Now: func() time.Time { return archiveClockNow }}, "session", "archive", "--dry-run", "--json")
+	if err != nil {
+		t.Fatalf("dry run: %v %s", err, errOut)
+	}
+	rows := archiveRowsByID(t, out)
+	for id, want := range map[string]string{"w-dirty": "dirty_worktree", "w-new-commit": "result_unverified", "w-unknown": "workspace_unverified", "w-empty": "result_unverified", "w-clean": "eligible", "w-race": "dirty_worktree", "w-missing-dirty": "workspace_unverified"} {
+		if row := rows[id]; row.Reason != want || row.Eligible != (want == "eligible") {
+			t.Errorf("%s: %+v, want %s", id, row, want)
+		}
+	}
+	if !rows["w-race"].Rechecked {
+		t.Fatal("dirty race was not rechecked")
 	}
 }

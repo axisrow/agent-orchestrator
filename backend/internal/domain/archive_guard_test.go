@@ -10,17 +10,26 @@ var archiveNow = time.Date(2026, 12, 22, 8, 0, 0, 0, time.UTC)
 const (
 	archivePRURL      = "https://github.com/acme/widgets/pull/9"
 	archiveOtherPRURL = "https://github.com/acme/widgets/pull/10"
+	archiveHead       = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	archiveBranch     = "worker-branch"
 )
 
 // archiveIdleWorker is the positive control: a worker that read idle ten
 // minutes ago, with a complete pull-request lookup.
 func archiveIdleWorker(prs ...ArchivePR) ArchiveFacts {
+	if len(prs) == 0 {
+		prs = []ArchivePR{archiveMerged(archivePRURL)}
+	}
 	return ArchiveFacts{
 		ID: "worker-1", Kind: KindWorker, Activity: ActivityIdle,
 		LastActivityAt: archiveNow.Add(-10 * time.Minute), Status: StatusIdle, StatusReadiness: "ready",
 		ProvisionState: SessionProvisionReady, LastUserPromptAt: archiveNow.Add(-time.Hour), ObservedAt: archiveNow,
-		PRsComplete: true, PRs: prs,
+		PRsComplete: true, PRs: prs, Workspace: &ArchiveWorkspace{HeadSHA: archiveHead, Branch: archiveBranch},
 	}
+}
+
+func archiveMerged(url string) ArchivePR {
+	return ArchivePR{URL: url, State: PRStateMerged, HeadSHA: archiveHead, SourceBranch: archiveBranch, StateChangedAt: archiveNow.Add(-time.Minute)}
 }
 
 func archiveSet(prs ...ArchivePR) func(*ArchiveFacts) {
@@ -31,7 +40,7 @@ func archiveSet(prs ...ArchivePR) func(*ArchiveFacts) {
 // request is open. Anything else, including anything unknown or incomplete,
 // is a skip with its reason (fork issue #532).
 func TestDecideArchive(t *testing.T) {
-	merged := ArchivePR{URL: archivePRURL, State: PRStateMerged}
+	merged := archiveMerged(archivePRURL)
 	closed := ArchivePR{URL: archivePRURL, State: PRStateClosed}
 	open := ArchivePR{URL: archivePRURL, State: PRStateOpen}
 	draft := ArchivePR{URL: archivePRURL, State: PRStateDraft}
@@ -42,9 +51,14 @@ func TestDecideArchive(t *testing.T) {
 		change func(*ArchiveFacts)
 		want   ArchiveReason
 	}{
-		{"idle, no pull request", func(*ArchiveFacts) {}, ArchiveEligible},
+		{"idle, no pull request", archiveSet(), ArchiveResultUnverified},
 		{"idle, pull request merged", func(f *ArchiveFacts) { f.PRs, f.Status = []ArchivePR{merged}, StatusMerged }, ArchiveEligible},
-		{"idle, pull request closed", archiveSet(closed), ArchiveEligible},
+		{"idle, pull request closed", archiveSet(closed), ArchiveResultUnverified},
+		{"dirty worktree", func(f *ArchiveFacts) { f.Workspace.Dirty = true }, ArchiveDirtyWorktree},
+		{"workspace read failed", func(f *ArchiveFacts) { f.Workspace = nil }, ArchiveWorkspaceUnknown},
+		{"new local commit after merge", func(f *ArchiveFacts) { f.Workspace.HeadSHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }, ArchiveResultUnverified},
+		{"other source branch", func(f *ArchiveFacts) { f.Workspace.Branch = "other" }, ArchiveResultUnverified},
+		{"old merged PR", func(f *ArchiveFacts) { f.PRs[0].StateChangedAt = archiveNow.Add(-2 * time.Hour) }, ArchiveResultUnverified},
 		{"idle exactly for the settle", func(f *ArchiveFacts) { f.LastActivityAt = archiveNow.Add(-ArchiveIdleSettle) }, ArchiveEligible},
 		{"snapshot exactly at the max age", func(f *ArchiveFacts) { f.ObservedAt = archiveNow.Add(-ArchiveSnapshotMaxAge) }, ArchiveEligible},
 		{"idle with an open pull request", func(f *ArchiveFacts) { f.PRs, f.Status = []ArchivePR{open}, StatusPROpen }, ArchiveOpenPR},
@@ -102,11 +116,10 @@ func TestDecideArchive(t *testing.T) {
 // A candidate is decided again on a read taken right before the operation.
 // Either condition failing, or any change since the candidate list, rejects it.
 func TestRecheckArchive(t *testing.T) {
-	merged := ArchivePR{URL: archivePRURL, State: PRStateMerged}
-	closed := ArchivePR{URL: archivePRURL, State: PRStateClosed}
+	merged := archiveMerged(archivePRURL)
 	open := ArchivePR{URL: archivePRURL, State: PRStateOpen}
 	draft := ArchivePR{URL: archivePRURL, State: PRStateDraft}
-	otherMerged := ArchivePR{URL: archiveOtherPRURL, State: PRStateMerged}
+	otherMerged := archiveMerged(archiveOtherPRURL)
 	cases := []struct {
 		name      string
 		candidate func(*ArchiveFacts)
@@ -115,6 +128,8 @@ func TestRecheckArchive(t *testing.T) {
 	}{
 		{"unchanged worker", func(*ArchiveFacts) {}, func(*ArchiveFacts) {}, ArchiveEligible},
 		{"pull requests listed in another order", archiveSet(merged, otherMerged), archiveSet(otherMerged, merged), ArchiveEligible},
+		{"worktree became dirty", func(*ArchiveFacts) {}, func(f *ArchiveFacts) { f.Workspace.Dirty = true }, ArchiveDirtyWorktree},
+		{"workspace disappeared", func(*ArchiveFacts) {}, func(f *ArchiveFacts) { f.Workspace = nil }, ArchiveWorkspaceUnknown},
 		{"worker started working", func(*ArchiveFacts) {}, func(f *ArchiveFacts) {
 			f.Activity, f.Status = ActivityActive, StatusWorking
 		}, ArchiveActive},
@@ -124,9 +139,9 @@ func TestRecheckArchive(t *testing.T) {
 		{"worker now waits for input", func(*ArchiveFacts) {}, func(f *ArchiveFacts) {
 			f.Activity, f.Status = ActivityWaitingInput, StatusNeedsInput
 		}, ArchiveWaiting},
-		{"pull request reopened", archiveSet(closed), archiveSet(open), ArchiveOpenPR},
+		{"pull request reopened", archiveSet(merged), archiveSet(open), ArchiveOpenPR},
 		{"pull request opened after the candidate list", func(*ArchiveFacts) {}, archiveSet(open), ArchiveOpenPR},
-		{"pull request turned draft", archiveSet(closed), archiveSet(draft), ArchiveDraftPR},
+		{"pull request turned draft", archiveSet(merged), archiveSet(draft), ArchiveDraftPR},
 		{"pull request reported, not yet tracked", func(*ArchiveFacts) {}, archiveSet(ArchivePR{URL: archiveOtherPRURL}), ArchivePRStateUnknown},
 		{"pull-request lookup failed on the recheck", func(*ArchiveFacts) {}, func(f *ArchiveFacts) {
 			f.PRs, f.PRsComplete = nil, false
@@ -150,7 +165,7 @@ func TestRecheckArchive(t *testing.T) {
 }
 
 func TestRecheckArchiveNamesTheReopenedPullRequest(t *testing.T) {
-	candidate := archiveIdleWorker(ArchivePR{URL: archivePRURL, State: PRStateClosed})
+	candidate := archiveIdleWorker(archiveMerged(archivePRURL))
 	fresh := archiveIdleWorker(ArchivePR{URL: archivePRURL, State: PRStateOpen})
 
 	if got := RecheckArchive(candidate, fresh, archiveNow); got.Reason != ArchiveOpenPR || got.Detail != archivePRURL {
