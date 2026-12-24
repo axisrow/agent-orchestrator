@@ -3048,6 +3048,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/sessions/{sessionId}/qa": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List a worker's QA state and recorded passes */
+        get: operations["listQA"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/sessions/{sessionId}/qa/submit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Record a QA report for one running pass */
+        post: operations["submitQA"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/sessions/{sessionId}/qa/trigger": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Start a QA pass for a worker's approved PR head */
+        post: operations["triggerQA"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/sessions/{sessionId}/renders": {
         parameters: {
             query?: never;
@@ -5812,6 +5863,12 @@ export interface components {
         ListProjectsResponse: {
             projects: components["schemas"]["ProjectSummary"][];
         };
+        ListQAResponse: {
+            /** @description QA mode the worker runs under: off, manual or auto. */
+            mode: string;
+            prs: components["schemas"]["PRQAState"][];
+            runs: components["schemas"]["QARun"][];
+        };
         ListReportsResponse: {
             reports: components["schemas"]["ReportResponse"][];
         };
@@ -6023,6 +6080,15 @@ export interface components {
         OrphanWorkerReapResponse: {
             killed: number;
             sessions: string[];
+        };
+        PRQAState: {
+            autoStart: boolean;
+            canStart: boolean;
+            prUrl: string;
+            reason: string;
+            run?: components["schemas"]["QARun"];
+            staleRun?: components["schemas"]["QARun"];
+            targetSha: string;
         };
         PRReviewState: {
             latestRun?: components["schemas"]["ReviewRun"];
@@ -6276,6 +6342,32 @@ export interface components {
             pat: string;
             refreshToken?: string;
             refreshTokenExpiresIn?: number;
+        };
+        QARun: {
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            endedAt?: null | string;
+            failureReason?: string;
+            id: string;
+            prUrl: string;
+            scenarios: components["schemas"]["QAScenario"][];
+            sessionId: string;
+            status: string;
+            targetSha: string;
+            triggerSource: string;
+            verdict: string;
+        };
+        QARunResponse: {
+            run: components["schemas"]["QARun"];
+        };
+        QAScenario: {
+            action: string;
+            actual: string;
+            evidence: string;
+            expected: string;
+            outcome: string;
+            title: string;
         };
         RefreshSessionPRsResponse: {
             ok: boolean;
@@ -7127,6 +7219,16 @@ export interface components {
             /** @description Source invocation generation that authored this handoff. */
             sourceGenerationId: string;
         };
+        SubmitQAInput: {
+            /** @description Pull request the pass tests. */
+            prUrl: string;
+            /** @description QA run id being completed. */
+            runId: string;
+            /** @description Report with one entry per user scenario: action, expected result, actual result, evidence and outcome. */
+            scenarios: components["schemas"]["QAScenario"][];
+            /** @description Commit the pass tests. It must still be the PR head. */
+            targetSha: string;
+        };
         SubmitReviewInput: {
             /** @description Review body recorded by AO and published to the provider. Required for changes_requested. */
             body?: string;
@@ -7216,6 +7318,16 @@ export interface components {
             /** @enum {string} */
             provider?: "github" | "gitlab";
             repo?: string;
+        };
+        TriggerQAInput: {
+            /** @description Pull request to test. Empty when the worker has exactly one. */
+            prUrl?: string;
+        };
+        TriggerQAResponse: {
+            /** @description True when a new QA pass was started; false when the pass already holding the PR head was returned. */
+            created: boolean;
+            pr: components["schemas"]["PRQAState"];
+            run: components["schemas"]["QARun"];
         };
         TriggerReviewRequest: {
             agentConfig?: components["schemas"]["AgentConfig"];
@@ -18875,6 +18987,200 @@ export interface operations {
             };
             /** @description Internal Server Error */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    listQA: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Session identifier, e.g. project-1. */
+                sessionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ListQAResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    submitQA: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Session identifier, e.g. project-1. */
+                sessionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SubmitQAInput"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QARunResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    triggerQA: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Session identifier, e.g. project-1. */
+                sessionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["TriggerQAInput"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TriggerQAResponse"];
+                };
+            };
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TriggerQAResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

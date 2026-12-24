@@ -543,9 +543,19 @@ var schemaNames = map[string]string{ //nolint:gosec // Public OpenAPI type names
 	"ControllersRestoreReviewResponse": "RestoreReviewResponse",
 	"ControllersSubmitReviewItem":      "SubmitReviewItem",
 	"ControllersSubmitReviewInput":     "SubmitReviewInput",
+	// httpd/controllers — QA wire envelopes
+	"ControllersListQAResponse":    "ListQAResponse",
+	"ControllersTriggerQAInput":    "TriggerQAInput",
+	"ControllersTriggerQAResponse": "TriggerQAResponse",
+	"ControllersSubmitQAInput":     "SubmitQAInput",
+	"ControllersQARunResponse":     "QARunResponse",
 	// domain review entities
 	"DomainReviewRun":     "ReviewRun",
 	"ReviewPRReviewState": "PRReviewState",
+	// domain QA entities
+	"DomainQARun":      "QARun",
+	"DomainQAScenario": "QAScenario",
+	"QaPRQAState":      "PRQAState",
 	// httpd/controllers: import wire envelopes
 	"ControllersImportStatusResponse": "ImportStatusResponse",
 	"ControllersImportRunResponse":    "ImportRunResponse",
@@ -715,6 +725,7 @@ func operations() []operation {
 	ops = append(ops, automationOperations()...)
 	ops = append(ops, prOperations()...)
 	ops = append(ops, reviewOperations()...)
+	ops = append(ops, qaOperations()...)
 	ops = append(ops, notificationOperations()...)
 	ops = append(ops, reportOperations()...)
 	ops = append(ops, usageOperations()...)
@@ -2377,6 +2388,51 @@ func reviewOperations() []operation {
 
 type eventsQuery struct {
 	After *string `query:"after,omitempty" description:"Replay events after a non-negative sequence, or use latest to start at the current head. Last-Event-ID overrides latest on reconnect."`
+}
+
+func qaOperations() []operation {
+	return []operation{
+		{
+			method: http.MethodGet, path: "/api/v1/sessions/{sessionId}/qa", id: "listQA", tag: "qa",
+			summary:    "List a worker's QA state and recorded passes",
+			pathParams: []any{controllers.SessionIDParam{}},
+			resps: []respUnit{
+				{http.StatusOK, controllers.ListQAResponse{}},
+				{http.StatusNotFound, envelope.APIError{}},
+				{http.StatusNotImplemented, envelope.APIError{}},
+			},
+		},
+		{
+			method: http.MethodPost, path: "/api/v1/sessions/{sessionId}/qa/trigger", id: "triggerQA", tag: "qa",
+			summary:         "Start a QA pass for a worker's approved PR head",
+			pathParams:      []any{controllers.SessionIDParam{}},
+			reqBody:         controllers.TriggerQAInput{},
+			optionalReqBody: true,
+			resps: []respUnit{
+				{http.StatusOK, controllers.TriggerQAResponse{}},
+				{http.StatusCreated, controllers.TriggerQAResponse{}},
+				{http.StatusBadRequest, envelope.APIError{}},
+				{http.StatusConflict, envelope.APIError{}},
+				{http.StatusNotFound, envelope.APIError{}},
+				{http.StatusUnprocessableEntity, envelope.APIError{}},
+				{http.StatusNotImplemented, envelope.APIError{}},
+			},
+		},
+		{
+			method: http.MethodPost, path: "/api/v1/sessions/{sessionId}/qa/submit", id: "submitQA", tag: "qa",
+			summary:    "Record a QA report for one running pass",
+			pathParams: []any{controllers.SessionIDParam{}},
+			reqBody:    controllers.SubmitQAInput{},
+			resps: []respUnit{
+				{http.StatusOK, controllers.QARunResponse{}},
+				{http.StatusBadRequest, envelope.APIError{}},
+				{http.StatusConflict, envelope.APIError{}},
+				{http.StatusNotFound, envelope.APIError{}},
+				{http.StatusUnprocessableEntity, envelope.APIError{}},
+				{http.StatusNotImplemented, envelope.APIError{}},
+			},
+		},
+	}
 }
 
 func eventOperations() []operation {

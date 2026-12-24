@@ -8999,6 +8999,158 @@ paths:
         preview
       tags:
       - sessions
+  /api/v1/sessions/{sessionId}/qa:
+    get:
+      operationId: listQA
+      parameters:
+      - description: Session identifier, e.g. project-1.
+        in: path
+        name: sessionId
+        required: true
+        schema:
+          description: Session identifier, e.g. project-1.
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListQAResponse'
+          description: OK
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: List a worker's QA state and recorded passes
+      tags:
+      - qa
+  /api/v1/sessions/{sessionId}/qa/submit:
+    post:
+      operationId: submitQA
+      parameters:
+      - description: Session identifier, e.g. project-1.
+        in: path
+        name: sessionId
+        required: true
+        schema:
+          description: Session identifier, e.g. project-1.
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SubmitQAInput'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QARunResponse'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "422":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Unprocessable Entity
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Record a QA report for one running pass
+      tags:
+      - qa
+  /api/v1/sessions/{sessionId}/qa/trigger:
+    post:
+      operationId: triggerQA
+      parameters:
+      - description: Session identifier, e.g. project-1.
+        in: path
+        name: sessionId
+        required: true
+        schema:
+          description: Session identifier, e.g. project-1.
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TriggerQAInput'
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TriggerQAResponse'
+          description: OK
+        "201":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TriggerQAResponse'
+          description: Created
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "422":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Unprocessable Entity
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Start a QA pass for a worker's approved PR head
+      tags:
+      - qa
   /api/v1/sessions/{sessionId}/renders:
     post:
       operationId: publishSessionRender
@@ -16418,6 +16570,24 @@ components:
       required:
       - projects
       type: object
+    ListQAResponse:
+      properties:
+        mode:
+          description: 'QA mode the worker runs under: off, manual or auto.'
+          type: string
+        prs:
+          items:
+            $ref: '#/components/schemas/PRQAState'
+          type: array
+        runs:
+          items:
+            $ref: '#/components/schemas/QARun'
+          type: array
+      required:
+      - mode
+      - prs
+      - runs
+      type: object
     ListReportsResponse:
       properties:
         reports:
@@ -16973,6 +17143,29 @@ components:
       required:
       - sessions
       - killed
+      type: object
+    PRQAState:
+      properties:
+        autoStart:
+          type: boolean
+        canStart:
+          type: boolean
+        prUrl:
+          type: string
+        reason:
+          type: string
+        run:
+          $ref: '#/components/schemas/QARun'
+        staleRun:
+          $ref: '#/components/schemas/QARun'
+        targetSha:
+          type: string
+      required:
+      - prUrl
+      - targetSha
+      - canStart
+      - autoStart
+      - reason
       type: object
     PRReviewState:
       properties:
@@ -17603,6 +17796,76 @@ components:
           type: integer
       required:
       - pat
+      type: object
+    QARun:
+      properties:
+        createdAt:
+          format: date-time
+          type: string
+        endedAt:
+          format: date-time
+          type:
+          - "null"
+          - string
+        failureReason:
+          type: string
+        id:
+          type: string
+        prUrl:
+          type: string
+        scenarios:
+          items:
+            $ref: '#/components/schemas/QAScenario'
+          type: array
+        sessionId:
+          type: string
+        status:
+          type: string
+        targetSha:
+          type: string
+        triggerSource:
+          type: string
+        verdict:
+          type: string
+      required:
+      - id
+      - sessionId
+      - prUrl
+      - targetSha
+      - triggerSource
+      - status
+      - verdict
+      - scenarios
+      - createdAt
+      type: object
+    QARunResponse:
+      properties:
+        run:
+          $ref: '#/components/schemas/QARun'
+      required:
+      - run
+      type: object
+    QAScenario:
+      properties:
+        action:
+          type: string
+        actual:
+          type: string
+        evidence:
+          type: string
+        expected:
+          type: string
+        outcome:
+          type: string
+        title:
+          type: string
+      required:
+      - title
+      - action
+      - expected
+      - actual
+      - evidence
+      - outcome
       type: object
     RefreshSessionPRsResponse:
       properties:
@@ -19712,6 +19975,29 @@ components:
       - sourceGenerationId
       - handoff
       type: object
+    SubmitQAInput:
+      properties:
+        prUrl:
+          description: Pull request the pass tests.
+          type: string
+        runId:
+          description: QA run id being completed.
+          type: string
+        scenarios:
+          description: 'Report with one entry per user scenario: action, expected
+            result, actual result, evidence and outcome.'
+          items:
+            $ref: '#/components/schemas/QAScenario'
+          type: array
+        targetSha:
+          description: Commit the pass tests. It must still be the PR head.
+          type: string
+      required:
+      - runId
+      - prUrl
+      - targetSha
+      - scenarios
+      type: object
     SubmitReviewInput:
       properties:
         body:
@@ -19908,6 +20194,27 @@ components:
           type: string
         repo:
           type: string
+      type: object
+    TriggerQAInput:
+      properties:
+        prUrl:
+          description: Pull request to test. Empty when the worker has exactly one.
+          type: string
+      type: object
+    TriggerQAResponse:
+      properties:
+        created:
+          description: True when a new QA pass was started; false when the pass already
+            holding the PR head was returned.
+          type: boolean
+        pr:
+          $ref: '#/components/schemas/PRQAState'
+        run:
+          $ref: '#/components/schemas/QARun'
+      required:
+      - pr
+      - run
+      - created
       type: object
     TriggerReviewRequest:
       properties:
