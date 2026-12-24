@@ -60,6 +60,8 @@ func (*fakeReviewService) RecoverChatReviewers(context.Context) error { return n
 
 func (*fakeReviewService) SweepDaemonRestartOrphans(context.Context) error { return nil }
 
+func (*fakeReviewService) ReconcileStalledReviewerTurns(context.Context) error { return nil }
+
 func (f *fakeReviewService) runTrigger(
 	_ context.Context,
 	_ domain.SessionID,

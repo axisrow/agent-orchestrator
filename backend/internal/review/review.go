@@ -200,6 +200,22 @@ func (e *Engine) lockWorker(id domain.SessionID) func() {
 	return mu.Unlock
 }
 
+// tryLockWorker is lockWorker without waiting: it reports false when another
+// call owns the session, so a background pass skips it instead of queueing.
+func (e *Engine) tryLockWorker(id domain.SessionID) (func(), bool) {
+	e.triggerMu.Lock()
+	mu, ok := e.triggerLocks[id]
+	if !ok {
+		mu = &sync.Mutex{}
+		e.triggerLocks[id] = mu
+	}
+	e.triggerMu.Unlock()
+	if !mu.TryLock() {
+		return nil, false
+	}
+	return mu.Unlock, true
+}
+
 // waitForChatRecovery keeps a missing startup controller from being treated as
 // proof of exit. Recovery itself bypasses this gate; provider result callbacks
 // must also remain available while native conversations reconnect.
@@ -1861,9 +1877,16 @@ func (e *Engine) listLocked(ctx stdctx.Context, workerID domain.SessionID, selec
 		reviewerHarness = review.Harness
 	}
 	if probes {
-		if changed, err := e.reconcileExitedReviewer(ctx, &reviewRow, runs); err != nil {
+		changed, err := e.reconcileExitedReviewer(ctx, &reviewRow, runs)
+		if err == nil {
+			var stalled bool
+			stalled, err = e.reconcileStalledReviewerTurn(ctx, reviewRow, runs)
+			changed = changed || stalled
+		}
+		if err != nil {
 			return SessionReviews{}, err
-		} else if changed {
+		}
+		if changed {
 			runs, err = e.store.ListReviewRunsBySession(ctx, workerID)
 			if err != nil {
 				return SessionReviews{}, err
@@ -1886,9 +1909,16 @@ func (e *Engine) listLocked(ctx stdctx.Context, workerID domain.SessionID, selec
 		// Other reviewers can be running alongside the selected one; a pane that
 		// died mid-pass must fail its runs the same way the selected one does.
 		if probes {
-			if changed, err := e.reconcileExitedReviewer(ctx, &other, runs); err != nil {
+			changed, err := e.reconcileExitedReviewer(ctx, &other, runs)
+			if err == nil {
+				var stalled bool
+				stalled, err = e.reconcileStalledReviewerTurn(ctx, other, runs)
+				changed = changed || stalled
+			}
+			if err != nil {
 				return SessionReviews{}, err
-			} else if changed {
+			}
+			if changed {
 				runs, err = e.store.ListReviewRunsBySession(ctx, workerID)
 				if err != nil {
 					return SessionReviews{}, err
@@ -2007,6 +2037,126 @@ func (e *Engine) reconcileExitedReviewer(ctx stdctx.Context, review *domain.Revi
 		return false, err
 	}
 	return true, nil
+}
+
+const (
+	// reviewerIdleTurnStalled is the failed-run reason when the reviewer's own
+	// hook reported its turn ended and no result followed (#501).
+	reviewerIdleTurnStalled = "reviewer turn ended without submitting a result"
+	// reviewerWaitingTurnStalled is the failed-run reason when the reviewer
+	// stayed reported waiting for input: a reviewer pass never waits on the
+	// user mid-turn, so this is where a Claude quota stop parks the pane
+	// (#475, #528).
+	reviewerWaitingTurnStalled = "reviewer turn stopped waiting for input without submitting a result"
+	// reviewerBlockedTurnStalled is the failed-run reason when the reviewer
+	// stayed reported blocked without submitting (#501).
+	reviewerBlockedTurnStalled = "reviewer turn stalled on a blocked reviewer without submitting a result"
+	// reviewerRunExpired is the failed-run reason when a pass outlived the run
+	// time budget while nothing verified its turn — a never-picked-up pass on
+	// a hookless, stale-active pane (#502), not a pass a working reviewer
+	// still serves.
+	reviewerRunExpired = "review pass did not submit a result within an hour"
+)
+
+const (
+	// reviewStalledTurnGrace is how long a reviewer turn may sit reported
+	// idle, waiting for input, or blocked while a pass it serves is still
+	// running before the pass counts as stopped. A fresh signal of any state
+	// refreshes the stamp, so only a turn nothing verifies for the whole
+	// grace reaches it.
+	reviewStalledTurnGrace = 2 * time.Minute
+	// reviewRunMaxDuration bounds a running pass whose turn nothing verified
+	// for at least the stall grace.
+	reviewRunMaxDuration = time.Hour
+)
+
+// reconcileStalledReviewerTurn ends a live reviewer's running passes whose
+// review turn has verifiably stopped: the pane reports idle, waiting for
+// input, or blocked past the grace (#501), or the pass outlived the run time
+// budget while nothing verified the turn for the grace (#502 — a stale,
+// hookless pane; a working reviewer's pass is never failed under it). The
+// pane stays untouched — no cancel, no relaunch — and no verdict is
+// recorded: the pass failed, the PR returns to needs_review, and recovery is
+// an explicit trigger. Probe errors never fail a pass; only hook facts and
+// elapsed time do.
+func (e *Engine) reconcileStalledReviewerTurn(ctx stdctx.Context, review domain.Review, runs []domain.ReviewRun) (bool, error) {
+	if review.ID == "" || review.ReviewerActivityState == domain.ActivityExited {
+		return false, nil
+	}
+	now := e.clock()
+	stale := !review.UpdatedAt.IsZero() && now.Sub(review.UpdatedAt) >= reviewStalledTurnGrace
+	stalledBody := ""
+	if stale {
+		switch review.ReviewerActivityState {
+		case domain.ActivityIdle:
+			stalledBody = reviewerIdleTurnStalled
+		case domain.ActivityWaitingInput:
+			stalledBody = reviewerWaitingTurnStalled
+		case domain.ActivityBlocked:
+			stalledBody = reviewerBlockedTurnStalled
+		}
+	}
+	changed := false
+	var errs []error
+	for _, run := range runs {
+		if run.ReviewID != review.ID || run.Status != domain.ReviewRunRunning || run.Verdict != domain.VerdictNone {
+			continue
+		}
+		body := stalledBody
+		if body == "" && stale && !run.CreatedAt.IsZero() && now.Sub(run.CreatedAt) >= reviewRunMaxDuration {
+			body = reviewerRunExpired
+		}
+		if body == "" {
+			continue
+		}
+		if _, err := e.store.UpdateReviewRunResult(ctx, run.ID, domain.ReviewRunFailed, domain.VerdictNone, body, "", "", run.AutoInjectReview); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		changed = true
+	}
+	return changed, errors.Join(errs...)
+}
+
+// ReconcileStalledReviewerTurns converges every session's stalled review passes
+// on a fixed cadence, without waiting for a session read to reconcile lazily
+// (#501, #502). Sessions whose trigger still holds the lock are skipped: their
+// passes are that call's business until it returns.
+func (e *Engine) ReconcileStalledReviewerTurns(ctx stdctx.Context) error {
+	sessionIDs, err := e.store.ListSessionsWithRunningReviewRuns(ctx)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, workerID := range sessionIDs {
+		unlock, ok := e.tryLockWorker(workerID)
+		if !ok {
+			continue
+		}
+		runs, err := e.store.ListRunningReviewRunsBySession(ctx, workerID)
+		if err != nil {
+			unlock()
+			errs = append(errs, err)
+			continue
+		}
+		if len(runs) == 0 {
+			unlock()
+			continue
+		}
+		reviews, err := e.store.ListReviewsBySession(ctx, workerID)
+		if err != nil {
+			unlock()
+			errs = append(errs, err)
+			continue
+		}
+		for _, review := range reviews {
+			if _, err := e.reconcileStalledReviewerTurn(ctx, review, runs); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		unlock()
+	}
+	return errors.Join(errs...)
 }
 
 func reviewerSurface(review domain.Review) domain.ReviewerSurface {
