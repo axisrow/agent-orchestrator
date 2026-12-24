@@ -539,7 +539,10 @@ func (m *Manager) setProvisionState(
 	state domain.SessionProvisionState,
 	message string,
 ) (domain.SessionRecord, error) {
-	if _, err := m.store.SetSessionProvisionState(ctx, id, state, message, m.clock()); err != nil {
+	if err := m.lcm.WriteSessionRow(ctx, func(ctx context.Context) error {
+		_, err := m.store.SetSessionProvisionState(ctx, id, state, message, m.clock())
+		return err
+	}); err != nil {
 		return domain.SessionRecord{}, err
 	}
 	return m.getRecord(ctx, id)

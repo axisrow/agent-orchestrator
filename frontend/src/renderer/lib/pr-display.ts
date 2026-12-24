@@ -335,6 +335,7 @@ export function prCardPresentation(pr: SessionPRSummary, aoReview?: PRReviewStat
 				? appI18n.t("pr.merge.draftOnlyBlockerDetail")
 				: checkingReadiness ? appI18n.t("pr.merge.checkingDetail") : mergeReadinessDetail(pr),
 			tone: draftOnlyBlocker ? "neutral" : checkingReadiness ? "neutral" : mergeable ? "success" : "error",
+			breathe: checkingReadiness,
 		} };
 	}
 	return { primary, supporting };

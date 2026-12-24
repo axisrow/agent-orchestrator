@@ -321,11 +321,13 @@ func (s *Service) waitForHarnessChange(target Target, gate *sync.RWMutex) bool {
 	}
 	s.mu.Unlock()
 	if !waiting {
-		return false
+		// The writer may have finished between the first admission attempt
+		// and this snapshot; try once more without waiting on unrelated gates.
+		return s.tryHarnessLaunch(target, gate)
 	}
 	deadline := time.Now().Add(wait)
 	for time.Now().Before(deadline) {
-		if gate.TryRLock() {
+		if s.tryHarnessLaunch(target, gate) {
 			return true
 		}
 		select {

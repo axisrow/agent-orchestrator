@@ -61,6 +61,7 @@ export async function installFakeBridge(page: Page, opts: FakeBridgeOptions = {}
 					launch: {
 						rightPanelExpanded: false,
 						linksExternal: true,
+						terminalReadOnly: false,
 					},
 					app: {
 						getVersion: async () => version,
@@ -909,6 +910,7 @@ export async function installFakeAgent(page: Page, opts: FakeAgentOptions = {}):
 					launch: {
 						rightPanelExpanded: false,
 						linksExternal: true,
+						terminalReadOnly: false,
 					},
 					app: {
 						getVersion: async () => version,

@@ -1711,6 +1711,14 @@ FROM conversation_turns
 WHERE conversation_id = sqlc.arg(conversation_id)
   AND retry_of_turn_id IS NOT NULL;
 
+-- What prompted each turn, independent of timeline pagination: a page boundary
+-- must not erase the fact that a turn was started by a human or an event.
+-- name: SelectConversationTurnPromptOrigins :many
+SELECT DISTINCT CAST(turn_id AS TEXT) AS turn_id, origin
+FROM conversation_messages
+WHERE conversation_id = sqlc.arg(conversation_id)
+  AND turn_id IS NOT NULL AND role = 'user' AND origin IN ('human', 'automation');
+
 -- name: SelectConversationQueuedEditDelivery :one
 SELECT request_hash FROM conversation_queued_edit_deliveries
 WHERE conversation_id = ? AND client_message_id = ?;

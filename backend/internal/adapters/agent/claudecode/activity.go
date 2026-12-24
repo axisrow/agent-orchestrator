@@ -65,12 +65,15 @@ func DeriveActivityState(event string, payload []byte) (domain.ActivityState, bo
 	}
 }
 
-// stopFailureWaitsForResend reports whether a StopFailure payload names a
-// rate or usage limit. Those errors end the turn with Claude asking the user
-// to resend the message — a pause on the user, not a finished turn. The
+// stopFailureWaitsForResend reports whether a StopFailure payload says a
+// refused turn left the agent at its prompt: a rate or usage limit by class
+// or wording, or any HTTP 429 — the status rule the screen backstop matches
+// (terminal_activity.go), because wording alone misses a plan without the
+// model and an unrecognized 429 (#496). Those errors end the turn with Claude
+// asking the user to resend — a pause on the user, not a finished turn. The
 // payload's error field names the class (rate_limit, usage_limit);
-// error_details carries the same words when a CLI folds the limit into a
-// generic error class.
+// error_details carries the same words or the status when a CLI folds the
+// limit into a generic error class.
 func stopFailureWaitsForResend(payload []byte) bool {
 	var p struct {
 		Error        string `json:"error"`
@@ -79,6 +82,9 @@ func stopFailureWaitsForResend(payload []byte) bool {
 	_ = json.Unmarshal(payload, &p)
 	switch strings.ToLower(strings.TrimSpace(p.Error)) {
 	case "rate_limit", "usage_limit":
+		return true
+	}
+	if claudeRefusedTurnCodeRe.MatchString(p.Error) || claudeRefusedTurnCodeRe.MatchString(p.ErrorDetails) {
 		return true
 	}
 	low := strings.ToLower(p.ErrorDetails)

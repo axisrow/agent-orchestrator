@@ -862,13 +862,15 @@ func (c *commandContext) runHook(ctx context.Context, agent, event string) error
 	if prMayHaveChanged {
 		createdPRs = hookCreatedPRURLs(payload)
 	}
-	// A StopFailure no classifier recognized (state stayed idle) carries its
-	// safe cause facts on the wire (fork issue #498): the provider's sanitized
-	// class token and a reliably parsed status code, never the payload's free
-	// text. A cause-less delivery keeps both empty — the event alone is the
-	// fact, and the daemon reads the turn journal itself.
+	// A StopFailure carries its safe cause facts on the wire (fork issue #498):
+	// the provider's sanitized class token and a reliably parsed status code,
+	// never the payload's free text — for an unclassified failure the daemon
+	// reads them into its unknown-error fact, and for a 429 pause they keep
+	// the refused status visible next to the pause (#496). A cause-less
+	// delivery keeps both empty — the event alone is the fact, and the daemon
+	// reads the turn journal itself.
 	errorClass, errorStatus := "", 0
-	if domain.AgentHarness(agent) == domain.HarnessClaudeCode && event == "stop-failure" && state == domain.ActivityIdle {
+	if domain.AgentHarness(agent) == domain.HarnessClaudeCode && event == "stop-failure" {
 		errorClass, errorStatus = hookStopFailureCause(payload)
 	}
 	if !hasActivity && agentSessionID == "" && usage == nil && subagentID == "" && !prMayHaveChanged {

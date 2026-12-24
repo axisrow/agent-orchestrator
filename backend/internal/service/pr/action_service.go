@@ -475,7 +475,7 @@ func (s *ActionService) requirePassedQA(ctx context.Context, pr domain.PullReque
 }
 
 func readyToMerge(o ports.SCMObservation, review ports.SCMReviewObservation, publishedReviewIDs map[string]bool) bool {
-	if o.PR.HeadSHA == "" || o.CI.HeadSHA != o.PR.HeadSHA || review.Partial {
+	if o.PR.HeadSHA == "" || o.CI.HeadSHA != o.PR.HeadSHA || review.Partial || !approvalCoversHead(o, review) {
 		return false
 	}
 	return domain.MergeReadiness{
@@ -487,6 +487,22 @@ func readyToMerge(o ports.SCMObservation, review ports.SCMReviewObservation, pub
 		Mergeability:       domain.Mergeability(o.Mergeability.State),
 		UnresolvedComments: hasUnresolvedHumanComments(review.Threads, publishedReviewIDs),
 	}.ReadyToMerge()
+}
+
+// approvalCoversHead reports whether an approved decision was given on the head
+// being merged. GitHub keeps an approval in force after later pushes unless the
+// branch dismisses stale reviews, so the approving review's own commit decides.
+// GitLab reports no commit per approval, so its decision stands as read.
+func approvalCoversHead(o ports.SCMObservation, review ports.SCMReviewObservation) bool {
+	if review.Decision != string(domain.ReviewApproved) || !strings.EqualFold(o.Provider, "github") {
+		return true
+	}
+	for _, r := range review.Reviews {
+		if r.State == string(domain.ReviewApproved) && strings.EqualFold(strings.TrimSpace(r.TargetSHA), o.PR.HeadSHA) {
+			return true
+		}
+	}
+	return false
 }
 
 func hasUnresolvedHumanComments(threads []ports.SCMReviewThreadObservation, publishedReviewIDs map[string]bool) bool {

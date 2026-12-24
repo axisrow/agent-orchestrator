@@ -75,6 +75,7 @@ addresses change on restart.
 | `ao session handoff submit`         | `POST /api/v1/sessions/{id}/agent-switches/{switchId}/handoff` |
 | `ao session rename <id> <name>`     | `PATCH /api/v1/sessions/{id}`                  |
 | `ao session cleanup`                | `POST /api/v1/sessions/cleanup`                |
+| `ao session archive --dry-run`      | `GET /api/v1/sessions`, `GET /api/v1/sessions/{id}/pr`, `GET /api/v1/sessions/{id}` |
 | `ao session claim-pr [<id>] <pr-ref>` | `POST /api/v1/sessions/{id}/pr/claim`        |
 | `ao orchestrator ls`                | `GET /api/v1/orchestrators`                    |
 | `ao send`                           | `POST /api/v1/sessions/{id}/send` (a reviewer handle from `ao review ls --json` — `review-<worker>`, with or without its `ptyhost-v1:` prefix — delivers into that reviewer pane) |
@@ -137,6 +138,14 @@ the project's setting for the role (`<role>.agentConfig.permissions`, then
 may request an equal or stricter mode, but cannot exceed the project setting.
 When the project sets none, an orchestrator's own approval mode is its worker's
 ceiling and default.
+
+`ao session archive --dry-run` lists the live workers automatic archiving
+would take and the reason each other one is skipped. A worker is eligible only
+when it is confirmed Idle (reported idle for at least two minutes with a
+verified status) and none of its associated pull requests are open, drafts and
+reopened ones included; anything unknown, incomplete, stale or changed skips
+it. Each eligible worker is read again at once. The command only reads: there
+is no archiving mode, and without `--dry-run` it exits 2.
 
 `ao session claim-pr <pr-ref>` attaches a PR to the current worker by reading
 `AO_SESSION_ID`. From an orchestrator or external shell, pass the target
