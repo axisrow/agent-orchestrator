@@ -6267,6 +6267,7 @@ export interface components {
             ownAccounts?: string[];
             postCreate?: string[];
             preRemove?: string[];
+            qaMode?: string;
             reviewers?: components["schemas"]["DomainReviewerConfig"][];
             sessionPrefix?: string;
             symlinks?: string[];

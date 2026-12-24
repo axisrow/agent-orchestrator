@@ -71,6 +71,11 @@ type SpawnConfig struct {
 	// review auto-inject stays off so findings never route back as a fix loop.
 	ReviewOnly bool
 
+	// AutoReviewOff keeps automatic PR review off for the session, even when it
+	// is review-only or the project turns it on by default. The QA worker uses
+	// it: a QA pass must never start a code review.
+	AutoReviewOff bool
+
 	// DisplayName is the user-facing sidebar label. Empty falls back to the
 	// session id in the read model (e.g. orchestrator sessions).
 	DisplayName string

@@ -30,10 +30,11 @@ repeated by hand; the daemon never repeats a pass on its own.
 Submit with `ao qa submit` only: AO records the report with its pass, PR and
 commit. Never post the report to GitHub yourself.
 
-## Limits
+## Modes and the QA session
 
-- QA stays off until a mode is configured for the session; until then every trigger is refused.
-- Starting a QA worker is not wired yet: `trigger` answers `QA_UNAVAILABLE` and records nothing.
+- QA is off until the project config sets `qaMode` to `manual` or `auto`.
+- `trigger` starts one QA worker session per pass. It is review-only: it cannot commit, push or merge, automatic code review stays off for it, and it checks out the PR commit detached in its own worktree.
+- In `auto` the daemon starts one pass per approved PR head by itself.
 
 **Examples:**
 

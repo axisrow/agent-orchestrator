@@ -17617,6 +17617,8 @@ components:
           items:
             type: string
           type: array
+        qaMode:
+          type: string
         reviewers:
           items:
             $ref: '#/components/schemas/DomainReviewerConfig'

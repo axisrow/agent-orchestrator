@@ -1086,7 +1086,9 @@ func Run() error {
 	hookActivity := controllers.NewActivityIngest(
 		hookprocess.New(lcStack.LCM, store, runtimeAdapter, nil, log), log)
 	go hookActivity.Run(ctx)
-	qaSvc := qasvc.New(store)
+	qaMode := qasvc.ProjectModeResolver{Projects: store}
+	qaSvc := qasvc.New(store, qasvc.WithMode(qaMode), qasvc.WithLauncher(qasvc.SessionLauncher{Sessions: sessionSvc, Store: store}))
+	qasvc.NewCoordinator(store, qaMode, qaSvc, log).Start(ctx)
 	srv, err := httpd.NewWithDeps(cfg, log, termMgr, httpd.APIDeps{
 		Awake:              awakeSvc,
 		Projects:           projectSvc,

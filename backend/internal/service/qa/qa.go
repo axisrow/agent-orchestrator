@@ -165,6 +165,9 @@ func (s *Service) Trigger(ctx context.Context, workerID domain.SessionID, prURL 
 	if err != nil {
 		return TriggerResult{}, err
 	}
+	if len(eval.states) == 0 {
+		return TriggerResult{Mode: eval.mode}, &GateError{Reason: ReasonNoPR}
+	}
 	state, err := pickPR(eval.states, prURL)
 	if err != nil {
 		return TriggerResult{}, err
