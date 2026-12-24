@@ -282,22 +282,49 @@ func (s *Store) SetSessionProvisionAttempts(
 	attempts *domain.SessionProvisionAttempts,
 	now time.Time,
 ) error {
+	_, err := s.setSessionProvisionAttempts(ctx, id, attempts, now, false)
+	return err
+}
+
+// SetSessionProvisionAttemptsUnlessArchived is used by automatic work only.
+// A concurrent accepted archive request must not be overwritten by a stale
+// scheduled attempt, completion callback, or spawn retry.
+func (s *Store) SetSessionProvisionAttemptsUnlessArchived(ctx context.Context, id domain.SessionID, attempts *domain.SessionProvisionAttempts, now time.Time) (bool, error) {
+	return s.setSessionProvisionAttempts(ctx, id, attempts, now, true)
+}
+
+func (s *Store) setSessionProvisionAttempts(ctx context.Context, id domain.SessionID, attempts *domain.SessionProvisionAttempts, now time.Time, preserveArchiveRequest bool) (bool, error) {
 	var raw []byte
 	if attempts != nil {
 		encoded, err := json.Marshal(attempts)
 		if err != nil {
-			return fmt.Errorf("encode provision attempts for %s: %w", id, err)
+			return false, fmt.Errorf("encode provision attempts for %s: %w", id, err)
 		}
 		raw = encoded
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if _, err := s.qw.SetSessionProvisionAttempts(ctx, gen.SetSessionProvisionAttemptsParams{
-		ProvisionAttempts: sql.NullString{String: string(raw), Valid: len(raw) > 0},
-		UpdatedAt:         now,
-		ID:                id,
+	rows, err := s.qw.SetSessionProvisionAttempts(ctx, gen.SetSessionProvisionAttemptsParams{
+		ProvisionAttempts:      sql.NullString{String: string(raw), Valid: len(raw) > 0},
+		UpdatedAt:              now,
+		ID:                     id,
+		PreserveArchiveRequest: preserveArchiveRequest,
+	})
+	if err != nil {
+		return false, fmt.Errorf("set provision attempts for %s: %w", id, err)
+	}
+	return rows != 0, nil
+}
+
+// RequestSessionLaunchRetryArchive records a stop intent before a fallible
+// teardown read. Missing rows or an already recorded request are benign.
+func (s *Store) RequestSessionLaunchRetryArchive(ctx context.Context, id domain.SessionID, retryLimit int, now time.Time) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if _, err := s.qw.RequestSessionLaunchRetryArchive(ctx, gen.RequestSessionLaunchRetryArchiveParams{
+		RetryLimit: retryLimit, UpdatedAt: now, ID: id,
 	}); err != nil {
-		return fmt.Errorf("set provision attempts for %s: %w", id, err)
+		return fmt.Errorf("record archive retry fence for %s: %w", id, err)
 	}
 	return nil
 }

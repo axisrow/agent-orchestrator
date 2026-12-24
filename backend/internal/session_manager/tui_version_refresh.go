@@ -166,7 +166,7 @@ func (m *Manager) terminalIdleForRestart(ctx context.Context, rec domain.Session
 // terminalRestartEligible is the durable-fact and viewer check, read before
 // and again after the input gate closes.
 func (m *Manager) terminalRestartEligible(rec domain.SessionRecord, minIdle time.Duration) bool {
-	if domain.NormalizeSessionMode(rec.Mode) != domain.SessionModeTUI || rec.IsTerminated || rec.Kind == domain.KindOrchestrator ||
+	if domain.NormalizeSessionMode(rec.Mode) != domain.SessionModeTUI || rec.IsTerminated || launchRetryArchiveRequested(rec) || rec.Kind == domain.KindOrchestrator ||
 		!m.terminalVersionRefreshSupported(rec.Harness) || rec.StaleBinary == nil || rec.StaleBinary.SwitchFailedAt != nil ||
 		rec.Activity.State != domain.ActivityIdle || rec.Activity.LastActivityAt.Add(minIdle).After(m.clock()) {
 		return false

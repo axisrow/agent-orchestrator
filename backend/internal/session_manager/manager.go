@@ -423,6 +423,8 @@ type Store interface {
 	// visible attempt state; nil clears it. Best effort like the other narrow
 	// provision writes.
 	SetSessionProvisionAttempts(ctx context.Context, id domain.SessionID, attempts *domain.SessionProvisionAttempts, now time.Time) error
+	SetSessionProvisionAttemptsUnlessArchived(ctx context.Context, id domain.SessionID, attempts *domain.SessionProvisionAttempts, now time.Time) (bool, error)
+	RequestSessionLaunchRetryArchive(ctx context.Context, id domain.SessionID, retryLimit int, now time.Time) error
 	// ListLaunchRetryCandidates names the session ids the launch-retry sweep
 	// considers: failed starts and agents that exited without a deliberate
 	// release. Eligibility is re-checked against the full record in Go.
@@ -2934,6 +2936,12 @@ func (m *Manager) kill(ctx context.Context, id domain.SessionID, backgroundClean
 	} else if active {
 		return KillResult{}, fmt.Errorf("kill %s: %w", id, ErrInterfaceTransitionInProgress)
 	}
+	// Accept the archive's retry fence durably under the kill operation before
+	// the next fallible read, without declaring the runtime stopped. If this
+	// write fails the archive is unaccepted; return the error without teardown.
+	if err := m.store.RequestSessionLaunchRetryArchive(ctx, id, launchRetryLimit, m.clock()); err != nil {
+		return KillResult{}, fmt.Errorf("kill %s: archive retry fence: %w", id, err)
+	}
 	rec, ok, err := m.store.GetSession(ctx, id)
 	if err != nil {
 		return KillResult{}, fmt.Errorf("kill %s: %w", id, err)
@@ -3309,6 +3317,11 @@ func (m *Manager) RestoreWithMode(ctx context.Context, id domain.SessionID) (res
 	if !rec.IsTerminated {
 		return RestoreResult{}, fmt.Errorf("restore %s: %w", id, ErrNotRestorable)
 	}
+	if launchRetryArchiveRequested(rec) {
+		if err := m.clearLaunchRetry(ctx, id); err != nil {
+			return RestoreResult{}, fmt.Errorf("restore %s: clear archive retry fence: %w", id, err)
+		}
+	}
 	meta := rec.Metadata
 	project, err := m.loadProject(ctx, rec.ProjectID)
 	if err != nil {
@@ -3542,7 +3555,7 @@ func (m *Manager) WakeHibernatedChat(ctx context.Context, id domain.SessionID) e
 		if rec.HibernatedAt == nil && m.chat != nil && m.chat.HasLiveChatController(id) {
 			return nil
 		}
-		_, err = m.ResumeAgentWithMode(ctx, id)
+		_, err = m.resumeAgentWithOperation(ctx, id, false, "resume agent", false)
 		if errors.Is(err, ErrResumeInProgress) {
 			m.agentOpMu.Lock()
 			operation = m.agentOperations[id]
@@ -3560,28 +3573,21 @@ func (m *Manager) WakeHibernatedChat(ctx context.Context, id domain.SessionID) e
 // identity and never changes the durable terminated flag as an intermediate
 // step.
 func (m *Manager) ResumeAgentWithMode(ctx context.Context, id domain.SessionID) (result RestoreResult, err error) {
-	// A manual resume takes the episode over: drop any pending automatic
-	// attempt, and on success start the attempt counter fresh.
-	m.clearLaunchRetry(ctx, id)
-	result, err = m.resumeAgentWithOperation(ctx, id, false, "resume agent")
-	if err == nil {
-		m.clearLaunchRetry(ctx, id)
-	}
-	return result, err
+	return m.resumeAgentWithOperation(ctx, id, false, "resume agent", true)
 }
 
 // ResumeAgentForProviderSwitch relaunches an agent exited by a provider or
 // account switch. It exists so the restored telemetry names the real trigger
 // instead of "manual".
 func (m *Manager) ResumeAgentForProviderSwitch(ctx context.Context, id domain.SessionID) (result RestoreResult, err error) {
-	return m.resumeAgentWithOperation(ctx, id, false, "agent switch")
+	return m.resumeAgentWithOperation(ctx, id, false, "agent switch", false)
 }
 
 // resumeAgentWithOperation preserves strict native-history intent for automatic
 // retries, including update stops that have no stale-binary failure marker.
 // operation labels the relaunch for failure logs and the restored telemetry
 // trigger (see restoreTrigger).
-func (m *Manager) resumeAgentWithOperation(ctx context.Context, id domain.SessionID, requireNativeHistory bool, operation string) (result RestoreResult, err error) {
+func (m *Manager) resumeAgentWithOperation(ctx context.Context, id domain.SessionID, requireNativeHistory bool, operation string, explicitResume bool) (result RestoreResult, err error) {
 	defer func() {
 		if err == nil {
 			m.clearRelaunchFailure(id)
@@ -3633,6 +3639,18 @@ func (m *Manager) resumeAgentWithOperation(ctx context.Context, id domain.Sessio
 	}()
 	if rec.IsTerminated {
 		return RestoreResult{}, fmt.Errorf("resume agent %s: %w", id, ErrTerminated)
+	}
+	if launchRetryArchiveRequested(rec) && !explicitResume {
+		// A queued send, view wake, or version move is not an explicit Resume
+		// action and must not silently cancel the accepted archive.
+		return RestoreResult{}, fmt.Errorf("resume agent %s: archive requested: %w", id, context.Canceled)
+	}
+	if operation == "resume agent" {
+		// Clear under the resume operation, not before admission: otherwise a
+		// rejected manual resume could remove an in-flight archive's fence.
+		if err := m.clearLaunchRetry(ctx, id); err != nil {
+			return RestoreResult{}, fmt.Errorf("resume agent %s: clear retry state: %w", id, err)
+		}
 	}
 	if rec.ProvisionState.IsProvisioning() {
 		return RestoreResult{}, fmt.Errorf("resume agent %s: %w", id, ErrResumeInProgress)
@@ -4784,7 +4802,7 @@ func (m *Manager) RestoreAll(ctx context.Context) error {
 		return fmt.Errorf("restore-all: list sessions: %w", err)
 	}
 	for _, rec := range recs {
-		if !rec.IsTerminated {
+		if !rec.IsTerminated || launchRetryArchiveRequested(rec) {
 			continue
 		}
 		m.restoreAllSession(ctx, rec)
@@ -5602,7 +5620,7 @@ func (m *Manager) sendRelaunching(ctx context.Context, id domain.SessionID, mess
 	// quarantined it against an unverified runtime, and only a relaunch that
 	// proves the identity again (the strip's Resume) lifts the quarantine.
 	if outcome == sessionguard.SuppressedExited && !options.SkipAgentRelaunch && !m.relaunchRecentlyFailed(id) {
-		if _, resumeErr := m.ResumeAgentWithMode(ctx, id); resumeErr != nil {
+		if _, resumeErr := m.resumeAgentWithOperation(ctx, id, false, "resume agent", false); resumeErr != nil {
 			// Another concurrent send may have resumed it first; the agent is
 			// back either way, so deliver. Every other resume failure is a
 			// typed condition (terminated, resume in progress, transition)

@@ -1989,6 +1989,7 @@
 	"terminal.launchRetrying": "Retrying launch — attempt {{attempt}} of {{limit}}",
 	"terminal.launchRetryNext": "next retry in {{seconds}}s",
 	"terminal.launchRetryExhausted": "Automatic retries exhausted; Resume to start it yourself",
+	"terminal.archiveRetryPaused": "Archivierung angefordert; automatische Wiederaufnahme pausiert. Erneut archivieren oder ausdrücklich fortsetzen.",
 	"terminal.ended": "Terminal beendet",
 	"terminal.error": "Terminal-Fehler: {{error}}",
 	"terminal.initFailed": "Terminal konnte auf dieser GPU/diesem Treiber nicht initialisiert werden. Starten Sie die App neu, um es erneut zu versuchen.",

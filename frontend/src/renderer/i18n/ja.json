@@ -1989,6 +1989,7 @@
 	"terminal.launchRetrying": "Retrying launch — attempt {{attempt}} of {{limit}}",
 	"terminal.launchRetryNext": "next retry in {{seconds}}s",
 	"terminal.launchRetryExhausted": "Automatic retries exhausted; Resume to start it yourself",
+	"terminal.archiveRetryPaused": "アーカイブが要求されたため、自動再開を一時停止しました。アーカイブを再試行するか、明示的に再開してください。",
 	"terminal.ended": "ターミナルが終了しました",
 	"terminal.error": "ターミナルエラー: {{error}}",
 	"terminal.initFailed": "この GPU/ドライバーではターミナルを初期化できませんでした。アプリを再起動して再試行してください。",

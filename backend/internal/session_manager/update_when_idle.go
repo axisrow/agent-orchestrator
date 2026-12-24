@@ -251,7 +251,7 @@ func (m *Manager) resumeAfterUpdate(ctx context.Context, id domain.SessionID) er
 	if err != nil {
 		return err
 	}
-	if rec.IsTerminated {
+	if rec.IsTerminated || launchRetryArchiveRequested(rec) {
 		return nil
 	}
 	if domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeChat {
@@ -271,6 +271,15 @@ func (m *Manager) resumeAfterUpdate(ctx context.Context, id domain.SessionID) er
 		return err
 	}
 	defer m.endAgentOperation(id, agentOperationResume)
+	// The previous read predates operation admission. An archive could have
+	// accepted its fence while this relaunch was waiting for the operation.
+	rec, err = m.getRecord(ctx, id)
+	if err != nil {
+		return err
+	}
+	if rec.IsTerminated || launchRetryArchiveRequested(rec) {
+		return nil
+	}
 	releaseHarness, err := m.beginHarnessUse(rec.Harness)
 	if err != nil {
 		return err

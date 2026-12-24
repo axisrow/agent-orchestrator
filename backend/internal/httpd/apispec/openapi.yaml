@@ -15876,6 +15876,8 @@ components:
       type: object
     DomainSessionProvisionAttempts:
       properties:
+        archiveRequested:
+          type: boolean
         attempts:
           type: integer
         done:

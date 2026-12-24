@@ -5590,6 +5590,7 @@ export interface components {
             reviewId: string;
         };
         DomainSessionProvisionAttempts: {
+            archiveRequested?: boolean;
             attempts: number;
             done?: boolean;
             lastError?: string;

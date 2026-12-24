@@ -2032,6 +2032,7 @@
 	"terminal.launchRetrying": "Retrying launch — attempt {{attempt}} of {{limit}}",
 	"terminal.launchRetryNext": "next retry in {{seconds}}s",
 	"terminal.launchRetryExhausted": "Automatic retries exhausted; Resume to start it yourself",
+	"terminal.archiveRetryPaused": "已请求归档；自动恢复已暂停。请重试归档或明确选择恢复。",
 	"terminal.ended": "终端已结束",
 	"terminal.error": "终端错误：{{error}}",
 	"terminal.initFailed": "终端在此 GPU/驱动上初始化失败。请重启应用后重试。",

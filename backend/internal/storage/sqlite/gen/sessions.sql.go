@@ -1015,6 +1015,7 @@ SELECT id FROM sessions
 WHERE is_terminated = 0 AND is_task_preparation = 0 AND hibernated_at IS NULL
     AND kind IN ('worker', 'orchestrator')
     AND session_mode IN ('chat', 'tui')
+    AND COALESCE(json_extract(provision_attempts, '$.archiveRequested'), 0) = 0
     AND (provision_state = 'failed'
         OR (activity_state = 'exited'
             AND NOT (COALESCE(runtime_launch_id, '') <> ''
@@ -1694,6 +1695,32 @@ func (q *Queries) ReplaceUnpersistedChatProvider(ctx context.Context, arg Replac
 	return result.RowsAffected()
 }
 
+const requestSessionLaunchRetryArchive = `-- name: RequestSessionLaunchRetryArchive :execrows
+UPDATE sessions SET
+    provision_attempts = json_set(json_remove(COALESCE(provision_attempts,
+        json_object('attempts', 0, 'limit', ?1)), '$.nextRetryAt'),
+        '$.done', json('true'), '$.archiveRequested', json('true')),
+    updated_at = ?2
+WHERE id = ?3
+    AND COALESCE(json_extract(provision_attempts, '$.archiveRequested'), 0) = 0
+`
+
+type RequestSessionLaunchRetryArchiveParams struct {
+	RetryLimit interface{}
+	UpdatedAt  time.Time
+	ID         domain.SessionID
+}
+
+// Preserve the retry budget and close the episode without claiming the
+// session is terminated. Later automatic writes may not erase this intent.
+func (q *Queries) RequestSessionLaunchRetryArchive(ctx context.Context, arg RequestSessionLaunchRetryArchiveParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, requestSessionLaunchRetryArchive, arg.RetryLimit, arg.UpdatedAt, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const restoreSessionControllerEpoch = `-- name: RestoreSessionControllerEpoch :execrows
 UPDATE sessions
 SET session_mode = ?1,
@@ -1920,12 +1947,14 @@ UPDATE sessions SET
     updated_at = ?2
 WHERE id = ?3
   AND (provision_attempts IS NOT NULL OR ?1 IS NOT NULL)
+  AND (?4 = 0 OR COALESCE(json_extract(provision_attempts, '$.archiveRequested'), 0) = 0)
 `
 
 type SetSessionProvisionAttemptsParams struct {
-	ProvisionAttempts sql.NullString
-	UpdatedAt         time.Time
-	ID                domain.SessionID
+	ProvisionAttempts      sql.NullString
+	UpdatedAt              time.Time
+	ID                     domain.SessionID
+	PreserveArchiveRequest interface{}
 }
 
 // Publish the launch-retry supervisor's visible attempt state. As narrow as
@@ -1935,7 +1964,12 @@ type SetSessionProvisionAttemptsParams struct {
 // resume path can call it unconditionally without touching updated_at (and
 // with it the CDC session_updated event) on sessions that never retried.
 func (q *Queries) SetSessionProvisionAttempts(ctx context.Context, arg SetSessionProvisionAttemptsParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, setSessionProvisionAttempts, arg.ProvisionAttempts, arg.UpdatedAt, arg.ID)
+	result, err := q.db.ExecContext(ctx, setSessionProvisionAttempts,
+		arg.ProvisionAttempts,
+		arg.UpdatedAt,
+		arg.ID,
+		arg.PreserveArchiveRequest,
+	)
 	if err != nil {
 		return 0, err
 	}
