@@ -169,6 +169,7 @@ func TestHealthProbesIncludeAppImageIdentity(t *testing.T) {
 // publish running.json, serve a request, then cancel the context and confirm a
 // clean shutdown that removes the handshake file.
 func TestServerLifecycle(t *testing.T) {
+	t.Setenv("AO_TMUX_SOCKET_NAME", "ao")
 	runPath := filepath.Join(t.TempDir(), "running.json")
 	cfg := config.Config{
 		Host:            "127.0.0.1",
@@ -202,6 +203,11 @@ func TestServerLifecycle(t *testing.T) {
 	if info.Port == 0 {
 		t.Error("run-file recorded port 0; want the actual bound port")
 	}
+	// The daemon is the only process that holds its tmux socket name; a CLI
+	// started from any shell reads it back from here.
+	if info.TmuxSocketName == nil || *info.TmuxSocketName != "ao" {
+		t.Errorf("run-file tmux socket = %v, want \"ao\"", info.TmuxSocketName)
+	}
 
 	cancel()
 
@@ -220,6 +226,9 @@ func TestServerLifecycle(t *testing.T) {
 }
 
 func TestServerRunWithReadyPublishesBeforeCallback(t *testing.T) {
+	// A daemon without a private tmux socket names the default one, and still
+	// names it: a CLI must not mistake that for an older daemon.
+	t.Setenv("AO_TMUX_SOCKET_NAME", "")
 	runPath := filepath.Join(t.TempDir(), "running.json")
 	cfg := config.Config{
 		Host:            "127.0.0.1",
@@ -244,8 +253,12 @@ func TestServerRunWithReadyPublishesBeforeCallback(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("ready callback was not called")
 	}
-	if info, err := runfile.Read(runPath); err != nil || info == nil {
-		t.Fatalf("run-file unavailable in ready callback: info=%v err=%v", info, err)
+	published, err := runfile.Read(runPath)
+	if err != nil || published == nil {
+		t.Fatalf("run-file unavailable in ready callback: info=%v err=%v", published, err)
+	}
+	if published.TmuxSocketName == nil || *published.TmuxSocketName != "" {
+		t.Errorf("run-file tmux socket = %v, want the named default (an empty string)", published.TmuxSocketName)
 	}
 	waitForHealth(t, "http://"+srv.Addr().String())
 

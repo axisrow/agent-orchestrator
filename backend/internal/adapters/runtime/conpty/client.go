@@ -188,24 +188,35 @@ func clientGetStyledOutput(ctx context.Context, addr string, lines int) (string,
 }
 
 func clientReadOutput(ctx context.Context, addr string, lines int, requestType, responseType byte) (string, error) {
-	conn, err := dialHostContext(ctx, addr, getOutputTimeout)
+	text, err := clientReadOutputStrict(ctx, addr, lines, requestType, responseType)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return "", ctxErr
 		}
 		return "", nil // ponytail: connect failure -> "" like the TS
 	}
+	return text, nil
+}
+
+// clientReadOutputStrict is clientReadOutput for a caller that must tell an
+// unreadable host from an empty screen: a failed dial, write, or read (a
+// timeout or an EOF before the response) is an error, never "".
+func clientReadOutputStrict(ctx context.Context, addr string, lines int, requestType, responseType byte) (string, error) {
+	conn, err := dialHostContext(ctx, addr, getOutputTimeout)
+	if err != nil {
+		return "", err
+	}
 	defer func() { _ = conn.Close() }()
 	stopCancellation := armClientDeadline(ctx, conn, getOutputTimeout)
 	defer stopCancellation()
 
 	req, _ := json.Marshal(GetOutputReq{Lines: lines})
-	reqFrame, _ := EncodeMessage(requestType, req) // req is small JSON, never overflows uint32
+	reqFrame, err := EncodeMessage(requestType, req) // req is small JSON, never overflows uint32
+	if err != nil {
+		return "", err
+	}
 	if _, err := conn.Write(reqFrame); err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return "", ctxErr
-		}
-		return "", nil
+		return "", err
 	}
 
 	resultC := make(chan string, 1)
@@ -230,18 +241,8 @@ func clientReadOutput(ctx context.Context, addr string, lines int, requestType, 
 		default:
 		}
 		if err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return "", ctxErr
-			}
-			break
+			return "", err // timeout or EOF before response
 		}
-	}
-	// Drain the channel one last time after the read loop ends.
-	select {
-	case text := <-resultC:
-		return text, nil
-	default:
-		return "", nil // timeout or EOF before response
 	}
 }
 
