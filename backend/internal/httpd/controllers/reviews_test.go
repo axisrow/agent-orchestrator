@@ -183,6 +183,10 @@ func (f *fakeReviewService) RecoverUncertainPublications(context.Context) error 
 	return nil
 }
 
+func (f *fakeReviewService) RedeliverUndeliveredReviewRuns(context.Context) error {
+	return nil
+}
+
 func (f *fakeReviewService) List(context.Context, domain.SessionID) (reviewcore.SessionReviews, error) {
 	return f.list, nil
 }

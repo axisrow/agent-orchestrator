@@ -1258,6 +1258,12 @@ func Run() error {
 			if recoverErr := reviewSvc.RecoverUncertainPublications(ctx); recoverErr != nil {
 				log.Warn("review publication recovery incomplete", "err", recoverErr)
 			}
+			// Fork issue #539: verdicts the previous daemon left undelivered
+			// (the submit-time nudge is one shot) reach their worker here, and
+			// the retry pass keeps trying while the verdict is still owed.
+			if deliverErr := reviewSvc.RedeliverUndeliveredReviewRuns(ctx); deliverErr != nil {
+				log.Warn("review verdict redelivery incomplete", "err", deliverErr)
+			}
 			if reconcileErr := sessMgr.ReconcileBackground(ctx); reconcileErr != nil {
 				log.Error("background session reconciliation on boot failed", "err", reconcileErr)
 			}

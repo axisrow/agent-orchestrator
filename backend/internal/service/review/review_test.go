@@ -30,6 +30,8 @@ type fakeStore struct {
 	prComments              map[string][]domain.PullRequestComment
 	sessionAutoInjectReview *bool
 	autoInjectSets          []bool
+	sessionMissing          bool
+	sessionTerminated       bool
 	getRunErr               error
 	getRunCalls             int
 
@@ -112,11 +114,14 @@ func (f *fakeStore) GetReviewRun(_ context.Context, id string) (domain.ReviewRun
 func (f *fakeStore) GetSession(_ context.Context, id domain.SessionID) (domain.SessionRecord, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.sessionMissing {
+		return domain.SessionRecord{}, false, nil
+	}
 	enabled := true
 	if f.sessionAutoInjectReview != nil {
 		enabled = *f.sessionAutoInjectReview
 	}
-	return domain.SessionRecord{ID: id, AutoInjectReview: enabled}, true, nil
+	return domain.SessionRecord{ID: id, AutoInjectReview: enabled, IsTerminated: f.sessionTerminated}, true, nil
 }
 
 func (f *fakeStore) SetSessionAutoInjectReview(_ context.Context, _ domain.SessionID, autoInject bool, _ time.Time) (bool, error) {
@@ -234,6 +239,27 @@ func (f *fakeStore) ListReviewRunsForPublicationRecovery(_ context.Context) ([]d
 			continue
 		}
 		out = append(out, run)
+	}
+	return out, nil
+}
+
+// deliveryRuns backs ListReviewRunsForDelivery: the runs the retry pass is
+// offered, mirroring the SQL filter (complete, verdict saved, no delivery
+// stamp, auto-inject on).
+func (f *fakeStore) ListReviewRunsForDelivery(_ context.Context) ([]domain.ReviewRun, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]domain.ReviewRun, 0, len(f.batchRuns))
+	for _, run := range f.batchRuns {
+		if run.Status != domain.ReviewRunComplete || run.Verdict == domain.VerdictNone ||
+			run.DeliveredAt != nil || !run.AutoInjectReview {
+			continue
+		}
+		out = append(out, run)
+	}
+	if f.run.Status == domain.ReviewRunComplete && f.run.Verdict != domain.VerdictNone &&
+		f.run.DeliveredAt == nil && f.run.AutoInjectReview {
+		out = append(out, f.run)
 	}
 	return out, nil
 }

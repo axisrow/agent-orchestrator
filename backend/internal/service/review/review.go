@@ -90,6 +90,10 @@ type Manager interface {
 	// automatic recovery (fork issue #407): it reconciles — and retries within
 	// a persisted budget — the publications whose outcome was left unknown.
 	RecoverUncertainPublications(ctx context.Context) error
+	// RedeliverUndeliveredReviewRuns is the daemon-startup pass of the
+	// undelivered-verdict retry (fork issue #539): it delivers every terminal
+	// verdict its worker still has not received, approve included.
+	RedeliverUndeliveredReviewRuns(ctx context.Context) error
 	List(ctx context.Context, workerID domain.SessionID) (reviewcore.SessionReviews, error)
 	// SendMessageToReviewer types a free-form message into the terminal reviewer
 	// pane named by ref (the reviewerHandleId from `ao review ls --json`). It is
@@ -123,6 +127,14 @@ type Service struct {
 	// publicationRetryDelay is the backoff before an automatic publication
 	// recovery pass; defaulted in New, shortened only by tests.
 	publicationRetryDelay time.Duration
+	// deliveryRetryDelay is the interval between passes of the
+	// undelivered-verdict retry (fork issue #539); defaulted in New, shortened
+	// only by tests.
+	deliveryRetryDelay time.Duration
+	// deliveryRetryMu guards the single self-arming retry timer: arming from a
+	// submission and from a retry pass must not stack passes.
+	deliveryRetryMu    sync.Mutex
+	deliveryRetryTimer *time.Timer
 	// engineTrigger indirects the engine's source-tagged trigger so the
 	// instrumented path can be exercised without standing up a full engine and
 	// its eighteen-method store. Defaulted in New; only tests replace it.
@@ -167,6 +179,10 @@ type Store interface {
 	// pass. Runs past their POST budget stay listed for reconciliation and
 	// reason-refresh; the budget gate denies the POST.
 	ListReviewRunsForPublicationRecovery(ctx context.Context) ([]domain.ReviewRun, error)
+	// ListReviewRunsForDelivery returns the completed runs whose verdict no
+	// worker nudge has reached yet — the work list of the retry pass for
+	// undelivered terminal verdicts (fork issue #539).
+	ListReviewRunsForDelivery(ctx context.Context) ([]domain.ReviewRun, error)
 	MarkReviewRunDelivered(ctx context.Context, id string, deliveredAt time.Time) (bool, error)
 	ListPRsBySession(ctx context.Context, id domain.SessionID) ([]domain.PullRequest, error)
 	ListPRReviews(ctx context.Context, prURL string) ([]domain.PullRequestReview, error)
@@ -214,6 +230,12 @@ func WithPRRefresher(r PRRefresher) Option {
 // WithPublicationRetryDelay overrides the automatic recovery backoff for tests.
 func WithPublicationRetryDelay(d time.Duration) Option {
 	return func(s *Service) { s.publicationRetryDelay = d }
+}
+
+// WithDeliveryRetryDelay overrides the undelivered-verdict retry interval for
+// tests.
+func WithDeliveryRetryDelay(d time.Duration) Option {
+	return func(s *Service) { s.deliveryRetryDelay = d }
 }
 
 // WithClock overrides the service clock for tests.
@@ -293,6 +315,7 @@ func New(engine *reviewcore.Engine, store Store, opts ...Option) *Service {
 		store:                 store,
 		clock:                 func() time.Time { return time.Now().UTC() },
 		publicationRetryDelay: autoPublicationRetryDelay,
+		deliveryRetryDelay:    deliveryRetryDelay,
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -1584,6 +1607,10 @@ func (s *Service) deliverSubmitted(ctx context.Context, workerID domain.SessionI
 		return nil, err
 	}
 	if outcome != lifecycle.ReviewDeliverySent {
+		// The nudge did not reach the worker (busy, awaiting the user, or the
+		// send failed): the verdict stays owed, so arm the retry pass (fork
+		// issue #539) instead of dropping it with the submission.
+		s.armDeliveryRetry()
 		return nil, nil
 	}
 	deliveredAt := s.clock()

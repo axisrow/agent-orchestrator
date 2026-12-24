@@ -850,6 +850,61 @@ func (q *Queries) ListReviewRunsBySession(ctx context.Context, sessionID domain.
 	return items, nil
 }
 
+const listReviewRunsForDelivery = `-- name: ListReviewRunsForDelivery :many
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, publish_attempts, findings, publish_state, publish_error
+FROM review_run
+WHERE status = 'complete' AND verdict != '' AND delivered_at IS NULL AND auto_inject_review = 1
+ORDER BY created_at ASC, id ASC
+`
+
+// Candidate set for the undelivered-verdict retry pass (fork issue #539):
+// completed runs with a saved verdict that no worker nudge has reached yet.
+// Staleness and the session's auto-inject policy are re-checked at delivery
+// time, so the pass stays a work list, not a delivery decision.
+func (q *Queries) ListReviewRunsForDelivery(ctx context.Context) ([]ReviewRun, error) {
+	rows, err := q.db.QueryContext(ctx, listReviewRunsForDelivery)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ReviewRun{}
+	for rows.Next() {
+		var i ReviewRun
+		if err := rows.Scan(
+			&i.ID,
+			&i.ReviewID,
+			&i.SessionID,
+			&i.Harness,
+			&i.PRURL,
+			&i.TargetSha,
+			&i.Status,
+			&i.Verdict,
+			&i.Body,
+			&i.CreatedAt,
+			&i.GithubReviewID,
+			&i.DeliveredAt,
+			&i.BatchID,
+			&i.AutoInjectReview,
+			&i.TriggerSource,
+			&i.GithubReviewState,
+			&i.PublishAttempts,
+			&i.Findings,
+			&i.PublishState,
+			&i.PublishError,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listReviewRunsForPublicationRecovery = `-- name: ListReviewRunsForPublicationRecovery :many
 SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, publish_attempts, findings, publish_state, publish_error
 FROM review_run

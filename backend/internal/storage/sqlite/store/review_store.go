@@ -559,6 +559,22 @@ func (s *Store) ListReviewRunsForPublicationRecovery(ctx context.Context) ([]dom
 	return out, nil
 }
 
+// ListReviewRunsForDelivery returns the completed runs whose verdict no worker
+// nudge has reached yet — the work list of the undelivered-verdict retry pass
+// (fork issue #539). Staleness and the session's auto-inject policy are
+// re-checked at delivery time; the list only names what is still owed.
+func (s *Store) ListReviewRunsForDelivery(ctx context.Context) ([]domain.ReviewRun, error) {
+	rows, err := s.qr.ListReviewRunsForDelivery(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list review runs for delivery: %w", err)
+	}
+	out := make([]domain.ReviewRun, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, reviewRunFromRow(row))
+	}
+	return out, nil
+}
+
 func reviewRunFromRow(r gen.ReviewRun) domain.ReviewRun {
 	var deliveredAt *time.Time
 	if r.DeliveredAt.Valid {
