@@ -21,6 +21,7 @@ func (s *Store) EnqueueCreatedPRClaims(ctx context.Context, id domain.SessionID,
 	}
 	return nil
 }
+// ListCreatedPRClaims returns the next batch of pending receipts in attempt order.
 func (s *Store) ListCreatedPRClaims(ctx context.Context) ([]domain.CreatedPRClaim, error) {
 	rows, err := s.qr.ListCreatedPRClaims(ctx)
 	if err != nil {
@@ -32,6 +33,7 @@ func (s *Store) ListCreatedPRClaims(ctx context.Context) ([]domain.CreatedPRClai
 	}
 	return out, nil
 }
+// TouchCreatedPRClaim records an attempt and reports whether the receipt still exists.
 func (s *Store) TouchCreatedPRClaim(ctx context.Context, id domain.SessionID, url string, attemptedAt int64) (bool, error) {
 	if err := s.writeMu.LockContext(ctx); err != nil {
 		return false, err
@@ -40,6 +42,7 @@ func (s *Store) TouchCreatedPRClaim(ctx context.Context, id domain.SessionID, ur
 	rows, err := s.qw.TouchCreatedPRClaim(ctx, gen.TouchCreatedPRClaimParams{SessionID: string(id), PRURL: url, AttemptedAt: attemptedAt})
 	return rows == 1, err
 }
+// FinishCreatedPRClaim removes the pending receipt after ownership has been resolved.
 func (s *Store) FinishCreatedPRClaim(ctx context.Context, id domain.SessionID, url string) error {
 	if err := s.writeMu.LockContext(ctx); err != nil {
 		return err
