@@ -884,18 +884,18 @@ func (c chatLauncher) StopChat(ctx context.Context, id domain.SessionID) error {
 // createdPRClaimer hands the pull requests an agent just opened to the session
 // service, which claims them in the background. The chat service starts before
 // the session service exists, so it holds this late-bound handle; a report that
-// arrives before Bind is dropped, leaving the PR to branch attribution and the
-// agent's own claim.
+// arrives before Bind fails rather than acknowledging a lost receipt.
 type createdPRClaimer struct {
 	sessions atomic.Pointer[sessionsvc.Service]
 }
 
 func (c *createdPRClaimer) Bind(svc *sessionsvc.Service) { c.sessions.Store(svc) }
 
-func (c *createdPRClaimer) ClaimCreatedPRs(id domain.SessionID, urls []string) {
+func (c *createdPRClaimer) ClaimCreatedPRs(ctx context.Context, id domain.SessionID, urls []string) error {
 	if svc := c.sessions.Load(); svc != nil {
-		svc.ClaimCreatedPRs(id, urls)
+		return svc.ClaimCreatedPRs(ctx, id, urls)
 	}
+	return errors.New("created PR claim service not bound")
 }
 
 // reviewPRRefresher lets a review trigger fetch a worker's PR fresh from the

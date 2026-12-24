@@ -181,7 +181,7 @@ type PRRefresher interface {
 // opened to its session. It claims in the background, and never takes a PR
 // from another active session.
 type CreatedPRClaimer interface {
-	ClaimCreatedPRs(id domain.SessionID, urls []string)
+	ClaimCreatedPRs(ctx context.Context, id domain.SessionID, urls []string) error
 }
 
 // ManagedPreviewServer is the deterministic server lifecycle attached to a
@@ -2602,6 +2602,17 @@ func (c *SessionsController) activity(w http.ResponseWriter, r *http.Request) {
 			sig.RunningSubagentIDs = &running
 		}
 	}
+	// Persist the receipt before the activity projection can commit. This
+	// lets the existing bounded ACTIVITY_PROJECTION_BUSY retry safely replay
+	// the hook. Replaying a receipt is idempotent; replaying an applied Stop
+	// is not, so never return that retry code after the activity commits.
+	if urls := createdPRURLs(in.CreatedPRs); len(urls) > 0 && c.CreatedPRs != nil {
+		if err := c.CreatedPRs.ClaimCreatedPRs(hookCtx, sessionID(r), urls); err != nil {
+			w.Header().Set("Retry-After", "1")
+			envelope.WriteAPIError(w, r, http.StatusServiceUnavailable, "unavailable", "ACTIVITY_PROJECTION_BUSY", "Could not persist PR creation receipt; retry the hook", nil)
+			return
+		}
+	}
 	var activityErr error
 	if c.Activity != nil && (sig.Valid || sig.AgentSessionID != "" || sig.SubagentID != "") {
 		activityErr = c.Activity.ApplyActivitySignal(hookCtx, sessionID(r), sig)
@@ -2661,9 +2672,6 @@ func (c *SessionsController) activity(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.PRMayHaveChanged && c.PRRefresh != nil {
 		c.PRRefresh.RequestSessionRefresh(sessionID(r))
-	}
-	if urls := createdPRURLs(in.CreatedPRs); len(urls) > 0 && c.CreatedPRs != nil {
-		c.CreatedPRs.ClaimCreatedPRs(sessionID(r), urls)
 	}
 	envelope.WriteJSON(w, http.StatusOK, SetActivityResponse{OK: true, SessionID: sessionID(r), State: in.State})
 }

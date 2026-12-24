@@ -410,6 +410,12 @@ type ConversationTurn struct {
 	FailureCode          string
 }
 
+type CreatedPRClaim struct {
+	SessionID   string
+	PRURL       string
+	AttemptedAt int64
+}
+
 type Cue struct {
 	ID        domain.CueID
 	ProjectID domain.ProjectID

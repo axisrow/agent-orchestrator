@@ -77,11 +77,12 @@ func TestFinishedCommandReportsThePRsItCreated(t *testing.T) {
 			c := &Controller{
 				sessionID: "ao-1", reviewID: tc.review, store: projectingStore{},
 				newID: func() string { return "id" }, now: time.Now,
-				prCreated: func(id domain.SessionID, urls []string) {
+				prCreated: func(_ context.Context, id domain.SessionID, urls []string) error {
 					if id != "ao-1" {
 						t.Errorf("reported for session %q", id)
 					}
 					got = append(got, urls...)
+					return nil
 				},
 			}
 			var err error

@@ -175,31 +175,76 @@ const createdPRClaimTimeout = 45 * time.Second
 // the provider could not be read or did not show the new PR yet.
 var createdPRClaimRetryDelays = [...]time.Duration{3 * time.Second, 10 * time.Second}
 
-// ClaimCreatedPRs attaches the pull requests a session's agent just opened,
-// as read from a successful `gh pr create` or `glab mr create`. It returns at
-// once and claims in the background, so neither a chat event nor an agent hook
-// waits on the provider.
-//
-// Each claim is ownership only and never takes a PR from another active
-// session: such a PR stays with its owner. A PR older than the session or
-// authored by another account is refused, and so is everything a manual claim
-// would be refused for, such as a URL outside the session's repositories or a
-// PR that is no longer open.
-func (s *Service) ClaimCreatedPRs(id domain.SessionID, urls []string) {
+// createdPRClaimStore persists receipts before acknowledging a successful
+// command. In particular, a Chat projection writes inside its own transaction.
+type createdPRClaimStore interface {
+	EnqueueCreatedPRClaims(context.Context, domain.SessionID, []string) error
+	ListCreatedPRClaims(context.Context) ([]domain.CreatedPRClaim, error)
+	TouchCreatedPRClaim(context.Context, domain.SessionID, string, int64) (bool, error)
+	FinishCreatedPRClaim(context.Context, domain.SessionID, string) error
+}
+
+// ClaimCreatedPRs acknowledges a receipt only after storing it. Provider
+// reads run in the background; no PR creation is ever replayed.
+func (s *Service) ClaimCreatedPRs(ctx context.Context, id domain.SessionID, urls []string) error {
 	if id == "" || len(urls) == 0 {
-		return
+		return nil
 	}
-	urls = slices.Clone(urls)
+	var canonical []string
+	for _, raw := range urls {
+		ref, _, err := normalizePRRef(raw, "")
+		if err == nil && !slices.Contains(canonical, ref) {
+			canonical = append(canonical, ref)
+		}
+	}
+	if len(canonical) == 0 {
+		return nil
+	}
+	pending, ok := s.store.(createdPRClaimStore)
+	if !ok {
+		return errors.New("created PR claim persistence unavailable")
+	}
+	if err := pending.EnqueueCreatedPRClaims(ctx, id, canonical); err != nil {
+		return err
+	}
 	work := func() {
-		for _, prURL := range urls {
-			s.claimCreatedPR(id, prURL)
+		for _, url := range canonical {
+			if err := s.claimCreatedPR(s.backgroundContext, id, url, true); err != nil && s.logger != nil {
+				s.logger.Warn("created PR claim deferred", "session", id, "pr", url, "err", err)
+			}
 		}
 	}
 	if s.runBackground != nil {
 		s.runBackground(work)
-		return
+	} else {
+		go work()
 	}
-	go work()
+	return nil
+}
+
+// RecoverCreatedPRClaims is a bounded readback sweep; the oldest attempted
+// receipts are first so one permanently unavailable PR cannot starve others.
+// The durable receipt is removed only after a claim or a definitive refusal.
+func (s *Service) RecoverCreatedPRClaims(ctx context.Context) error {
+	pending, ok := s.store.(createdPRClaimStore)
+	if !ok {
+		return errors.New("created PR claim persistence unavailable")
+	}
+	ctx, cancel := context.WithTimeout(ctx, createdPRClaimTimeout)
+	defer cancel()
+	claims, err := pending.ListCreatedPRClaims(ctx)
+	if err != nil {
+		return err
+	}
+	for _, claim := range claims {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err := s.claimCreatedPR(ctx, claim.SessionID, claim.URL, false); err != nil && s.logger != nil {
+			s.logger.Debug("created PR claim still deferred", "session", claim.SessionID, "pr", claim.URL, "err", err)
+		}
+	}
+	return nil
 }
 
 // couldHaveOpened applies the rule the SCM observer attributes PRs under to a
@@ -220,52 +265,76 @@ func (s *Service) couldHaveOpened(ctx context.Context, rec domain.SessionRecord,
 	return err != nil || !identity.Human || strings.TrimSpace(identity.Login) == "" || identity.Authored(pr.Author)
 }
 
-func (s *Service) claimCreatedPR(id domain.SessionID, prURL string) {
+func (s *Service) claimCreatedPR(parent context.Context, id domain.SessionID, prURL string, fastRetry bool) error {
 	// A chat command and an agent hook can report the same PR at once.
 	inFlight := string(id) + "\n" + prURL
 	if _, running := s.createdPRClaims.LoadOrStore(inFlight, struct{}{}); running {
-		return
+		return nil
 	}
 	defer s.createdPRClaims.Delete(inFlight)
-	parent := s.backgroundContext
 	if parent == nil {
 		parent = context.Background()
 	}
 	ctx, cancel := context.WithTimeout(parent, createdPRClaimTimeout)
 	defer cancel()
-	// Already on the session: the SCM observer found it by branch, or the
-	// agent claimed it itself. Claiming again would only rewrite its facts.
-	if owned, err := s.store.ListPRsBySession(ctx, id); err == nil && slices.ContainsFunc(owned, func(pr domain.PullRequest) bool { return pr.URL == prURL }) {
-		return
+	pending, ok := s.store.(createdPRClaimStore)
+	if !ok {
+		return errors.New("created PR claim persistence unavailable")
 	}
-	_, err := s.ClaimPR(ctx, id, prURL, ClaimPROptions{AllowTakeover: false, OpenedBySession: true})
-	for _, wait := range createdPRClaimRetryDelays {
-		if !errors.Is(err, ErrSCMUnavailable) && !errors.Is(err, ErrPRNotFound) {
-			break
-		}
-		select {
-		case <-ctx.Done():
-		case <-time.After(wait):
-		}
-		if ctx.Err() != nil {
-			break
-		}
-		_, err = s.ClaimPR(ctx, id, prURL, ClaimPROptions{AllowTakeover: false, OpenedBySession: true})
+	finish := func() error { return pending.FinishCreatedPRClaim(ctx, id, prURL) }
+	rec, exists, err := s.store.GetSession(ctx, id)
+	if err != nil {
+		return err
 	}
-	if s.logger == nil {
-		return
+	if !exists || rec.IsTerminated {
+		return finish()
+	}
+	// If the previous claim committed but its response was lost, do not fetch or
+	// rewrite its facts. The persisted owner is the authoritative receipt.
+	owned, err := s.store.ListPRsBySession(ctx, id)
+	if err != nil {
+		return err
+	}
+	if slices.ContainsFunc(owned, func(pr domain.PullRequest) bool { return pr.URL == prURL }) {
+		return finish()
+	}
+	present, err := pending.TouchCreatedPRClaim(ctx, id, prURL, s.clock().UnixMilli())
+	if err != nil {
+		return err
+	}
+	if !present {
+		return nil
+	} // the receipt rolled back or was already settled
+	_, err = s.ClaimPR(ctx, id, prURL, ClaimPROptions{AllowTakeover: false, OpenedBySession: true})
+	if fastRetry {
+		for _, wait := range createdPRClaimRetryDelays {
+			if !errors.Is(err, ErrSCMUnavailable) && !errors.Is(err, ErrPRNotFound) {
+				break
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(wait):
+			}
+			if ctx.Err() != nil {
+				break
+			}
+			_, err = s.ClaimPR(ctx, id, prURL, ClaimPROptions{AllowTakeover: false, OpenedBySession: true})
+		}
+	}
+	if err == nil {
+		return finish()
 	}
 	var conflict ports.PRClaimedByActiveSessionError
-	switch {
-	case err == nil:
-		s.logger.Info("claimed the pull request the session created", "session", id, "pr", prURL)
-	case errors.As(err, &conflict):
-		s.logger.Info("created pull request belongs to another active session; left with it", "session", id, "pr", prURL, "owner", conflict.Owner)
-	case errors.Is(err, ErrPRNotOpenedBySession):
-		s.logger.Info("reported pull request was not opened by the session; left alone", "session", id, "pr", prURL)
-	default:
-		s.logger.Warn("could not claim the pull request the session created", "session", id, "pr", prURL, "err", err)
+	if errors.As(err, &conflict) || errors.Is(err, ErrPRNotOpenedBySession) || errors.Is(err, ErrPRNotOpen) || errors.Is(err, ErrInvalidPRRef) || errors.Is(err, ErrProjectMismatch) || errors.Is(err, ErrSessionNotClaimable) {
+		// An active owner, invalid or terminal PR are definitive refusals. Never
+		// keep attempting to attach them when the provider recovers.
+		if s.logger != nil {
+			s.logger.Info("created PR claim refused", "session", id, "pr", prURL, "err", err)
+		}
+		return finish()
 	}
+	// Provider or persistence failures leave the receipt for the next sweep.
+	return err
 }
 
 func (s *Service) requireProjectPRRepository(ctx context.Context, project domain.ProjectRecord, prURL string) error {
