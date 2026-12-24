@@ -568,6 +568,39 @@ afterEach(() => {
 });
 
 describe("Sidebar", () => {
+	it.each([undefined, "0"])("keeps worker IDs hidden when the flag is %s", (flag) => {
+		vi.stubEnv("VITE_AO_SIDEBAR_WORKER_IDS", flag);
+		try {
+			renderSidebar({ workspaces: [{ ...workspace, sessions: [{ ...session, id: "proj-1-514" }] }] });
+			expect(screen.getByRole("button", { name: "Open fix login" })).toBeInTheDocument();
+			expect(screen.queryByText("#514", { exact: true })).not.toBeInTheDocument();
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+
+	it("shows real worker IDs before their titles without replacing the message age", () => {
+		vi.stubEnv("VITE_AO_SIDEBAR_WORKER_IDS", "1");
+		try {
+			const at = "2026-06-30T00:00:00Z";
+			renderSidebar({ workspaces: [{ ...workspace, sessions: [
+				{ ...session, id: "proj-1-514", title: "AO upstream #6710", lastInteractionAt: at },
+				{ ...session, id: "opaque-fake-id-123", title: "Other worker issue #789" },
+			] }] });
+			const button = screen.getByRole("button", { name: "Open #514 AO upstream #6710" });
+			const badge = within(button).getByText("#514", { exact: true });
+			const name = within(button).getByText("AO upstream #6710", { exact: true });
+			expect(badge).toBeInTheDocument();
+			expect(badge.compareDocumentPosition(name) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+			expect(button.closest("[data-session-row]")?.querySelector("time")).toHaveAttribute("datetime", at);
+			expect(screen.getByRole("button", { name: "Open Other worker issue #789" })).toBeInTheDocument();
+			expect(screen.queryByText("#123", { exact: true })).not.toBeInTheDocument();
+			expect(screen.getByText("Project One", { exact: true })).toBeInTheDocument();
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+
 	it("creates local or remote projects from the header button", async () => {
 		const user = userEvent.setup();
 		renderSidebar({
