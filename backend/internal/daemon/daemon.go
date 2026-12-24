@@ -1320,6 +1320,22 @@ func Run() error {
 				}
 			}
 		}()
+		// Reconcile durable receipts at startup and after provider outages.
+		// This is a bounded read-only provider sweep, never a repeated PR POST.
+		go func() {
+			ticker := time.NewTicker(time.Minute)
+			defer ticker.Stop()
+			for {
+				if err := sessionSvc.RecoverCreatedPRClaims(ctx); err != nil && ctx.Err() == nil {
+					log.Warn("created PR claim recovery failed", "err", err)
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+				}
+			}
+		}()
 		go runVersionRefreshSweep(ctx, cfg, settingsSvc, sessMgr, systemInstall, telemetrySink, log)
 	})
 

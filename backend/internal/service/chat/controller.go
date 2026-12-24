@@ -201,7 +201,7 @@ type Controller struct {
 	now                    Clock
 	onAccountChanged       func(domain.SessionID, string, domain.AgentHarness)
 	prChanged              func(domain.SessionID)
-	prCreated              func(domain.SessionID, []string)
+	prCreated              func(context.Context, domain.SessionID, []string) error
 	onCodexCapacityChanged func(domain.SessionID, string, ports.CodexCapacityObservation)
 
 	// sendMu serializes command dispatch so only one operation mutates the
@@ -364,7 +364,7 @@ func newController(
 	now Clock,
 	onAccountChanged func(domain.SessionID, string, domain.AgentHarness),
 	prChanged func(domain.SessionID),
-	prCreated func(domain.SessionID, []string),
+	prCreated func(context.Context, domain.SessionID, []string) error,
 	onCodexCapacityChanged func(domain.SessionID, string, ports.CodexCapacityObservation),
 	reader SnapshotReader,
 ) *Controller {
@@ -3278,7 +3278,9 @@ func (c *Controller) apply(ctx context.Context, event ports.ChatEvent) error {
 			// finished: replayed history would re-claim PRs from long ago.
 			if c.prCreated != nil && c.reviewID == "" && ctx.Value(nativeHistoryImportKey{}) == nil {
 				if urls := commandDetailCreatedPRs(event.Detail); len(urls) > 0 {
-					c.prCreated(c.sessionID, urls)
+					if err := c.prCreated(ctx, c.sessionID, urls); err != nil {
+						return err
+					}
 				}
 			}
 		}
