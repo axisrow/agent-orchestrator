@@ -2097,6 +2097,27 @@ func (s *Store) ConversationAccount(ctx context.Context, conversationID string) 
 	return conversationToDomain(row).Account, nil
 }
 
+// HasVerifiedLaunchRetryTurn reports durable provider success after a retry was
+// launched, on its exact controller generation and the current active branch.
+// Missing retry identity or time is not proof; a database error is surfaced.
+// This is an evidence read only: it does not clear account or retry state.
+func (s *Store) HasVerifiedLaunchRetryTurn(ctx context.Context, conversationID string, sessionID domain.SessionID, generation string, after time.Time) (bool, error) {
+	if sessionID == "" || strings.TrimSpace(generation) == "" || after.IsZero() {
+		return false, nil
+	}
+	turn, err := s.conversationReader(ctx).SelectVerifiedAuthenticationTurn(ctx, gen.SelectVerifiedAuthenticationTurnParams{
+		ConversationID: conversationID, Generation: generation, ProviderTurnID: "",
+		AfterAt: timeToNullTime(after),
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return turn.HandledBySessionID == sessionID && !turn.HandledByReviewID.Valid, nil
+}
+
 // ReconcileConversationAuthentication clears a demand only from durable provider
 // success in the owning generation and active branch. Empty providerTurnID permits
 // bounded legacy reconciliation on reconnect/read, never a liveness inference.

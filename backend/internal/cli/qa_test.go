@@ -1,7 +1,9 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -39,9 +41,55 @@ func newQAFakeDaemon(t *testing.T, reply http.HandlerFunc) *string {
 	return &got
 }
 
+// headAt stands in for the git checkout ao qa submit runs from.
+func headAt(sha string) func(context.Context, string, ...string) ([]byte, error) {
+	return func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name == "git" {
+			return []byte(sha + "\n"), nil
+		}
+		return commandOutput(context.Background(), name, args...)
+	}
+}
+
 func runQA(t *testing.T, args ...string) (string, string, error) {
 	t.Helper()
-	return executeCLI(t, Deps{ProcessAlive: func(int) bool { return true }}, args...)
+	return executeCLI(t, Deps{ProcessAlive: func(int) bool { return true }, CommandOutput: headAt(qaTestSHA)}, args...)
+}
+
+// The report describes the commit it is submitted from: a checkout at another
+// commit, or no checkout at all, is refused before anything reaches the
+// daemon.
+func TestQASubmitRefusesACheckoutThatIsNotThePassCommit(t *testing.T) {
+	report := filepath.Join(t.TempDir(), "report.json")
+	if err := os.WriteFile(report, []byte(`[]`), 0o600); err != nil {
+		t.Fatalf("write report: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		git  func(context.Context, string, ...string) ([]byte, error)
+	}{
+		{"another commit", headAt("9999999999999999999999999999999999999999")},
+		{"no checkout", func(context.Context, string, ...string) ([]byte, error) {
+			return nil, errors.New("fatal: not a git repository")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := newQAFakeDaemon(t, func(w http.ResponseWriter, _ *http.Request) {
+				t.Errorf("a submit for the wrong commit reached the daemon")
+				w.WriteHeader(http.StatusInternalServerError)
+			})
+			deps := Deps{ProcessAlive: func(int) bool { return true }, CommandOutput: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+				if name == "git" {
+					return tc.git(ctx, name, args...)
+				}
+				return commandOutput(ctx, name, args...)
+			}}
+			_, _, err := executeCLI(t, deps, "qa", "submit", "mer-1", "--run", "qa-1", "--pr", qaTestPR, "--sha", qaTestSHA, "--report", report)
+			if err == nil || ExitCode(err) != 2 || *got != "" {
+				t.Fatalf("submit err=%v exit=%d daemon=%q, want a usage error and no request", err, ExitCode(err), *got)
+			}
+		})
+	}
 }
 
 func TestQASubmitPostsTheReportBoundToRunPRAndCommit(t *testing.T) {

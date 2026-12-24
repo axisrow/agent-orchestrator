@@ -638,6 +638,7 @@ type QaRun struct {
 	FailureReason string
 	CreatedAt     time.Time
 	EndedAt       sql.NullTime
+	QaSessionID   string
 }
 
 type ReportOutput struct {

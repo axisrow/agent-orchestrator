@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
@@ -14,6 +15,10 @@ import (
 
 // ReasonNoPR is the gate reason for a worker without a pull request.
 const ReasonNoPR = "no_pr"
+
+// ReasonSHAUnavailable is the gate reason when the commit a pass would test
+// cannot be found in the worker's checkout.
+const ReasonSHAUnavailable = "sha_unavailable"
 
 // DefaultSweepInterval is how often auto mode looks for approved heads.
 const DefaultSweepInterval = time.Minute
@@ -62,22 +67,44 @@ type SessionLauncher struct {
 	Store    LaunchStore
 }
 
-// Launch starts the QA worker session for the pass. A failure reaches the
-// trigger, which ends the pass as launch_failed and frees the PR head.
-func (l SessionLauncher) Launch(ctx context.Context, run domain.QARun) error {
+// Launch starts the QA worker session for the pass and returns its id. A
+// failure reaches the trigger, which ends the pass as launch_failed and
+// frees the PR head.
+func (l SessionLauncher) Launch(ctx context.Context, run domain.QARun) (domain.SessionID, error) {
 	worker, ok, err := l.Store.GetSession(ctx, run.SessionID)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if !ok {
-		return fmt.Errorf("%w: worker session %s", ErrQANotFound, run.SessionID)
+		return "", fmt.Errorf("%w: worker session %s", ErrQANotFound, run.SessionID)
 	}
 	project, _, err := l.Store.GetProject(ctx, string(worker.ProjectID))
 	if err != nil {
-		return err
+		return "", err
 	}
-	_, _, _, err = l.Sessions.Spawn(ctx, SpawnConfig(worker, project, run))
-	return err
+	session, _, _, err := l.Sessions.Spawn(ctx, SpawnConfig(worker, project, run))
+	return session.ID, err
+}
+
+// WorkspaceCommitChecker reports whether a revision is a commit of the
+// checkout at root. *sessionsvc.Service satisfies it.
+type WorkspaceCommitChecker interface {
+	CommitExists(ctx context.Context, root, rev string) bool
+}
+
+// WorkspaceSHAChecker looks for the commit in the worker's checkout. A worker
+// without a workspace cannot have its commit checked, so it is unavailable.
+type WorkspaceSHAChecker struct {
+	Commits WorkspaceCommitChecker
+}
+
+// CommitExists reports whether the commit is in the worker's checkout.
+func (c WorkspaceSHAChecker) CommitExists(ctx context.Context, worker domain.SessionRecord, sha string) (bool, error) {
+	root := strings.TrimSpace(worker.Metadata.WorkspacePath)
+	if root == "" || strings.TrimSpace(sha) == "" {
+		return false, nil
+	}
+	return c.Commits.CommitExists(ctx, root, sha+"^{commit}"), nil
 }
 
 // SpawnConfig is the QA worker session started for one pass. It is
@@ -132,8 +159,10 @@ type SessionLister interface {
 	ListAllSessions(ctx context.Context) ([]domain.SessionRecord, error)
 }
 
-// Triggerer starts a pass for a worker. *Service satisfies it.
+// Triggerer reconciles orphaned passes and starts a pass for a worker.
+// *Service satisfies it.
 type Triggerer interface {
+	ReconcileOrphans(ctx context.Context) error
 	Trigger(ctx context.Context, workerID domain.SessionID, prURL string, source domain.ReviewTriggerSource) (TriggerResult, error)
 }
 
@@ -155,9 +184,13 @@ func NewCoordinator(sessions SessionLister, modes ModeResolver, svc Triggerer, l
 	return &Coordinator{sessions: sessions, modes: modes, svc: svc, logger: logger, interval: DefaultSweepInterval}
 }
 
-// Sweep evaluates every live worker in auto mode. A closed gate is the normal
+// Sweep first ends the passes their QA sessions can no longer report on,
+// then evaluates every live worker in auto mode. A closed gate is the normal
 // outcome for most of them; only an unexpected failure is logged.
 func (c *Coordinator) Sweep(ctx context.Context) error {
+	if err := c.svc.ReconcileOrphans(ctx); err != nil {
+		return err
+	}
 	sessions, err := c.sessions.ListAllSessions(ctx)
 	if err != nil {
 		return err

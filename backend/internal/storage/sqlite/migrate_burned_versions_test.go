@@ -243,6 +243,7 @@ var shippedMigrations = map[int64]string{
 	20261214104948241: "20261214104948241_app_settings_codex_proxy_url.sql",
 	20261217120000000: "20261217120000000_pr_summary_cdc.sql",
 	20261222155917961: "20261222155917961_qa_run.sql",
+	20261223060330647: "20261223060330647_qa_run_session.sql",
 	9001:              "9001_add_user_config.sql",
 	9006:              "9006_session_provider_stamp.sql",
 	9011:              "9011_gateway_entries.sql",

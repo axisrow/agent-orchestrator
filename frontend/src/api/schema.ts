@@ -6352,6 +6352,7 @@ export interface components {
             failureReason?: string;
             id: string;
             prUrl: string;
+            qaSessionId?: string;
             scenarios: components["schemas"]["QAScenario"][];
             sessionId: string;
             status: string;

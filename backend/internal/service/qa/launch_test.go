@@ -3,6 +3,7 @@ package qa_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -48,13 +49,18 @@ func TestProjectModeResolverDefaultsToOff(t *testing.T) {
 }
 
 type recordingSpawner struct {
-	cfgs []ports.SpawnConfig
-	err  error
+	cfgs   []ports.SpawnConfig
+	err    error
+	spawns int
 }
 
 func (s *recordingSpawner) Spawn(_ context.Context, cfg ports.SpawnConfig) (domain.Session, int, int, error) {
 	s.cfgs = append(s.cfgs, cfg)
-	return domain.Session{}, 0, 0, s.err
+	if s.err != nil {
+		return domain.Session{}, 0, 0, s.err
+	}
+	s.spawns++
+	return domain.Session{SessionRecord: domain.SessionRecord{ID: domain.SessionID(fmt.Sprintf("qa-%d", s.spawns))}}, 0, 0, nil
 }
 
 // The QA worker session is review-only, so it can never commit, push or
@@ -78,6 +84,12 @@ func TestSessionLauncherStartsAReviewOnlyQASession(t *testing.T) {
 		if !strings.Contains(cfg.Prompt, want) {
 			t.Fatalf("QA prompt lacks %q:\n%s", want, cfg.Prompt)
 		}
+	}
+	if res.Run.QASessionID != "qa-1" {
+		t.Fatalf("pass links QA session %q, want the spawned qa-1", res.Run.QASessionID)
+	}
+	if stored, _, _ := f.store.GetQARun(f.ctx, res.Run.ID); stored.QASessionID != "qa-1" {
+		t.Fatalf("stored pass links QA session %q, want the spawned qa-1", stored.QASessionID)
 	}
 	if f.launcher.count() != 0 {
 		t.Fatalf("the fixture launcher was called %d times, want the session launcher only", f.launcher.count())

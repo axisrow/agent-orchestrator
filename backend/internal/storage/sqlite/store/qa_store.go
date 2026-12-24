@@ -38,6 +38,7 @@ func (s *Store) InsertQARun(ctx context.Context, run domain.QARun) error {
 		Verdict:       string(run.Verdict),
 		Scenarios:     string(scenarios),
 		FailureReason: run.FailureReason,
+		QaSessionID:   string(run.QASessionID),
 		CreatedAt:     run.CreatedAt.UTC(),
 	})
 	if isSQLiteUnique(err) {
@@ -63,6 +64,27 @@ func (s *Store) ListQARunsBySession(ctx context.Context, sessionID domain.Sessio
 	rows, err := s.qr.ListQARunsBySession(ctx, string(sessionID))
 	if err != nil {
 		return nil, fmt.Errorf("list QA runs for session %s: %w", sessionID, err)
+	}
+	runs := make([]domain.QARun, 0, len(rows))
+	for _, row := range rows {
+		runs = append(runs, qaRunFromGen(row))
+	}
+	return runs, nil
+}
+
+// SetQARunSession records the QA worker session started for a running pass.
+func (s *Store) SetQARunSession(ctx context.Context, runID string, sessionID domain.SessionID) (bool, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	n, err := s.qw.SetQARunSession(ctx, gen.SetQARunSessionParams{QaSessionID: string(sessionID), ID: runID})
+	return n > 0, err
+}
+
+// ListRunningQARuns lists every running pass across the daemon, oldest first.
+func (s *Store) ListRunningQARuns(ctx context.Context) ([]domain.QARun, error) {
+	rows, err := s.qr.ListRunningQARuns(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list running QA runs: %w", err)
 	}
 	runs := make([]domain.QARun, 0, len(rows))
 	for _, row := range rows {
@@ -100,6 +122,7 @@ func qaRunFromGen(row gen.QaRun) domain.QARun {
 		SessionID:     domain.SessionID(row.SessionID),
 		PRURL:         row.PRURL,
 		TargetSHA:     row.TargetSha,
+		QASessionID:   domain.SessionID(row.QaSessionID),
 		TriggerSource: domain.ReviewTriggerSource(row.TriggerSource),
 		Status:        domain.ReviewRunStatus(row.Status),
 		Verdict:       domain.QAVerdict(row.Verdict),

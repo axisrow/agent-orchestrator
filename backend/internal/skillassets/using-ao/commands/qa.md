@@ -19,13 +19,15 @@ and never while the review loop is still running or requesting changes. One
 pass holds a PR commit at a time: a repeated trigger returns the pass that
 already holds it. A push retires the pass recorded for the earlier commit and
 its report is no longer accepted. A blocked, failed or cancelled pass can be
-repeated by hand; the daemon never repeats a pass on its own.
+repeated by hand; the daemon never repeats a pass on its own. The commit must
+also be in the worker's checkout; otherwise the gate stays closed as
+`sha_unavailable`.
 
 ## Commands
 
 - `list`: the worker's QA mode, the gate decision per PR and every recorded pass.
 - `trigger`: start a pass for the current commit. When it may not start, the daemon answers `QA_GATE_CLOSED` with the reason.
-- `submit`: record a QA report for one running pass. `--report` is a JSON array of scenarios, each with `action`, `expected`, `actual`, `evidence` (a screenshot path or a short log) and `outcome` (`passed`, `failed` or `blocked`). The verdict follows from the scenarios: any failed scenario fails the pass, otherwise any blocked one blocks it. The same report may be sent twice; a different one is rejected.
+- `submit`: record a QA report for one running pass. `--report` is a JSON array of scenarios, each with `action`, `expected`, `actual`, `evidence` (a screenshot path or a short log) and `outcome` (`passed`, `failed` or `blocked`). The verdict follows from the scenarios: any failed scenario fails the pass, otherwise any blocked one blocks it. The same report may be sent twice; a different one is rejected. `submit` must run from a checkout at exactly `--sha`: from another commit, or outside a checkout, it refuses before anything reaches the daemon.
 
 Submit with `ao qa submit` only: AO records the report with its pass, PR and
 commit. Never post the report to GitHub yourself.
@@ -35,6 +37,7 @@ commit. Never post the report to GitHub yourself.
 - QA is off until the project config sets `qaMode` to `manual` or `auto`.
 - `trigger` starts one QA worker session per pass. It is review-only: it cannot commit, push or merge, automatic code review stays off for it, and it checks out the PR commit detached in its own worktree.
 - In `auto` the daemon starts one pass per approved PR head by itself.
+- `list` shows the QA session of each pass. The next sweep ends a running pass whose QA session is gone or terminated (`qa_session_ended`), or was never recorded because the daemon stopped mid-launch (`launch_interrupted`). A pass with a live session is left alone, and after such an ending the repeat is by hand.
 
 **Examples:**
 

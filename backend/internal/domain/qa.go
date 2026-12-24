@@ -63,10 +63,13 @@ type QAScenario struct {
 // bound to the PR and commit and carries the same status lifecycle as a
 // ReviewRun, under its own verdict.
 type QARun struct {
-	ID            string              `json:"id"`
-	SessionID     SessionID           `json:"sessionId"`
-	PRURL         string              `json:"prUrl"`
-	TargetSHA     string              `json:"targetSha"`
+	ID        string    `json:"id"`
+	SessionID SessionID `json:"sessionId"`
+	PRURL     string    `json:"prUrl"`
+	TargetSHA string    `json:"targetSha"`
+	// QASessionID is the QA worker session started for the pass. Empty on a
+	// running pass means its session was never recorded.
+	QASessionID   SessionID           `json:"qaSessionId,omitempty"`
 	TriggerSource ReviewTriggerSource `json:"triggerSource"`
 	Status        ReviewRunStatus     `json:"status"`
 	Verdict       QAVerdict           `json:"verdict"`

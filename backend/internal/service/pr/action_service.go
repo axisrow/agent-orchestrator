@@ -12,6 +12,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	qacore "github.com/aoagents/agent-orchestrator/backend/internal/qa"
 )
 
 var (
@@ -22,6 +23,9 @@ var (
 type actionStore interface {
 	GetPR(ctx context.Context, url string) (domain.PullRequest, bool, error)
 	ListPublishedReviewGitHubIDsByPR(ctx context.Context, prURL string) ([]string, error)
+	GetSession(ctx context.Context, id domain.SessionID) (domain.SessionRecord, bool, error)
+	GetProject(ctx context.Context, id string) (domain.ProjectRecord, bool, error)
+	ListQARunsBySession(ctx context.Context, id domain.SessionID) ([]domain.QARun, error)
 }
 
 type resolveStore interface {
@@ -236,6 +240,9 @@ func (s *ActionService) Merge(ctx context.Context, request MergeRequest) (MergeR
 	if !readyToMerge(fresh, review, published) {
 		return MergeResult{}, ErrPRPreconditions
 	}
+	if err := s.requirePassedQA(ctx, tracked, expectedHead); err != nil {
+		return MergeResult{}, err
+	}
 
 	out, err := s.merger.MergePullRequest(ctx, ports.SCMMergeRequest{PR: ref, ExpectedHeadSHA: expectedHead, Method: ports.SCMMergeSquash})
 	if err != nil {
@@ -416,6 +423,55 @@ func (s *ActionService) publishedReviewIDs(ctx context.Context, prURL string) (m
 		out[id] = true
 	}
 	return out, nil
+}
+
+// requirePassedQA uses the tracked PR's owning project and the freshly
+// verified merge head. An enabled QA mode requires a completed passing run
+// for this PR and commit; stale or unsuccessful QA must not authorize a merge.
+// A missing project/session mapping or a storage error cannot silently turn
+// an enabled gate off.
+func (s *ActionService) requirePassedQA(ctx context.Context, pr domain.PullRequest, head string) error {
+	if pr.SessionID == "" {
+		return nil // No associated worker, hence no project QA policy.
+	}
+	session, ok, err := s.store.GetSession(ctx, pr.SessionID)
+	if err != nil {
+		return fmt.Errorf("%w: load QA policy session: %w", ErrPRPreconditions, err)
+	}
+	if !ok {
+		return fmt.Errorf("%w: QA policy session unavailable", ErrPRPreconditions)
+	}
+	if session.ProjectID == "" {
+		return nil
+	}
+	project, ok, err := s.store.GetProject(ctx, string(session.ProjectID))
+	if err != nil {
+		return fmt.Errorf("%w: load QA policy project: %w", ErrPRPreconditions, err)
+	}
+	if !ok {
+		return fmt.Errorf("%w: QA policy project unavailable", ErrPRPreconditions)
+	}
+	switch qacore.Mode(project.Config.QAMode) {
+	case qacore.ModeAuto, qacore.ModeManual:
+	default:
+		return nil
+	}
+	runs, err := s.store.ListQARunsBySession(ctx, pr.SessionID)
+	if err != nil {
+		return fmt.Errorf("%w: load QA acceptance results: %w", ErrPRPreconditions, err)
+	}
+	// Store orders runs newest first. A blocked or failed launch can be retried;
+	// the newest run for this exact head determines readiness.
+	for _, run := range runs {
+		if run.PRURL != pr.URL || !strings.EqualFold(run.TargetSHA, head) {
+			continue
+		}
+		if run.Status == domain.ReviewRunComplete && run.Verdict == domain.QAVerdictPassed {
+			return nil
+		}
+		return fmt.Errorf("%w: QA has not passed current head (status=%s verdict=%s)", ErrPRPreconditions, run.Status, run.Verdict)
+	}
+	return fmt.Errorf("%w: QA pass required for current head", ErrPRPreconditions)
 }
 
 func readyToMerge(o ports.SCMObservation, review ports.SCMReviewObservation, publishedReviewIDs map[string]bool) bool {
