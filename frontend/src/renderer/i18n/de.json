@@ -1938,6 +1938,7 @@
 	"status.pr_open": "PR offen",
 	"status.review_pending": "Review ausstehend",
 	"status.terminated": "Beendet",
+	"status.unknown_error": "Unbekannter Fehler",
 	"status.unknown": "Unbekannter Status",
 	"status.working": "In Arbeit",
 	"terminal.agent": "agent",

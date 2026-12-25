@@ -76,6 +76,14 @@ describe("session presentation", () => {
 		expect(getSessionStatusView("merge_blocked").label).toBe("Merge blocked");
 	});
 
+	it("presents a known failure with an unknown cause distinctly from unrecognized statuses", () => {
+		expect(getSessionStatusView("unknown_error")).toMatchObject({
+			label: "Unknown error",
+			dotClassName: "bg-status-exited",
+		});
+		expect(attentionZone("unknown_error")).toBe("action");
+	});
+
 	it("falls back to the unknown tone for an unrecognized status", () => {
 		expect(getSessionStatusView("nonsense" as never)).toMatchObject({
 			className: "text-status-unknown",

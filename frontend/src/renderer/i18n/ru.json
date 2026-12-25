@@ -2572,6 +2572,7 @@
 	"status.pr_open": "PR открыт",
 	"status.review_pending": "Ревью ожидается",
 	"status.terminated": "Завершено",
+	"status.unknown_error": "Неизвестная ошибка",
 	"status.unknown": "Неизвестный статус",
 	"status.working": "В работе",
 	"archive.body": "Вы всегда можете восстановить её позже из раздела «Архив».",

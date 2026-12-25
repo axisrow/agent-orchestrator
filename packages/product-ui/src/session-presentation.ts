@@ -53,6 +53,7 @@ const englishLabels: Record<SessionPresentationMessageKey, string> = {
 	"status.mergeable": "Ready",
 	"status.merged": "Merged",
 	"status.terminated": "Terminated",
+	"status.unknown_error": "Unknown error",
 	"status.unknown": "Unknown status",
 	"zone.merge": "Ready to merge",
 	"zone.action": "Needs you",
@@ -250,6 +251,7 @@ const sessionStatusStyles: Record<SessionStatus, Omit<SessionStatusView, "label"
 	idle: { className: "text-status-idle", dotClassName: "bg-status-idle" },
 	needs_input: { className: "text-status-needs-you", dotClassName: "bg-status-needs-you" },
 	exited: { className: "text-status-exited", dotClassName: "bg-status-exited" },
+	unknown_error: { className: "text-status-exited", dotClassName: "bg-status-exited" },
 	no_signal: { className: "text-status-unknown", dotClassName: "bg-status-unknown" },
 	ci_failed: { className: "text-status-exited", dotClassName: "bg-status-exited" },
 	changes_requested: { className: "text-status-needs-you", dotClassName: "bg-status-needs-you" },
@@ -473,6 +475,7 @@ export function attentionZone(input: SessionStatus | SessionStatusModel): Attent
 		case "needs_input":
 		case "exited":
 		case "no_signal":
+		case "unknown_error":
 		case "ci_failed":
 		case "changes_requested":
 		case "commented":

@@ -677,6 +677,19 @@ describe("SessionsBoardView", () => {
 		);
 		expect(screen.queryByText("Fixing CI failures")).not.toBeInTheDocument();
 		expect(screen.getByText(getSessionStatusView("ci_failed").label)).toBeInTheDocument();
+
+		rerender(
+			<SessionCardView
+				externalLink={ExternalLink}
+				labels={labels}
+				renderAvatar={(provider) => <span role="img" aria-label={provider}>C</span>}
+				session={{ ...baseSession, status: "unknown_error", displayStatus: "Awaiting PR", kanbanColumn: "building" }}
+			/>,
+		);
+		const failure = screen.getByText("Unknown error");
+		expect(failure).toBeInTheDocument();
+		expect(failure.closest("[data-testid=session-status]")).toHaveClass("text-status-needs-you");
+		expect(screen.queryByText("Awaiting PR")).not.toBeInTheDocument();
 	});
 
 	it("translates the daemon's display status instead of printing raw English", () => {

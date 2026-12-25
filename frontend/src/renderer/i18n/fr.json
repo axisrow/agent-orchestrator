@@ -1965,6 +1965,7 @@
 	"status.pr_open": "PR ouvert",
 	"status.review_pending": "Revue en attente",
 	"status.terminated": "Terminé",
+	"status.unknown_error": "Erreur inconnue",
 	"status.unknown": "État inconnu",
 	"status.working": "En cours",
 	"terminal.agent": "agent",

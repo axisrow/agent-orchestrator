@@ -290,14 +290,16 @@ export function SessionCardView({
 			: session.statusReadiness === "unavailable"
 				? translateStatus("session.statusUnavailable")
 				: (statusPresentation?.label ??
-					(session.displayStatus ? getDisplayStatusLabel(session.displayStatus, translate) : badge.label));
+					(session.displayStatus && session.status !== "unknown_error"
+						? getDisplayStatusLabel(session.displayStatus, translate)
+						: badge.label));
 	// Hover text for the status line: what the card's zone colour means plus the
 	// agent's live activity. Dropped when a custom presentation overrides the
 	// label or the glue would just repeat the visible text. The working zone's
 	// label would call an idle card "Working", so idle/merged/exited resolve to
 	// their status labels first — same branch as getSessionStatusDotView.
 	const toneLabel =
-		session.status === "idle" || session.status === "merged" || session.status === "exited"
+		session.status === "idle" || session.status === "merged" || session.status === "exited" || session.status === "unknown_error"
 			? badge.label
 			: getAttentionZoneViewForZone(attentionZone(session.status), translateStatus).label;
 	const statusTooltip = statusPresentation
@@ -458,6 +460,7 @@ export function SessionCardView({
 function boardSessionNeedsAttention(session: BoardSessionPresentation): boolean {
 	if (session.statusReadiness && session.statusReadiness !== "ready") return false;
 	if (session.statusPresentation) return false;
+	if (session.status === "unknown_error") return true;
 	switch (session.displayStatus) {
 		case "Blocked":
 		case "CI failing":
