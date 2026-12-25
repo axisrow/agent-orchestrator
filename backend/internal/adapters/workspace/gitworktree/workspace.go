@@ -491,37 +491,19 @@ func (w *Workspace) CreateWorkspaceProject(ctx context.Context, cfg ports.Worksp
 			return ports.WorkspaceProjectInfo{}, err
 		}
 	}
-	// Resolve every repository base before creating the first worktree. Besides
-	// keeping remote probing within one aggregate budget, this prevents a later
-	// unresolved child from leaving session branches behind in earlier repos.
+	// Resolve every repository base before creating the first worktree. Keep
+	// the root's default-repair behavior first, then overlap child probes
+	// within one aggregate remote budget when they have independent Git stores.
+	parallel := w.workspaceProjectDistinctChildStores(ctx, repos[1:])
 	remoteCtx, cancelRemote := context.WithTimeout(ctx, defaultBranchResolutionBudget)
 	defer cancelRemote()
-	for i := range repos {
-		if i == 0 {
-			refs, err := w.resolveWorkspaceRootRefs(ctx, repos[i].repoPath, repos[i].baseBranch)
-			if err != nil {
-				return ports.WorkspaceProjectInfo{}, fmt.Errorf("gitworktree: resolve workspace repo %q base: %w", repos[i].name, err)
-			}
-			repos[i].seedRef = refs.seedRef
-			repos[i].baseRef = refs.baseRef
-			continue
-		}
-		if repos[i].baseRef != "" {
-			repos[i].seedRef = repos[i].baseRef
-			requestedRef := "origin/" + branch
-			if exists, err := w.refExists(ctx, repos[i].repoPath, requestedRef); err != nil {
-				return ports.WorkspaceProjectInfo{}, fmt.Errorf("gitworktree: inspect workspace repo %q requested branch: %w", repos[i].name, err)
-			} else if exists {
-				repos[i].seedRef = requestedRef
-			}
-			continue
-		}
-		refs, err := w.resolveWorktreeRefs(ctx, remoteCtx, repos[i].repoPath, branch, repos[i].baseBranch)
-		if err != nil {
-			return ports.WorkspaceProjectInfo{}, fmt.Errorf("gitworktree: resolve workspace repo %q base: %w", repos[i].name, err)
-		}
-		repos[i].seedRef = refs.seedRef
-		repos[i].baseRef = refs.baseRef
+	refs, err := w.resolveWorkspaceRootRefs(ctx, repos[0].repoPath, repos[0].baseBranch)
+	if err != nil {
+		return ports.WorkspaceProjectInfo{}, fmt.Errorf("gitworktree: resolve workspace repo %q base: %w", repos[0].name, err)
+	}
+	repos[0].seedRef, repos[0].baseRef = refs.seedRef, refs.baseRef
+	if err := w.resolveWorkspaceProjectChildren(ctx, remoteCtx, repos[1:], branch, parallel); err != nil {
+		return ports.WorkspaceProjectInfo{}, err
 	}
 	created := make([]workspaceProjectRepo, 0, len(repos))
 	touched := make([]ports.WorkspaceRepoInfo, 0, len(repos))
@@ -593,6 +575,88 @@ func (w *Workspace) CreateWorkspaceProject(ctx context.Context, cfg ports.Worksp
 		}
 	}
 	return out, nil
+}
+
+// workspaceProjectDistinctChildStores is conservative: linked worktree paths
+// can share one Git common directory, and live ref discovery may fetch and
+// update its cached remote HEAD. When identity is shared or unknown, keep the
+// existing sequential resolution order.
+func (w *Workspace) workspaceProjectDistinctChildStores(ctx context.Context, children []workspaceProjectRepo) bool {
+	if len(children) < 2 {
+		return false
+	}
+	stores := make([]os.FileInfo, 0, len(children))
+	for _, child := range children {
+		out, err := w.run(ctx, w.binary, "-C", child.repoPath, "rev-parse", "--git-common-dir")
+		common := strings.TrimSpace(string(out))
+		if err != nil || common == "" {
+			return false
+		}
+		if !filepath.IsAbs(common) {
+			common = filepath.Join(child.repoPath, common)
+		}
+		info, err := os.Stat(common)
+		if err != nil || !info.IsDir() {
+			return false
+		}
+		for _, seen := range stores {
+			if os.SameFile(info, seen) {
+				return false
+			}
+		}
+		stores = append(stores, info)
+	}
+	return true
+}
+
+const maxParallelRepoGit = 4
+
+func (w *Workspace) resolveWorkspaceProjectChildren(ctx, remoteCtx context.Context, children []workspaceProjectRepo, branch string, parallel bool) error {
+	if !parallel {
+		for i := range children {
+			if err := w.resolveWorkspaceProjectChild(ctx, remoteCtx, &children[i], branch); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	// Backport upstream #12338's bound and deterministic error ordering.
+	errs := make([]error, len(children))
+	var group sync.WaitGroup
+	slots := make(chan struct{}, maxParallelRepoGit)
+	for i := range children {
+		slots <- struct{}{}
+		group.Go(func() {
+			defer func() { <-slots }()
+			errs[i] = w.resolveWorkspaceProjectChild(ctx, remoteCtx, &children[i], branch)
+		})
+	}
+	group.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *Workspace) resolveWorkspaceProjectChild(ctx, remoteCtx context.Context, repo *workspaceProjectRepo, branch string) error {
+	if repo.baseRef != "" {
+		repo.seedRef = repo.baseRef
+		requestedRef := "origin/" + branch
+		if exists, err := w.refExists(ctx, repo.repoPath, requestedRef); err != nil {
+			return fmt.Errorf("gitworktree: inspect workspace repo %q requested branch: %w", repo.name, err)
+		} else if exists {
+			repo.seedRef = requestedRef
+		}
+		return nil
+	}
+	refs, err := w.resolveWorktreeRefs(ctx, remoteCtx, repo.repoPath, branch, repo.baseBranch)
+	if err != nil {
+		return fmt.Errorf("gitworktree: resolve workspace repo %q base: %w", repo.name, err)
+	}
+	repo.seedRef, repo.baseRef = refs.seedRef, refs.baseRef
+	return nil
 }
 
 func (w *Workspace) rollbackWorkspaceProjectPreparation(ctx context.Context, out ports.WorkspaceProjectInfo, touched []ports.WorkspaceRepoInfo, cause error) (ports.WorkspaceProjectInfo, error) {
