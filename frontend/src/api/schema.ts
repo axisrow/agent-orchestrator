@@ -5109,6 +5109,7 @@ export interface components {
             terminalGeneration?: string;
             terminalHandleId?: string;
             terminateOnPrMerge: boolean;
+            turnFailure?: components["schemas"]["DomainTurnFailure"];
             /** Format: int64 */
             turnSilentForMs?: number;
             turnStalled: boolean;
@@ -5597,6 +5598,18 @@ export interface components {
             limit: number;
             /** Format: date-time */
             nextRetryAt?: null | string;
+        };
+        DomainTurnFailure: {
+            /** Format: date-time */
+            at: string;
+            class?: string;
+            code?: number;
+            providerCode?: number;
+            reason?: string;
+            /** Format: date-time */
+            resetAt?: null | string;
+            source: string;
+            status: string;
         };
         EndpointsResponse: {
             endpoints: components["schemas"]["MobileEndpoint"][];
@@ -6900,6 +6913,15 @@ export interface components {
             entrypoint?: string;
             /** @description Sanitized StopFailure error-class token (lowercase [a-z0-9_], fork issue #498). Empty when the event arrived without a usable cause; the payload's free text never crosses this boundary. */
             errorClass?: string;
+            /** @description Provider's own StopFailure error code (e.g. 1308), 0 when none. */
+            errorProviderCode?: number;
+            /** @description What a refused (429) StopFailure turn meant (fork issue #496): rate_limit (provider code 1302), usage_limit (1308) or model_unavailable (1311). Empty when unrecognized; the payload's free text never crosses this boundary. */
+            errorReason?: string;
+            /**
+             * Format: date-time
+             * @description Reset time the provider stated explicitly and that parsed to a plausible instant; only a usage limit states one. Absent otherwise.
+             */
+            errorResetAt?: null | string;
             /** @description Status code reliably parsed from a StopFailure payload's own error details, 0 when none. */
             errorStatus?: number;
             /** @description AO hook sub-command that produced this state (e.g. post-tool-use). */
@@ -7066,6 +7088,11 @@ export interface components {
             title: string;
             workingDir: string;
         };
+        SpawnClaimView: {
+            donorTerminated?: boolean;
+            takenOverFrom?: string[];
+            url: string;
+        };
         SpawnOrchestratorRequest: {
             /** @enum {string} */
             approvalMode?: "default" | "accept-edits" | "auto" | "bypass-permissions";
@@ -7083,6 +7110,8 @@ export interface components {
             async?: boolean;
             attachments?: components["schemas"]["AttachmentInput"][];
             branch?: string;
+            claimNoTakeover?: boolean;
+            claimPr?: string;
             clientRequestId?: string;
             displayName?: string;
             effort?: string;
@@ -7104,6 +7133,7 @@ export interface components {
             trackerProvider?: "github" | "gitlab";
         };
         SpawnSessionResponse: {
+            claim?: components["schemas"]["SpawnClaimView"];
             promptBytes: number;
             session: components["schemas"]["ControllersSessionView"];
             systemPromptBytes: number;

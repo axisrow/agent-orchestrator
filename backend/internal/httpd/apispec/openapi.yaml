@@ -14617,6 +14617,8 @@ components:
           type: string
         terminateOnPrMerge:
           type: boolean
+        turnFailure:
+          $ref: '#/components/schemas/DomainTurnFailure'
         turnSilentForMs:
           format: int64
           type: integer
@@ -15894,6 +15896,33 @@ components:
       required:
       - attempts
       - limit
+      type: object
+    DomainTurnFailure:
+      properties:
+        at:
+          format: date-time
+          type: string
+        class:
+          type: string
+        code:
+          type: integer
+        providerCode:
+          type: integer
+        reason:
+          type: string
+        resetAt:
+          format: date-time
+          type:
+          - "null"
+          - string
+        source:
+          type: string
+        status:
+          type: string
+      required:
+      - at
+      - source
+      - status
       type: object
     EndpointsResponse:
       properties:
@@ -19214,6 +19243,23 @@ components:
             the payload''s free text never crosses this boundary.'
           maxLength: 256
           type: string
+        errorProviderCode:
+          description: Provider's own StopFailure error code (e.g. 1308), 0 when none.
+          type: integer
+        errorReason:
+          description: 'What a refused (429) StopFailure turn meant (fork issue #496):
+            rate_limit (provider code 1302), usage_limit (1308) or model_unavailable
+            (1311). Empty when unrecognized; the payload''s free text never crosses
+            this boundary.'
+          maxLength: 32
+          type: string
+        errorResetAt:
+          description: Reset time the provider stated explicitly and that parsed to
+            a plausible instant; only a usage limit states one. Absent otherwise.
+          format: date-time
+          type:
+          - "null"
+          - string
         errorStatus:
           description: Status code reliably parsed from a StopFailure payload's own
             error details, 0 when none.
@@ -19584,6 +19630,19 @@ components:
       - title
       - createdAt
       type: object
+    SpawnClaimView:
+      properties:
+        donorTerminated:
+          type: boolean
+        takenOverFrom:
+          items:
+            type: string
+          type: array
+        url:
+          type: string
+      required:
+      - url
+      type: object
     SpawnOrchestratorRequest:
       properties:
         approvalMode:
@@ -19628,6 +19687,11 @@ components:
             $ref: '#/components/schemas/AttachmentInput'
           type: array
         branch:
+          type: string
+        claimNoTakeover:
+          type: boolean
+        claimPr:
+          maxLength: 512
           type: string
         clientRequestId:
           maxLength: 128
@@ -19683,6 +19747,8 @@ components:
       type: object
     SpawnSessionResponse:
       properties:
+        claim:
+          $ref: '#/components/schemas/SpawnClaimView'
         promptBytes:
           type: integer
         session:
