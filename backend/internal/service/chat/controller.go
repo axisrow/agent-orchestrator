@@ -269,7 +269,10 @@ type Controller struct {
 	// handoffInterrupted is the provider turn an interrupt-policy handoff
 	// stopped, so the move can say on that exact turn why it ended.
 	handoffInterrupted string
-	branchHandoffDone  chan struct{}
+	// handoffStoppingTurn records the acknowledged turn before requesting an interrupt.
+	// It outlives a cancelled handoff until that exact primary turn settles.
+	handoffStoppingTurn string
+	branchHandoffDone   chan struct{}
 	// preserveProviderOnStop is set before deliberate daemon detach. It prevents
 	// the closing controller from projecting a false provider exit or failing work
 	// that the detached host continues to run.
@@ -2484,7 +2487,13 @@ func (c *Controller) interruptForHandoff(ctx context.Context) error {
 	if !ok {
 		return nil
 	}
+	marked := c.markHandoffStoppingTurn(ctx, turn)
 	if err := c.conv.Interrupt(ctx, turn); err != nil {
+		// Cancellation can lose the response to an interrupt already sent. Only
+		// the matching terminal event may then release post-abort work.
+		if marked && (!errors.Is(err, context.Canceled) || errors.Is(err, ports.ErrChatNoActiveTurn)) {
+			c.takeHandoffStoppingTurn(turn)
+		}
 		if errors.Is(err, ports.ErrChatNoActiveTurn) {
 			// Completion won the race after the dispatch gate was armed. The queue is
 			// already terminal, so there is no remaining source work to release.
@@ -2496,6 +2505,29 @@ func (c *Controller) interruptForHandoff(ctx context.Context) error {
 	c.handoffInterrupted = turn
 	c.mu.Unlock()
 	return nil
+}
+
+func (c *Controller) markHandoffStoppingTurn(ctx context.Context, turn string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// The existing interrupt path can try after timing out while waiting for
+	// acknowledgement. That fallback must not grant a later queue release.
+	if turn == "" || ctx.Err() != nil || c.handoff != controllerHandoffInterfaceInterrupt ||
+		c.pendingTurnID != turn || c.ackedTurnID != turn {
+		return false
+	}
+	c.handoffStoppingTurn = turn
+	return true
+}
+
+func (c *Controller) takeHandoffStoppingTurn(turn string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if turn == "" || c.handoffStoppingTurn != turn {
+		return false
+	}
+	c.handoffStoppingTurn = ""
+	return c.handoff == controllerHandoffNone
 }
 
 // HandoffInterruptedTurn is the provider turn the handoff's interrupt stopped,
@@ -3553,9 +3585,14 @@ func (c *Controller) afterProject(ctx context.Context, event ports.ChatEvent, pr
 			activityEvent = "chat.account.reauth"
 		}
 		c.reportActivity(ctx, activityState, activityEvent, now)
-		// Only a completed turn releases queued work; a failed or recovered one holds
-		// the queue so it cannot cascade through the same outage (issue #4861).
-		_ = c.drainLocked(ctx, settledTurnState(event) == domain.TurnStateCompleted) // drain logs failures.
+		// Failed or unrelated interrupted turns hold the queue. An exact turn
+		// interrupted by an abandoned handoff can release work accepted since
+		// abort, once the source is reopened and that provider turn is terminal.
+		stoppedForHandoff := c.takeHandoffStoppingTurn(event.ProviderTurnID)
+		state := settledTurnState(event)
+		release := state == domain.TurnStateCompleted ||
+			(stoppedForHandoff && !reauthRequired && state == domain.TurnStateInterrupted)
+		_ = c.drainLocked(ctx, release) // drain logs failures.
 	case ports.ChatEventProviderState:
 		c.reportProviderState(ctx, event.ThreadState, now)
 	case ports.ChatEventApprovalRequested:
