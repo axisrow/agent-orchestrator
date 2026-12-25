@@ -3381,6 +3381,9 @@ func (m *Manager) ExitAgent(ctx context.Context, id domain.SessionID) (domain.Se
 		return domain.SessionRecord{}, fmt.Errorf("exit agent %s: %w", id, err)
 	}
 	defer m.endAgentOperation(id, agentOperationExit)
+	if err := m.clearInterruptedRecovery(id); err != nil {
+		return domain.SessionRecord{}, err
+	}
 
 	if active, err := m.hasActiveInterfaceTransition(ctx, id); err != nil {
 		return domain.SessionRecord{}, fmt.Errorf("exit agent %s: interface transition: %w", id, err)
@@ -3615,6 +3618,9 @@ func (m *Manager) resumeAgentWithOperation(ctx context.Context, id domain.Sessio
 	if !ok {
 		return RestoreResult{}, fmt.Errorf("resume agent %s: %w", id, ErrNotFound)
 	}
+	if operation == "startup crash recovery" && !m.interruptedRecovery(rec) {
+		return RestoreResult{}, ErrAgentNotExited
+	}
 	if rec.HibernatedAt != nil && m.persistentHostReconcileDone != nil {
 		select {
 		case <-m.persistentHostReconcileDone:
@@ -3648,6 +3654,11 @@ func (m *Manager) resumeAgentWithOperation(ctx context.Context, id domain.Sessio
 	if operation == "resume agent" {
 		// Clear under the resume operation, not before admission: otherwise a
 		// rejected manual resume could remove an in-flight archive's fence.
+		if explicitResume {
+			if err := m.clearInterruptedRecovery(id); err != nil {
+				return RestoreResult{}, fmt.Errorf("resume agent %s: clear startup recovery intent: %w", id, err)
+			}
+		}
 		if err := m.clearLaunchRetry(ctx, id); err != nil {
 			return RestoreResult{}, fmt.Errorf("resume agent %s: clear retry state: %w", id, err)
 		}

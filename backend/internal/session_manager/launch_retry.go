@@ -56,7 +56,7 @@ func launchFailureRetryable(err error) bool {
 		return true
 	}
 	for _, sentinel := range []error{
-		ports.ErrChatUnsupported, ErrUnsupportedModel, ports.ErrAgentBinaryNotFound,
+		ports.ErrChatUnsupported, ErrUnsupportedModel, ports.ErrAgentBinaryNotFound, ports.ErrNativeHistoryUnavailable,
 		ports.ErrChatPermissionModeUnsupported, ports.ErrSessionOpenElsewhere,
 		ErrIncompleteHandle, ErrTerminated,
 	} {
@@ -115,7 +115,13 @@ func (m *Manager) AutoRestartLaunches(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("list launch retry candidates: %w", err)
 	}
+	ids = append(ids, m.interruptedRecoveryIDs()...)
+	seen := make(map[domain.SessionID]bool, len(ids))
 	for _, id := range ids {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -135,7 +141,7 @@ func (m *Manager) AutoRestartLaunches(ctx context.Context) error {
 // The payload's Done flag closes an episode unambiguously: only scheduled or
 // mid-flight episodes are ever re-armed here, never one that gave up.
 func (m *Manager) considerLaunchRetry(rec domain.SessionRecord) {
-	if !launchRetryEligible(rec) {
+	if !m.launchRetryEligibleWithRecovery(rec) {
 		return
 	}
 	state := rec.ProvisionAttempts
@@ -146,7 +152,7 @@ func (m *Manager) considerLaunchRetry(rec domain.SessionRecord) {
 		// while the exit is fresh — an old exit is a parked session, not a
 		// flap to ride out.
 		if rec.Activity.State == domain.ActivityExited && !rec.Activity.LastActivityAt.IsZero() &&
-			m.clock().Sub(rec.Activity.LastActivityAt) <= launchRestartWindow {
+			(m.clock().Sub(rec.Activity.LastActivityAt) <= launchRestartWindow || m.interruptedRecovery(rec)) {
 			m.scheduleLaunchAttempt(rec.ID, 0, "")
 		}
 		return
@@ -234,7 +240,7 @@ func (m *Manager) releaseLaunchAttempt(id domain.SessionID) {
 func (m *Manager) scheduleLaunchAttempt(id domain.SessionID, spent int, lastError string) {
 	ctx := m.backgroundContext
 	rec, ok, err := m.store.GetSession(ctx, id)
-	if err != nil || !ok || !launchRetryEligible(rec) {
+	if err != nil || !ok || !m.launchRetryEligibleWithRecovery(rec) {
 		return
 	}
 	if spent+1 > launchRetryLimit {
@@ -262,14 +268,15 @@ func (m *Manager) scheduleLaunchAttempt(id domain.SessionID, spent int, lastErro
 	}
 	m.logger.Warn("launch retry: attempt scheduled",
 		"sessionID", id, "attempt", next, "limit", launchRetryLimit, "backoff", backoff, "lastError", lastError)
-	m.runInBackground(func() { m.runLaunchAttempt(id, next, lastError, backoff) })
+	startupRecovery := m.interruptedRecovery(rec)
+	m.runInBackground(func() { m.runLaunchAttempt(id, next, lastError, backoff, startupRecovery) })
 }
 
 // runLaunchAttempt waits out the backoff, re-checks the record, and restarts
 // the session the way the user's Resume does. Its outcome arms the next
 // attempt, marks the episode exhausted, or leaves the counter visible on a
 // recovered session.
-func (m *Manager) runLaunchAttempt(id domain.SessionID, attempt int, lastError string, backoff time.Duration) {
+func (m *Manager) runLaunchAttempt(id domain.SessionID, attempt int, lastError string, backoff time.Duration, startupRecovery bool) {
 	timer := time.NewTimer(backoff)
 	defer timer.Stop()
 	select {
@@ -284,7 +291,8 @@ func (m *Manager) runLaunchAttempt(id domain.SessionID, attempt int, lastError s
 		m.releaseLaunchAttempt(id)
 		return
 	}
-	if !launchRetryEligible(rec) || (rec.ProvisionAttempts != nil && rec.ProvisionAttempts.Done) {
+	if (startupRecovery && (!m.interruptedRecovery(rec) || !m.launchRetryEligibleWithRecovery(rec))) ||
+		(!startupRecovery && !launchRetryEligible(rec)) || (rec.ProvisionAttempts != nil && rec.ProvisionAttempts.Done) {
 		// The session recovered, was terminated, or was stopped on purpose
 		// while we waited; nothing to do.
 		m.releaseLaunchAttempt(id)
@@ -301,7 +309,7 @@ func (m *Manager) runLaunchAttempt(id domain.SessionID, attempt int, lastError s
 		m.releaseLaunchAttempt(id)
 		return
 	}
-	result, err := m.resumeWithLaunchRetry(ctx, id, attempt)
+	result, err := m.resumeWithLaunchRetry(ctx, id, attempt, startupRecovery)
 	if err == nil {
 		if result.Session.ProvisionState == domain.SessionProvisionProvisioning {
 			// The retry rebuilt the start in the background; that spawn's own
@@ -314,6 +322,11 @@ func (m *Manager) runLaunchAttempt(id domain.SessionID, attempt int, lastError s
 		// the same session starts a fresh budget, and the pane shows a working
 		// session rather than a stale "attempt N".
 		_, _ = m.store.SetSessionProvisionAttemptsUnlessArchived(ctx, id, nil, m.clock())
+		if startupRecovery {
+			if err := m.clearInterruptedRecovery(id); err != nil {
+				m.logger.Warn("clear startup recovery intent", "sessionID", id, "error", err)
+			}
+		}
 		m.releaseLaunchAttempt(id)
 		return
 	}
@@ -360,9 +373,12 @@ func (m *Manager) clearLaunchRetry(ctx context.Context, id domain.SessionID) err
 // The seam field exists so tests can drive the state machine without the full
 // chat resume machinery (which its own tests already cover); it is always nil
 // in production. attempt names the attempt the supervisor is running.
-func (m *Manager) resumeWithLaunchRetry(ctx context.Context, id domain.SessionID, attempt int) (RestoreResult, error) {
+func (m *Manager) resumeWithLaunchRetry(ctx context.Context, id domain.SessionID, attempt int, startupRecovery bool) (RestoreResult, error) {
 	if m.launchRetryResume != nil {
 		return RestoreResult{}, m.launchRetryResume(ctx, id, attempt)
+	}
+	if startupRecovery {
+		return m.resumeAgentWithOperation(ctx, id, true, "startup crash recovery", false)
 	}
 	return m.resumeAgentWithOperation(ctx, id, false, "launch retry", false)
 }
