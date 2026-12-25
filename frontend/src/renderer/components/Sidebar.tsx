@@ -2147,6 +2147,13 @@ const SessionRow = memo(function SessionRow({
 	reorder?: SessionReorder;
 }) {
 	const { t } = useTranslation();
+	const numberedWorkerId = import.meta.env.VITE_AO_SIDEBAR_WORKER_IDS === "1" && session.kind === "worker" && !session.cloud
+		? session.id.match(/^(.*)-([1-9]\d*)$/)
+		: undefined;
+	const workerBadge = numberedWorkerId && (numberedWorkerId[1] === session.workspaceId || numberedWorkerId[1] === "standalone")
+		? `#${numberedWorkerId[2]}`
+		: undefined;
+	const rowTitle = workerBadge ? `${workerBadge} ${session.title}` : session.title;
 	const prefersReducedMotion = useReducedMotion();
 	useGrabbingCursor(Boolean(reorder?.isDragging));
 	const switchPresentation = deriveSessionAgentSwitchPresentation(session);
@@ -2258,7 +2265,7 @@ const SessionRow = memo(function SessionRow({
 							data-testid={session.hostId ? "remote-session-row" : undefined}
 							aria-describedby={describedBy}
 							aria-keyshortcuts="F2"
-							aria-label={t("shell.openSession", { title: hostLabel ? `${session.title} · ${hostLabel}` : session.title })}
+							aria-label={t("shell.openSession", { title: hostLabel ? `${rowTitle} · ${hostLabel}` : rowTitle })}
 							className={cn(
 								"flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-lg py-0 pl-1.5 text-left text-sm outline-hidden focus-visible:ring-2 focus-visible:ring-sidebar-ring",
 								(session.lastInteractionAt ?? session.lastUserMessageAt) ? "pr-[36px]" : "pr-2.5",
@@ -2301,6 +2308,7 @@ const SessionRow = memo(function SessionRow({
 							type="button"
 						>
 							<SessionStatusDot session={session} />
+							{workerBadge ? <span className="shrink-0 text-xs tabular-nums text-foreground">{workerBadge}</span> : null}
 							<span className="flex min-w-0 flex-1 items-center gap-1.5">
 								<span
 									className={cn(
