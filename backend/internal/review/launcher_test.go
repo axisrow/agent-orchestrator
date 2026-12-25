@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -662,6 +663,9 @@ func TestLauncherSpawnRetiresExitedNativeHostPane(t *testing.T) {
 	launch, err := l.Spawn(context.Background(), launchSpec())
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
+	}
+	if !slices.Contains(rt.destroyedHandles, "ptyhost-v1:review-mer-1") {
+		t.Fatalf("destroyed handles = %v, want the exited native host pane retired", rt.destroyedHandles)
 	}
 	if launch.HandleID != "ptyhost-v1:review-mer-1" {
 		t.Fatalf("handle = %q, want a fresh native host pane after the exited one was retired", launch.HandleID)
