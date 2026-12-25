@@ -1,11 +1,45 @@
 package controllers
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
+
+// The session read carries the failure record on the wire (fork issue #496),
+// so a client can tell a rate limit from a used-up window and a plan without
+// the model — and reads no record at all without a failure.
+func TestSessionViewCarriesTurnFailure(t *testing.T) {
+	t.Parallel()
+	reset := time.Date(2026, 12, 25, 7, 0, 0, 0, time.UTC)
+	rec := domain.Session{}
+	rec.Metadata.TurnFailure = &domain.TurnFailure{
+		At: reset.Add(-2 * time.Hour), Source: domain.TurnFailureSourceHook, Status: domain.TurnDiagIdentified,
+		Class: "api_error", Code: 429, Reason: domain.TurnRefusalUsageLimit, ProviderCode: 1308, ResetAt: &reset,
+	}
+	encoded, err := json.Marshal(sessionView(nil, rec))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var view map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &view); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"reason":"usage_limit"`, `"providerCode":1308`, `"code":429`, `"resetAt":"2026-12-25T07:00:00Z"`} {
+		if !strings.Contains(string(view["turnFailure"]), want) {
+			t.Fatalf("turnFailure = %s, want it to carry %s", view["turnFailure"], want)
+		}
+	}
+	if encoded, err = json.Marshal(sessionView(nil, domain.Session{})); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), `"turnFailure"`) {
+		t.Fatalf("a session without a failure carries a record: %s", encoded)
+	}
+}
 
 // The hook endpoint folds a StopFailure delivery into the sanitized failure
 // fact (fork issue #498): an idle stop-failure records one, a refused turn
