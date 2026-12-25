@@ -761,6 +761,72 @@ func TestHooks_ClaudeStopFailureWithoutCauseKeepsFieldsEmpty(t *testing.T) {
 	}
 }
 
+// A refused turn carries its structured cause across the CLI→daemon boundary
+// (fork issue #496): the provider code, what it means, and — only for a usage
+// window — the reset time the provider stated. The masked samples of the
+// issue, offline; no request id and no provider text ever crosses.
+func TestHooks_ClaudeStopFailurePassesRefusalCause(t *testing.T) {
+	observedAt := time.Date(2026, 12, 25, 5, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name       string
+		details    string
+		wantReason string
+		wantCode   int
+		wantReset  time.Time
+	}{
+		{"request rate limit states no reset",
+			`[1302][Rate limit reached for requests][req_91af]`,
+			"rate_limit", 1302, time.Time{}},
+		{"usage window states its reset",
+			`[1308][Usage limit reached for 5 hour. Your limit will reset at 7am (UTC)][req_91af]`,
+			"usage_limit", 1308, observedAt.Add(2 * time.Hour)},
+		{"model not on plan offers no reset",
+			`[1311][Your current subscription plan does not yet include access to model-x][req_91af]`,
+			"model_unavailable", 1311, time.Time{}},
+		{"unrecognized 429 names no reason", ``, "", 0, time.Time{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AO_SESSION_ID", "ao-7")
+			cfg := setConfigEnv(t)
+			srv, capture := activityServer(t, http.StatusOK, `{"ok":true}`)
+			writeRunFileFor(t, cfg, srv)
+
+			payload := `{"session_id":"native-4","hook_event_name":"StopFailure","error":"api_error","error_details":"API Error: Request rejected (429) · ` + tc.details + `"}`
+			_, _, err := executeCLI(t, Deps{
+				In:           strings.NewReader(payload),
+				ProcessAlive: func(int) bool { return true },
+				Now:          func() time.Time { return observedAt },
+			}, "hooks", "claude-code", "stop-failure")
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			var req setActivityAPIRequest
+			if err := json.Unmarshal([]byte(capture.body), &req); err != nil {
+				t.Fatal(err)
+			}
+			if req.State != "waiting_input" || req.Event != "stop-failure" || req.ErrorStatus != 429 {
+				t.Fatalf("request = %#v, want a refused waiting_input stop-failure", req)
+			}
+			if req.ErrorReason != tc.wantReason || req.ErrorProviderCode != tc.wantCode {
+				t.Fatalf("refusal = %q/%d, want %q/%d", req.ErrorReason, req.ErrorProviderCode, tc.wantReason, tc.wantCode)
+			}
+			var reset time.Time
+			if req.ErrorResetAt != nil {
+				reset = *req.ErrorResetAt
+			}
+			if !reset.Equal(tc.wantReset) {
+				t.Fatalf("reset = %v, want %v", reset, tc.wantReset)
+			}
+			for _, leak := range []string{"req_91af", "Rate limit", "Usage limit", "subscription plan"} {
+				if strings.Contains(capture.body, leak) {
+					t.Fatalf("provider text %q crossed the hook boundary: %s", leak, capture.body)
+				}
+			}
+		})
+	}
+}
+
 func TestHooks_ClaudeStopCarriesRunningSubagents(t *testing.T) {
 	t.Setenv("AO_SESSION_ID", "ao-7")
 	t.Setenv("AO_RUNTIME_LAUNCH_ID", "launch-3")

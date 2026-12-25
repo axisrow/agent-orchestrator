@@ -49,6 +49,9 @@ type subagentActivityFacts struct {
 	// tool-use id. Cleared at turn boundaries, so a lost post cannot wedge a
 	// stale entry past the turn it belonged to.
 	InflightTools map[string]subagentToolFlight `json:"inflightTools,omitempty"`
+	// TurnFailure is the durable copy of a refused turn's failure record;
+	// lifecycle mirrors the checkpoint into it (fork issue #496).
+	TurnFailure *domain.TurnFailure `json:"turnFailure,omitempty"`
 }
 
 // reduceSubagentActivity combines the parent turn with native child

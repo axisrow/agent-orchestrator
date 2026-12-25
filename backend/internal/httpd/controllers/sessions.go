@@ -2734,29 +2734,48 @@ func capActivityMeta(v string) string {
 }
 
 // turnFailureFromRequest folds a StopFailure delivery into the sanitized
-// unclassified-failure fact (fork issue #498). Only an idle stop-failure —
-// a failure no classifier recognized — records the fact; the known
-// rate/usage-limit classes keep their waiting_input semantics untouched.
-// The two wire fields are safe by construction: a validated class token and a
-// status code in the provider range. A cause-less delivery still records the
-// fact (source hook, no class, no code) — the event alone proves the failure,
-// and the daemon reads the turn journal itself.
+// failure fact (fork issue #498). An idle stop-failure — a failure no
+// classifier recognized — records the fact, and so does a refused turn waiting
+// for the user: its structured cause rides along (fork issue #496). The wire
+// fields are safe by construction: a validated class token, a status code in
+// the provider range, a reason from the known set, and a reset time still
+// ahead. A cause-less idle delivery still records the fact (source hook, no
+// class, no code) — the event alone proves the failure, and the daemon reads
+// the turn journal itself.
 func turnFailureFromRequest(state domain.ActivityState, in SetActivityRequest) *domain.TurnFailure {
-	if in.Event != "stop-failure" || state != domain.ActivityIdle {
+	code := sanitizeTurnErrorStatus(in.ErrorStatus)
+	reason := domain.TurnRefusalReason(in.ErrorReason, in.ErrorClass, code)
+	refused := code == 429 || (reason != "" && reason != domain.TurnRefusalUnknown)
+	records := state == domain.ActivityIdle || (state == domain.ActivityWaitingInput && refused)
+	if in.Event != "stop-failure" || !records {
 		return nil
 	}
-	return &domain.TurnFailure{
-		At:     in.ObservedAt,
-		Source: domain.TurnFailureSourceHook,
-		Class:  domain.SanitizeTurnFailureClass(in.ErrorClass),
-		Code:   sanitizeTurnErrorStatus(in.ErrorStatus),
+	fact := &domain.TurnFailure{
+		At:           in.ObservedAt,
+		Source:       domain.TurnFailureSourceHook,
+		Class:        domain.SanitizeTurnFailureClass(in.ErrorClass),
+		Code:         code,
+		Reason:       reason,
+		ProviderCode: sanitizeTurnProviderCode(in.ErrorProviderCode),
 	}
+	if in.ErrorResetAt != nil && domain.TurnResetValid(*in.ErrorResetAt, in.ObservedAt) {
+		fact.ResetAt = in.ErrorResetAt
+	}
+	return fact
 }
 
 // sanitizeTurnErrorStatus keeps only a provider status code; anything else is
 // dropped rather than guessed.
 func sanitizeTurnErrorStatus(code int) int {
 	if code >= 400 && code < 600 {
+		return code
+	}
+	return 0
+}
+
+// sanitizeTurnProviderCode keeps only a four-digit provider code.
+func sanitizeTurnProviderCode(code int) int {
+	if code >= 1000 && code <= 9999 {
 		return code
 	}
 	return 0
@@ -3115,6 +3134,7 @@ func sessionView(r *http.Request, s domain.Session) SessionView {
 		LastEventAt:   s.LastEventAt(),
 		PRs:           sessionPRFacts(s.PRs),
 		ArtifactFiles: sessionArtifactFiles(r, s),
+		TurnFailure:   s.Metadata.TurnFailure,
 	}
 	if s.ActiveAgentSwitch != nil {
 		active := agentSwitchView(*s.ActiveAgentSwitch)
