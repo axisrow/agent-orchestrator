@@ -358,6 +358,27 @@ func (f *fakeStore) SetSessionProvisionAttempts(_ context.Context, id domain.Ses
 	return nil
 }
 
+func (f *fakeStore) SetSessionProvisionAttemptsUnlessArchived(ctx context.Context, id domain.SessionID, attempts *domain.SessionProvisionAttempts, now time.Time) (bool, error) {
+	rec, ok := f.sessions[id]
+	if !ok || launchRetryArchiveRequested(rec) || (attempts == nil && rec.ProvisionAttempts == nil) {
+		return false, nil
+	}
+	return true, f.SetSessionProvisionAttempts(ctx, id, attempts, now)
+}
+
+func (f *fakeStore) RequestSessionLaunchRetryArchive(ctx context.Context, id domain.SessionID, retryLimit int, now time.Time) error {
+	rec, ok := f.sessions[id]
+	if !ok || launchRetryArchiveRequested(rec) {
+		return nil
+	}
+	attempts := domain.SessionProvisionAttempts{Limit: retryLimit}
+	if rec.ProvisionAttempts != nil {
+		attempts = *rec.ProvisionAttempts
+	}
+	attempts.Done, attempts.ArchiveRequested, attempts.NextRetryAt = true, true, nil
+	return f.SetSessionProvisionAttempts(ctx, id, &attempts, now)
+}
+
 func (f *fakeStore) ListLaunchRetryCandidates(ctx context.Context) ([]domain.SessionID, error) {
 	records, err := f.ListAllSessions(ctx)
 	if err != nil {

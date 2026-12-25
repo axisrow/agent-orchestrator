@@ -539,7 +539,19 @@ UPDATE sessions SET
     provision_attempts = sqlc.arg(provision_attempts),
     updated_at = sqlc.arg(updated_at)
 WHERE id = sqlc.arg(id)
-  AND (provision_attempts IS NOT NULL OR sqlc.arg(provision_attempts) IS NOT NULL);
+  AND (provision_attempts IS NOT NULL OR sqlc.arg(provision_attempts) IS NOT NULL)
+  AND (sqlc.arg(preserve_archive_request) = 0 OR COALESCE(json_extract(provision_attempts, '$.archiveRequested'), 0) = 0);
+
+-- name: RequestSessionLaunchRetryArchive :execrows
+-- Preserve the retry budget and close the episode without claiming the
+-- session is terminated. Later automatic writes may not erase this intent.
+UPDATE sessions SET
+    provision_attempts = json_set(json_remove(COALESCE(provision_attempts,
+        json_object('attempts', 0, 'limit', sqlc.arg(retry_limit))), '$.nextRetryAt'),
+        '$.done', json('true'), '$.archiveRequested', json('true')),
+    updated_at = sqlc.arg(updated_at)
+WHERE id = sqlc.arg(id)
+    AND COALESCE(json_extract(provision_attempts, '$.archiveRequested'), 0) = 0;
 
 -- name: ListLaunchRetryCandidates :many
 -- Sessions the launch-retry sweep may have to restart: not terminated, not a
@@ -551,6 +563,7 @@ SELECT id FROM sessions
 WHERE is_terminated = 0 AND is_task_preparation = 0 AND hibernated_at IS NULL
     AND kind IN ('worker', 'orchestrator')
     AND session_mode IN ('chat', 'tui')
+    AND COALESCE(json_extract(provision_attempts, '$.archiveRequested'), 0) = 0
     AND (provision_state = 'failed'
         OR (activity_state = 'exited'
             AND NOT (COALESCE(runtime_launch_id, '') <> ''

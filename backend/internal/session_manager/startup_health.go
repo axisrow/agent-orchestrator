@@ -78,6 +78,9 @@ func (m *Manager) checkSessionHealth(ctx context.Context, rec domain.SessionReco
 // resumable, like a Chat whose host is gone. Releasing the launch first stops
 // the reaper from reading that death as a crash and archiving the session.
 func (m *Manager) recordTerminalStoppedAtStartup(ctx context.Context, rec domain.SessionRecord) error {
+	if err := m.noteInterruptedTerminalRecovery(rec); err != nil {
+		return fmt.Errorf("record startup recovery intent: %w", err)
+	}
 	if err := m.releaseTerminalRuntime(ctx, rec); err != nil {
 		return fmt.Errorf("check session %s: %w", rec.ID, err)
 	}

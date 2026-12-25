@@ -2655,6 +2655,7 @@
 	"terminal.launchRetrying": "Повторный запуск — попытка {{attempt}} из {{limit}}",
 	"terminal.launchRetryNext": "следующий ретрай через {{seconds}} с",
 	"terminal.launchRetryExhausted": "Автоматические ретраи исчерпаны; Resume запустит вручную",
+	"terminal.archiveRetryPaused": "Запрошена архивация; автоматическое восстановление приостановлено. Повторите архивацию или явно возобновите сессию.",
 	"terminal.ended": "Терминал завершён",
 	"terminal.error": "Ошибка терминала: {{error}}",
 	"terminal.initFailed": "Не удалось инициализировать терминал на этом GPU/драйвере. Перезапустите приложение и повторите попытку.",

@@ -1726,14 +1726,16 @@ function TerminalEndedStrip({ canRestore, error, isRestoring, onRestore, reviewS
 					<div className="mt-0.5 text-xs text-muted-foreground">
 						{startupFailed && session?.provisionError ? session.provisionError : agentExited ? t("terminal.agentExitedHelp") : message}
 					</div>
-					{attempts ? (
+					{attempts && !(attempts.archiveRequested && terminated) ? (
 						<div className="mt-0.5 text-xs text-muted-foreground">
-							{attemptsRetrySeconds !== null
-								? `${t("terminal.launchRetrying", { attempt: attempts.attempts, limit: attempts.limit })} · ${t("terminal.launchRetryNext", { seconds: attemptsRetrySeconds })}`
-								: attempts.done || attempts.attempts >= attempts.limit
-									? t("terminal.launchRetryExhausted")
-									: t("terminal.launchRetrying", { attempt: attempts.attempts, limit: attempts.limit })}
-							{attempts.lastError ? ` · ${attempts.lastError}` : ""}
+							{attempts.archiveRequested
+								? t("terminal.archiveRetryPaused")
+								: attemptsRetrySeconds !== null
+									? `${t("terminal.launchRetrying", { attempt: attempts.attempts, limit: attempts.limit })} · ${t("terminal.launchRetryNext", { seconds: attemptsRetrySeconds })}`
+									: attempts.done || attempts.attempts >= attempts.limit
+										? t("terminal.launchRetryExhausted")
+										: t("terminal.launchRetrying", { attempt: attempts.attempts, limit: attempts.limit })}
+							{!attempts.archiveRequested && attempts.lastError ? ` · ${attempts.lastError}` : ""}
 						</div>
 					) : null}
 				</div>

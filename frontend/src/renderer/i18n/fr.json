@@ -2016,6 +2016,7 @@
 	"terminal.launchRetrying": "Retrying launch — attempt {{attempt}} of {{limit}}",
 	"terminal.launchRetryNext": "next retry in {{seconds}}s",
 	"terminal.launchRetryExhausted": "Automatic retries exhausted; Resume to start it yourself",
+	"terminal.archiveRetryPaused": "Archivage demandé ; reprise automatique suspendue. Relancez l’archivage ou reprenez explicitement.",
 	"terminal.ended": "Terminal terminé",
 	"terminal.error": "Erreur du terminal : {{error}}",
 	"terminal.initFailed": "Le terminal n'a pas pu s'initialiser sur ce GPU/pilote. Redémarrez l'application pour réessayer.",

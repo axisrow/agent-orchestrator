@@ -2394,6 +2394,7 @@
 	"terminal.launchRetrying": "Retrying launch — attempt {{attempt}} of {{limit}}",
 	"terminal.launchRetryNext": "next retry in {{seconds}}s",
 	"terminal.launchRetryExhausted": "Automatic retries exhausted; Resume to start it yourself",
+	"terminal.archiveRetryPaused": "Archive requested; automatic resume paused. Retry Archive or explicitly Resume.",
 	"terminal.ended": "Terminal ended",
 	"terminal.error": "Terminal error: {{error}}",
 	"terminal.initFailed": "Terminal failed to initialize on this GPU/driver. Restart the app to retry.",

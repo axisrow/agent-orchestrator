@@ -1662,6 +1662,19 @@ describe("terminal restore", () => {
 		} finally { view.restore(); }
 	});
 
+	it("reports an accepted archive intent instead of exhausting retries", () => {
+		terminalState.value = "exited";
+		const view = renderPane({
+			...worker,
+			activity: { state: "exited", lastActivityAt: "2026-06-10T00:00:00Z" },
+			provisionAttempts: { attempts: 1, limit: 3, lastError: "workspace routing discovery timed out", done: true, archiveRequested: true },
+		});
+		try {
+			expect(screen.getByText("Archive requested; automatic resume paused. Retry Archive or explicitly Resume.")).toBeInTheDocument();
+			expect(screen.queryByText(/Automatic retries exhausted/)).not.toBeInTheDocument();
+		} finally { view.restore(); }
+	});
+
 	it("preserves Restore controls after a cached attachment reports a fatal pane error", async () => {
 		terminalState.value = "error";
 		terminalError.value = "terminal handle missing";

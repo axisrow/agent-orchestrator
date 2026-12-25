@@ -482,6 +482,10 @@ type SessionProvisionAttempts struct {
 	// succeed on a retry; absent while an episode is scheduled or running, so
 	// a daemon that died mid-attempt can be picked up again.
 	Done bool `json:"done,omitempty"`
+	// ArchiveRequested is durable intent to stop automatic launch retries. It
+	// does not certify that the runtime or workspace has been torn down; a
+	// failed archive may be retried explicitly or the session resumed manually.
+	ArchiveRequested bool `json:"archiveRequested,omitempty"`
 }
 
 // EligibleForChatHibernation is the cheap durable-fact filter. The chat service
