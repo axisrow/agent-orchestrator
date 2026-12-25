@@ -107,12 +107,17 @@ func (m *Manager) interruptedRecoveryIDs() []domain.SessionID {
 	default:
 		return nil
 	}
-	entries, err := os.ReadDir(filepath.Join(m.dataDir, "startup-interrupted"))
+	dir := filepath.Join(m.dataDir, "startup-interrupted")
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil
 	}
 	var ids []domain.SessionID
 	for _, entry := range entries {
+		if info, err := entry.Info(); err == nil && m.clock().Sub(info.ModTime()) > interruptedRecoveryWindow {
+			_ = os.Remove(filepath.Join(dir, entry.Name()))
+			continue
+		}
 		id := domain.SessionID(entry.Name())
 		if !entry.IsDir() && m.interruptedRecoveryPath(id) != "" {
 			ids = append(ids, id)
