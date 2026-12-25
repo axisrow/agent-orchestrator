@@ -36,6 +36,7 @@ type fakeStore struct {
 	workspaceRepos map[string][]domain.WorkspaceRepoRecord
 	prs            map[domain.SessionID][]domain.PullRequest
 	checks         map[string][]domain.PullRequestCheck
+	threads        map[string][]domain.PullRequestReviewThread
 	seenAt         map[string]time.Time
 	writeErr       error
 
@@ -108,6 +109,12 @@ func (s *fakeStore) ListChecks(_ context.Context, prURL string) ([]domain.PullRe
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]domain.PullRequestCheck(nil), s.checks[prURL]...), nil
+}
+
+func (s *fakeStore) ListPRReviewThreads(_ context.Context, url string) ([]domain.PullRequestReviewThread, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]domain.PullRequestReviewThread(nil), s.threads[url]...), nil
 }
 
 func (s *fakeStore) TouchPRSeen(_ context.Context, prURL string, at time.Time) error {
@@ -2032,7 +2039,7 @@ func TestPoll_SuccessfulReviewRefreshClearsRetryCacheSlot(t *testing.T) {
 	}
 	obs := newTestObserver(store, provider, nil, time.Unix(350, 0).UTC())
 	obs.Cache.RepoPRListETag[prKey(testRepo, 0)] = "repo"
-	obs.cacheSetBool(obs.Cache.ReviewRefreshFailed, &obs.Cache.reviewFailedOrder, prKey(testRepo, 1), true)
+	obs.cacheMarkReviewRefreshFailed(prKey(testRepo, 1))
 
 	if err := obs.Poll(context.Background()); err != nil {
 		t.Fatal(err)
@@ -3942,7 +3949,7 @@ func TestPoll_CompletenessUpgradePersistsWithUnchangedReviewContent(t *testing.T
 	obs := newTestObserver(store, provider, nil, time.Unix(300, 0).UTC())
 	// Force a review retry without touching any content: the retry cache slot
 	// is what a failed-fetch recovery or a post-upgrade poll would hit.
-	obs.cacheSetBool(obs.Cache.ReviewRefreshFailed, &obs.Cache.reviewFailedOrder, prKey(testRepo, 1), true)
+	obs.cacheMarkReviewRefreshFailed(prKey(testRepo, 1))
 	if err := obs.Poll(context.Background()); err != nil {
 		t.Fatal(err)
 	}
