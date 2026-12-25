@@ -659,6 +659,9 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	previousHandleID := reviewRow.ReviewerHandleID
 	previousAgentSessionID := reviewRow.AgentSessionID
 	previousLaunchID := reviewRow.ReviewerLaunchID
+	// The row was reset to active before the spawn; the rollback must put back
+	// the activity the previous reviewer had, not that reset.
+	previousActivityState := previousReview.ReviewerActivityState
 	deferInitialMessage := modeChanging && previousHandleID != ""
 	handleID := ""
 	previousStopped := false
@@ -682,7 +685,7 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 				} else if !ok {
 					cause = errors.Join(cause, fmt.Errorf("%w: reviewer %q", ErrNotFound, previousReview.ID))
 				}
-			} else if _, rollbackErr := e.upsertReview(rollbackCtx, worker, harness, previousHandleID, previousAgentSessionID, previousLaunchID, "", now); rollbackErr != nil {
+			} else if _, rollbackErr := e.upsertReview(rollbackCtx, worker, harness, previousHandleID, previousAgentSessionID, previousLaunchID, previousActivityState, now); rollbackErr != nil {
 				cause = errors.Join(cause, fmt.Errorf("rollback review row: %w", rollbackErr))
 			}
 		}

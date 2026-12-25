@@ -3746,6 +3746,46 @@ func TestRerunDoesNotInheritLateExitOfPreviousLaunch(t *testing.T) {
 	}
 }
 
+// TestTriggerRollbackRestoresPreviousReviewerActivity pins the other half of
+// the fresh launch's row write: when the spawn fails, the rollback puts the
+// previous reviewer back with the activity it had before the trigger. Restored
+// as active, a reviewer that had exited is listed as a live pane with no pass
+// left to correct it.
+func TestTriggerRollbackRestoresPreviousReviewerActivity(t *testing.T) {
+	ctx := context.Background()
+	st := newSQLiteReviewStore(t)
+	worker := liveWorker()
+	seedReviewWorker(t, st, worker)
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := st.UpsertReview(ctx, domain.Review{
+		ID: "rev-1", SessionID: worker.ID, ProjectID: worker.ProjectID, Harness: domain.ReviewerClaudeCode,
+		ReviewerHandleID: "review-mer-1", ReviewerLaunchID: "launch-old",
+		ReviewerActivityState: domain.ActivityExited, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("upsert exited review: %v", err)
+	}
+	launcher := &fakeLauncher{handle: "review-mer-1", spawnErr: errors.New("reviewer runtime: host unavailable")}
+	eng := newEngineForTest(st, fakeSessions{rec: worker, ok: true}, prAt("sha1"), fakeProjects{}, launcher)
+
+	if _, err := trigger(ctx, eng, worker.ID, "", domain.AgentConfig{}); err == nil {
+		t.Fatal("Trigger succeeded although the spawn failed")
+	}
+	got, err := eng.List(ctx, worker.ID)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if got.ReviewerActivityState != domain.ActivityExited || len(got.ActiveReviewers) != 0 {
+		t.Fatalf("after the failed spawn activity=%q active=%+v, want the exited reviewer left as it was before the trigger", got.ReviewerActivityState, got.ActiveReviewers)
+	}
+	saved, ok, err := st.GetReviewBySessionAndHarness(ctx, worker.ID, domain.ReviewerClaudeCode)
+	if err != nil || !ok {
+		t.Fatalf("get rolled back review: ok=%v err=%v", ok, err)
+	}
+	if saved.ReviewerHandleID != "review-mer-1" || saved.ReviewerLaunchID != "launch-old" {
+		t.Fatalf("rolled back review = %+v, want the previous handle and launch", saved)
+	}
+}
+
 func TestTriggerAfterUserStopStartsNewRunningRun(t *testing.T) {
 	store := &fakeStore{
 		review: &domain.Review{ID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerPi, ReviewerHandleID: "review-mer-1", ReviewerActivityState: domain.ActivityExited},
