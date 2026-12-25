@@ -2746,8 +2746,8 @@ func turnFailureFromRequest(state domain.ActivityState, in SetActivityRequest) *
 	code := sanitizeTurnErrorStatus(in.ErrorStatus)
 	reason := domain.TurnRefusalReason(in.ErrorReason, in.ErrorClass, code)
 	refused := code == 429 || (reason != "" && reason != domain.TurnRefusalUnknown)
-	if in.Event != "stop-failure" ||
-		(state != domain.ActivityIdle && !(state == domain.ActivityWaitingInput && refused)) {
+	records := state == domain.ActivityIdle || (state == domain.ActivityWaitingInput && refused)
+	if in.Event != "stop-failure" || !records {
 		return nil
 	}
 	fact := &domain.TurnFailure{

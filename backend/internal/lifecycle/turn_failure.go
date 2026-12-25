@@ -1,6 +1,7 @@
 package lifecycle
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"strings"
@@ -118,7 +119,7 @@ func sameTurnFailure(a, b *domain.TurnFailure) bool {
 	}
 	x, _ := json.Marshal(a)
 	y, _ := json.Marshal(b)
-	return string(x) == string(y)
+	return bytes.Equal(x, y)
 }
 
 // diagnoseTurnFailure runs the ONE bounded, read-only diagnostic for a
