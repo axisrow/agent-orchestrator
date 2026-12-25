@@ -196,6 +196,35 @@ func TestDeriveStatusQuotaStopOutranksPRUntilNewTurn(t *testing.T) {
 	}
 }
 
+// A refused turn (fork issue #496) is a pause on the user, never an unknown
+// error: while it waits the status is needs_input with the cause on the
+// record, and a recognized refusal that lands on idle still reads idle. An
+// unrecognized 429 keeps the unclassified-failure status of fork issue #498.
+func TestDeriveStatusRefusedTurnIsNoUnknownError(t *testing.T) {
+	failedAt := statusNow.Add(-time.Second)
+	for _, tc := range []struct {
+		reason string
+		want   domain.SessionStatus
+	}{
+		{domain.TurnRefusalRateLimit, domain.StatusIdle},
+		{domain.TurnRefusalUsageLimit, domain.StatusIdle},
+		{domain.TurnRefusalModelUnavailable, domain.StatusIdle},
+		{domain.TurnRefusalUnknown, domain.StatusUnknownError},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			rec := statusRec(domain.ActivityIdle, false)
+			rec.Metadata.TurnFailure = &domain.TurnFailure{At: failedAt, Code: 429, Reason: tc.reason}
+			if got := deriveStatus(rec, nil, nil, statusNow, true); got != tc.want {
+				t.Fatalf("status for the refusal on idle = %q, want %q", got, tc.want)
+			}
+			rec.Activity.State = domain.ActivityWaitingInput
+			if got := deriveStatus(rec, nil, nil, statusNow, true); got != domain.StatusNeedsInput {
+				t.Fatalf("status for the waiting refusal = %q, want needs_input", got)
+			}
+		})
+	}
+}
+
 func TestDeriveSCMStatusRemainsAvailableWhileAgentIsActive(t *testing.T) {
 	tests := []struct {
 		name string

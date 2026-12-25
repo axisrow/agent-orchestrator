@@ -78,3 +78,86 @@ func TestTurnFailureSameTurn(t *testing.T) {
 		t.Fatal("nil facts are never the same turn")
 	}
 }
+
+// The masked samples of fork issue #496, offline: the provider code names the
+// reason, and only an explicit, resolvable reset time survives as an instant.
+func TestParseTurnRefusal(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 25, 5, 0, 0, 0, time.UTC)
+	zero := time.Time{}
+	cases := []struct {
+		name       string
+		details    string
+		class      string
+		wantReason string
+		wantCode   int
+		wantReset  time.Time
+	}{
+		{"request rate limit states no reset",
+			"API Error: Request rejected (429) · [1302][Rate limit reached for requests][req_91af]",
+			"api_error", TurnRefusalRateLimit, 1302, zero},
+		{"usage window states its reset",
+			"API Error: Request rejected (429) · [1308][Usage limit reached for 5 hour. Your limit will reset at 7am (UTC)][req_91af]",
+			"api_error", TurnRefusalUsageLimit, 1308, now.Add(2 * time.Hour)},
+		{"model not on plan offers no reset",
+			"API Error: Request rejected (429) · [1311][Your current subscription plan does not yet include access to model-x][req_91af]",
+			"api_error", TurnRefusalModelUnavailable, 1311, zero},
+		{"unrecognized 429",
+			"API Error: Request rejected (429)", "api_error", "", 0, zero},
+		{"unseen provider code keeps its number",
+			"[1301][Something else][req_91af]", "api_error", "", 1301, zero},
+		{"a screen-wrapped banner parses the same",
+			"[1302][Rate limit reached for\n  requests][req_91af]", "api_error", TurnRefusalRateLimit, 1302, zero},
+		{"class names the limit when no code does",
+			"429 usage limit", "usage_limit", TurnRefusalUsageLimit, 0, zero},
+		{"an unrelated class names nothing",
+			"model not found", "invalid_model", "", 0, zero},
+		{"reset already past rolls to tomorrow",
+			"[1308][Usage limit reached. Your limit will reset at 3am (UTC)]", "api_error", TurnRefusalUsageLimit, 1308, now.Add(22 * time.Hour)},
+		{"unresolvable zone is no reset",
+			"[1308][Usage limit reached. Your limit will reset at 7am (Mars/Olympus)]", "api_error", TurnRefusalUsageLimit, 1308, zero},
+		{"no clock time is no reset",
+			"[1308][Usage limit reached. Your limit will reset at the next billing cycle]", "api_error", TurnRefusalUsageLimit, 1308, zero},
+		{"a bare count is no reset",
+			"[1308][Usage limit reached. Your limit will reset at 5 hours]", "api_error", TurnRefusalUsageLimit, 1308, zero},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := ParseTurnRefusal(tc.details, tc.class, now)
+			if got.Reason != tc.wantReason || got.ProviderCode != tc.wantCode {
+				t.Fatalf("ParseTurnRefusal(%q) = %s/%d, want %s/%d", tc.details, got.Reason, got.ProviderCode, tc.wantReason, tc.wantCode)
+			}
+			var reset time.Time
+			if got.ResetAt != nil {
+				reset = *got.ResetAt
+			}
+			if !reset.Equal(tc.wantReset) {
+				t.Fatalf("ParseTurnRefusal(%q) reset = %v, want %v", tc.details, reset, tc.wantReset)
+			}
+		})
+	}
+}
+
+func TestTurnRefusalReason(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		delivered, class string
+		status           int
+		want             string
+	}{
+		{TurnRefusalUsageLimit, "api_error", 429, TurnRefusalUsageLimit},
+		{TurnRefusalUsageLimit, "", 0, TurnRefusalUsageLimit},
+		{"", "usage_limit", 0, TurnRefusalUsageLimit},
+		{"", "api_error", 429, TurnRefusalUnknown},
+		// A caller's own prose is never repeated back as a reason.
+		{"prose from a caller", "prose too", 429, TurnRefusalUnknown},
+		{"", "", 503, ""},
+		{TurnRefusalRateLimit, "", 503, TurnRefusalRateLimit},
+	}
+	for _, tc := range cases {
+		if got := TurnRefusalReason(tc.delivered, tc.class, tc.status); got != tc.want {
+			t.Fatalf("TurnRefusalReason(%q, %q, %d) = %q, want %q", tc.delivered, tc.class, tc.status, got, tc.want)
+		}
+	}
+}

@@ -1,6 +1,12 @@
 package cli
 
 import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -104,5 +110,71 @@ func TestNormalizeOwnAccount(t *testing.T) {
 	}
 	if got := domain.NormalizeOwnAccount(""); got != "" {
 		t.Fatalf("empty input should stay empty, got %q", got)
+	}
+}
+
+// `ao review pr` on an own PR hands the claim to the spawn: a daemon that
+// reserves the PR reports it there, and one that refuses the PR's holder stops
+// the entrypoint before any session exists.
+func TestReviewPROwnPRClaimedAtSpawn(t *testing.T) {
+	const prURL = "https://github.com/aoagents/agent-orchestrator/pull/142"
+	for _, tc := range []struct {
+		name       string
+		noTakeover bool
+		status     int
+		response   string
+		wantErr    string
+		wantOut    string
+	}{
+		{name: "reserved at spawn", status: http.StatusCreated, response: `{"session":{"id":"demo-9","status":"idle"},"claim":{"url":"` + prURL + `"}}`, wantOut: "claimed " + prURL},
+		{name: "refused before launch", noTakeover: true, status: http.StatusConflict, response: `{"error":"conflict","code":"SPAWN_PR_ROLE_CONFLICT","message":"nothing was spawned","details":{"ownerSessionId":"rev-1"}}`, wantErr: "SPAWN_PR_ROLE_CONFLICT"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := setConfigEnv(t)
+			var requests []string
+			var req spawnRequest
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				appendPrimaryRequest(&requests, r)
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/projects/demo":
+					_, _ = io.WriteString(w, `{"status":"ok","project":{"id":"demo","name":"Demo","path":"/repo/demo","repo":"https://github.com/aoagents/agent-orchestrator","defaultBranch":"main"}}`)
+				case r.Method == http.MethodPost && r.URL.Path == "/api/v1/sessions":
+					_ = json.NewDecoder(r.Body).Decode(&req)
+					w.WriteHeader(tc.status)
+					_, _ = io.WriteString(w, tc.response)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			writeRunFileFor(t, cfg, srv)
+
+			args := []string{"review", "pr", prURL, "--project", "demo"}
+			if tc.noTakeover {
+				args = append(args, "--no-takeover")
+			}
+			out, _, err := executeCLI(t, Deps{
+				ProcessAlive: func(int) bool { return true },
+				CommandOutputInDir: func(context.Context, string, string, ...string) ([]byte, error) {
+					return []byte(`{"url":"` + prURL + `","number":142,"title":"Fix","author":{"login":"octocat"}}`), nil
+				},
+			}, args...)
+			if tc.wantErr == "" && err != nil {
+				t.Fatalf("review pr: %v\noutput: %s", err, out)
+			}
+			if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("review pr err = %v, want %s", err, tc.wantErr)
+			}
+			if req.ReviewOnly || req.ClaimPr != prURL || req.ClaimNoTakeover != tc.noTakeover {
+				t.Fatalf("spawn request = %#v, want an implementation worker claiming %s", req, prURL)
+			}
+			if !strings.Contains(out, tc.wantOut) {
+				t.Fatalf("output = %q, want %q", out, tc.wantOut)
+			}
+			if want := []string{"GET /api/v1/projects/demo", "POST /api/v1/sessions"}; !reflect.DeepEqual(requests, want) {
+				t.Fatalf("requests=%#v want %#v", requests, want)
+			}
+		})
 	}
 }

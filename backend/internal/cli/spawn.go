@@ -66,6 +66,11 @@ type spawnRequest struct {
 	// then waits for the start to settle so failures still reach the caller.
 	Async       bool   `json:"async,omitempty"`
 	DisplayName string `json:"displayName"`
+	// ClaimPr asks the daemon to reserve a PR for the session: its owner is
+	// checked before anything is created, and the claim is made before the
+	// workspace and agent are built.
+	ClaimPr         string `json:"claimPr,omitempty"`
+	ClaimNoTakeover bool   `json:"claimNoTakeover,omitempty"`
 }
 
 type spawnedSession struct {
@@ -77,10 +82,18 @@ type spawnedSession struct {
 	IsTerminated   bool   `json:"isTerminated,omitempty"`
 }
 
+// spawnClaimView mirrors the daemon's SpawnClaimView body.
+type spawnClaimView struct {
+	URL             string   `json:"url"`
+	TakenOverFrom   []string `json:"takenOverFrom,omitempty"`
+	DonorTerminated bool     `json:"donorTerminated,omitempty"`
+}
+
 type spawnResult struct {
-	Session           spawnedSession `json:"session"`
-	PromptBytes       int            `json:"promptBytes,omitempty"`
-	SystemPromptBytes int            `json:"systemPromptBytes,omitempty"`
+	Session           spawnedSession  `json:"session"`
+	Claim             *spawnClaimView `json:"claim,omitempty"`
+	PromptBytes       int             `json:"promptBytes,omitempty"`
+	SystemPromptBytes int             `json:"systemPromptBytes,omitempty"`
 }
 
 func newSpawnCommand(ctx *commandContext) *cobra.Command {
@@ -202,6 +215,8 @@ func newSpawnCommand(ctx *commandContext) *cobra.Command {
 				RequestedOutput: opts.output,
 				DisplayName:     name,
 				Async:           !opts.standalone,
+				ClaimPr:         claimRef,
+				ClaimNoTakeover: opts.noTakeover,
 			}
 			var res spawnResult
 			if err := ctx.postSetupJSON(cmd.Context(), "sessions", req, &res); err != nil {
@@ -217,7 +232,13 @@ func newSpawnCommand(ctx *commandContext) *cobra.Command {
 			res.Session = started
 			claimed := ""
 			var claim claimPRResponse
-			if opts.claimPR != "" {
+			reserved := res.Claim != nil && res.Claim.URL != ""
+			switch {
+			case opts.claimPR != "" && reserved:
+				claimed = res.Claim.URL
+			case opts.claimPR != "":
+				// A daemon without spawn-time admission launches before the
+				// claim, so that one still claims and rolls back here.
 				if err := ctx.postJSON(cmd.Context(), "sessions/"+url.PathEscape(res.Session.ID)+"/pr/claim", claimPRRequest{PR: claimRef, AllowTakeover: !opts.noTakeover}, &claim); err != nil {
 					if killErr := ctx.rollbackSpawnedSession(cmd.Context(), res.Session.ID); killErr != nil {
 						return fmt.Errorf("failed to claim PR %s: %w; rollback of session %s failed: %w", opts.claimPR, err, res.Session.ID, killErr)
@@ -243,6 +264,17 @@ func newSpawnCommand(ctx *commandContext) *cobra.Command {
 			}
 			if _, err := fmt.Fprintf(out, "spawned session %s %q (%s)%s%s\n", res.Session.ID, displayName, res.Session.Status, claimLabel, promptSize); err != nil {
 				return err
+			}
+			if reserved {
+				for _, owner := range res.Claim.TakenOverFrom {
+					ended := ""
+					if res.Claim.DonorTerminated {
+						ended = fmt.Sprintf(" (had ended; `ao session restore %s` reuses its context)", owner)
+					}
+					if _, err := fmt.Fprintf(out, "  taking over from %s%s\n", owner, ended); err != nil {
+						return err
+					}
+				}
 			}
 			if opts.claimPR != "" {
 				return writeClaimPRCheckout(out, claim.BranchChanged)
@@ -274,8 +306,8 @@ func newSpawnCommand(ctx *commandContext) *cobra.Command {
 	f.StringVar(&opts.effort, "effort", "", "Reasoning-effort override for this session only (e.g. low, medium, high; harness-dependent); validated by the daemon against the selected model")
 	f.StringVar(&opts.trackerProvider, "tracker-provider", "github", "Issue tracker provider: github or gitlab")
 	f.StringVar(&opts.name, "name", "", "Display name shown in the sidebar (required, max 100 characters)")
-	f.StringVar(&opts.claimPR, "claim-pr", "", "Claim PR ownership metadata only for the spawned session; does not check out the PR branch")
-	f.BoolVar(&opts.noTakeover, "no-takeover", false, "Refuse if another active session owns the claimed PR (requires --claim-pr)")
+	f.StringVar(&opts.claimPR, "claim-pr", "", "Claim PR ownership metadata only, before the spawned session's workspace and agent start; does not check out the PR branch")
+	f.BoolVar(&opts.noTakeover, "no-takeover", false, "Refuse the spawn if another active session owns the PR (requires --claim-pr)")
 	f.BoolVar(&opts.skipAgentCheck, "skip-agent-check", false, "Skip CLI readiness warnings (the daemon still validates launch readiness)")
 	return cmd
 }

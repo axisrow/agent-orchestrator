@@ -216,6 +216,51 @@ func TestAutoRestartMidFlightReArmRunsSameAttempt(t *testing.T) {
 	}
 }
 
+// The third reserved attempt the daemon interrupted (restart mid-flight or a
+// schedule lost during the last backoff) is re-run as the SAME attempt once;
+// when it fails again the episode closes instead of arming a fourth (#586).
+func TestAutoRestartInterruptedThirdAttemptReRunsOnceThenCloses(t *testing.T) {
+	withZeroLaunchRetryBackoff(t)
+	launcher := &recordingLauncher{}
+	m, st, _ := newChatManager(t, launcher)
+	m.browserCapabilities = browsersvc.NewAuthority()
+	deferred := deferredBackground(m)
+	rec := seededExitedSession(t, st)
+	st.sessions[rec.ID] = func(r domain.SessionRecord) domain.SessionRecord {
+		r.ProvisionAttempts = &domain.SessionProvisionAttempts{
+			Attempts: launchRetryLimit, Limit: launchRetryLimit, LastError: errRoutingTimeout.Error(),
+		}
+		return r
+	}(st.sessions[rec.ID])
+	stub := &resumeStub{st: st, id: rec.ID, fail: func(n int) error {
+		return errRoutingTimeout // transient: the re-run third attempt fails again
+	}}
+	m.launchRetryResume = stub.resumeForLaunchRetry
+
+	if err := m.AutoRestartLaunches(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	drainDeferred(deferred)
+	if stub.started != 1 {
+		t.Fatalf("auto restarts = %d, want the interrupted third attempt re-run once", stub.started)
+	}
+	if stub.attempt != launchRetryLimit {
+		t.Fatalf("re-run attempt = %d, want the same third attempt, not a fourth", stub.attempt)
+	}
+	final := st.sessions[rec.ID]
+	if state := final.ProvisionAttempts; state == nil || !state.Done || state.NextRetryAt != nil {
+		t.Fatalf("attempt state after the third attempt failed = %+v, want closed (done) without a countdown", state)
+	}
+	for range 3 {
+		if err := m.AutoRestartLaunches(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(*deferred) != 0 {
+		t.Fatalf("sweeps after the closed episode scheduled %d attempts, want none", len(*deferred))
+	}
+}
+
 // A configuration failure cannot succeed on a retry: no attempt is scheduled,
 // the failed card shows immediately.
 func TestSpawnAsyncChatConfigLaunchFailureDoesNotRetry(t *testing.T) {

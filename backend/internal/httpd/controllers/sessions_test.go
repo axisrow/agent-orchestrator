@@ -272,6 +272,9 @@ func (f *fakeSessionService) List(_ context.Context, filter sessionsvc.ListFilte
 
 func (f *fakeSessionService) Spawn(_ context.Context, cfg ports.SpawnConfig) (domain.Session, int, int, error) {
 	f.lastSpawn = cfg
+	if cfg.Claim != nil {
+		cfg.Claim.URL, cfg.Claim.TakenOverFrom = cfg.Claim.PR, []domain.SessionID{"ao-1"}
+	}
 	if f.spawnErr != nil {
 		return domain.Session{}, 0, 0, f.spawnErr
 	}
@@ -2346,6 +2349,46 @@ func TestSessionsAPI_SpawnReviewOnlyPassthrough(t *testing.T) {
 	}
 }
 
+// A spawn that claims a PR hands the claim to the service and reports what it
+// reserved. A refusal or an unreadable provider is answered like the claim
+// endpoint.
+func TestSessionsAPI_SpawnClaimPassthrough(t *testing.T) {
+	const body = `{"projectId":"ao","kind":"worker","mode":"tui","harness":"codex","claimPr":"7","claimNoTakeover":true}`
+	svc := newFakeSessionService()
+	srv := newSessionTestServer(t, svc)
+
+	got, status, _ := doRequest(t, srv, "POST", "/api/v1/sessions", body)
+	if status != http.StatusCreated {
+		t.Fatalf("status = %d, want 201; body=%s", status, got)
+	}
+	claim := svc.lastSpawn.Claim
+	if claim == nil || claim.PR != "7" || !claim.NoTakeover || !strings.Contains(string(got), `"claim":{"url":"7","takenOverFrom":["ao-1"]}`) {
+		t.Fatalf("claim = %+v, body = %s", claim, got)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		err    error
+		status int
+		code   string
+	}{
+		{"refused", apierr.Conflict("SPAWN_PR_ROLE_CONFLICT", "held by a review-only session", map[string]any{"ownerSessionId": "ao-1"}), http.StatusConflict, "SPAWN_PR_ROLE_CONFLICT"},
+		{"provider unavailable", sessionsvc.ErrSCMUnavailable, http.StatusServiceUnavailable, "SCM_UNAVAILABLE"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := newFakeSessionService()
+			svc.spawnErr = tc.err
+			srv := newSessionTestServer(t, svc)
+
+			got, status, _ := doRequest(t, srv, "POST", "/api/v1/sessions", body)
+			assertErrorCode(t, got, status, tc.status, tc.code)
+			if tc.name == "refused" && !strings.Contains(string(got), `"ownerSessionId":"ao-1"`) {
+				t.Fatalf("refusal lost the owner: %s", got)
+			}
+		})
+	}
+}
+
 func TestSessionsAPI_SpawnRejectsInvalidReviewOnly(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -2356,6 +2399,7 @@ func TestSessionsAPI_SpawnRejectsInvalidReviewOnly(t *testing.T) {
 		{name: "orchestrator", body: `{"projectId":"ao","kind":"orchestrator","reviewOnly":true}`, code: "REVIEW_ONLY_KIND_INVALID"},
 		{name: "standalone", body: `{"kind":"worker","harness":"codex","reviewOnly":true}`, code: "REVIEW_ONLY_PROJECT_REQUIRED"},
 		{name: "artifact output", body: `{"projectId":"ao","kind":"worker","reviewOnly":true,"requestedOutput":"artifact"}`, code: "REVIEW_ONLY_OUTPUT_INVALID"},
+		{name: "claim", body: `{"projectId":"ao","kind":"worker","reviewOnly":true,"claimPr":"7"}`, code: "CLAIM_REVIEW_ONLY_UNSUPPORTED"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			svc := newFakeSessionService()

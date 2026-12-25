@@ -73,6 +73,7 @@ type fakeStore struct {
 	activeSwitchGetErr  error
 	activeSwitchListErr error
 	pr                  map[domain.SessionID]domain.PRFacts
+	prOwners            map[string]domain.SessionID
 	prFacts             map[domain.SessionID][]domain.PRFacts
 	prs                 map[domain.SessionID][]domain.PullRequest
 	reportedPRURLs      map[domain.SessionID][]string
@@ -104,6 +105,7 @@ func newFakeStore() *fakeStore {
 		sessions:           map[domain.SessionID]domain.SessionRecord{},
 		activeSwitches:     map[domain.SessionID]domain.AgentSwitch{},
 		pr:                 map[domain.SessionID]domain.PRFacts{},
+		prOwners:           map[string]domain.SessionID{},
 		prFacts:            map[domain.SessionID][]domain.PRFacts{},
 		prs:                map[domain.SessionID][]domain.PullRequest{},
 		reportedPRURLs:     map[domain.SessionID][]string{},
@@ -571,6 +573,11 @@ func (f *fakeStore) ListPRsBySession(_ context.Context, id domain.SessionID) ([]
 		return nil, nil
 	}
 	return []domain.PullRequest{{URL: pr.URL, SessionID: id, Number: pr.Number, Draft: pr.Draft, Merged: pr.Merged, Closed: pr.Closed, CI: pr.CI, Review: pr.Review, Mergeability: pr.Mergeability, UpdatedAt: pr.UpdatedAt, TargetBranch: pr.TargetBranch}}, nil
+}
+
+func (f *fakeStore) PROwner(_ context.Context, prURL string) (domain.SessionID, bool, error) {
+	owner, ok := f.prOwners[prURL]
+	return owner, ok, nil
 }
 
 func (f *fakeStore) ListReportedPRURLs(_ context.Context, id domain.SessionID) ([]string, error) {
@@ -2851,13 +2858,18 @@ func (f *fakeCommander) Spawn(ctx context.Context, cfg ports.SpawnConfig) (domai
 	f.spawnCalls++
 	f.spawnedCfg = cfg
 	f.killsAtSpawn = len(f.retired)
+	rec := domain.SessionRecord{ID: "mer-9", ProjectID: cfg.ProjectID, Kind: cfg.Kind, Harness: cfg.Harness}
 	if f.spawnFunc != nil {
-		return f.spawnFunc(cfg), len(cfg.Prompt), 0, nil
+		rec = f.spawnFunc(cfg)
+	} else if f.spawnRecord.ID != "" {
+		rec = f.spawnRecord
 	}
-	if f.spawnRecord.ID != "" {
-		return f.spawnRecord, len(cfg.Prompt), 0, nil
+	if cfg.Admit != nil {
+		if err := cfg.Admit(ctx, rec); err != nil {
+			return domain.SessionRecord{}, 0, 0, err
+		}
 	}
-	return domain.SessionRecord{ID: "mer-9", ProjectID: cfg.ProjectID, Kind: cfg.Kind, Harness: cfg.Harness}, len(cfg.Prompt), 0, nil
+	return rec, len(cfg.Prompt), 0, nil
 }
 func (*fakeCommander) PrepareTaskWorkspace(context.Context, domain.ProjectRecord) (domain.TaskPreparationToken, error) {
 	return "", nil

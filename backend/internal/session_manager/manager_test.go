@@ -13099,6 +13099,35 @@ func TestSpawn_ArtifactDirWriteFailureRollsBackSeedRowAndDir(t *testing.T) {
 	}
 }
 
+// Admission runs once the session id exists and before anything else is built,
+// so a refusal removes the seed row and leaves no workspace or runtime.
+func TestSpawn_RefusedAdmissionRemovesSeedRowAndBuildsNothing(t *testing.T) {
+	m, st, rt, ws := newManager()
+	m.dataDir = t.TempDir()
+	admitErr := errors.New("pr held by another session")
+	var seen []domain.SessionRecord
+	_, _, _, err := m.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode, Admit: func(_ context.Context, rec domain.SessionRecord) error {
+		row, ok := st.sessions[rec.ID]
+		if !ok || row.Metadata.WorkspacePath != "" {
+			t.Fatalf("admission saw %+v (stored=%v), want the bare seed row", rec, ok)
+		}
+		seen = append(seen, rec)
+		return admitErr
+	}})
+	if !errors.Is(err, admitErr) || len(seen) != 1 {
+		t.Fatalf("spawn = %v, admissions=%d, want the admission error once", err, len(seen))
+	}
+	if _, ok := st.sessions[seen[0].ID]; ok {
+		t.Fatalf("seed row %s survived a refused admission", seen[0].ID)
+	}
+	if ws.createCount != 0 || rt.created != 0 {
+		t.Fatalf("refused spawn built workspaces=%d runtimes=%d", ws.createCount, rt.created)
+	}
+	if _, statErr := os.Stat(filepath.Join(m.dataDir, "artifacts", string(seen[0].ID))); !os.IsNotExist(statErr) {
+		t.Fatalf("artifact dir left behind: stat err = %v", statErr)
+	}
+}
+
 func TestSpawn_WorkspaceCreateFailureRemovesReservedArtifactDir(t *testing.T) {
 	m, st, _, ws := newManager()
 	dataDir := t.TempDir()

@@ -31,6 +31,19 @@ const (
 	TurnDiagUnverified = "unverified"
 )
 
+// Refusal reasons: what a provider's refusal of a turn (HTTP 429) meant, read
+// only from the provider's own bracketed code or its error-class token.
+const (
+	// TurnRefusalRateLimit: requests arrived too fast (provider code 1302).
+	TurnRefusalRateLimit = "rate_limit"
+	// TurnRefusalUsageLimit: a subscription window is used up (1308).
+	TurnRefusalUsageLimit = "usage_limit"
+	// TurnRefusalModelUnavailable: the plan does not include the model (1311).
+	TurnRefusalModelUnavailable = "model_unavailable"
+	// TurnRefusalUnknown: a 429 whose cause nothing recognized.
+	TurnRefusalUnknown = "unknown"
+)
+
 // TurnFailure is the sanitized record of a terminal turn that ended on an
 // error no known-class classifier recognized. It carries the fact of the
 // failure (At, Source) separately from its cause classification: Class holds
@@ -48,6 +61,127 @@ type TurnFailure struct {
 	Code int `json:"code,omitempty"`
 	// Status is the diagnostic outcome: identified, unknown, or unverified.
 	Status string `json:"status"`
+	// Reason names what a refused (429) turn meant: rate_limit, usage_limit,
+	// model_unavailable, or unknown. Empty on a failure that was no refusal.
+	Reason string `json:"reason,omitempty"`
+	// ProviderCode is the provider's own error code (e.g. 1308), 0 when none.
+	ProviderCode int `json:"providerCode,omitempty"`
+	// ResetAt is the reset time the provider stated explicitly and that parsed
+	// to a plausible instant. Nil when it stated none or an unusable one.
+	ResetAt *time.Time `json:"resetAt,omitempty"`
+}
+
+// TurnRefusal is the structured cause of a refused turn: the provider's own
+// code, what it means, and the reset time it stated.
+type TurnRefusal struct {
+	Reason       string
+	ProviderCode int
+	ResetAt      *time.Time
+}
+
+// turnRefusalRe reads the provider's bracketed error "[1308][message]": the
+// code and its message. The trailing request-id bracket is never captured.
+var turnRefusalRe = regexp.MustCompile(`\[(\d{4})\]\[([^\[\]]*)\]`)
+
+// turnResetRe reads a reset time the provider stated: "reset at 7am" or
+// "reset at 3pm (America/Los_Angeles)".
+var turnResetRe = regexp.MustCompile(`(?i)\bresets? at\s+(\d{1,2}:\d{2}\s*(?:am|pm)?|\d{1,2}\s*(?:am|pm))(?:\s*\(\s*([A-Za-z0-9_+\-/ ]{1,40}?)\s*\))?`)
+
+// turnResetMaxAhead bounds a stated reset time: a clock time names its next
+// occurrence, and no limit window lasts a week.
+const turnResetMaxAhead = 7 * 24 * time.Hour
+
+// ParseTurnRefusal reads the structured cause of a refusal out of a failure's
+// own error details — the text Claude Code prints, "429 · [1308][Usage limit
+// reached for 5 hour. Your limit will reset at 7am][request id]". Only the
+// provider code and a reset time that parsed to a plausible instant survive;
+// the message and the request id never do. A code outside the known three
+// keeps its number and names no reason. A class token naming a limit stands in
+// when the details carry no code.
+func ParseTurnRefusal(details, class string, now time.Time) TurnRefusal {
+	var refusal TurnRefusal
+	details = strings.Join(strings.Fields(details), " ")
+	if m := turnRefusalRe.FindStringSubmatch(details); m != nil {
+		refusal.ProviderCode, _ = strconv.Atoi(m[1])
+		switch refusal.ProviderCode {
+		case 1302:
+			refusal.Reason = TurnRefusalRateLimit
+		case 1308:
+			refusal.Reason, refusal.ResetAt = TurnRefusalUsageLimit, parseTurnReset(m[2], now)
+		case 1311:
+			refusal.Reason = TurnRefusalModelUnavailable
+		}
+	}
+	if refusal.Reason == "" {
+		switch SanitizeTurnFailureClass(class) {
+		case TurnRefusalRateLimit:
+			refusal.Reason = TurnRefusalRateLimit
+		case TurnRefusalUsageLimit:
+			refusal.Reason, refusal.ResetAt = TurnRefusalUsageLimit, parseTurnReset(details, now)
+		}
+	}
+	return refusal
+}
+
+// TurnRefusalReason validates a delivered refusal reason against the known
+// set, falls back to a class token that names a limit, and names an
+// unrecognized 429 for what it is.
+func TurnRefusalReason(delivered, class string, status int) string {
+	switch delivered {
+	case TurnRefusalRateLimit, TurnRefusalUsageLimit, TurnRefusalModelUnavailable:
+		return delivered
+	}
+	switch class = SanitizeTurnFailureClass(class); class {
+	case TurnRefusalRateLimit, TurnRefusalUsageLimit:
+		return class
+	}
+	if status == 429 {
+		return TurnRefusalUnknown
+	}
+	return ""
+}
+
+// TurnResetValid reports whether a stated reset time is usable: strictly after
+// the failure, and inside the longest limit window.
+func TurnResetValid(reset, now time.Time) bool {
+	return reset.After(now) && reset.Sub(now) <= turnResetMaxAhead
+}
+
+// parseTurnReset resolves the clock time the provider stated to an instant.
+// Its zone is the one it named — which must resolve, or be this machine's own
+// — and the result must be a plausible future; anything else is no reset time
+// rather than a guessed one.
+func parseTurnReset(message string, now time.Time) *time.Time {
+	m := turnResetRe.FindStringSubmatch(message)
+	if m == nil {
+		return nil
+	}
+	localName, _ := now.In(time.Local).Zone()
+	loc := time.Local
+	if zone := m[2]; zone != "" && !strings.EqualFold(zone, localName) {
+		loaded, err := time.LoadLocation(zone)
+		if err != nil {
+			return nil
+		}
+		loc = loaded
+	}
+	clock := strings.ToLower(strings.ReplaceAll(m[1], " ", ""))
+	local := now.In(loc)
+	for _, layout := range []string{"3:04pm", "3pm", "15:04"} {
+		t, err := time.Parse(layout, clock)
+		if err != nil {
+			continue
+		}
+		reset := time.Date(local.Year(), local.Month(), local.Day(), t.Hour(), t.Minute(), 0, 0, loc)
+		if !reset.After(now) {
+			reset = reset.AddDate(0, 0, 1)
+		}
+		if !TurnResetValid(reset, now) {
+			return nil
+		}
+		return &reset
+	}
+	return nil
 }
 
 // SameTurn reports whether a recorded failure and an incoming delivery

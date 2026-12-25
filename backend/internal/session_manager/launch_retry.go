@@ -157,9 +157,12 @@ func (m *Manager) considerLaunchRetry(rec domain.SessionRecord) {
 		}
 		return
 	}
-	if state.Done || state.Attempts >= launchRetryLimit ||
-		(state.Limit > 0 && state.Attempts >= state.Limit) {
+	if state.Done || state.Attempts > launchRetryLimit ||
+		(state.Limit > 0 && state.Attempts > state.Limit) {
 		// The episode closed: the session keeps its final error and Resume.
+		// An un-done episode at the limit still owns its last reserved
+		// attempt — the re-arms below re-run the SAME attempt, and the claim
+		// keeps the counter at the limit, so nothing here starts a fourth.
 		return
 	}
 	if state.NextRetryAt != nil && state.NextRetryAt.After(m.clock()) {

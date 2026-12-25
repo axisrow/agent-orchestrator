@@ -427,6 +427,10 @@ func (c *SessionsController) spawn(w http.ResponseWriter, r *http.Request) {
 			envelope.WriteAPIError(w, r, http.StatusBadRequest, "validation", "REVIEW_ONLY_OUTPUT_INVALID", "reviewOnly sessions do not support requestedOutput \"artifact\"", nil)
 			return
 		}
+		if in.ClaimPr != "" {
+			envelope.WriteAPIError(w, r, http.StatusBadRequest, "validation", "CLAIM_REVIEW_ONLY_UNSUPPORTED", "A review-only session reviews a PR and never owns it", nil)
+			return
+		}
 	}
 	if len(in.Prompt) > maxPromptLen {
 		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "PROMPT_TOO_LONG", "Prompt must be 16 KiB or fewer", nil)
@@ -458,12 +462,24 @@ func (c *SessionsController) spawn(w http.ResponseWriter, r *http.Request) {
 	}
 	// A standalone worker has no project to start in the background.
 	async := in.Async && in.ProjectID != ""
-	sess, promptBytes, systemPromptBytes, err := c.Svc.Spawn(r.Context(), ports.SpawnConfig{ProjectID: in.ProjectID, IssueID: in.IssueID, ParentSessionID: in.ParentSessionID, TrackerProvider: in.TrackerProvider, Kind: in.Kind, Harness: in.Harness, Branch: in.Branch, RequestedMode: in.Mode, Prompt: in.Prompt, RequestedOutput: in.RequestedOutput, ReviewOnly: in.ReviewOnly, DisplayName: displayName, Attachments: attachments, AgentConfig: ports.AgentConfig{Model: in.Model, Effort: in.Effort, Permissions: in.ApprovalMode}, EffortOverride: strings.TrimSpace(in.Effort) != "", ClientRequestID: in.ClientRequestID, ClientRequestHash: requestHash, Async: async})
+	var claim *ports.SpawnClaim
+	if in.ClaimPr != "" {
+		claim = &ports.SpawnClaim{PR: in.ClaimPr, NoTakeover: in.ClaimNoTakeover}
+	}
+	sess, promptBytes, systemPromptBytes, err := c.Svc.Spawn(r.Context(), ports.SpawnConfig{ProjectID: in.ProjectID, IssueID: in.IssueID, ParentSessionID: in.ParentSessionID, TrackerProvider: in.TrackerProvider, Kind: in.Kind, Harness: in.Harness, Branch: in.Branch, RequestedMode: in.Mode, Prompt: in.Prompt, RequestedOutput: in.RequestedOutput, ReviewOnly: in.ReviewOnly, DisplayName: displayName, Attachments: attachments, AgentConfig: ports.AgentConfig{Model: in.Model, Effort: in.Effort, Permissions: in.ApprovalMode}, EffortOverride: strings.TrimSpace(in.Effort) != "", ClientRequestID: in.ClientRequestID, ClientRequestHash: requestHash, Async: async, Claim: claim})
 	if err != nil {
+		if claim != nil {
+			c.writeSessionPRError(w, r, err)
+			return
+		}
 		envelope.WriteError(w, r, err)
 		return
 	}
-	envelope.WriteJSON(w, http.StatusCreated, SpawnSessionResponse{Session: sessionView(r, sess), PromptBytes: promptBytes, SystemPromptBytes: systemPromptBytes})
+	resp := SpawnSessionResponse{Session: sessionView(r, sess), PromptBytes: promptBytes, SystemPromptBytes: systemPromptBytes}
+	if claim != nil && claim.URL != "" {
+		resp.Claim = &SpawnClaimView{URL: claim.URL, TakenOverFrom: claim.TakenOverFrom, DonorTerminated: claim.DonorTerminated}
+	}
+	envelope.WriteJSON(w, http.StatusCreated, resp)
 }
 
 // attachmentError carries a client-facing API error code + message for a
@@ -2734,29 +2750,48 @@ func capActivityMeta(v string) string {
 }
 
 // turnFailureFromRequest folds a StopFailure delivery into the sanitized
-// unclassified-failure fact (fork issue #498). Only an idle stop-failure —
-// a failure no classifier recognized — records the fact; the known
-// rate/usage-limit classes keep their waiting_input semantics untouched.
-// The two wire fields are safe by construction: a validated class token and a
-// status code in the provider range. A cause-less delivery still records the
-// fact (source hook, no class, no code) — the event alone proves the failure,
-// and the daemon reads the turn journal itself.
+// failure fact (fork issue #498). An idle stop-failure — a failure no
+// classifier recognized — records the fact, and so does a refused turn waiting
+// for the user: its structured cause rides along (fork issue #496). The wire
+// fields are safe by construction: a validated class token, a status code in
+// the provider range, a reason from the known set, and a reset time still
+// ahead. A cause-less idle delivery still records the fact (source hook, no
+// class, no code) — the event alone proves the failure, and the daemon reads
+// the turn journal itself.
 func turnFailureFromRequest(state domain.ActivityState, in SetActivityRequest) *domain.TurnFailure {
-	if in.Event != "stop-failure" || state != domain.ActivityIdle {
+	code := sanitizeTurnErrorStatus(in.ErrorStatus)
+	reason := domain.TurnRefusalReason(in.ErrorReason, in.ErrorClass, code)
+	refused := code == 429 || (reason != "" && reason != domain.TurnRefusalUnknown)
+	records := state == domain.ActivityIdle || (state == domain.ActivityWaitingInput && refused)
+	if in.Event != "stop-failure" || !records {
 		return nil
 	}
-	return &domain.TurnFailure{
-		At:     in.ObservedAt,
-		Source: domain.TurnFailureSourceHook,
-		Class:  domain.SanitizeTurnFailureClass(in.ErrorClass),
-		Code:   sanitizeTurnErrorStatus(in.ErrorStatus),
+	fact := &domain.TurnFailure{
+		At:           in.ObservedAt,
+		Source:       domain.TurnFailureSourceHook,
+		Class:        domain.SanitizeTurnFailureClass(in.ErrorClass),
+		Code:         code,
+		Reason:       reason,
+		ProviderCode: sanitizeTurnProviderCode(in.ErrorProviderCode),
 	}
+	if in.ErrorResetAt != nil && domain.TurnResetValid(*in.ErrorResetAt, in.ObservedAt) {
+		fact.ResetAt = in.ErrorResetAt
+	}
+	return fact
 }
 
 // sanitizeTurnErrorStatus keeps only a provider status code; anything else is
 // dropped rather than guessed.
 func sanitizeTurnErrorStatus(code int) int {
 	if code >= 400 && code < 600 {
+		return code
+	}
+	return 0
+}
+
+// sanitizeTurnProviderCode keeps only a four-digit provider code.
+func sanitizeTurnProviderCode(code int) int {
+	if code >= 1000 && code <= 9999 {
 		return code
 	}
 	return 0
@@ -3115,6 +3150,7 @@ func sessionView(r *http.Request, s domain.Session) SessionView {
 		LastEventAt:   s.LastEventAt(),
 		PRs:           sessionPRFacts(s.PRs),
 		ArtifactFiles: sessionArtifactFiles(r, s),
+		TurnFailure:   s.Metadata.TurnFailure,
 	}
 	if s.ActiveAgentSwitch != nil {
 		active := agentSwitchView(*s.ActiveAgentSwitch)

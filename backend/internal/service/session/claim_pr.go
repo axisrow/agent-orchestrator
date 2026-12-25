@@ -97,6 +97,13 @@ func (s *Service) ClaimPR(ctx context.Context, id domain.SessionID, ref string, 
 	if err := project.Config.ValidateCanonicalRepository(project.RepoOriginURL); err != nil {
 		return ClaimPRResult{}, apierr.Invalid("INVALID_PROJECT_CONFIG", err.Error(), nil)
 	}
+	return s.claimPR(ctx, id, rec, project, ref, opts)
+}
+
+// claimPR claims for a session whose row, role and project are already checked.
+// A spawn calls it before the session has a workspace: the claim is what
+// reserves the PR while nothing else is built yet.
+func (s *Service) claimPR(ctx context.Context, id domain.SessionID, rec domain.SessionRecord, project domain.ProjectRecord, ref string, opts ClaimPROptions) (ClaimPRResult, error) {
 	claimOrigin := firstNonEmpty(project.Config.CanonicalRepoURL, project.RepoOriginURL)
 	prURL, number, err := normalizePRRef(ref, claimOrigin)
 	if err != nil {

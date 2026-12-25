@@ -407,6 +407,34 @@ func TestClaimPR_CreatesMovesAndGuardsActiveOwner(t *testing.T) {
 	}
 }
 
+// PROwner reads what the claim guard reads, and a reservation does not outlive
+// the seed row that made it.
+func TestPROwnerReadsWhatTheClaimGuardReads(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	seedProject(t, s, "mer")
+	seed, err := s.CreateSession(ctx, domain.SessionRecord{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prURL := "https://github.com/acme/repo/pull/42"
+	if _, err := s.ClaimPR(ctx, domain.PullRequest{URL: prURL, SessionID: seed.ID, Number: 42}, nil, nil, nil, nil, ports.ReviewWritePreserve, true); err != nil {
+		t.Fatal(err)
+	}
+	if got, found, err := s.PROwner(ctx, prURL); err != nil || !found || got != seed.ID {
+		t.Fatalf("PROwner = %q, %v, %v; want %q", got, found, err, seed.ID)
+	}
+	if _, found, err := s.PROwner(ctx, "https://github.com/acme/repo/pull/43"); err != nil || found {
+		t.Fatalf("unknown PR: found=%v err=%v", found, err)
+	}
+	if deleted, err := s.DeleteSession(ctx, seed.ID); err != nil || !deleted {
+		t.Fatalf("delete seed row = %v, %v", deleted, err)
+	}
+	if _, found, err := s.PROwner(ctx, prURL); err != nil || found {
+		t.Fatalf("reservation outlived its seed row: found=%v err=%v", found, err)
+	}
+}
+
 func TestClaimPRSnapshotsDisabledSessionAutoInjectCI(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()

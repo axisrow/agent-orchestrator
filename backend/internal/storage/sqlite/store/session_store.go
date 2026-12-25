@@ -1090,6 +1090,7 @@ func rowToRecord(row gen.GetSessionRow) domain.SessionRecord {
 			NativeCheckpointEvidence:         row.NativeCheckpointEvidence,
 			ConversationCheckpointUnsettled:  row.ConversationCheckpointUnsettled,
 			NativeTranscriptPath:             row.NativeTranscriptPath,
+			TurnFailure:                      turnFailureFromFacts(row.Harness, row.ClaudeActivityFacts, row.CodexActivityFacts),
 			ClaudeActivityFacts:              row.ClaudeActivityFacts,
 			CodexActivityFacts:               row.CodexActivityFacts,
 			PreviewURL:                       row.PreviewURL,
@@ -1171,6 +1172,24 @@ func decodeProvisionAttempts(raw sql.NullString) *domain.SessionProvisionAttempt
 
 func getSessionRowToRecord(row gen.GetSessionRow) domain.SessionRecord {
 	return rowToRecord(row)
+}
+
+// turnFailureFromFacts reads the durable failure record out of the harness's
+// hook-fact blob, where lifecycle mirrors it (fork issue #496).
+func turnFailureFromFacts(harness domain.AgentHarness, claudeFacts, codexFacts string) *domain.TurnFailure {
+	blob := claudeFacts
+	switch harness {
+	case domain.HarnessCodex:
+		blob = codexFacts
+	case domain.HarnessClaudeCode:
+	default:
+		return nil
+	}
+	var facts struct {
+		TurnFailure *domain.TurnFailure `json:"turnFailure"`
+	}
+	_ = json.Unmarshal([]byte(blob), &facts)
+	return facts.TurnFailure
 }
 
 func listSessionsByProjectRowToRecord(row gen.ListSessionsByProjectRow) domain.SessionRecord {
