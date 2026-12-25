@@ -1,12 +1,19 @@
 package runtimeselect
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"log/slog"
+	"net"
+	"os/exec"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/runtime/conpty"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
@@ -141,6 +148,72 @@ func (f *restartableFakeBackend) Restart(_ context.Context, handle ports.Runtime
 }
 
 type fakeStream struct{}
+
+// exitedPTYHostSpawner models a pty-host that has already exited: its pid is
+// reaped and nothing listens on its address.
+func exitedPTYHostSpawner(t *testing.T) func(context.Context, string, string, []string, map[string]string, conpty.HostOptions) (string, int, error) {
+	t.Helper()
+	exited := exec.Command("sleep", "0")
+	if err := exited.Run(); err != nil {
+		t.Fatalf("reap a pid for the exited host: %v", err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve an address for the exited host: %v", err)
+	}
+	addr := listener.Addr().String()
+	if err := listener.Close(); err != nil {
+		t.Fatalf("close the reserved address: %v", err)
+	}
+	return func(context.Context, string, string, []string, map[string]string, conpty.HostOptions) (string, int, error) {
+		return addr, exited.ProcessState.Pid(), nil
+	}
+}
+
+// TestHybridBareHandleNeverRetiresNativeHost is the offline reproduction of the
+// reviewer-handle collision in fork #616. A native pty-host session outlives
+// the reviewer that exited in it, the bare handle only reaches tmux, and the
+// next create on the same id collides and falls back to tmux. Only the stored,
+// prefixed handle retires the exited host.
+func TestHybridBareHandleNeverRetiresNativeHost(t *testing.T) {
+	direct := conpty.New(conpty.Options{Spawner: exitedPTYHostSpawner(t), RunFilePath: filepath.Join(t.TempDir(), "running.json")})
+	legacy := &restartableFakeBackend{}
+	var logs bytes.Buffer
+	runtime := newHybridRuntime(legacy, direct, slog.New(slog.NewTextHandler(&logs, nil)), "macOS")
+	cfg := ports.RuntimeConfig{SessionID: "review-mer-1", WorkspacePath: t.TempDir(), Argv: []string{"sh"}}
+	ctx := context.Background()
+
+	first, err := runtime.Create(ctx, cfg)
+	if err != nil {
+		t.Fatalf("create the reviewer's native host: %v", err)
+	}
+	if err := runtime.Destroy(ctx, ports.RuntimeHandle{ID: "review-mer-1"}); err != nil {
+		t.Fatalf("destroy through the bare handle: %v", err)
+	}
+	second, err := runtime.Create(ctx, cfg)
+	if err != nil {
+		t.Fatalf("create after the bare destroy: %v", err)
+	}
+	if second.ID != "review-mer-1" {
+		t.Fatalf("handle after the bare destroy = %q, want the tmux fallback the collision causes", second.ID)
+	}
+	for _, want := range []string{"macOS direct PTY host unavailable; falling back to tmux", `already exists; destroy before re-creating`} {
+		if !strings.Contains(logs.String(), want) {
+			t.Fatalf("fallback log lacks %q: %s", want, logs.String())
+		}
+	}
+
+	if err := runtime.Destroy(ctx, first); err != nil {
+		t.Fatalf("retire the exited host through its stored handle: %v", err)
+	}
+	third, err := runtime.Create(ctx, cfg)
+	if err != nil {
+		t.Fatalf("create after retiring the exited host: %v", err)
+	}
+	if third.ID != directHandlePrefix+"review-mer-1" {
+		t.Fatalf("handle after retiring the exited host = %q, want the native host again", third.ID)
+	}
+}
 
 func (fakeStream) Read([]byte) (int, error)    { return 0, io.EOF }
 func (fakeStream) Write(p []byte) (int, error) { return len(p), nil }

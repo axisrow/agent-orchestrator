@@ -450,6 +450,8 @@ func (f fakeAgentAuthResolver) AuthStatus(context.Context, domain.ReviewerHarnes
 type fakeRuntime struct {
 	createCfg         ports.RuntimeConfig
 	createErr         error
+	directHost        map[string]bool
+	destroyedHandles  []string
 	sentMsg           string
 	sentMsgs          []string
 	sentInput         string
@@ -474,6 +476,15 @@ func (f *fakeRuntime) Create(_ context.Context, cfg ports.RuntimeConfig) (ports.
 	if f.createErr != nil {
 		return ports.RuntimeHandle{}, f.createErr
 	}
+	if f.directHost != nil {
+		// Route like the hybrid runtime: a native PTY host refuses a second
+		// session on the same id and the caller then lands on tmux.
+		if f.directHost[string(cfg.SessionID)] {
+			return ports.RuntimeHandle{ID: string(cfg.SessionID)}, nil
+		}
+		f.directHost[string(cfg.SessionID)] = true
+		return ports.RuntimeHandle{ID: runtimeHandlePrefix + string(cfg.SessionID)}, nil
+	}
 	return ports.RuntimeHandle{ID: string(cfg.SessionID)}, nil
 }
 
@@ -489,6 +500,10 @@ func TestLauncherRedactsProjectEnvFromRuntimeError(t *testing.T) {
 }
 func (f *fakeRuntime) Destroy(_ context.Context, handle ports.RuntimeHandle) error {
 	f.destroyed = handle.ID
+	f.destroyedHandles = append(f.destroyedHandles, handle.ID)
+	if raw, ok := strings.CutPrefix(handle.ID, runtimeHandlePrefix); ok && f.directHost != nil {
+		delete(f.directHost, raw)
+	}
 	if !f.created {
 		f.destroyBefore = true
 	}
@@ -632,6 +647,24 @@ func TestLauncherSpawnReplacesStalePane(t *testing.T) {
 	}
 	if !rt.destroyBefore {
 		t.Fatal("stale pane must be destroyed before the fresh pane is created")
+	}
+}
+
+// TestLauncherSpawnRetiresExitedNativeHostPane pins fork #616 at the launcher
+// boundary: a native PTY host session outlives the reviewer that exited in it
+// and only its prefixed handle reaches it. Replacing the pane through the bare
+// handle alone left that session in place, so the next create collided and the
+// rerun fell back to tmux.
+func TestLauncherSpawnRetiresExitedNativeHostPane(t *testing.T) {
+	rt := &fakeRuntime{directHost: map[string]bool{"review-mer-1": true}}
+	l := newTestLauncher(t, &fakeReviewer{}, rt)
+
+	launch, err := l.Spawn(context.Background(), launchSpec())
+	if err != nil {
+		t.Fatalf("Spawn: %v", err)
+	}
+	if launch.HandleID != "ptyhost-v1:review-mer-1" {
+		t.Fatalf("handle = %q, want a fresh native host pane after the exited one was retired", launch.HandleID)
 	}
 }
 

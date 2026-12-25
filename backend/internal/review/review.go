@@ -738,8 +738,10 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		// row must not keep advertising the old handle: a cancelled pass leaves
 		// a stale handle that would make the reviews snapshot present the pass
 		// as a live pane during the whole spawn. Rollback restores
-		// previousHandleID on failure.
-		reviewRow, err = e.upsertReview(ctx, worker, harness, "", launchAgentSessionID, launchID, "", now)
+		// previousHandleID on failure. Until here the row still carried the
+		// previous launch id, so that launch's late hooks passed the fence:
+		// the new launch starts on its own activity, not on their report.
+		reviewRow, err = e.upsertReview(ctx, worker, harness, "", launchAgentSessionID, launchID, domain.ActivityActive, now)
 		if err != nil {
 			return TriggerResult{}, rollbackReplacement(err)
 		}
@@ -1975,11 +1977,6 @@ func reviewerRowActive(review domain.Review, runs []domain.ReviewRun) bool {
 
 const reviewerExitedBeforeSubmission = "reviewer process exited before submitting a result"
 
-// reviewerStoppedByUser is the failed-run reason when the reviewer's own
-// supervisor reported the process exit mid-pass, which is how a user-stopped
-// reviewer pane reaches AO.
-const reviewerStoppedByUser = "stopped by user"
-
 // reconcileExitedReviewer converts a definitively dead reviewer into durable
 // failed-run facts. Probe errors are intentionally ignored: an unknown runtime
 // state is not proof that the reviewer exited.
@@ -1987,10 +1984,12 @@ func (e *Engine) reconcileExitedReviewer(ctx stdctx.Context, review *domain.Revi
 	if review.ID == "" || review.ReviewerHandleID == "" {
 		return false, nil
 	}
-	// The reviewer's supervisor reports the process exit as a launch-fenced
-	// activity signal, so an exited row still holding a running pass is a pane
-	// the user stopped mid-review: the pass cannot finish and needs no probe.
-	// Without this, a user-stopped reviewer left its pass running forever.
+	// The reviewer's supervisor reports every process exit as a launch-fenced
+	// activity signal, so an exited row still holding a running pass cannot
+	// finish and needs no probe. Without this, a reviewer that exited left its
+	// pass running forever. The report names no actor: a pane the user stopped,
+	// a crashed harness and a failed start all arrive as this one signal, so
+	// the pass fails as an exit and never as a user stop.
 	hookExited := review.ReviewerActivityState == domain.ActivityExited
 	if !hookExited && review.ReviewerActivityState != domain.ActivityActive {
 		return false, nil
@@ -2015,15 +2014,11 @@ func (e *Engine) reconcileExitedReviewer(ctx stdctx.Context, review *domain.Revi
 			return false, nil
 		}
 	}
-	body := reviewerExitedBeforeSubmission
-	if hookExited {
-		body = reviewerStoppedByUser
-	}
 	for _, run := range runs {
 		if run.ReviewID != review.ID || run.Status != domain.ReviewRunRunning {
 			continue
 		}
-		if _, err := e.store.UpdateReviewRunResult(ctx, run.ID, domain.ReviewRunFailed, domain.VerdictNone, body, "", "", run.AutoInjectReview); err != nil {
+		if _, err := e.store.UpdateReviewRunResult(ctx, run.ID, domain.ReviewRunFailed, domain.VerdictNone, reviewerExitedBeforeSubmission, "", "", run.AutoInjectReview); err != nil {
 			return false, err
 		}
 	}

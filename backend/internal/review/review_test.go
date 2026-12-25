@@ -473,6 +473,7 @@ type fakeLauncher struct {
 	onSpawn          func(LaunchSpec)
 	onRestore        func(LaunchSpec)
 	onNotify         func(string, LaunchSpec)
+	onPreflight      func()
 	messagedHandle   string
 	messages         []string
 	messageErr       error
@@ -575,6 +576,9 @@ func (f *fakeLauncher) Destroy(ctx context.Context, handleID string) error {
 }
 func (f *fakeLauncher) Preflight(_ context.Context, _ domain.ReviewerHarness, _ string, _ ...domain.ReviewerInterfaceMode) error {
 	f.preflighted = true
+	if f.onPreflight != nil {
+		f.onPreflight()
+	}
 	return f.preflightErr
 }
 
@@ -3606,9 +3610,10 @@ func TestListMarksRunningReviewFailedWhenReviewerExited(t *testing.T) {
 }
 
 func TestListMarksRunningReviewFailedWhenReviewerReportedExited(t *testing.T) {
-	// A user physically stopping the reviewer pane makes its supervisor report
-	// state=exited. That report is launch-fenced proof of death: the pass must
-	// go terminal without a liveness probe, or the PR card spins forever.
+	// The reviewer's supervisor reports state=exited for every process exit. That
+	// report is launch-fenced proof of death: the pass must go terminal without
+	// a liveness probe, or the PR card spins forever. It names no actor, so a
+	// crashed harness and a pane the user stopped read the same.
 	store := &fakeStore{
 		review: &domain.Review{ID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerPi, ReviewerHandleID: "review-mer-1", ReviewerActivityState: domain.ActivityExited},
 		runs: []domain.ReviewRun{{
@@ -3629,8 +3634,115 @@ func TestListMarksRunningReviewFailedWhenReviewerReportedExited(t *testing.T) {
 	if got.ReviewerActivityState != domain.ActivityExited {
 		t.Fatalf("activity = %q, want exited", got.ReviewerActivityState)
 	}
-	if len(got.Runs) != 1 || got.Runs[0].Status != domain.ReviewRunFailed || got.Runs[0].Body != reviewerStoppedByUser {
-		t.Fatalf("runs = %+v, want failed %q result", got.Runs, reviewerStoppedByUser)
+	if len(got.Runs) != 1 || got.Runs[0].Status != domain.ReviewRunFailed || got.Runs[0].Body != reviewerExitedBeforeSubmission {
+		t.Fatalf("runs = %+v, want failed %q result: an exit report is not evidence of a user stop", got.Runs, reviewerExitedBeforeSubmission)
+	}
+}
+
+// TestReviewerStopCausesStayDistinct keeps the three ways a pass ends without
+// a result apart (fork #616): only an explicit cancel names the user.
+func TestReviewerStopCausesStayDistinct(t *testing.T) {
+	ctx := context.Background()
+	seed := func() *fakeStore {
+		return &fakeStore{
+			review: &domain.Review{ID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerPi, ReviewerHandleID: "review-mer-1", ReviewerLaunchID: "launch-1"},
+			runs: []domain.ReviewRun{{
+				ID: "run-1", ReviewID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerPi,
+				PRURL: "https://github.com/o/r/pull/1", TargetSHA: "sha1", Status: domain.ReviewRunRunning,
+			}},
+		}
+	}
+
+	t.Run("explicit cancel", func(t *testing.T) {
+		store, launcher := seed(), &fakeLauncher{alive: true}
+		eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prAt("sha1"), fakeProjects{}, launcher)
+		if _, err := eng.Cancel(ctx, "mer-1"); err != nil {
+			t.Fatalf("Cancel: %v", err)
+		}
+		if !launcher.cancelled || store.runs[0].Status != domain.ReviewRunCancelled || store.runs[0].Body != "cancelled by user" {
+			t.Fatalf("cancel = launcher %+v run %+v, want cancelled by user", launcher, store.runs[0])
+		}
+	})
+
+	t.Run("launch failure", func(t *testing.T) {
+		store := seed()
+		store.runs[0].Status, store.runs[0].Body = domain.ReviewRunFailed, reviewerExitedBeforeSubmission
+		store.review.ReviewerActivityState = domain.ActivityExited
+		eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prAt("sha1"), fakeProjects{}, &fakeLauncher{spawnErr: errors.New("reviewer runtime: host unavailable")})
+		if _, err := trigger(ctx, eng, "mer-1", domain.ReviewerPi, domain.AgentConfig{}); err == nil || !strings.Contains(err.Error(), "launch reviewer: reviewer runtime: host unavailable") {
+			t.Fatalf("trigger err = %v, want the launch failure", err)
+		}
+		if store.runs[1].Status != domain.ReviewRunFailed || !strings.Contains(store.runs[1].Body, "launch reviewer:") {
+			t.Fatalf("run = %+v, want failed with the launch failure as its cause", store.runs[1])
+		}
+	})
+
+	t.Run("process exit", func(t *testing.T) {
+		store := seed()
+		store.review.ReviewerActivityState = domain.ActivityExited
+		eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prAt("sha1"), fakeProjects{}, &fakeLauncher{})
+		got, err := eng.List(ctx, "mer-1")
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		if got.Runs[0].Status != domain.ReviewRunFailed || got.Runs[0].Body != reviewerExitedBeforeSubmission {
+			t.Fatalf("run = %+v, want failed %q: an exit alone names no actor", got.Runs[0], reviewerExitedBeforeSubmission)
+		}
+	})
+}
+
+// TestRerunDoesNotInheritLateExitOfPreviousLaunch pins fork #616: until the
+// fresh spawn claims its own launch id, the row still carries the previous
+// launch's, so that launch's late exit report passes the activity fence. The
+// new pass must start on its own activity, not on the previous launch's exit.
+func TestRerunDoesNotInheritLateExitOfPreviousLaunch(t *testing.T) {
+	ctx := context.Background()
+	st := newSQLiteReviewStore(t)
+	worker := liveWorker()
+	seedReviewWorker(t, st, worker)
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := st.UpsertReview(ctx, domain.Review{
+		ID: "rev-1", SessionID: worker.ID, ProjectID: worker.ProjectID, Harness: domain.ReviewerClaudeCode,
+		ReviewerHandleID: "ptyhost-v1:review-mer-1", ReviewerLaunchID: "launch-old",
+		ReviewerActivityState: domain.ActivityExited, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("upsert exited review: %v", err)
+	}
+	if err := st.InsertReviewRun(ctx, domain.ReviewRun{
+		ID: "run-old", ReviewID: "rev-1", SessionID: worker.ID, Harness: domain.ReviewerClaudeCode,
+		PRURL: "https://github.com/o/r/pull/1", TargetSHA: "sha1", Status: domain.ReviewRunFailed, Verdict: domain.VerdictNone,
+		Body: reviewerExitedBeforeSubmission, CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("insert previous run: %v", err)
+	}
+	launcher := &fakeLauncher{handle: "ptyhost-v1:review-mer-1", onPreflight: func() {
+		updated, err := st.UpdateReviewActivity(ctx, "rev-1", domain.ActivityExited, "", "launch-old")
+		if err != nil || !updated {
+			t.Fatalf("late exit report of the previous launch: updated=%v err=%v", updated, err)
+		}
+	}}
+	eng := newEngineForTest(st, fakeSessions{rec: worker, ok: true}, prAt("sha1"), fakeProjects{}, launcher)
+
+	res, err := trigger(ctx, eng, worker.ID, "", domain.AgentConfig{})
+	if err != nil {
+		t.Fatalf("Trigger: %v", err)
+	}
+	if !res.Created || res.Run.ID == "run-old" || res.Run.Status != domain.ReviewRunRunning {
+		t.Fatalf("trigger = %+v, want a fresh running pass", res.Run)
+	}
+	got, err := eng.List(ctx, worker.ID)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if got.ReviewerActivityState == domain.ActivityExited {
+		t.Fatalf("new launch inherited the previous launch's exit: activity=%q", got.ReviewerActivityState)
+	}
+	saved, _, err := st.GetReviewRun(ctx, res.Run.ID)
+	if err != nil {
+		t.Fatalf("get new run: %v", err)
+	}
+	if saved.Status != domain.ReviewRunRunning || saved.Verdict != domain.VerdictNone {
+		t.Fatalf("new run = %+v, want still running on a fresh launch", saved)
 	}
 }
 
@@ -3648,7 +3760,7 @@ func TestTriggerAfterUserStopStartsNewRunningRun(t *testing.T) {
 	if _, err := eng.List(context.Background(), "mer-1"); err != nil {
 		t.Fatalf("List: %v", err)
 	}
-	if store.runs[0].Status != domain.ReviewRunFailed || store.runs[0].Body != reviewerStoppedByUser {
+	if store.runs[0].Status != domain.ReviewRunFailed || store.runs[0].Body != reviewerExitedBeforeSubmission {
 		t.Fatalf("stopped run = %+v, want failed before retrigger", store.runs[0])
 	}
 	res, err := trigger(context.Background(), eng, "mer-1", "", domain.AgentConfig{})
