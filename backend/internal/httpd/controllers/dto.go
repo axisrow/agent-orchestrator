@@ -2734,7 +2734,11 @@ func (r *SetChatViewRequest) UnmarshalJSON(data []byte) error {
 
 // SendConversationMessageRequest is a message for a Chat session's agent.
 type SendConversationMessageRequest struct {
-	Text string `json:"text"`
+	// RequireIdle refuses delivery instead of queueing behind another turn.
+	RequireIdle bool `json:"requireIdle,omitempty"`
+	// SenderSessionID identifies an automation sender for idle-only delivery.
+	SenderSessionID string `json:"senderSessionId,omitempty"`
+	Text            string `json:"text"`
 	// ClientMessageID makes delivery idempotent. A retry carrying the same value
 	// must not produce a second provider turn.
 	ClientMessageID string                                `json:"clientMessageId,omitempty"`
@@ -3129,7 +3133,8 @@ type ConversationActivityResponse struct {
 
 // ConversationSnapshotResponse is the durable read model a client bootstraps from.
 type ConversationSnapshotResponse struct {
-	ContinueTurnID string `json:"continueTurnId"`
+	SupportsRequireIdle bool   `json:"supportsRequireIdle,omitempty"`
+	ContinueTurnID      string `json:"continueTurnId"`
 	// SupportsExcerpts advertises daemon-owned source verification separately from
 	// provider capabilities. Older daemons silently ignore the excerpts input.
 	SupportsExcerpts           bool   `json:"supportsExcerpts,omitempty"`

@@ -15301,6 +15301,8 @@ components:
           $ref: '#/components/schemas/ConversationTurnSettingsPayload'
         supportsExcerpts:
           type: boolean
+        supportsRequireIdle:
+          type: boolean
         threadState:
           $ref: '#/components/schemas/ConversationThreadStatePayload'
         title:
@@ -18471,10 +18473,14 @@ components:
           items:
             $ref: '#/components/schemas/ConversationExcerptReferenceRequest'
           type: array
+        requireIdle:
+          type: boolean
         resources:
           items:
             $ref: '#/components/schemas/ConversationResourceContentRequest'
           type: array
+        senderSessionId:
+          type: string
         text:
           type: string
       required:

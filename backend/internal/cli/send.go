@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/spf13/cobra"
@@ -50,6 +51,8 @@ type steerOrSendAPIResponse struct {
 
 func newSendCommand(ctx *commandContext) *cobra.Command {
 	var opts sendOptions
+	var wait, asJSON bool
+	var timeout time.Duration
 	cmd := &cobra.Command{
 		Use:   "send",
 		Short: "Send a message to a running agent session",
@@ -60,6 +63,12 @@ func newSendCommand(ctx *commandContext) *cobra.Command {
 				return err
 			}
 			opts.message = message
+			if wait {
+				return ctx.sendAndWait(cmd, opts, timeout, asJSON)
+			}
+			if asJSON || cmd.Flags().Changed("timeout") {
+				return usageError{errors.New("usage: --json and --timeout require --wait")}
+			}
 			return ctx.sendMessage(cmd.Context(), opts)
 		},
 	}
@@ -69,6 +78,9 @@ func newSendCommand(ctx *commandContext) *cobra.Command {
 	cmd.Flags().BoolVar(&opts.steer, "steer", false, "Steer an active Chat turn, or start the next turn when idle")
 	cmd.Flags().StringVar(&opts.clientMessageID, "client-message-id", "", "Stable steering delivery handle")
 	cmd.Flags().BoolVar(&opts.recoverOnly, "recover-only", false, "Recover a steering result without contacting the provider")
+	cmd.Flags().BoolVar(&wait, "wait", false, "Wait for a reply in a Chat-mode session")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "With --wait, print the reply as JSON")
+	cmd.Flags().DurationVar(&timeout, "timeout", 10*time.Minute, "Maximum time to wait for a Chat reply")
 	return cmd
 }
 
