@@ -28,10 +28,9 @@ func TestSessionViewCarriesTurnFailure(t *testing.T) {
 	if err := json.Unmarshal(encoded, &view); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`"reason":"usage_limit"`, `"providerCode":1308`, `"code":429`, `"resetAt":"2026-12-25T07:00:00Z"`} {
-		if !strings.Contains(string(view["turnFailure"]), want) {
-			t.Fatalf("turnFailure = %s, want it to carry %s", view["turnFailure"], want)
-		}
+	const want = `{"at":"2026-12-25T05:00:00Z","source":"hook","class":"api_error","code":429,"status":"identified","reason":"usage_limit","providerCode":1308,"resetAt":"2026-12-25T07:00:00Z"}`
+	if string(view["turnFailure"]) != want {
+		t.Fatalf("turnFailure = %s, want %s", view["turnFailure"], want)
 	}
 	if encoded, err = json.Marshal(sessionView(nil, domain.Session{})); err != nil {
 		t.Fatal(err)
