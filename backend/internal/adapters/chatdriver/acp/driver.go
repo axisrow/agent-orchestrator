@@ -824,9 +824,20 @@ func (d *Driver) initialize(
 		},
 	})
 	if err != nil {
+		// Record how the handshake ended before stopping the process.
+		end := initCtx.Err()
 		conv.discard()
 		if isACPAuthRequired(err) {
 			return nil, acpsdk.InitializeResponse{}, nil, normalizeACPError("ACP initialize", err)
+		}
+		if cfg.ProviderConversationID != "" && end != nil && !agentAnsweredRequest(err) {
+			// A saved chat whose local handshake timed out has not refused the
+			// protocol. Keep caller cancellation separate from a failed resume.
+			classified := fmt.Errorf("ACP initialize: %w: %w", end, err)
+			if errors.Is(end, context.DeadlineExceeded) {
+				classified = fmt.Errorf("%w: %w", ports.ErrChatResumeFailed, classified)
+			}
+			return nil, acpsdk.InitializeResponse{}, nil, classified
 		}
 		return nil, acpsdk.InitializeResponse{}, nil, fmt.Errorf("%w: ACP initialize: %w", ports.ErrChatDriverIncompatible, err)
 	}
