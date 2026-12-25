@@ -10138,6 +10138,45 @@ paths:
       summary: Switch a logical AO session to another agent harness
       tags:
       - sessions
+  /api/v1/sessions/{sessionId}/workspace/archive-proof:
+    get:
+      operationId: readArchiveWorkspace
+      parameters:
+      - description: Session identifier, e.g. project-1.
+        in: path
+        name: sessionId
+        required: true
+        schema:
+          description: Session identifier, e.g. project-1.
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ControllersArchiveWorkspaceResponse'
+          description: OK
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Read live Git facts for a single-repository archive decision
+      tags:
+      - sessions
   /api/v1/sessions/{sessionId}/workspace/diffs:
     post:
       operationId: getSessionWorkspaceDiffs
@@ -14228,6 +14267,15 @@ components:
         disabled:
           type: boolean
       type: object
+    ControllersArchiveWorkspaceResponse:
+      properties:
+        archiveGit:
+          $ref: '#/components/schemas/DomainArchiveWorkspace'
+        sessionId:
+          type: string
+      required:
+      - sessionId
+      type: object
     ControllersGatewayConfigResponse:
       properties:
         app:
@@ -15834,6 +15882,19 @@ components:
       required:
       - state
       - lastActivityAt
+      type: object
+    DomainArchiveWorkspace:
+      properties:
+        branch:
+          type: string
+        dirty:
+          type: boolean
+        headSha:
+          type: string
+      required:
+      - headSha
+      - branch
+      - dirty
       type: object
     DomainReviewFinding:
       properties:

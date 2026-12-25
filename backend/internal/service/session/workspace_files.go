@@ -351,6 +351,49 @@ func (s *Service) ListWorkspaceFiles(ctx context.Context, id domain.SessionID) (
 	}), nil
 }
 
+// ReadArchiveWorkspace collects only the Git facts used by the dry-run
+// archive guard. Multi-repo and scratch sessions stay unverified in this slice.
+func (s *Service) ReadArchiveWorkspace(ctx context.Context, id domain.SessionID) (*domain.ArchiveWorkspace, error) {
+	rec, err := s.sessionWorkspaceRecord(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	project, ok, err := s.sessionProject(ctx, rec)
+	if err != nil {
+		return nil, err
+	}
+	if !ok || isStandaloneScratchWorkspace(rec) || project.Kind.WithDefault() != domain.ProjectKindSingleRepo {
+		return nil, nil
+	}
+	return archiveGitSnapshot(ctx, rec.Metadata.WorkspacePath), nil
+}
+
+// archiveGitSnapshot reuses the workspace Git readers, not the cached file
+// inventory. It deliberately omits proof for missing or changing repositories.
+func archiveGitSnapshot(ctx context.Context, root string) *domain.ArchiveWorkspace {
+	if _, err := os.Stat(filepath.Join(root, ".git")); err != nil {
+		return nil
+	}
+	head, ok := gitRevision(ctx, root, "HEAD")
+	if !ok {
+		return nil
+	}
+	branch, err := gitWorkspaceOutput(ctx, root, "symbolic-ref", "--short", "HEAD")
+	if err != nil || strings.TrimSpace(branch) == "" {
+		return nil
+	}
+	status, err := gitWorkspaceOutput(ctx, root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none")
+	if err != nil {
+		return nil
+	}
+	after, ok := gitRevision(ctx, root, "HEAD")
+	branchAfter, branchErr := gitWorkspaceOutput(ctx, root, "symbolic-ref", "--short", "HEAD")
+	if !ok || head != after || branchErr != nil || branch != branchAfter {
+		return nil
+	}
+	return &domain.ArchiveWorkspace{HeadSHA: head, Branch: strings.TrimSpace(branch), Dirty: status != ""}
+}
+
 // GetWorkspaceHistory loads commit and upstream metadata without paying for
 // the legacy all-files inventory used by the full workspace browser.
 func (s *Service) GetWorkspaceHistory(ctx context.Context, id domain.SessionID) (WorkspaceHistory, error) {

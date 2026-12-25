@@ -2981,6 +2981,17 @@ func sessionOperations() []operation {
 			},
 		},
 		{
+			method: http.MethodGet, path: "/api/v1/sessions/{sessionId}/workspace/archive-proof", id: "readArchiveWorkspace", tag: "sessions",
+			summary:    "Read live Git facts for a single-repository archive decision",
+			pathParams: []any{controllers.SessionIDParam{}},
+			resps: []respUnit{
+				{http.StatusOK, controllers.ArchiveWorkspaceResponse{}},
+				{http.StatusNotFound, envelope.APIError{}},
+				{http.StatusInternalServerError, envelope.APIError{}},
+				{http.StatusNotImplemented, envelope.APIError{}},
+			},
+		},
+		{
 			method: http.MethodGet, path: "/api/v1/sessions/{sessionId}/workspace/files", id: "listSessionWorkspaceFiles", tag: "sessions",
 			summary:    "List files in a session workspace with git change status",
 			pathParams: []any{controllers.SessionIDParam{}},

@@ -35,13 +35,25 @@ type ArchiveFacts struct {
 	// which leaves PRs no evidence of anything.
 	PRsComplete bool
 	PRs         []ArchivePR
+	// Workspace is a fresh, server-side observation; nil means unverified.
+	Workspace *ArchiveWorkspace
 }
 
 // ArchivePR is one pull request associated with a worker. A reopened pull
 // request reads open; a state outside the four known ones is unknown.
 type ArchivePR struct {
-	URL   string
-	State PRState
+	URL            string
+	State          PRState
+	HeadSHA        string
+	SourceBranch   string
+	StateChangedAt time.Time
+}
+
+// ArchiveWorkspace is a single-repository Git snapshot, not a result manifest.
+type ArchiveWorkspace struct {
+	HeadSHA string `json:"headSha"`
+	Branch  string `json:"branch"`
+	Dirty   bool   `json:"dirty"`
 }
 
 // ArchiveReason is why a worker is or is not eligible for archiving.
@@ -68,6 +80,9 @@ const (
 	ArchiveDraftPR           ArchiveReason = "draft_pr"
 	ArchivePRStateUnknown    ArchiveReason = "pr_state_unknown"
 	ArchiveChanged           ArchiveReason = "changed"
+	ArchiveWorkspaceUnknown  ArchiveReason = "workspace_unverified"
+	ArchiveDirtyWorktree     ArchiveReason = "dirty_worktree"
+	ArchiveResultUnverified  ArchiveReason = "result_unverified"
 	ArchiveUnknown           ArchiveReason = "unknown"
 )
 
@@ -82,8 +97,8 @@ type ArchiveDecision struct {
 func (d ArchiveDecision) Eligible() bool { return d.Reason == ArchiveEligible }
 
 // DecideArchive reports whether a worker may be archived on one read. It is
-// eligible only when the worker is confirmed idle and no associated pull
-// request is open; anything unknown, incomplete or stale is a skip.
+// eligible only with settled idle, no open PR, and verified clean Git state
+// matching a merged PR head. Other result contracts are not yet verified.
 func DecideArchive(f ArchiveFacts, now time.Time) ArchiveDecision {
 	switch {
 	case f.ID == "", f.Kind == "", f.Activity == "", f.Status == "", f.StatusReadiness == "",
@@ -131,7 +146,21 @@ func DecideArchive(f ArchiveFacts, now time.Time) ArchiveDecision {
 			return ArchiveDecision{Reason: ArchivePRStateUnknown, Detail: pr.URL}
 		}
 	}
-	return ArchiveDecision{Reason: ArchiveEligible}
+	if f.Workspace == nil || f.Workspace.HeadSHA == "" || f.Workspace.Branch == "" {
+		return ArchiveDecision{Reason: ArchiveWorkspaceUnknown}
+	}
+	if f.Workspace.Dirty {
+		return ArchiveDecision{Reason: ArchiveDirtyWorktree}
+	}
+	// No PR, closed-unmerged PR, or an old merged PR is not proof of delivery.
+	// A matching merged head is a narrow positive control for the Git gate;
+	// other result types require the separate result-contract receipt.
+	for _, pr := range f.PRs {
+		if pr.State == PRStateMerged && pr.HeadSHA == f.Workspace.HeadSHA && pr.SourceBranch == f.Workspace.Branch && !pr.StateChangedAt.IsZero() && !pr.StateChangedAt.Before(f.LastUserPromptAt) {
+			return ArchiveDecision{Reason: ArchiveEligible}
+		}
+	}
+	return ArchiveDecision{Reason: ArchiveResultUnverified}
 }
 
 // RecheckArchive decides a candidate on a second read taken right before the
@@ -170,13 +199,14 @@ func sameArchiveState(a, b ArchiveFacts) bool {
 	return a.Kind == b.Kind && a.Activity == b.Activity && a.LastActivityAt.Equal(b.LastActivityAt) &&
 		a.Status == b.Status && a.StatusReadiness == b.StatusReadiness && a.IsTerminated == b.IsTerminated &&
 		a.ProvisionState == b.ProvisionState && a.LastUserPromptAt.Equal(b.LastUserPromptAt) &&
+		a.Workspace != nil && b.Workspace != nil && *a.Workspace == *b.Workspace &&
 		slices.Equal(archivePRStates(a.PRs), archivePRStates(b.PRs))
 }
 
 func archivePRStates(prs []ArchivePR) []string {
 	out := make([]string, len(prs))
 	for i, pr := range prs {
-		out[i] = pr.URL + " " + string(pr.State)
+		out[i] = pr.URL + " " + string(pr.State) + " " + pr.HeadSHA + " " + pr.SourceBranch + " " + pr.StateChangedAt.UTC().Format(time.RFC3339Nano)
 	}
 	slices.Sort(out)
 	return out

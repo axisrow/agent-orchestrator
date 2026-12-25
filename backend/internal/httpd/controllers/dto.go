@@ -738,6 +738,12 @@ type ListWorkspaceFilesResponse struct {
 	Behind *int `json:"behind,omitempty"`
 }
 
+// ArchiveWorkspaceResponse contains only live read-only Git facts.
+type ArchiveWorkspaceResponse struct {
+	SessionID  domain.SessionID         `json:"sessionId"`
+	ArchiveGit *domain.ArchiveWorkspace `json:"archiveGit,omitempty"`
+}
+
 // WorkspaceManifestResponse is the compact, latency-sensitive response used
 // for the initial Changes paint. Complete repository inventory and commit
 // history remain on their dedicated/legacy routes.

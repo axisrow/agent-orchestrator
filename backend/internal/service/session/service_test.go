@@ -1006,6 +1006,51 @@ func TestListWorkspaceFilesReturnsTrackedAndUntrackedStatus(t *testing.T) {
 	}
 }
 
+// #577: the proof uses actual Git state rather than cached file inventory.
+func TestArchiveGitSnapshotTracksRealLocalChanges(t *testing.T) {
+	repo := newWorkspaceRepo(t)
+	ctx := context.Background()
+	st := newFakeStore()
+	st.projects["proj"] = domain.ProjectRecord{ID: "proj", Kind: domain.ProjectKindSingleRepo}
+	st.sessions["ao-1"] = domain.SessionRecord{ID: "ao-1", ProjectID: "proj", Metadata: domain.SessionMetadata{WorkspacePath: repo}}
+	svc := &Service{store: st}
+	read := func() *domain.ArchiveWorkspace {
+		t.Helper()
+		proof, err := svc.ReadArchiveWorkspace(ctx, "ao-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return proof
+	}
+	clean := read()
+	if clean == nil || clean.Dirty || clean.HeadSHA == "" || clean.Branch == "" {
+		t.Fatalf("clean Git proof: %+v", clean)
+	}
+	writeWorkspaceFile(t, repo, "README.md", "modified\n")
+	if dirty := read(); dirty == nil || !dirty.Dirty || dirty.HeadSHA != clean.HeadSHA {
+		t.Fatalf("tracked changes: %+v", dirty)
+	}
+	runGit(t, repo, "add", "README.md")
+	if staged := read(); staged == nil || !staged.Dirty || staged.HeadSHA != clean.HeadSHA {
+		t.Fatalf("staged changes: %+v", staged)
+	}
+	runGit(t, repo, "commit", "-m", "unique commit")
+	if committed := read(); committed == nil || committed.Dirty || committed.HeadSHA == clean.HeadSHA {
+		t.Fatalf("new local head: %+v", committed)
+	}
+	writeWorkspaceFile(t, repo, "new-file.txt", "untracked\n")
+	if proof := read(); proof == nil || !proof.Dirty {
+		t.Fatalf("untracked-only changes: %+v", proof)
+	}
+	st.projects["proj"] = domain.ProjectRecord{ID: "proj", Kind: domain.ProjectKindWorkspace}
+	if proof := read(); proof != nil {
+		t.Fatalf("multi-repo cannot claim complete proof: %+v", proof)
+	}
+	if proof := archiveGitSnapshot(ctx, t.TempDir()); proof != nil {
+		t.Fatalf("missing repo: %+v", proof)
+	}
+}
+
 func TestListWorkspaceFilesRepoUnavailableWrapsSentinel(t *testing.T) {
 	repo := newWorkspaceRepo(t)
 	// Simulate a project whose source repository has been deleted from disk:
