@@ -131,6 +131,24 @@ func (s *Store) ClaimPR(ctx context.Context, pr domain.PullRequest, checks []dom
 	return outcome, err
 }
 
+// PROwner reports which session owns the PR a URL resolves to. It reads the
+// same identity and owner rows as the claim's takeover guard, so admission
+// before a spawn and the claim itself never disagree about an owner.
+func (s *Store) PROwner(ctx context.Context, prURL string) (domain.SessionID, bool, error) {
+	pr, err := resolveWeakPRAlias(ctx, s.qr, normalizedPRIdentity(domain.PullRequest{URL: prURL}))
+	if err != nil {
+		return "", false, fmt.Errorf("pr owner %s: %w", prURL, err)
+	}
+	owner, err := s.qr.GetPRClaimAndOwner(ctx, pr.URL)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("pr owner %s: %w", prURL, err)
+	}
+	return owner.SessionID, true, nil
+}
+
 func (s *Store) writePR(ctx context.Context, pr domain.PullRequest, checks []domain.PullRequestCheck, reviews []domain.PullRequestReview, threads []domain.PullRequestReviewThread, comments []domain.PullRequestComment, reviewMode ports.ReviewWriteMode, replaceLegacyComments bool) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()

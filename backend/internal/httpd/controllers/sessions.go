@@ -427,6 +427,10 @@ func (c *SessionsController) spawn(w http.ResponseWriter, r *http.Request) {
 			envelope.WriteAPIError(w, r, http.StatusBadRequest, "validation", "REVIEW_ONLY_OUTPUT_INVALID", "reviewOnly sessions do not support requestedOutput \"artifact\"", nil)
 			return
 		}
+		if in.ClaimPr != "" {
+			envelope.WriteAPIError(w, r, http.StatusBadRequest, "validation", "CLAIM_REVIEW_ONLY_UNSUPPORTED", "A review-only session reviews a PR and never owns it", nil)
+			return
+		}
 	}
 	if len(in.Prompt) > maxPromptLen {
 		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "PROMPT_TOO_LONG", "Prompt must be 16 KiB or fewer", nil)
@@ -458,12 +462,24 @@ func (c *SessionsController) spawn(w http.ResponseWriter, r *http.Request) {
 	}
 	// A standalone worker has no project to start in the background.
 	async := in.Async && in.ProjectID != ""
-	sess, promptBytes, systemPromptBytes, err := c.Svc.Spawn(r.Context(), ports.SpawnConfig{ProjectID: in.ProjectID, IssueID: in.IssueID, ParentSessionID: in.ParentSessionID, TrackerProvider: in.TrackerProvider, Kind: in.Kind, Harness: in.Harness, Branch: in.Branch, RequestedMode: in.Mode, Prompt: in.Prompt, RequestedOutput: in.RequestedOutput, ReviewOnly: in.ReviewOnly, DisplayName: displayName, Attachments: attachments, AgentConfig: ports.AgentConfig{Model: in.Model, Effort: in.Effort, Permissions: in.ApprovalMode}, EffortOverride: strings.TrimSpace(in.Effort) != "", ClientRequestID: in.ClientRequestID, ClientRequestHash: requestHash, Async: async})
+	var claim *ports.SpawnClaim
+	if in.ClaimPr != "" {
+		claim = &ports.SpawnClaim{PR: in.ClaimPr, NoTakeover: in.ClaimNoTakeover}
+	}
+	sess, promptBytes, systemPromptBytes, err := c.Svc.Spawn(r.Context(), ports.SpawnConfig{ProjectID: in.ProjectID, IssueID: in.IssueID, ParentSessionID: in.ParentSessionID, TrackerProvider: in.TrackerProvider, Kind: in.Kind, Harness: in.Harness, Branch: in.Branch, RequestedMode: in.Mode, Prompt: in.Prompt, RequestedOutput: in.RequestedOutput, ReviewOnly: in.ReviewOnly, DisplayName: displayName, Attachments: attachments, AgentConfig: ports.AgentConfig{Model: in.Model, Effort: in.Effort, Permissions: in.ApprovalMode}, EffortOverride: strings.TrimSpace(in.Effort) != "", ClientRequestID: in.ClientRequestID, ClientRequestHash: requestHash, Async: async, Claim: claim})
 	if err != nil {
+		if claim != nil {
+			c.writeSessionPRError(w, r, err)
+			return
+		}
 		envelope.WriteError(w, r, err)
 		return
 	}
-	envelope.WriteJSON(w, http.StatusCreated, SpawnSessionResponse{Session: sessionView(r, sess), PromptBytes: promptBytes, SystemPromptBytes: systemPromptBytes})
+	resp := SpawnSessionResponse{Session: sessionView(r, sess), PromptBytes: promptBytes, SystemPromptBytes: systemPromptBytes}
+	if claim != nil && claim.URL != "" {
+		resp.Claim = &SpawnClaimView{URL: claim.URL, TakenOverFrom: claim.TakenOverFrom, DonorTerminated: claim.DonorTerminated}
+	}
+	envelope.WriteJSON(w, http.StatusCreated, resp)
 }
 
 // attachmentError carries a client-facing API error code + message for a

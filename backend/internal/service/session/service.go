@@ -58,6 +58,7 @@ type Store interface {
 	ListInterruptedSessions(ctx context.Context, ids []domain.SessionID) (map[domain.SessionID]bool, error)
 	ListConversationLivenessForSessions(ctx context.Context, ids []domain.SessionID) (map[domain.SessionID]time.Time, error)
 	ListPRsBySession(ctx context.Context, sessionID domain.SessionID) ([]domain.PullRequest, error)
+	PROwner(ctx context.Context, prURL string) (domain.SessionID, bool, error)
 	ListReportedPRURLs(ctx context.Context, id domain.SessionID) ([]string, error)
 	ListRepositoryRenames(ctx context.Context) ([]domain.RepositoryRename, error)
 	ListSessionWorktrees(ctx context.Context, id domain.SessionID) ([]domain.SessionWorktreeRecord, error)
@@ -446,12 +447,19 @@ func (s *Service) spawn(ctx context.Context, cfg ports.SpawnConfig) (domain.Sess
 			return domain.Session{}, 0, 0, err
 		}
 	} else {
-		if cfg.IssueID != "" || strings.TrimSpace(cfg.Branch) != "" {
+		if cfg.IssueID != "" || strings.TrimSpace(cfg.Branch) != "" || cfg.Claim != nil {
 			return domain.Session{}, 0, 0, apierr.Invalid("STANDALONE_PROJECT_FEATURE_UNSUPPORTED", "Standalone sessions do not support issues or branches", nil)
 		}
 		if cfg.Harness == "" {
 			return domain.Session{}, 0, 0, apierr.Invalid("HARNESS_REQUIRED", "harness is required for a standalone session", nil)
 		}
+	}
+	if cfg.Claim != nil {
+		admit, err := s.admitSpawnClaim(ctx, cfg, project)
+		if err != nil {
+			return domain.Session{}, 0, 0, err
+		}
+		cfg.Admit = admit
 	}
 	if s.agentReadiness != nil && cfg.Harness != "" {
 		readiness, err := s.agentReadiness.EnsureAgentReadiness(ctx, string(cfg.Harness), domain.AgentReadinessPurposeLaunch)
@@ -472,6 +480,10 @@ func (s *Service) spawn(ctx context.Context, cfg ports.SpawnConfig) (domain.Sess
 	rec, promptBytes, systemPromptBytes, err := s.spawnWithTelemetry(ctx, cfg, project)
 	if err != nil {
 		s.invalidateAgentReadinessAfterLaunchFailure(cfg.Harness, err)
+		var claimErr spawnClaimError
+		if errors.As(err, &claimErr) {
+			return domain.Session{}, 0, 0, claimErr.err
+		}
 		return domain.Session{}, 0, 0, toSpawnAPIError(err)
 	}
 	sess, err := s.toSession(ctx, rec)

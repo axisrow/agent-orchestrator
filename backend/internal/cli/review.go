@@ -289,6 +289,9 @@ func (c *commandContext) reviewPR(cmd *cobra.Command, ref string, opts reviewPRO
 		DisplayName: name,
 		ReviewOnly:  mode == reviewModeForeign,
 	}
+	if mode == reviewModeOwn {
+		req.ClaimPr, req.ClaimNoTakeover = prURL, opts.noTakeover
+	}
 	var res spawnResult
 	if err := c.postSetupJSON(cmd.Context(), "sessions", req, &res); err != nil {
 		return err
@@ -307,16 +310,21 @@ func (c *commandContext) reviewPR(cmd *cobra.Command, ref string, opts reviewPRO
 	}
 
 	if mode == reviewModeOwn {
-		var claim claimPRResponse
-		if err := c.postJSON(cmd.Context(), "sessions/"+url.PathEscape(res.Session.ID)+"/pr/claim", claimPRRequest{PR: prURL, AllowTakeover: !opts.noTakeover}, &claim); err != nil {
-			if killErr := c.rollbackSpawnedSession(cmd.Context(), res.Session.ID); killErr != nil {
-				return fmt.Errorf("failed to claim PR %s: %w; rollback of session %s failed: %w", prURL, err, res.Session.ID, killErr)
+		reserved := res.Claim != nil && res.Claim.URL != ""
+		if !reserved {
+			// A daemon without spawn-time admission launches the session
+			// before the claim, so that one still claims and rolls back here.
+			var claim claimPRResponse
+			if err := c.postJSON(cmd.Context(), "sessions/"+url.PathEscape(res.Session.ID)+"/pr/claim", claimPRRequest{PR: prURL, AllowTakeover: !opts.noTakeover}, &claim); err != nil {
+				if killErr := c.rollbackSpawnedSession(cmd.Context(), res.Session.ID); killErr != nil {
+					return fmt.Errorf("failed to claim PR %s: %w; rollback of session %s failed: %w", prURL, err, res.Session.ID, killErr)
+				}
+				return fmt.Errorf("failed to claim PR %s: %w; rolled back session %s", prURL, err, res.Session.ID)
 			}
-			return fmt.Errorf("failed to claim PR %s: %w; rolled back session %s", prURL, err, res.Session.ID)
 		}
 		claimed := prURL
-		if len(claim.PRs) > 0 && claim.PRs[0].URL != "" {
-			claimed = claim.PRs[0].URL
+		if reserved {
+			claimed = res.Claim.URL
 		}
 		if _, err := fmt.Fprintf(out, "claimed %s\n", claimed); err != nil {
 			return err
