@@ -442,10 +442,17 @@ func remoteURLMatchesPR(rawURL string, pr domain.PullRequest, renames map[string
 // persisted immutable SHAs are absent. Fetch updates git object/ref storage but
 // never HEAD, the index, or worktree files.
 func ensurePRRevisionObjects(ctx context.Context, root, remote string, pr domain.PullRequest) error {
-	baseExists := gitCommitExists(ctx, root, pr.BaseSHA)
-	headExists := gitCommitExists(ctx, root, pr.HeadSHA)
-	if baseExists && headExists {
-		return nil
+	probe := func() (baseExists, headExists bool, err error) {
+		baseExists, err = gitPRRevisionExists(ctx, root, pr.BaseSHA)
+		if err != nil {
+			return false, false, err
+		}
+		headExists, err = gitPRRevisionExists(ctx, root, pr.HeadSHA)
+		return baseExists, headExists, err
+	}
+	baseExists, headExists, err := probe()
+	if err != nil || (baseExists && headExists) {
+		return err
 	}
 	refPrefix := "refs/ao/pr/" + strconv.Itoa(pr.Number)
 	refspecs := make([]string, 0, 2)
@@ -464,10 +471,35 @@ func ensurePRRevisionObjects(ctx context.Context, root, remote string, pr domain
 		_, _ = gitWorkspaceOutput(fetchCtx, root, append([]string{"fetch", "--no-tags", remote}, refspecs...)...)
 		cancel()
 	}
-	if !gitCommitExists(ctx, root, pr.BaseSHA) || !gitCommitExists(ctx, root, pr.HeadSHA) {
+	baseExists, headExists, err = probe()
+	if err != nil {
+		return err
+	}
+	if !baseExists || !headExists {
 		return unavailablePRSource()
 	}
 	return nil
+}
+
+// gitPRRevisionExists uses Git's batch protocol: only an explicit missing
+// response is evidence to fetch. A failed or unanswered lookup is not absence.
+func gitPRRevisionExists(ctx context.Context, root, sha string) (bool, error) {
+	if !fullCommitSHA.MatchString(sha) {
+		return false, unavailablePRSource()
+	}
+	revision := sha + "^{commit}"
+	out, err := gitWorkspaceOutputWithLocalInput(ctx, root, strings.NewReader(revision+"\n"), "cat-file", "--batch-check=%(objecttype)")
+	if err != nil {
+		return false, err
+	}
+	switch out {
+	case "commit\n":
+		return true, nil
+	case revision + " missing\n":
+		return false, nil
+	default:
+		return false, apierr.Internal("WORKSPACE_GIT_READ_FAILED", "Unable to read workspace Git state")
+	}
 }
 
 func unavailablePRSource() error {
