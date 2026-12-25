@@ -19582,6 +19582,19 @@ components:
       - title
       - createdAt
       type: object
+    SpawnClaimView:
+      properties:
+        donorTerminated:
+          type: boolean
+        takenOverFrom:
+          items:
+            type: string
+          type: array
+        url:
+          type: string
+      required:
+      - url
+      type: object
     SpawnOrchestratorRequest:
       properties:
         approvalMode:
@@ -19626,6 +19639,11 @@ components:
             $ref: '#/components/schemas/AttachmentInput'
           type: array
         branch:
+          type: string
+        claimNoTakeover:
+          type: boolean
+        claimPr:
+          maxLength: 512
           type: string
         clientRequestId:
           maxLength: 128
@@ -19681,6 +19699,8 @@ components:
       type: object
     SpawnSessionResponse:
       properties:
+        claim:
+          $ref: '#/components/schemas/SpawnClaimView'
         promptBytes:
           type: integer
         session:

@@ -7065,6 +7065,11 @@ export interface components {
             title: string;
             workingDir: string;
         };
+        SpawnClaimView: {
+            donorTerminated?: boolean;
+            takenOverFrom?: string[];
+            url: string;
+        };
         SpawnOrchestratorRequest: {
             /** @enum {string} */
             approvalMode?: "default" | "accept-edits" | "auto" | "bypass-permissions";
@@ -7082,6 +7087,8 @@ export interface components {
             async?: boolean;
             attachments?: components["schemas"]["AttachmentInput"][];
             branch?: string;
+            claimNoTakeover?: boolean;
+            claimPr?: string;
             clientRequestId?: string;
             displayName?: string;
             effort?: string;
@@ -7103,6 +7110,7 @@ export interface components {
             trackerProvider?: "github" | "gitlab";
         };
         SpawnSessionResponse: {
+            claim?: components["schemas"]["SpawnClaimView"];
             promptBytes: number;
             session: components["schemas"]["ControllersSessionView"];
             systemPromptBytes: number;

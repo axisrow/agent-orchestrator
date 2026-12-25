@@ -1,6 +1,7 @@
 package ports
 
 import (
+	"context"
 	"errors"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
@@ -101,6 +102,26 @@ type SpawnConfig struct {
 	// the desktop's New Task dialog is open. It is a hint: an absent or expired
 	// token falls back to ordinary workspace creation.
 	TaskPreparation domain.TaskPreparationToken
+
+	// Claim reserves a pull request for the new session. The daemon refuses the
+	// spawn before anything is created when a review-only session holds the PR,
+	// or when its owner is active and the request does not allow a takeover.
+	Claim *SpawnClaim
+
+	// Admit runs once the session row exists and before any workspace, prompt
+	// or agent is built. An error fails the spawn and removes the seed row.
+	Admit func(ctx context.Context, rec domain.SessionRecord) error
+}
+
+// SpawnClaim is a spawn's PR reservation. PR and NoTakeover are the request;
+// URL, TakenOverFrom and DonorTerminated report what the spawn reserved.
+type SpawnClaim struct {
+	PR         string
+	NoTakeover bool
+
+	URL             string
+	TakenOverFrom   []domain.SessionID
+	DonorTerminated bool
 }
 
 // SpawnAttachment is a single file attached to a spawn request. Data holds the

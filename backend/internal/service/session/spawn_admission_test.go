@@ -1,0 +1,291 @@
+package session
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
+)
+
+const admissionPR = "https://github.com/acme/repo/pull/7"
+
+func newAdmissionService(t *testing.T, owner *domain.SessionRecord, claimer *fakePRClaimer, scm scmProvider) (*Service, *fakeCommander, *fakeStore) {
+	t.Helper()
+	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", RepoOriginURL: "https://github.com/acme/repo"}
+	if owner != nil {
+		st.sessions[owner.ID] = *owner
+		st.prOwners[admissionPR] = owner.ID
+	}
+	cmd := &fakeCommander{}
+	return NewWithDeps(Deps{Manager: cmd, Store: st, PRClaimer: claimer, SCM: scm}), cmd, st
+}
+
+func openAdmissionPR() fakeSCM {
+	return fakeSCM{obs: ports.SCMObservation{Fetched: true, Provider: "github", Host: "github.com", Repo: "acme/repo", PR: ports.SCMPRObservation{URL: admissionPR, Number: 7}}}
+}
+
+func refusal(err error) *apierr.Error {
+	var apiErr *apierr.Error
+	errors.As(err, &apiErr)
+	return apiErr
+}
+
+func mergeSpawnClaim(cfg ports.SpawnConfig, project string, claim *ports.SpawnClaim) ports.SpawnConfig {
+	cfg.ProjectID = domain.ProjectID(project)
+	cfg.Claim = claim
+	return cfg
+}
+
+// seedRowCommander stands where the manager does for a spawn against the real
+// store: it creates the seed row, runs admission on it and removes the row
+// when admission fails.
+type seedRowCommander struct {
+	fakeCommander
+	store interface {
+		CreateSession(context.Context, domain.SessionRecord) (domain.SessionRecord, error)
+		DeleteSession(context.Context, domain.SessionID) (bool, error)
+	}
+	now time.Time
+}
+
+func (c *seedRowCommander) Spawn(ctx context.Context, cfg ports.SpawnConfig) (domain.SessionRecord, int, int, error) {
+	rec, err := c.store.CreateSession(ctx, domain.SessionRecord{ProjectID: cfg.ProjectID, Kind: cfg.Kind, Harness: cfg.Harness, CreatedAt: c.now, UpdatedAt: c.now})
+	if err != nil {
+		return domain.SessionRecord{}, 0, 0, err
+	}
+	if cfg.Admit == nil {
+		return rec, len(cfg.Prompt), 0, nil
+	}
+	if err := cfg.Admit(ctx, rec); err != nil {
+		_, deleteErr := c.store.DeleteSession(ctx, rec.ID)
+		return domain.SessionRecord{}, 0, 0, errors.Join(err, deleteErr)
+	}
+	return rec, len(cfg.Prompt), 0, nil
+}
+
+// Against the real store, concurrent spawns of one PR admit exactly one. The
+// claim transaction is the reservation, so every other request is refused with
+// the owner and leaves no session behind.
+func TestSpawnClaimAdmitsOneOfConcurrentSpawns(t *testing.T) {
+	st := sqlitetest.MustOpen(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := st.UpsertProject(ctx, domain.ProjectRecord{ID: "mer", Path: "/tmp/mer", RepoOriginURL: "https://github.com/acme/repo", RegisteredAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewWithDeps(Deps{Manager: &seedRowCommander{store: st, now: now}, Store: st, SCM: openAdmissionPR()})
+
+	const requests = 8
+	errs := make(chan error, requests)
+	var wg sync.WaitGroup
+	for range requests {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _, _, err := svc.Spawn(ctx, mergeSpawnClaim(ports.SpawnConfig{Kind: domain.KindWorker, Harness: domain.HarnessCodex}, "mer", &ports.SpawnClaim{PR: "7", NoTakeover: true}))
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+
+	sessions, err := st.ListSessions(ctx, "mer")
+	if err != nil || len(sessions) != 1 {
+		t.Fatalf("sessions left = %d (err %v), want exactly the one that was admitted", len(sessions), err)
+	}
+	owner, found, err := st.PROwner(ctx, admissionPR)
+	if err != nil || !found || owner != sessions[0].ID {
+		t.Fatalf("PR owner = %q, %v, %v; want the remaining session %q", owner, found, err, sessions[0].ID)
+	}
+	admitted := 0
+	for err := range errs {
+		if err == nil {
+			admitted++
+			continue
+		}
+		if got := refusal(err); got == nil || got.Code != "SPAWN_PR_ALREADY_OWNED" || got.Details["ownerSessionId"] != string(owner) {
+			t.Fatalf("refusal = %+v, err = %v", got, err)
+		}
+	}
+	if admitted != 1 {
+		t.Fatalf("admitted %d of %d concurrent spawns, want 1", admitted, requests)
+	}
+}
+
+// A spawn that names a PR is refused before anything is created while another
+// live session holds it. A review-only holder never yields, not even to an
+// allowed takeover, and no owner is messaged or changed.
+func TestSpawnClaimRefusesBeforeLaunch(t *testing.T) {
+	worker := func(state domain.ActivityState) *domain.SessionRecord {
+		return &domain.SessionRecord{ID: "mer-2", ProjectID: "mer", Kind: domain.KindWorker, Activity: domain.Activity{State: state}}
+	}
+	reviewer := &domain.SessionRecord{ID: "rev-1", ProjectID: "mer", Kind: domain.KindWorker, ReviewOnly: true, Activity: domain.Activity{State: domain.ActivityIdle}}
+
+	for _, tc := range []struct {
+		name       string
+		owner      *domain.SessionRecord
+		noTakeover bool
+		wantCode   string
+		wantRoute  string
+	}{
+		{"review-only holder", reviewer, true, "SPAWN_PR_ROLE_CONFLICT", "role-conflict"},
+		{"review-only holder, takeover allowed", reviewer, false, "SPAWN_PR_ROLE_CONFLICT", "role-conflict"},
+		{"idle owner", worker(domain.ActivityIdle), true, "SPAWN_PR_ALREADY_OWNED", "deliver"},
+		{"busy owner", worker(domain.ActivityActive), true, "SPAWN_PR_ALREADY_OWNED", "queue"},
+		{"owner waiting for the user", worker(domain.ActivityBlocked), true, "SPAWN_PR_ALREADY_OWNED", "unblock"},
+		{"owner agent exited", worker(domain.ActivityExited), true, "SPAWN_PR_ALREADY_OWNED", "resume"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, cmd, _ := newAdmissionService(t, tc.owner, &fakePRClaimer{}, openAdmissionPR())
+			_, _, _, err := svc.Spawn(context.Background(), ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, Claim: &ports.SpawnClaim{PR: "7", NoTakeover: tc.noTakeover}})
+			got := refusal(err)
+			if got == nil || got.Code != tc.wantCode || got.Details["route"] != tc.wantRoute || got.Details["ownerSessionId"] != string(tc.owner.ID) || got.Details["pr"] != admissionPR {
+				t.Fatalf("refusal = %+v, err = %v", got, err)
+			}
+			if cmd.spawnCalls != 0 {
+				t.Fatalf("spawned %d session(s) for a PR another session holds", cmd.spawnCalls)
+			}
+			if len(cmd.sent) != 0 || !reviewer.ReviewOnly {
+				t.Fatalf("refusal messaged or changed the owner: sent=%v reviewOnly=%v", cmd.sent, reviewer.ReviewOnly)
+			}
+		})
+	}
+
+	ended := &domain.SessionRecord{ID: "mer-3", ProjectID: "mer", Kind: domain.KindWorker, IsTerminated: true}
+	for _, tc := range []struct {
+		name       string
+		owner      *domain.SessionRecord
+		noTakeover bool
+	}{
+		{"takeover allowed", worker(domain.ActivityIdle), false},
+		{"owner ended", ended, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			claimer := &fakePRClaimer{out: errorFreeClaimOutcome{ports.ClaimOutcome{PreviousOwner: tc.owner.ID, OwnerTerminated: tc.owner.IsTerminated}}}
+			svc, cmd, _ := newAdmissionService(t, tc.owner, claimer, openAdmissionPR())
+			claim := &ports.SpawnClaim{PR: "7", NoTakeover: tc.noTakeover}
+			if _, _, _, err := svc.Spawn(context.Background(), ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, Claim: claim}); err != nil {
+				t.Fatalf("spawn: %v", err)
+			}
+			if cmd.spawnCalls != 1 || claim.URL != admissionPR || len(claim.TakenOverFrom) != 1 || claim.TakenOverFrom[0] != tc.owner.ID || claim.DonorTerminated != tc.owner.IsTerminated {
+				t.Fatalf("spawns=%d claim=%+v, want one spawn taking over from %s", cmd.spawnCalls, claim, tc.owner.ID)
+			}
+		})
+	}
+}
+
+// The claim made on the seed row is the reservation. A request that arrives
+// after it meets the owner before anything is created, and one that loses the
+// PR in the claim itself is refused the same way.
+func TestSpawnClaimReservesOncePerPR(t *testing.T) {
+	claimer := &fakePRClaimer{}
+	svc, cmd, st := newAdmissionService(t, nil, claimer, openAdmissionPR())
+	cfg := ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, Claim: &ports.SpawnClaim{PR: "7", NoTakeover: true}}
+	if _, _, _, err := svc.Spawn(context.Background(), cfg); err != nil {
+		t.Fatalf("first spawn: %v", err)
+	}
+	if !claimer.called || claimer.gotPR.SessionID != "mer-9" || claimer.gotPR.URL != admissionPR || cfg.Claim.URL != admissionPR {
+		t.Fatalf("reservation = %+v claim=%+v, want the seed row owning %s", claimer.gotPR, cfg.Claim, admissionPR)
+	}
+
+	st.prOwners[admissionPR] = "mer-9"
+	st.sessions["mer-9"] = domain.SessionRecord{ID: "mer-9", ProjectID: "mer", Kind: domain.KindWorker, Activity: domain.Activity{State: domain.ActivityIdle}}
+	second := &ports.SpawnClaim{PR: admissionPR, NoTakeover: true}
+	_, _, _, err := svc.Spawn(context.Background(), ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, Claim: second})
+	if got := refusal(err); got == nil || got.Code != "SPAWN_PR_ALREADY_OWNED" || got.Details["ownerSessionId"] != "mer-9" {
+		t.Fatalf("second request = %+v, err = %v", got, err)
+	}
+	if cmd.spawnCalls != 1 {
+		t.Fatalf("spawns = %d, want only the first", cmd.spawnCalls)
+	}
+
+	for _, tc := range []struct {
+		owner    *domain.SessionRecord
+		wantCode string
+	}{
+		{&domain.SessionRecord{ID: "mer-2", ProjectID: "mer", Kind: domain.KindWorker}, "SPAWN_PR_ALREADY_OWNED"},
+		{&domain.SessionRecord{ID: "rev-1", ProjectID: "mer", Kind: domain.KindWorker, ReviewOnly: true}, "SPAWN_PR_ROLE_CONFLICT"},
+	} {
+		svc, _, _ := newAdmissionService(t, tc.owner, &fakePRClaimer{err: ports.PRClaimedByActiveSessionError{Owner: tc.owner.ID}}, openAdmissionPR())
+		_, _, _, err := svc.Spawn(context.Background(), ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, Claim: &ports.SpawnClaim{PR: "7", NoTakeover: true}})
+		if got := refusal(err); got == nil || got.Code != tc.wantCode || got.Details["ownerSessionId"] != string(tc.owner.ID) {
+			t.Fatalf("request that lost the claim = %+v, err = %v", got, err)
+		}
+	}
+}
+
+// A PR is identified by its repository, never by the bare number.
+func TestSpawnClaimIsScopedToTheCanonicalRepository(t *testing.T) {
+	owner := &domain.SessionRecord{ID: "mer-2", ProjectID: "mer", Kind: domain.KindWorker}
+	worker := ports.SpawnConfig{Kind: domain.KindWorker, Harness: domain.HarnessCodex}
+
+	svc, cmd, st := newAdmissionService(t, owner, &fakePRClaimer{}, openAdmissionPR())
+	st.projects["other"] = domain.ProjectRecord{ID: "other", RepoOriginURL: "https://github.com/other/repo"}
+	other := &ports.SpawnClaim{PR: "7", NoTakeover: true}
+	if _, _, _, err := svc.Spawn(context.Background(), mergeSpawnClaim(worker, "other", other)); err != nil {
+		t.Fatalf("same number in another repository: %v", err)
+	}
+	if cmd.spawnCalls != 1 || other.URL != "https://github.com/other/repo/pull/7" {
+		t.Fatalf("spawns=%d claim=%+v, want other/repo#7 spawned", cmd.spawnCalls, other)
+	}
+
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", RepoOriginURL: "https://github.com/acme/repo", Config: domain.ProjectConfig{CanonicalRepoURL: "https://github.com/acme/canonical"}}
+	canonical := &ports.SpawnClaim{PR: "7", NoTakeover: true}
+	if _, _, _, err := svc.Spawn(context.Background(), mergeSpawnClaim(worker, "mer", canonical)); err != nil {
+		t.Fatalf("bare number in the canonical repository: %v", err)
+	}
+	if canonical.URL != "https://github.com/acme/canonical/pull/7" {
+		t.Fatalf("bare number resolved to %q, want the canonical repository", canonical.URL)
+	}
+
+	foreign := &ports.SpawnClaim{PR: "https://github.com/other/repo/pull/7", NoTakeover: true}
+	before := cmd.spawnCalls
+	_, _, _, err := svc.Spawn(context.Background(), mergeSpawnClaim(worker, "mer", foreign))
+	if !errors.Is(err, ErrProjectMismatch) || cmd.spawnCalls != before {
+		t.Fatalf("PR outside the project = %v (spawns %d), want ErrProjectMismatch before launch", err, cmd.spawnCalls)
+	}
+}
+
+// A spawn that cannot prove the PR is free holds instead of launching blind.
+func TestSpawnClaimHoldsWhenOwnershipCannotBeChecked(t *testing.T) {
+	worker := ports.SpawnConfig{Kind: domain.KindWorker, Harness: domain.HarnessCodex, Claim: &ports.SpawnClaim{PR: "7", NoTakeover: true}}
+
+	svc, cmd, _ := newAdmissionService(t, nil, &fakePRClaimer{}, fakeSCM{fetchErr: errors.New("gh: connection reset")})
+	_, _, _, err := svc.Spawn(context.Background(), mergeSpawnClaim(worker, "mer", worker.Claim))
+	if !errors.Is(err, ErrSCMUnavailable) || cmd.spawnCalls != 1 {
+		t.Fatalf("provider down = %v (spawns %d), want ErrSCMUnavailable from the reservation", err, cmd.spawnCalls)
+	}
+
+	svc, cmd, _ = newAdmissionService(t, nil, &fakePRClaimer{}, nil)
+	_, _, _, err = svc.Spawn(context.Background(), mergeSpawnClaim(worker, "mer", worker.Claim))
+	if !errors.Is(err, ErrSCMUnavailable) || cmd.spawnCalls != 0 {
+		t.Fatalf("no provider = %v (spawns %d), want a hold before launch", err, cmd.spawnCalls)
+	}
+
+	svc, cmd, st := newAdmissionService(t, nil, &fakePRClaimer{}, openAdmissionPR())
+	st.prOwners[admissionPR] = "ghost"
+	_, _, _, err = svc.Spawn(context.Background(), mergeSpawnClaim(worker, "mer", worker.Claim))
+	if err == nil || cmd.spawnCalls != 0 {
+		t.Fatalf("unreadable owner = %v (spawns %d), want a hold before launch", err, cmd.spawnCalls)
+	}
+
+	svc, cmd, _ = newAdmissionService(t, nil, &fakePRClaimer{}, openAdmissionPR())
+	orchestrator := mergeSpawnClaim(worker, "mer", &ports.SpawnClaim{PR: "7"})
+	orchestrator.Kind = domain.KindOrchestrator
+	if _, _, _, err := svc.Spawn(context.Background(), orchestrator); !errors.Is(err, ErrSessionNotClaimable) || cmd.spawnCalls != 0 {
+		t.Fatalf("orchestrator claim = %v (spawns %d)", err, cmd.spawnCalls)
+	}
+
+	svc, cmd, _ = newAdmissionService(t, nil, &fakePRClaimer{}, openAdmissionPR())
+	_, _, _, err = svc.Spawn(context.Background(), mergeSpawnClaim(worker, "", worker.Claim))
+	if got := refusal(err); got == nil || got.Code != "STANDALONE_PROJECT_FEATURE_UNSUPPORTED" || cmd.spawnCalls != 0 {
+		t.Fatalf("standalone claim = %v (spawns %d)", err, cmd.spawnCalls)
+	}
+}

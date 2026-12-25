@@ -14,7 +14,7 @@ ao spawn [flags]
 | Flag | Meaning | Default / Required |
 |---|---|---|
 | `--branch string` | Branch for the session worktree | `ao/<session-id>/root` |
-| `--claim-pr string` | Claim an existing PR for authorized implementation continuation. Omit for review-only work | - |
+| `--claim-pr string` | Claim PR ownership metadata only, before the session's workspace and agent start. The daemon refuses the spawn and creates nothing when a review-only session holds the PR, or when another active session owns it and `--no-takeover` is set; the error names that session and what to do with it. Omit for review-only work | - |
 | `--kind string` | Session role: `worker` or `orchestrator` | `worker` |
 | `--harness string` | Agent harness to use (see list below) | Project `worker.agent`; required if the project has none |
 | `--issue string` | Issue id to associate with the session | - |
@@ -23,7 +23,7 @@ ao spawn [flags]
 | `--name string` | Display name shown in the sidebar (max 100 characters) | Required |
 | `--mode chat\|tui` | Initial session interface; Chat requires harness support | Daemon default, otherwise Terminal UI |
 | `--output artifact` | Ask the worker for a file in its artifact directory instead of a PR | Ordinary task |
-| `--no-takeover` | Refuse if another active session owns the claimed PR (requires `--claim-pr`) | - |
+| `--no-takeover` | Refuse the spawn if another active session owns the PR (requires `--claim-pr`) | - |
 | `-p, --project string` | Project id to spawn the session in | Optional when `--standalone` is used; defaults to `AO_PROJECT_ID` or the current repo's registered project |
 | `--standalone` | Spawn a projectless worker session in an AO-managed directory | Disabled when `--project` is set |
 | `--prompt string` | Initial prompt for the agent | - |

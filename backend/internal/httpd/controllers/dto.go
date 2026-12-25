@@ -581,6 +581,13 @@ type SpawnSessionRequest struct {
 	// delivery. Used by the unified PR review entrypoint for foreign PRs.
 	ReviewOnly bool `json:"reviewOnly,omitempty"`
 
+	// ClaimPr is a PR/MR to reserve for the new session. The daemon checks the
+	// PR's owner before creating anything and claims it before the workspace and
+	// agent are built. An active review-only owner, or an active owner under
+	// claimNoTakeover, refuses the spawn with nothing created.
+	ClaimPr         string `json:"claimPr,omitempty" maxLength:"512"`
+	ClaimNoTakeover bool   `json:"claimNoTakeover,omitempty"`
+
 	// DisplayName is the sidebar label for the session, capped at 100 characters.
 	// `ao spawn --name` always sets it; other clients (e.g. the desktop new-task
 	// dialog) may omit it and fall back to the session id in the read model.
@@ -620,6 +627,17 @@ type SpawnSessionResponse struct {
 	Session           SessionView `json:"session"`
 	PromptBytes       int         `json:"promptBytes"`
 	SystemPromptBytes int         `json:"systemPromptBytes"`
+	// Claim reports the PR the spawn reserved, when the request asked for one.
+	Claim *SpawnClaimView `json:"claim,omitempty"`
+}
+
+// SpawnClaimView is the PR ownership a spawn reserved before building anything.
+type SpawnClaimView struct {
+	URL string `json:"url"`
+	// TakenOverFrom lists the session that owned the PR before this spawn.
+	TakenOverFrom []domain.SessionID `json:"takenOverFrom,omitempty"`
+	// DonorTerminated reports that the previous owner had already ended.
+	DonorTerminated bool `json:"donorTerminated,omitempty"`
 }
 
 // SwitchAgentRequest is the body of POST /api/v1/sessions/{sessionId}/switch-agent.
