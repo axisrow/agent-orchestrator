@@ -11,6 +11,7 @@ import {
 	type SessionStatus,
 } from "@aoagents/product-ui";
 
+import type { components } from "../../api/schema";
 import type { ReviewerHarnessId } from "../lib/reviewer-harnesses";
 
 export { toKanbanColumn, toSessionActivity, toSessionStatus };
@@ -110,15 +111,7 @@ export type SessionProvisionStep = {
  * measured against their limit, the last failure, and when the next automatic
  * attempt fires. Absent while no automatic retry is in play.
  */
-export type SessionProvisionAttempts = {
-	attempts: number;
-	limit: number;
-	lastError?: string;
-	/** ISO timestamp of the next automatic attempt, while one is scheduled. */
-	nextRetryAt?: string | null;
-	/** The episode has closed (budget spent, or a failure no retry can fix). */
-	done?: boolean;
-};
+export type SessionProvisionAttempts = components["schemas"]["DomainSessionProvisionAttempts"];
 
 	/** The session's current launch still runs a harness release an update has replaced. */
 export type SessionStaleBinary = { version: string; since: string; switchFailedAt?: string };
