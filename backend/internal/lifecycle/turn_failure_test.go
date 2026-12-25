@@ -2,6 +2,7 @@ package lifecycle
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -298,7 +299,8 @@ func TestTurnFailureClearedByNewNativeIdentity(t *testing.T) {
 	}
 }
 
-// Known classes keep their own semantics and never record a failure fact.
+// A waiting stop-failure that carries no refusal fact — nothing refused the
+// turn by status or reason — records nothing.
 func TestTurnFailureKnownLimitRecordsNothing(t *testing.T) {
 	base := time.Now().UTC().Truncate(time.Second)
 	m, st, _ := newManager()
@@ -310,7 +312,93 @@ func TestTurnFailureKnownLimitRecordsNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := recordedFailure(t, m, st, "mer-1"); got != nil {
-		t.Fatalf("a known rate/usage-limit failure recorded a fact: %+v", got)
+		t.Fatalf("a waiting turn without a refusal recorded a fact: %+v", got)
+	}
+}
+
+// A refused turn waits for the user and keeps its structured cause (fork issue
+// #496), on synthetic deliveries shaped like the masked samples of the issue:
+// the cause is recorded without a journal read, mirrored into the hook-fact
+// blob the activity projection persists, and a later successful turn clears
+// both.
+func TestTurnFailureRefusedTurnKeepsAndClearsCause(t *testing.T) {
+	base := time.Now().UTC().Truncate(time.Second)
+	failedAt := base.Add(time.Second)
+	reset := failedAt.Add(2 * time.Hour)
+	for _, tc := range []struct{ reason, wantStatus string }{
+		{domain.TurnRefusalRateLimit, domain.TurnDiagIdentified},
+		{domain.TurnRefusalUsageLimit, domain.TurnDiagIdentified},
+		{domain.TurnRefusalModelUnavailable, domain.TurnDiagIdentified},
+		{domain.TurnRefusalUnknown, domain.TurnDiagUnknown},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			detector := &fakeTurnEndDetector{ok: true}
+			m, st, _ := newManager(WithTurnEndDiagnostics(func(domain.AgentHarness) (ports.TranscriptTurnEndDetector, bool) {
+				return detector, true
+			}))
+			// Only a harness with a hook-fact blob keeps a durable copy.
+			rec := turnFailureSession(st, "mer-1", base)
+			rec.Harness = domain.HarnessClaudeCode
+			st.sessions["mer-1"] = rec
+			if err := m.ApplyActivitySignal(ctx, "mer-1", ports.ActivitySignal{
+				Valid: true, State: domain.ActivityWaitingInput, Timestamp: failedAt, Event: "stop-failure", LaunchID: "launch-1",
+				TurnFailure: &domain.TurnFailure{
+					At: failedAt, Source: domain.TurnFailureSourceHook, Class: "api_error", Code: 429,
+					Reason: tc.reason, ProviderCode: 1308, ResetAt: &reset,
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			got := recordedFailure(t, m, st, "mer-1")
+			if got == nil || got.Reason != tc.reason || got.ProviderCode != 1308 ||
+				got.ResetAt == nil || !got.ResetAt.Equal(reset) || got.Status != tc.wantStatus {
+				t.Fatalf("fact = %+v, want the refused turn's cause kept as %s", got, tc.wantStatus)
+			}
+			if detector.calls != 0 {
+				t.Fatalf("a refused turn ran the journal read %d times", detector.calls)
+			}
+			stored, _, err := st.GetSession(ctx, "mer-1")
+			if err != nil || stored.Activity.State != domain.ActivityWaitingInput {
+				t.Fatalf("a refused turn left the waiting pause: %+v %v", stored.Activity, err)
+			}
+			if blob := stored.Metadata.ClaudeActivityFacts + stored.Metadata.CodexActivityFacts; !strings.Contains(blob, `"turnFailure"`) {
+				t.Fatalf("the cause reached no durable blob: %q", blob)
+			}
+
+			if err := m.ApplyActivitySignal(ctx, "mer-1", ports.ActivitySignal{
+				Valid: true, State: domain.ActivityIdle, Timestamp: reset, Event: "stop", LaunchID: "launch-1",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if got := recordedFailure(t, m, st, "mer-1"); got != nil {
+				t.Fatalf("a later successful stop left the stale cause: %+v", got)
+			}
+			stored, _, _ = st.GetSession(ctx, "mer-1")
+			if blob := stored.Metadata.ClaudeActivityFacts + stored.Metadata.CodexActivityFacts; strings.Contains(blob, `"turnFailure"`) {
+				t.Fatalf("a later successful stop left the stale cause in the durable blob: %q", blob)
+			}
+		})
+	}
+}
+
+// An unclassified failure stays a checkpoint fact only (fork issue #498):
+// only a refused turn reaches the durable blob.
+func TestTurnFailureUnclassifiedStaysOutOfTheBlob(t *testing.T) {
+	base := time.Now().UTC().Truncate(time.Second)
+	m, st, _ := newManager()
+	rec := turnFailureSession(st, "mer-1", base)
+	rec.Harness = domain.HarnessClaudeCode
+	st.sessions["mer-1"] = rec
+
+	if err := m.ApplyActivitySignal(ctx, "mer-1", unknownFailureSignal(base.Add(time.Second), 503, "api_error")); err != nil {
+		t.Fatal(err)
+	}
+	if got := recordedFailure(t, m, st, "mer-1"); got == nil || got.Reason != "" {
+		t.Fatalf("fact = %+v, want the unclassified failure kept as a checkpoint fact", got)
+	}
+	stored, _, _ := st.GetSession(ctx, "mer-1")
+	if strings.Contains(stored.Metadata.ClaudeActivityFacts, `"turnFailure"`) {
+		t.Fatalf("an unclassified failure reached the durable blob: %q", stored.Metadata.ClaudeActivityFacts)
 	}
 }
 

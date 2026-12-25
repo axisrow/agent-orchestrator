@@ -1096,6 +1096,9 @@ retryProjection:
 		if m.foldTurnFailure(ctx, &checkpoint, rec, s, now) {
 			metadataChanged = true
 		}
+		if keepTurnFailureFacts(rec.Harness, &checkpoint) {
+			metadataChanged = true
+		}
 	}
 	if !s.Valid && !metadataChanged {
 		m.mu.Unlock()

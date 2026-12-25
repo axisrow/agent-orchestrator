@@ -511,6 +511,11 @@ type SessionView struct {
 	PRs               []SessionPRFacts      `json:"prs"`
 	ArtifactFiles     []SessionArtifactView `json:"artifactFiles,omitempty"`
 	ActiveAgentSwitch *AgentSwitchView      `json:"activeAgentSwitch,omitempty"`
+	// TurnFailure is the sanitized record of the turn that ended on an error
+	// (fork issues #498, #496): for a refused 429, its reason, the provider's
+	// code, and the reset time the provider stated. Pulled from the domain
+	// Metadata the same way as the fields above; absent without a failure.
+	TurnFailure *domain.TurnFailure `json:"turnFailure,omitempty"`
 }
 
 // SessionArtifactView is one inferred file artifact for a session.
@@ -1642,6 +1647,9 @@ type SetActivityRequest struct {
 	CreatedPRs                   []string                            `json:"createdPRs,omitempty" maxItems:"16" description:"Pull or merge request URLs the finished tool call opened (gh pr create, glab mr create). AO attaches each to the session in the background and never takes one from another active session."`
 	ErrorClass                   string                              `json:"errorClass,omitempty" maxLength:"256" description:"Sanitized StopFailure error-class token (lowercase [a-z0-9_], fork issue #498). Empty when the event arrived without a usable cause; the payload's free text never crosses this boundary."`
 	ErrorStatus                  int                                 `json:"errorStatus,omitempty" description:"Status code reliably parsed from a StopFailure payload's own error details, 0 when none."`
+	ErrorReason                  string                              `json:"errorReason,omitempty" maxLength:"32" description:"What a refused (429) StopFailure turn meant (fork issue #496): rate_limit (provider code 1302), usage_limit (1308) or model_unavailable (1311). Empty when unrecognized; the payload's free text never crosses this boundary."`
+	ErrorProviderCode            int                                 `json:"errorProviderCode,omitempty" description:"Provider's own StopFailure error code (e.g. 1308), 0 when none."`
+	ErrorResetAt                 *time.Time                          `json:"errorResetAt,omitempty" description:"Reset time the provider stated explicitly and that parsed to a plausible instant; only a usage limit states one. Absent otherwise."`
 }
 
 // UsageHookMetadata is the transcript metadata carried by supported Claude

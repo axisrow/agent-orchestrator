@@ -2,6 +2,7 @@ package lifecycle
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"time"
 
@@ -27,11 +28,11 @@ var turnFailureClearingEvents = map[string]bool{
 // checkpoint. It returns whether the record changed, so the projection
 // persists the fact even when the activity state is unchanged.
 //
-// The fact of the failure stays separate from its cause classification: known
-// classes (rate/usage limit) never reach here — their StopFailure deliveries
-// keep their own waiting_input semantics (#475, #496). An unknown delivery
-// records At/Source plus one bounded, read-only journal diagnostic; raw
-// provider text, request ids, and log excerpts never enter the record. A
+// The fact of the failure stays separate from its cause classification: a
+// refused turn that waits for the user keeps its pause and records only the
+// structured cause the hook lifted (#496), without a journal read. An unknown
+// delivery records At/Source plus one bounded, read-only journal diagnostic;
+// raw provider text, request ids, and log excerpts never enter the record. A
 // duplicate delivery of the same failure changes nothing and never reruns the
 // diagnostic.
 func (m *Manager) foldTurnFailure(ctx context.Context, checkpoint *domain.SessionMetadata, rec domain.SessionRecord, s ports.ActivitySignal, now time.Time) bool {
@@ -43,7 +44,8 @@ func (m *Manager) foldTurnFailure(ctx context.Context, checkpoint *domain.Sessio
 		}
 		return false
 	}
-	if s.Event != "stop-failure" || s.State != domain.ActivityIdle || s.TurnFailure == nil {
+	if s.Event != "stop-failure" || s.TurnFailure == nil ||
+		(s.State != domain.ActivityIdle && s.State != domain.ActivityWaitingInput) {
 		return false
 	}
 	incoming := *s.TurnFailure
@@ -58,6 +60,14 @@ func (m *Manager) foldTurnFailure(ctx context.Context, checkpoint *domain.Sessio
 		// record and its one diagnostic stand.
 		return false
 	}
+	if s.State == domain.ActivityWaitingInput {
+		incoming.Status = domain.TurnDiagIdentified
+		if incoming.Reason == "" || incoming.Reason == domain.TurnRefusalUnknown {
+			incoming.Status = domain.TurnDiagUnknown
+		}
+		checkpoint.TurnFailure = &incoming
+		return true
+	}
 	path := strings.TrimSpace(s.TranscriptPath)
 	if path == "" {
 		path = strings.TrimSpace(checkpoint.NativeTranscriptPath)
@@ -65,6 +75,50 @@ func (m *Manager) foldTurnFailure(ctx context.Context, checkpoint *domain.Sessio
 	incoming.Status = m.diagnoseTurnFailure(ctx, rec.Harness, path, &incoming)
 	checkpoint.TurnFailure = &incoming
 	return true
+}
+
+// keepTurnFailureFacts mirrors a refused turn's failure record into the
+// harness's hook-fact blob. Every checkpoint is rebuilt from the stored
+// record, and the activity projection already persists that blob, so the
+// record — with the cause — survives it (fork issue #496). An unclassified
+// failure stays a checkpoint fact only (fork issue #498). It reports whether
+// the blob changed.
+func keepTurnFailureFacts(harness domain.AgentHarness, checkpoint *domain.SessionMetadata) bool {
+	blob := &checkpoint.ClaudeActivityFacts
+	switch harness {
+	case domain.HarnessClaudeCode:
+	case domain.HarnessCodex:
+		blob = &checkpoint.CodexActivityFacts
+	default:
+		return false
+	}
+	failure := checkpoint.TurnFailure
+	if failure != nil && failure.Reason == "" {
+		failure = nil
+	}
+	var facts subagentActivityFacts
+	if *blob != "" {
+		_ = json.Unmarshal([]byte(*blob), &facts)
+	}
+	if sameTurnFailure(facts.TurnFailure, failure) {
+		return false
+	}
+	facts.TurnFailure = failure
+	encoded, err := json.Marshal(facts)
+	if err != nil {
+		return false
+	}
+	*blob = string(encoded)
+	return true
+}
+
+func sameTurnFailure(a, b *domain.TurnFailure) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	x, _ := json.Marshal(a)
+	y, _ := json.Marshal(b)
+	return string(x) == string(y)
 }
 
 // diagnoseTurnFailure runs the ONE bounded, read-only diagnostic for a

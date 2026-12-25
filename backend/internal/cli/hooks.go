@@ -91,6 +91,14 @@ type setActivityAPIRequest struct {
 	// payload's own error details (a stated status/code or a bare provider
 	// rate-limit code), 0 when nothing reliable is there.
 	ErrorStatus int `json:"errorStatus,omitempty"`
+	// ErrorReason is what a refused (429) turn meant (fork issue #496):
+	// rate_limit, usage_limit, or model_unavailable. Empty when unrecognized.
+	ErrorReason string `json:"errorReason,omitempty"`
+	// ErrorProviderCode is the provider's own error code (e.g. 1308), 0 when none.
+	ErrorProviderCode int `json:"errorProviderCode,omitempty"`
+	// ErrorResetAt is the reset time the provider stated explicitly and that
+	// parsed to a plausible instant; absent when it stated none or an unusable one.
+	ErrorResetAt *time.Time `json:"errorResetAt,omitempty"`
 }
 
 type usageHookMetadata struct {
@@ -402,17 +410,18 @@ func hookLaunchID(payload []byte) string {
 
 // hookStopFailureCause lifts the SAFE cause facts from a Claude StopFailure
 // payload (fork issue #498): the provider's error-class token, sanitized to
-// [a-z0-9_], and a status code parsed only from an explicit statement or a
-// bare provider rate-limit code in the error details. Everything else the
-// payload holds — free text, quoted error examples, request ids — stays on
-// this side of the boundary.
-func hookStopFailureCause(payload []byte) (string, int) {
+// [a-z0-9_], a status code parsed only from an explicit statement or a bare
+// provider rate-limit code in the error details, and the structured cause of a
+// refusal (fork issue #496). Everything else the payload holds — free text,
+// quoted error examples, request ids — stays on this side of the boundary.
+func hookStopFailureCause(payload []byte, now time.Time) (string, int, domain.TurnRefusal) {
 	var p struct {
 		Error        string `json:"error"`
 		ErrorDetails string `json:"error_details"`
 	}
 	_ = json.Unmarshal(payload, &p)
-	return domain.SanitizeTurnFailureClass(p.Error), domain.ParseTurnErrorStatus(p.ErrorDetails)
+	refusal := domain.ParseTurnRefusal(p.ErrorDetails, p.Error, now)
+	return domain.SanitizeTurnFailureClass(p.Error), domain.ParseTurnErrorStatus(p.ErrorDetails), refusal
 }
 
 // hookUsageMetadata extracts provider-native usage metadata. It deliberately
@@ -869,9 +878,9 @@ func (c *commandContext) runHook(ctx context.Context, agent, event string) error
 	// the refused status visible next to the pause (#496). A cause-less
 	// delivery keeps both empty — the event alone is the fact, and the daemon
 	// reads the turn journal itself.
-	errorClass, errorStatus := "", 0
+	errorClass, errorStatus, refusal := "", 0, domain.TurnRefusal{}
 	if domain.AgentHarness(agent) == domain.HarnessClaudeCode && event == "stop-failure" {
-		errorClass, errorStatus = hookStopFailureCause(payload)
+		errorClass, errorStatus, refusal = hookStopFailureCause(payload, observedAt)
 	}
 	if !hasActivity && agentSessionID == "" && usage == nil && subagentID == "" && !prMayHaveChanged {
 		// Unknown agent, or an event carrying neither activity nor resumable
@@ -915,6 +924,9 @@ func (c *commandContext) runHook(ctx context.Context, agent, event string) error
 		CreatedPRs:                   createdPRs,
 		ErrorClass:                   errorClass,
 		ErrorStatus:                  errorStatus,
+		ErrorReason:                  refusal.Reason,
+		ErrorProviderCode:            refusal.ProviderCode,
+		ErrorResetAt:                 refusal.ResetAt,
 	}
 	if hasActivity {
 		req.State = string(state)
