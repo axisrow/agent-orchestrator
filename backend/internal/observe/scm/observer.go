@@ -2372,6 +2372,7 @@ func domainFromObservation(sessionID domain.SessionID, sessionRecord domain.Sess
 		AuthorAvatarURL:          obs.PR.AuthorAvatarURL,
 		BaseSHA:                  obs.PR.BaseSHA,
 		MergeCommitSHA:           obs.PR.MergeCommitSHA,
+		MergedBy:                 obs.PR.MergedBy,
 		ProviderState:            obs.PR.ProviderState,
 		ProviderMergeable:        obs.PR.ProviderMergeable,
 		ProviderMergeStateStatus: obs.PR.ProviderMergeStateStatus,

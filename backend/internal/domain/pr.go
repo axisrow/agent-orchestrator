@@ -85,6 +85,7 @@ type PullRequest struct {
 	AuthorAvatarURL string
 	BaseSHA         string
 	MergeCommitSHA  string
+	MergedBy        string
 
 	ProviderState            string
 	ProviderMergeable        string

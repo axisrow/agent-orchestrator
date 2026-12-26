@@ -254,6 +254,22 @@ query values are redacted.
 
 `go run .` in `backend/` remains a compatibility wrapper around the daemon.
 
+Use `ao pr passport <pr-url>` to read the daemon's local JSON report.
+For each head, match the session ID and include configuration events up to
+`throughSeq` (zero means no captured settings). These are worker associations
+at first observation, not commit authorship. Terminal launch IDs and chat
+controller generations identify runs. Empty settings are unavailable.
+Session usage comes from native usage records with an observed billing provider
+and can span multiple launches. The actual backend model remains unknown.
+A review's `matchesHead` only compares SHAs. It grants no merge authority.
+A shared GitHub merge actor supplies no evidence of owner authorization.
+
+`ao pr passport --compact <pr-url>` prints the PR number, head, associated worker
+count and a digest of the daemon JSON for a check or comment. A repeated read
+of the same snapshot yields the same summary. This digest identifies a report
+and does not authenticate a publisher. Neither command posts to GitHub.
+Keep the full report local because it contains internal IDs and route hosts.
+
 PR actions are available through `ao pr merge` and
 `ao pr resolve-comments`. Review actions are available through `ao review ls`,
 `ao review trigger` (also `execute` and `restart`), `ao review cancel` (also

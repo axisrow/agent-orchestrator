@@ -490,3 +490,35 @@ func TestPRResolveCommentsRequiresPRNumber(t *testing.T) {
 		t.Fatalf("exit code = %d, want 2; err=%v", got, err)
 	}
 }
+
+type passportStore struct{ gateStore }
+
+func (s passportStore) PRPassport(_ context.Context, ref string, n int) (domain.PRPassport, bool, error) {
+	if n != 42 || ref != prMergeTestURL {
+		return domain.PRPassport{}, false, nil
+	}
+	return domain.PRPassport{URL: ref, HeadSHA: prMergeTestHeadSHA}, true, nil
+}
+
+func TestPRPassport(t *testing.T) {
+	cfg := setConfigEnv(t)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	svc := prsvc.NewActionService(prsvc.ActionDeps{Store: passportStore{}, Logger: log})
+	srv := httptest.NewServer(httpd.NewRouterWithControl(config.Config{}, log, nil, httpd.APIDeps{PRs: svc}, httpd.ControlDeps{}))
+	defer srv.Close()
+	writeRunFileFor(t, cfg, srv)
+	out, stderr, err := executeCLI(t, aliveDeps(), "pr", "passport", prMergeTestURL)
+	if err != nil || !json.Valid([]byte(out)) || !strings.Contains(out, prMergeTestHeadSHA) {
+		t.Fatalf("output %s %s %v", out, stderr, err)
+	}
+	summary, _, err := executeCLI(t, aliveDeps(), "pr", "passport", "--compact", prMergeTestURL)
+	repeat, _, retryErr := executeCLI(t, aliveDeps(), "pr", "passport", "--compact", prMergeTestURL)
+	if err != nil || retryErr != nil || summary != repeat || !strings.Contains(summary, "reportSha256") || strings.Contains(summary, "github.com") {
+		t.Fatalf("compact %s %v %v", summary, err, retryErr)
+	}
+	for _, args := range [][]string{{"pr", "passport"}, {"pr", "passport", "bad"}, {"pr", "passport", "https://github.com/acme/other/pull/42"}} {
+		if _, _, err := executeCLI(t, aliveDeps(), args...); err == nil {
+			t.Errorf("accepted %v", args)
+		}
+	}
+}

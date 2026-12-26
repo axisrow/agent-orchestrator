@@ -709,3 +709,32 @@ func mapResolveError(err error) error {
 	}
 	return fmt.Errorf("resolve review thread: %w", err)
 }
+
+// Passport resolves by URL and number together. No live refresh, mutation,
+// model inference or authorization decision belongs to this read.
+func (s *ActionService) Passport(ctx context.Context, prID, prURL string) (domain.PRPassport, error) {
+	number, err := parsePRNumber(prID)
+	if err != nil || prURL == "" {
+		return domain.PRPassport{}, ErrInvalidPR
+	}
+	reader, ok := s.store.(interface {
+		PRPassport(context.Context, string, int) (domain.PRPassport, bool, error)
+	})
+	if !ok {
+		return domain.PRPassport{}, ErrUnsupported
+	}
+	report, found, err := reader.PRPassport(ctx, prURL, number)
+	if err != nil {
+		return domain.PRPassport{}, err
+	}
+	if !found {
+		return domain.PRPassport{}, ErrPRNotFound
+	}
+	if !gitSHAPattern.MatchString(report.HeadSHA) {
+		return domain.PRPassport{}, ErrPRPreconditions
+	}
+	for i, review := range report.Reviews {
+		report.Reviews[i].MatchesHead = strings.EqualFold(review.TargetSHA, report.HeadSHA)
+	}
+	return report, nil
+}

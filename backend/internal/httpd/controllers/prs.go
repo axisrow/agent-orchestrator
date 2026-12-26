@@ -25,6 +25,7 @@ type PRsController struct {
 // Register mounts the PR action routes on the supplied router.
 func (c *PRsController) Register(r chi.Router) {
 	r.Get("/prs/{id}", c.get)
+	r.Get("/prs/{id}/passport", c.passport)
 	r.Post("/prs/{id}/merge", c.merge)
 	r.Post("/prs/{id}/resolve-comments", c.resolveComments)
 	r.Get("/prs/{id}/default-branch", c.defaultBranch)
@@ -209,4 +210,18 @@ func providerUnavailableMessage(err error) string {
 		detail = string(runes[:300]) + "…"
 	}
 	return "Pull request provider is unreachable after retries; check the connection and try again. Reason: " + detail
+}
+
+func (c *PRsController) passport(w http.ResponseWriter, r *http.Request) {
+	if c.Svc == nil {
+		apispec.NotImplemented(w, r, "GET", "/api/v1/prs/{id}/passport")
+		return
+	}
+	report, err := c.Svc.Passport(r.Context(), chi.URLParam(r, "id"), strings.TrimSpace(r.URL.Query().Get("prUrl")))
+	if err != nil {
+		writePRError(w, r, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	envelope.WriteJSON(w, http.StatusOK, report)
 }

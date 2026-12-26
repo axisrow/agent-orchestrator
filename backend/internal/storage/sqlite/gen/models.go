@@ -615,6 +615,45 @@ type PRURLAlias struct {
 	CanonicalURL string
 }
 
+type PassportCapture struct {
+	Worker string
+	Turn   string
+}
+
+type PassportEvent struct {
+	Seq            int64
+	SessionID      string
+	RunID          string
+	TaskID         string
+	Harness        string
+	RequestedModel string
+	Effort         string
+	RouteHost      string
+	RouteModel     string
+	TurnID         string
+}
+
+type PassportHead struct {
+	PRURL      string
+	HeadSha    string
+	SessionID  string
+	ThroughSeq int64
+}
+
+type PassportMerge struct {
+	PRURL   string
+	HeadSha string
+	Actor   string
+}
+
+type PassportReview struct {
+	PRURL     string
+	ReviewID  string
+	TargetSha string
+	Author    string
+	State     string
+}
+
 type Project struct {
 	ID            domain.ProjectID
 	Path          string

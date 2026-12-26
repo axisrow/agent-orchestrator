@@ -181,6 +181,14 @@ func writePRRows(ctx context.Context, q *gen.Queries, pr domain.PullRequest, che
 		if err := upsertPRWithIdentity(ctx, q, pr, rejectReassignment); err != nil {
 			return err
 		}
+		if err := q.RecordPassportHead(ctx, pr.URL); err != nil {
+			return fmt.Errorf("record PR association: %w", err)
+		}
+		if pr.Merged && pr.MergedBy != "" && pr.HeadSHA != "" {
+			if err := q.RecordPassportMerge(ctx, gen.RecordPassportMergeParams{PRURL: pr.URL, HeadSha: strings.ToLower(pr.HeadSHA), Actor: pr.MergedBy}); err != nil {
+				return err
+			}
+		}
 	}
 	for _, c := range checks {
 		if err := q.UpsertPRCheck(ctx, genCheckParams(pr.URL, c)); err != nil {
@@ -208,7 +216,13 @@ func writePRRows(ctx context.Context, q *gen.Queries, pr domain.PullRequest, che
 	}
 	if reviewMode == ports.ReviewWriteReplace || reviewMode == ports.ReviewWriteMerge {
 		for _, review := range reviews {
-			if err := q.UpsertPRReview(ctx, genReviewParams(pr.URL, review)); err != nil {
+			params := genReviewParams(pr.URL, review)
+			if params.ReviewID != "" {
+				if err := q.RecordPassportReview(ctx, gen.RecordPassportReviewParams{PRURL: pr.URL, ReviewID: params.ReviewID, TargetSha: params.TargetSha, Author: params.Author, State: params.State}); err != nil {
+					return err
+				}
+			}
+			if err := q.UpsertPRReview(ctx, params); err != nil {
 				return fmt.Errorf("review %q: %w", review.ID, err)
 			}
 		}

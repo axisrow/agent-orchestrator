@@ -4563,6 +4563,58 @@ paths:
       summary: Squash-merge a pull request
       tags:
       - prs
+  /api/v1/prs/{id}/passport:
+    get:
+      operationId: getPRPassport
+      parameters:
+      - description: PR number.
+        in: path
+        name: id
+        required: true
+        schema:
+          description: PR number.
+          type: string
+      - description: The pull request's URL.
+        in: query
+        name: prUrl
+        required: true
+        schema:
+          description: The pull request's URL.
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DomainPRPassport'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "422":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Unprocessable Entity
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Read local PR provenance by exact head
+      tags:
+      - prs
   /api/v1/prs/{id}/resolve-comments:
     post:
       operationId: resolveComments
@@ -15835,6 +15887,90 @@ components:
       - state
       - lastActivityAt
       type: object
+    DomainHeadWorker:
+      properties:
+        headSha:
+          type: string
+        sessionId:
+          type: string
+        throughSeq:
+          format: int64
+          type: integer
+      required:
+      - headSha
+      - sessionId
+      - throughSeq
+      type: object
+    DomainPRPassport:
+      properties:
+        associations:
+          items:
+            $ref: '#/components/schemas/DomainHeadWorker'
+          type: array
+        backendModel:
+          type: string
+        configurations:
+          items:
+            $ref: '#/components/schemas/DomainWorkerConfig'
+          type: array
+        headSha:
+          type: string
+        mergeActor:
+          type: string
+        mergeCommitSha:
+          type: string
+        merged:
+          type: boolean
+        ownerAuthorization:
+          type: string
+        reviews:
+          items:
+            $ref: '#/components/schemas/DomainPassportReview'
+          type: array
+        sessionUsage:
+          items:
+            $ref: '#/components/schemas/DomainUsageModel'
+          type: array
+        url:
+          type: string
+      required:
+      - url
+      - headSha
+      - associations
+      - configurations
+      - sessionUsage
+      - backendModel
+      - reviews
+      - merged
+      - mergeCommitSha
+      - mergeActor
+      - ownerAuthorization
+      type: object
+    DomainPassportReview:
+      properties:
+        id:
+          type: string
+        matchesHead:
+          type: boolean
+        reviewer:
+          type: string
+        source:
+          type: string
+        state:
+          type: string
+        targetSha:
+          type: string
+        verdict:
+          type: string
+      required:
+      - source
+      - id
+      - reviewer
+      - targetSha
+      - state
+      - verdict
+      - matchesHead
+      type: object
     DomainReviewFinding:
       properties:
         body:
@@ -15923,6 +16059,54 @@ components:
       - at
       - source
       - status
+      type: object
+    DomainUsageModel:
+      properties:
+        model:
+          type: string
+        provider:
+          type: string
+        sessionId:
+          type: string
+      required:
+      - sessionId
+      - provider
+      - model
+      type: object
+    DomainWorkerConfig:
+      properties:
+        effort:
+          type: string
+        harness:
+          type: string
+        requestedModel:
+          type: string
+        routeHost:
+          type: string
+        routeModel:
+          type: string
+        runId:
+          type: string
+        seq:
+          format: int64
+          type: integer
+        sessionId:
+          type: string
+        taskId:
+          type: string
+        turnId:
+          type: string
+      required:
+      - seq
+      - sessionId
+      - runId
+      - turnId
+      - taskId
+      - harness
+      - requestedModel
+      - effort
+      - routeHost
+      - routeModel
       type: object
     EndpointsResponse:
       properties:
