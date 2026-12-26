@@ -2410,3 +2410,22 @@ func TestClaudeHookArtifactNudgeFailsOpen(t *testing.T) {
 		t.Fatalf("stdout=%q err=%v", stdout, err)
 	}
 }
+
+func TestNetworkFailureHook(t *testing.T) {
+	t.Setenv("AO_SESSION_ID", "ao-7")
+	cfg := setConfigEnv(t)
+	srv, capture := activityServer(t, http.StatusOK, `{"ok":true}`)
+	writeRunFileFor(t, cfg, srv)
+	payload := `{"session_id":"native-3","hook_event_name":"StopFailure","error":"api_error","error_details":"API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)"}`
+	_, _, err := executeCLI(t, Deps{In: strings.NewReader(payload), ProcessAlive: func(int) bool { return true }}, "hooks", "claude-code", "stop-failure")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req setActivityAPIRequest
+	if err := json.Unmarshal([]byte(capture.body), &req); err != nil {
+		t.Fatal(err)
+	}
+	if req.ErrorClass != "enotfound" || req.State != "idle" || strings.Contains(capture.body, "reach the API") {
+		t.Fatalf("bad projection: %s", capture.body)
+	}
+}

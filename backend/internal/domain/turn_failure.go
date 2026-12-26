@@ -51,7 +51,12 @@ const (
 // status. Raw provider messages, prompts, request ids and log excerpts never
 // reach this record.
 type TurnFailure struct {
-	At time.Time `json:"at"`
+	// NetworkState distinguishes an observed DNS error from route readiness
+	// and a continuation whose start the runtime actually confirmed.
+	NetworkState    string     `json:"networkState,omitempty"`
+	NextCheckAt     *time.Time `json:"nextCheckAt,omitempty"`
+	NetworkAttempts int        `json:"networkAttempts,omitempty"`
+	At              time.Time  `json:"at"`
 	// Source is the evidence origin: hook or transcript.
 	Source string `json:"source"`
 	// Class is the sanitized provider error-class token (e.g. api_error) when
@@ -202,6 +207,11 @@ var turnErrorContextRe = regexp.MustCompile(`(?i)(?:status(?:\s*code)?|code|http
 // provider rate-limit codes match bare: other three-digit numbers are too
 // likely to be fragments of ids or quoted log text.
 var turnErrorBareRe = regexp.MustCompile(`\b(429|529)\b`)
+
+// IsClaudeDNSFailure accepts only the full diagnosis on an API error boundary.
+func IsClaudeDNSFailure(details string) bool {
+	return strings.TrimSpace(details) == "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)"
+}
 
 // ParseTurnErrorStatus extracts a provider status code from a failure's own
 // error details. It reads only explicit statements — a status/code/http

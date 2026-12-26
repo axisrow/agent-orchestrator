@@ -5604,6 +5604,10 @@ export interface components {
             at: string;
             class?: string;
             code?: number;
+            networkAttempts?: number;
+            networkState?: string;
+            /** Format: date-time */
+            nextCheckAt?: null | string;
             providerCode?: number;
             reason?: string;
             /** Format: date-time */

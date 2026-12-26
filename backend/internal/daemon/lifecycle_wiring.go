@@ -26,6 +26,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/config"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/lifecycle"
+	"github.com/aoagents/agent-orchestrator/backend/internal/observe"
 	activityobserver "github.com/aoagents/agent-orchestrator/backend/internal/observe/activity"
 	artifactsobserver "github.com/aoagents/agent-orchestrator/backend/internal/observe/artifacts"
 	"github.com/aoagents/agent-orchestrator/backend/internal/observe/reaper"
@@ -62,6 +63,7 @@ type lifecycleStack struct {
 	reaperDone       <-chan struct{}
 	activityDone     <-chan struct{}
 	turnFailureDone  <-chan struct{}
+	networkDone      <-chan struct{}
 	artifactsDone    <-chan struct{}
 	autoReviewDone   <-chan struct{}
 	scmDone          <-chan struct{}
@@ -95,7 +97,12 @@ func startLifecycle(ctx context.Context, dataDir string, store *sqlite.Store, ru
 	turnFailurePoller := activityobserver.NewTurnFailureObserver(store, lcm, agents, activityobserver.TurnFailureConfig{Logger: logger})
 	artifactVersions := artifactversions.New(store, dataDir, logger)
 	artifactsPoller := artifactsobserver.New(store, lcm, artifactVersions, artifactsobserver.Config{Logger: logger})
+	var networkDone <-chan struct{}
+	if poll := lcm.NetworkPoll(store.ListAllSessions); poll != nil {
+		networkDone = observe.StartPollLoop(ctx, activityobserver.DefaultTurnFailureTick, poll, logger, "terminal network recovery")
+	}
 	return &lifecycleStack{
+		networkDone:      networkDone,
 		LCM:              lcm,
 		ArtifactVersions: artifactVersions,
 		runtimeReaper:    rp,
@@ -206,6 +213,9 @@ func (l *lifecycleStack) Stop() {
 	}
 	if l.turnFailureDone != nil {
 		<-l.turnFailureDone
+	}
+	if l.networkDone != nil {
+		<-l.networkDone
 	}
 	if l.artifactsDone != nil {
 		<-l.artifactsDone

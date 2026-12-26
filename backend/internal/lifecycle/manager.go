@@ -344,6 +344,7 @@ type Manager struct {
 	// adapter via WithUrgentNudgeGate; the default answers false, so an unknown
 	// harness never takes an urgent write while waiting_input.
 	urgentNudgeWaitingInputSafe func(domain.AgentHarness) bool
+	networkProvider             NetworkProvider
 	// turnEndDiagnostics resolves the turn-journal detector for the one
 	// read-only unknown-failure diagnostic (fork issue #498). Nil-unwired
 	// resolvers leave hook-reported failures unverified instead of invented.

@@ -1,0 +1,21 @@
+{
+  "session": "worker-1",
+  "generation": 7,
+  "turn": "turn-9",
+  "worktree": "/synthetic/task-1",
+  "task": "task-1",
+  "route": "provider.invalid/via/proxy.invalid",
+  "event": "stop-failure",
+  "payload": {
+    "error": "api_error",
+    "error_details": "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)"
+  },
+  "at": 10800,
+  "state": "idle",
+  "outcome": "unfinished",
+  "execution": "confirmed-stranded",
+  "authorized": true,
+  "cancelled": false,
+  "dependenciesReady": true,
+  "quotaReady": true
+}

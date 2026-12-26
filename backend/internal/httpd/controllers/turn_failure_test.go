@@ -142,3 +142,25 @@ func TestTurnFailureFromRequest(t *testing.T) {
 		}
 	})
 }
+
+func TestNetworkFailureProjection(t *testing.T) {
+	at := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	f := turnFailureFromRequest(domain.ActivityIdle, SetActivityRequest{ObservedAt: at, Event: "stop-failure", ErrorClass: "enotfound"})
+	if f == nil || f.Class != "enotfound" || f.Code != 0 || f.Reason != "" {
+		t.Fatalf("unexpected refusal: %+v", f)
+	}
+	next := at.Add(3 * time.Second)
+	f.NetworkState = "Waiting for Network"
+	f.NextCheckAt = &next
+	r := domain.Session{Status: domain.StatusMergeable}
+	r.Metadata.TurnFailure = f
+	b, err := json.Marshal(sessionView(nil, r))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"status":"mergeable"`, `"networkState":"Waiting for Network"`, `"nextCheckAt":"2026-12-26T10:00:03Z"`} {
+		if !strings.Contains(string(b), want) {
+			t.Fatalf("missing %s in %s", want, b)
+		}
+	}
+}
