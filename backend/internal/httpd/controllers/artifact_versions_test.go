@@ -31,6 +31,7 @@ type fakeArtifactVersions struct {
 	versions []domain.SessionArtifactVersion // oldest first
 	blobs    map[string]string               // sha256 -> content
 	// snapshotErr fails Snapshot; afterSnapshot runs once it kept the content.
+	deleteHook    func() error
 	snapshotErr   error
 	afterSnapshot func()
 }
@@ -104,6 +105,9 @@ func (f *fakeArtifactVersions) RecordSave(_ context.Context, _ domain.SessionRec
 }
 
 func (f *fakeArtifactVersions) DeleteVersions(_ context.Context, _ domain.SessionRecord, relPath string) error {
+	if f.deleteHook != nil {
+		return f.deleteHook()
+	}
 	kept := f.versions[:0]
 	for _, v := range f.versions {
 		if v.Path != relPath {

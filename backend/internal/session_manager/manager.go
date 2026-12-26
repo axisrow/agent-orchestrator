@@ -6844,7 +6844,12 @@ func (m *Manager) cleanupArtifactDir(id domain.SessionID) {
 	if dir == "" {
 		return
 	}
-	if err := os.RemoveAll(dir); err != nil {
+	// Spawn rollback owns only the empty reservation. A report or even
+	// an unlisted entry makes this directory ineligible for cleanup.
+	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
+		return
+	}
+	if err := os.Remove(dir); err != nil && !os.IsNotExist(err) {
 		m.logger.Warn("artifact dir cleanup failed", "session", id, "path", dir, "err", err)
 	}
 }
