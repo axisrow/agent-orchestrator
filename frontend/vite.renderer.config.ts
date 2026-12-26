@@ -242,7 +242,7 @@ export default defineConfig({
 		testTimeout: 20_000,
 		// Anchor node_modules at any depth: a bare "node_modules/**" replaces
 		// vitest's default "**/node_modules/**" and only matches the root.
-		exclude: ["**/node_modules/**", "dist/**", "dist-electron/**", "e2e/**"],
+		exclude: ["**/node_modules/**", "dist/**", "dist-electron/**", "e2e/**", "e2e-daemon/**"],
 		globals: true,
 		setupFiles: "./src/renderer/test/setup.ts",
 	},

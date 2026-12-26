@@ -28,7 +28,10 @@ export function useSessionQA(sessionId: string, hostId: string | undefined, enab
 				params: { path: { sessionId } },
 			});
 			if (error) throw new Error(apiErrorMessage(error));
-			return data ?? null;
+			if (!data || !["off", "manual", "auto"].includes(data.mode) || !Array.isArray(data.prs) || !Array.isArray(data.runs)) {
+				throw new Error("Invalid QA response");
+			}
+			return data;
 		},
 	});
 }
@@ -38,7 +41,9 @@ function stateFor(qa: SessionQA, pr: PR) {
 }
 
 export function qaAllowsMerge(qa: SessionQA | null | undefined, pr: PR) {
-	if (!qa || qa.mode === "off") return true;
+	if (!qa) return false;
+	if (qa.mode === "off") return true;
+	if (qa.mode !== "manual" && qa.mode !== "auto") return false;
 	const run = stateFor(qa, pr)?.run;
 	return run?.status === "complete" && run.verdict === "passed" && run.targetSha === pr.headSha && run.prUrl === pr.url;
 }

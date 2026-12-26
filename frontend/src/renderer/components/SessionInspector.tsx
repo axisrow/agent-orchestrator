@@ -1015,7 +1015,10 @@ function PRSummaryCard({
 	// Merge acts on the snapshot, so it must be fresh: stale facts keep the
 	// button down until the refresh below reconciles them (#338).
 	// Merging an already-merged PR stays safe on its own (#315).
-	const canMerge = !qa?.isError && qaAllowsMerge(qa?.data, pr) && prCanMerge(pr, aoReview) && !prFactsStale(pr) && Boolean(pr.url && pr.headSha);
+	// Local QA must be known before offering merge. Cloud and browser-preview
+	// cards have no local QA query and keep their existing merge policy.
+	const qaReady = !qa || (!qa.isError && qaAllowsMerge(qa.data, pr));
+	const canMerge = qaReady && prCanMerge(pr, aoReview) && !prFactsStale(pr) && Boolean(pr.url && pr.headSha);
 	// The browser-only preview has no daemon to peek.
 	usePRFactsRefresh(sessionId, pr, hostId, !cloudOrgId && !usePreviewData);
 	// The repository's default branch, what an ordinary merge targets. A failed
