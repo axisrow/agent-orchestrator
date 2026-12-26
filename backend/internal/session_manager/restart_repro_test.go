@@ -43,7 +43,7 @@ func TestCrashRecoveryReproInterruptedTurn(t *testing.T) {
 }
 
 func TestCrashRecoveryReproControls(t *testing.T) {
-	for _, name := range []string{"idle-worker", "manual-stopped", "quota-blocked", "stale", "missing-native", "healthy", "hibernated", "user-cancel", "archive-pending", "archive-after-schedule"} {
+	for _, name := range []string{"idle-worker", "manual-stopped", "reserved-manual-stop", "reserved-user-cancel", "quota-blocked", "stale", "missing-native", "healthy", "hibernated", "user-cancel", "archive-pending", "archive-after-schedule"} {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
 			m, st, rt, _ := newLifecycleManager()
@@ -59,6 +59,12 @@ func TestCrashRecoveryReproControls(t *testing.T) {
 			case "manual-stopped":
 				rec.Activity.State = domain.ActivityExited
 				rec.Metadata.RuntimeReleasedLaunchID = "launch-old"
+			case "reserved-manual-stop", "reserved-user-cancel":
+				rec.Activity.State = domain.ActivityExited
+				rec.ProvisionAttempts = &domain.SessionProvisionAttempts{Attempts: launchRetryLimit, Limit: launchRetryLimit}
+				if name == "reserved-manual-stop" {
+					rec.Metadata.RuntimeReleasedLaunchID = rec.Metadata.RuntimeLaunchID
+				}
 			case "quota-blocked":
 				rec.Activity.State = domain.ActivityBlocked
 			case "stale":
@@ -82,7 +88,7 @@ func TestCrashRecoveryReproControls(t *testing.T) {
 			if err := m.AutoRestartLaunches(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if name == "user-cancel" {
+			if name == "user-cancel" || name == "reserved-user-cancel" {
 				if len(*deferred) != 1 {
 					t.Fatalf("expected one queued attempt, got %d", len(*deferred))
 				}
