@@ -1343,7 +1343,12 @@ ON CONFLICT (url) DO UPDATE SET
     provider_merge_state_status = excluded.provider_merge_state_status,
     html_url = excluded.html_url,
     created_at_provider = excluded.created_at_provider,
-    updated_at_provider = excluded.updated_at_provider,
+    -- A partial refresh must not erase the ordering evidence for this head.
+    updated_at_provider = CASE
+        WHEN pr.head_sha <> '' AND lower(pr.head_sha) = lower(excluded.head_sha)
+        THEN COALESCE(excluded.updated_at_provider, pr.updated_at_provider)
+        ELSE excluded.updated_at_provider
+    END,
     merged_at_provider = CASE WHEN pr.pr_state = 'merged' AND excluded.pr_state != 'merged' THEN pr.merged_at_provider ELSE excluded.merged_at_provider END,
     closed_at_provider = excluded.closed_at_provider,
     metadata_hash = excluded.metadata_hash,

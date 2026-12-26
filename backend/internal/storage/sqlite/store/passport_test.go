@@ -379,7 +379,7 @@ func TestMarkPRMergedRollsBackPassport(t *testing.T) {
 }
 
 func TestPassportHeadOrder(t *testing.T) {
-	for _, tc := range []string{"provider", "observed", "stale-claim", "merged-claim"} {
+	for _, tc := range []string{"provider", "observed", "stale-claim", "merged-claim", "missing-time", "missing-time-claim"} {
 		t.Run(tc, func(t *testing.T) {
 			ctx := t.Context()
 			s := newTestStore(t)
@@ -393,8 +393,9 @@ func TestPassportHeadOrder(t *testing.T) {
 				t.Fatal(err)
 			}
 			t1 := time.Unix(100, 0).UTC()
-			t2 := t1.Add(time.Second)
-			t3 := t2.Add(time.Second)
+			t2 := time.Unix(200, 0).UTC()
+			t3 := time.Unix(300, 0).UTC()
+			t4 := time.Unix(400, 0).UTC()
 			a := domain.PullRequest{URL: "https://github.com/acme/demo/pull/42", Number: 42, SessionID: w.ID, HeadSHA: strings.Repeat("a", 40), UpdatedAt: t1, ObservedAt: t1, UpdatedAtProvider: t1}
 			b := a
 			b.HeadSHA = strings.Repeat("b", 40)
@@ -423,13 +424,20 @@ func TestPassportHeadOrder(t *testing.T) {
 			}
 			write(a, approval)
 			write(b)
+			if strings.HasPrefix(tc, "missing-time") {
+				// A partial refresh advances the local clock but has no provider time.
+				b.ObservedAt, b.UpdatedAt = t3, t3
+				refresh := b
+				refresh.UpdatedAtProvider = time.Time{}
+				write(refresh)
+			}
 			before := read()
 			if before.HeadSHA != b.HeadSHA || len(before.Reviews) != 1 || before.Reviews[0].MatchesHead {
 				t.Fatalf("unexpected B: %+v", before)
 			}
 			// A late delivery can have a newer local fetch time than the provider facts.
 			if tc != "observed" {
-				a.ObservedAt, a.UpdatedAt = t3, t3
+				a.ObservedAt, a.UpdatedAt = t4, t4
 			}
 			if strings.HasSuffix(tc, "claim") {
 				a.SessionID = z.ID
@@ -446,7 +454,7 @@ func TestPassportHeadOrder(t *testing.T) {
 				t.Errorf("stale A changed passport: %+v", got)
 			}
 			row, ok, err := s.GetPR(ctx, b.URL)
-			if err != nil || !ok || row.SessionID != w.ID || !row.UpdatedAtProvider.Equal(b.UpdatedAtProvider) || !row.ObservedAt.Equal(t2) {
+			if err != nil || !ok || row.SessionID != w.ID || !row.UpdatedAtProvider.Equal(b.UpdatedAtProvider) || !row.ObservedAt.Equal(b.ObservedAt) {
 				t.Errorf("after replay owner=%s provider=%v observed=%v err=%v", row.SessionID, row.UpdatedAtProvider, row.ObservedAt, err)
 			}
 			if b.Merged {
@@ -454,7 +462,7 @@ func TestPassportHeadOrder(t *testing.T) {
 			}
 			// A real newer return to A is legitimate, even though A was seen before.
 			a.SessionID = w.ID
-			a.ObservedAt, a.UpdatedAt = t3, t3
+			a.ObservedAt, a.UpdatedAt = t4, t4
 			if tc != "observed" {
 				a.UpdatedAtProvider = t3
 			}
