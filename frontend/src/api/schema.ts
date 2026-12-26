@@ -1789,6 +1789,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/prs/{id}/passport": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read local PR provenance by exact head */
+        get: operations["getPRPassport"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/prs/{id}/resolve-comments": {
         parameters: {
             query?: never;
@@ -5573,6 +5590,34 @@ export interface components {
             lastActivityAt: string;
             state: string;
         };
+        DomainHeadWorker: {
+            headSha: string;
+            sessionId: string;
+            /** Format: int64 */
+            throughSeq: number;
+        };
+        DomainPRPassport: {
+            associations: components["schemas"]["DomainHeadWorker"][];
+            backendModel: string;
+            configurations: components["schemas"]["DomainWorkerConfig"][];
+            headSha: string;
+            mergeActor: string;
+            mergeCommitSha: string;
+            merged: boolean;
+            ownerAuthorization: string;
+            reviews: components["schemas"]["DomainPassportReview"][];
+            sessionUsage: components["schemas"]["DomainUsageModel"][];
+            url: string;
+        };
+        DomainPassportReview: {
+            id: string;
+            matchesHead: boolean;
+            reviewer: string;
+            source: string;
+            state: string;
+            targetSha: string;
+            verdict: string;
+        };
         DomainReviewFinding: {
             body: string;
             line: number;
@@ -5610,6 +5655,25 @@ export interface components {
             resetAt?: null | string;
             source: string;
             status: string;
+        };
+        DomainUsageModel: {
+            headSha: string;
+            model: string;
+            provider: string;
+            sessionId: string;
+        };
+        DomainWorkerConfig: {
+            effort: string;
+            harness: string;
+            requestedModel: string;
+            routeHost: string;
+            routeModel: string;
+            runId: string;
+            /** Format: int64 */
+            seq: number;
+            sessionId: string;
+            taskId: string;
+            turnId: string;
         };
         EndpointsResponse: {
             endpoints: components["schemas"]["MobileEndpoint"][];
@@ -13643,6 +13707,68 @@ export interface operations {
             };
             /** @description Service Unavailable */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    getPRPassport: {
+        parameters: {
+            query: {
+                /** @description The pull request's URL. */
+                prUrl: string;
+            };
+            header?: never;
+            path: {
+                /** @description PR number. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DomainPRPassport"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
                 headers: {
                     [name: string]: unknown;
                 };

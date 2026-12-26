@@ -128,7 +128,7 @@ func TestPRMergedTimestampNamelessZoneRoundTrips(t *testing.T) {
 		t.Fatalf("write pr: %v", err)
 	}
 	mergedAt := namelessZone(now.Add(time.Minute))
-	if err := s.MarkPRMerged(ctx, pr.URL, "mergedsha", mergedAt); err != nil {
+	if err := s.MarkPRMerged(ctx, pr.URL, ports.SCMPRObservation{HeadSHA: pr.HeadSHA, MergeCommitSHA: "mergedsha"}, mergedAt); err != nil {
 		t.Fatalf("mark pr merged: %v", err)
 	}
 	if err := s.TouchPRSeen(ctx, pr.URL, mergedAt); err != nil {

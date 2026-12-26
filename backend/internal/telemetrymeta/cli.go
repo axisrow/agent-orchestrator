@@ -146,6 +146,7 @@ var legacyActorlessUserCLICommands = map[string]struct{}{
 	"ao orchestrator done":      {},
 	"ao pr":                     {},
 	"ao pr merge":               {},
+	"ao pr passport":            {},
 	"ao pr resolve-comments":    {},
 	"ao preview":                {},
 	"ao preview clear":          {},

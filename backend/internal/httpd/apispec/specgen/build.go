@@ -3621,6 +3621,18 @@ func prOperations() []operation {
 			},
 		},
 		{
+			method: http.MethodGet, path: "/api/v1/prs/{id}/passport", id: "getPRPassport", tag: "prs",
+			summary:    "Read local PR provenance by exact head",
+			pathParams: []any{controllers.PRIDParam{}, controllers.PRDefaultBranchQuery{}},
+			resps: []respUnit{
+				{http.StatusBadRequest, envelope.APIError{}},
+				{http.StatusOK, domain.PRPassport{}},
+				{http.StatusUnprocessableEntity, envelope.APIError{}},
+				{http.StatusNotFound, envelope.APIError{}},
+				{http.StatusNotImplemented, envelope.APIError{}},
+			},
+		},
+		{
 			method: http.MethodGet, path: "/api/v1/prs/{id}/default-branch", id: "getPRDefaultBranch", tag: "prs",
 			summary:    "Read a pull request repository's default branch",
 			pathParams: []any{controllers.PRIDParam{}, controllers.PRDefaultBranchQuery{}},

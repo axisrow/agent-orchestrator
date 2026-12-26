@@ -1321,7 +1321,9 @@ ON CONFLICT (url) DO UPDATE SET
     provider_id = CASE WHEN excluded.provider_id != '' THEN excluded.provider_id ELSE pr.provider_id END,
     source_branch = excluded.source_branch,
     target_branch = excluded.target_branch,
-    head_sha = excluded.head_sha,
+    -- A late open poll may carry both an older head and a synthetic test
+    -- merge commit. Neither belongs to the authoritative merge.
+    head_sha = CASE WHEN pr.pr_state = 'merged' AND excluded.pr_state != 'merged' THEN pr.head_sha ELSE excluded.head_sha END,
     title = excluded.title,
     additions = excluded.additions,
     deletions = excluded.deletions,
@@ -1330,7 +1332,7 @@ ON CONFLICT (url) DO UPDATE SET
     author_avatar_url = excluded.author_avatar_url,
     base_sha = excluded.base_sha,
     merge_commit_sha = CASE
-        WHEN pr.pr_state = 'merged' AND excluded.merge_commit_sha = '' THEN pr.merge_commit_sha
+        WHEN pr.pr_state = 'merged' AND (excluded.pr_state != 'merged' OR excluded.merge_commit_sha = '') THEN pr.merge_commit_sha
         ELSE excluded.merge_commit_sha
     END,
     is_draft = CASE WHEN pr.pr_state = 'merged' THEN FALSE ELSE excluded.is_draft END,
@@ -1342,7 +1344,7 @@ ON CONFLICT (url) DO UPDATE SET
     html_url = excluded.html_url,
     created_at_provider = excluded.created_at_provider,
     updated_at_provider = excluded.updated_at_provider,
-    merged_at_provider = excluded.merged_at_provider,
+    merged_at_provider = CASE WHEN pr.pr_state = 'merged' AND excluded.pr_state != 'merged' THEN pr.merged_at_provider ELSE excluded.merged_at_provider END,
     closed_at_provider = excluded.closed_at_provider,
     metadata_hash = excluded.metadata_hash,
     ci_hash = excluded.ci_hash,

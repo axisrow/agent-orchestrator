@@ -35,6 +35,10 @@ type fakePRService struct {
 	branchErr     error
 }
 
+func (f *fakePRService) Passport(context.Context, string, string) (domain.PRPassport, error) {
+	return domain.PRPassport{}, nil
+}
+
 func (f *fakePRService) GetIdentity(_ context.Context, prID string) (prsvc.Identity, error) {
 	f.identityID = prID
 	return f.identity, f.identityErr

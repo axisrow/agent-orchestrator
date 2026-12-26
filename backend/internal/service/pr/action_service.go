@@ -51,7 +51,7 @@ type actionLifecycle interface {
 }
 
 type mergeStateWriter interface {
-	MarkPRMerged(ctx context.Context, prURL, mergeCommitSHA string, mergedAt time.Time) error
+	MarkPRMerged(ctx context.Context, prURL string, outcome ports.SCMPRObservation, mergedAt time.Time) error
 }
 
 // mergeRefreshAttempts bounds the merge-action provider refresh: one retry
@@ -259,6 +259,12 @@ func (s *ActionService) Merge(ctx context.Context, request MergeRequest) (MergeR
 			// surfacing an error the user would answer with a duplicate click.
 			if rechecked, ok := s.recheckMerged(ctx, ref); ok {
 				s.logger.Info("pr merge action found the pull request already merged after an ambiguous failure", "pr", tracked.URL, "duration", s.clock().Sub(started), "err", err)
+				// A different head was merged outside this SHA-guarded
+				// request. Record the provider outcome without crediting AO.
+				if !strings.EqualFold(rechecked.PR.HeadSHA, expectedHead) {
+					s.persistMergedOutcome(ports.WithMergeInitiator(ctx, ""), tracked, rechecked, rechecked.PR.MergeCommitSHA)
+					return MergeResult{}, ErrPRHeadChanged
+				}
 				s.persistMergedOutcome(ctx, tracked, rechecked, rechecked.PR.MergeCommitSHA)
 				s.logNonDefaultBaseMerge(ctx, repo, rechecked.PR, rechecked.PR.MergeCommitSHA)
 				result := mergedResultFromObservation(tracked, rechecked, s.clock())
@@ -289,20 +295,20 @@ func (s *ActionService) Merge(ctx context.Context, request MergeRequest) (MergeR
 // and callers must keep receiving the authoritative success.
 func (s *ActionService) persistMergedOutcome(ctx context.Context, tracked domain.PullRequest, fresh ports.SCMObservation, mergeCommitSHA string) time.Time {
 	mergedAt := s.clock().UTC()
+	fresh.PR.Draft = false
+	fresh.PR.Merged = true
+	fresh.PR.Closed = false
+	fresh.PR.State = string(domain.PRStateMerged)
+	fresh.PR.MergeCommitSHA = mergeCommitSHA
 	persisted := false
 	if s.mergeWriter != nil {
-		if err := s.mergeWriter.MarkPRMerged(ctx, tracked.URL, mergeCommitSHA, mergedAt); err != nil {
+		if err := s.mergeWriter.MarkPRMerged(ctx, tracked.URL, fresh.PR, mergedAt); err != nil {
 			s.logger.Error("pr merge succeeded but local state persistence failed", "pr", tracked.URL, "err", err)
 		} else {
 			persisted = true
 		}
 	}
 	if persisted && s.lifecycle != nil {
-		fresh.PR.Draft = false
-		fresh.PR.Merged = true
-		fresh.PR.Closed = false
-		fresh.PR.State = string(domain.PRStateMerged)
-		fresh.PR.MergeCommitSHA = mergeCommitSHA
 		fresh.ObservedAt = mergedAt
 		if err := s.lifecycle.ApplySCMObservation(ctx, tracked.SessionID, fresh); err != nil {
 			s.logger.Error("pr merge succeeded but lifecycle notification failed", "session", tracked.SessionID, "pr", tracked.URL, "err", err)
@@ -348,7 +354,8 @@ func (s *ActionService) recheckMerged(ctx context.Context, ref ports.SCMPRRef) (
 	if err != nil {
 		return ports.SCMObservation{}, false
 	}
-	if len(observations) == 1 && observations[0].Fetched && observations[0].PR.Merged {
+	if len(observations) == 1 && observations[0].Fetched && observations[0].PR.Merged &&
+		observations[0].PR.Number == ref.Number && gitSHAPattern.MatchString(observations[0].PR.HeadSHA) {
 		return observations[0], true
 	}
 	return ports.SCMObservation{}, false
@@ -708,4 +715,33 @@ func mapResolveError(err error) error {
 		return fmt.Errorf("%w: %w", ErrPRNotFound, err)
 	}
 	return fmt.Errorf("resolve review thread: %w", err)
+}
+
+// Passport resolves by URL and number together. No live refresh, mutation,
+// model inference or authorization decision belongs to this read.
+func (s *ActionService) Passport(ctx context.Context, prID, prURL string) (domain.PRPassport, error) {
+	number, err := parsePRNumber(prID)
+	if err != nil || prURL == "" {
+		return domain.PRPassport{}, ErrInvalidPR
+	}
+	reader, ok := s.store.(interface {
+		PRPassport(context.Context, string, int) (domain.PRPassport, bool, error)
+	})
+	if !ok {
+		return domain.PRPassport{}, ErrUnsupported
+	}
+	report, found, err := reader.PRPassport(ctx, prURL, number)
+	if err != nil {
+		return domain.PRPassport{}, err
+	}
+	if !found {
+		return domain.PRPassport{}, ErrPRNotFound
+	}
+	if !gitSHAPattern.MatchString(report.HeadSHA) {
+		return domain.PRPassport{}, ErrPRPreconditions
+	}
+	for i, review := range report.Reviews {
+		report.Reviews[i].MatchesHead = strings.EqualFold(review.TargetSHA, report.HeadSHA)
+	}
+	return report, nil
 }
