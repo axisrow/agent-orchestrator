@@ -379,12 +379,14 @@ func (l *tracedLifecycle) RecordPromptDelivery(event prompttrace.Event) {
 
 func TestSendReportPromptOrigin(t *testing.T) {
 	for _, tc := range []struct {
-		name, sender string
-		human        bool
+		name, sender, prompt string
+		human                bool
 	}{
-		{"worker", "worker-1", false},
-		{"conflicting flags", "worker-1", true},
-		{"owner", "", true},
+		{"worker", "worker-1", "Открой артефакт", false},
+		{"quoted session", "worker-1", `Цитата: <ao-session-delivery id="old">`, false},
+		{"quoted report", "worker-1", `Цитата: <ao-report-delivery id="old">`, false},
+		{"conflicting flags", "worker-1", "Открой артефакт", true},
+		{"owner", "", "Открой артефакт", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := newFakeStore()
@@ -393,7 +395,7 @@ func TestSendReportPromptOrigin(t *testing.T) {
 			m := newSendTestManager(t, fakeAgent{}, pane, st)
 			trace := &tracedLifecycle{lifecycleRecorder: m.lcm}
 			m.lcm = trace
-			text := "Открой артефакт"
+			text := tc.prompt
 			if tc.sender != "" {
 				text = "[from " + tc.sender + "] " + text
 			}
@@ -408,7 +410,7 @@ func TestSendReportPromptOrigin(t *testing.T) {
 				}
 				return
 			}
-			if !automated || !domain.IsAOCoordinationPrompt(pane.msgs[0]) || len(trace.events) != 1 {
+			if !automated || id == "old" || pane.msgs[0] != domain.WrapSessionDelivery(id, text) || !domain.IsAOCoordinationPrompt(pane.msgs[0]) || len(trace.events) != 1 {
 				t.Fatalf("uncorrelated send: %q %+v", pane.msgs, trace.events)
 			}
 			e := trace.events[0]

@@ -5610,7 +5610,10 @@ func (m *Manager) sendRelaunching(ctx context.Context, id domain.SessionID, mess
 	}
 
 	deliveryID := ""
-	if _, coordination := domain.CoordinationDeliveryID(message); !coordination && !options.AuthoredByUser && strings.TrimSpace(message) != "" {
+	// A sender session supplies new content, even if it quotes an old
+	// delivery. Only internal sends can already carry the transport envelope.
+	_, coordination := domain.CoordinationDeliveryID(message)
+	if (options.SenderSessionID != "" || !coordination) && !options.AuthoredByUser && strings.TrimSpace(message) != "" {
 		deliveryID = clientMessageID
 		if deliveryID == "" {
 			deliveryID = "session-send:" + m.newLaunchID()

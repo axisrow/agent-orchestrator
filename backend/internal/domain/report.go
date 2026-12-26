@@ -32,23 +32,21 @@ func ReportDeliveryID(message string) (string, bool) {
 	return deliveryID(message, reportDeliveryPrefix)
 }
 
-func deliveryID(message, prefix string) (string, bool) {
+func deliveryID(message string, prefixes ...string) (string, bool) {
 	message = strings.TrimSpace(message)
-	start := 0
-	if !strings.HasPrefix(message, prefix) {
-		// A harness paste envelope may precede the marker (fork issue #279):
-		// scan the head for a marker that still opens the submitted text.
-		head := message
-		if len(head) > reportDeliveryScanHead {
-			head = head[:reportDeliveryScanHead]
+	// A paste envelope can precede the delivery. The first marker owns the
+	// prompt, even when its body quotes a different kind of delivery.
+	head := message[:min(len(message), reportDeliveryScanHead)]
+	start, width := len(head), 0
+	for _, prefix := range prefixes {
+		if i := strings.Index(head, prefix); i >= 0 && i < start {
+			start, width = i, len(prefix)
 		}
-		found := strings.Index(head, prefix)
-		if found < 0 {
-			return "", false
-		}
-		start = found
 	}
-	rest := message[start+len(prefix):]
+	if width == 0 {
+		return "", false
+	}
+	rest := message[start+width:]
 	end := strings.Index(rest, `">`)
 	if end <= 0 || end > 128 {
 		return "", false
@@ -284,8 +282,5 @@ func WrapSessionDelivery(id, message string) string {
 
 // CoordinationDeliveryID recognizes both durable reports and session sends.
 func CoordinationDeliveryID(message string) (string, bool) {
-	if id, ok := ReportDeliveryID(message); ok {
-		return id, true
-	}
-	return deliveryID(message, `<ao-session-delivery id="`)
+	return deliveryID(message, reportDeliveryPrefix, `<ao-session-delivery id="`)
 }

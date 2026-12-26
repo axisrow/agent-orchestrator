@@ -99,3 +99,15 @@ func TestCoordinationDeliveryIDInsidePasteEnvelope(t *testing.T) {
 		t.Fatal("ordinary question classified as coordination")
 	}
 }
+
+func TestCoordinationDeliveryIDUsesOuterEnvelope(t *testing.T) {
+	for _, message := range []string{
+		WrapSessionDelivery("current", WrapReportDelivery("old", "quoted")),
+		WrapReportDelivery("current", WrapSessionDelivery("old", "quoted")),
+	} {
+		wrapped := `<pasted_content id="a656">` + message + "</pasted_content>"
+		if id, ok := CoordinationDeliveryID(wrapped); !ok || id != "current" {
+			t.Errorf("outer delivery = %q, %v for %q", id, ok, wrapped)
+		}
+	}
+}
