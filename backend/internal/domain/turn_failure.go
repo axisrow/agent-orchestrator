@@ -208,6 +208,11 @@ var turnErrorContextRe = regexp.MustCompile(`(?i)(?:status(?:\s*code)?|code|http
 // likely to be fragments of ids or quoted log text.
 var turnErrorBareRe = regexp.MustCompile(`\b(429|529)\b`)
 
+// IsClaudeDNSFailure accepts only the full diagnosis on an API error boundary.
+func IsClaudeDNSFailure(details string) bool {
+	return strings.TrimSpace(details) == "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)"
+}
+
 // ParseTurnErrorStatus extracts a provider status code from a failure's own
 // error details. It reads only explicit statements — a status/code/http
 // prefix, or a bare provider rate-limit code — never free text, quoted error

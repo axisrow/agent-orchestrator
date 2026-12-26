@@ -92,12 +92,9 @@ func (m *Manager) foldTurnFailure(ctx context.Context, checkpoint *domain.Sessio
 	return true
 }
 
-// keepTurnFailureFacts mirrors a refused or network-interrupted turn's failure record into the
-// harness's hook-fact blob. Every checkpoint is rebuilt from the stored
-// record, and the activity projection already persists that blob, so the
-// record — with the cause — survives it (fork issue #496). An unclassified
-// failure stays a checkpoint fact only (fork issue #498). It reports whether
-// the blob changed.
+// keepTurnFailureFacts mirrors refusals, network failures and Claude
+// transcript errors into the activity facts. Preserve even an unknown or
+// unverified diagnostic when the transcript is the only failure signal.
 func keepTurnFailureFacts(harness domain.AgentHarness, checkpoint *domain.SessionMetadata) bool {
 	blob := &checkpoint.ClaudeActivityFacts
 	switch harness {
@@ -108,7 +105,8 @@ func keepTurnFailureFacts(harness domain.AgentHarness, checkpoint *domain.Sessio
 		return false
 	}
 	failure := checkpoint.TurnFailure
-	if failure != nil && failure.Reason == "" && failure.NetworkState == "" {
+	if failure != nil && failure.Reason == "" && failure.NetworkState == "" &&
+		(harness != domain.HarnessClaudeCode || failure.Source != domain.TurnFailureSourceTranscript) {
 		failure = nil
 	}
 	var facts subagentActivityFacts

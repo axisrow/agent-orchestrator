@@ -170,3 +170,33 @@ func TestIsLocalCommandMetadata(t *testing.T) {
 		}
 	}
 }
+
+func TestClaudeTranscriptAPIErrorBoundaries(t *testing.T) {
+	banner := "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)"
+	reply := strings.Replace(transcriptCompleted, "done", banner, 1)
+	marked := strings.Replace(reply, `"type":"assistant"`, `"type":"assistant","isApiErrorMessage":true`, 1)
+	for _, tc := range []struct {
+		name, records    string
+		ended, completed bool
+		class            string
+	}{
+		{"ordinary quote", reply, true, true, ""},
+		{"no error class", marked, true, false, "enotfound"},
+		{"conflicting class", strings.Replace(marked, `"isApiErrorMessage"`, `"error":"authentication_error","isApiErrorMessage"`, 1), true, false, ""},
+		{"sidechain", strings.Replace(marked, `"isSidechain":false`, `"isSidechain":true`, 1), false, false, ""},
+		{"later prompt", marked + "\n" + transcriptPrompt, false, false, ""},
+		{"later work", marked + "\n" + transcriptAssistant, false, false, ""},
+		{"later success", marked + "\n" + transcriptCompleted, true, true, ""},
+		{"undated", strings.Replace(marked, "2026-10-19T04:32:34.621Z", "", 1), false, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			end, ok := lastClaudeTurnEnd([]byte(tc.records))
+			if ok != tc.ended || end.Completed != tc.completed || end.Message != "" || (end.Failure != nil) != (ok && !tc.completed) {
+				t.Fatalf("unexpected boundary %+v ok=%v", end, ok)
+			}
+			if f := end.Failure; f != nil && f.Class != tc.class {
+				t.Fatalf("wrong class: %+v", f)
+			}
+		})
+	}
+}

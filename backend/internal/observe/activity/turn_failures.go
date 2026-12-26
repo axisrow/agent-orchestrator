@@ -204,7 +204,7 @@ func (o *TurnFailureObserver) reconcile(ctx context.Context, session domain.Turn
 	// the hook pipeline knows about; its transcript may still end in a
 	// completed turn (the ask rides on the turn's final message), and only a
 	// hook or the user may lift that state.
-	if watch.end.Completed && session.Activity.State != domain.ActivityActive {
+	if (watch.end.Completed || watch.end.Failure != nil) && session.Activity.State != domain.ActivityActive {
 		return
 	}
 	key := turnFailureKey{launchID: session.RuntimeLaunchID, at: watch.end.At.UnixNano()}
@@ -217,12 +217,18 @@ func (o *TurnFailureObserver) reconcile(ctx context.Context, session domain.Turn
 	// outcome rides the signal — a reliably parsed status code when the
 	// boundary record names one, unknown otherwise. The raw end message never
 	// leaves this function.
+	state := domain.ActivityIdle
 	var failure *domain.TurnFailure
 	switch {
 	case watch.end.Interrupted:
 		event, what = TurnInterruptEvent, "was interrupted"
 	case watch.end.Completed:
 		event, what = TurnCompletionEvent, "completed"
+	case watch.end.Failure != nil:
+		failure = watch.end.Failure
+		if failure.Code == 429 {
+			state = domain.ActivityWaitingInput
+		}
 	default:
 		failure = &domain.TurnFailure{
 			At:     watch.end.At,
@@ -236,7 +242,7 @@ func (o *TurnFailureObserver) reconcile(ctx context.Context, session domain.Turn
 	revision := session.Revision
 	err = o.sink.ApplyActivitySignal(ctx, session.ID, ports.ActivitySignal{
 		Valid: true,
-		State: domain.ActivityIdle,
+		State: state,
 		// Dated when the turn ended, not when this poll saw it: terminal input
 		// typed after the end is newer than this idle, so a Chat switch
 		// still waits for the turn that input started.
@@ -261,5 +267,5 @@ func (o *TurnFailureObserver) reconcile(ctx context.Context, session domain.Turn
 	if watch.end.Message != "" {
 		attrs = append(attrs, "error_message", watch.end.Message)
 	}
-	o.logger.Info("agent turn "+what+"; marking the session idle", attrs...)
+	o.logger.Info("agent turn "+what, append(attrs, "state", state)...)
 }

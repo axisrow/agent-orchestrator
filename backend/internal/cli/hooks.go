@@ -424,7 +424,7 @@ func hookStopFailureCause(payload []byte, now time.Time) (string, int, domain.Tu
 	class := domain.SanitizeTurnFailureClass(p.Error)
 	// Match only the provider's complete diagnosis. Quoted tool output, a
 	// hostname, or the word DNS alone must never authorize recovery.
-	if class == "api_error" && strings.TrimSpace(p.ErrorDetails) == "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)" {
+	if class == "api_error" && domain.IsClaudeDNSFailure(p.ErrorDetails) {
 		class = "enotfound"
 	}
 	return class, domain.ParseTurnErrorStatus(p.ErrorDetails), refusal

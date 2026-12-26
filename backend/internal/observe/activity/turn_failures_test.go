@@ -496,3 +496,56 @@ func TestTurnFailureObserverRateLimitsTheErrorLog(t *testing.T) {
 		t.Fatalf("error logs = %d, want 1", got)
 	}
 }
+
+func TestClaudeTranscriptAPIError(t *testing.T) {
+	const dns = "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)"
+	const block = `[{"type":"text","text":"` + dns + `"}]`
+	at := time.Now().UTC().Truncate(time.Second).Add(-time.Second)
+	for _, tc := range []struct {
+		name, content, stop, class, status string
+	}{
+		{"explicit end", block, "end_turn", "enotfound", domain.TurnDiagIdentified},
+		{"no stop reason", block, "", "enotfound", domain.TurnDiagIdentified},
+		{"quoted", `[{"type":"text","text":"example: ` + dns + `"}]`, "end_turn", "", domain.TurnDiagUnknown},
+		{"unknown", `[{"type":"text","text":"opaque request_tag"}]`, "end_turn", "", domain.TurnDiagUnknown},
+		{"missing evidence", `null`, "end_turn", "", domain.TurnDiagUnverified},
+		{"quota", `[{"type":"text","text":"API Error: 429 · [1302][rate limit]"}]`, "end_turn", "", domain.TurnDiagIdentified},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newClaudeTurnFailureHarness(t, at.Add(-3*time.Hour))
+			stop := ""
+			if tc.stop != "" {
+				stop = `,"stop_reason":"` + tc.stop + `"`
+			}
+			line := `{"type":"assistant","isApiErrorMessage":true,"error":"api_error","message":{"role":"assistant","content":` + tc.content + stop + `},"timestamp":"` + at.Format(time.RFC3339Nano) + `"}` + "\n"
+			h.appendRollout(t, line)
+			got := h.poll(t)
+			f := got.Metadata.TurnFailure
+			if f == nil || f.Source != domain.TurnFailureSourceTranscript || !f.At.Equal(at) || f.Status != tc.status || f.Class != tc.class {
+				t.Fatalf("unexpected SQLite failure: %+v", f)
+			}
+			if tc.class == "enotfound" {
+				if f.NetworkState != "Needs attention" {
+					t.Fatalf("network: %+v", f)
+				}
+			} else if f.NetworkState != "" {
+				t.Fatalf("unsafe network classification: %+v", f)
+			}
+			if tc.name == "quota" && (got.Activity.State != domain.ActivityWaitingInput || f.Code != 429 || f.Reason != domain.TurnRefusalRateLimit) {
+				t.Fatalf("refusal: %+v", f)
+			}
+			if strings.Contains(got.Metadata.ClaudeActivityFacts, "reach the API") || strings.Contains(got.Metadata.ClaudeActivityFacts, "request_tag") || h.observer.watches[got.ID].end.Message != "" {
+				t.Fatal("raw error escaped")
+			}
+			if h.poll(t).Revision != got.Revision {
+				t.Fatal("failure applied twice")
+			}
+			if err := h.manager.ApplyActivitySignal(h.ctx, got.ID, ports.ActivitySignal{Valid: true, State: domain.ActivityActive, Timestamp: at.Add(time.Second), Event: "user-prompt-submit", LaunchID: "launch-1"}); err != nil {
+				t.Fatal(err)
+			}
+			if h.poll(t).Metadata.TurnFailure != nil {
+				t.Fatal("stale error replayed after fresh prompt")
+			}
+		})
+	}
+}

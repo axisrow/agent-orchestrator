@@ -11,6 +11,7 @@ from `backend/` with Go 1.27.1:
 
 ```sh
 go test ./internal/lifecycle ./internal/cli ./internal/httpd/controllers -run NetworkFailure
+go test ./internal/observe/activity ./internal/adapters/agent/claudecode -run ClaudeTranscriptAPIError
 go test ./internal/httpd/apispec/...
 ```
 
@@ -42,6 +43,8 @@ durable `enotfound` diagnosis with `Needs attention`. There is no automatic
 network request or terminal write. The CLI keeps the daemon's PR status
 and reports the diagnosis separately under `turnFailure`. A production
 adapter still needs an authoritative route and proof of safe continuation
-at dispatch. Transcript-only failures without a hook require integration
-with the Claude error boundary parsing in #637. The synthetic hook does
-not establish the exact payload emitted by the incident runtime.
+at dispatch. The observer also checks the latest main-conversation Claude
+assistant record of a monitored active turn. A marked API error takes
+precedence over `end_turn`. Only the exact diagnosis in one text block
+qualifies as ENOTFOUND. The synthetic records do not establish the exact
+payload emitted by the incident runtime.

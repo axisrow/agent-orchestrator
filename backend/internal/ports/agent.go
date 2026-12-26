@@ -551,6 +551,9 @@ type TerminalActivityDetector interface {
 // harness finished normally, Interrupted one the user stopped (Esc), and a
 // turn that ended on an error is neither — its Message, when present, says why.
 type TurnEnd struct {
+	// Failure holds a sanitized transcript diagnosis when the adapter can
+	// classify a marked error without passing provider text to the observer.
+	Failure *domain.TurnFailure
 	At      time.Time
 	Message string
 	// Interrupted marks a turn the user interrupted (Esc) rather than one
