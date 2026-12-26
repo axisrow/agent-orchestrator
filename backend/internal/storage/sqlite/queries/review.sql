@@ -84,8 +84,8 @@ WHERE id = ?
     OR (? = '' AND reviewer_launch_id = ''));
 
 -- name: InsertReviewRun :exec
-INSERT INTO review_run (id, review_id, session_id, batch_id, harness, trigger_source, pr_url, target_sha, status, verdict, body, github_review_id, created_at, auto_inject_review)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+INSERT INTO review_run (id, review_id, session_id, batch_id, harness, trigger_source, pr_url, target_sha, status, verdict, body, github_review_id, created_at, auto_inject_review, pickup_wait_since)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP);
 
 -- name: UpdateReviewRunResult :execrows
 UPDATE review_run SET status = ?, verdict = ?, body = ?, findings = ?, github_review_id = ?, github_review_state = '', auto_inject_review = ? WHERE id = ? AND status = 'running';
@@ -112,7 +112,7 @@ RETURNING publish_attempts;
 -- Runs past their POST budget stay listed: the pass reconciles them (a found
 -- review is still proof) and refreshes the exhaustion reason, and the budget
 -- gate in the service is what denies another POST.
-SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, publish_attempts, findings, publish_state, publish_error
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, publish_attempts, started_at, pickup_wait_since, findings, publish_state, publish_error
 FROM review_run
 WHERE status = 'complete' AND verdict != ''
   AND publish_state IN ('uncertain', 'publishing')
@@ -123,7 +123,7 @@ ORDER BY created_at ASC, id ASC;
 -- completed runs with a saved verdict that no worker nudge has reached yet.
 -- Staleness and the session's auto-inject policy are re-checked at delivery
 -- time, so the pass stays a work list, not a delivery decision.
-SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, publish_attempts, findings, publish_state, publish_error
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, publish_attempts, started_at, pickup_wait_since, findings, publish_state, publish_error
 FROM review_run
 WHERE status = 'complete' AND verdict != '' AND delivered_at IS NULL AND auto_inject_review = 1
 ORDER BY created_at ASC, id ASC;
@@ -141,23 +141,23 @@ UPDATE review_run SET status = 'cancelled', body = ? WHERE session_id = ? AND ha
 UPDATE review_run SET status = 'delivered', delivered_at = ? WHERE id = ? AND status = 'complete' AND delivered_at IS NULL;
 
 -- name: GetReviewRun :one
-SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, publish_attempts, findings, publish_state, publish_error
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, publish_attempts, started_at, pickup_wait_since, findings, publish_state, publish_error
 FROM review_run WHERE id = ?;
 
 -- name: GetReviewRunBySessionPRAndSHA :one
-SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, publish_attempts, findings, publish_state, publish_error
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, publish_attempts, started_at, pickup_wait_since, findings, publish_state, publish_error
 FROM review_run WHERE session_id = ? AND pr_url = ? AND target_sha = ? ORDER BY created_at DESC LIMIT 1;
 
 -- name: GetReviewRunBySessionPRSHAAndHarness :one
-SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, publish_attempts, findings, publish_state, publish_error
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, publish_attempts, started_at, pickup_wait_since, findings, publish_state, publish_error
 FROM review_run WHERE session_id = ? AND pr_url = ? AND target_sha = ? AND harness = ? ORDER BY created_at DESC LIMIT 1;
 
 -- name: ListReviewRunsBySession :many
-SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, publish_attempts, findings, publish_state, publish_error
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, publish_attempts, started_at, pickup_wait_since, findings, publish_state, publish_error
 FROM review_run WHERE session_id = ? ORDER BY created_at DESC;
 
 -- name: ListRunningReviewRunsBySession :many
-SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, publish_attempts, findings, publish_state, publish_error
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, publish_attempts, started_at, pickup_wait_since, findings, publish_state, publish_error
 FROM review_run WHERE session_id = ? AND status = 'running' AND verdict = '' ORDER BY created_at DESC;
 
 -- name: ListSessionsWithRunningReviewRuns :many
@@ -166,7 +166,7 @@ FROM review_run WHERE session_id = ? AND status = 'running' AND verdict = '' ORD
 SELECT DISTINCT session_id FROM review_run WHERE status = 'running';
 
 -- name: ListReviewRunsByBatch :many
-SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, publish_attempts, findings, publish_state, publish_error
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, publish_attempts, started_at, pickup_wait_since, findings, publish_state, publish_error
 FROM review_run WHERE session_id = ? AND batch_id = ? ORDER BY created_at ASC, id ASC;
 
 -- name: ListPublishedReviewGitHubIDsByPR :many
@@ -246,3 +246,14 @@ WHERE status = 'running' AND verdict = '' AND batch_id != ''
 -- name: ArchiveReviewsBySession :exec
 UPDATE review SET is_archived = TRUE, reviewer_handle_id = '', reviewer_launch_id = '',
     controller_generation = '', reviewer_activity_state = 'exited', updated_at = ? WHERE session_id = ?;
+
+-- name: StartReviewRun :execrows
+UPDATE review_run SET started_at = COALESCE(started_at, CURRENT_TIMESTAMP)
+WHERE review_run.id = ? AND review_run.review_id = ? AND review_run.session_id = ? AND review_run.status = 'running'
+  AND verdict = ''
+  AND EXISTS (SELECT 1 FROM review WHERE review.id = review_run.review_id
+      AND reviewer_launch_id = ? AND reviewer_launch_id != '' AND is_archived = 0);
+
+-- name: FailUnstartedReviewRun :execrows
+UPDATE review_run SET status = 'failed', body = ?
+WHERE id = ? AND started_at IS NULL AND status = 'running' AND verdict = '';

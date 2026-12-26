@@ -1077,6 +1077,7 @@
 	"pr.card.aoReviewChangesRequested": "Revisão da AO: alterações solicitadas",
 	"pr.card.aoReviewOutdated": "Revisão da AO desatualizada",
 	"pr.card.aoReviewStalled": "Revisão da AO: travada",
+	"pr.card.aoReviewQueued": "Revisão da AO: na fila",
 	"pr.card.aoReviewRunning": "Revisão da AO: em andamento",
 	"pr.card.changesRequested": "Alterações solicitadas",
 	"pr.card.checksFailing": "Verificações falhando",

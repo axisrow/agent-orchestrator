@@ -177,11 +177,12 @@ func (c *ReviewsController) activity(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	agentSessionID := capActivityMeta(domain.SanitizeControlChars(strings.TrimSpace(in.AgentSessionID)))
-	if state == "" && agentSessionID == "" {
+	if state == "" && agentSessionID == "" && in.RunID == "" {
 		envelope.WriteJSON(w, http.StatusOK, SetReviewActivityResponse{OK: true, ReviewSessionID: reviewSessionID})
 		return
 	}
 	if err := c.Svc.ApplyReviewActivitySignal(r.Context(), reviewSessionID, reviewsvc.ActivitySignal{
+		RunID: in.RunID, WorkerID: domain.SessionID(in.WorkerID),
 		Event:          capActivityMeta(domain.SanitizeControlChars(in.Event)),
 		State:          state,
 		AgentSessionID: agentSessionID,

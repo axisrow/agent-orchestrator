@@ -1077,6 +1077,7 @@
 	"pr.card.aoReviewChangesRequested": "Revue AO : modifications demandées",
 	"pr.card.aoReviewOutdated": "Revue AO obsolète",
 	"pr.card.aoReviewStalled": "Revue AO : bloquée",
+	"pr.card.aoReviewQueued": "Revue AO : en attente",
 	"pr.card.aoReviewRunning": "Revue AO : en cours",
 	"pr.card.changesRequested": "Modifications demandées",
 	"pr.card.checksFailing": "Vérifications en échec",

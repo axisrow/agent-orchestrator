@@ -682,3 +682,12 @@ func TestReviewsTrigger_StaleRetryReturns409(t *testing.T) {
 		t.Fatalf("retry: %+v", req)
 	}
 }
+
+func TestReviewActivityForwardsRunPickup(t *testing.T) {
+	svc := &fakeReviewService{}
+	srv := newReviewTestServer(t, svc)
+	body, status, _ := doRequest(t, srv, "POST", "/api/v1/reviews/review-1/activity", `{"event":"review-started","state":"active","launchId":"launch-1","workerId":"mer-1","runId":"run-2"}`)
+	if status != http.StatusOK || svc.activitySignal.RunID != "run-2" || svc.activitySignal.WorkerID != "mer-1" || svc.activitySignal.LaunchID != "launch-1" {
+		t.Fatalf("%d %s %+v", status, body, svc.activitySignal)
+	}
+}

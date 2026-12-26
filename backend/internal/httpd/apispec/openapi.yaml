@@ -18362,6 +18362,11 @@ components:
           type: string
         sessionId:
           type: string
+        startedAt:
+          format: date-time
+          type:
+          - "null"
+          - string
         status:
           type: string
         targetSha:
@@ -19419,6 +19424,8 @@ components:
         launchId:
           description: AO process generation that produced the signal.
           type: string
+        runId:
+          type: string
         state:
           description: Reviewer activity state reported by a hook. Used for reviewer-pane
             live status, not worker session state.
@@ -19428,6 +19435,8 @@ components:
           - waiting_input
           - blocked
           - exited
+          type: string
+        workerId:
           type: string
       type: object
     SetReviewActivityResponse:

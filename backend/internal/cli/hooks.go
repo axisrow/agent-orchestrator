@@ -114,6 +114,8 @@ type usageHookMetadata struct {
 // Reviewer hooks only persist reviewer-owned restore metadata for now; they do
 // not feed worker lifecycle/tool-flight state.
 type setReviewActivityAPIRequest struct {
+	RunID          string `json:"runId,omitempty"`
+	WorkerID       string `json:"workerId,omitempty"`
 	State          string `json:"state,omitempty"`
 	Event          string `json:"event,omitempty"`
 	AgentSessionID string `json:"agentSessionId,omitempty"`
@@ -700,6 +702,8 @@ func (c *commandContext) emitArtifactNudge(agent, event, sessionID string, paylo
 // since #5701.
 const reviewerSubmitJSONLiteral = `'[^']*(?:'\\''[^']*)*'`
 
+var reviewerPickupCommandPattern = regexp.MustCompile(`^ao review submit --session ([A-Za-z0-9_-]+) --run [A-Za-z0-9_-]+ --started --review-session [A-Za-z0-9_-]+ --launch [A-Za-z0-9_-]+$`)
+
 var reviewerSubmitCommandPattern = regexp.MustCompile(`^printf '%s' ` + reviewerSubmitJSONLiteral + ` \| ao review submit --session (?P<session>[A-Za-z0-9_-]+) --run [A-Za-z0-9_-]+ --verdict (?:approved|changes_requested) --body -(?: --comment-path [A-Za-z0-9_./-]+ --comment-line [0-9]+ --comment-body ` + reviewerSubmitJSONLiteral + `)*$`)
 
 const reviewerPermissionDenyMessage = "AO headless reviewer: no human can answer permission prompts. " +
@@ -723,6 +727,11 @@ func reviewerPermissionDecision(payload []byte, workerSessionID string) claudePe
 	out.HookSpecificOutput.Decision.Behavior = "deny"
 	out.HookSpecificOutput.Decision.Message = reviewerPermissionDenyMessage
 	if p.ToolName != "Bash" {
+		return out
+	}
+	if pickup := reviewerPickupCommandPattern.FindStringSubmatch(strings.TrimSpace(p.ToolInput.Command)); pickup != nil && pickup[1] == workerSessionID {
+		out.HookSpecificOutput.Decision.Behavior = "allow"
+		out.HookSpecificOutput.Decision.Message = ""
 		return out
 	}
 	m := reviewerSubmitCommandPattern.FindStringSubmatch(strings.TrimSpace(p.ToolInput.Command))

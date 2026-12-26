@@ -839,13 +839,16 @@ describe("prCardPresentation AO review verdict", () => {
 		expect(aoRow(presentation)).toMatchObject({ label: "AO review: changes requested", tone: "warning" });
 	});
 
-	it("renders a running pass with a breathing neutral row", () => {
+	it("waits for pickup and times only the confirmed head", () => {
+		const queued = aoRow(prCardPresentation(summary(), aoReview({ status: "running", latestRun: aoRun({ status: "running", verdict: "" }) })));
+		expect(queued).toMatchObject({ label: "AO review: queued", breathe: false });
+		expect(queued?.since).toBeUndefined();
 		const presentation = prCardPresentation(
 			summary(),
-			aoReview({ status: "running", latestRun: aoRun({ status: "running", verdict: "" }) }),
+			aoReview({ status: "running", latestRun: aoRun({ status: "running", verdict: "", startedAt: "2026-06-15T00:00:30Z" }) }),
 		);
-		expect(aoRow(presentation)).toMatchObject({ label: "AO review: running", tone: "neutral", breathe: true, since: "2026-06-15T00:00:00Z" });
-		const switched = prCardPresentation(summary(), aoReview({ status: "running", latestRun: aoRun({ status: "running", createdAt: "2026-06-15T00:01:00Z" }) }));
+		expect(aoRow(presentation)).toMatchObject({ label: "AO review: running", tone: "neutral", breathe: true, since: "2026-06-15T00:00:30Z" });
+		const switched = prCardPresentation(summary(), aoReview({ status: "running", latestRun: aoRun({ status: "running", startedAt: "2026-06-15T00:01:00Z" }) }));
 		expect(aoRow(switched)?.since).toBe("2026-06-15T00:01:00Z");
 		expect(aoRow(prCardPresentation(summary(), aoReview({ status: "running" })))?.timeUnavailable).toBe("Time unavailable");
 		expect(aoRow(prCardPresentation(summary(), aoReview({ latestRun: aoRun() })))?.since).toBeUndefined();

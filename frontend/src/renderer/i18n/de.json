@@ -1073,6 +1073,7 @@
 	"pr.card.aoReviewChangesRequested": "AO-Review: Änderungen angefordert",
 	"pr.card.aoReviewOutdated": "AO-Review veraltet",
 	"pr.card.aoReviewStalled": "AO-Review: festgefahren",
+	"pr.card.aoReviewQueued": "AO-Review: in Warteschlange",
 	"pr.card.aoReviewRunning": "AO-Review: läuft",
 	"pr.card.changesRequested": "Änderungen angefordert",
 	"pr.card.checksFailing": "Checks fehlgeschlagen",

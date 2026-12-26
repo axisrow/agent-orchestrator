@@ -78,6 +78,7 @@ type Store interface {
 	ListReviewsBySession(ctx stdctx.Context, id domain.SessionID) ([]domain.Review, error)
 	ClearReviewerHandleByHarness(ctx stdctx.Context, id domain.SessionID, harness domain.ReviewerHarness) error
 	InsertReviewRun(ctx stdctx.Context, r domain.ReviewRun) error
+	FailUnstartedReviewRun(ctx stdctx.Context, id, body string) (bool, error)
 	UpdateReviewRunResult(ctx stdctx.Context, id string, status domain.ReviewRunStatus, verdict domain.ReviewVerdict, body, findingsJSON, githubReviewID string, autoInjectReview bool) (bool, error)
 	UpdateReviewAgentSessionID(ctx stdctx.Context, id, agentSessionID string) (bool, error)
 	SupersedeStaleRunningReviewRuns(ctx stdctx.Context, sessionID domain.SessionID, prURL, targetSHA, body string) (int64, error)
@@ -2075,11 +2076,9 @@ const (
 	// reviewerBlockedTurnStalled is the failed-run reason when the reviewer
 	// stayed reported blocked without submitting (#501).
 	reviewerBlockedTurnStalled = "reviewer turn stalled on a blocked reviewer without submitting a result"
-	// reviewerRunExpired is the failed-run reason when a pass outlived the run
-	// time budget while nothing verified its turn — a never-picked-up pass on
-	// a hookless, stale-active pane (#502), not a pass a working reviewer
-	// still serves.
-	reviewerRunExpired = "review pass did not submit a result within an hour"
+	reviewerPickupExpired      = "reviewer did not acknowledge pickup within five minutes"
+	reviewPickupGrace          = 5 * time.Minute
+	reviewerRunExpired         = "review pass did not submit a result within an hour"
 )
 
 const (
@@ -2120,6 +2119,14 @@ func (e *Engine) reconcileStalledReviewerTurn(ctx stdctx.Context, review domain.
 			stalledBody = reviewerBlockedTurnStalled
 		}
 	}
+	// A pane heartbeat is not pickup. Only a confirmed task on this queue
+	// explains why its siblings are still waiting.
+	busy := make(map[string]bool)
+	for _, run := range runs {
+		if run.ReviewID == review.ID && run.Status == domain.ReviewRunRunning && run.StartedAt != nil {
+			busy[run.BatchID] = true
+		}
+	}
 	changed := false
 	var errs []error
 	for _, run := range runs {
@@ -2127,17 +2134,33 @@ func (e *Engine) reconcileStalledReviewerTurn(ctx stdctx.Context, review domain.
 			continue
 		}
 		body := stalledBody
-		if body == "" && stale && !run.CreatedAt.IsZero() && now.Sub(run.CreatedAt) >= reviewRunMaxDuration {
-			body = reviewerRunExpired
+		if body == "" {
+			switch {
+			case run.StartedAt == nil && !busy[run.BatchID] && !run.PickupWaitSince.IsZero() && now.Sub(run.PickupWaitSince) >= reviewPickupGrace:
+				body = reviewerPickupExpired
+			case stale && run.StartedAt != nil && now.Sub(*run.StartedAt) >= reviewRunMaxDuration:
+				body = reviewerRunExpired
+			case stale && run.StartedAt == nil && run.PickupWaitSince.IsZero() && !run.CreatedAt.IsZero() && now.Sub(run.CreatedAt) >= reviewRunMaxDuration:
+				// Legacy reviewers were never asked for an acknowledgement.
+				body = reviewerRunExpired
+			}
 		}
 		if body == "" {
 			continue
 		}
-		if _, err := e.store.UpdateReviewRunResult(ctx, run.ID, domain.ReviewRunFailed, domain.VerdictNone, body, "", "", run.AutoInjectReview); err != nil {
+		var updated bool
+		var err error
+		if run.StartedAt == nil {
+			// A pickup may have committed since the sweep took its snapshot.
+			updated, err = e.store.FailUnstartedReviewRun(ctx, run.ID, body)
+		} else {
+			updated, err = e.store.UpdateReviewRunResult(ctx, run.ID, domain.ReviewRunFailed, domain.VerdictNone, body, "", "", run.AutoInjectReview)
+		}
+		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
-		changed = true
+		changed = changed || updated
 	}
 	return changed, errors.Join(errs...)
 }

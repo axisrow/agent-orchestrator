@@ -1044,6 +1044,7 @@
 	"pr.card.aoReviewChangesRequested": "AO review: changes requested",
 	"pr.card.aoReviewOutdated": "AO review outdated",
 	"pr.card.aoReviewStalled": "AO review: stalled",
+	"pr.card.aoReviewQueued": "AO review: queued",
 	"pr.card.aoReviewRunning": "AO review: running",
 	"pr.card.changesRequested": "Changes requested",
 	"pr.card.checksFailing": "Checks failing",

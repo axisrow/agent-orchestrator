@@ -371,6 +371,7 @@ function cardStatus(
 		| "pr.card.reviewStatus"
 		| "pr.card.aoReviewApproved"
 		| "pr.card.aoReviewChangesRequested"
+		| "pr.card.aoReviewQueued"
 		| "pr.card.aoReviewRunning"
 		| "pr.card.aoReviewStalled"
 		| "pr.card.aoReviewOutdated"
@@ -527,7 +528,8 @@ function aoReviewCardRow(pr: SessionPRSummary, ao: PRReviewState | undefined): P
 		return cardStatus("ao_review", "pr.card.aoReviewStalled", "warning");
 	}
 	if (ao.status === "running" && !latestStale) {
-		return cardStatus("ao_review", "pr.card.aoReviewRunning", "neutral", undefined, [], undefined, true, ao.latestRun?.createdAt);
+		if (ao.latestRun && !ao.latestRun.startedAt) return cardStatus("ao_review", "pr.card.aoReviewQueued", "passive");
+		return cardStatus("ao_review", "pr.card.aoReviewRunning", "neutral", undefined, [], undefined, true, ao.latestRun?.startedAt ?? undefined);
 	}
 	if (ao.status === "up_to_date" && !latestStale) {
 		return cardStatus("ao_review", "pr.card.aoReviewApproved", "success");

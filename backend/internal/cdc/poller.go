@@ -117,9 +117,13 @@ func (p *Poller) Poll(ctx context.Context) error {
 		// One committed event per run, including bulk cancellation and supersession.
 		// Never log the full payload, review text or repository URL.
 		if e.Type == EventReviewRunCreated || e.Type == EventReviewRunUpdated {
-			var run struct{ ID, Status, TargetSHA string }
+			var run struct{ ID, Status, TargetSHA, StartedAt string }
 			if json.Unmarshal(e.Payload, &run) == nil && run.ID != "" {
-				p.logger.InfoContext(ctx, "review run", "event", e.Type, "run_id", run.ID, "session", e.SessionID, "head", run.TargetSHA, "status", run.Status, "seq", e.Seq)
+				message := "review run"
+				if run.StartedAt != "" {
+					message = "review run started"
+				}
+				p.logger.InfoContext(ctx, message, "event", e.Type, "run_id", run.ID, "session", e.SessionID, "head", run.TargetSHA, "status", run.Status, "seq", e.Seq)
 			}
 		}
 		p.bcast.Publish(e)

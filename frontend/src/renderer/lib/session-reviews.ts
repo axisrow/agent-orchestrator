@@ -186,7 +186,7 @@ function mockReviewsResponse(session: WorkspaceSession): ReviewsResponse {
 		// produce, so the preview shows every shape the panel can render.
 		if (pr.number === MOCK_RUNNING_PR) {
 			return {
-				latestRun: run({ status: "running", id: `demo-review-run-${pr.number}-live` }),
+				latestRun: run({ status: "running", startedAt: reviewedAt, id: `demo-review-run-${pr.number}-live` }),
 				prNumber: pr.number,
 				prUrl: pr.url,
 				status: "running",

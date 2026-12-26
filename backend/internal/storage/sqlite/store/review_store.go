@@ -240,6 +240,23 @@ func (s *Store) UpdateReviewActivity(ctx context.Context, id string, state domai
 	return n > 0, nil
 }
 
+// FailUnstartedReviewRun fails a queued run only while it still awaits pickup.
+func (s *Store) FailUnstartedReviewRun(ctx context.Context, id, body string) (bool, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	n, err := s.qw.FailUnstartedReviewRun(ctx, gen.FailUnstartedReviewRunParams{ID: id, Body: body})
+	return n > 0, err
+}
+
+// StartReviewRun records the first pickup for this run and reviewer generation.
+// Repeated reports keep the original timestamp and do not emit another event.
+func (s *Store) StartReviewRun(ctx context.Context, runID, reviewID string, worker domain.SessionID, launchID string) (bool, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	n, err := s.qw.StartReviewRun(ctx, gen.StartReviewRunParams{ID: runID, ReviewID: reviewID, SessionID: worker, ReviewerLaunchID: launchID})
+	return n > 0, err
+}
+
 // InsertReviewRun records a new review pass. A unique-constraint hit on the
 // (session_id, pr_url, target_sha) index (migration 0020) is surfaced as the sentinel
 // domain.ErrDuplicateReviewRun so the engine can fall back to the existing run.
@@ -576,6 +593,10 @@ func (s *Store) ListReviewRunsForDelivery(ctx context.Context) ([]domain.ReviewR
 }
 
 func reviewRunFromRow(r gen.ReviewRun) domain.ReviewRun {
+	var startedAt *time.Time
+	if r.StartedAt.Valid {
+		startedAt = &r.StartedAt.Time
+	}
 	var deliveredAt *time.Time
 	if r.DeliveredAt.Valid {
 		t := r.DeliveredAt.Time
@@ -613,6 +634,8 @@ func reviewRunFromRow(r gen.ReviewRun) domain.ReviewRun {
 		PublishError:      r.PublishError,
 		PublishAttempts:   int(r.PublishAttempts),
 		CreatedAt:         r.CreatedAt,
+		StartedAt:         startedAt,
+		PickupWaitSince:   r.PickupWaitSince.Time,
 		DeliveredAt:       deliveredAt,
 		AutoInjectReview:  r.AutoInjectReview,
 	}

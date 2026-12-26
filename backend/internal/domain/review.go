@@ -73,9 +73,11 @@ type ReviewerSurface struct {
 
 // ReviewRun is one review pass against a worker's PR.
 type ReviewRun struct {
-	ID        string    `json:"id"`
-	ReviewID  string    `json:"reviewId"`
-	SessionID SessionID `json:"sessionId"`
+	// PickupWaitSince excludes time spent behind other tasks in a shared queue.
+	PickupWaitSince time.Time `json:"-"`
+	ID              string    `json:"id"`
+	ReviewID        string    `json:"reviewId"`
+	SessionID       SessionID `json:"sessionId"`
 	// BatchID groups review runs created by one trigger so worker feedback can
 	// be delivered once after the whole trigger batch is terminal. Empty marks
 	// legacy/single-run delivery.
@@ -127,6 +129,7 @@ type ReviewRun struct {
 	// daemon restarts. An operator's explicit `ao review publish` is not
 	// budgeted; it reconciles before posting, so it cannot duplicate a review.
 	PublishAttempts int        `json:"publishAttempts"`
+	StartedAt       *time.Time `json:"startedAt,omitempty"`
 	CreatedAt       time.Time  `json:"createdAt"`
 	DeliveredAt     *time.Time `json:"deliveredAt,omitempty"`
 	// AutoInjectReview snapshots the session policy when this result is first

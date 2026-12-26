@@ -173,6 +173,7 @@ func (s *Service) ReconcileStalledReviewerTurns(ctx context.Context) error {
 // Store is the review_run persistence surface owned by the service submit path.
 type Store interface {
 	GetReviewByID(ctx context.Context, id string) (domain.Review, bool, error)
+	StartReviewRun(context.Context, string, string, domain.SessionID, string) (bool, error)
 	UpdateReviewActivity(ctx context.Context, id string, state domain.ActivityState, agentSessionID, launchID string) (bool, error)
 	GetReviewRun(ctx context.Context, id string) (domain.ReviewRun, bool, error)
 	GetSession(ctx context.Context, id domain.SessionID) (domain.SessionRecord, bool, error)
@@ -872,6 +873,8 @@ func (s *Service) acquireReviewerCodexAdmission(ctx context.Context, workerID do
 
 // ActivitySignal is reviewer-owned hook metadata.
 type ActivitySignal struct {
+	RunID          string
+	WorkerID       domain.SessionID
 	Event          string
 	State          domain.ActivityState
 	AgentSessionID string
@@ -889,6 +892,19 @@ func (s *Service) ApplyReviewActivitySignal(ctx context.Context, reviewSessionID
 		return err
 	} else if !ok {
 		return fmt.Errorf("%w: review session %q", ErrNotFound, reviewSessionID)
+	}
+	if signal.RunID != "" {
+		if signal.Event != "review-started" || signal.State != domain.ActivityActive || signal.LaunchID == "" || signal.WorkerID != review.SessionID {
+			return fmt.Errorf("%w: invalid review pickup", ErrInvalid)
+		}
+		ok, err := s.store.StartReviewRun(ctx, signal.RunID, reviewSessionID, signal.WorkerID, signal.LaunchID)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("%w: inactive run or stale reviewer launch", ErrNotFound)
+		}
+		return nil
 	}
 	if signal.AgentSessionID == "" && signal.State == "" {
 		return nil

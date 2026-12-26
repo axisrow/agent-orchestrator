@@ -71,7 +71,7 @@ func Plan(prs []domain.PullRequest, runs []domain.ReviewRun) []PRReviewState {
 				review.Status = ReviewStateChangesRequested
 			case run.Status == domain.ReviewRunFailed:
 				switch run.Body {
-				case reviewerIdleTurnStalled, reviewerWaitingTurnStalled, reviewerBlockedTurnStalled, reviewerRunExpired:
+				case reviewerIdleTurnStalled, reviewerWaitingTurnStalled, reviewerBlockedTurnStalled, reviewerPickupExpired, reviewerRunExpired:
 					review.Stalled = true
 				}
 				review.Status = ReviewStateNeedsReview

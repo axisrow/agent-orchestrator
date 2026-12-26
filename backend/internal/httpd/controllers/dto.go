@@ -1694,6 +1694,8 @@ type SetActivityResponse struct {
 // restore. State is used for reviewer-pane live review presentation only; it
 // does not mutate the worker session lifecycle row.
 type SetReviewActivityRequest struct {
+	RunID          string `json:"runId,omitempty"`
+	WorkerID       string `json:"workerId,omitempty"`
 	State          string `json:"state,omitempty" enum:"active,idle,waiting_input,blocked,exited" description:"Reviewer activity state reported by a hook. Used for reviewer-pane live status, not worker session state."`
 	Event          string `json:"event,omitempty" description:"AO hook sub-command that produced this signal."`
 	AgentSessionID string `json:"agentSessionId,omitempty" description:"Native reviewer session identifier used to resume its transcript."`

@@ -6578,6 +6578,8 @@ export interface components {
             publishState: string;
             reviewId: string;
             sessionId: string;
+            /** Format: date-time */
+            startedAt?: null | string;
             status: string;
             targetSha: string;
             /** @enum {string} */
@@ -7000,11 +7002,13 @@ export interface components {
             event?: string;
             /** @description AO process generation that produced the signal. */
             launchId?: string;
+            runId?: string;
             /**
              * @description Reviewer activity state reported by a hook. Used for reviewer-pane live status, not worker session state.
              * @enum {string}
              */
             state?: "active" | "idle" | "waiting_input" | "blocked" | "exited";
+            workerId?: string;
         };
         SetReviewActivityResponse: {
             ok: boolean;

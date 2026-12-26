@@ -832,6 +832,7 @@ func TestReviewRunElapsed(t *testing.T) {
 	now := time.Date(2026, 11, 28, 8, 15, 49, 0, time.UTC)
 	created := now.Add(-24*time.Minute - 28*time.Second)
 	delivered := created.Add(24*time.Minute + 28*time.Second)
+	pickup := now.Add(-20 * time.Second)
 	cases := []struct {
 		name string
 		run  *reviewRun
@@ -841,6 +842,9 @@ func TestReviewRunElapsed(t *testing.T) {
 		{"zero created", &reviewRun{}, "-"},
 		// A running pass has only createdAt: the value is labelled as time since
 		// the run was queued, not claimed as an actual reviewer start.
+		{"confirmed", &reviewRun{Status: "running", CreatedAt: created, StartedAt: &pickup}, "20s since pickup"},
+		{"completed", &reviewRun{Status: "complete", CreatedAt: created, StartedAt: &pickup}, "-"},
+		{"delivered after pickup", &reviewRun{CreatedAt: created, StartedAt: &pickup, DeliveredAt: &delivered}, "20s"},
 		{"running since created", &reviewRun{CreatedAt: created}, "24m 28s since queued"},
 		// Delivered: the final duration is fixed and must not grow on repeat queries.
 		{"delivered final", &reviewRun{CreatedAt: created, DeliveredAt: &delivered}, "24m 28s"},
@@ -1147,5 +1151,16 @@ func TestReviewListDefaultsToCallingSession(t *testing.T) {
 	}
 	if capture.path != "/api/v1/sessions/mer-3/reviews" {
 		t.Fatalf("path = %q, want the calling session", capture.path)
+	}
+}
+
+func TestReviewSubmitStartedReportsOnlyActivity(t *testing.T) {
+	cfg := setReviewEnv(t)
+	srv, capture := reviewServer(t, http.StatusOK, `{"ok":true}`)
+	writeRunFileFor(t, cfg, srv)
+	_, _, err := executeCLI(t, aliveDeps(), "review", "submit", "--session", "mer-1", "--run", "run-2", "--started", "--review-session", "rev-1", "--launch", "launch-1")
+	var req setReviewActivityAPIRequest
+	if err != nil || capture.path != "/api/v1/reviews/rev-1/activity" || json.Unmarshal([]byte(capture.body), &req) != nil || req.Event != "review-started" || req.RunID != "run-2" || req.LaunchID != "launch-1" || req.WorkerID != "mer-1" || req.State != "active" {
+		t.Fatalf("pickup %v %+v", err, capture)
 	}
 }

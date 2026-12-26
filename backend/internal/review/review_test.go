@@ -249,6 +249,14 @@ func (f *fakeStore) UpdateReviewAgentSessionID(_ context.Context, id, agentSessi
 	return true, nil
 }
 
+func (f *fakeStore) FailUnstartedReviewRun(ctx context.Context, id, body string) (bool, error) {
+	run, ok, err := f.GetReviewRun(ctx, id)
+	if !ok || err != nil || run.StartedAt != nil {
+		return false, err
+	}
+	return f.UpdateReviewRunResult(ctx, id, domain.ReviewRunFailed, domain.VerdictNone, body, "", "", run.AutoInjectReview)
+}
+
 func (f *fakeStore) UpdateReviewRunResult(_ context.Context, id string, status domain.ReviewRunStatus, verdict domain.ReviewVerdict, body, findingsJSON, githubReviewID string, autoInjectReview bool) (bool, error) {
 	for i := range f.runs {
 		if f.runs[i].ID == id {
@@ -4440,6 +4448,14 @@ func TestReconcileStalledReviewerTurn(t *testing.T) {
 		return domain.ReviewRun{ID: "run-1", ReviewID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerCodex,
 			PRURL: "https://github.com/o/r/pull/1", TargetSHA: "sha1", Status: status, CreatedAt: createdAt}
 	}
+	queued := runAt(domain.ReviewRunRunning, base.Add(-5*time.Minute))
+	queued.PickupWaitSince = queued.CreatedAt
+	pickedUp := func(age time.Duration) domain.ReviewRun {
+		run := runAt(domain.ReviewRunRunning, base.Add(-2*time.Hour))
+		started := base.Add(-age)
+		run.StartedAt = &started
+		return run
+	}
 	cases := []struct {
 		name       string
 		state      domain.ActivityState
@@ -4458,8 +4474,10 @@ func TestReconcileStalledReviewerTurn(t *testing.T) {
 			runAt(domain.ReviewRunRunning, base.Add(-61*time.Minute)), domain.ReviewRunRunning, ""},
 		{"fresh activity protects an old pass", domain.ActivityActive, base.Add(-30 * time.Second),
 			runAt(domain.ReviewRunRunning, base.Add(-61*time.Minute)), domain.ReviewRunRunning, ""},
+		{"stale pane without pickup", domain.ActivityActive, base.Add(-3 * time.Minute), queued, domain.ReviewRunFailed, reviewerPickupExpired},
+		{"queue age does not age a confirmed pass", domain.ActivityActive, base.Add(-3 * time.Minute), pickedUp(4 * time.Minute), domain.ReviewRunRunning, ""},
 		{"a stale pane past the budget fails the pass", domain.ActivityActive, base.Add(-3 * time.Minute),
-			runAt(domain.ReviewRunRunning, base.Add(-61*time.Minute)), domain.ReviewRunFailed, reviewerRunExpired},
+			pickedUp(61 * time.Minute), domain.ReviewRunFailed, reviewerRunExpired},
 		{"an exited row stays with the exited path", domain.ActivityExited, base.Add(-3 * time.Hour),
 			runAt(domain.ReviewRunRunning, base.Add(-61*time.Minute)), domain.ReviewRunRunning, ""},
 		{"a completed run is never rewritten", domain.ActivityIdle, base.Add(-3 * time.Minute),
@@ -4601,6 +4619,29 @@ func TestAutoReviewPartialBatchStallsWithoutOpeningSession(t *testing.T) {
 		t.Fatalf("auto batch: %+v %v", res, err)
 	}
 	first, second := res.CreatedRuns[0], res.CreatedRuns[1]
+	reviewer, found, err := st.GetReviewBySession(ctx, worker.ID)
+	if err != nil || !found {
+		t.Fatal("missing reviewer", err)
+	}
+	if ok, err := st.StartReviewRun(ctx, second.ID, reviewer.ID, worker.ID, "old-launch"); err != nil || ok {
+		t.Fatalf("stale pickup: %v %v", ok, err)
+	}
+	for range 2 {
+		if ok, err := st.StartReviewRun(ctx, first.ID, reviewer.ID, worker.ID, reviewer.ReviewerLaunchID); err != nil || !ok {
+			t.Fatalf("pickup: %v %v", ok, err)
+		}
+	}
+	picked, _, err := st.GetReviewRun(ctx, first.ID)
+	if err != nil || picked.StartedAt == nil {
+		t.Fatalf("no pickup: %+v %v", picked, err)
+	}
+	if updated, err := st.FailUnstartedReviewRun(ctx, first.ID, reviewerPickupExpired); err != nil || updated {
+		t.Fatalf("stale sweep overwrote pickup: %v %v", updated, err)
+	}
+	queued, _, err := st.GetReviewRun(ctx, second.ID)
+	if err != nil || queued.StartedAt != nil || queued.PickupWaitSince.IsZero() {
+		t.Fatalf("wrong pickup: %+v %v", queued, err)
+	}
 	if ok, err := st.UpdateReviewRunResult(ctx, first.ID, domain.ReviewRunComplete, domain.VerdictApproved, "private text", "", "", true); err != nil || !ok {
 		t.Fatalf("submit: %v %v", ok, err)
 	}
@@ -4634,6 +4675,9 @@ func TestAutoReviewPartialBatchStallsWithoutOpeningSession(t *testing.T) {
 	}
 	if err := poller.Poll(ctx); err != nil {
 		t.Fatal(err)
+	}
+	if strings.Count(logs.String(), "review run started") != 1 {
+		t.Fatalf("expected one pickup: %s", logs.String())
 	}
 	for _, check := range []struct {
 		run    domain.ReviewRun
@@ -4688,5 +4732,75 @@ func TestConfirmedRetryOfStalledRerun(t *testing.T) {
 				t.Fatalf("late verdict: %v", err)
 			}
 		})
+	}
+}
+
+// Session activity without a single confirmed task cannot hold a PR forever.
+func TestUnclaimedBatchExpiresDespitePaneHeartbeat(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	store := &fakeStore{}
+	eng := New(Deps{Store: store, Clock: func() time.Time { return now }})
+	row := domain.Review{ID: "rev", ReviewerActivityState: domain.ActivityActive, UpdatedAt: now}
+	run := domain.ReviewRun{ID: "queued", BatchID: "batch", ReviewID: row.ID, Status: domain.ReviewRunRunning, CreatedAt: now.Add(-6 * time.Minute)}
+	run.PickupWaitSince = run.CreatedAt
+	sibling := run
+	sibling.ID = "confirmed"
+	sibling.StartedAt = &now
+	store.runs = []domain.ReviewRun{run, sibling}
+	if _, err := eng.reconcileStalledReviewerTurn(ctx, row, store.runs); err != nil || store.runs[0].Status != domain.ReviewRunRunning {
+		t.Fatalf("active sibling did not protect queue: %v", err)
+	}
+	store.runs = []domain.ReviewRun{run}
+	if _, err := eng.reconcileStalledReviewerTurn(ctx, row, store.runs); err != nil {
+		t.Fatal(err)
+	}
+	if store.runs[0].Status != domain.ReviewRunFailed || store.runs[0].Body != reviewerPickupExpired {
+		t.Fatalf("unclaimed run still %s", store.runs[0].Status)
+	}
+}
+
+func TestSequentialReviewPickupsDoNotShareThePaneTimer(t *testing.T) {
+	ctx := context.Background()
+	st := newSQLiteReviewStore(t)
+	worker := liveWorker()
+	seedReviewWorker(t, st, worker)
+	prs := fakePRs{prs: []domain.PullRequest{
+		{URL: "https://github.com/o/r/pull/1", Number: 1, HeadSHA: "sha1"},
+		{URL: "https://github.com/o/r/pull/2", Number: 2, HeadSHA: "sha2"},
+	}}
+	launcher := &fakeLauncher{handle: "review-mer-1", alive: true}
+	eng := newEngineForTest(st, fakeSessions{rec: worker, ok: true}, prs, fakeProjects{}, launcher)
+	// Simulate queue creation before the actual acknowledgement.
+	eng.clock = func() time.Time { return time.Now().UTC().Add(-time.Minute) }
+	res, err := eng.TriggerWithOptions(ctx, worker.ID, TriggerOptions{Source: domain.ReviewTriggerAuto})
+	if err != nil || len(res.CreatedRuns) != 2 {
+		t.Fatalf("batch: %v %+v", err, res)
+	}
+	spec := launcher.specs[0]
+	for _, task := range spec.ReviewQueue {
+		if ok, err := st.StartReviewRun(ctx, task.RunID, spec.ReviewSessionID, worker.ID, spec.LaunchID); err != nil || !ok {
+			t.Fatalf("pickup %s: %v %v", task.RunID, ok, err)
+		}
+		runs, err := st.ListReviewRunsBySession(ctx, worker.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, state := range Plan(prs.prs, runs) {
+			run := state.LatestRun
+			if run.ID == task.RunID {
+				if run.StartedAt == nil || !run.StartedAt.After(run.CreatedAt) || run.TargetSHA != task.TargetSHA {
+					t.Fatalf("wrong pickup: %+v", run)
+				}
+			} else if run.Status == domain.ReviewRunRunning && run.StartedAt != nil {
+				t.Fatalf("sibling timer started: %+v", run)
+			}
+		}
+		if ok, err := st.UpdateReviewRunResult(ctx, task.RunID, domain.ReviewRunComplete, domain.VerdictApproved, "", "", "", false); err != nil || !ok {
+			t.Fatalf("submit: %v %v", ok, err)
+		}
+		if ok, err := st.StartReviewRun(ctx, task.RunID, spec.ReviewSessionID, worker.ID, spec.LaunchID); err != nil || ok {
+			t.Fatalf("late pickup: %v %v", ok, err)
+		}
 	}
 }

@@ -697,6 +697,8 @@ type ReviewRun struct {
 	TriggerSource     domain.ReviewTriggerSource
 	GithubReviewState string
 	PublishAttempts   int64
+	StartedAt         sql.NullTime
+	PickupWaitSince   sql.NullTime
 	Findings          string
 	PublishState      string
 	PublishError      string
