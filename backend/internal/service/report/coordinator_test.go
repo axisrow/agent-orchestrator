@@ -931,3 +931,26 @@ func (d *coordinatorDelivery) Interrupt(_ context.Context, target domain.Session
 	d.interrupts = append(d.interrupts, target)
 	return nil
 }
+
+func TestCoordinatorUnknownOutcomeSurvivesRestartWithoutReplay(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	store := newCoordinatorStore(now)
+	store.sessions = []domain.SessionRecord{{ID: "orch", ProjectID: "p", Kind: domain.KindOrchestrator, Mode: domain.SessionModeTUI, Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: now}}}
+	store.add(reportAt("uncertain", "worker", now, now, "saved context"))
+	delivery := &coordinatorDelivery{submitErr: fmt.Errorf("%w: awaiting acceptance from orch: %w", ports.ErrReportOutcomeUnknown, context.DeadlineExceeded)}
+	deps := CoordinatorDeps{Store: store, Delivery: delivery, Now: func() time.Time { return now }}
+	ctx := context.Background()
+	if _, err := NewCoordinator(deps).RunDue(ctx); !errors.Is(err, ports.ErrReportOutcomeUnknown) {
+		t.Fatalf("expected unknown outcome, got %v", err)
+	}
+	now = now.Add(2 * time.Hour)
+	store.requeue()
+	if _, err := NewCoordinator(deps).RunDue(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rec := store.reports[0]
+	if len(delivery.submissions) != 1 || rec.DeliveryState != domain.ReportStale || rec.DeliveryAttempts != 1 ||
+		rec.LastError != delivery.submitErr.Error() || rec.Note != "saved context" || rec.SessionID != "worker" {
+		t.Fatalf("submissions=%d record=%+v", len(delivery.submissions), rec)
+	}
+}

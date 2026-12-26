@@ -686,6 +686,7 @@ func TestGhTokenSourceFallsBackToGITHUBToken(t *testing.T) {
 }
 
 type captureRuntimeSender struct {
+	err     error
 	handle  ports.RuntimeHandle
 	message string
 }
@@ -693,7 +694,7 @@ type captureRuntimeSender struct {
 func (c *captureRuntimeSender) SendMessage(_ context.Context, handle ports.RuntimeHandle, message string) error {
 	c.handle = handle
 	c.message = message
-	return nil
+	return c.err
 }
 
 // TestWiring_SessionMessengerSendsToRuntimePane asserts the daemon wires ao
@@ -729,6 +730,14 @@ func TestWiring_SessionMessengerSendsToRuntimePane(t *testing.T) {
 	if runtime.message != "hello agent" {
 		t.Fatalf("message = %q, want hello agent", runtime.message)
 	}
+	runtime.err = io.ErrShortWrite
+	err = messenger.Send(ctx, rec.ID, domain.WrapReportDelivery("report-batch:partial", "report"))
+	if !errors.Is(err, ports.ErrReportOutcomeUnknown) || !errors.Is(err, io.ErrShortWrite) || !strings.Contains(err.Error(), "runtime write to "+string(rec.ID)) {
+		t.Fatalf("partial report write lost its stage or cause: %v", err)
+	}
+	if err := messenger.Send(ctx, rec.ID, "plain message"); err != io.ErrShortWrite {
+		t.Fatalf("non-report write changed: %v", err)
+	}
 }
 
 func TestWiring_SessionMessengerWrapsLookupErrors(t *testing.T) {
@@ -763,8 +772,12 @@ func TestWiring_SessionMessengerRequiresRuntimeHandle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	messenger := newSessionMessenger(store, &captureRuntimeSender{}, nil)
-	err = messenger.Send(ctx, rec.ID, "hello")
+	sender := &captureRuntimeSender{}
+	messenger := newSessionMessenger(store, sender, nil)
+	err = messenger.Send(ctx, rec.ID, domain.WrapReportDelivery("report-batch:missing", "hello"))
+	if sender.message != "" || errors.Is(err, ports.ErrReportOutcomeUnknown) || err == nil || !strings.Contains(err.Error(), "before runtime write") {
+		t.Fatalf("expected refusal before write, sender=%+v err=%v", sender, err)
+	}
 	if !errors.Is(err, sessionmanager.ErrIncompleteHandle) {
 		t.Fatalf("missing runtime handle should wrap ErrIncompleteHandle, got %v", err)
 	}

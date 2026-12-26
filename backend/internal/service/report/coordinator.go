@@ -318,6 +318,16 @@ func (c *Coordinator) deliverProject(ctx context.Context, projectID domain.Proje
 		// head of the queue (#7435) — but the attempt itself names its batch in
 		// the log.
 		c.log.Warn("report: batch delivery failed", "batch", batch.IdempotencyKey(), "project", batch.ProjectID, "target", target.ID, "attempts", batch.MaxDeliveryAttempts(), "err", err)
+		if errors.Is(err, ports.ErrReportOutcomeUnknown) {
+			// Dispatch may have succeeded. Persist the uncertainty even if
+			// cancellation interrupted the wait for acceptance (#541).
+			settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			if _, failErr := c.store.FailReportBatchTerminally(settleCtx, batch.ProjectID, batch.Token, domain.DeliveryEventInjectFailed, err.Error()); failErr != nil {
+				return true, errors.Join(err, failErr)
+			}
+			return false, err
+		}
 		if errors.Is(err, ports.ErrPromptHeldQueued) {
 			// The target TUI queued the batch text instead of submitting a
 			// prompt (fork issue #205). Retrying would re-emit the same
