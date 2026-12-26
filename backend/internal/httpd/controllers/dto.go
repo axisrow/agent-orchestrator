@@ -1998,6 +1998,7 @@ type AgentInfo = agentsvc.Info
 // ListUsageSessionsQuery is the query string accepted by GET
 // /api/v1/usage/sessions.
 type ListUsageSessionsQuery struct {
+	Orphans   bool             `query:"orphans,omitempty" description:"Only report verified orphan PTY trees across this instance."`
 	ProjectID domain.ProjectID `query:"projectId,omitempty" description:"Optional project id filter for dashboard cards."`
 }
 
@@ -2042,6 +2043,7 @@ type SessionActivityResponse struct {
 
 // ListSessionMemoryResponse is the batch memory reading for the board.
 type ListSessionMemoryResponse struct {
+	Orphans  *[]domain.OrphanMemory  `json:"orphans,omitempty"`
 	Sessions []SessionMemoryResponse `json:"sessions"`
 	// System is host RAM for the panel's total bar. Absent where the
 	// platform can't be read.

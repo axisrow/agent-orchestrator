@@ -455,3 +455,24 @@ func TestCreatePassesHostOptionsToSpawner(t *testing.T) {
 		t.Fatalf("spawner options = %+v, want %+v", got, want)
 	}
 }
+
+func TestCreateRecordsWindowsHostCreationTime(t *testing.T) {
+	isolateRegistry(t)
+	const ticks = 134114400000000001
+	rt := New(Options{Spawner: func(_ context.Context, _, _ string, _ []string, _ map[string]string, opts HostOptions) (string, int, error) {
+		if opts.creationFiletime == nil {
+			t.Fatal("no slot for kernel creation time")
+		}
+		*opts.creationFiletime = ticks
+		return "127.0.0.1:12345", 1234, nil
+	}})
+	ctx := context.Background()
+	_, err := rt.Create(ctx, ports.RuntimeConfig{SessionID: "worker", WorkspacePath: t.TempDir(), Argv: []string{"agent.exe"}, Env: map[string]string{runtimeLaunchIDEnv: "generation"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, complete, err := ptyregistry.Read(ctx)
+	if err != nil || !complete || len(entries) != 1 || entries[0].PtyHostPID != 1234 || entries[0].CreationFiletime != ticks || entries[0].LaunchID != "generation" {
+		t.Fatalf("registry = %+v, complete=%t err=%v", entries, complete, err)
+	}
+}

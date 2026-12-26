@@ -16,6 +16,7 @@ import (
 type sessionTopOptions struct {
 	project string
 	all     bool
+	orphans bool
 	json    bool
 }
 
@@ -28,7 +29,8 @@ type sessionMemoryDTO struct {
 }
 
 type sessionMemoryListResponse struct {
-	Sessions []sessionMemoryDTO `json:"sessions"`
+	Orphans  []domain.OrphanMemory `json:"orphans"`
+	Sessions []sessionMemoryDTO    `json:"sessions"`
 }
 
 type sessionTopEntry struct {
@@ -63,11 +65,17 @@ func newSessionTopCommand(ctx *commandContext) *cobra.Command {
 	f := cmd.Flags()
 	addSessionProjectFlag(f, &opts.project, "Filter by project ID")
 	f.BoolVarP(&opts.all, "all", "a", false, "Include orchestrator sessions")
+	f.BoolVar(&opts.orphans, "orphans", false, "Show only verified orphan PTY trees across this instance (read-only)")
+	cmd.MarkFlagsMutuallyExclusive("orphans", "project")
+	cmd.MarkFlagsMutuallyExclusive("orphans", "all")
 	f.BoolVar(&opts.json, "json", false, "Output as JSON")
 	return cmd
 }
 
 func (c *commandContext) topSessions(ctx context.Context, cmd *cobra.Command, opts sessionTopOptions) error {
+	if opts.orphans {
+		return c.topOrphans(ctx, cmd, opts.json)
+	}
 	params := url.Values{}
 	params.Set("active", "true")
 	if opts.project != "" {
@@ -162,4 +170,36 @@ func formatBytes(b uint64) string {
 		exp++
 	}
 	return fmt.Sprintf("%.1f %cB", float64(b)/float64(div), "KMGT"[exp])
+}
+
+func (c *commandContext) topOrphans(ctx context.Context, cmd *cobra.Command, jsonOutput bool) error {
+	var mem sessionMemoryListResponse
+	if err := c.getJSON(ctx, apiPath("usage/sessions/memory", url.Values{"orphans": {"true"}}), &mem); err != nil {
+		return err
+	}
+	if mem.Orphans == nil {
+		return fmt.Errorf("daemon does not support orphan diagnostics")
+	}
+	rows := mem.Orphans
+	sort.Slice(rows, func(i, j int) bool { return rows[i].RSSBytes > rows[j].RSSBytes })
+	out := cmd.OutOrStdout()
+	if jsonOutput {
+		return writeJSON(out, struct {
+			Data []domain.OrphanMemory `json:"data"`
+		}{rows})
+	}
+	if len(rows) == 0 {
+		_, err := fmt.Fprintln(out, "(no verified orphan PTY trees)")
+		return err
+	}
+	table := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	if _, err := fmt.Fprintln(table, "ID\tROOT PID\tRSS"); err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if _, err := fmt.Fprintf(table, "%s\t%d\t%s\n", row.ID, row.RootPID, formatBytes(row.RSSBytes)); err != nil {
+			return err
+		}
+	}
+	return table.Flush()
 }
