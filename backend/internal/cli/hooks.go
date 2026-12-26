@@ -729,7 +729,7 @@ func reviewerPermissionDecision(payload []byte, workerSessionID string) claudePe
 	if p.ToolName != "Bash" {
 		return out
 	}
-	if pickup := reviewerPickupCommandPattern.FindStringSubmatch(strings.TrimSpace(p.ToolInput.Command)); pickup != nil && pickup[1] == workerSessionID {
+	if pickup := reviewerPickupCommandPattern.FindStringSubmatch(strings.TrimSpace(p.ToolInput.Command)); len(pickup) == 2 && pickup[1] == workerSessionID {
 		out.HookSpecificOutput.Decision.Behavior = "allow"
 		out.HookSpecificOutput.Decision.Message = ""
 		return out
