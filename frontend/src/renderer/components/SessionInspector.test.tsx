@@ -669,6 +669,46 @@ describe("SessionInspector PR section", () => {
     expect(cards).toEqual(["PR #41", "PR #42", "PR #40"]);
   });
 
+  it("starts QA for the selected PR and keeps evidence from an older head out of the merge gate", async () => {
+    const current = prSummary(7, "open", { headSha: "a".repeat(40) });
+    const old = {
+      id: "run-old", prUrl: current.url, targetSha: "b".repeat(40),
+      sessionId: "sess-1", qaSessionId: "qa-1", status: "complete", verdict: "passed",
+      createdAt: freshIso, triggerSource: "manual",
+      scenarios: [{ title: "Cart", action: "cart total 3 4", expected: "12", actual: "12", evidence: "exit 0: 12", outcome: "passed" }],
+    };
+    const common = commonGetsResponder();
+    let running = false;
+    getMock.mockImplementation(async (path: string) => {
+      if (path !== "/api/v1/sessions/{sessionId}/qa") return common(path);
+      const run = running ? {
+        ...old, id: "run-new", targetSha: current.headSha, status: "running",
+        verdict: "", scenarios: [], qaSessionId: "qa-2",
+      } : undefined;
+      return { data: { mode: "manual", sessionId: "sess-1", runs: run ? [run, old] : [old],
+        prs: [{ prUrl: current.url, targetSha: current.headSha, canStart: !running, autoStart: false, staleRun: old, run }],
+      } };
+    });
+    postMock.mockImplementation(async () => { running = true; return { data: {} }; });
+    renderWithQuery(
+      <SessionInspector session={session([pr(7, "open", { url: current.url })])} />,
+      undefined, (client) => seedPRSummaries(client, [current]),
+    );
+    const run = await screen.findByRole("button", { name: "Run QA" });
+    expect(screen.queryByRole("button", { name: "Merge PR #7" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText(/Previous runs/));
+    expect(screen.getByText(/Outdated ·/)).toBeInTheDocument();
+    fireEvent.click(screen.getByText(/Scenarios and evidence/));
+    expect(screen.getByText("exit 0: 12")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Open QA session" }));
+    expect(navigateMock).toHaveBeenCalledWith(expect.objectContaining({ params: { projectId: "ws-1", sessionId: "qa-1" } }));
+    fireEvent.click(run);
+    await waitFor(() => expect(postMock).toHaveBeenCalledWith("/api/v1/sessions/{sessionId}/qa/trigger", {
+      params: { path: { sessionId: "sess-1" } }, body: { prUrl: current.url },
+    }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Run QA" })).not.toBeInTheDocument());
+  });
+
   it("uses the singular heading and shows enriched facts for a single PR", () => {
     renderWithQuery(
       <SessionInspector session={session([pr(7, "open")])} />,

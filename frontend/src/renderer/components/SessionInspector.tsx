@@ -61,6 +61,7 @@ import { latestScriptRun } from "../lib/cloud-script-runs";
 import { ResumeAgentControl } from "./ResumeAgentControl";
 import { AwakeControl } from "./AwakeControl";
 import { SessionAccountSummary } from "./SessionAccountSummary";
+import { PRQASection, qaAllowsMerge, useSessionQA } from "./PRQASection";
 import {
 	sessionScmSummaryQueryKey,
 	usePRFactsClock,
@@ -408,6 +409,7 @@ const SummaryView = memo(function SummaryView({
 	// table), fetched through the same shared query the Reviews tab uses. Local
 	// sessions only: cloud sessions read review state from the control plane.
 	const reviewsQuery = useQuery(sessionReviewsQueryOptions(session, hasPRs && !session.cloud, undefined, hostId));
+	const qa = useSessionQA(session.id, hostId, prSummaries.length > 0 && !session.cloud && !usePreviewData);
 	const aoReviewFor = (pr: SessionPRSummary): PRReviewState | undefined =>
 		reviewsQuery.data?.reviews.find((review) => review.prUrl === pr.url);
 	const artifacts = sessionArtifacts(session);
@@ -465,6 +467,8 @@ const SummaryView = memo(function SummaryView({
 							onOpenReviews={onOpenReviews}
 							pr={pr}
 							aoReview={aoReviewFor(pr)}
+							qa={session.cloud || usePreviewData ? undefined : qa}
+							workspaceId={session.workspaceId}
 							hostId={hostId}
 							sessionId={session.id}
 							cloudOrgId={session.cloud?.orgId}
@@ -980,6 +984,8 @@ function updateSessionMergePolicy(
 }
 
 function PRSummaryCard({
+	qa,
+	workspaceId,
 	canOpenReviews,
 	hostId,
 	cloudOrgId,
@@ -995,6 +1001,8 @@ function PRSummaryCard({
 	pr: SessionPRSummary;
 	/** AO reviewer verdict for this PR, from the shared reviews query. */
 	aoReview?: PRReviewState;
+	qa?: ReturnType<typeof useSessionQA>;
+	workspaceId: string;
 	sessionId: string;
 }) {
 	const { t } = useTranslation();
@@ -1007,7 +1015,7 @@ function PRSummaryCard({
 	// Merge acts on the snapshot, so it must be fresh: stale facts keep the
 	// button down until the refresh below reconciles them (#338).
 	// Merging an already-merged PR stays safe on its own (#315).
-	const canMerge = prCanMerge(pr, aoReview) && !prFactsStale(pr) && Boolean(pr.url && pr.headSha);
+	const canMerge = !qa?.isError && qaAllowsMerge(qa?.data, pr) && prCanMerge(pr, aoReview) && !prFactsStale(pr) && Boolean(pr.url && pr.headSha);
 	// The browser-only preview has no daemon to peek.
 	usePRFactsRefresh(sessionId, pr, hostId, !cloudOrgId && !usePreviewData);
 	// The repository's default branch, what an ordinary merge targets. A failed
@@ -1137,6 +1145,10 @@ function PRSummaryCard({
 				) : undefined
 			}
 			mergeError={mergeError}
+			statusNotice={qa && (
+				<PRQASection key={pr.headSha} query={qa} pr={pr} stale={prFactsStale(pr)}
+					sessionId={sessionId} workspaceId={workspaceId} hostId={hostId} />
+			)}
 			openLabel={t("inspector.openPR", { number: pr.number })}
 			openedViaLabel={t("pr.openedVia")}
 			pr={viewModel}

@@ -859,6 +859,21 @@ describe("ProjectSettingsForm", () => {
 		expect(await beginEdit("Session prefix")).toHaveValue("po");
 	});
 
+	it.each([["Automatic", "auto"], ["Off", undefined]])("saves QA mode %s for a single repository", async (label, mode) => {
+		mockProject({
+			id: "proj-1", name: "Project One", kind: "single_repo", path: "/repo/project-one",
+			repo: "git@github.com:acme/project-one.git", defaultBranch: "main",
+			config: { worker: { agent: "codex" }, orchestrator: { agent: "claude-code" }, qaMode: "manual" },
+		});
+		renderSettings("proj-1", undefined, "general");
+		const selector = await screen.findByRole("button", { name: "QA acceptance" });
+		expect(selector).toHaveTextContent("Manual");
+		await chooseOption(selector, label!);
+		submitSettings();
+		await waitFor(() => expect(putMock).toHaveBeenCalledTimes(1));
+		expect(putMock.mock.calls[0]?.[1].body.config.qaMode).toBe(mode);
+	});
+
 	it("loads and saves the project auto review setting", async () => {
 		mockProject({
 			id: "proj-1",
