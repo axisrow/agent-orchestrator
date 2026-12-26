@@ -39,6 +39,7 @@ export type PRState = "open" | "draft" | "merged" | "closed";
  * renders a flat list of PRs, not a stack tree.
  */
 export type PullRequestFacts = {
+	kanbanColumn?: KanbanColumn;
 	url: string;
 	number: number;
 	state: PRState;
@@ -169,6 +170,11 @@ export type WorkspaceSession = {
 	 * {@link status} already produced.
 	 */
 	displayStatus?: string;
+	stackMergeGateUrl?: string;
+	qaWaitUnavailable?: boolean;
+	watchedCI?: components["schemas"]["WatchedCI"];
+	qaWait?: components["schemas"]["QAWait"];
+	turnFailure?: components["schemas"]["DomainTurnFailure"];
 	statusReadiness?: "checking" | "ready" | "unavailable";
 	/**
 	 * How far this session's start-up got. A Chat spawn answers as soon as the

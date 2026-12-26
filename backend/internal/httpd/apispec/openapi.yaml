@@ -14554,6 +14554,10 @@ components:
           items:
             $ref: '#/components/schemas/SessionPRFacts'
           type: array
+        qaWait:
+          $ref: '#/components/schemas/QAWait'
+        qaWaitUnavailable:
+          type: boolean
         requestedOutput:
           enum:
           - artifact
@@ -14582,6 +14586,8 @@ components:
           - approved
           - mergeable
           - merged
+          type: string
+        stackMergeGateUrl:
           type: string
         staleBinary:
           $ref: '#/components/schemas/SessionStaleBinary'
@@ -14632,6 +14638,8 @@ components:
         updatedAt:
           format: date-time
           type: string
+        watchedCI:
+          $ref: '#/components/schemas/WatchedCI'
         workspaceCleanup:
           enum:
           - pending
@@ -17902,6 +17910,26 @@ components:
       - evidence
       - outcome
       type: object
+    QAWait:
+      properties:
+        prNumber:
+          type: integer
+        prUrl:
+          type: string
+        qaSessionId:
+          type: string
+        runId:
+          type: string
+        startedAt:
+          format: date-time
+          type: string
+      required:
+      - prUrl
+      - runId
+      - qaSessionId
+      - prNumber
+      - startedAt
+      type: object
     RefreshSessionPRsResponse:
       properties:
         ok:
@@ -18771,6 +18799,12 @@ components:
           - failing
           - none
           type: string
+        kanbanColumn:
+          enum:
+          - validating
+          - needs_review
+          - ready
+          type: string
         mergeability:
           enum:
           - unknown
@@ -19214,6 +19248,11 @@ components:
       properties:
         agentSessionId:
           description: Native agent session identifier used to resume its transcript.
+          type: string
+        ciWatchUrl:
+          description: GitHub Actions run explicitly watched by a background shell.
+            Never a command or its output.
+          maxLength: 256
           type: string
         conversationCheckpointOrigin:
           description: Whether the main-turn boundary came from a human or AO coordination.
@@ -20561,6 +20600,34 @@ components:
           type: string
       required:
       - status
+      type: object
+    WatchedCI:
+      properties:
+        headSha:
+          type: string
+        name:
+          type: string
+        prUrl:
+          type: string
+        since:
+          format: date-time
+          type: string
+        state:
+          enum:
+          - pending
+          - passing
+          - failing
+          - cancelled
+          type: string
+        url:
+          type: string
+      required:
+      - url
+      - prUrl
+      - headSha
+      - name
+      - since
+      - state
       type: object
     WorkspaceCommitSummary:
       properties:

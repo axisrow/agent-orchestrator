@@ -78,7 +78,8 @@ type setActivityAPIRequest struct {
 	Usage                        *usageHookMetadata                  `json:"usage,omitempty"`
 	// PRMayHaveChanged reports a finished shell command that probably changed
 	// the session's PR (gh pr merge, git push), so the daemon re-reads it early.
-	PRMayHaveChanged bool `json:"prMayHaveChanged,omitempty"`
+	PRMayHaveChanged bool   `json:"prMayHaveChanged,omitempty"`
+	CIWatchURL       string `json:"ciWatchUrl,omitempty"`
 	// CreatedPRs are the pull requests a finished shell command opened (`gh pr
 	// create`, `glab mr create`), so the daemon attaches them to the session.
 	CreatedPRs []string `json:"createdPRs,omitempty"`
@@ -922,6 +923,7 @@ func (c *commandContext) runHook(ctx context.Context, agent, event string) error
 		Usage:                        usage,
 		PRMayHaveChanged:             prMayHaveChanged,
 		CreatedPRs:                   createdPRs,
+		CIWatchURL:                   backgroundCIWatch(event, toolName, payload),
 		ErrorClass:                   errorClass,
 		ErrorStatus:                  errorStatus,
 		ErrorReason:                  refusal.Reason,
@@ -1192,4 +1194,32 @@ func appendHooksLog(dataDir, line string) {
 	}
 	defer func() { _ = f.Close() }()
 	_, _ = f.WriteString(line)
+}
+
+// An explicit repository and run avoid guessing from cwd, agent prose or a
+// generic pending check. Only forward the canonical URL, never shell output.
+var watchCommand = regexp.MustCompile(`^gh run watch ([1-9][0-9]{0,19}) (?:-R|--repo) ([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)(?: --exit-status)?$`)
+
+func backgroundCIWatch(event, tool string, payload []byte) string {
+	if event != "post-tool-use" || tool != "Bash" {
+		return ""
+	}
+	var p struct {
+		Input struct {
+			Command    string `json:"command"`
+			Background bool   `json:"run_in_background"`
+		} `json:"tool_input"`
+		Response struct {
+			Task        string `json:"backgroundTaskId"`
+			Interrupted bool   `json:"interrupted"`
+		} `json:"tool_response"`
+	}
+	if json.Unmarshal(normalizeHookPayload(payload), &p) != nil || !p.Input.Background || strings.TrimSpace(p.Response.Task) == "" || p.Response.Interrupted {
+		return ""
+	}
+	match := watchCommand.FindStringSubmatch(strings.TrimSpace(p.Input.Command))
+	if match == nil {
+		return ""
+	}
+	return "https://github.com/" + match[2] + "/actions/runs/" + match[1]
 }

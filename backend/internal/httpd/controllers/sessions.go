@@ -2711,6 +2711,17 @@ func (c *SessionsController) activity(w http.ResponseWriter, r *http.Request) {
 		envelope.WriteAPIError(w, r, http.StatusServiceUnavailable, "unavailable", "ACTIVITY_PROJECTION_BUSY", "Concurrent session updates prevented this activity signal from committing; retry the hook", nil)
 		return
 	}
+	// Activity ingestion can be queued. Require the already established
+	// terminal identity in the service, even if enqueueing succeeded.
+	if in.CIWatchURL != "" && c.Activity != nil && sig.Event == "post-tool-use" &&
+		sig.ToolName == "Bash" && sig.State == domain.ActivityActive && sig.SubagentID == "" &&
+		sig.ToolUseID != "" && (sig.NativeEntrypoint == "" || sig.NativeEntrypoint == "cli") {
+		if watches, ok := c.Svc.(interface {
+			RecordCIWatch(context.Context, domain.SessionID, string, string, string, time.Time)
+		}); ok {
+			watches.RecordCIWatch(hookCtx, sessionID(r), sig.LaunchID, sig.AgentSessionID, in.CIWatchURL, in.ObservedAt)
+		}
+	}
 	if in.PRMayHaveChanged && c.PRRefresh != nil {
 		c.PRRefresh.RequestSessionRefresh(sessionID(r))
 	}
@@ -3241,7 +3252,7 @@ func artifactRawURL(r *http.Request, id domain.SessionID, filePath string) (stri
 func sessionPRFacts(prs []domain.PRFacts) []SessionPRFacts {
 	out := make([]SessionPRFacts, 0, len(prs))
 	for _, pr := range prs {
-		out = append(out, SessionPRFacts{URL: pr.URL, Number: pr.Number, State: prState(pr), CI: pr.CI, Review: pr.Review, Mergeability: pr.Mergeability, ReviewComments: pr.ReviewComments, UpdatedAt: pr.UpdatedAt})
+		out = append(out, SessionPRFacts{KanbanColumn: pr.KanbanColumn, URL: pr.URL, Number: pr.Number, State: prState(pr), CI: pr.CI, Review: pr.Review, Mergeability: pr.Mergeability, ReviewComments: pr.ReviewComments, UpdatedAt: pr.UpdatedAt})
 	}
 	return out
 }

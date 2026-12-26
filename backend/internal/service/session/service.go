@@ -39,6 +39,7 @@ type Store interface {
 	ListSessions(ctx context.Context, project domain.ProjectID) ([]domain.SessionRecord, error)
 	ListAllSessions(ctx context.Context) ([]domain.SessionRecord, error)
 	GetActiveAgentSwitch(ctx context.Context, sessionID domain.SessionID) (domain.AgentSwitch, bool, error)
+	ListRunningQARuns(ctx context.Context) ([]domain.QARun, error)
 	ListActiveAgentSwitches(ctx context.Context) ([]domain.AgentSwitch, error)
 	RenameSession(ctx context.Context, id domain.SessionID, displayName string, updatedAt time.Time) (bool, error)
 	RenameSessionIfDisplayName(ctx context.Context, id domain.SessionID, currentDisplayName, displayName string, updatedAt time.Time) (bool, error)
@@ -220,6 +221,7 @@ type outputTypeReconciler interface {
 // session operations to the internal sessionmanager.Manager and owns read-model
 // assembly, including user-facing display status derivation.
 type Service struct {
+	ciWatches ciWatchCache
 	manager   commander
 	store     Store
 	prClaimer ports.PRClaimer
@@ -1482,6 +1484,7 @@ func (s *Service) List(ctx context.Context, filter ListFilter) ([]domain.Session
 		}
 		out = append(out, sess)
 	}
+	s.attachQAWaits(ctx, out)
 	if s.statusRecoveryRevision() != recoveryRevision {
 		for i := range out {
 			out[i].StatusReadiness = "checking"
@@ -1629,7 +1632,7 @@ func (s *Service) toSessionWithFacts(ctx context.Context, rec domain.SessionReco
 	// ReconcileSessionOutputType is the sole writer); it is deliberately not
 	// recomputed here so the API and Kanban see the same durable
 	// classification rather than a value that can differ read to read.
-	presentation := deriveKanbanPresentation(rec, prs, runs, interrupted, now, s.harnessSignals(rec.Harness))
+	presentation, prs := deriveKanbanPresentation(rec, prs, runs, interrupted, now, s.harnessSignals(rec.Harness))
 	readiness := "ready"
 	if recovery, ok := s.manager.(interface {
 		SessionStatusReadiness(domain.SessionRecord) string
@@ -1642,13 +1645,15 @@ func (s *Service) toSessionWithFacts(ctx context.Context, rec domain.SessionReco
 		StatusReadiness:  readiness,
 		ChatProviderPreserved: rec.Mode == domain.SessionModeChat && !rec.IsTerminated &&
 			s.chatProviderPreserved != nil && s.chatProviderPreserved(rec.ID),
-		Status:           deriveStatus(rec, prs, runs, now, s.harnessSignals(rec.Harness)),
-		SCMStatus:        deriveSCMStatus(prs, runs),
-		KanbanColumn:     presentation.Column,
-		DisplayStatus:    presentation.DisplayStatus,
-		TerminalHandleID: rec.Metadata.RuntimeHandleID,
-		ArtifactFiles:    artifactFiles,
-		PRs:              prs,
+		Status:            deriveStatus(rec, prs, runs, now, s.harnessSignals(rec.Harness)),
+		SCMStatus:         deriveSCMStatus(prs, runs),
+		StackMergeGateURL: stackMergeGate(prs, runs),
+		WatchedCI:         s.watchedCI(ctx, rec, prs),
+		KanbanColumn:      presentation.Column,
+		DisplayStatus:     presentation.DisplayStatus,
+		TerminalHandleID:  rec.Metadata.RuntimeHandleID,
+		ArtifactFiles:     artifactFiles,
+		PRs:               prs,
 	}
 }
 
@@ -2017,7 +2022,9 @@ func (s *Service) toSession(ctx context.Context, rec domain.SessionRecord) (doma
 	sess := s.toSessionWithFacts(ctx, rec, prs, runs, interrupted[rec.ID], cleanup)
 	stalled, silentForMs, inflight := deriveTurnStall(rec, conversationLife[rec.ID], s.now(), s.turnStallAfter)
 	applyTurnStall(&sess, stalled, silentForMs, inflight)
-	return sess, nil
+	single := []domain.Session{sess}
+	s.attachQAWaits(ctx, single)
+	return single[0], nil
 }
 
 // applyTurnStall lands the derived stall facts on the read model: the silence

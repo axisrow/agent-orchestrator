@@ -109,7 +109,8 @@ type KanbanPRFacts struct {
 	ExternalReview KanbanExternalReviewFacts
 }
 
-func derivePRKanbanColumn(session KanbanSessionFacts, pr KanbanPRFacts) KanbanColumn {
+// DerivePRKanbanColumn gives one PR its lane before session-wide ranking.
+func DerivePRKanbanColumn(session KanbanSessionFacts, pr KanbanPRFacts) KanbanColumn {
 	switch {
 	case pr.Merged || pr.Closed:
 		return KanbanReady
@@ -330,7 +331,7 @@ func DeriveKanbanPresentation(
 	column := KanbanColumn("")
 	var chosen KanbanPRFacts
 	for _, pr := range pool {
-		candidate := derivePRKanbanColumn(session, pr)
+		candidate := DerivePRKanbanColumn(session, pr)
 		if column == "" || outranksKanban(candidate, pr, column, chosen) {
 			column, chosen = candidate, pr
 		}

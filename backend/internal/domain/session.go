@@ -580,11 +580,34 @@ func (r SessionRecord) LaunchClaimed() bool {
 		r.Metadata.ProviderConversationID != "" || r.Metadata.ControllerGeneration != ""
 }
 
+// WatchedCI describes checks for one explicitly watched Actions run.
+type WatchedCI struct {
+	URL     string    `json:"url"`
+	PRURL   string    `json:"prUrl"`
+	HeadSHA string    `json:"headSha"`
+	Name    string    `json:"name"`
+	Since   time.Time `json:"since"`
+	State   string    `json:"state" enum:"pending,passing,failing,cancelled"`
+}
+
+// QAWait identifies a required acceptance pass running against a current PR head.
+type QAWait struct {
+	PRURL       string    `json:"prUrl"`
+	RunID       string    `json:"runId"`
+	QASessionID SessionID `json:"qaSessionId"`
+	PRNumber    int       `json:"prNumber"`
+	StartedAt   time.Time `json:"startedAt"`
+}
+
 // Session is the read-model returned across the API boundary: a SessionRecord
 // plus derived display facts. None of Status, SCMStatus, or KanbanColumn is
 // persisted.
 type Session struct {
 	SessionRecord
+	WatchedCI         *WatchedCI `json:"watchedCI,omitempty"`
+	StackMergeGateURL string     `json:"stackMergeGateUrl,omitempty"`
+	QAWaitUnavailable bool       `json:"qaWaitUnavailable,omitempty"`
+	QAWait            *QAWait    `json:"qaWait,omitempty"`
 	// WorkspaceCleanup is a durable teardown fact for the current generation.
 	WorkspaceCleanup WorkspaceDisposition `json:"workspaceCleanup,omitempty" enum:"pending,removed,preserved_dirty,failed,not_applicable"`
 	// StatusReadiness describes startup verification, never a persisted status.
