@@ -73,7 +73,15 @@ function report(input) {
 }
 
 try {
-	console.log(JSON.stringify(report(JSON.parse(readFileSync(0, "utf8")))));
+	const input = JSON.parse(readFileSync(0, "utf8"));
+	const action = process.argv[2];
+	if (process.argv.length > 3) throw Error("Expected a single command");
+	if (action === undefined) {
+		console.log(JSON.stringify(report(input)));
+	} else {
+		const { workflow } = await import("./intake-workflow.mjs");
+		console.log(JSON.stringify(workflow(action, input, report)));
+	}
 } catch (error) {
 	console.error(error instanceof SyntaxError ? "Invalid JSON" : error.message);
 	process.exitCode = 2;
