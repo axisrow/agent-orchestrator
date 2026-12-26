@@ -85,6 +85,14 @@ type TurnRefusal struct {
 // code and its message. The trailing request-id bracket is never captured.
 var turnRefusalRe = regexp.MustCompile(`\[(\d{4})\]\[([^\[\]]*)\]`)
 
+var directUsageLimitRe = regexp.MustCompile(`(?i)^(?:⏺\s*)?http\s+429\s*/\s*\[1308\]\s*(usage limit reached\b[^\[\]]*)`)
+
+// IsDirectUsageLimit identifies the provider's HTTP usage banner without
+// Claude's API Error prefix. The terminal observer cannot date its reset.
+func IsDirectUsageLimit(details string) bool {
+	return directUsageLimitRe.MatchString(details)
+}
+
 // turnResetRe reads a reset time the provider stated: "reset at 7am" or
 // "reset at 3pm (America/Los_Angeles)".
 var turnResetRe = regexp.MustCompile(`(?i)\bresets? at\s+(\d{1,2}:\d{2}\s*(?:am|pm)?|\d{1,2}\s*(?:am|pm))(?:\s*\(\s*([A-Za-z0-9_+\-/ ]{1,40}?)\s*\))?`)
@@ -103,6 +111,9 @@ const turnResetMaxAhead = 7 * 24 * time.Hour
 func ParseTurnRefusal(details, class string, now time.Time) TurnRefusal {
 	var refusal TurnRefusal
 	details = strings.Join(strings.Fields(details), " ")
+	if m := directUsageLimitRe.FindStringSubmatch(details); m != nil {
+		return TurnRefusal{Reason: TurnRefusalUsageLimit, ProviderCode: 1308, ResetAt: parseTurnReset(m[1], now)}
+	}
 	if m := turnRefusalRe.FindStringSubmatch(details); m != nil {
 		refusal.ProviderCode, _ = strconv.Atoi(m[1])
 		switch refusal.ProviderCode {

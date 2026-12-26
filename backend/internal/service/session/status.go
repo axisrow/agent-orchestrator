@@ -26,6 +26,23 @@ func deriveStatus(rec domain.SessionRecord, prs []domain.PRFacts, runs []domain.
 	return domain.SessionStatus(status)
 }
 
+// Derive this on each read so a clock transition never rewrites the
+// sanitized failure or competes with PR status and activity updates.
+func deriveQuotaResetState(rec domain.SessionRecord, now time.Time) string {
+	failure := rec.Metadata.TurnFailure
+	if rec.IsTerminated || rec.Activity.State != domain.ActivityWaitingInput ||
+		failure == nil || failure.Reason != domain.TurnRefusalUsageLimit {
+		return ""
+	}
+	if failure.ResetAt == nil || !domain.TurnResetValid(*failure.ResetAt, failure.At) {
+		return "unknown"
+	}
+	if now.Before(*failure.ResetAt) {
+		return "scheduled"
+	}
+	return "elapsed_unconfirmed"
+}
+
 func deriveSCMStatus(prs []domain.PRFacts, runs []domain.CurrentHeadReviewRun) domain.SessionStatus {
 	return domain.SessionStatus(contract.DeriveSCMStatus(toContractPRFacts(prs, runs)))
 }

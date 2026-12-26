@@ -15,7 +15,8 @@ import (
 func TestSessionViewCarriesTurnFailure(t *testing.T) {
 	t.Parallel()
 	reset := time.Date(2026, 12, 25, 7, 0, 0, 0, time.UTC)
-	rec := domain.Session{}
+	rec := domain.Session{QuotaResetState: "elapsed_unconfirmed"}
+	rec.Activity.State = domain.ActivityWaitingInput
 	rec.Metadata.TurnFailure = &domain.TurnFailure{
 		At: reset.Add(-2 * time.Hour), Source: domain.TurnFailureSourceHook, Status: domain.TurnDiagIdentified,
 		Class: "api_error", Code: 429, Reason: domain.TurnRefusalUsageLimit, ProviderCode: 1308, ResetAt: &reset,
@@ -28,6 +29,9 @@ func TestSessionViewCarriesTurnFailure(t *testing.T) {
 	if err := json.Unmarshal(encoded, &view); err != nil {
 		t.Fatal(err)
 	}
+	if string(view["quotaResetState"]) != `"elapsed_unconfirmed"` {
+		t.Fatalf("missing reset state: %s", view["quotaResetState"])
+	}
 	const want = `{"at":"2026-12-25T05:00:00Z","source":"hook","class":"api_error","code":429,"status":"identified","reason":"usage_limit","providerCode":1308,"resetAt":"2026-12-25T07:00:00Z"}`
 	if string(view["turnFailure"]) != want {
 		t.Fatalf("turnFailure = %s, want %s", view["turnFailure"], want)
@@ -35,7 +39,7 @@ func TestSessionViewCarriesTurnFailure(t *testing.T) {
 	if encoded, err = json.Marshal(sessionView(nil, domain.Session{})); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(encoded), `"turnFailure"`) {
+	if strings.Contains(string(encoded), `"turnFailure"`) || strings.Contains(string(encoded), `"quotaResetState"`) {
 		t.Fatalf("a session without a failure carries a record: %s", encoded)
 	}
 }

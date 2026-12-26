@@ -51,7 +51,6 @@ var claudeRefusedTurnCodeRe = regexp.MustCompile(`\b429\b`)
 var claudeAPIHeaderRe = regexp.MustCompile(`(?i)^(?:⏺\s*)?api error:?$`)
 var claudeHTTPStatusRe = regexp.MustCompile(`(?i)^(?:⏺\s*)?http\s+\d{3}\b`)
 var claudeRateStopRe = regexp.MustCompile(`(?i)^(?:⏺\s*)?http\s+429\s*/\s*\[1302\]\s*rate limit reached\b`)
-var claudeUsageStopRe = regexp.MustCompile(`(?i)^(?:⏺\s*)?http\s+429\s*/\s*\[1308\]\s*usage limit reached\b`)
 
 // claudeAPIErrorFrame returns Claude's API-error banner as the CURRENT
 // turn's last row: the window directly above the current composer's upper
@@ -109,7 +108,7 @@ func claudeAPIErrorFrame(output string) string {
 		// A newer HTTP response bounds the frame even without Claude's
 		// API Error prefix. Require a provider banner to park the turn.
 		if claudeHTTPStatusRe.MatchString(window) {
-			if claudeUsageStopRe.MatchString(window) || claudeRateStopRe.MatchString(window) {
+			if domain.IsDirectUsageLimit(window) || claudeRateStopRe.MatchString(window) {
 				return window
 			}
 			// A bare HTTP row can continue a wrapped API Error header.
@@ -144,7 +143,7 @@ func (*Plugin) TerminalActivityOptions() ports.TerminalActivityOptions {
 // observation cannot date a clock-only reset: it might already be yesterday's.
 func (*Plugin) TerminalRefusal(output string, observedAt time.Time) *domain.TurnFailure {
 	frame := strings.ToLower(claudeAPIErrorFrame(output))
-	if claudeUsageStopRe.MatchString(frame) {
+	if domain.IsDirectUsageLimit(frame) {
 		return &domain.TurnFailure{
 			At: observedAt, Source: domain.TurnFailureSourceScreen, Code: 429,
 			Reason: domain.TurnRefusalUsageLimit, ProviderCode: 1308,

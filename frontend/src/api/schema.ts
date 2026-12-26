@@ -5094,6 +5094,8 @@ export interface components {
             provisionSteps?: components["schemas"]["SessionProvisionStep"][];
             prs: components["schemas"]["SessionPRFacts"][];
             /** @enum {string} */
+            quotaResetState?: "unknown" | "scheduled" | "elapsed_unconfirmed";
+            /** @enum {string} */
             requestedOutput?: "artifact";
             reviewOnly?: boolean;
             reviewerConfig?: components["schemas"]["AgentConfig"];

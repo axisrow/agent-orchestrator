@@ -14554,6 +14554,12 @@ components:
           items:
             $ref: '#/components/schemas/SessionPRFacts'
           type: array
+        quotaResetState:
+          enum:
+          - unknown
+          - scheduled
+          - elapsed_unconfirmed
+          type: string
         requestedOutput:
           enum:
           - artifact
