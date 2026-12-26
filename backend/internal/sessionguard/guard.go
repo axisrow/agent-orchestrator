@@ -340,6 +340,17 @@ func (g *Guard) Nudge(ctx context.Context, id domain.SessionID, msg string) (Out
 	return g.send(ctx, id, msg, g.refuseNudge)
 }
 
+// NudgeIf applies an additional eligibility check under the input lease
+// using the same final session read as the ordinary nudge policy.
+func (g *Guard) NudgeIf(ctx context.Context, id domain.SessionID, msg string, eligible func(domain.SessionRecord) bool) (Outcome, error) {
+	return g.send(ctx, id, msg, func(rec domain.SessionRecord) (Outcome, bool) {
+		if !eligible(rec) {
+			return SuppressedInputGated, true
+		}
+		return g.refuseNudge(rec)
+	})
+}
+
 // NudgeUrgent writes an AO-initiated message that must reach the agent even
 // while the session sits idle at a needs-input prompt (waiting_input) —
 // used for alerts that must not wait for an agent resume that may never

@@ -129,6 +129,7 @@ type reactionState struct {
 	// retry the store — leaving the stale "conflicting" signature on disk to
 	// suppress the nudge after a restart. Cleared once the write lands.
 	pendingRearm map[string]bool
+	replay       map[string]*reviewReplay
 	// sending holds one lock per dedup key, taken across a key's whole
 	// check-send-record span, so mu is free while a nudge is written and a
 	// send wedged on one session's pane does not hold up other sessions'.
@@ -136,7 +137,7 @@ type reactionState struct {
 }
 
 func newReactionState() reactionState {
-	return reactionState{seen: map[string]string{}, attempts: map[string]int{}, loaded: map[string]bool{}, pendingRearm: map[string]bool{}, sending: map[string]*sync.Mutex{}}
+	return reactionState{replay: map[string]*reviewReplay{}, seen: map[string]string{}, attempts: map[string]int{}, loaded: map[string]bool{}, pendingRearm: map[string]bool{}, sending: map[string]*sync.Mutex{}}
 }
 
 // lockKey takes key's send lock and returns its unlock.
@@ -156,6 +157,7 @@ func (r *reactionState) lockKey(key string) func() {
 // Keeping the schema explicit (and stable) lets the daemon restart and resume
 // the existing dedup state without re-nudging an agent.
 type reactionPayload struct {
+	Replay   *reviewReplay     `json:"reviewReplay,omitempty"`
 	Seen     map[string]string `json:"seen,omitempty"`
 	Attempts map[string]int    `json:"attempts,omitempty"`
 }
@@ -471,10 +473,7 @@ func (m *Manager) rearmMergeConflict(ctx context.Context, prURL string) error {
 	if m.guard == nil || prURL == "" {
 		return nil
 	}
-	return m.rearmReaction(ctx, prURL, mergeConflictKey(prURL))
-}
-
-func (m *Manager) rearmReaction(ctx context.Context, prURL, key string) error {
+	key := mergeConflictKey(prURL)
 	defer m.react.lockKey(key)()
 	m.react.mu.Lock()
 	defer m.react.mu.Unlock()
@@ -891,16 +890,49 @@ func prIdentity(o ports.PRObservation) string {
 	return id
 }
 
+// Keep the old signature until delivery so a cancelled replay cannot
+// make the same comments look new to a different conversation.
+type reviewReplay struct {
+	Session domain.SessionID
+	Launch  string
+	Native  string
+}
+
+func (r *reviewReplay) matches(rec domain.SessionRecord) bool {
+	return rec.ID == r.Session && rec.Metadata.RuntimeLaunchID == r.Launch && rec.Metadata.AgentSessionID == r.Native
+}
+
+// Queue under the same key lock as polling so an older clear cannot
+// overwrite a newer conversation's pending replay.
+func (m *Manager) queueReviewReplay(ctx context.Context, target *reviewReplay, url, key string) (ready bool, err error) {
+	defer m.react.lockKey(key)()
+	current, ok, err := m.store.GetSession(ctx, target.Session)
+	if err != nil || !ok || !target.matches(current) || !current.AutoInjectReview || current.IsTerminated || current.Activity.State == domain.ActivityExited {
+		return false, err
+	}
+	m.react.mu.Lock()
+	defer m.react.mu.Unlock()
+	if !m.react.loaded[url] {
+		if err := m.loadPRSignaturesLocked(ctx, url); err != nil {
+			return false, err
+		}
+		m.react.loaded[url] = true
+	}
+	m.react.replay[url] = target
+	return !current.Activity.State.NeedsInput(), m.persistPRSignaturesLocked(ctx, url)
+}
+
 // Reuse the persisted review digest on native clear, without replaying CI,
 // merge conflicts, or other reactions. A suppressed delivery can retry on poll.
 func (m *Manager) replayReviewComments(ctx context.Context, rec domain.SessionRecord) error {
-	if cannotNudge(rec) || !rec.AutoInjectReview {
+	if rec.IsTerminated || rec.Activity.State == domain.ActivityExited || !rec.AutoInjectReview {
 		return nil
 	}
 	prs, err := m.store.ListPRsBySession(ctx, rec.ID)
 	if err != nil {
 		return err
 	}
+	target := &reviewReplay{Session: rec.ID, Launch: rec.Metadata.RuntimeLaunchID, Native: rec.Metadata.AgentSessionID}
 	for _, pr := range prs {
 		if pr.Merged || pr.Closed || pr.URL == "" {
 			continue
@@ -910,12 +942,12 @@ func (m *Manager) replayReviewComments(ctx context.Context, rec domain.SessionRe
 			return err
 		}
 		if n != nil {
-			current, ok, err := m.store.GetSession(ctx, rec.ID)
-			if err != nil || !ok || current.Metadata.AgentSessionID != rec.Metadata.AgentSessionID || cannotNudge(current) {
+			ready, err := m.queueReviewReplay(ctx, target, pr.URL, n.key)
+			if err != nil {
 				return err
 			}
-			if err := m.rearmReaction(ctx, pr.URL, n.key); err != nil {
-				return err
+			if !ready {
+				continue
 			}
 			if _, err := m.sendOnce(ctx, rec.ID, pr.URL, n.key, n.sig, n.msg, n.maxAttempts, false); err != nil {
 				return err
@@ -1148,7 +1180,13 @@ func (m *Manager) sendOnce(ctx context.Context, id domain.SessionID, prURL, key,
 	if err != nil {
 		return sendOnceAccounted, err
 	}
-	if !due {
+	var replay *reviewReplay
+	if key == "review-comments:"+prURL {
+		m.react.mu.Lock()
+		replay = m.react.replay[prURL]
+		m.react.mu.Unlock()
+	}
+	if !due && replay == nil {
 		if seen {
 			slog.Default().Debug("lifecycle: pr nudge suppressed by signature", "session", id, "pr", prURL, "key", key, "sig_len", len(sig))
 		}
@@ -1169,11 +1207,23 @@ func (m *Manager) sendOnce(ctx context.Context, id domain.SessionID, prURL, key,
 		if !found {
 			return sendOnceSuppressed, nil
 		}
+		if replay != nil {
+			if !replay.matches(rec) {
+				m.react.mu.Lock()
+				defer m.react.mu.Unlock()
+				delete(m.react.replay, prURL)
+				return sendOnceSuppressed, m.persistPRSignaturesLocked(ctx, prURL)
+			}
+			attempts = 0
+		}
 		if !rec.AutoInjectReview {
 			// Settle the key as seen so re-enabling AutoInjectReview later does
 			// not retro-inject suppressed feedback in bulk.
 			m.react.mu.Lock()
 			defer m.react.mu.Unlock()
+			if replay != nil {
+				delete(m.react.replay, prURL)
+			}
 			m.react.seen[key] = sig
 			if prURL != "" {
 				if err := m.persistPRSignaturesLocked(ctx, prURL); err != nil {
@@ -1193,7 +1243,11 @@ func (m *Manager) sendOnce(ctx context.Context, id domain.SessionID, prURL, key,
 	// the write was attempted and stays accounted, matching the pre-guard
 	// behavior.
 	nudge := m.guard.Nudge
-	if urgent {
+	if replay != nil {
+		nudge = func(ctx context.Context, id domain.SessionID, msg string) (sessionguard.Outcome, error) {
+			return m.guard.NudgeIf(ctx, id, msg, func(current domain.SessionRecord) bool { return current.AutoInjectReview && replay.matches(current) })
+		}
+	} else if urgent {
 		// Merge-conflict and CI-failure nudges (the only urgent nudges today)
 		// must still reach a session idle at a needs-input prompt; NudgeUrgent
 		// keeps refusing while a live permission dialog is on screen — including
@@ -1225,6 +1279,9 @@ func (m *Manager) sendOnce(ctx context.Context, id domain.SessionID, prURL, key,
 	m.react.mu.Lock()
 	defer m.react.mu.Unlock()
 	m.react.seen[key] = sig
+	if replay != nil {
+		delete(m.react.replay, prURL)
+	}
 	m.react.attempts[key] = attempts + 1
 	if prURL != "" {
 		if err := m.persistPRSignaturesLocked(ctx, prURL); err != nil {
@@ -1266,6 +1323,9 @@ func (m *Manager) loadPRSignaturesLocked(ctx context.Context, prURL string) erro
 	// the worst case from a swallow is re-firing a nudge once.
 	var p reactionPayload
 	_ = json.Unmarshal([]byte(raw), &p)
+	if p.Replay != nil {
+		m.react.replay[prURL] = p.Replay
+	}
 	for k, v := range p.Seen {
 		if _, ok := m.react.seen[k]; !ok {
 			m.react.seen[k] = v
@@ -1284,7 +1344,7 @@ func (m *Manager) loadPRSignaturesLocked(ctx context.Context, prURL string) erro
 // hold m.react.mu. A failed persist surfaces upward so the in-memory mutation
 // (which the messenger already acted on) is not silently divergent from disk.
 func (m *Manager) persistPRSignaturesLocked(ctx context.Context, prURL string) error {
-	payload := reactionPayload{Seen: map[string]string{}, Attempts: map[string]int{}}
+	payload := reactionPayload{Replay: m.react.replay[prURL], Seen: map[string]string{}, Attempts: map[string]int{}}
 	for k, v := range m.react.seen {
 		if reactionKeyTargetsPR(k, prURL) {
 			payload.Seen[k] = v
