@@ -183,3 +183,58 @@ func TestResolveReviewThread_RejectsUnresolvedMutation(t *testing.T) {
 		t.Fatalf("error = %v, want an unresolved mutation error", err)
 	}
 }
+
+func TestMarkPullRequestReadyForReview(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		draft     bool
+		state     string
+		stale     bool
+		confirmed bool
+		writes    int
+		want      error
+	}{
+		{"promote", true, "OPEN", false, true, 1, nil},
+		{"already ready", false, "OPEN", false, false, 0, nil},
+		{"closed", true, "CLOSED", false, false, 0, ports.ErrSCMRejected},
+		{"changed", true, "OPEN", true, false, 0, ports.ErrSCMHeadChanged},
+		{"still draft", true, "OPEN", false, false, 1, ports.ErrSCMRejected},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeGH(t)
+			req := validMergeRequest()
+			writes := 0
+			f.on(http.MethodPost, "/graphql", func(w http.ResponseWriter, r *http.Request) {
+				var body struct {
+					Query     string
+					Variables map[string]any
+				}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+					return
+				}
+				head := req.ExpectedHeadSHA
+				if tc.stale {
+					head = strings.Repeat("b", 40)
+				}
+				node := map[string]any{"id": "PR_test", "url": req.PR.URL, "state": tc.state, "isDraft": tc.draft, "headRefOid": head}
+				field := "repository"
+				if strings.Contains(body.Query, "markPullRequestReadyForReview") {
+					writes++
+					if body.Variables["id"] != "PR_test" {
+						t.Errorf("wrong node %v", body.Variables)
+					}
+					field = "markPullRequestReadyForReview"
+					node["isDraft"] = !tc.confirmed
+				} else if body.Variables["owner"] != "octocat" || body.Variables["name"] != "hello" || body.Variables["number"] != float64(42) {
+					t.Errorf("wrong query %v", body.Variables)
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{field: map[string]any{"pullRequest": node}}})
+			})
+			err := newProviderForTest(t, f).MarkPullRequestReadyForReview(ctx(), req.PR, req.ExpectedHeadSHA)
+			if !errors.Is(err, tc.want) || writes != tc.writes {
+				t.Fatalf("got err=%v writes=%d", err, writes)
+			}
+		})
+	}
+}

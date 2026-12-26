@@ -2488,6 +2488,12 @@ type PRIDParam struct {
 	ID string `path:"id" description:"PR number."`
 }
 
+// ReadyPRRequest pins the draft to the head shown on the card.
+type ReadyPRRequest struct {
+	PRURL           string `json:"prUrl" minLength:"1"`
+	ExpectedHeadSHA string `json:"expectedHeadSha" minLength:"40"`
+}
+
 // MergePRRequest is the body of POST /api/v1/prs/{id}/merge. Both fields pin
 // the merge to the exact URL and head SHA the caller observed; resolve them
 // first via GET /api/v1/prs/{id}.

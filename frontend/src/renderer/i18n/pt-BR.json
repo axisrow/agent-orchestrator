@@ -1106,6 +1106,8 @@
 	"pr.facts.stale": "Dados com {{age}}",
 	"pr.facts.staleDetail": "Este retrato pode estar desatualizado — atualizando a partir do provedor.",
 	"pr.openedVia": "via AO",
+	"pr.ready.action": "Pronto para revisão",
+	"pr.ready.failed": "Não foi possível marcar este PR como pronto para revisão.",
 	"pr.merge.action": "Mesclar",
 	"pr.merge.actionFor": "Mesclar PR #{{number}}",
 	"pr.merge.blocked": "Bloqueado",

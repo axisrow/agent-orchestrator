@@ -19,6 +19,8 @@ import (
 )
 
 type fakePRService struct {
+	readyRequest  prsvc.ReadyRequest
+	readyErr      error
 	identity      prsvc.Identity
 	identityErr   error
 	identityID    string
@@ -369,5 +371,24 @@ func TestPRsRoutes_ResolveComments_InvalidPRID(t *testing.T) {
 		body, status, headers := doRequest(t, srv, "POST", "/api/v1/prs/"+id+"/resolve-comments", "")
 		assertJSON(t, headers)
 		assertErrorCode(t, body, status, http.StatusBadRequest, "INVALID_PR")
+	}
+}
+
+func (f *fakePRService) MarkReady(_ context.Context, req prsvc.ReadyRequest) error {
+	f.readyRequest = req
+	return f.readyErr
+}
+
+func TestPRMarkReady(t *testing.T) {
+	svc := &fakePRService{}
+	srv := newPRTestServer(t, svc)
+	_, status, _ := doRequest(t, srv, "POST", "/api/v1/prs/42/ready", validMergeBody)
+	if status != 204 || svc.readyRequest != (prsvc.ReadyRequest{PRID: "42", PRURL: "https://github.com/acme/widgets/pull/42", ExpectedHeadSHA: strings.Repeat("a", 40)}) {
+		t.Fatalf("status=%d request=%+v", status, svc.readyRequest)
+	}
+	svc.readyErr = prsvc.ErrPRHeadChanged
+	_, status, _ = doRequest(t, srv, "POST", "/api/v1/prs/42/ready", validMergeBody)
+	if status != 409 {
+		t.Fatalf("status=%d", status)
 	}
 }
