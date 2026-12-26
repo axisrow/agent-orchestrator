@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,6 +19,8 @@ import (
 )
 
 type claimContractSCM struct {
+	failures    int32
+	reads       *atomic.Int32
 	observation ports.SCMObservation
 }
 
@@ -44,6 +47,9 @@ func (claimContractSCM) ParseRepository(string) (ports.SCMRepo, bool) {
 }
 
 func (s claimContractSCM) FetchPullRequests(context.Context, []ports.SCMPRRef) ([]ports.SCMObservation, error) {
+	if s.reads.Add(1) <= s.failures {
+		return []ports.SCMObservation{{Error: context.DeadlineExceeded}}, nil
+	}
 	return []ports.SCMObservation{s.observation}, nil
 }
 
@@ -57,10 +63,13 @@ func (claimContractSCM) FetchReviewThreads(context.Context, ports.SCMPRRef) (por
 // branch and HEAD alone.
 func TestE2E_ClaimPRMetadataOnlyContract(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		spawn bool
+		name     string
+		spawn    bool
+		failures int32
 	}{
 		{name: "session claim-pr"},
+		{name: "session claim-pr recovers", failures: 1},
+		{name: "session claim-pr exhausts retry", failures: 2},
 		{name: "spawn --claim-pr", spawn: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -107,9 +116,10 @@ func TestE2E_ClaimPRMetadataOnlyContract(t *testing.T) {
 				t.Fatalf("seed session: %v", err)
 			}
 
+			var reads atomic.Int32
 			svc := sessionsvc.NewWithDeps(sessionsvc.Deps{
 				Store: store,
-				SCM: claimContractSCM{observation: ports.SCMObservation{
+				SCM: claimContractSCM{reads: &reads, failures: tc.failures, observation: ports.SCMObservation{
 					Fetched:  true,
 					Provider: "github",
 					Host:     "github.com",
@@ -158,7 +168,14 @@ func TestE2E_ClaimPRMetadataOnlyContract(t *testing.T) {
 				args = []string{"spawn", "--project", "demo", "--agent", "codex", "--name", "worker", "--skip-agent-check", "--claim-pr", "https://github.com/acme/repo/pull/7"}
 			}
 			root.SetArgs(args)
-			if err := root.Execute(); err != nil {
+			err = root.Execute()
+			if tc.failures == 2 {
+				if err == nil || reads.Load() != 2 || !strings.Contains(err.Error(), "2 attempts, retry exhausted. No retry scheduled") {
+					t.Fatalf("reads=%d err=%v output=%s", reads.Load(), err, out.String())
+				}
+				return
+			}
+			if err != nil {
 				t.Fatalf("execute: %v\noutput: %s", err, out.String())
 			}
 

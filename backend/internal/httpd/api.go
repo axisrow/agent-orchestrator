@@ -229,7 +229,7 @@ func newAPIWithLogger(cfg config.Config, deps APIDeps, log *slog.Logger) *API {
 		automations:   &controllers.AutomationsController{Svc: deps.Automations},
 		desktop:       &controllers.DesktopWorkspaceController{Svc: deps.DesktopWorkspaces},
 		usage:         &controllers.UsageController{Log: loggerOrDefault(log), Memory: deps.SessionMemory, Steps: deps.SessionSteps, Pressure: memoryPressure(deps.SessionMemory)},
-		prs:           &controllers.PRsController{Svc: deps.PRs},
+		prs:           &controllers.PRsController{Svc: deps.PRs, ScmProxy: deps.ScmProxy},
 		reviews:       &controllers.ReviewsController{Svc: deps.Reviews},
 		qa:            &controllers.QAController{Svc: deps.QA},
 		notifications: &controllers.NotificationsController{Svc: deps.Notifications, Stream: deps.NotificationStream},

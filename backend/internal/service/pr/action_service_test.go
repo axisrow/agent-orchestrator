@@ -424,8 +424,8 @@ func TestActionServiceMerge_PersistentOutageExhaustsRetries(t *testing.T) {
 	if !errors.Is(err, ErrPRProviderUnavailable) || !strings.Contains(err.Error(), "context deadline exceeded") {
 		t.Fatalf("err = %v, want provider unavailable with the last cause", err)
 	}
-	if scm.fetchCalls != mergeRefreshAttempts || scm.mergeCalls != 0 {
-		t.Fatalf("fetch calls=%d merge calls=%d, want exactly %d refresh attempts and no squash", scm.fetchCalls, scm.mergeCalls, mergeRefreshAttempts)
+	if scm.fetchCalls != MergeRefreshAttempts || scm.mergeCalls != 0 {
+		t.Fatalf("fetch calls=%d merge calls=%d, want exactly %d refresh attempts and no squash", scm.fetchCalls, scm.mergeCalls, MergeRefreshAttempts)
 	}
 	if !strings.Contains(logs.String(), "pr merge refresh failed after retries") || !strings.Contains(logs.String(), "attempts=2") {
 		t.Fatalf("missing retry diagnostics: %s", logs.String())

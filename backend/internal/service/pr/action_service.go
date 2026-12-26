@@ -54,9 +54,9 @@ type mergeStateWriter interface {
 	MarkPRMerged(ctx context.Context, prURL, mergeCommitSHA string, mergedAt time.Time) error
 }
 
-// mergeRefreshAttempts bounds the merge-action provider refresh: one retry
+// MergeRefreshAttempts bounds the merge-action provider refresh: one retry
 // absorbs a single transient provider failure before the user sees an error.
-const mergeRefreshAttempts = 2
+const MergeRefreshAttempts = 2
 
 // ActionDeps contains the storage and SCM boundaries used by ActionService.
 type ActionDeps struct {
@@ -324,7 +324,7 @@ func (s *ActionService) refreshMergeReadinessWithRetry(ctx context.Context, ref 
 		if err == nil {
 			return fresh, review, retries, nil
 		}
-		if !errors.Is(err, ErrPRProviderUnavailable) || attempt+1 >= mergeRefreshAttempts {
+		if !errors.Is(err, ErrPRProviderUnavailable) || attempt+1 >= MergeRefreshAttempts {
 			if errors.Is(err, ErrPRProviderUnavailable) {
 				s.logger.Warn("pr merge refresh failed after retries", "pr", ref.URL, "attempts", attempt+1, "err", err)
 			}

@@ -3297,3 +3297,22 @@ func TestClientReadIsNotRetriedOnNotFound(t *testing.T) {
 		t.Fatalf("round trips = %d, want 1", got)
 	}
 }
+
+func TestGraphQLReadTransientFailure(t *testing.T) {
+	for _, tc := range []struct {
+		query     string
+		status    int
+		transient bool
+	}{
+		{"query{viewer{login}}", 503, true},
+		{"query{viewer{login}}", 429, false},
+		{"query{viewer{login}}", 401, false},
+		{"mutation{example}", 503, false},
+	} {
+		c, tr := newScriptedClient(t, []transportStep{{status: tc.status, body: `{"message":"failure"}`}})
+		_, err := c.doGraphQL(t.Context(), tc.query, nil)
+		if err == nil || errors.Is(err, ports.ErrSCMTransient) != tc.transient || tr.count() != 1 {
+			t.Fatalf("%s HTTP %d: err=%v requests=%d", tc.query, tc.status, err, tr.count())
+		}
+	}
+}

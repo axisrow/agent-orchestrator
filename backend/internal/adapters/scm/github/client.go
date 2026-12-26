@@ -398,6 +398,9 @@ func (c *Client) doGraphQL(ctx context.Context, query string, variables map[stri
 		if errors.Is(err, ErrAuthFailed) {
 			c.invalidateToken()
 		}
+		if transientStatus(resp.StatusCode) && strings.HasPrefix(strings.TrimSpace(query), "query") {
+			return nil, fmt.Errorf("%w: %w", ports.ErrSCMTransient, err)
+		}
 		return nil, err
 	}
 	var decoded struct {

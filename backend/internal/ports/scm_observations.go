@@ -11,6 +11,9 @@ import (
 	"time"
 )
 
+// ErrSCMTransient marks a temporary provider failure on a read.
+var ErrSCMTransient = errors.New("scm: transient read failure")
+
 // ErrSCMNotFound is the provider-neutral sentinel for successful SCM lookups
 // that found no matching resource, such as a branch with no open pull request.
 var ErrSCMNotFound = errors.New("scm: not found")

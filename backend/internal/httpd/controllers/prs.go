@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"regexp"
@@ -19,7 +20,8 @@ var prIDPattern = regexp.MustCompile(`^[1-9]\d*$`)
 
 // PRsController owns the /prs action routes.
 type PRsController struct {
-	Svc prsvc.ActionManager
+	Svc      prsvc.ActionManager
+	ScmProxy ScmProxySource
 }
 
 // Register mounts the PR action routes on the supplied router.
@@ -46,7 +48,7 @@ func (c *PRsController) defaultBranch(w http.ResponseWriter, r *http.Request) {
 	}
 	branch, err := c.Svc.DefaultBranch(r.Context(), prID, prURL)
 	if err != nil {
-		writePRError(w, r, err)
+		c.writePRError(w, r, err)
 		return
 	}
 	envelope.WriteJSON(w, http.StatusOK, GetPRDefaultBranchResponse{DefaultBranch: branch})
@@ -75,7 +77,7 @@ func (c *PRsController) retarget(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := c.Svc.Retarget(r.Context(), prsvc.RetargetRequest{PRID: prID, PRURL: in.PRURL, Child: in.Child})
 	if err != nil {
-		writePRError(w, r, err)
+		c.writePRError(w, r, err)
 		return
 	}
 	envelope.WriteJSON(w, http.StatusOK, RetargetPRResponse{OK: true, Child: res.Child, Base: res.Base})
@@ -93,7 +95,7 @@ func (c *PRsController) get(w http.ResponseWriter, r *http.Request) {
 	}
 	identity, err := c.Svc.GetIdentity(r.Context(), prID)
 	if err != nil {
-		writePRError(w, r, err)
+		c.writePRError(w, r, err)
 		return
 	}
 	envelope.WriteJSON(w, http.StatusOK, GetPRResponse{Number: identity.Number, URL: identity.URL, HeadSHA: identity.HeadSHA})
@@ -123,7 +125,7 @@ func (c *PRsController) merge(w http.ResponseWriter, r *http.Request) {
 	// (fork issue #243). The SCM observer's background contexts carry no mark.
 	res, err := c.Svc.Merge(ports.WithMergeInitiator(r.Context(), ports.MergeInitiatorAO), prsvc.MergeRequest{PRID: prID, PRURL: in.PRURL, ExpectedHeadSHA: in.ExpectedHeadSHA})
 	if err != nil {
-		writePRError(w, r, err)
+		c.writePRError(w, r, err)
 		return
 	}
 	envelope.WriteJSON(w, http.StatusOK, MergePRResponse{
@@ -156,7 +158,7 @@ func (c *PRsController) resolveComments(w http.ResponseWriter, r *http.Request) 
 
 	res, err := c.Svc.ResolveComments(r.Context(), prID, in.CommentIDs)
 	if err != nil {
-		writePRError(w, r, err)
+		c.writePRError(w, r, err)
 		return
 	}
 	envelope.WriteJSON(w, http.StatusOK, ResolveCommentsResponse{OK: true, Resolved: res.Resolved})
@@ -164,7 +166,7 @@ func (c *PRsController) resolveComments(w http.ResponseWriter, r *http.Request) 
 
 // writePRError maps PR sentinel errors to their locked HTTP envelopes,
 // falling back to 500 for unexpected failures.
-func writePRError(w http.ResponseWriter, r *http.Request, err error) {
+func (c *PRsController) writePRError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, prsvc.ErrInvalidPR):
 		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_PR", "Invalid PR", nil)
@@ -183,7 +185,7 @@ func writePRError(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, prsvc.ErrPRPreconditions):
 		envelope.WriteAPIError(w, r, http.StatusUnprocessableEntity, "unprocessable", "PR_PRECONDITIONS_UNMET", "PR merge preconditions are not met", nil)
 	case errors.Is(err, prsvc.ErrPRProviderUnavailable):
-		envelope.WriteAPIError(w, r, http.StatusServiceUnavailable, "unavailable", "PR_PROVIDER_UNAVAILABLE", providerUnavailableMessage(err), nil)
+		envelope.WriteAPIError(w, r, http.StatusServiceUnavailable, "unavailable", "PR_PROVIDER_UNAVAILABLE", providerUnavailableMessage(err, scmLayerSuffix(r, c.ScmProxy)), nil)
 	case errors.Is(err, prsvc.ErrNothingToResolve):
 		envelope.WriteAPIError(w, r, http.StatusUnprocessableEntity, "unprocessable", "NOTHING_TO_RESOLVE", "No unresolved review threads to resolve", nil)
 	default:
@@ -200,7 +202,7 @@ func isEmptyBody(err error) bool {
 // providerUnavailableMessage builds the banner text for an exhausted refresh:
 // the service has already spent its bounded retries, so the user needs the
 // underlying cause and the next step, not a bare "try again".
-func providerUnavailableMessage(err error) string {
+func providerUnavailableMessage(err error, layer string) string {
 	detail := strings.TrimPrefix(err.Error(), prsvc.ErrPRProviderUnavailable.Error()+": ")
 	if detail == "" {
 		detail = err.Error()
@@ -208,5 +210,5 @@ func providerUnavailableMessage(err error) string {
 	if runes := []rune(detail); len(runes) > 300 {
 		detail = string(runes[:300]) + "…"
 	}
-	return "Pull request provider is unreachable after retries; check the connection and try again. Reason: " + detail
+	return fmt.Sprintf("Pull request provider is unreachable%s after retries (%d refresh attempts). No retry scheduled. Check the connection and try again. Reason: %s", layer, prsvc.MergeRefreshAttempts, detail)
 }

@@ -216,11 +216,15 @@ func TestPRsRoutes_Merge_InvalidJSON(t *testing.T) {
 // cause, not just "try again".
 func TestPRsRoutes_Merge_ProviderUnavailableMessageCarriesCause(t *testing.T) {
 	svc := &fakePRService{mergeErr: fmt.Errorf("%w: refresh pull request before merge: %w", prsvc.ErrPRProviderUnavailable, errors.New("net/http: TLS handshake timeout"))}
-	srv := newPRTestServer(t, svc)
-
+	deps := httpd.APIDeps{PRs: svc, ScmProxy: fixedScmProxySource{url: "socks5h://127.0.0.1:10808"}}
+	srv := httptest.NewServer(httpd.NewRouterWithControl(config.Config{}, slog.New(slog.NewTextHandler(io.Discard, nil)), nil, deps, httpd.ControlDeps{}))
+	defer srv.Close()
 	body, status, headers := doRequest(t, srv, "POST", "/api/v1/prs/42/merge", validMergeBody)
 	assertJSON(t, headers)
 	assertErrorCode(t, body, status, http.StatusServiceUnavailable, "PR_PROVIDER_UNAVAILABLE")
+	if !strings.Contains(string(body), "active proxy layer: setting") || !strings.Contains(string(body), "2 refresh attempts). No retry scheduled") {
+		t.Fatalf("missing retry disposition: %s", body)
+	}
 	if !strings.Contains(string(body), "net/http: TLS handshake timeout") || !strings.Contains(string(body), "after retries") {
 		t.Fatalf("banner missing cause: %s", body)
 	}

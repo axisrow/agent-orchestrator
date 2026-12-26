@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/url"
 	"slices"
 	"sort"
@@ -36,9 +38,22 @@ var (
 	ErrPRNotOpenedBySession = errors.New("session: pr not opened by session")
 )
 
-// ClaimPROptions controls PR claim conflict behavior.
+// ClaimReadError reports how many live reads a manual claim attempted.
+// The HTTP boundary can explain the retry without disclosing provider details.
+type ClaimReadError struct {
+	Attempts int
+	Err      error
+}
+
+func (e *ClaimReadError) Error() string { return e.Err.Error() }
+func (e *ClaimReadError) Unwrap() error { return e.Err }
+
+// ClaimPROptions controls PR claim behavior.
 type ClaimPROptions struct {
 	AllowTakeover bool
+	// RetryRead opts interactive claims into a bounded retry. Background
+	// created-PR claims already have their own schedule.
+	RetryRead bool
 	// OpenedBySession marks a PR the session's own command reported opening.
 	// One created before the session existed, or authored by another account
 	// than the one AO is signed in as, cannot be that PR and is refused with
@@ -120,7 +135,7 @@ func (s *Service) claimPR(ctx context.Context, id domain.SessionID, rec domain.S
 		return ClaimPRResult{}, err
 	}
 	refSpec := ports.SCMPRRef{Repo: repo, Number: number, URL: prURL}
-	obs, err := s.fetchClaimObservation(ctx, refSpec)
+	obs, err := s.readClaimPR(ctx, refSpec, opts.RetryRead)
 	if err != nil {
 		return ClaimPRResult{}, err
 	}
@@ -336,6 +351,36 @@ func (s *Service) sameRenamedGitHubRepo(ctx context.Context, prURL, origin strin
 	return fromPR.ID == fromOrigin.ID
 }
 
+const claimReadBackoff = 1500 * time.Millisecond
+
+// Only repeat the read. In particular a failed claim transaction must never
+// be replayed, even if its error looks like a network timeout.
+func (s *Service) readClaimPR(ctx context.Context, ref ports.SCMPRRef, retry bool) (ports.SCMObservation, error) {
+	obs, err := s.fetchClaimObservation(ctx, ref)
+	if !retry || !errors.Is(err, ErrSCMUnavailable) {
+		return obs, err
+	}
+	attempts := 1
+	var networkErr net.Error
+	if errors.As(err, &networkErr) || errors.Is(err, ports.ErrSCMTransient) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		select {
+		case <-ctx.Done():
+			return ports.SCMObservation{}, ctx.Err()
+		case <-time.After(claimReadBackoff):
+		}
+		if ctx.Err() != nil {
+			return ports.SCMObservation{}, ctx.Err()
+		}
+		attempts++
+		obs, err = s.fetchClaimObservation(ctx, ref)
+	}
+	if errors.Is(err, ErrSCMUnavailable) {
+		err = &ClaimReadError{Attempts: attempts, Err: err}
+	}
+	return obs, err
+}
+
 func (s *Service) fetchClaimObservation(ctx context.Context, ref ports.SCMPRRef) (ports.SCMObservation, error) {
 	batch, err := s.scm.FetchPullRequests(ctx, []ports.SCMPRRef{ref})
 	if err != nil {
@@ -352,6 +397,9 @@ func (s *Service) fetchClaimObservation(ctx context.Context, ref ports.SCMPRRef)
 		return ports.SCMObservation{}, ErrPRNotFound
 	}
 	if !obs.Fetched {
+		if obs.Error != nil {
+			return ports.SCMObservation{}, fmt.Errorf("%w: %w", ErrSCMUnavailable, obs.Error)
+		}
 		return ports.SCMObservation{}, ErrSCMUnavailable
 	}
 	return obs, nil
