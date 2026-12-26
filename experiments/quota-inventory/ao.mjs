@@ -21,11 +21,19 @@ function refusal({ code, providerCode, reason, class: errorClass }, source) {
   return { source, httpStatus: code, providerCode, reason: reasons.get(providerCode) ?? reason };
 }
 
+// A terminal row break may split a token or replace a space between words.
+// Only row breaks can interrupt a token, never a literal space.
+const wrappedPrefix = ["API", "Error:", "Request", "rejected", "(429)"]
+  .map((word) => [...word].join("\\n*").replace(/[()]/g, "\\$&"))
+  .join("\\s+");
+const bannerPattern = new RegExp(
+  String.raw`^${wrappedPrefix}\s*·\s*\[((?:\n*\d){4})\n*\]\s*\[[^\]]+\]`,
+  "i",
+);
+
 function parseBanner(text, source) {
-  const match = /^API Error: Request rejected \(429\)\s*·\s*\[(\d{4})\]\s*\[[^\]]+\]/i.exec(
-    text.replace(/\s+/g, " ").trim(),
-  );
-  if (match) return refusal({ code: 429, providerCode: Number(match[1]) }, source);
+  const match = bannerPattern.exec(text.trim());
+  if (match) return refusal({ code: 429, providerCode: Number(match[1].replaceAll("\n", "")) }, source);
 }
 
 // Follow stateaudit's composer boundary. Only consider the last answer,
@@ -38,15 +46,11 @@ function inspect(screen) {
   if (prompt < 0) return { terminal: "unverified" };
   const before = lines.slice(0, prompt);
   const last = before.findLastIndex((line) => /^[❯⏺]/.test(line));
-  // Repair a physical wrap inside a bracketed code before flattening the rows.
-  // Keep literal spaces intact so "[13 02]" cannot become a provider code.
-  const frame = before.slice(Math.max(0, last)).join("\n")
-    .replace(/\[(\d{0,4})\n(\d{0,4})\]/g, "[$1$2]")
-    .replaceAll("\n", " ");
-  if (/esc to interrupt/i.test(lines.slice(prompt + 1).join(" ")) || /esc to interrupt/i.test(frame)) {
+  const frame = before.slice(Math.max(0, last));
+  if (/esc to interrupt/i.test(lines.slice(prompt + 1).join(" ")) || /esc to interrupt/i.test(frame.join(" "))) {
     return { terminal: "readable", running: true };
   }
-  const banner = frame.replace(/^⏺\s*/, "");
+  const banner = frame.join("\n").replace(/^⏺\s*/, "");
   return { terminal: "readable", failure: parseBanner(banner, "terminal") };
 }
 

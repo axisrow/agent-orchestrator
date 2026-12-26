@@ -138,3 +138,25 @@ test("a literal space inside a provider code is not a panel wrap", () => {
   const [row] = list({ screen: viewport(banner.replace("1302", "13 02")) });
   assert.equal(row.reason, "no_visible_quota_error");
 });
+
+test("repeated physical wraps preserve the entire 429 banner prefix", () => {
+  // Start below 20 to exercise breaks inside API, Error and Request as well.
+  const widths = Array.from({ length: 98 }, (_, i) => i + 3);
+  const rows = list(...widths.map((width) => {
+    const lines = [];
+    for (let i = 0; i < banner.length; i += width - 2) {
+      lines.push(banner.slice(i, i + width - 2));
+    }
+    return { screen: viewport(lines.join("\n  ")) };
+  }));
+  const missed = widths.filter((_, i) => rows[i].reason !== "rate_limit" ||
+    rows[i].httpStatus !== 429 || rows[i].providerCode !== 1302);
+  assert.deepEqual(missed, []);
+});
+
+test("literal spaces inside HTTP status and words remain invalid", () => {
+  const rows = list(...["(4 29)", "(42 9)", "( 429)"].map((status) => ({
+    screen: viewport(banner.replace("(429)", status)),
+  })), { screen: viewport(banner.replace("rejected", "rej ected")) });
+  for (const row of rows) assert.equal(row.reason, "no_visible_quota_error");
+});
