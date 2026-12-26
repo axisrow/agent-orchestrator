@@ -372,6 +372,7 @@ function cardStatus(
 		| "pr.card.aoReviewApproved"
 		| "pr.card.aoReviewChangesRequested"
 		| "pr.card.aoReviewRunning"
+		| "pr.card.aoReviewStalled"
 		| "pr.card.aoReviewOutdated"
 		| "pr.facts.stale",
 	tone: PRDisplayTone,
