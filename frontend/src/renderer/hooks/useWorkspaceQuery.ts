@@ -1,4 +1,4 @@
-import { type QueryClient, useQueries, useQuery, useQueryClient, type Query } from "@tanstack/react-query";
+import { type QueryClient, queryOptions, useQueries, useQuery, useQueryClient, type Query } from "@tanstack/react-query";
 import { sessionLifecycleState } from "@aoagents/product-ui";
 import { sessionDestination } from "../lib/session-destination";
 import type { TrayOpenSessionTarget, TraySessionEntry } from "../../shared/tray";
@@ -273,6 +273,13 @@ async function fetchRemoteSessions(hostId: string) {
 	})));
 }
 
+export function remoteSessionsQueryOptions(hostId: string) {
+	return queryOptions({
+		queryKey: remoteSessionsQueryKey(hostId),
+		queryFn: () => fetchRemoteSessions(hostId),
+	});
+}
+
 function toRemoteWorkspaces(
 	hostId: string,
 	remoteProjects: Awaited<ReturnType<typeof fetchRemoteProjects>>,
@@ -534,8 +541,7 @@ export function useRemoteWorkspaces(options: WorkspaceSubscriptionOptions = {}) 
 	});
 	const sessions = useQueries({
 		queries: connected.map((hostId) => ({
-			queryKey: remoteSessionsQueryKey(hostId),
-			queryFn: () => fetchRemoteSessions(hostId),
+			...remoteSessionsQueryOptions(hostId),
 			retry: 1,
 			refetchInterval: 15_000,
 			subscribed: options.subscribed,

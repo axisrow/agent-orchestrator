@@ -32,7 +32,7 @@ import {
 } from "../hooks/useNotificationsQuery";
 import { useRestoreSession } from "../hooks/useRestoreSession";
 import { reportNavigationFailure } from "../lib/navigation-failure";
-import { remoteSessionsQueryKey, workspaceQueryKey, useRemoteWorkspaces, useWorkspaceQuery } from "../hooks/useWorkspaceQuery";
+import { remoteSessionsQueryOptions, workspaceQueryKey, useRemoteWorkspaces, useWorkspaceQuery } from "../hooks/useWorkspaceQuery";
 import type { WorkspaceSummary } from "../types/workspace";
 import { aoBridge } from "../lib/bridge";
 import { apiClient, apiErrorMessage } from "../lib/api-client";
@@ -115,8 +115,11 @@ function useNotificationTargetNavigation() {
 		[navigateToSession],
 	);
 
+	const latestClick = useRef(0);
+	useEffect(() => () => { latestClick.current++; }, []);
 	const openPrimary = useCallback(
-		(notification: NotificationDTO, hostId: HostId = LOCAL_HOST) => {
+		async (notification: NotificationDTO, hostId: HostId = LOCAL_HOST) => {
+			const click = ++latestClick.current;
 			if (notification.target.kind === "pr" && notification.target.prUrl) {
 				void captureRendererEvent("ao.renderer.notification_opened", { target: "pr" });
 				window.open(notification.target.prUrl, "_blank", "noopener,noreferrer");
@@ -124,10 +127,25 @@ function useNotificationTargetNavigation() {
 			}
 			// OS notifications may outlive both the session and its original project.
 			const id = notification.target.sessionId || notification.sessionId;
-			const projectId = hostId === LOCAL_HOST
-				? sessionDestination(queryClient.getQueryData<WorkspaceSummary[]>(workspaceQueryKey) ?? [], id, notification.projectId)
-				: queryClient.getQueryData<Array<{ id: string; projectId: string }>>(remoteSessionsQueryKey(hostId))
-					?.find((session) => session.id === id)?.projectId;
+			let projectId: string | undefined;
+			if (hostId === LOCAL_HOST) {
+				projectId = sessionDestination(queryClient.getQueryData<WorkspaceSummary[]>(workspaceQueryKey) ?? [], id, notification.projectId);
+			} else if (id?.trim()) {
+				const options = remoteSessionsQueryOptions(hostId);
+				const cached = queryClient.getQueryData(options.queryKey);
+				let session = cached?.find((item) => item.id === id);
+				if (!session) {
+					// Notification events can arrive before the next remote workspace poll.
+					const sessions = await queryClient.fetchQuery({
+						...options,
+						staleTime: 0,
+						retry: false,
+					}).catch(() => undefined);
+					if (click !== latestClick.current) return;
+					session = sessions?.find((item) => item.id === id);
+				}
+				projectId = session?.projectId;
+			}
 			if (!id?.trim() || !projectId?.trim()) {
 				unavailableNotification(notification.projectId ? "target-unavailable" : "missing-project");
 				return;
@@ -375,7 +393,7 @@ export function NotificationRuntime() {
 					const unread = queryClient.getQueryData<NotificationsPage>(remoteNotificationsQueryKey(host, "unread"));
 					const all = queryClient.getQueryData<NotificationsPage>(remoteNotificationsQueryKey(host, "all"));
 					const notification = shownRemoteNotifications.current.get(id) ?? [...(unread?.notifications ?? []), ...(all?.notifications ?? [])].find((item) => item.id === notificationId);
-					if (notification) openPrimary(notification, host);
+					if (notification) void openPrimary(notification, host);
 					else unavailableNotification("stale-reference");
 				} catch { unavailableNotification("stale-reference"); }
 				return;
@@ -385,7 +403,7 @@ export function NotificationRuntime() {
 			const notification = [...getCachedNotifications(unread), ...getCachedNotifications(recent)].find(
 				(item) => item.id === id,
 			);
-			if (notification) openPrimary(notification);
+			if (notification) void openPrimary(notification);
 			else unavailableNotification("stale-reference");
 		});
 	}, [openPrimary, queryClient]);
