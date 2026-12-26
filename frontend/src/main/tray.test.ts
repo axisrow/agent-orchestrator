@@ -54,7 +54,7 @@ vi.mock("node:fs", async (importOriginal) => {
 import { createTrayController } from "./tray";
 
 function entry(overrides: Partial<TraySessionEntry> & { sessionId: string }): TraySessionEntry {
-	return { projectId: "proj-1", projectName: "note-tauri", title: overrides.sessionId, ...overrides };
+	return { cloudOrgId: null, projectId: "proj-1", projectName: "note-tauri", title: overrides.sessionId, ...overrides };
 }
 
 function setup() {
@@ -127,11 +127,28 @@ describe("createTrayController", () => {
 		expect(sessionItems(tray).map((i) => i.label)).toEqual(["Fix R&&D export  ·  Q&&A"]);
 	});
 
+	it("disables projectless entries without registering a click", () => {
+		const { controller, tray } = setup();
+		controller.setState({ sessions: [entry({ sessionId: "s1", projectId: "" })] });
+		const item = tray.template.find((row) => row.label?.includes("Session unavailable"));
+		expect(item).toMatchObject({ enabled: false });
+		expect(item?.click).toBeUndefined();
+		controller.setLocale("ru");
+		expect(tray.template.find((row) => row.label?.includes("Сессия недоступна"))).toMatchObject({ enabled: false });
+	});
+
+	it("keeps the Cloud organization in the menu click target", () => {
+		const { controller, tray, openSession } = setup();
+		controller.setState({ sessions: [entry({ sessionId: "s1", cloudOrgId: "org-1" })] });
+		sessionItems(tray)[0].click?.();
+		expect(openSession).toHaveBeenCalledWith({ projectId: "proj-1", sessionId: "s1", cloudOrgId: "org-1" });
+	});
+
 	it("hands a session click to the openSession delegate", () => {
 		const { controller, tray, openSession } = setup();
 		controller.setState({ sessions: [entry({ sessionId: "s1", title: "one" })] });
 		sessionItems(tray)[0].click?.();
-		expect(openSession).toHaveBeenCalledWith({ projectId: "proj-1", sessionId: "s1" });
+		expect(openSession).toHaveBeenCalledWith({ cloudOrgId: null, projectId: "proj-1", sessionId: "s1" });
 	});
 
 	// Issue #328: menu interaction must never mutate the attention set.

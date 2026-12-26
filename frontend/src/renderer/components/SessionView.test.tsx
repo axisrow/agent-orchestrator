@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render as rtlRender, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import * as navigationFailure from "../lib/navigation-failure";
 import { SessionView } from "./SessionView";
 import { appShortcutBus } from "../test/app-shortcut-bus";
 import { useFilesTopbarHost } from "./files-topbar-host";
@@ -1266,13 +1267,17 @@ describe("SessionView", () => {
 	});
 
 	it("waits for the direct session lookup after the workspace list has loaded", () => {
+		const report = vi.spyOn(navigationFailure, "reportNavigationFailure");
 		workspaceQueryState.data = [];
 		workspaceQueryState.directLoading = true;
 		const view = render(<SessionView projectId="proj-1" sessionId="starting-orchestrator" />);
 		expect(screen.queryByText(/Session not found/)).not.toBeInTheDocument();
+		expect(report).not.toHaveBeenCalled();
 		workspaceQueryState.directLoading = false;
 		view.rerender(<SessionView projectId="proj-1" sessionId="starting-orchestrator" />);
 		expect(screen.getByText(/Session not found/)).toBeInTheDocument();
+		expect(report).toHaveBeenCalledWith({ source: "deep-link", route: "session", reason: "target-unavailable" });
+		report.mockRestore();
 	});
 
 	it("does not use another project's cached session as a local route fallback", () => {

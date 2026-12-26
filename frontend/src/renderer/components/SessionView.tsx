@@ -1,3 +1,4 @@
+import { reportNavigationFailure } from "../lib/navigation-failure";
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Loader2, PanelRight, Plus } from "lucide-react";
 import { useBlocker } from "@tanstack/react-router";
@@ -1971,6 +1972,12 @@ export function SessionView({ sessionId, cloudOrgId, projectId, hostId }: Sessio
 		const groupWidth = sessionSplitRef.current?.clientWidth || window.innerWidth;
 		startTerminalLiveResize("expanded", topbarSecondaryLabelMode(groupWidth));
 	}, [hasInspector, isInspectorOpen, uiSessionId, sizing, startTerminalLiveResize]);
+
+	const unavailable = !session && (hostId ? !remoteSessionQuery.isLoading : !workspaceQuery.isLoading && !workspaceSessionQuery.isLoading && !cloudSessionResolving);
+	useEffect(() => {
+		if (unavailable) reportNavigationFailure({ source: "deep-link", route: "session", reason: "target-unavailable" });
+	}, [unavailable]);
+
 	useEffect(() => {
 		if (!hasInspector) {
 			inspectorMotionReadyRef.current = null;
@@ -1985,7 +1992,7 @@ export function SessionView({ sessionId, cloudOrgId, projectId, hostId }: Sessio
 	// row. Keep the session surface (and its switch control) mounted while the
 	// direct control-plane lookup is in flight; only show "not found" after
 	// both sources have settled.
-	if (!session && (hostId ? !remoteSessionQuery.isLoading : !workspaceQuery.isLoading && !workspaceSessionQuery.isLoading && !cloudSessionResolving)) {
+	if (unavailable) {
 		const remoteCode = hostId && remoteSessionQuery.error ? apiErrorCode(remoteSessionQuery.error) : undefined;
 		const remoteError = hostId ? t(remoteCode === "BAD_PASSWORD" ? "remote.hostUnauthorized"
 			: remoteCode === "HOST_API_INCOMPATIBLE" ? "remote.hostIncompatible"

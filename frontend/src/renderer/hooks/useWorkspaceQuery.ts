@@ -1,7 +1,8 @@
-import { type QueryClient, useQueries, useQuery, useQueryClient, type Query } from "@tanstack/react-query";
+import { type QueryClient, queryOptions, useQueries, useQuery, useQueryClient, type Query } from "@tanstack/react-query";
 import { sessionLifecycleState } from "@aoagents/product-ui";
-import type { TraySessionEntry } from "../../shared/tray";
-import { useEffect, useMemo } from "react";
+import { sessionDestination } from "../lib/session-destination";
+import type { TrayOpenSessionTarget, TraySessionEntry } from "../../shared/tray";
+import { useCallback, useEffect, useMemo } from "react";
 import type { components } from "../../api/schema";
 import { apiClient, apiErrorCode, hasTrustedApiBaseUrl } from "../lib/api-client";
 import { CloudCpError, type CloudCpProject, type CloudCpSession } from "../lib/cloud-cp";
@@ -272,6 +273,13 @@ async function fetchRemoteSessions(hostId: string) {
 	})));
 }
 
+export function remoteSessionsQueryOptions(hostId: string) {
+	return queryOptions({
+		queryKey: remoteSessionsQueryKey(hostId),
+		queryFn: () => fetchRemoteSessions(hostId),
+	});
+}
+
 function toRemoteWorkspaces(
 	hostId: string,
 	remoteProjects: Awaited<ReturnType<typeof fetchRemoteProjects>>,
@@ -533,8 +541,7 @@ export function useRemoteWorkspaces(options: WorkspaceSubscriptionOptions = {}) 
 	});
 	const sessions = useQueries({
 		queries: connected.map((hostId) => ({
-			queryKey: remoteSessionsQueryKey(hostId),
-			queryFn: () => fetchRemoteSessions(hostId),
+			...remoteSessionsQueryOptions(hostId),
 			retry: 1,
 			refetchInterval: 15_000,
 			subscribed: options.subscribed,
@@ -805,6 +812,7 @@ export function useWorkspaceScope(projectId?: string, sessionId?: string, hostId
 export function selectTraySessions(workspaces: WorkspaceSummary[]): TraySessionEntry[] {
 	const entries: TraySessionEntry[] = [];
 	for (const workspace of workspaces) {
+		if (workspace.kind === "cloud" && !workspace.cloudOrgId) continue;
 		for (const session of workerSessions(workspace.sessions)) {
 			// The badge is a human-input queue and nothing else (#353): a session
 			// counts while the lifecycle contract has it waiting on the user —
@@ -817,7 +825,8 @@ export function selectTraySessions(workspaces: WorkspaceSummary[]): TraySessionE
 			const lifecycle = sessionLifecycleState(session);
 			if (lifecycle !== "waiting_input" && lifecycle !== "blocked") continue;
 			entries.push({
-				projectId: session.workspaceId,
+				cloudOrgId: workspace.cloudOrgId ?? null,
+				projectId: workspace.id,
 				projectName: workspace.name,
 				sessionId: session.id,
 				title: session.title,
@@ -840,13 +849,24 @@ export function useWorkspaceTraySessions() {
 	const cloud = useCloudProjectsQuery();
 	const cloudSessions = useCloudSessionsQuery();
 	const { org, ready } = useCloudOrg();
-	const cloudEntries = useMemo(() => {
+	const queryClient = useQueryClient();
+	const cloudWorkspaces = useMemo(() => {
 		if (!ready || !org?.id || !cloud.data) return [];
-		return selectTraySessions(cloud.data.map((project) => toCloudWorkspace(project, cloudSessions.data ?? [], org.id)));
+		return cloud.data.map((project) => toCloudWorkspace(project, cloudSessions.data ?? [], org.id));
 	}, [cloud.data, cloudSessions.data, org?.id, ready]);
+	const cloudEntries = useMemo(() => selectTraySessions(cloudWorkspaces), [cloudWorkspaces]);
+	// Read the full cache only on click. Attention may have cleared since the
+	// menu opened, and subscribing to all sessions would wake the tray on every update.
+	const resolveProject = useCallback(({ cloudOrgId, projectId, sessionId }: TrayOpenSessionTarget) => {
+		// IDs can be reused across sources. Only follow moves inside the original scope.
+		const workspaces = cloudOrgId === null
+			? queryClient.getQueryData<WorkspaceSummary[]>(workspaceQueryKey) ?? []
+			: cloudWorkspaces.filter((workspace) => workspace.cloudOrgId === cloudOrgId);
+		return sessionDestination(workspaces, sessionId, projectId);
+	}, [queryClient, cloudWorkspaces]);
 	const data = useMemo(() => {
 		if (local.data === undefined) return undefined;
 		return cloudEntries.length === 0 ? local.data : [...local.data, ...cloudEntries];
 	}, [cloudEntries, local.data]);
-	return { ...local, data };
+	return { ...local, data, resolveProject };
 }

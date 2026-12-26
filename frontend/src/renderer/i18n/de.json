@@ -1596,6 +1596,8 @@
 	"settings.updates.channel.nightly": "Nightly (Vorabversion)",
 	"settings.updates.channel.nightlyShort": "Nightly",
 	"settings.updates.channel.stable": "Stabil",
+	"route.unavailable": "Seite nicht verfügbar",
+	"session.unavailable": "Sitzung nicht verfügbar",
 	"session.notFound": "Sitzung nicht gefunden. Sie wurde möglicherweise bereinigt — wählen Sie eine andere in der Seitenleiste.",
 	"session.actionsMenu": "Sitzungsaktionen",
 	"switchAgent.action": "Agent wechseln",

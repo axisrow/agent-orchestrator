@@ -1619,6 +1619,8 @@
 	"settings.updates.channel.nightly": "Nightly (pré-lançamento)",
 	"settings.updates.channel.nightlyShort": "Nightly",
 	"settings.updates.channel.stable": "Estável",
+	"route.unavailable": "Página indisponível",
+	"session.unavailable": "Sessão indisponível",
 	"session.notFound": "Sessão não encontrada. Ela pode ter sido limpa — escolha outra na barra lateral.",
 	"session.actionsMenu": "Ações da sessão",
 	"switchAgent.action": "Trocar agente",

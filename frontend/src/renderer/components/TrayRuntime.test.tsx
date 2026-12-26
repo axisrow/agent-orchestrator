@@ -1,3 +1,5 @@
+import type { TrayOpenSessionTarget } from "../../shared/tray";
+import { sessionDestination } from "../lib/session-destination";
 import { act, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { WorkspaceSession, WorkspaceSummary } from "../types/workspace";
@@ -6,7 +8,7 @@ const h = vi.hoisted(() => ({
 	setAttentionState: vi.fn(),
 	navigateToSession: vi.fn(),
 	workspaces: [] as WorkspaceSummary[],
-	listener: null as null | ((target: { projectId: string; sessionId: string }) => void),
+	listener: null as null | ((target: TrayOpenSessionTarget) => void),
 }));
 
 vi.mock("../hooks/useWorkspaceQuery", async (importOriginal) => {
@@ -17,6 +19,8 @@ vi.mock("../hooks/useWorkspaceQuery", async (importOriginal) => {
 		...actual,
 		useWorkspaceTraySessions: () => ({
 			data: actual.selectTraySessions(h.workspaces),
+			resolveProject: ({ sessionId, projectId }: TrayOpenSessionTarget) =>
+				sessionDestination(h.workspaces, sessionId, projectId),
 		}),
 	};
 });
@@ -29,7 +33,7 @@ vi.mock("../lib/bridge", () => ({
 	aoBridge: {
 		tray: {
 			setAttentionState: h.setAttentionState,
-			onOpenSession: (listener: (target: { projectId: string; sessionId: string }) => void) => {
+			onOpenSession: (listener: (target: TrayOpenSessionTarget) => void) => {
 				h.listener = listener;
 				return () => {
 					h.listener = null;
@@ -86,7 +90,7 @@ describe("TrayRuntime", () => {
 		render(<TrayRuntime />);
 		expect(h.setAttentionState).toHaveBeenLastCalledWith({
 			sessions: [
-				{ projectId: "proj-1", projectName: "note-tauri", sessionId: "s-need", title: "needs it" },
+				{ cloudOrgId: null, projectId: "proj-1", projectName: "note-tauri", sessionId: "s-need", title: "needs it" },
 			],
 		});
 	});
@@ -94,8 +98,29 @@ describe("TrayRuntime", () => {
 	it("navigates when main reports a tray open-session", () => {
 		h.workspaces = workspaces();
 		render(<TrayRuntime />);
-		act(() => h.listener?.({ projectId: "proj-1", sessionId: "s-need" }));
+		act(() => h.listener?.({ cloudOrgId: null, projectId: "proj-1", sessionId: "s-need" }));
 		expect(h.navigateToSession).toHaveBeenCalledWith("proj-1", "s-need");
+	});
+
+	it("resolves moved sessions and rejects deleted entries from an old menu", () => {
+		h.workspaces = workspaces();
+		h.workspaces[0].id = "moved";
+		const view = render(<TrayRuntime />);
+		const target = { cloudOrgId: null, projectId: "proj-1", sessionId: "s-need" };
+		act(() => h.listener?.(target));
+		expect(h.navigateToSession).toHaveBeenCalledWith("moved", "s-need");
+		h.workspaces = [];
+		view.rerender(<TrayRuntime />);
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		act(() => {
+			h.listener?.(target);
+			h.listener?.(target);
+		});
+		expect(h.navigateToSession).toHaveBeenCalledTimes(1);
+		expect(warn.mock.calls).toEqual([
+			["ao.navigation.unavailable", { source: "tray", route: "session", reason: "stale-reference" }],
+		]);
+		warn.mockRestore();
 	});
 
 	// Issue #353: merge, review and action zones never reach the badge.
@@ -111,7 +136,7 @@ describe("TrayRuntime", () => {
 		h.workspaces = workspaces();
 		render(<TrayRuntime />);
 		const pushesAfterRender = h.setAttentionState.mock.calls.length;
-		act(() => h.listener?.({ projectId: "proj-1", sessionId: "s-merge" }));
+		act(() => h.listener?.({ cloudOrgId: null, projectId: "proj-1", sessionId: "s-merge" }));
 		expect(h.navigateToSession).toHaveBeenCalledWith("proj-1", "s-merge");
 		expect(h.setAttentionState).toHaveBeenCalledTimes(pushesAfterRender);
 	});

@@ -68,10 +68,13 @@ export function createTrayController(options: TrayControllerOptions): TrayContro
 
 	const sessionItem = (entry: TraySessionEntry): MenuItemConstructorOptions => {
 		const title = entry.title || t("tray.untitledSession");
+		if (!entry.projectId.trim() || !entry.sessionId.trim()) {
+			return { label: `${title.replaceAll("&", "&&")} · ${t("session.unavailable")}`, enabled: false };
+		}
 		const label = entry.projectName ? `${title}  ·  ${entry.projectName}` : title;
 		return {
 			label: label.replaceAll("&", "&&"),
-			click: () => options.openSession({ projectId: entry.projectId, sessionId: entry.sessionId }),
+			click: () => options.openSession({ cloudOrgId: entry.cloudOrgId, projectId: entry.projectId, sessionId: entry.sessionId }),
 		};
 	};
 

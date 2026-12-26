@@ -2089,6 +2089,8 @@
 	"settings.updates.retryCheck": "Повторить",
 	"settings.updates.updateTo": "Обновить до {{version}}",
 	"settings.updates.updateToLatest": "Обновить до последней версии",
+	"route.unavailable": "Страница недоступна",
+	"session.unavailable": "Сессия недоступна",
 	"session.notFound": "Сессия не найдена. Возможно, она была очищена — выберите другую на боковой панели.",
 	"session.noLongerShared": "Этот сеанс больше не открыт для вас. Выберите другой на боковой панели.",
 	"session.actionsMenu": "Действия сессии",
