@@ -79,6 +79,14 @@ For example, save `{"id":"notes","previous":"HASH","answers":{"users":"authors"}
 to change the audience. Answers merge by field. Supply the complete replacement
 for `research` or `spec`. Clear a prior greenfield choice with
 `"greenfieldReason":null`. Every save creates a new version without approval.
+
+Changing the project or a requirement clears the prior spec, research and
+greenfield decision. Supply replacements in the same save or a later one.
+Adding or editing a spec also requires resubmitting the applicable research
+or greenfield reason. The tool rejects a non-goal identical to the goal,
+scope, behavior or a deliverable after trimming and ignoring case. Reviewers
+still need to check meaning and confirm the applicability of supplied evidence.
+
 Status shows the latest answers, question, reuse evidence and spec. Review that
 version before authorizing it. Replace HASH below with the exact reviewed hash.
 

@@ -80,7 +80,9 @@ test("only the exact approved version exports stable AO requests in dependency o
 	assert.equal(brief.hash, first.hash);
 	assert.equal(brief.reuse.finding.solution, "existing preview");
 	assert.equal(brief.scope, spec.scope);
-	const revised = call("save", { previous: first.hash, spec: { ...spec, scope: "notes and folders" } });
+	const revised = call("save", {
+		previous: first.hash, answers: { research: answers.research }, spec: { ...spec, scope: "notes and folders" },
+	});
 	assert.equal(revised.version, 2);
 	assert.equal(revised.approval, null);
 	call("approve", { previous: first.hash, by: "owner" }, /stale/);
@@ -88,7 +90,7 @@ test("only the exact approved version exports stable AO requests in dependency o
 	call("export", { previous: revised.hash }, /approval/);
 	call("approve", { previous: revised.hash, by: "owner" });
 	const changed = call("save", { previous: revised.hash, answers: { users: "everyone" } });
-	call("export", { previous: changed.hash }, /approval/);
+	call("export", { previous: changed.hash }, /incomplete/);
 });
 
 test("lightweight export requires reuse evidence or an explicit greenfield decision", t => {
@@ -125,7 +127,8 @@ test("changing the project or risk cannot bypass an approved spec", t => {
 		previous: first.hash, projectId: "other", answers: { workers: 1, scale: "small" },
 	});
 	assert.equal(revised.mode, "spec_required");
-	call("export", { previous: revised.hash }, /approval/);
+	assert.equal(revised.spec, undefined);
+	call("export", { previous: revised.hash }, /incomplete/);
 	call("save", { previous: revised.hash, spec: null }, /Invalid/);
 	call("export", { previous: revised.hash, approved: true }, /unexpected/);
 	assert.deepEqual(call("status"), revised);
@@ -153,4 +156,67 @@ test("an explicit change from greenfield back to OSS carries only a qualified se
 		assert.deepEqual(reuse.finding, research.oss);
 		assert.equal(reuse.gaps.fork, research.fork.gap);
 	}
+});
+
+const calculator = {
+	projectId: "A", answers: {
+		...answers, goal: "calculator", behavior: "add", acceptance: "2+2=4",
+		scale: "small", workers: 1, research: { fork: { solution: "A/add", fit: "addition" } },
+	},
+};
+const calculatorSpec = {
+	...spec, scope: "arithmetic", nonGoals: "notes",
+	milestones: [{ ...milestone, deliverable: "calculator", acceptance: "2+2=4" }],
+};
+
+test("lightweight export cannot reuse a different project's or goal's recommendation", t => {
+	const call = client(t);
+	for (const [id, edit] of Object.entries({
+		both: { projectId: "B", answers: { goal: "notes", behavior: "open", acceptance: "read hello" } },
+		project: { projectId: "B" }, goal: { answers: { goal: "notes" } },
+	})) {
+		const first = call("save", { id, ...calculator });
+		const next = call("save", { id, previous: first.hash, ...edit });
+		call("export", { id, previous: next.hash }, /reuse/);
+		assert.equal(call("status", { id }).answers.research, undefined);
+	}
+});
+
+test("a new goal cannot reapprove an inherited spec even with fresh research", t => {
+	const call = client(t);
+	const first = call("save", { ...calculator, spec: calculatorSpec });
+	call("approve", { previous: first.hash, by: "owner" });
+	const goalOnly = call("save", { previous: first.hash, answers: { goal: "notes" } });
+	call("approve", { previous: goalOnly.hash, by: "owner" }, /incomplete/);
+	assert.equal(goalOnly.answers.research, undefined);
+	const next = call("save", { previous: goalOnly.hash, answers: {
+		goal: "notes", behavior: answers.behavior, acceptance: answers.acceptance, research: answers.research,
+	} });
+	call("approve", { previous: next.hash, by: "owner" }, /incomplete/);
+	call("export", { previous: next.hash }, /incomplete/);
+	assert.equal(call("status").spec, undefined);
+	const fixed = call("save", { previous: next.hash, spec, answers: { research: answers.research } });
+	call("approve", { previous: fixed.hash, by: "owner" });
+	const brief = JSON.parse(call("export", { previous: fixed.hash }).workItems[0].request.brief);
+	assert.equal(brief.goal, "notes");
+	assert.equal(brief.nonGoals, "sync");
+	assert.equal(brief.item.deliverable, "note preview");
+});
+
+test("explicit specs cannot exclude their own goal or deliverable", t => {
+	const call = client(t);
+	for (const nonGoals of [" CALCULATOR ", "arithmetic", "preview"]) {
+		call("save", { ...calculator, spec: {
+			...calculatorSpec, nonGoals, milestones: [{ ...milestone, deliverable: "preview" }],
+		} }, /nonGoals/);
+	}
+});
+
+test("new scope clears a previous greenfield decision", t => {
+	const call = client(t);
+	const first = call("save", { ...draft, answers: { ...answers, greenfieldReason: "exercise" } });
+	const next = call("save", { previous: first.hash, spec: { ...spec, scope: "folders" } });
+	call("approve", { previous: next.hash, by: "owner" }, /reuse/);
+	assert.equal(next.answers.greenfieldReason, undefined);
+	assert.equal(next.answers.research, undefined);
 });

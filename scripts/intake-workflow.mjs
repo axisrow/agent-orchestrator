@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { DatabaseSync } from "node:sqlite";
 
 const present = value => typeof value === "string" && value.trim() !== "";
@@ -52,6 +53,14 @@ function workItems(plan) {
 	const { goal, users, behavior, constraints, acceptance, workers, externalEffects } = answers;
 	const { scope, nonGoals, verification } = spec ?? {};
 	const items = spec ? orderedMilestones(spec) : [{ id: "goal", deliverable: behavior, acceptance, dependsOn: [] }];
+	if (spec) {
+		const normalize = text => text.trim().toLowerCase();
+		const excluded = normalize(nonGoals);
+		if ([goal, scope, behavior, ...items.map(item => item.deliverable)]
+			.some(text => present(text) && normalize(text) === excluded)) {
+			throw Error("Spec nonGoals conflict with required work");
+		}
+	}
 	return items.map(item => {
 		const brief = JSON.stringify({
 			id, version, hash, goal, users, behavior, constraints, acceptance, workers, externalEffects,
@@ -72,8 +81,17 @@ function revise(input, current, report) {
 	}
 	const projectId = input.projectId === undefined ? current?.projectId : input.projectId;
 	if (projectId !== undefined && !present(projectId)) throw Error("Invalid projectId");
-	const spec = input.spec === undefined ? current?.spec : input.spec;
+	// Decisions apply only to the project and requirements that were reviewed.
+	const requirementsChanged = current && (projectId !== current.projectId ||
+		Object.keys(input.answers ?? {}).some(key =>
+			key !== "research" && key !== "greenfieldReason" && answers[key] !== current.answers[key]));
+	const spec = input.spec === undefined && !requirementsChanged ? current?.spec : input.spec;
 	if (spec !== undefined && !record(spec)) throw Error("Invalid spec");
+	if (requirementsChanged || (current && !isDeepStrictEqual(spec, current.spec))) {
+		for (const key of ["research", "greenfieldReason"]) {
+			if (!Object.hasOwn(input.answers ?? {}, key)) delete answers[key];
+		}
+	}
 	const assessment = report(answers);
 	// Editing answers cannot turn an existing specification into an unreviewed small task.
 	const approvalRequired = Boolean(current?.approvalRequired || assessment.approvalRequired || spec);
