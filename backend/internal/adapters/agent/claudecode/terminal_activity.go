@@ -107,6 +107,7 @@ func claudeAPIErrorFrame(output string) string {
 	return ""
 }
 
+// TerminalActivityOptions prefers the rendered viewport over raw PTY history.
 func (*Plugin) TerminalActivityOptions() ports.TerminalActivityOptions {
 	return ports.TerminalActivityOptions{PreferStyledOutput: true}
 }
