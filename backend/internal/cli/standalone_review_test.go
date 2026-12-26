@@ -53,7 +53,7 @@ func TestStandaloneReviewCLI(t *testing.T) {
 			fmt.Fprint(w, `{"files":[{"filename":"file.go","changes":1,"patch":"@@ -0,0 +1 @@\n+fixed"}]}`)
 		case r.URL.Path == "/repos/o/r/pulls/42/files":
 			fmt.Fprint(w, `[{"filename":"file.go"}]`)
-		case r.URL.Path == "/repos/o/r/pulls/42/reviews" && r.Method == "POST":
+		case r.URL.Path == "/repos/o/r/pulls/42/reviews" && r.Method == http.MethodPost:
 			posts.Add(1)
 			var req struct {
 				Event, Body string
@@ -64,16 +64,16 @@ func TestStandaloneReviewCLI(t *testing.T) {
 			}
 			switch req.Event {
 			case "APPROVE":
-				http.Error(w, `{"message":"cannot approve your own pull request"}`, 422)
+				http.Error(w, `{"message":"cannot approve your own pull request"}`, http.StatusUnprocessableEntity)
 			case "COMMENT":
 				fmt.Fprint(w, `{"id":11,"state":"COMMENTED"}`)
 			case "REQUEST_CHANGES":
 				published.Store(req.Body)
-				http.Error(w, "lost response", 502)
+				http.Error(w, "lost response", http.StatusBadGateway)
 			default:
 				t.Errorf("unexpected event %s", req.Event)
 			}
-		case r.URL.Path == "/repos/o/r/pulls/42/reviews" && r.Method == "GET":
+		case r.URL.Path == "/repos/o/r/pulls/42/reviews" && r.Method == http.MethodGet:
 			fmt.Fprintf(w, `[{"id":12,"state":"CHANGES_REQUESTED","body":%q}]`, published.Load())
 		default:
 			t.Errorf("unexpected provider call %s %s", r.Method, r.URL)

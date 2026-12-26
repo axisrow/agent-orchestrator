@@ -25,7 +25,7 @@ func (r *Reviewer) ReviewSnapshot(ctx context.Context, dataDir, prompt string) (
 	if err != nil {
 		return nil, err
 	}
-	defer os.RemoveAll(dir)
+	defer func() { _ = os.RemoveAll(dir) }()
 	cmd := process.CommandContext(ctx, binary, "-p", "--bare", "--no-session-persistence", "--tools", "", "--strict-mcp-config", "--disable-slash-commands", "--output-format", "text")
 	cmd.Dir = dir
 	cmd.Env = []string{"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", "HOME=" + dir, "PATH=" + os.Getenv("PATH"), "ANTHROPIC_API_KEY=" + key}

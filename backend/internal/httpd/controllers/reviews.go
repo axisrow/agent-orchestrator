@@ -517,9 +517,12 @@ func writeReviewError(w http.ResponseWriter, r *http.Request, err error) {
 	}
 }
 
+// StandaloneReviewInput accepts a PR URL, never a worker or claimed identity.
 type StandaloneReviewInput struct {
 	PRURL string `json:"prUrl"`
 }
+
+// StandaloneReviewsResponse contains the requested job or the saved queue.
 type StandaloneReviewsResponse struct {
 	Jobs []domain.StandaloneReview `json:"jobs"`
 }

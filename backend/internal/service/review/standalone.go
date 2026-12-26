@@ -33,6 +33,7 @@ type standaloneQueue struct {
 	active   map[string]bool
 }
 
+// WithStandalone connects the independent queue to the daemon lifetime and capacity.
 func WithStandalone(ctx context.Context, store standaloneStore, source ports.SCMReviewSource, reviewer ports.SnapshotReviewer, dir string, capacity int) Option {
 	return func(s *Service) {
 		s.standalone = &standaloneQueue{ctx: ctx, store: store, source: source, reviewer: reviewer, dir: dir, slots: make(chan struct{}, max(1, capacity)), active: make(map[string]bool)}
@@ -65,6 +66,7 @@ func (q *standaloneQueue) target(ctx context.Context, ref ports.SCMPRRef) (ports
 	return pr, nil
 }
 
+// ListStandalone distinguishes interrupted jobs from in-process work.
 func (s *Service) ListStandalone(ctx context.Context) ([]domain.StandaloneReview, error) {
 	q := s.standalone
 	if q == nil {
@@ -134,7 +136,7 @@ func (s *Service) RequestStandalone(ctx context.Context, raw string) (domain.Sta
 	if job.Run.Verdict == domain.VerdictNone {
 		job.Run.Status = domain.ReviewRunRunning
 	}
-	if err = q.store.SaveStandaloneReview(ctx, job); err != nil {
+	if err := q.store.SaveStandaloneReview(ctx, job); err != nil {
 		return job, err
 	}
 	q.active[job.Run.ID] = true

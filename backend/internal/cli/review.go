@@ -1138,20 +1138,22 @@ func (ctx *commandContext) standaloneReview(cmd *cobra.Command, args []string, a
 	if asJSON {
 		return writeJSON(out, res)
 	}
+	var display strings.Builder
 	if len(res.Jobs) == 0 {
-		fmt.Fprintln(out, "No standalone reviews.")
+		_, _ = fmt.Fprintln(&display, "No standalone reviews.")
 	}
 	for _, job := range res.Jobs {
 		r := job.Run
-		fmt.Fprintf(out, "%s  %s  %s\nhead %s  base %s\nAO verdict %s  publication %s  GitHub %s %s\nrouting %s\n", r.PRURL, r.ID, job.Phase, r.TargetSHA, job.BaseSHA, r.Verdict, r.PublishState, r.GithubReviewState, r.GithubReviewID, job.Routing)
+		_, _ = fmt.Fprintf(&display, "%s  %s  %s\nhead %s  base %s\nAO verdict %s  publication %s  GitHub %s %s\nrouting %s\n", r.PRURL, r.ID, job.Phase, r.TargetSHA, job.BaseSHA, r.Verdict, r.PublishState, r.GithubReviewState, r.GithubReviewID, job.Routing)
 		for _, line := range []string{job.Problem, r.PublishError, r.Body} {
 			if line != "" {
-				fmt.Fprintln(out, domain.SanitizeControlChars(line))
+				_, _ = fmt.Fprintln(&display, domain.SanitizeControlChars(line))
 			}
 		}
 		for _, f := range r.Findings {
-			fmt.Fprintf(out, "%s:%d %s\n", domain.SanitizeControlChars(f.Path), f.Line, domain.SanitizeControlChars(f.Body))
+			_, _ = fmt.Fprintf(&display, "%s:%d %s\n", domain.SanitizeControlChars(f.Path), f.Line, domain.SanitizeControlChars(f.Body))
 		}
 	}
-	return nil
+	_, err = io.WriteString(out, display.String())
+	return err
 }

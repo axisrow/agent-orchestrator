@@ -7,6 +7,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
 
+// SaveStandaloneReview checkpoints one independent run in the daemon database.
 func (s *Store) SaveStandaloneReview(ctx context.Context, job domain.StandaloneReview) error {
 	data, err := json.Marshal(job)
 	if err != nil {
@@ -20,12 +21,13 @@ func (s *Store) SaveStandaloneReview(ctx context.Context, job domain.StandaloneR
 	return err
 }
 
+// ListStandaloneReviews returns independent runs in reverse admission order.
 func (s *Store) ListStandaloneReviews(ctx context.Context) ([]domain.StandaloneReview, error) {
 	rows, err := s.readDB.QueryContext(ctx, "SELECT payload FROM standalone_reviews ORDER BY rowid DESC")
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	jobs := []domain.StandaloneReview{}
 	for rows.Next() {
 		var data []byte

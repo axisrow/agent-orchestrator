@@ -11,6 +11,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
+// ReviewTarget confirms the requested PR identity and both immutable revisions.
 func (p *Provider) ReviewTarget(ctx context.Context, ref ports.SCMPRRef) (ports.SCMPRObservation, error) {
 	resp, err := p.client.doREST(ctx, http.MethodGet, repoPath(ref.Repo.Owner, ref.Repo.Name, "pulls", strconv.Itoa(ref.Number)), nil, nil)
 	if err != nil {
@@ -26,7 +27,7 @@ func (p *Provider) ReviewTarget(ctx context.Context, ref ports.SCMPRRef) (ports.
 	return restListPullToSCM(pull), nil
 }
 
-// Compare immutable commits, never a moving branch or the implementation checkout.
+// ReviewPatch compares immutable commits, never a moving branch or the implementation checkout.
 // Fail closed at GitHub's file cap or if the provider omitted a patch.
 func (p *Provider) ReviewPatch(ctx context.Context, ref ports.SCMPRRef, base, head string) (string, error) {
 	resp, err := p.client.doREST(ctx, http.MethodGet, repoPath(ref.Repo.Owner, ref.Repo.Name, "compare", base+"..."+head), nil, nil)

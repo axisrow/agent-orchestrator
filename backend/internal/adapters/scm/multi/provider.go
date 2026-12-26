@@ -474,6 +474,7 @@ func (m *Provider) reviewSource(ref ports.SCMPRRef) (ports.SCMReviewSource, erro
 	return source, nil
 }
 
+// ReviewTarget reads the open PR from its owning provider.
 func (m *Provider) ReviewTarget(ctx context.Context, ref ports.SCMPRRef) (ports.SCMPRObservation, error) {
 	source, err := m.reviewSource(ref)
 	if err != nil {
@@ -482,6 +483,7 @@ func (m *Provider) ReviewTarget(ctx context.Context, ref ports.SCMPRRef) (ports.
 	return source.ReviewTarget(ctx, ref)
 }
 
+// ReviewPatch requests a comparison from the provider that verified the PR.
 func (m *Provider) ReviewPatch(ctx context.Context, ref ports.SCMPRRef, base, head string) (string, error) {
 	source, err := m.reviewSource(ref)
 	if err != nil {
