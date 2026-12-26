@@ -3,6 +3,7 @@ package domain
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -32,21 +33,23 @@ func ReportDeliveryID(message string) (string, bool) {
 	return deliveryID(message, reportDeliveryPrefix)
 }
 
+// Only a harness paste header may precede the delivery marker. Other
+// leading text makes the marker part of the user's prompt.
+var pasteHeader = regexp.MustCompile(`^<pasted_content(?:\s+id="[^"<>]+")?\s*>`)
+
 func deliveryID(message string, prefixes ...string) (string, bool) {
 	message = strings.TrimSpace(message)
-	// A paste envelope can precede the delivery. The first marker owns the
-	// prompt, even when its body quotes a different kind of delivery.
 	head := message[:min(len(message), reportDeliveryScanHead)]
-	start, width := len(head), 0
+	if header := pasteHeader.FindString(head); header != "" {
+		head = strings.TrimSpace(head[len(header):])
+	}
+	var rest string
 	for _, prefix := range prefixes {
-		if i := strings.Index(head, prefix); i >= 0 && i < start {
-			start, width = i, len(prefix)
+		if tail, ok := strings.CutPrefix(head, prefix); ok {
+			rest = tail
+			break
 		}
 	}
-	if width == 0 {
-		return "", false
-	}
-	rest := message[start+width:]
 	end := strings.Index(rest, `">`)
 	if end <= 0 || end > 128 {
 		return "", false

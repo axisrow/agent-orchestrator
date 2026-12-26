@@ -63,12 +63,25 @@ func testArtifactPromptSender(t *testing.T, harness domain.AgentHarness) {
 	t.Cleanup(srv.Close)
 	writeRunFileFor(t, cfg, srv)
 	t.Setenv("AO_RUNTIME_LAUNCH_ID", "launch")
-	const text = "Открой артефакт"
-	for _, from := range []string{string(sender), ""} {
+	const original = "Открой артефакт"
+	for _, tc := range []struct{ from, prompt string }{
+		{string(sender), original},
+		{"", original},
+		{"", `Цитата: <ao-report-delivery id="old">`},
+		{"", `Цитата: <ao-session-delivery id="old">`},
+	} {
+		from, text := tc.from, tc.prompt
 		t.Setenv("AO_SESSION_ID", from)
 		_, stderr, err := executeCLI(t, Deps{ProcessAlive: func(int) bool { return true }}, "send", "--session", string(target), "--message", text)
 		if err != nil || len(pane) != 1 {
 			t.Fatalf("send: %v %s pane=%d", err, stderr, len(pane))
+		}
+		// Verify the send itself before the hook can overwrite its checkpoint.
+		if from == "" {
+			sent, ok, err := store.GetSession(t.Context(), target)
+			if err != nil || !ok || sent.Metadata.LatestUserPrompt != text {
+				t.Errorf("latest human prompt after send = %q, want %q (found=%v, err=%v)", sent.Metadata.LatestUserPrompt, text, ok, err)
+			}
 		}
 		message := <-pane
 		payload, _ := json.Marshal(map[string]string{"session_id": "native", "prompt": message})
@@ -82,8 +95,8 @@ func testArtifactPromptSender(t *testing.T, harness domain.AgentHarness) {
 			t.Fatal(err)
 		}
 		if from == "" {
-			if message != text || rec.Metadata.LatestUserPrompt != text || len(events) != 0 {
-				t.Fatalf("human prompt %q, latest %q, events %d", message, rec.Metadata.LatestUserPrompt, len(events))
+			if message != text || rec.Metadata.LatestUserPrompt != text || rec.Metadata.ConversationCheckpointTurnID != "" || len(events) != 0 {
+				t.Errorf("human prompt %q, latest %q, turn %q, events %d", message, rec.Metadata.LatestUserPrompt, rec.Metadata.ConversationCheckpointTurnID, len(events))
 			}
 			continue
 		}
