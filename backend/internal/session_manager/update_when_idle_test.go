@@ -3,6 +3,7 @@ package sessionmanager
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -61,15 +62,26 @@ func (idleWorkloadRuntime) RunningWorkloadCommands(context.Context, ports.Runtim
 	return 0, nil
 }
 
+type updateHistoryAgent struct {
+	*recordingAgent
+	err error
+}
+
+func (a *updateHistoryAgent) NativeConversationExists(_ context.Context, ref ports.SessionRef, id string, _ map[string]string) (bool, error) {
+	return id == "native-1" && ref.Metadata[ports.MetadataKeyAgentSessionID] == id && a.err == nil, a.err
+}
+
 func TestBusyHarnessSessionsKeepsATerminalThatCannotResume(t *testing.T) {
 	mgr, store, rt := newChatManager(t, &recordingLauncher{})
 	mgr.runtime = idleWorkloadRuntime{rt}
+	agent := &updateHistoryAgent{recordingAgent: &recordingAgent{}}
+	mgr.agents = singleAgent{agent: agent}
 	terminal := func(id domain.SessionID, agentSessionID string) domain.SessionRecord {
 		return domain.SessionRecord{ID: id, ProjectID: chatTestProject, Kind: domain.KindWorker,
 			Harness: domain.HarnessCodex, Mode: domain.SessionModeTUI,
 			Activity: domain.Activity{State: domain.ActivityIdle},
 			Metadata: domain.SessionMetadata{WorkspacePath: "/ws/" + string(id), Branch: "ao/" + string(id),
-				RuntimeHandleID: "pane-" + string(id), AgentSessionID: agentSessionID}}
+				RuntimeHandleID: "pane-" + string(id), AgentSessionID: agentSessionID, RuntimeLaunchID: "current", AgentSessionIDLaunchID: "current"}}
 	}
 	store.sessions["resumable"] = terminal("resumable", "native-1")
 	// No native conversation id: stopping it would leave nothing to resume.
@@ -81,6 +93,78 @@ func TestBusyHarnessSessionsKeepsATerminalThatCannotResume(t *testing.T) {
 	}
 	if len(busy) != 1 || busy[0].SessionID != "fresh-only" || busy[0].Reason != domain.SessionWaitResume {
 		t.Fatalf("busy = %+v, want only fresh-only waiting to resume", busy)
+	}
+}
+
+func TestUpdateWaitsForVerifiedCodexHistory(t *testing.T) {
+	rt := idleWorkloadRuntime{&fakeRuntime{}}
+	agent := &updateHistoryAgent{recordingAgent: &recordingAgent{}}
+	mgr, store, _ := newExitedResumeManager(t, rt, agent)
+	rec := store.sessions["mer-1"]
+	rec.Mode = domain.SessionModeTUI
+	rec.Activity.State = domain.ActivityIdle
+	rec.Metadata.AgentSessionID = "native-1"
+	check := func(wantBlocked bool) {
+		t.Helper()
+		store.sessions[rec.ID] = rec
+		waits, err := mgr.BusyHarnessSessions(t.Context(), rec.Harness)
+		if err != nil || (wantBlocked && (len(waits) != 1 || waits[0].Reason != domain.SessionWaitResume)) || (!wantBlocked && len(waits) != 0) {
+			t.Errorf("blocked=%t: waits=%v err=%v", wantBlocked, waits, err)
+		}
+	}
+	rec.Metadata.AgentSessionIDLaunchID = "previous"
+	check(true)
+	rec.Metadata.AgentSessionIDLaunchID = rec.Metadata.RuntimeLaunchID
+	agent.err = errors.New("history unavailable")
+	check(true)
+	if stopped, err := mgr.StopHarnessSessions(t.Context(), rec.Harness); err == nil || len(stopped) != 0 {
+		t.Fatalf("unverified worker stopped: %v err=%v", stopped, err)
+	}
+	agent.err = nil
+	check(false)
+	mgr.agents = singleAgent{agent: agent.recordingAgent}
+	check(true)
+}
+
+func TestUpdateRecoveryRetainsQueueAcrossStoreReadFailure(t *testing.T) {
+	launcher := &recordingLauncher{}
+	mgr, store, _ := newChatManager(t, launcher)
+	seedChatResumeSession(store, domain.ActivityIdle)
+	rec := store.sessions["mer-1"]
+	at := time.Now().UTC()
+	rec.HibernatedAt = &at
+	const count = 100
+	for i := 0; i < count; i++ {
+		rec.ID = domain.SessionID(fmt.Sprintf("mer-%d", i+1))
+		rec.Metadata.WorkspacePath = "/ws/" + string(rec.ID)
+		rec.Metadata.Branch = "ao/" + string(rec.ID)
+		rec.Metadata.ProviderConversationID = "thread-" + string(rec.ID)
+		store.sessions[rec.ID] = rec
+		mgr.versionRetries.note(rec.ID)
+	}
+	store.getSessionErr = errors.New("temporary read failure")
+	if err := mgr.RetryVersionMoves(t.Context()); !errors.Is(err, store.getSessionErr) || len(mgr.versionRetries.pending()) != count || len(launcher.started) != 0 {
+		t.Fatalf("read failure: pending=%d starts=%d err=%v", len(mgr.versionRetries.pending()), len(launcher.started), err)
+	}
+	store.getSessionErr = nil
+	for range 2 {
+		if err := mgr.RetryVersionMoves(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(mgr.versionRetries.pending()) != 0 || len(launcher.started) != count || len(launcher.drained) != count {
+		t.Fatalf("recovery: pending=%d starts=%d drains=%d", len(mgr.versionRetries.pending()), len(launcher.started), len(launcher.drained))
+	}
+	seen := map[domain.SessionID]bool{}
+	for i, id := range launcher.drained {
+		start := launcher.started[i]
+		if start.SessionID != id || start.ProviderConversationID != "thread-"+string(id) || start.WorkspacePath != "/ws/"+string(id) {
+			t.Fatalf("incorrect resume target for %s: %s %s %s", id, start.SessionID, start.ProviderConversationID, start.WorkspacePath)
+		}
+		if _, ok := store.sessions[id]; !ok || seen[id] {
+			t.Fatalf("unexpected or duplicate drain %s", id)
+		}
+		seen[id] = true
 	}
 }
 

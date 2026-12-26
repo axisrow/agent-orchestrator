@@ -245,7 +245,13 @@ func (m *Manager) RetryVersionMoves(ctx context.Context) error {
 	var errs []error
 	for _, id := range m.versionRetries.pending() {
 		rec, err := m.getRecord(ctx, id)
-		if err != nil || rec.IsTerminated || launchRetryArchiveRequested(rec) {
+		// A failed read cannot prove the session is gone. Keep its place
+		// without spending a resume attempt or starting a second process.
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			errs = append(errs, err)
+			continue
+		}
+		if errors.Is(err, ErrNotFound) || rec.IsTerminated || launchRetryArchiveRequested(rec) {
 			m.versionRetries.done(id)
 			continue
 		}

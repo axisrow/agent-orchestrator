@@ -906,7 +906,7 @@ func (s *Service) StartAgentOperation(ctx context.Context, target Target, method
 				// Keep launches on the verified release while the journal is slow.
 				// A staged candidate is not yet a successful switch or resume.
 				evidence := fmt.Sprintf("Staged %s %s -> %s (%s)", target, baseline.version, version, dir)
-				if err := s.transitionAgentJob(job, StatusInstalling, evidence, "", ""); err != nil {
+				if err := s.transitionAgentJob(job, StatusInstalling, evidence); err != nil {
 					return installFailed("Could not journal the staged release. The previous version remains active.", err)
 				}
 				if err := ctx.Err(); err != nil {
@@ -1392,7 +1392,7 @@ func (s *Service) runAgentOperation(parent context.Context, plan Plan, operation
 		return
 	}
 
-	if err := s.transitionAgentJob(job, StatusVerifying, out.String(), "", ""); err != nil {
+	if err := s.transitionAgentJob(job, StatusVerifying, out.String()); err != nil {
 		s.finishAgentJob(job, StatusFailed, "", fmt.Sprintf("persist verifying state: %v", err), "")
 		return
 	}
@@ -1502,15 +1502,12 @@ func (s *Service) runAgentVerification(ctx context.Context, job *Job, baseline *
 	s.finishAgentJob(job, StatusSucceeded, output, "", result.ResolvedPath)
 }
 
-func (s *Service) transitionAgentJob(job *Job, status Status, output, errorMessage, resolvedPath string) error {
+func (s *Service) transitionAgentJob(job *Job, status Status, output string) error {
 	now := time.Now().UTC()
 	s.mu.Lock()
 	job.Status = status
 	job.Output = combineOutput(job.Output, output)
-	job.Error = errorMessage
-	if resolvedPath != "" {
-		job.ExpectedDestination = resolvedPath
-	}
+	job.Error = ""
 	job.UpdatedAt = &now
 	snapshot := *job
 	s.mu.Unlock()

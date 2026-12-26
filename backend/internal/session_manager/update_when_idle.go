@@ -141,6 +141,17 @@ func (m *Manager) terminalResumesNatively(ctx context.Context, rec domain.Sessio
 		return false
 	}
 	m.augmentAgentRuntimeEnv(agent, env)
+	// A Codex thread can be reserved before its rollout exists. Unlike an
+	// explicit restore, an update can leave the worker running and wait for
+	// positive evidence from this launch instead of guessing on a read error.
+	if rec.Harness == domain.HarnessCodex {
+		probe, ok := agent.(ports.AgentInterfaceHandoffHistoryProbe)
+		if !ok || !terminalRefreshIdentityVerified(rec) {
+			return false
+		}
+		exists, err := probe.NativeConversationExists(ctx, ref, rec.Metadata.AgentSessionID, env)
+		return err == nil && exists
+	}
 	return !nativeConversationMissing(ctx, agent, ref, rec.Metadata.AgentSessionID, env)
 }
 
