@@ -960,6 +960,28 @@ describe("prCardPresentation AO review verdict", () => {
 			expect(aoRow(card(ao))).toMatchObject({ label: "AO review outdated", tone: "warning" });
 		});
 
+		it.each(["failed", "cancelled"])("keeps the hold across a third head after a %s retry without a verdict", (status) => {
+			const ao = aoReview({
+				status: "needs_review",
+				targetSha: "bbb222",
+				latestRun: aoRun({ targetSha: "bbb222", status, verdict: "" }),
+				previousRun: changesRequested,
+			});
+			expect(prCanMerge(pr, ao)).toBe(false);
+			expect(card(ao).primary.label).toBe("Merge blocked");
+			expect(aoRow(card(ao))).toMatchObject({ detail: "AO review: changes requested", tone: "warning" });
+			const draft = prCardPresentation({
+				...pr, state: "draft",
+				mergeability: { ...pr.mergeability, state: "blocked", reasons: ["draft"] },
+			}, ao);
+			for (const presentation of [card(ao), draft]) {
+				expect(presentation.readiness).toMatchObject({
+					label: "Not mergeable yet",
+					detail: "AO review requested changes. A re-review must approve the latest commit before this PR can merge.",
+				});
+			}
+		});
+
 		it("stays closed on the head that got the verdict, open threads or not", () => {
 			const ao = aoReview({ status: "changes_requested", targetSha: "def456", latestRun: delivered("run-new", "def456", "changes_requested") });
 			expect(prCanMerge(pr, ao)).toBe(false);

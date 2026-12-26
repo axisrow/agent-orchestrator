@@ -578,11 +578,16 @@ function aoReviewCardRow(pr: SessionPRSummary, ao: PRReviewState | undefined): P
 	return undefined;
 }
 
-// `previousRun` is the plan's freshest completed verdict on some other head; a
-// latestRun the summary's head has moved past is the reviews query lagging a
-// push, and being the newer one it wins.
+// A push can make latestRun stale before the reviews query refreshes.
+// Only a completed verdict can supersede the planner's previousRun.
 function outdatedAoRun(pr: SessionPRSummary, ao: PRReviewState): ReviewRunFacts | undefined {
-	return aoRunStale(pr, ao.latestRun?.targetSha) ? ao.latestRun : ao.previousRun;
+	const run = ao.latestRun;
+	if (run && aoRunStale(pr, run.targetSha)
+		&& (run.status === "complete" || run.status === "delivered")
+		&& (run.verdict === "approved" || run.verdict === "changes_requested")) {
+		return run;
+	}
+	return ao.previousRun;
 }
 
 // The status rows above the verdict already show the conflict, checks, and

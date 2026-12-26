@@ -1149,15 +1149,19 @@ describe("SessionInspector PR section", () => {
   // review has lifted yet keeps the card's Merge down until AO approves the new
   // head, and the card says what lifts it.
   const renderAfterPushedFix = (ao: Record<string, unknown>) => {
-    mockCommonGets([], "reviewer-pane", [ao]);
-    renderWithQuery(<SessionInspector session={session([pr(7, "open")])} />, undefined, (client) => {
-      seedPRSummaries(client, [
-        prSummary(7, "open", {
-          url: "https://example.com/pr/7",
-          headSha: "def456",
-          ci: { autoInjectCI: true, state: "none", failingChecks: [] },
-        }),
-      ]);
+    const respond = commonGetsResponder([], "reviewer-pane", [ao]);
+    const fact = pr(7, "open", { ci: "none", review: "none" });
+    const summary = prSummary(7, "open", {
+      url: fact.url,
+      headSha: "def456",
+      ci: { autoInjectCI: true, state: "none", failingChecks: [] },
+    });
+    // Keep the fresh SHA through the mount refetch while the AO query lags.
+    getMock.mockImplementation(async (path: string) => path === "/api/v1/sessions/{sessionId}/pr"
+      ? { data: { prs: [summary], linkedPrs: [] } }
+      : respond(path));
+    renderWithQuery(<SessionInspector session={session([fact])} />, undefined, (client) => {
+      seedPRSummaries(client, [summary]);
     });
   };
   const changesRequestedOnOldHead = {
@@ -1191,8 +1195,15 @@ describe("SessionInspector PR section", () => {
     expect(card.queryByText(/Draft is the only blocker|Approved —|AO review: running/)).not.toBeInTheDocument();
   });
 
-  it("does not offer Merge while AO changes_requested awaits a re-review of the new head", async () => {
-    renderAfterPushedFix({ ...reviewState(7, "needs_review", "def456"), previousRun: changesRequestedOnOldHead });
+  it.each(["unreviewed", "failed", "cancelled"])("does not offer Merge after a push with an outstanding AO hold (%s)", async (status) => {
+    const ao = reviewState(7, "needs_review", status === "unreviewed" ? "def456" : "bbb222");
+    renderAfterPushedFix({
+      ...ao,
+      previousRun: changesRequestedOnOldHead,
+      latestRun: status === "unreviewed" ? undefined : {
+        ...approvedReview, prUrl: ao.prUrl, targetSha: ao.targetSha, status, verdict: "",
+      },
+    });
 
     expect(
       await screen.findByText("AO review requested changes. A re-review must approve the latest commit before this PR can merge."),
