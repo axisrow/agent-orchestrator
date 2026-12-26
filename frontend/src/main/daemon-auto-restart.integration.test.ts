@@ -6,7 +6,7 @@ import vm from "node:vm";
 import ts from "typescript";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { daemonExitWasUngraceful, planDaemonAutoRestart } from "./daemon-auto-restart";
-import { resolveDaemonFromRunFile } from "../shared/daemon-attach";
+import { resolveDaemonFromPort, resolveDaemonFromRunFile } from "../shared/daemon-attach";
 import { keepDaemonAlive, shouldLinkOnAttach } from "./daemon-owner";
 import { createListenPortScanner, parseRunFile } from "../shared/daemon-discovery";
 import { browserDaemonOwnershipDecision, browserRuntimeRecoveryDecision, keepAliveForReplacement, portHolderPidToReplace, RUN_FILE_START_SKEW_MS, shouldReplaceDaemonForStartup } from "../shared/daemon-takeover";
@@ -15,7 +15,7 @@ const source = ts.createSourceFile("main.ts", readFileSync(new URL("../main.ts",
 const functions = new Set([
 	"startDaemon", "startDaemonInner", "killDaemon", "readRunFileState", "cancelDaemonAutoRestart",
 	"scheduleDaemonAutoRestart", "daemonAutoRestartMarkerMatches", "stopDaemon", "reportDaemonRestartFailure", "startDaemonForRestart", "restartDaemon",
-	"refreshDaemonStatus", "handleBrowserRuntimeRejection", "inspectExistingDaemon",
+	"refreshDaemonStatus", "handleBrowserRuntimeRejection", "inspectExistingDaemon", "inspectDaemonPort",
 	"gracefullyReplaceDaemonForBrowser", "waitForDaemonExit",
 ]);
 const controllerSource = source.statements.filter((node) => {
@@ -65,7 +65,8 @@ function setup(service = false) {
 	const kill = vi.fn();
 	const processStart = vi.fn(async (): Promise<number | null> => null);
 	const inspect = vi.fn(async (): Promise<unknown> => null);
-	const direct = vi.fn(async (): Promise<unknown> => null);
+	const direct = vi.fn(async (_deps: Parameters<typeof resolveDaemonFromPort>[0]): Promise<unknown> => null);
+	const identity = vi.fn((): string | null => service ? "Different bundled binary" : null);
 	const stage = vi.fn(async (): Promise<void> => undefined);
 	const supervisorDisposed = vi.fn();
 	const establishSupervisorLink = vi.fn();
@@ -84,7 +85,7 @@ function setup(service = false) {
 		daemonLaunchEnv: () => ({}), resolveDaemonFromRunFile, browserDaemonOwnershipDecision,
 		shouldReplaceDaemonForStartup, keepAliveForReplacement, fetch: fetchMock,
 		shouldLinkOnAttach, establishSupervisorLink, resolveDaemonFromPort: direct,
-		resolvedDaemonPort: () => 3001, readDaemonProbe: probe, daemonIdentityError: () => service ? "Different bundled binary" : null,
+		resolvedDaemonPort: () => 3001, readDaemonProbe: probe, daemonIdentityError: identity,
 		runFilePath: () => "/owned/running.json", parseRunFile, readFile: read, rm: unlink,
 		portHolderPidToReplace, RUN_FILE_START_SKEW_MS, readProcessStartMs: processStart, processAlive: () => service,
 		mkdir: vi.fn(), existsSync: () => true, ensureBundledTmuxStaged: stage, keepDaemonAlive,
@@ -100,7 +101,7 @@ function setup(service = false) {
 	vm.runInContext(`${controller}\nfunction setDaemonStatus(status) { daemonStatus = status; }`, context);
 	if (!service) context.inspectExistingDaemon = inspect;
 	return {
-		read, unlink, spawn, children, processStart, fetch: fetchMock, probe, kill, inspect, direct, stage, supervisorDisposed, establishSupervisorLink, daemonEnv, env,
+		read, unlink, spawn, children, processStart, fetch: fetchMock, probe, kill, inspect, direct, identity, stage, supervisorDisposed, establishSupervisorLink, daemonEnv, env,
 		setMarker(value: string | Error) { marker = value; },
 		start: () => ipc.get("daemon:start")!(), stop: () => ipc.get("daemon:stop")!(), restart: () => ipc.get("daemon:restart")!(),
 		status: () => vm.runInContext("daemonStatus", context),
@@ -380,13 +381,71 @@ describe("main.ts daemon lifecycle wiring with controlled I/O", () => {
 		expect(h.spawn).not.toHaveBeenCalled();
 	});
 
-	it("does not use a stale app marker to take over a port responder", async () => {
-		const h = setup();
-		h.setMarker(JSON.stringify({ pid: 42, port: 3001, owner: "app" }));
-		h.direct.mockResolvedValue({ state: "ready", pid: 99, port: 3001 });
-		expect(await h.start()).toMatchObject({ pid: 99, owner: "headless" });
+	it.each([
+		["missing", new Error("ENOENT")],
+		["malformed", "{"],
+		["stale", JSON.stringify({ pid: 42, port: 3001, owner: "app" })],
+	] as const)("keeps a direct attachment across refreshes with a %s marker", async (_, marker) => {
+		const h = setup(true);
+		h.setMarker(marker);
+		h.direct.mockImplementation(resolveDaemonFromPort);
+		h.identity.mockReturnValue(null);
+		h.probe.mockResolvedValue({ pid: 99 });
+		const expected = { state: "ready", pid: 99, port: 3001, owner: "headless" };
+		expect(await h.start()).toMatchObject(expected);
+		expect(await h.refresh()).toMatchObject(expected);
+		expect(await h.refresh()).toMatchObject(expected);
+		h.rejectRuntime();
 		expect(h.fetch).not.toHaveBeenCalled();
 		expect(h.establishSupervisorLink).not.toHaveBeenCalled();
+		expect(h.spawn).not.toHaveBeenCalled();
+		expect(h.kill).not.toHaveBeenCalled();
+	});
+
+	it("keeps checking a service when its valid marker disappears between polls", async () => {
+		const h = setup(true);
+		h.setMarker(JSON.stringify({ pid: 99, port: 4317, owner: "persistent" }));
+		h.direct.mockImplementation(resolveDaemonFromPort);
+		h.identity.mockReturnValue(null);
+		h.probe.mockResolvedValue({ pid: 99 });
+		expect(await h.start()).toMatchObject({ state: "ready", owner: "persistent" });
+		h.setMarker(new Error("ENOENT"));
+		expect(await h.refresh()).toMatchObject({ state: "ready", pid: 99, port: 4317, owner: "persistent" });
+		expect(h.fetch).not.toHaveBeenCalled();
+		expect(h.establishSupervisorLink).not.toHaveBeenCalled();
+	});
+
+	it("does not restore a stopped attachment from a late port response", async () => {
+		const h = setup();
+		const ready = { state: "ready", pid: 99, port: 3001 };
+		h.direct.mockResolvedValueOnce(ready);
+		await h.start();
+		const pending = deferred<typeof ready>();
+		h.direct.mockReturnValueOnce(pending.promise);
+		const refresh = h.refresh();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(h.direct).toHaveBeenCalledTimes(2);
+		h.stop();
+		pending.resolve(ready);
+		expect(await refresh).toEqual({ state: "stopped" });
+	});
+
+	it("revalidates readiness and identity on direct refresh and detects a lost listener", async () => {
+		const h = setup(true);
+		h.setMarker(new Error("ENOENT"));
+		h.direct.mockImplementation(resolveDaemonFromPort);
+		h.identity.mockReturnValue(null);
+		h.probe.mockResolvedValue({ pid: 99 });
+		expect(await h.start()).toMatchObject({ state: "ready" });
+		h.probe.mockResolvedValueOnce({ pid: 99 }).mockResolvedValueOnce({ pid: 100 });
+		expect(await h.refresh()).toMatchObject({ state: "error", code: "not_ready" });
+		h.identity.mockReturnValue("Different bundled binary");
+		expect(await h.refresh()).toMatchObject({ state: "error", code: "identity_mismatch" });
+		h.probe.mockResolvedValue(null);
+		expect(await h.refresh()).toMatchObject({ state: "stopped", code: "daemon_unreachable" });
+		expect(h.fetch).not.toHaveBeenCalled();
+		expect(h.spawn).not.toHaveBeenCalled();
+		expect(h.kill).not.toHaveBeenCalled();
 	});
 
 	it("never posts shutdown when readiness reports a successor PID", async () => {

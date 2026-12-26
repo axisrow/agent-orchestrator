@@ -1773,6 +1773,14 @@ async function waitForDaemonExit(port: number, budgetMs: number): Promise<boolea
 	}
 }
 
+function inspectDaemonPort(launch: DaemonLaunchSpec, expectedPort = resolvedDaemonPort()): Promise<DaemonStatus | null> {
+	return resolveDaemonFromPort({
+		expectedPort,
+		probe: readDaemonProbe,
+		identityError: (probe) => daemonIdentityError(launch, probe),
+	});
+}
+
 async function refreshDaemonStatus(): Promise<DaemonStatus> {
 	if (daemonProcess) {
 		return daemonStatus;
@@ -1786,7 +1794,9 @@ async function refreshDaemonStatus(): Promise<DaemonStatus> {
 		process.platform,
 	);
 	if (!launch) return daemonStatus;
+	const previous = daemonStatus;
 	const existing = await inspectExistingDaemon(launch);
+	if (previous !== daemonStatus || daemonProcess) return daemonStatus;
 	if (existing) {
 		if (!daemonAutoRestartStandDown && browserDaemonOwnershipDecision(appRunId, existing).action === "replace") {
 			return startDaemon();
@@ -1796,6 +1806,16 @@ async function refreshDaemonStatus(): Promise<DaemonStatus> {
 		daemonStatus.state === "ready" ||
 		(daemonStatus.state === "error" && (daemonStatus.pid || daemonStatus.port))
 	) {
+		// A direct attachment can outlive a missing or stale run file. Reuse
+		// startup's port checks without granting ownership or starting a child.
+		if (previous.port && (previous.owner === "headless" || previous.owner === "persistent")) {
+			const direct = await inspectDaemonPort(launch, previous.port);
+			if (previous !== daemonStatus || daemonProcess) return daemonStatus;
+			if (direct) {
+				setDaemonStatus({ ...direct, owner: direct.pid === previous.pid ? previous.owner : "headless" });
+				return daemonStatus;
+			}
+		}
 		setDaemonStatus({
 			state: "stopped",
 			message: "AO daemon is no longer reachable.",
@@ -1980,11 +2000,7 @@ async function startDaemonInner(startEpoch: number, autoRestartIntent?: DaemonAu
 	// daemon answers. The expected port (AO_PORT or the default) is exactly the
 	// port the Go child would bind and collide on — probing a hardcoded 3001 would
 	// miss an AO_PORT override.
-	const directDaemon = await resolveDaemonFromPort({
-		expectedPort: resolvedDaemonPort(),
-		probe: readDaemonProbe,
-		identityError: (probe) => daemonIdentityError(launch, probe),
-	});
+	const directDaemon = await inspectDaemonPort(launch);
 	if (startCancelled()) {
 		return daemonStatus;
 	}
