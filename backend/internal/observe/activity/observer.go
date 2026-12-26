@@ -181,8 +181,12 @@ func (o *Observer) reconcileTerminal(ctx context.Context, session domain.Session
 	if nativeDecisionCards && session.Activity.State == domain.ActivityBlocked && (state == domain.ActivityActive || state == domain.ActivityIdle) {
 		event = "permission-resolved"
 	}
+	var failure *domain.TurnFailure
 	if state == domain.ActivityWaitingInput {
 		event = "terminal-waiting-input"
+		if reader, ok := agent.(ports.TerminalRefusalDetector); ok && session.Metadata.TurnFailure == nil {
+			failure = reader.TerminalRefusal(output, now)
+		}
 	}
 	err = o.sink.ApplyActivitySignal(ctx, session.ID, ports.ActivitySignal{
 		Valid:            true,
@@ -190,6 +194,7 @@ func (o *Observer) reconcileTerminal(ctx context.Context, session domain.Session
 		Timestamp:        now,
 		ExpectedRevision: &session.Revision,
 		Event:            event,
+		TurnFailure:      failure,
 		LaunchID:         session.Metadata.RuntimeLaunchID,
 	})
 	if err != nil {

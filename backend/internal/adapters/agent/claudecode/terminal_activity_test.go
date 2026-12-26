@@ -3,6 +3,7 @@ package claudecode
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
@@ -262,5 +263,26 @@ func TestDetectTerminalActivityFailsClosedOffIdle(t *testing.T) {
 				t.Fatalf("DetectTerminalActivity = (%q, true), want not authoritative", state)
 			}
 		})
+	}
+}
+
+func TestQuotaStopScreenEvidence(t *testing.T) {
+	plugin := &Plugin{}
+	now := time.Unix(100, 0)
+	const banner = "HTTP 429 / [1308] Usage limit reached for 5 hour. Your limit will reset at 07:00"
+	output := claudeLimitStopScreen(banner, "❯\n")
+	if state, ok := plugin.DetectTerminalActivity(output); !ok || state != domain.ActivityWaitingInput {
+		t.Fatalf("state=%q, ok=%t", state, ok)
+	}
+	if fact := plugin.TerminalRefusal(output, now); fact == nil || fact.ProviderCode != 1308 || fact.ResetAt != nil {
+		t.Fatalf("fact=%+v", fact)
+	}
+	for _, other := range []string{
+		"Documented " + banner, banner + "\n❯ retry\n⏺ Done", claudeRateLimitBanner, claudeModelPlanBanner,
+		"[1308][Usage limit reached]\nAPI Error: Request rejected (429)",
+	} {
+		if fact := plugin.TerminalRefusal(claudeLimitStopScreen(other, "❯\n"), now); fact != nil {
+			t.Fatalf("unexpected quota evidence: %+v", fact)
+		}
 	}
 }

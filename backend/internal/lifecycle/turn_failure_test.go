@@ -447,3 +447,39 @@ func TestTurnFailureOlderDeliveryCannotRewrite(t *testing.T) {
 		t.Fatalf("fact = %+v, want the newer failure kept", got)
 	}
 }
+
+func TestQuotaStopScreenPersistsUntilNewTurn(t *testing.T) {
+	base := time.Now().UTC().Truncate(time.Second)
+	m, st, _ := newManager()
+	rec := turnFailureSession(st, "mer-1", base)
+	rec.Harness = domain.HarnessClaudeCode
+	st.sessions[rec.ID] = rec
+	apply := func(event string, state domain.ActivityState, offset time.Duration, f *domain.TurnFailure) {
+		t.Helper()
+		if err := m.ApplyActivitySignal(ctx, rec.ID, ports.ActivitySignal{
+			Valid: true, State: state, Timestamp: base.Add(offset), Event: event, LaunchID: "launch-1", TurnFailure: f,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	screen := &domain.TurnFailure{Source: domain.TurnFailureSourceScreen, Code: 429, ProviderCode: 1308, Reason: domain.TurnRefusalUsageLimit}
+	apply("terminal-waiting-input", domain.ActivityWaitingInput, time.Second, screen)
+	stored, _, _ := st.GetSession(ctx, rec.ID)
+	if !strings.Contains(stored.Metadata.ClaudeActivityFacts, `"source":"screen"`) {
+		t.Fatalf("missing durable screen evidence: %s", stored.Metadata.ClaudeActivityFacts)
+	}
+	reset := base.Add(time.Hour)
+	hook := *screen
+	hook.Source = domain.TurnFailureSourceHook
+	hook.ResetAt = &reset
+	apply("stop-failure", domain.ActivityWaitingInput, 2*time.Second, &hook)
+	apply("terminal-waiting-input", domain.ActivityWaitingInput, 2*time.Hour, screen)
+	got := recordedFailure(t, m, st, rec.ID)
+	if got == nil || got.Source != domain.TurnFailureSourceHook || got.ResetAt == nil || !got.ResetAt.Equal(reset) {
+		t.Fatalf("lost hook after reset: %+v", got)
+	}
+	apply("user-prompt-submit", domain.ActivityActive, 3*time.Hour, nil)
+	if got := recordedFailure(t, m, st, rec.ID); got != nil {
+		t.Fatalf("new turn retained quota stop: %+v", got)
+	}
+}

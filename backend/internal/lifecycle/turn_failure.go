@@ -45,7 +45,14 @@ func (m *Manager) foldTurnFailure(ctx context.Context, checkpoint *domain.Sessio
 		}
 		return false
 	}
-	if s.Event != "stop-failure" || s.TurnFailure == nil ||
+	// A screen is a fallback. It must not replace an authoritative hook
+	// or re-date an already observed refusal while the same turn is parked.
+	screen := s.Event == "terminal-waiting-input" && s.State == domain.ActivityWaitingInput &&
+		s.TurnFailure != nil && s.TurnFailure.Source == domain.TurnFailureSourceScreen
+	if screen && existing != nil {
+		return false
+	}
+	if (!screen && s.Event != "stop-failure") || s.TurnFailure == nil ||
 		(s.State != domain.ActivityIdle && s.State != domain.ActivityWaitingInput) {
 		return false
 	}

@@ -3,6 +3,7 @@ package claudecode
 import (
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/terminalui"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
@@ -33,7 +34,7 @@ func (p *Plugin) DetectTerminalActivity(output string) (domain.ActivityState, bo
 	// the current frame above the composer, so a banner an older turn left
 	// behind stays transcript; checked before the composer proof, which the
 	// empty composer under the banner would otherwise pass.
-	if claudeApiErrorFrameVisible(output) {
+	if claudeAPIErrorFrame(output) != "" {
 		return domain.ActivityWaitingInput, true
 	}
 	if p.InspectTerminalSurface(output).Work == ports.TerminalSurfaceWorkIdle {
@@ -46,7 +47,10 @@ func (p *Plugin) DetectTerminalActivity(output string) (domain.ActivityState, bo
 // banner row. Word-bounded: a longer number in the same row cannot match.
 var claudeRefusedTurnCodeRe = regexp.MustCompile(`\b429\b`)
 
-// claudeApiErrorFrameVisible reports Claude's API-error banner as the CURRENT
+// Some providers show the HTTP status directly instead of Claude's API Error prefix.
+var claudeUsageStopRe = regexp.MustCompile(`(?i)^(?:⏺\s*)?http\s+429\s*/\s*\[1308\]\s*usage limit reached\b`)
+
+// claudeAPIErrorFrame returns Claude's API-error banner as the CURRENT
 // turn's last row: the window directly above the current composer's upper
 // border, the same region claudeActiveFrameVisible reads for a spinner. A
 // banner an older turn left behind is transcript: a newer response, a running
@@ -59,7 +63,7 @@ var claudeRefusedTurnCodeRe = regexp.MustCompile(`\b429\b`)
 // prompt until the user resends, and the quota window rolling over lifts none
 // of them. Matched on the status, not the wording: read by the composer proof
 // alone, the stop was a finished turn, and a ready PR then hid it.
-func claudeApiErrorFrameVisible(output string) bool {
+func claudeAPIErrorFrame(output string) string {
 	lines := terminalui.PlainTerminalLines(output)
 	prompt := -1
 	for i := len(lines) - 1; i >= 0; i-- {
@@ -69,14 +73,14 @@ func claudeApiErrorFrameVisible(output string) bool {
 		}
 	}
 	if prompt < 0 {
-		return false
+		return ""
 	}
 	status := previousClaudeSurfaceLine(lines, prompt)
 	if status >= 0 && claudeHorizontalRule(lines[status]) {
 		status = previousClaudeSurfaceLine(lines, status)
 	}
 	if status < 0 {
-		return false
+		return ""
 	}
 	// Three rows: the turn's work-status line and the banner beside or under
 	// it, or its continuation row when a narrow pane wraps it. ponytail: a
@@ -90,11 +94,48 @@ func claudeApiErrorFrameVisible(output string) bool {
 			// above it belongs to an earlier turn, banner included.
 			break
 		}
-		window += " " + strings.ToLower(row)
+		window = row + " " + window
+		if claudeUsageStopRe.MatchString(window) {
+			return window
+		}
 		status = previousClaudeSurfaceLine(lines, status)
 	}
-	if !strings.Contains(window, "api error") {
-		return false
+	lower := strings.ToLower(window)
+	if strings.Contains(lower, "api error") && (strings.Contains(lower, "resend your message") || claudeRefusedTurnCodeRe.MatchString(window)) {
+		return window
 	}
-	return strings.Contains(window, "resend your message") || claudeRefusedTurnCodeRe.MatchString(window)
+	return ""
+}
+
+func (*Plugin) TerminalActivityOptions() ports.TerminalActivityOptions {
+	return ports.TerminalActivityOptions{PreferStyledOutput: true}
+}
+
+// TerminalRefusal keeps only a provider-coded quota stop. A delayed screen
+// observation cannot date a clock-only reset: it might already be yesterday's.
+func (*Plugin) TerminalRefusal(output string, observedAt time.Time) *domain.TurnFailure {
+	frame := strings.ToLower(claudeAPIErrorFrame(output))
+	if claudeUsageStopRe.MatchString(frame) {
+		return &domain.TurnFailure{
+			At: observedAt, Source: domain.TurnFailureSourceScreen, Code: 429,
+			Reason: domain.TurnRefusalUsageLimit, ProviderCode: 1308,
+		}
+	}
+	// Do not borrow a provider code from a preceding transcript row.
+	idx := strings.LastIndex(frame, "api error")
+	if idx < 0 {
+		return nil
+	}
+	frame = frame[idx:]
+	if domain.ParseTurnErrorStatus(frame) != 429 {
+		return nil
+	}
+	refusal := domain.ParseTurnRefusal(frame, "", observedAt)
+	if refusal.Reason != domain.TurnRefusalUsageLimit {
+		return nil
+	}
+	return &domain.TurnFailure{
+		At: observedAt, Source: domain.TurnFailureSourceScreen, Code: 429,
+		Reason: refusal.Reason, ProviderCode: refusal.ProviderCode,
+	}
 }

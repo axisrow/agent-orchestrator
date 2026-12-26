@@ -12,6 +12,8 @@ const (
 	// TurnFailureSourceHook is a StopFailure hook delivery: the provider told
 	// AO the turn failed, naming a class it may not classify further.
 	TurnFailureSourceHook = "hook"
+	// TurnFailureSourceScreen is a refusal on the current rendered terminal frame.
+	TurnFailureSourceScreen = "screen"
 	// TurnFailureSourceTranscript is the turn journal (native transcript)
 	// proving the turn's boundary record carries an error.
 	TurnFailureSourceTranscript = "transcript"
@@ -52,7 +54,7 @@ const (
 // reach this record.
 type TurnFailure struct {
 	At time.Time `json:"at"`
-	// Source is the evidence origin: hook or transcript.
+	// Source is the evidence origin: hook, transcript or screen.
 	Source string `json:"source"`
 	// Class is the sanitized provider error-class token (e.g. api_error) when
 	// the delivery named one, empty when the event arrived cause-less.
