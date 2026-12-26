@@ -92,3 +92,31 @@ test("untrusted structured fields cannot echo a request ID", () => {
   assert.equal(row.reason, "unknown");
   assert.equal(row.providerCode, undefined);
 });
+
+test("wrapping between provider brackets preserves the refusal", () => {
+  const [row] = list({ screen: viewport(banner.replace("][Rate", "]\n  [Rate")) });
+  assert.deepEqual([row.reason, row.httpStatus, row.providerCode], ["rate_limit", 429, 1302]);
+});
+
+test("a current non-quota failure supersedes a stale terminal refusal", () => {
+  const serverError = {
+    ...failure,
+    message: { content: [{ type: "text", text: "API Error: 500 PRIVATE_ID" }] },
+  };
+  const rows = list(
+    { screen: viewport(banner), turnFailure: { code: 503 } },
+    { screen: viewport(banner), transcript: [failure, serverError] },
+  );
+  assert.deepEqual(rows.map((r) => r.reason), ["no_visible_quota_error", "no_visible_quota_error"]);
+});
+
+test("structured 429 accepts only known reasons and limit classes without a provider code", () => {
+  const rows = list(...[
+    { reason: "rate_limit", class: "rate_limit" },
+    { reason: "model_unavailable" },
+    { reason: "unknown", class: "usage_limit" },
+    { class: "PRIVATE_ID" },
+  ].map((fields) => ({ turnFailure: { code: 429, ...fields } })));
+  assert.deepEqual(rows.map((r) => r.reason), ["rate_limit", "model_unavailable", "usage_limit", "unknown"]);
+  for (const row of rows) assert.equal(row.providerCode, undefined);
+});

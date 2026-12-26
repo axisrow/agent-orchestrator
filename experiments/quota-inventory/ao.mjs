@@ -9,19 +9,23 @@ const reasons = new Map([
   [1311, "model_unavailable"],
 ]);
 
-function refusal(code, providerCode, source) {
+function refusal({ code, providerCode, reason, class: errorClass }, source) {
   if (code !== 429) return;
-  if (!Number.isInteger(providerCode) || providerCode < 1000 || providerCode > 9999) {
-    return { source, httpStatus: code, reason: "unknown" };
+  // Mirror domain.TurnRefusalReason without forwarding arbitrary fixture text.
+  if (![...reasons.values()].includes(reason)) {
+    reason = ["rate_limit", "usage_limit"].includes(errorClass) ? errorClass : "unknown";
   }
-  return { source, httpStatus: code, providerCode, reason: reasons.get(providerCode) ?? "unknown" };
+  if (!Number.isInteger(providerCode) || providerCode < 1000 || providerCode > 9999) {
+    return { source, httpStatus: code, reason };
+  }
+  return { source, httpStatus: code, providerCode, reason: reasons.get(providerCode) ?? reason };
 }
 
 function parseBanner(text, source) {
-  const match = /^API Error: Request rejected \(429\)\s*·\s*\[(\d{4})\]\[[^\]]+\]/i.exec(
+  const match = /^API Error: Request rejected \(429\)\s*·\s*\[(\d{4})\]\s*\[[^\]]+\]/i.exec(
     text.replace(/\s+/g, " ").trim(),
   );
-  if (match) return refusal(429, Number(match[1]), source);
+  if (match) return refusal({ code: 429, providerCode: Number(match[1]) }, source);
 }
 
 // Follow stateaudit's composer boundary. Only consider the last answer,
@@ -63,13 +67,17 @@ function inventory({ id, harness, screen, turnFailure, transcript = [] }) {
   const row = { sessionId: id, terminal };
   const boundary = latestBoundary(transcript);
   // turnFailure is the daemon's current, already cleared-on-success record.
-  const stored = turnFailure && refusal(turnFailure.code, turnFailure.providerCode, "turnFailure");
+  const stored = turnFailure && refusal(turnFailure, "turnFailure");
   if (stored && !(boundary?.success && boundary.at > Date.parse(turnFailure.at))) {
     return { ...row, ...stored };
   }
   if (boundary?.success || running) return { ...row, reason: "no_visible_quota_error" };
-  const current = boundary?.failure ?? failure;
-  if (current) return { ...row, ...current };
+  // A current HTTP error or assistant API error ends the previous turn,
+  // even when the new error has no quota classification.
+  const code = turnFailure?.code;
+  const hasStatus = Number.isInteger(code) && code >= 400 && code < 600;
+  const current = boundary ? boundary.failure : failure;
+  if (!hasStatus && current) return { ...row, ...current };
   return { ...row, reason: terminal === "readable" ? "no_visible_quota_error" : "unverified" };
 }
 
