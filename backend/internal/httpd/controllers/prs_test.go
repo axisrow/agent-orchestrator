@@ -391,4 +391,7 @@ func TestPRMarkReady(t *testing.T) {
 	if status != 409 {
 		t.Fatalf("status=%d", status)
 	}
+	svc.readyErr = prsvc.ErrPRNotFound
+	body, status, _ := doRequest(t, srv, "POST", "/api/v1/prs/42/ready", validMergeBody)
+	assertErrorCode(t, body, status, http.StatusNotFound, "PR_NOT_FOUND")
 }

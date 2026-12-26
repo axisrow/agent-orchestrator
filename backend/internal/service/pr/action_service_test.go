@@ -939,13 +939,14 @@ func TestActionServiceResolveComments_NothingToResolve(t *testing.T) {
 }
 
 type fakeReadyMarker struct {
+	err  error
 	ref  ports.SCMPRRef
 	head string
 }
 
 func (f *fakeReadyMarker) MarkPullRequestReadyForReview(_ context.Context, ref ports.SCMPRRef, head string) error {
 	f.ref, f.head = ref, head
-	return nil
+	return f.err
 }
 
 func TestMarkReadyTrackedDraft(t *testing.T) {
@@ -974,5 +975,11 @@ func TestMarkReadyTrackedDraft(t *testing.T) {
 	}
 	if marker.ref.URL != pr.URL || marker.ref.Number != 42 || marker.head != pr.HeadSHA || refreshed != pr.SessionID {
 		t.Fatalf("marker=%+v refresh=%s", marker, refreshed)
+	}
+
+	refreshed = ""
+	marker.err = errors.Join(errors.New("missing pull request"), ports.ErrSCMNotFound)
+	if err := svc.MarkReady(ctx, req); !errors.Is(err, ErrPRNotFound) || refreshed != pr.SessionID {
+		t.Fatalf("missing draft: err=%v refresh=%s", err, refreshed)
 	}
 }

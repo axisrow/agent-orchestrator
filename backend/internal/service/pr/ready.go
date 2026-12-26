@@ -43,6 +43,8 @@ func (s *ActionService) MarkReady(ctx context.Context, request ReadyRequest) err
 	switch {
 	case err == nil:
 		return nil
+	case errors.Is(err, ports.ErrSCMNotFound):
+		return ErrPRNotFound
 	case errors.Is(err, ports.ErrSCMHeadChanged):
 		return ErrPRHeadChanged
 	case errors.Is(err, ports.ErrSCMRejected):

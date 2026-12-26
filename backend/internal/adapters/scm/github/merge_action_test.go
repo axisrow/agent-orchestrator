@@ -226,6 +226,9 @@ func TestMarkPullRequestReadyForReview(t *testing.T) {
 					}
 					field = "markPullRequestReadyForReview"
 					node["isDraft"] = !tc.confirmed
+					// A push can advance the head after the preflight read. The
+					// mutation still reports whether the draft flag was cleared.
+					node["headRefOid"] = strings.Repeat("c", 40)
 				} else if body.Variables["owner"] != "octocat" || body.Variables["name"] != "hello" || body.Variables["number"] != float64(42) {
 					t.Errorf("wrong query %v", body.Variables)
 				}
