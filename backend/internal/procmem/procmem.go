@@ -24,9 +24,12 @@ type Runner func(ctx context.Context, name string, args ...string) ([]byte, erro
 
 // Process is one row of the process table.
 type Process struct {
-	PID      int
-	PPID     int
-	RSSBytes uint64
+	// CreationFiletime is the exact Windows process creation time in 100 ns
+	// ticks. Zero means unavailable. Never expose it in memory responses.
+	CreationFiletime uint64 `json:"-"`
+	PID              int
+	PPID             int
+	RSSBytes         uint64
 	// CPUSeconds is the process's total user+system CPU time so far. Two
 	// snapshots apart give a rate; one alone says nothing about now.
 	CPUSeconds float64
@@ -46,6 +49,20 @@ type Table struct {
 	children map[int][]int
 }
 
+// NewTable indexes process rows for the same tree walks on every platform.
+func NewTable(rows ...Process) *Table {
+	t := &Table{byPID: map[int]Process{}, children: map[int][]int{}}
+	for _, row := range rows {
+		t.add(row)
+	}
+	return t
+}
+
+func (t *Table) add(p Process) {
+	t.byPID[p.PID] = p
+	t.children[p.PPID] = append(t.children[p.PPID], p.PID)
+}
+
 // maxCommandLen caps a stored command line. Long node and electron argv
 // lists run to kilobytes; nobody reads past the first couple of hundred.
 const maxCommandLen = 200
@@ -54,7 +71,7 @@ const maxCommandLen = 200
 // The time column is optional so a table without it still parses, and a
 // bare comm= column is just a one-word command line.
 func Parse(out string) (*Table, error) {
-	t := &Table{byPID: map[int]Process{}, children: map[int][]int{}}
+	t := NewTable()
 	sc := bufio.NewScanner(strings.NewReader(out))
 	// A long args= column (electron/node argv) can exceed the scanner's
 	// default 64 KiB token limit; grow it rather than silently truncate.
@@ -89,8 +106,7 @@ func Parse(out string) (*Table, error) {
 		if len(p.Command) > maxCommandLen {
 			p.Command = p.Command[:maxCommandLen]
 		}
-		t.byPID[pid] = p
-		t.children[ppid] = append(t.children[ppid], pid)
+		t.add(p)
 	}
 	if err := sc.Err(); err != nil {
 		return nil, fmt.Errorf("procmem: scan ps output: %w", err)

@@ -59,7 +59,7 @@ func Snapshot(ctx context.Context, run Runner) (*Table, error) {
 	}
 	defer func() { _ = windows.CloseHandle(snap) }()
 
-	t := &Table{byPID: map[int]Process{}, children: map[int][]int{}}
+	t := NewTable()
 	var entry windows.ProcessEntry32
 	entry.Size = uint32(unsafe.Sizeof(entry))
 	for err := windows.Process32First(snap, &entry); err == nil; err = windows.Process32Next(snap, &entry) {
@@ -80,12 +80,12 @@ func Snapshot(ctx context.Context, run Runner) (*Table, error) {
 			}
 			var creation, exit, kernel, user windows.Filetime
 			if windows.GetProcessTimes(h, &creation, &exit, &kernel, &user) == nil {
+				p.CreationFiletime = filetimeTicks(creation)
 				p.CPUSeconds = filetimeSeconds(kernel) + filetimeSeconds(user)
 			}
 			_ = windows.CloseHandle(h)
 		}
-		t.byPID[pid] = p
-		t.children[ppid] = append(t.children[ppid], pid)
+		t.add(p)
 	}
 	return t, nil
 }

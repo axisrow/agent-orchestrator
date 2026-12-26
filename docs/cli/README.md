@@ -29,11 +29,12 @@ read-only, instance-wide report of former worker or reviewer IDs, root PIDs and
 tree RSS. With `--json`, each entry in `data` has `id`, `rootPid` and `rssBytes`.
 The session filters `--project` and `--all` apply only to the live view.
 
-A PTY must match the instance registry and a direct supervisor with the same
-launch ID. Live sessions and reviewer handles take precedence. Unsupervised
-launches, missing or truncated evidence and processes without a PTY root are
-skipped. Windows process snapshots lack the necessary arguments, so an empty
-report there cannot rule out orphan trees.
+A PTY must match the instance registry. Live sessions and reviewer handles
+take precedence. On Unix, the direct supervisor must match the launch ID.
+On Windows, the host PID and exact process creation time must match the values
+recorded at launch. Older Windows hosts lack that timestamp and are skipped.
+A missing creation time or a child older than its parent also disqualifies a
+Windows tree. An empty report means no tree could be verified as orphaned.
 
 ### Daemon control
 

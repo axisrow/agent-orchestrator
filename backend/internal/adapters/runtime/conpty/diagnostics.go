@@ -34,32 +34,64 @@ func verifiedTrees(entries []ptyregistry.Entry, table *procmem.Table) []domain.O
 			continue
 		}
 		root := tree.Processes[0]
-		exe, tail, ok := strings.Cut(root.Command, " pty-host ")
-		if !ok || exe == "" {
-			continue
-		}
-		_, args := splitHostOptionArgs(strings.Fields(tail))
-		if len(args) < 3 || args[0] != e.SessionID {
-			continue
-		}
-		// The direct supervisor carries the generation even when a long cwd
-		// truncates the PTY's own argv. Never search arbitrary descendant args.
-		prefix := exe + " agent-process supervise --session " + e.SessionID + " "
-		for _, p := range tree.Processes[1:] {
-			if p.PPID != root.PID || !strings.HasPrefix(p.Command, prefix) {
+		if e.CreationFiletime != 0 || root.CreationFiletime != 0 {
+			if !matchesWindowsTree(e, tree.Processes) {
 				continue
 			}
-			flags := strings.Fields(strings.TrimPrefix(p.Command, prefix))
-			if len(flags) >= 2 && flags[0] == "--activity-review" {
-				flags = flags[2:]
-			}
-			if len(flags) < 4 || flags[0] != "--launch" || flags[1] != e.LaunchID || flags[2] != "--" {
-				continue
-			}
-			seen[root.PID] = true
-			trees = append(trees, domain.OrphanMemory{ID: e.SessionID, RootPID: root.PID, RSSBytes: tree.RSSBytes})
-			break
+		} else if !matchesSupervisor(e, tree.Processes) {
+			continue
 		}
+		seen[root.PID] = true
+		trees = append(trees, domain.OrphanMemory{ID: e.SessionID, RootPID: root.PID, RSSBytes: tree.RSSBytes})
 	}
 	return trees
+}
+
+// Windows Toolhelp only gives the executable name. Instead match the exact
+// creation tick captured while AO held the launched host's process handle.
+// A Windows parent PID can outlive its owner and point at a reused PID.
+// Tree returns parents before children, so reject any uncertain edge.
+func matchesWindowsTree(e ptyregistry.Entry, rows []procmem.Process) bool {
+	root := rows[0]
+	if e.CreationFiletime == 0 || root.CreationFiletime != e.CreationFiletime {
+		return false
+	}
+	starts := map[int]uint64{root.PID: root.CreationFiletime}
+	for _, child := range rows[1:] {
+		parent := starts[child.PPID]
+		if parent == 0 || child.CreationFiletime < parent {
+			return false
+		}
+		starts[child.PID] = child.CreationFiletime
+	}
+	return true
+}
+
+func matchesSupervisor(e ptyregistry.Entry, rows []procmem.Process) bool {
+	root := rows[0]
+	exe, tail, ok := strings.Cut(root.Command, " pty-host ")
+	if !ok || exe == "" {
+		return false
+	}
+	_, args := splitHostOptionArgs(strings.Fields(tail))
+	if len(args) < 3 || args[0] != e.SessionID {
+		return false
+	}
+	// The direct supervisor carries the generation even when a long cwd
+	// truncates the PTY's own argv. Never search arbitrary descendant args.
+	prefix := exe + " agent-process supervise --session " + e.SessionID + " "
+	for _, p := range rows[1:] {
+		if p.PPID != root.PID || !strings.HasPrefix(p.Command, prefix) {
+			continue
+		}
+		flags := strings.Fields(strings.TrimPrefix(p.Command, prefix))
+		if len(flags) >= 2 && flags[0] == "--activity-review" {
+			flags = flags[2:]
+		}
+		if len(flags) < 4 || flags[0] != "--launch" || flags[1] != e.LaunchID || flags[2] != "--" {
+			continue
+		}
+		return true
+	}
+	return false
 }

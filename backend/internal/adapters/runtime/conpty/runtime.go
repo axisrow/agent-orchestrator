@@ -180,8 +180,12 @@ func (r *Runtime) Create(ctx context.Context, cfg ports.RuntimeConfig) (ports.Ru
 		return ports.RuntimeHandle{}, conptyCreateFailure(fmt.Errorf("conpty: reserve pty-host ownership for %q: %w", id, err))
 	}
 
-	addr, pid, err := r.spawner(ctx, id, cfg.WorkspacePath, cfg.Argv, cfg.Env,
-		HostOptions{StartOnAttach: cfg.StartOnAttach, LazySurface: cfg.LazyStyledOutput})
+	opts := HostOptions{StartOnAttach: cfg.StartOnAttach, LazySurface: cfg.LazyStyledOutput}
+	var creationFiletime uint64
+	if reservation.launchID != "" {
+		opts.creationFiletime = &creationFiletime
+	}
+	addr, pid, err := r.spawner(ctx, id, cfg.WorkspacePath, cfg.Argv, cfg.Env, opts)
 	if err != nil {
 		cause := fmt.Errorf("conpty: spawn pty-host for %q: %w", id, err)
 		handle := ports.RuntimeHandle{ID: id}
@@ -244,11 +248,12 @@ func (r *Runtime) Create(ctx context.Context, cfg ports.RuntimeConfig) (ports.Ru
 	r.mu.Unlock()
 
 	if err := r.registerHost(ctx, ptyregistry.Entry{
-		SessionID:    id,
-		PtyHostPID:   pid,
-		PipePath:     addr, // ponytail: reuse PipePath field for loopback addr
-		LaunchID:     sess.launchID,
-		RegisteredAt: time.Now().UTC().Format(time.RFC3339),
+		SessionID:        id,
+		PtyHostPID:       pid,
+		CreationFiletime: creationFiletime,
+		PipePath:         addr, // ponytail: reuse PipePath field for loopback addr
+		LaunchID:         sess.launchID,
+		RegisteredAt:     time.Now().UTC().Format(time.RFC3339),
 	}); err != nil {
 		handle := ports.RuntimeHandle{ID: id}
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)

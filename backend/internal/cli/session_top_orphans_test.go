@@ -32,9 +32,6 @@ func (topOwners) ListLiveReviewerHandles(context.Context) ([]domain.ReviewerHand
 }
 
 func TestSessionTopOrphans(t *testing.T) {
-	cfg := setConfigEnv(t)
-	ptyregistry.SetRunFilePath(cfg.runFile)
-	t.Cleanup(func() { ptyregistry.SetRunFilePath("") })
 	entries := []ptyregistry.Entry{
 		{SessionID: "gone", PtyHostPID: 10, LaunchID: "g1", PipePath: "local"},
 		{SessionID: "active", PtyHostPID: 20, LaunchID: "g2", PipePath: "local"},
@@ -42,17 +39,7 @@ func TestSessionTopOrphans(t *testing.T) {
 		{SessionID: "stale", PtyHostPID: 40, LaunchID: "old", PipePath: "local"},
 		{SessionID: "unknown", PtyHostPID: 60, LaunchID: "g6", PipePath: "local"},
 	}
-	data, err := json.Marshal(append(entries, entries[0]))
-	if err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(filepath.Dir(cfg.runFile), "windows-pty-hosts.json")
-	if err := os.WriteFile(path, data, 0600); err != nil {
-		t.Fatal(err)
-	}
-	reader := usage.NewMemoryReader(usage.MemoryReaderDeps{Store: topOwners{}, Reviewers: topOwners{}, VerifiedTrees: conpty.VerifiedTrees,
-		Snapshot: func(context.Context) (*procmem.Table, error) {
-			return procmem.Parse(`
+	table, err := procmem.Parse(`
 10 1 1 /AO App/ao pty-host --surface=lazy gone /dir /AO App/ao
 11 10 2 /AO App/ao agent-process supervise --session gone --launch g1 -- agent
 12 11 4 agent
@@ -68,6 +55,59 @@ func TestSessionTopOrphans(t *testing.T) {
 61 60 2 agent
 70 1 2 unrelated
 `)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkOrphanReport(t, entries, table)
+}
+
+func TestSessionTopOrphansWindows(t *testing.T) {
+	// Toolhelp supplies an image name only. Even adjacent FILETIME ticks
+	// (which round to the same float64) must distinguish reused PIDs.
+	const start = 134114400000000000
+	entries := []ptyregistry.Entry{
+		{SessionID: "gone", PtyHostPID: 10, LaunchID: "g1", PipePath: "local", CreationFiletime: start},
+		{SessionID: "active", PtyHostPID: 20, LaunchID: "g2", PipePath: "local", CreationFiletime: start},
+		{SessionID: "review-x", PtyHostPID: 30, LaunchID: "g3", PipePath: "local", CreationFiletime: start},
+		{SessionID: "reused", PtyHostPID: 40, LaunchID: "g4", PipePath: "local", CreationFiletime: start},
+		{SessionID: "legacy", PtyHostPID: 60, LaunchID: "g6", PipePath: "local"},
+		{SessionID: "inaccessible", PtyHostPID: 80, LaunchID: "g8", PipePath: "local", CreationFiletime: start},
+		{SessionID: "bad-parent", PtyHostPID: 90, LaunchID: "g9", PipePath: "local", CreationFiletime: start},
+	}
+	rows := []procmem.Process{}
+	for _, pid := range []int{10, 20, 30, 40, 50, 60, 80, 90} {
+		created := uint64(start)
+		if pid == 40 {
+			created++
+		}
+		if pid == 80 {
+			created = 0
+		}
+		rows = append(rows, procmem.Process{PID: pid, PPID: 1, Command: "ao.exe", CreationFiletime: created, RSSBytes: 1024},
+			procmem.Process{PID: pid + 1, PPID: pid, Command: "ao.exe", CreationFiletime: start + 2, RSSBytes: 2048})
+	}
+	rows = append(rows, procmem.Process{PID: 12, PPID: 11, Command: "agent.exe", CreationFiletime: start + 3, RSSBytes: 4096},
+		procmem.Process{PID: 70, PPID: 1, Command: "unrelated.exe", CreationFiletime: start, RSSBytes: 8192},
+		procmem.Process{PID: 92, PPID: 91, Command: "earlier.exe", CreationFiletime: start + 1, RSSBytes: 8192})
+	checkOrphanReport(t, entries, procmem.NewTable(rows...))
+}
+
+func checkOrphanReport(t *testing.T, entries []ptyregistry.Entry, table *procmem.Table) {
+	t.Helper()
+	cfg := setConfigEnv(t)
+	ptyregistry.SetRunFilePath(cfg.runFile)
+	t.Cleanup(func() { ptyregistry.SetRunFilePath("") })
+	data, err := json.Marshal(append(entries, entries[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(filepath.Dir(cfg.runFile), "windows-pty-hosts.json")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	reader := usage.NewMemoryReader(usage.MemoryReaderDeps{Store: topOwners{}, Reviewers: topOwners{}, VerifiedTrees: conpty.VerifiedTrees,
+		Snapshot: func(context.Context) (*procmem.Table, error) {
+			return table, nil
 		}})
 	router := chi.NewRouter()
 	api := chi.NewRouter()
