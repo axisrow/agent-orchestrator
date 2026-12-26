@@ -85,17 +85,18 @@ type TurnRefusal struct {
 // code and its message. The trailing request-id bracket is never captured.
 var turnRefusalRe = regexp.MustCompile(`\[(\d{4})\]\[([^\[\]]*)\]`)
 
-var directUsageLimitRe = regexp.MustCompile(`(?i)^(?:⏺\s*)?http\s+429\s*/\s*\[1308\]\s*(usage limit reached\b[^\[\]]*)`)
+var directUsageLimitRe = regexp.MustCompile(`(?i)^(?:⏺\s*)?(?:api error:\s*)?http\s+429\s*/\s*\[1308\]\s*(usage limit reached\b[^\[\]]*)`)
 
-// IsDirectUsageLimit identifies the provider's HTTP usage banner without
+// IsDirectUsageLimit identifies the provider's HTTP usage banner with or without
 // Claude's API Error prefix. The terminal observer cannot date its reset.
 func IsDirectUsageLimit(details string) bool {
 	return directUsageLimitRe.MatchString(details)
 }
 
 // turnResetRe reads a reset time the provider stated: "reset at 7am" or
-// "reset at 3pm (America/Los_Angeles)".
-var turnResetRe = regexp.MustCompile(`(?i)\bresets? at\s+(\d{1,2}:\d{2}\s*(?:am|pm)?|\d{1,2}\s*(?:am|pm))(?:\s*\(\s*([A-Za-z0-9_+\-/ ]{1,40}?)\s*\))?`)
+// "reset at 3pm (America/Los_Angeles)". Require the full suffix so an
+// unsupported explicit zone cannot silently fall back to local time.
+var turnResetRe = regexp.MustCompile(`(?i)\bresets? at\s+(\d{1,2}:\d{2}\s*(?:am|pm)?|\d{1,2}\s*(?:am|pm))(?:\s*\(\s*([A-Za-z0-9_+\-/ ]{1,40}?)\s*\))?\s*[.!]?\s*$`)
 
 // turnResetMaxAhead bounds a stated reset time: a clock time names its next
 // occurrence, and no limit window lasts a week.
