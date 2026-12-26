@@ -71,6 +71,7 @@ var forkLocalMigrations = []string{
 	"pr_ci_state_none",
 	"conversation_turns_session_completed_index",
 	"review_run_publish_attempts",
+	"standalone_reviews",
 	"session_provision_attempts",
 	"pr_summary_cdc",
 	"qa_run",
