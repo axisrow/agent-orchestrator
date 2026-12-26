@@ -954,3 +954,38 @@ func TestCoordinatorUnknownOutcomeSurvivesRestartWithoutReplay(t *testing.T) {
 		t.Fatalf("submissions=%d record=%+v", len(delivery.submissions), rec)
 	}
 }
+
+func TestCoordinatorUnknownOutcomeDoesNotBlockNextReport(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	store := newCoordinatorStore(now)
+	store.sessions = []domain.SessionRecord{{ID: "orch", ProjectID: "p", Kind: domain.KindOrchestrator, Mode: domain.SessionModeTUI, Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: now}}}
+	store.add(reportAt("a", "worker", now, now, "first"))
+	delivery := &coordinatorDelivery{submitErr: ports.ErrReportOutcomeUnknown}
+	c := NewCoordinator(CoordinatorDeps{Store: store, Delivery: delivery, Now: func() time.Time { return now }})
+	ctx := context.Background()
+	if _, err := c.RunDue(ctx); !errors.Is(err, ports.ErrReportOutcomeUnknown) {
+		t.Fatalf("first submit: %v", err)
+	}
+
+	// The mailbox is empty while the orchestrator works, so the drain
+	// cannot observe the turn boundary before the next report arrives.
+	store.sessions[0].Activity.State = domain.ActivityActive
+	if delay, err := c.RunDue(ctx); err != nil || delay >= 0 {
+		t.Fatalf("empty mailbox: delay=%v err=%v", delay, err)
+	}
+	now = now.Add(time.Minute)
+	store.sessions[0].Activity = domain.Activity{State: domain.ActivityIdle, LastActivityAt: now}
+	store.add(reportAt("b", "worker", now, now, "second"))
+	delivery.submitErr = nil
+	if _, err := c.RunDue(ctx); err != nil {
+		t.Fatal(err)
+	}
+	a, b := store.reports[0], store.reports[1]
+	if a.DeliveryState != domain.ReportStale || a.DeliveryAttempts != 1 ||
+		b.DeliveryState != domain.ReportAcknowledged || b.DeliveryAttempts != 1 {
+		t.Fatalf("A=%s (%d attempts), B=%s (%d attempts)", a.DeliveryState, a.DeliveryAttempts, b.DeliveryState, b.DeliveryAttempts)
+	}
+	if len(delivery.submissions) != 2 || delivery.submissions[1].target != "orch" || delivery.submissions[1].key != "report-batch:b" {
+		t.Fatalf("unexpected submissions: %+v", delivery.submissions)
+	}
+}

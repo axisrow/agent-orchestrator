@@ -323,8 +323,14 @@ func (c *Coordinator) deliverProject(ctx context.Context, projectID domain.Proje
 			// cancellation interrupted the wait for acceptance (#541).
 			settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
-			if _, failErr := c.store.FailReportBatchTerminally(settleCtx, batch.ProjectID, batch.Token, domain.DeliveryEventInjectFailed, err.Error()); failErr != nil {
+			retired, failErr := c.store.FailReportBatchTerminally(settleCtx, batch.ProjectID, batch.Token, domain.DeliveryEventInjectFailed, err.Error())
+			if failErr != nil {
 				return true, errors.Join(err, failErr)
+			}
+			// A retired batch cannot replay. The empty mailbox may hide
+			// the next turn boundary, so let a fresh report use this idle.
+			if retired > 0 {
+				delete(c.injectedIdle, target.ID)
 			}
 			return false, err
 		}

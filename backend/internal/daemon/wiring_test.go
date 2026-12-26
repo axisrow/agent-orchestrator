@@ -735,7 +735,7 @@ func TestWiring_SessionMessengerSendsToRuntimePane(t *testing.T) {
 	if !errors.Is(err, ports.ErrReportOutcomeUnknown) || !errors.Is(err, io.ErrShortWrite) || !strings.Contains(err.Error(), "runtime write to "+string(rec.ID)) {
 		t.Fatalf("partial report write lost its stage or cause: %v", err)
 	}
-	if err := messenger.Send(ctx, rec.ID, "plain message"); err != io.ErrShortWrite {
+	if err := messenger.Send(ctx, rec.ID, "plain message"); !errors.Is(err, io.ErrShortWrite) || errors.Is(err, ports.ErrReportOutcomeUnknown) {
 		t.Fatalf("non-report write changed: %v", err)
 	}
 }
