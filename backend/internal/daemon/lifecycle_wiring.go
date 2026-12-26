@@ -514,7 +514,7 @@ func (m runtimeMessenger) Send(ctx context.Context, id domain.SessionID, message
 		}
 	}
 	err = m.runtime.SendMessage(ctx, ports.RuntimeHandle{ID: handleID}, message)
-	if err != nil {
+	if err != nil && !errors.Is(err, ports.ErrMessageNotWritten) {
 		if _, report := domain.ReportDeliveryID(message); report {
 			return fmt.Errorf("%w: runtime write to %s: %w", ports.ErrReportOutcomeUnknown, id, err)
 		}
