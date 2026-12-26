@@ -166,6 +166,9 @@ type Plan struct {
 	// beforeManagedActivation journals the candidate and acquires the launch gate.
 	// It is set only for a daemon-owned update of an already verified release.
 	beforeManagedActivation func(ctx context.Context, version, dir string) error
+	// verifyManagedActivation checks the provisional launcher under the gate
+	// before publishing the new release to the store.
+	verifyManagedActivation func(version string) error
 	// managedPin is the release a managed reinstall installs again.
 	managedPin string
 	// alsoChanges are other harnesses whose executable the run makes
@@ -912,6 +915,9 @@ func (s *Service) StartAgentOperation(ctx context.Context, target Target, method
 				if err := ctx.Err(); err != nil {
 					return err
 				}
+				if err := s.transitionAgentJob(job, StatusVerifying, ""); err != nil {
+					return installFailed("Could not journal verification. The previous version remains active.", err)
+				}
 				gate := s.harnessGate(domain.AgentHarness(target))
 				s.setHarnessChanging(target, true)
 				if !tryLockFor(gate, 2*time.Second) {
@@ -1334,6 +1340,23 @@ func (s *Service) runAgentOperation(parent context.Context, plan Plan, operation
 		s.deferHomebrewCleanup(plan.Target, packageWithoutLatest(plan.Package))
 	}
 	var runErr error
+	var verified VerifyResult
+	if plan.beforeManagedActivation != nil {
+		plan.verifyManagedActivation = func(version string) error {
+			result, err := s.verifier.Verify(ctx, job.Target)
+			if err != nil {
+				return err
+			}
+			if failure, _ := updateOutcome(baseline, result); failure != "" {
+				return errors.New(failure)
+			}
+			if actual, ok := versionSemver.find(result.Output); !ok || actual.display != version {
+				return errors.New("launcher version differs from the staged release")
+			}
+			verified = result
+			return ctx.Err()
+		}
+	}
 	if plan.managed {
 		runErr = s.runManagedInstall(ctx, plan, baseline, env, outputWriter)
 	} else if plan.Script != nil {
@@ -1392,6 +1415,14 @@ func (s *Service) runAgentOperation(parent context.Context, plan Plan, operation
 		return
 	}
 
+	if plan.verifyManagedActivation != nil {
+		// Use the exact result accepted while rollback was still possible.
+		s.mu.Lock()
+		job.Output = combineOutput(job.Output, out.String())
+		s.mu.Unlock()
+		s.finishAgentVerification(job, baseline, "", verified)
+		return
+	}
 	if err := s.transitionAgentJob(job, StatusVerifying, out.String()); err != nil {
 		s.finishAgentJob(job, StatusFailed, "", fmt.Sprintf("persist verifying state: %v", err), "")
 		return
@@ -1480,6 +1511,10 @@ func (s *Service) runAgentVerification(ctx context.Context, job *Job, baseline *
 		s.finishAgentJob(job, StatusFailed, result.Output, err.Error(), result.ResolvedPath)
 		return
 	}
+	s.finishAgentVerification(job, baseline, updaterReport, result)
+}
+
+func (s *Service) finishAgentVerification(job *Job, baseline *installedBaseline, updaterReport string, result VerifyResult) {
 	output := result.Output
 	failure, note := updateOutcome(baseline, result)
 	if note != "" {

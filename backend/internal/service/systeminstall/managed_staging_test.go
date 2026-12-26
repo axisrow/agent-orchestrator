@@ -319,3 +319,55 @@ func TestManagedUpdateJournalFullBeforeActivation(t *testing.T) {
 		t.Fatalf("retry after storage recovery: %+v", retry)
 	}
 }
+
+func TestManagedCandidateVerificationFailureKeepsOldRelease(t *testing.T) {
+	for _, failure := range []string{"journal", "verifier", "wrong version", "unexpected newer version"} {
+		t.Run(failure, func(t *testing.T) {
+			f := newManagedCodexFixture(t, nil)
+			s := f.s
+			s.goos = "linux"
+			if job := f.update(t, "1.1.0"); job.Status != StatusSucceeded {
+				t.Fatal(job)
+			}
+			store := newInstallJobStoreFake()
+			s.jobStore = store
+			if failure == "journal" {
+				store.upsertErrForStatus = map[string]error{string(StatusVerifying): syscall.ENOSPC}
+			}
+			verify := s.verifier
+			s.verifier = harnessVerifierFunc(func(ctx context.Context, target Target) (VerifyResult, error) {
+				result, err := verify.Verify(ctx, target)
+				if result.Output == "codex 1.2.0" {
+					switch failure {
+					case "verifier":
+						return result, errors.New("candidate rejected")
+					case "wrong version":
+						result.Output = "codex 1.0.0"
+					case "unexpected newer version":
+						result.Output = "codex 1.3.0"
+					}
+				}
+				return result, err
+			})
+			job := f.update(t, "1.2.0")
+			if job.Status != StatusFailed {
+				t.Fatalf("expected failure: %+v", job)
+			}
+			release, err := s.TryBeginHarnessUse(domain.HarnessCodex)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := verify.Verify(t.Context(), TargetCodex)
+			release()
+			record, ok := s.readManagedRecord(TargetCodex)
+			if err != nil || result.Output != "codex 1.1.0" || !ok || record.Dir != "v1" || record.Version != "1.1.0" || f.releases.current[domain.HarnessCodex] != "v1" {
+				t.Fatalf("failed update left launcher=%q record=%+v db=%v err=%v", result.Output, record, f.releases.current, err)
+			}
+			s.verifier = verify
+			store.upsertErrForStatus = nil
+			if retry := f.update(t, "1.2.0"); retry.Status != StatusSucceeded {
+				t.Fatal(retry)
+			}
+		})
+	}
+}
