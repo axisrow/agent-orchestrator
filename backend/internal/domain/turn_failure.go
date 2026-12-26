@@ -83,9 +83,11 @@ type TurnRefusal struct {
 // code and its message. The trailing request-id bracket is never captured.
 var turnRefusalRe = regexp.MustCompile(`\[(\d{4})\]\[([^\[\]]*)\]`)
 
-// turnResetRe reads a reset time the provider stated: "reset at 7am" or
-// "reset at 3pm (America/Los_Angeles)".
-var turnResetRe = regexp.MustCompile(`(?i)\bresets? at\s+(\d{1,2}:\d{2}\s*(?:am|pm)?|\d{1,2}\s*(?:am|pm))(?:\s*\(\s*([A-Za-z0-9_+\-/ ]{1,40}?)\s*\))?`)
+// Match exactly one reset clause and its complete clock and optional zone.
+// A partial match could silently interpret an unsupported zone as local time.
+var turnResetClauseRe = regexp.MustCompile(`(?i)\bresets? at\s+`)
+var turnResetRe = regexp.MustCompile(`(?i)^((?:0?[1-9]|1[0-2])(?::[0-5]\d)?\s*(?:am|pm)|(?:[01]?\d|2[0-3]):[0-5]\d)` +
+	`(?:\s*\(\s*([A-Za-z0-9_+\-/ ]{1,40}?)\s*\))?\s*[.!]?\s*$`)
 
 // turnResetMaxAhead bounds a stated reset time: a clock time names its next
 // occurrence, and no limit window lasts a week.
@@ -152,7 +154,11 @@ func TurnResetValid(reset, now time.Time) bool {
 // — and the result must be a plausible future; anything else is no reset time
 // rather than a guessed one.
 func parseTurnReset(message string, now time.Time) *time.Time {
-	m := turnResetRe.FindStringSubmatch(message)
+	parts := turnResetClauseRe.Split(message, 3)
+	if len(parts) != 2 {
+		return nil
+	}
+	m := turnResetRe.FindStringSubmatch(parts[1])
 	if m == nil {
 		return nil
 	}
@@ -196,12 +202,12 @@ func (f *TurnFailure) SameTurn(in *TurnFailure) bool {
 
 // turnErrorContextRe parses a status code the provider stated explicitly
 // ("status 429", "HTTP 503", "code: 529").
-var turnErrorContextRe = regexp.MustCompile(`(?i)(?:status(?:\s*code)?|code|http)\D{0,3}(\d{3})`)
+var turnErrorContextRe = regexp.MustCompile(`(?i)(?:^|[\s(])(?:status(?:\s*code)?|code|http)[\s:=(]{0,3}(\d{3})(?:$|[\s),:;·]|\.(?:\s|$))`)
 
 // turnErrorBareRe parses a rate-limit status named on its own. Only the two
 // provider rate-limit codes match bare: other three-digit numbers are too
 // likely to be fragments of ids or quoted log text.
-var turnErrorBareRe = regexp.MustCompile(`\b(429|529)\b`)
+var turnErrorBareRe = regexp.MustCompile(`(?:^|[\s(:=])(429|529)(?:$|[\s),:;·]|\.(?:\s|$))`)
 
 // ParseTurnErrorStatus extracts a provider status code from a failure's own
 // error details. It reads only explicit statements — a status/code/http

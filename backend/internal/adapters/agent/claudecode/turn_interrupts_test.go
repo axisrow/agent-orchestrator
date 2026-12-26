@@ -170,3 +170,24 @@ func TestIsLocalCommandMetadata(t *testing.T) {
 		}
 	}
 }
+
+func TestClaudeRefusalRequiresCurrentAPIError(t *testing.T) {
+	const banner = "API Error: Request rejected (429) · [1302][Rate limit reached for requests]"
+	quoted := strings.Replace(transcriptCompleted, "done", banner, 1)
+	end, ok := lastClaudeTurnEnd([]byte(quoted))
+	if !ok || !end.Completed || end.Message != "" {
+		t.Fatalf("quoted banner must remain a completed reply: %+v", end)
+	}
+	refused := `{"type":"assistant","isApiErrorMessage":true,"timestamp":"2026-12-25T05:00:00Z","message":{"stop_reason":"stop_sequence","content":[{"type":"text","text":"` + banner + `"}]}}`
+	for name, record := range map[string]string{
+		"later prompt":   refused + "\n" + transcriptPrompt,
+		"sidechain":      strings.Replace(refused, `"type":"assistant"`, `"type":"assistant","isSidechain":true`, 1),
+		"unbracketed ID": strings.Replace(refused, "(429)", "(500) · request-id: masked-429-id", 1),
+		"non-429":        strings.Replace(refused, "(429)", "(500) [masked-429-id]", 1),
+		"no timestamp":   strings.Replace(refused, "2026-12-25T05:00:00Z", "", 1),
+	} {
+		if end, ok := lastClaudeTurnEnd([]byte(record)); ok {
+			t.Errorf("%s: unexpected boundary %+v", name, end)
+		}
+	}
+}

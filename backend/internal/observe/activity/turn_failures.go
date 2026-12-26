@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
@@ -52,10 +53,11 @@ type TurnFailureConfig struct {
 	Logger *slog.Logger
 }
 
-// TurnFailureObserver marks a terminal session idle when its harness's
+// TurnFailureObserver settles a terminal session when its harness's
 // transcript proves the current turn ended — on an error, an interrupt, or
 // normally with its end-of-turn hook lost (the daemon was down when the hook
-// fired). Some ends fire no hook at all (Codex for a failed or interrupted
+// fired). A Claude 429 waits for input instead of going idle.
+// Some ends fire no hook at all (Codex for a failed or interrupted
 // turn, Claude Code for an Esc interrupt), and any hook is lost while the
 // daemon cannot receive it: the hook-driven activity stayed active, the
 // session read "working" long after its turn was over, queued messages were
@@ -78,6 +80,7 @@ type turnFailureWatch struct {
 	size    int64
 	modTime time.Time
 	end     ports.TurnEnd
+	refusal *domain.TurnFailure
 	ended   bool
 	// reported is the turn end the lifecycle already accepted. It may have
 	// applied it, kept the parent active while a subagent runs (recording the
@@ -184,6 +187,19 @@ func (o *TurnFailureObserver) reconcile(ctx context.Context, session domain.Turn
 			o.watches[session.ID] = watch
 		}
 		watch.path, watch.size, watch.modTime = path, info.Size(), info.ModTime()
+		// Keep only sanitized Claude refusal fields in the watch, never the
+		// provider message or trailing request identifier.
+		watch.refusal = nil
+		header, _, _ := strings.Cut(end.Message, "[")
+		if ended && session.Harness == domain.HarnessClaudeCode && !end.Completed && !end.Interrupted &&
+			domain.ParseTurnErrorStatus(header) == 429 {
+			r := domain.ParseTurnRefusal(end.Message, "", end.At)
+			watch.refusal = &domain.TurnFailure{
+				At: end.At, Source: domain.TurnFailureSourceTranscript, Code: 429,
+				ProviderCode: r.ProviderCode, Reason: domain.TurnRefusalReason(r.Reason, "", 429), ResetAt: r.ResetAt,
+			}
+			end.Message = ""
+		}
 		watch.end, watch.ended = end, ended
 	}
 	if !watch.ended {
@@ -217,8 +233,11 @@ func (o *TurnFailureObserver) reconcile(ctx context.Context, session domain.Turn
 	// outcome rides the signal — a reliably parsed status code when the
 	// boundary record names one, unknown otherwise. The raw end message never
 	// leaves this function.
+	state := domain.ActivityIdle
 	var failure *domain.TurnFailure
 	switch {
+	case watch.refusal != nil:
+		state, failure = domain.ActivityWaitingInput, watch.refusal
 	case watch.end.Interrupted:
 		event, what = TurnInterruptEvent, "was interrupted"
 	case watch.end.Completed:
@@ -236,7 +255,7 @@ func (o *TurnFailureObserver) reconcile(ctx context.Context, session domain.Turn
 	revision := session.Revision
 	err = o.sink.ApplyActivitySignal(ctx, session.ID, ports.ActivitySignal{
 		Valid: true,
-		State: domain.ActivityIdle,
+		State: state,
 		// Dated when the turn ended, not when this poll saw it: terminal input
 		// typed after the end is newer than this idle, so a Chat switch
 		// still waits for the turn that input started.
@@ -261,5 +280,5 @@ func (o *TurnFailureObserver) reconcile(ctx context.Context, session domain.Turn
 	if watch.end.Message != "" {
 		attrs = append(attrs, "error_message", watch.end.Message)
 	}
-	o.logger.Info("agent turn "+what+"; marking the session idle", attrs...)
+	o.logger.Info("agent turn "+what+"; marking the session "+string(state), attrs...)
 }

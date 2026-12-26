@@ -24,6 +24,11 @@ func TestParseTurnErrorStatus(t *testing.T) {
 		{"expired login", "login has expired, sign in again", 0},
 		{"empty", "", 0},
 		// Id fragments and quoted examples are not status codes.
+		{"unbracketed ID", "API Error: Request rejected (500) · request-id: masked-429-id", 0},
+		{"ID with code fragment", "request-id: masked-code-429-id", 0},
+		{"ID with numeric suffix", "request-id: masked-429", 0},
+		{"ID before real status", "masked-429-id HTTP 529", 529},
+		{"real status before ID", "API Error: Request rejected (429) · request-id: masked-529-id", 429},
 		{"id fragment", "request req_50291 failed", 0},
 		{"plain words", "the provider returned an error without a code", 0},
 	}
@@ -99,6 +104,8 @@ func TestParseTurnRefusal(t *testing.T) {
 		{"usage window states its reset",
 			"API Error: Request rejected (429) · [1308][Usage limit reached for 5 hour. Your limit will reset at 7am (UTC)][req_91af]",
 			"api_error", TurnRefusalUsageLimit, 1308, now.Add(2 * time.Hour)},
+		{"complete 24-hour reset with punctuation",
+			"[1308][Your limit will reset at 07:00 (UTC).]", "api_error", TurnRefusalUsageLimit, 1308, now.Add(2 * time.Hour)},
 		{"model not on plan offers no reset",
 			"API Error: Request rejected (429) · [1311][Your current subscription plan does not yet include access to model-x][req_91af]",
 			"api_error", TurnRefusalModelUnavailable, 1311, zero},
@@ -136,6 +143,19 @@ func TestParseTurnRefusal(t *testing.T) {
 				t.Fatalf("ParseTurnRefusal(%q) reset = %v, want %v", tc.details, reset, tc.wantReset)
 			}
 		})
+	}
+}
+
+func TestTurnRefusalRejectsPartialReset(t *testing.T) {
+	now := time.Date(2026, 12, 25, 5, 0, 0, 0, time.UTC)
+	for _, clock := range []string{
+		"07:000 (UTC)", "07:00 (UTC+03:00)", "07:00 (UTC", "07:00 UTC+03:00",
+		"07:00:15", "7amish", "07:00 or 09:00", "00am (UTC)", "07:00 (UTC) (GMT)", "07:00 or reset at 08:00 (UTC)",
+	} {
+		got := ParseTurnRefusal("[1308][Usage limit reached. Your limit will reset at "+clock+"]", "api_error", now)
+		if got.Reason != TurnRefusalUsageLimit || got.ProviderCode != 1308 || got.ResetAt != nil {
+			t.Errorf("%q: expected usage limit without reset, got %+v", clock, got)
+		}
 	}
 }
 
