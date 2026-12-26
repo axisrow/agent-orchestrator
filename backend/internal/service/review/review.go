@@ -1385,8 +1385,13 @@ func (s *Service) publishOne(ctx context.Context, workerID domain.SessionID, run
 	// A newer PR head means the verdict is about code that is no longer on the
 	// PR, so publishing it there would look like an approval of the wrong
 	// change; the run is failed with the reason instead.
-	if mode == publishExplicit && strings.TrimSpace(pr.HeadSHA) == "" {
-		s.recordPublishState(ctx, run, domain.ReviewPublishUncertain, "", "", "pull request head is unknown; retry publication when the provider reports the current commit")
+	if (mode == publishExplicit || mode == publishAuto) && strings.TrimSpace(pr.HeadSHA) == "" {
+		// Only an unresolved POST belongs in the startup recovery sweep.
+		state := domain.ReviewPublishFailed
+		if run.PublishState == domain.ReviewPublishPublishing || run.PublishState == domain.ReviewPublishUncertain {
+			state = domain.ReviewPublishUncertain
+		}
+		s.recordPublishState(ctx, run, state, "", "", "pull request head is unknown; retry publication when the provider reports the current commit")
 		return false
 	}
 	if pr.HeadSHA != "" && pr.HeadSHA != run.TargetSHA {

@@ -301,3 +301,38 @@ func TestRetryPublicationMissingMetadata(t *testing.T) {
 		})
 	}
 }
+
+func TestRetryPublicationMissingHeadAcrossRestart(t *testing.T) {
+	for _, tc := range []struct {
+		initial, want domain.ReviewRunPublishState
+	}{
+		{domain.ReviewPublishPending, domain.ReviewPublishFailed},
+		{domain.ReviewPublishFailed, domain.ReviewPublishFailed},
+		{domain.ReviewPublishPublishing, domain.ReviewPublishUncertain},
+		{domain.ReviewPublishUncertain, domain.ReviewPublishUncertain},
+	} {
+		t.Run(string(tc.initial), func(t *testing.T) {
+			st := &fakeStore{ok: true, run: retriableRun(tc.initial)}
+			pub := &fakeGitHubProvider{}
+			svc := publicationTestService(t, st, pub)
+			st.prs[0].HeadSHA = ""
+			run, err := svc.RetryPublication(context.Background(), "worker-1", "run-1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if run.PublishState != tc.want || pub.calls != 0 {
+				t.Errorf("manual retry: state = %q, want %q, POSTs = %d", run.PublishState, tc.want, pub.calls)
+			}
+
+			// Restart with the persisted outcome and a still unknown head.
+			seedRecoveryRun(st, st.run)
+			restarted := New(nil, st, WithReviewPublisher(pub), WithPRRefresher(stubRefresher{}))
+			if err := restarted.RecoverUncertainPublications(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if pub.calls != 0 || st.run.PublishAttempts != 0 || st.run.PublishState != tc.want {
+				t.Fatalf("restart: POSTs = %d, attempts = %d, state = %q, want %q", pub.calls, st.run.PublishAttempts, st.run.PublishState, tc.want)
+			}
+		})
+	}
+}
