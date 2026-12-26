@@ -1,6 +1,8 @@
 package session
 
 import (
+	"strings"
+
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/pkg/contract"
 )
@@ -39,6 +41,33 @@ func stackMergeGate(prs []domain.PRFacts, runs []domain.CurrentHeadReviewRun) st
 	if len(prs) < 2 {
 		return ""
 	}
+	// Branch names are local to a repository. Partition before BuildStacks
+	// so a foreign source cannot hide a root or supply a child. Keep the
+	// input order when more than one repository has a gate.
+	byRepo := make(map[string][]domain.PRFacts)
+	var repos []string
+	for _, pr := range prs {
+		repo, err := scmRepoForClaim(pr.URL)
+		if err != nil {
+			continue // Unknown identity cannot prove a dependency.
+		}
+		key := strings.ToLower(repo.Host + "/" + repo.Repo)
+		if _, seen := byRepo[key]; !seen {
+			repos = append(repos, key)
+		}
+		byRepo[key] = append(byRepo[key], pr)
+	}
+	for _, key := range repos {
+		if group := byRepo[key]; len(group) > 1 {
+			if gate := repositoryStackMergeGate(group, runs); gate != "" {
+				return gate
+			}
+		}
+	}
+	return ""
+}
+
+func repositoryStackMergeGate(prs []domain.PRFacts, runs []domain.CurrentHeadReviewRun) string {
 	stacks := buildStacks(prs)
 	for i, parent := range prs {
 		if parent.Closed || parent.Merged || parent.SourceBranch == "" || !stacks[parent.URL].BottomOfStack {

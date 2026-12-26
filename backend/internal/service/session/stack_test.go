@@ -128,13 +128,13 @@ func TestDeriveStatusDegenerateAllBlockedStillAggregates(t *testing.T) {
 
 func TestStackMergeGateOnlyNamesOpenReadyParent(t *testing.T) {
 	prs := []domain.PRFacts{
-		{URL: "child", TargetBranch: "feature", SourceBranch: "followup", CI: domain.CIFailing},
-		{URL: "parent", SourceBranch: "feature", TargetBranch: "main", CI: domain.CIPassing, Mergeability: domain.MergeMergeable, Review: domain.ReviewApproved},
+		{URL: "https://github.com/acme/a/pull/8", TargetBranch: "feature", SourceBranch: "followup", CI: domain.CIFailing},
+		{URL: "https://github.com/acme/a/pull/7", SourceBranch: "feature", TargetBranch: "main", CI: domain.CIPassing, Mergeability: domain.MergeMergeable, Review: domain.ReviewApproved},
 	}
-	if got := stackMergeGate(prs, nil); got != "parent" {
+	if got := stackMergeGate(prs, nil); got != "https://github.com/acme/a/pull/7" {
 		t.Fatalf("gate=%q", got)
 	}
-	if got := stackMergeGate(prs, []domain.CurrentHeadReviewRun{{PRURL: "parent", Status: domain.ReviewRunRunning}}); got != "" {
+	if got := stackMergeGate(prs, []domain.CurrentHeadReviewRun{{PRURL: "https://github.com/acme/a/pull/7", Status: domain.ReviewRunRunning}}); got != "" {
 		t.Fatalf("review in progress: %q", got)
 	}
 	prs[1].Merged = true
@@ -146,4 +146,54 @@ func TestStackMergeGateOnlyNamesOpenReadyParent(t *testing.T) {
 	if got := stackMergeGate(prs, nil); got != "" {
 		t.Fatalf("independent PR: %q", got)
 	}
+}
+
+func TestStackMergeGateScopesBranchesToRepository(t *testing.T) {
+	const parent = "https://github.com/acme/a/pull/7"
+	for _, tc := range []struct {
+		name, child, target, want string
+	}{
+		{"independent repositories", "https://github.com/acme/b/pull/8", "release", ""},
+		{"independent owners", "https://github.com/other/a/pull/8", "release", ""},
+		{"independent hosts", "https://gitlab.com/acme/a/-/merge_requests/8", "release", ""},
+		{"different target", "https://github.com/acme/a/pull/8", "main", ""},
+		{"same repository", "https://github.com/ACME/a/pull/8", "release", parent},
+		{"unverified repository", "invalid", "release", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prs := []domain.PRFacts{
+				{URL: parent, Number: 7, SourceBranch: "release", TargetBranch: "main", CI: domain.CIPassing, Mergeability: domain.MergeMergeable, Review: domain.ReviewApproved},
+				{URL: tc.child, Number: 8, SourceBranch: "topic", TargetBranch: tc.target},
+			}
+			if got := stackMergeGate(prs, nil); got != tc.want {
+				t.Fatalf("gate=%q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSessionStackGateSurvivesUnrelatedBranchNames(t *testing.T) {
+	const parent = "https://gitlab.com/acme/team/a/-/merge_requests/7"
+	st := newFakeStore()
+	st.sessions["worker"] = domain.SessionRecord{ID: "worker", Kind: domain.KindWorker, ProjectID: "project", Activity: domain.Activity{State: domain.ActivityIdle}}
+	st.prFacts["worker"] = []domain.PRFacts{
+		{URL: parent, Number: 7, SourceBranch: "release", TargetBranch: "main", CI: domain.CIPassing, Mergeability: domain.MergeMergeable, Review: domain.ReviewApproved},
+		{URL: "https://gitlab.com/acme/other/a/-/merge_requests/8", Number: 8, SourceBranch: "main", TargetBranch: "release"},
+	}
+	svc := &Service{store: st}
+	check := func(want string) {
+		t.Helper()
+		rows, err := svc.List(t.Context(), ListFilter{ProjectID: "project"})
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("rows=%d err=%v", len(rows), err)
+		}
+		if got := rows[0].StackMergeGateURL; got != want {
+			t.Fatalf("gate=%q, want %q", got, want)
+		}
+	}
+	check("")
+	st.prFacts["worker"] = append(st.prFacts["worker"], domain.PRFacts{URL: "https://gitlab.com/acme/team/a/-/merge_requests/9", Number: 9, SourceBranch: "topic", TargetBranch: "release"})
+	check(parent)
+	st.prFacts["worker"][2].Closed = true
+	check("")
 }
