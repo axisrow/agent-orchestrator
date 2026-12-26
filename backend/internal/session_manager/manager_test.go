@@ -13390,3 +13390,47 @@ func TestResumeAgent_RuntimeFailureNamesRelaunchStep(t *testing.T) {
 		t.Fatalf("resume error = %v, want RelaunchError step runtime", err)
 	}
 }
+
+func TestKillPreservesReportAndRelativeLinksAcrossWorkspaceCleanup(t *testing.T) {
+	m, st, _, ws := newManager()
+	m.dataDir = t.TempDir()
+	rec := mkLive("mer-1")
+	rec.Metadata.ArtifactDir = m.reserveArtifactDir(rec.ID)
+	st.sessions[rec.ID] = rec
+	files := map[string]string{"report.md": "![chart](chart.png)", "chart.png": "chart"}
+	for path, body := range files {
+		if err := os.WriteFile(filepath.Join(rec.Metadata.ArtifactDir, path), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := m.Kill(ctx, rec.ID); err != nil {
+		t.Fatal(err)
+	}
+	archived := st.sessions[rec.ID]
+	if !archived.IsTerminated || ws.destroyed != 1 || archived.Metadata.ArtifactDir != rec.Metadata.ArtifactDir {
+		t.Fatalf("terminated=%v destroyed=%d dir=%q", archived.IsTerminated, ws.destroyed, archived.Metadata.ArtifactDir)
+	}
+	for path, want := range files {
+		data, err := os.ReadFile(filepath.Join(archived.Metadata.ArtifactDir, path))
+		if err != nil || string(data) != want {
+			t.Fatalf("%s = %q, %v", path, data, err)
+		}
+	}
+}
+
+func TestSpawn_WorkspaceFailureCannotRemoveExistingArtifact(t *testing.T) {
+	m, _, _, ws := newManager()
+	m.dataDir = t.TempDir()
+	report := filepath.Join(m.reserveArtifactDir("mer-1"), "report.md")
+	if err := os.WriteFile(report, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ws.createErr = errors.New("create worktree failed")
+	_, _, _, err := m.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode})
+	if !errors.Is(err, ErrWorkspaceCreate) {
+		t.Fatalf("spawn = %v", err)
+	}
+	if got, err := os.ReadFile(report); err != nil || string(got) != "keep" {
+		t.Fatalf("report = %q, %v", got, err)
+	}
+}

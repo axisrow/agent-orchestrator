@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -6669,5 +6671,32 @@ func TestActivity_LatePromptDoesNotUndoALaterStop(t *testing.T) {
 				t.Fatalf("idle since %s, want the last Stop at 38s", got.Activity.LastActivityAt.Sub(base))
 			}
 		})
+	}
+}
+
+func TestRuntimeObservation_ConfirmedDeathKeepsArtifactLinks(t *testing.T) {
+	m, st, _ := newManagerWithContainerReaper(&fakeLifecycleContainerReaper{}, &fakeProjectConfigLoader{})
+	rec := working("mer-1")
+	rec.Activity.LastActivityAt = time.Now().Add(-2 * time.Minute)
+	rec.Metadata.ArtifactDir = t.TempDir()
+	st.sessions[rec.ID] = rec
+	files := map[string]string{"report.md": "![chart](chart.png)", "chart.png": "chart"}
+	for path, body := range files {
+		if err := os.WriteFile(filepath.Join(rec.Metadata.ArtifactDir, path), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.ApplyRuntimeObservation(ctx, rec.ID, ports.RuntimeFacts{Runtime: ports.ProbeDead, Workload: ports.ProbeFailed}); err != nil {
+		t.Fatal(err)
+	}
+	archived := st.sessions[rec.ID]
+	if !archived.IsTerminated || archived.Metadata.ArtifactDir != rec.Metadata.ArtifactDir {
+		t.Fatalf("terminated=%v dir=%q", archived.IsTerminated, archived.Metadata.ArtifactDir)
+	}
+	for path, want := range files {
+		data, err := os.ReadFile(filepath.Join(archived.Metadata.ArtifactDir, path))
+		if err != nil || string(data) != want {
+			t.Fatalf("%s = %q, %v", path, data, err)
+		}
 	}
 }

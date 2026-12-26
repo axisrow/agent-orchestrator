@@ -1,9 +1,14 @@
 package artifactversions
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
 
 func (h *harness) dataDir() string {
@@ -66,7 +71,7 @@ func TestDeleteSessionLeavesEverythingWhenTheMoveFails(t *testing.T) {
 
 func TestDeleteSessionEmptiesLeftoverTrash(t *testing.T) {
 	h := newHarness(t)
-	leftover := filepath.Join(h.dataDir(), trashDir, "old-1", "page.html")
+	leftover := filepath.Join(h.dataDir(), trashDir, "pending-old-1"+confirmedSuffix, "page.html")
 	if err := os.MkdirAll(filepath.Dir(leftover), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -120,5 +125,107 @@ func TestDeleteVersionsRemovesOnePathAndKeepsSharedBlobs(t *testing.T) {
 	h.tick()
 	if vs := h.versions("report.html"); len(vs) != 0 {
 		t.Fatalf("versions after a later capture = %+v, want none", vs)
+	}
+}
+
+type failedVersionDelete struct {
+	versionStore
+	beforeFailure func()
+}
+
+func (s failedVersionDelete) DeleteSessionArtifactVersions(context.Context, domain.SessionID) error {
+	if s.beforeFailure != nil {
+		s.beforeFailure()
+	}
+	return errors.New("version store unavailable")
+}
+
+func TestDeleteSessionRestoresReportAndReferencesOnStoreFailure(t *testing.T) {
+	h := newHarness(t)
+	h.write("report.md", "![chart](images/chart.png)")
+	h.write("images/chart.png", "chart")
+	h.tick()
+	h.tick()
+	h.cap.store = failedVersionDelete{versionStore: h.store}
+	if err := h.cap.DeleteSession(h.ctx, h.sess.ID); err == nil {
+		t.Fatal("expected version deletion failure")
+	}
+	for path, want := range map[string]string{"report.md": "![chart](images/chart.png)", "images/chart.png": "chart"} {
+		data, err := os.ReadFile(filepath.Join(h.dir, path))
+		if err != nil || string(data) != want {
+			t.Fatalf("%s = %q, %v", path, data, err)
+		}
+		rows := h.versions(path)
+		if len(rows) != 1 {
+			t.Fatalf("%s: versions = %v", path, rows)
+		}
+		if blob, ok := h.blob(rows[0].SHA256); !ok || blob != want {
+			t.Fatalf("%s: snapshot missing", path)
+		}
+	}
+}
+
+func TestDeleteSessionPreservesUnconfirmedTrash(t *testing.T) {
+	h := newHarness(t)
+	for _, name := range []string{"old-1", "pending-2"} {
+		dir := filepath.Join(h.dataDir(), trashDir, name)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "report.md"), []byte("recover me"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := h.cap.DeleteSession(h.ctx, h.sess.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"old-1", "pending-2"} {
+		data, err := os.ReadFile(filepath.Join(h.dataDir(), trashDir, name, "report.md"))
+		if err != nil || string(data) != "recover me" {
+			t.Fatalf("unconfirmed %s = %q, %v", name, data, err)
+		}
+	}
+}
+
+func TestDeleteSessionRollbackKeepsConcurrentOutput(t *testing.T) {
+	h := newHarness(t)
+	h.write("report.md", "original")
+	h.cap.store = failedVersionDelete{versionStore: h.store, beforeFailure: func() { h.write("report.md", "new") }}
+	if err := h.cap.DeleteSession(h.ctx, h.sess.ID); err == nil {
+		t.Fatal("expected failure")
+	}
+	if data, err := os.ReadFile(filepath.Join(h.dir, "report.md")); err != nil || string(data) != "new" {
+		t.Fatalf("new report = %q, %v", data, err)
+	}
+	trash := filepath.Join(h.dataDir(), trashDir)
+	h.cap.emptyTrash(trash)
+	entries, err := os.ReadDir(trash)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("pending recovery = %v, %v", entries, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(trash, entries[0].Name(), "report.md")); err != nil || string(data) != "original" {
+		t.Fatalf("original report = %q, %v", data, err)
+	}
+}
+
+type failedReferenceCheck struct{ versionStore }
+
+func (failedReferenceCheck) CountSessionArtifactVersionsBySHA(context.Context, domain.SessionID, string) (int64, error) {
+	return 0, errors.New("reference check failed")
+}
+
+func TestPruningPreservesBlobWhenReferenceCheckFails(t *testing.T) {
+	h := newHarness(t)
+	h.cap.store = failedReferenceCheck{h.store}
+	for i := 0; i <= MaxVersionsPerFile; i++ {
+		h.write("report.md", fmt.Sprint(i))
+		h.tick()
+		h.tick()
+	}
+	if versions := h.versions("report.md"); len(versions) != MaxVersionsPerFile || versions[len(versions)-1].Version != 2 {
+		t.Fatal("expected oldest version to expire")
+	}
+	if got, ok := h.blob(sum("0")); !ok || got != "0" {
+		t.Fatal("removed blob without confirming it was unreferenced")
 	}
 }

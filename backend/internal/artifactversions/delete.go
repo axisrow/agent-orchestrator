@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/sessionartifacts"
@@ -17,6 +18,10 @@ import (
 // to the data directory. It sits outside "artifacts" so nothing reads an entry
 // there as a session.
 const trashDir = "artifacts-trash"
+
+// Legacy trash names end in a timestamp, never this suffix. They might
+// still be referenced if the daemon stopped before deleting version rows.
+const confirmedSuffix = ".delete-confirmed"
 
 // DeleteSession deletes a session's artifact files, version history included,
 // and its version rows, and leaves an empty artifact directory behind so a
@@ -38,29 +43,63 @@ func (c *Capturer) DeleteSession(ctx context.Context, id domain.SessionID) error
 	if dir == "" {
 		return errors.New("delete artifacts: no data directory")
 	}
+	if !filepath.IsLocal(string(id)) || filepath.Base(string(id)) != string(id) || id == "." {
+		return errors.New("delete artifacts: invalid session ID")
+	}
+	if info, err := os.Lstat(dir); !errors.Is(err, fs.ErrNotExist) && (err != nil || !info.IsDir()) {
+		return fmt.Errorf("delete artifacts %s: cannot verify artifact directory", id)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	trash := filepath.Join(c.dataDir, trashDir)
-	c.emptyTrash(trash)
 	if err := os.MkdirAll(trash, 0o700); err != nil {
 		return fmt.Errorf("delete artifacts %s: %w", id, err)
 	}
-	moved := filepath.Join(trash, fmt.Sprintf("%s-%d", id, c.now().UnixNano()))
+	if info, err := os.Lstat(trash); err != nil || !info.IsDir() {
+		return fmt.Errorf("delete artifacts %s: cannot verify trash directory", id)
+	}
+	c.emptyTrash(trash)
+	moved := filepath.Join(trash, fmt.Sprintf("pending-%s-%d", id, c.now().UnixNano()))
 	if err := os.Rename(dir, moved); err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("delete artifacts %s: %w", id, err)
 		}
 		moved = ""
 	}
-	delete(c.observed, id)
-	delete(c.swept, id)
+	// Never overwrite new output during rollback. If the directory is no
+	// longer empty, leave the original in pending storage for recovery.
+	restore := func(cause error, recreated bool) error {
+		if moved == "" {
+			return cause
+		}
+		if recreated {
+			if info, err := os.Lstat(dir); err == nil && !info.IsDir() {
+				return errors.Join(cause, fmt.Errorf("restore artifacts from %s: unexpected file at %s", moved, dir))
+			}
+			if err := os.Remove(dir); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return errors.Join(cause, fmt.Errorf("restore artifacts from %s: %w", moved, err))
+			}
+		}
+		if err := os.Rename(moved, dir); err != nil {
+			return errors.Join(cause, fmt.Errorf("restore artifacts from %s: %w", moved, err))
+		}
+		return cause
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("delete artifacts %s: recreate dir: %w", id, err)
+		return restore(fmt.Errorf("delete artifacts %s: recreate dir: %w", id, err), false)
 	}
 	if err := c.store.DeleteSessionArtifactVersions(ctx, id); err != nil {
-		return err
+		return restore(err, true)
 	}
+	delete(c.observed, id)
+	delete(c.swept, id)
 	if moved != "" {
-		if err := os.RemoveAll(moved); err != nil {
-			c.logger.Warn("delete artifacts: trash cleanup failed; retried on the next delete", "session", id, "path", moved, "err", err)
+		confirmed := moved + confirmedSuffix
+		if err := os.Rename(moved, confirmed); err != nil {
+			c.logger.Warn("delete artifacts: manual trash cleanup required", "session", id, "path", moved, "err", err)
+		} else if err := os.RemoveAll(confirmed); err != nil {
+			c.logger.Warn("delete artifacts: trash cleanup failed; retried on the next delete", "session", id, "path", confirmed, "err", err)
 		}
 	}
 	return nil
@@ -104,6 +143,9 @@ func (c *Capturer) emptyTrash(trash string) {
 		return
 	}
 	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "pending-") || !strings.HasSuffix(entry.Name(), confirmedSuffix) {
+			continue
+		}
 		if err := os.RemoveAll(filepath.Join(trash, entry.Name())); err != nil {
 			c.logger.Debug("delete artifacts: trash entry still locked", "path", entry.Name(), "err", err)
 		}
