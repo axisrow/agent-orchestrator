@@ -158,6 +158,7 @@ function ArtifactGroupSection({ group }: { group: ArtifactGroup }) {
 }
 
 function ArtifactListRow({ row }: { row: ArtifactRow }) {
+	const { t } = useTranslation();
 	const requestWorkspaceFileOpen = useUiStore((state) => state.requestWorkspaceFileOpen);
 	const navigateToSession = useNavigateToSession();
 	const available = Boolean(row.projectId.trim() && row.sessionId.trim());
@@ -185,7 +186,7 @@ function ArtifactListRow({ row }: { row: ArtifactRow }) {
 			>
 				<KindIcon aria-hidden="true" className="relative z-[1] size-icon-sm shrink-0 text-muted-foreground" />
 				<span className="relative z-[1] shrink-0 truncate text-control font-medium text-foreground">{row.name}</span>
-				<span className="relative z-[1] min-w-0 truncate text-xs text-muted-foreground">{available ? row.sessionTitle : "Session unavailable"}</span>
+				<span className="relative z-[1] min-w-0 truncate text-xs text-muted-foreground">{available ? row.sessionTitle : t("session.unavailable")}</span>
 			</button>
 			<time dateTime={row.updatedAt} className="relative z-[1] ms-auto w-20 shrink-0 text-right text-xs tabular-nums text-passive">
 				{formatTimeCompact(row.updatedAt)}

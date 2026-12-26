@@ -1,5 +1,6 @@
 import { createHashHistory, createRouter, ErrorComponent, useRouter, useRouterState } from "@tanstack/react-router";
 import type { ErrorComponentProps } from "@tanstack/react-router";
+import { useTranslation } from "react-i18next";
 import { useEffect } from "react";
 import { isCancelledError } from "@tanstack/react-query";
 import type { QueryClient } from "@tanstack/react-query";
@@ -26,6 +27,7 @@ export function RouteErrorFallback({ error }: ErrorComponentProps) {
 // An unmatched address can render outside the shell, so supply both exits here.
 export function RouteUnavailable() {
 	const router = useRouter();
+	const { t } = useTranslation();
 	const pathname = useRouterState({ select: (state) => state.location.pathname });
 	useEffect(() => {
 		// Legacy projectless links can reach us with the empty segment collapsed.
@@ -37,10 +39,10 @@ export function RouteUnavailable() {
 	}, [pathname]);
 	return (
 		<main className="grid h-full place-content-center gap-4 text-center">
-			<h1 role="alert">Page unavailable</h1>
+			<h1 role="alert">{t("route.unavailable")}</h1>
 			<div className="flex justify-center gap-4">
-				<button type="button" disabled={!router.history.canGoBack()} onClick={() => router.history.back()}>Back</button>
-				<button type="button" onClick={() => void router.navigate({ to: "/", replace: true })}>Home</button>
+				<button type="button" disabled={!router.history.canGoBack()} onClick={() => router.history.back()}>{t("titlebar.goBack")}</button>
+				<button type="button" onClick={() => void router.navigate({ to: "/", replace: true })}>{t("shell.goHome")}</button>
 			</div>
 		</main>
 	);

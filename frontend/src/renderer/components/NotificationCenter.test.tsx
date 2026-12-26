@@ -1,10 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { remoteNotificationsQueryKey } from "../hooks/useRemoteNotifications";
 import { remoteSessionsQueryKey } from "../hooks/useWorkspaceQuery";
 import { refKey } from "../lib/hosts";
+import { appI18n } from "../i18n";
 import { aoBridge } from "../lib/bridge";
 import type { CloudCpNotification } from "../lib/cloud-cp/types";
 import {
@@ -906,6 +907,12 @@ describe("NotificationCenter", () => {
 		expect(navigateMock).not.toHaveBeenCalled();
 		expect(screen.getByText("Standalone notes needs input").closest('[role="button"]')).toBeNull();
 		expect(screen.getByText("Session unavailable")).toBeInTheDocument();
+		try {
+			await act(() => appI18n.changeLanguage("ru"));
+			expect(screen.getByText("Сессия недоступна")).toBeInTheDocument();
+		} finally {
+			await act(() => appI18n.changeLanguage("en"));
+		}
 	});
 
 	// The PR-row mechanics below exercise a ready_to_merge row, which the quiet

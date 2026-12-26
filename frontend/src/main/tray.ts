@@ -69,7 +69,7 @@ export function createTrayController(options: TrayControllerOptions): TrayContro
 	const sessionItem = (entry: TraySessionEntry): MenuItemConstructorOptions => {
 		const title = entry.title || t("tray.untitledSession");
 		if (!entry.projectId.trim() || !entry.sessionId.trim()) {
-			return { label: `${title.replaceAll("&", "&&")} · Session unavailable`, enabled: false };
+			return { label: `${title.replaceAll("&", "&&")} · ${t("session.unavailable")}`, enabled: false };
 		}
 		const label = entry.projectName ? `${title}  ·  ${entry.projectName}` : title;
 		return {

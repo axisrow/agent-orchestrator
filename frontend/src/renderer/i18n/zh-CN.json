@@ -1580,6 +1580,8 @@
 	"settings.updates.channel.nightly": "每日构建（预发布）",
 	"settings.updates.channel.nightlyShort": "每日构建",
 	"settings.updates.channel.stable": "稳定版",
+	"route.unavailable": "页面不可用",
+	"session.unavailable": "会话不可用",
 	"session.notFound": "找不到会话。它可能已被清理——请从侧边栏选择另一个会话。",
 	"session.actionsMenu": "会话操作",
 	"switchAgent.action": "切换代理",

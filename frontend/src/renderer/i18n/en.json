@@ -1873,6 +1873,8 @@
 	"settings.updates.channel.nightly": "Nightly (Pre-release)",
 	"settings.updates.channel.nightlyShort": "Nightly",
 	"settings.updates.channel.stable": "Stable",
+	"route.unavailable": "Page unavailable",
+	"session.unavailable": "Session unavailable",
 	"session.notFound": "Session not found. It may have been cleaned up — pick another from the sidebar.",
 	"session.actionsMenu": "Session actions",
 	"switchAgent.action": "Switch agent",

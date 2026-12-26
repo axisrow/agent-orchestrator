@@ -50,6 +50,7 @@ import {
 	recentNotificationsQueryKey,
 	unreadNotificationsQueryKey,
 } from "../lib/notifications";
+import { appI18n } from "../i18n";
 import { useUiStore } from "../stores/ui-store";
 import { useNavigateToSession } from "../lib/navigate-to-session";
 import { captureRendererEvent } from "../lib/telemetry";
@@ -98,7 +99,7 @@ function oldestNotificationBoundary(notifications: NotificationDTO[]): Notificat
 
 function unavailableNotification(reason: "stale-reference" | "missing-project" | "target-unavailable") {
 	reportNavigationFailure({ source: "notification", route: "session", reason });
-	useUiStore.getState().showGlobalToast("Session unavailable", undefined, { tone: "error", dedupeKey: "notification:unavailable" });
+	useUiStore.getState().showGlobalToast(appI18n.t("session.unavailable"), undefined, { tone: "error", dedupeKey: "notification:unavailable" });
 }
 
 function useNotificationTargetNavigation() {
@@ -1199,7 +1200,7 @@ const NotificationItem = memo(function NotificationItem({
 					<Icon className="size-5" strokeWidth={2} aria-hidden="true" />
 				</div>
 				<div className="min-w-0">
-					{sessionId && !notification.projectId && <span className="text-xs text-passive">Session unavailable</span>}
+					{sessionId && !notification.projectId && <span className="text-xs text-passive">{t("session.unavailable")}</span>}
 					{/* Match the 26px icon band so the title centers with the left glyph. */}
 					<div className="flex min-h-notification-icon items-center">
 						<span
@@ -1408,7 +1409,7 @@ const CloudNotificationItem = memo(function CloudNotificationItem({
 					<Icon className="size-5" strokeWidth={2} aria-hidden="true" />
 				</div>
 				<div className="min-w-0">
-					{sessionId && !projectId && <span className="text-xs text-passive">Session unavailable</span>}
+					{sessionId && !projectId && <span className="text-xs text-passive">{t("session.unavailable")}</span>}
 					{/* Match the 26px icon band so the title centers with the left glyph. */}
 					<div className="flex min-h-notification-icon items-center gap-1.5">
 						<span

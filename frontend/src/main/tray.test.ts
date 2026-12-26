@@ -133,6 +133,8 @@ describe("createTrayController", () => {
 		const item = tray.template.find((row) => row.label?.includes("Session unavailable"));
 		expect(item).toMatchObject({ enabled: false });
 		expect(item?.click).toBeUndefined();
+		controller.setLocale("ru");
+		expect(tray.template.find((row) => row.label?.includes("Сессия недоступна"))).toMatchObject({ enabled: false });
 	});
 
 	it("keeps the Cloud organization in the menu click target", () => {
