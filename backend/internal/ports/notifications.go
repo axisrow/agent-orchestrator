@@ -22,6 +22,9 @@ type NotificationIntent struct {
 	// a computed fact rather than a session/PR transition (orphan_workers).
 	Detail string
 
+	// DebounceNeedsInput lets a resumed turn cancel a transient wait before it rings.
+	DebounceNeedsInput bool
+
 	// Enrichment hints. These avoid storage reads on the hot path.
 	SessionDisplayName string
 	PRNumber           int

@@ -1231,7 +1231,9 @@ retryProjection:
 	// re-notify — the user was already pinged once for this pause.
 	if !rec.Activity.State.NeedsInput() && next.Activity.State.NeedsInput() && !next.IsTerminated {
 		intent = &ports.NotificationIntent{
-			Type:               domain.NotificationNeedsInput,
+			Type: domain.NotificationNeedsInput,
+			DebounceNeedsInput: next.Harness == domain.HarnessCodex && rec.Activity.State == domain.ActivityActive &&
+				next.Activity.State == domain.ActivityWaitingInput,
 			SessionID:          next.ID,
 			ProjectID:          next.ProjectID,
 			CreatedAt:          next.Activity.LastActivityAt,
