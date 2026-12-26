@@ -64,8 +64,8 @@ addresses change on restart.
 | `ao automation create/list/get/update/delete/runs` | `POST/GET/PATCH/DELETE /api/v1/automations` |
 | `ao cue create/list`                | `POST/GET /api/v1/projects/{id}/cues`         |
 | `ao spawn`                          | Targeted launch ensure, then `POST /api/v1/sessions` |
-| `ao session ls`                     | `GET /api/v1/sessions` plus per-session PR summaries; shows branch, PR, CI, review, unresolved threads, activity, and age. |
-| `ao session get <id>`               | `GET /api/v1/sessions/{id}`                    |
+| `ao session ls`                     | `GET /api/v1/sessions` plus per-session PR summaries and project reports for idle artifact workers. |
+| `ao session get <id>`               | `GET /api/v1/sessions/{id}` plus project reports for an idle artifact worker. |
 | `ao session kill <id>`              | `POST /api/v1/sessions/{id}/kill`              |
 | `ao session restore <id>`           | `POST /api/v1/sessions/{id}/restore`           |
 | `ao session exit-agent <id>`        | `POST /api/v1/sessions/{id}/exit-agent`        |
@@ -200,6 +200,13 @@ restore and agent switching. It does not change derived status or the Kanban
 column: the session shows artifact output once a file exists in its artifact
 directory. Any other value exits 2; the API rejects unknown `requestedOutput` values
 with `400 INVALID_REQUESTED_OUTPUT`.
+
+For idle workers with artifact output and no PR, `ao session get` and
+`ao session ls` consult `GET /api/v1/reports?projectId=…`. When the latest
+report is an acknowledged `--done` with an artifact, the CLI shows a
+reported outcome of `completed` (`reportedOutcome` in JSON). A newer human
+prompt clears the indication. The session's status and activity stay intact.
+If the report lookup fails, the CLI omits the outcome.
 
 `ao preview` resolves its session from the `AO_SESSION_ID` environment variable
 (it is meant to run inside a session), not a flag. With no argument it
