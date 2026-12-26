@@ -175,3 +175,9 @@ WHERE kind = 'report'
     OR created_at <= sqlc.arg(age_cutoff)
   )
 ORDER BY project_id, created_at, id;
+
+-- name: ListProgressReports :many
+-- Only the explicit protocol and its durable deadline notices participate.
+SELECT * FROM deliveries
+WHERE kind = 'report' AND state = 'checkpoint' AND note GLOB 'ao-progress/v1 *'
+ORDER BY session_id, created_at, rowid;

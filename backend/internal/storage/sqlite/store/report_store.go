@@ -485,3 +485,16 @@ func (s *Store) ListDeliveryEventsSince(ctx context.Context, since time.Time) ([
 	}
 	return events, nil
 }
+
+// ListProgressReports returns checkpoint notes without unrelated output payloads.
+func (s *Store) ListProgressReports(ctx context.Context) ([]domain.ReportRecord, error) {
+	rows, err := s.qr.ListProgressReports(ctx)
+	if err != nil {
+		return nil, err
+	}
+	reports := make([]domain.ReportRecord, len(rows))
+	for i, r := range rows {
+		reports[i] = reportFromGen(r)
+	}
+	return reports, nil
+}

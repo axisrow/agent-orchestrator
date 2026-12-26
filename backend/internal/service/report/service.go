@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"sort"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -35,6 +37,10 @@ type ArtifactRecorder interface {
 
 // Service validates and creates durable worker reports.
 type Service struct {
+	progressMu sync.Mutex
+	// Zero invalidates the scheduler cache on startup and new progress.
+	progressScanAt time.Time
+
 	store     Store
 	now       func() time.Time
 	newID     func() string
@@ -114,7 +120,17 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (domain.ReportR
 		return domain.ReportRecord{}, apierr.Invalid("REPORT_WORKER_REQUIRED", "Reports can only be created by worker sessions", nil)
 	}
 
+	progress := input.State == domain.ReportCheckpoint && strings.HasPrefix(input.Note, domain.ProgressPrefix)
+	if progress {
+		s.progressMu.Lock()
+		defer s.progressMu.Unlock()
+	}
 	now := s.now().UTC()
+	if progress {
+		if err := s.validateProgress(ctx, input, now); err != nil {
+			return domain.ReportRecord{}, err
+		}
+	}
 	// Pull semantics (fork issue #242): a report lands in the recipient's
 	// mailbox immediately. The settle window is no longer a delivery delay —
 	// it survives only as the done row's durable settlement_deadline fact.
@@ -131,6 +147,9 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (domain.ReportR
 	created, err := s.store.CreateReport(ctx, rec)
 	if err != nil {
 		return created, err
+	}
+	if progress {
+		s.progressScanAt = time.Time{}
 	}
 	if s.onCreated != nil {
 		s.onCreated(created)
