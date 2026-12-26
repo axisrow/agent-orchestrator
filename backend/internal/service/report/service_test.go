@@ -90,6 +90,11 @@ func TestCreateDefendsValidationAndOwnership(t *testing.T) {
 		{"missing session", worker, CreateInput{Message: "message"}},
 		{"unknown session", &fakeStore{}, CreateInput{SessionID: "ao-2", State: domain.ReportDone, Note: "done"}},
 		{"orchestrator", &fakeStore{ok: true, session: domain.SessionRecord{ID: "ao-1", ProjectID: "ao", Kind: domain.KindOrchestrator}}, CreateInput{SessionID: "ao-1", State: domain.ReportDone, Note: "done"}},
+		{"blank reason", worker, CreateInput{SessionID: "ao-2", State: domain.ReportBlocked, Note: " "}},
+		{"missing condition", worker, CreateInput{SessionID: "ao-2", State: domain.ReportWaiting, Note: "x", WaitFor: "1m"}},
+		{"bad target", worker, CreateInput{SessionID: "ao-2", State: domain.ReportWaiting, Note: "x", WaitFor: "1m", WaitCondition: "merged=garbage"}},
+		{"unbounded wait", worker, CreateInput{SessionID: "ao-2", State: domain.ReportWaiting, Note: "x", WaitCondition: "merged=https://github.com/o/r/pull/2"}},
+		{"duration on done", worker, CreateInput{SessionID: "ao-2", State: domain.ReportDone, Note: "x", WaitFor: "1m"}},
 		{"bad state", worker, CreateInput{SessionID: "ao-2", State: "bad", Note: "note"}},
 		{"bad PR", worker, CreateInput{SessionID: "ao-2", Outputs: []domain.ReportOutput{{Kind: domain.ReportOutputPRCreated, Reference: "https://example.com/x"}}}},
 	} {

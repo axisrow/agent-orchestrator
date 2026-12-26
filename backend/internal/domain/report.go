@@ -98,12 +98,14 @@ const (
 	ReportNeedsInput ReportState = "needs_input"
 	ReportStuck      ReportState = "stuck"
 	ReportDone       ReportState = "done"
+	ReportBlocked    ReportState = "blocked"
+	ReportWaiting    ReportState = "waiting"
 )
 
 // Valid reports whether s is a supported structured state.
 func (s ReportState) Valid() bool {
 	switch s {
-	case ReportCheckpoint, ReportNeedsInput, ReportStuck, ReportDone:
+	case ReportCheckpoint, ReportNeedsInput, ReportStuck, ReportDone, ReportBlocked, ReportWaiting:
 		return true
 	default:
 		return false
@@ -183,6 +185,8 @@ type ReportRecord struct {
 	DeliveryState      ReportDeliveryState
 	AvailableAt        time.Time
 	SettlementDeadline time.Time
+	WaitCondition      string
+	WaitUntil          time.Time
 	RepeatCount        int64
 	ClaimToken         string
 	ClaimedAt          time.Time
@@ -199,6 +203,46 @@ type ReportRecord struct {
 // ErrInvalidReport reports an invalid report or delivery transition input.
 var ErrInvalidReport = errors.New("invalid report")
 
+// ErrReportExists signals a replay of a durable report ID.
+var ErrReportExists = errors.New("report already exists")
+
+// ValidReportRequestID permits an omitted key for legacy callers.
+func ValidReportRequestID(id string) bool {
+	return id == "" || (len(id) <= 128 && strings.TrimSpace(id) == id)
+}
+
+// ParseReportWait validates the HTTP and CLI duration before computing a deadline.
+func ParseReportWait(state ReportState, condition, raw string) (time.Duration, error) {
+	var d time.Duration
+	if raw != "" {
+		parsed, err := time.ParseDuration(raw)
+		if err != nil || state != ReportWaiting {
+			return 0, ErrInvalidReport
+		}
+		d = parsed
+	}
+	return d, ValidateReportWait(state, condition, d)
+}
+
+// ValidateReportWait accepts only observable predicates, never shell commands.
+// The recipient checks the target. Submission does not contact the SCM.
+func ValidateReportWait(state ReportState, condition string, duration time.Duration) error {
+	if state != ReportWaiting {
+		if condition != "" || duration != 0 {
+			return ErrInvalidReport
+		}
+		return nil
+	}
+	kind, target, _ := strings.Cut(condition, "=")
+	if (kind != "checks-passed" && kind != "merged") || duration < time.Minute || duration > 24*time.Hour {
+		return ErrInvalidReport
+	}
+	if _, err := ParseChangeRequestURL(target); err != nil {
+		return ErrInvalidReport
+	}
+	return nil
+}
+
 // Validate checks content, ownership, output, and delivery-state invariants.
 func (r ReportRecord) Validate() error {
 	if r.ID == "" || r.SessionID == "" || r.ProjectID == "" || r.CreatedAt.IsZero() || r.AvailableAt.IsZero() || r.RepeatCount < 1 {
@@ -206,6 +250,13 @@ func (r ReportRecord) Validate() error {
 	}
 	if err := ValidateReportContent(r.State, r.Note, r.Message, r.Outputs); err != nil {
 		return err
+	}
+	var wait time.Duration
+	if !r.WaitUntil.IsZero() {
+		wait = r.WaitUntil.Sub(r.CreatedAt)
+	}
+	if err := ValidateReportWait(r.State, r.WaitCondition, wait); err != nil || (r.State != ReportWaiting && !r.WaitUntil.IsZero()) {
+		return ErrInvalidReport
 	}
 	if r.State == ReportDone {
 		if r.SettlementDeadline.IsZero() {

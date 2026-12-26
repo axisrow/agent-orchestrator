@@ -556,6 +556,9 @@ func (b PreparedBatch) Render() string {
 			state = "information"
 		}
 		fmt.Fprintf(&out, "\n\n[%s] %s", state, reportSessionLink(report))
+		if report.State == domain.ReportWaiting {
+			fmt.Fprintf(&out, " (until %s, condition %s)", report.WaitUntil.UTC().Format(time.RFC3339Nano), report.WaitCondition)
+		}
 		if report.RepeatCount > 1 {
 			fmt.Fprintf(&out, " (repeated %d times)", report.RepeatCount)
 		}

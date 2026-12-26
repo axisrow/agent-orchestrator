@@ -2,7 +2,10 @@ package report
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -20,11 +23,12 @@ type Store interface {
 
 // CreateInput is the validated caller payload before AO-derived ownership and deadlines.
 type CreateInput struct {
-	SessionID domain.SessionID
-	State     domain.ReportState
-	Note      string
-	Message   string
-	Outputs   []domain.ReportOutput
+	WaitCondition, WaitFor, RequestID string
+	SessionID                         domain.SessionID
+	State                             domain.ReportState
+	Note                              string
+	Message                           string
+	Outputs                           []domain.ReportOutput
 }
 
 // ArtifactRecorder shows a reported artifact in the worker's chat thread. It
@@ -103,6 +107,10 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (domain.ReportR
 	if err := domain.ValidateReportContent(input.State, input.Note, input.Message, input.Outputs); err != nil {
 		return domain.ReportRecord{}, apierr.Invalid("INVALID_REPORT", "Report state, note, message, or outputs are invalid", nil)
 	}
+	duration, err := domain.ParseReportWait(input.State, input.WaitCondition, input.WaitFor)
+	if err != nil || !domain.ValidReportRequestID(input.RequestID) {
+		return domain.ReportRecord{}, apierr.Invalid("INVALID_REPORT", "Invalid wait condition, duration or request ID", nil)
+	}
 	session, ok, err := s.store.GetSession(ctx, input.SessionID)
 	if err != nil {
 		return domain.ReportRecord{}, err
@@ -128,7 +136,23 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (domain.ReportR
 		CreatedAt: now, DeliveryState: domain.ReportPending, AvailableAt: now,
 		SettlementDeadline: settlementDeadline, RepeatCount: 1,
 	}
+	if input.State == domain.ReportWaiting {
+		rec.WaitCondition = input.WaitCondition
+		rec.WaitUntil = now.Add(duration)
+	}
+	if input.RequestID != "" {
+		// The unique ledger ID serializes concurrent retries across daemon restarts.
+		rec.ID = fmt.Sprintf("rpt_%x", sha256.Sum256([]byte(string(session.ID)+"\x00"+input.RequestID)))
+	}
 	created, err := s.store.CreateReport(ctx, rec)
+	if input.RequestID != "" && errors.Is(err, domain.ErrReportExists) {
+		if created.SessionID != session.ID || created.ProjectID != session.ProjectID || created.State != rec.State ||
+			created.Note != rec.Note || created.Message != rec.Message || !slices.Equal(created.Outputs, rec.Outputs) ||
+			created.WaitCondition != rec.WaitCondition || (rec.State == domain.ReportWaiting && created.WaitUntil.Sub(created.CreatedAt) != duration) {
+			return domain.ReportRecord{}, apierr.Conflict("REPORT_REQUEST_CONFLICT", "Request ID already used for a different report", nil)
+		}
+		return created, nil
+	}
 	if err != nil {
 		return created, err
 	}

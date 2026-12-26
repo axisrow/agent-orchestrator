@@ -19,15 +19,26 @@ func (s *Store) CreateReport(ctx context.Context, rec domain.ReportRecord) (doma
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	// Keep the V1 fallback readable by older ledger consumers.
+	state, claim := rec.State, domain.ReportState("")
+	switch state {
+	case domain.ReportWaiting:
+		state, claim = domain.ReportCheckpoint, rec.State
+	case domain.ReportBlocked:
+		state, claim = domain.ReportNeedsInput, rec.State
+	}
 	var row gen.Delivery
 	err := s.inTx(ctx, "create report", func(q *gen.Queries) error {
 		var err error
 		row, err = q.CreateReport(ctx, gen.CreateReportParams{
 			ID: rec.ID, SessionID: string(rec.SessionID), ProjectID: string(rec.ProjectID),
-			State: string(rec.State), Note: rec.Note, Message: rec.Message,
+			State: string(state), WorkerClaim: string(claim), WaitCondition: rec.WaitCondition, WaitUntil: timeToNullTime(rec.WaitUntil), Note: rec.Note, Message: rec.Message,
 			CreatedAt: rec.CreatedAt, AvailableAt: rec.AvailableAt,
 			SettlementDeadline: timeToNullTime(rec.SettlementDeadline), RepeatCount: rec.RepeatCount,
 		})
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.ErrReportExists
+		}
 		if err != nil {
 			return err
 		}
@@ -42,6 +53,15 @@ func (s *Store) CreateReport(ctx context.Context, rec domain.ReportRecord) (doma
 		return journalDeliveryEvents(ctx, q, []gen.Delivery{row},
 			"", string(domain.ReportPending), domain.DeliveryEventEmitted, "", rec.CreatedAt)
 	})
+	if errors.Is(err, domain.ErrReportExists) {
+		existing, ok, readErr := s.GetReport(ctx, rec.ID)
+		if readErr != nil {
+			return domain.ReportRecord{}, readErr
+		}
+		if ok {
+			return existing, domain.ErrReportExists
+		}
+	}
 	if err != nil {
 		return domain.ReportRecord{}, fmt.Errorf("create report %s: %w", rec.ID, err)
 	}
@@ -398,9 +418,14 @@ func orderedReportRows(rows []gen.Delivery) []gen.Delivery {
 }
 
 func reportFromGen(r gen.Delivery) domain.ReportRecord {
+	state := r.State
+	if r.WorkerClaim != "" {
+		state = r.WorkerClaim
+	}
 	return domain.ReportRecord{
+		WaitCondition: r.WaitCondition, WaitUntil: timeFromNull(r.WaitUntil),
 		ID: r.ID, SessionID: domain.SessionID(r.SessionID), ProjectID: domain.ProjectID(r.ProjectID),
-		State: domain.ReportState(r.State), Note: r.Note, Message: r.Message, CreatedAt: r.CreatedAt,
+		State: domain.ReportState(state), Note: r.Note, Message: r.Message, CreatedAt: r.CreatedAt,
 		DeliveryState: domain.ReportDeliveryState(r.DeliveryState), AvailableAt: r.AvailableAt,
 		SettlementDeadline: timeFromNull(r.SettlementDeadline), RepeatCount: r.RepeatCount,
 		ClaimToken: r.ClaimToken, ClaimedAt: timeFromNull(r.ClaimedAt), DeliveryAttempts: r.DeliveryAttempts,

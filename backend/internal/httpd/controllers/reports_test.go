@@ -176,3 +176,17 @@ func TestReportsAPI_DeliveryMetrics(t *testing.T) {
 		t.Fatalf("status=%d body=%s", status, body)
 	}
 }
+
+func TestReportsAPI_WaitDeadline(t *testing.T) {
+	svc := &fakeReportService{reports: []domain.ReportRecord{
+		{ID: "expired", State: domain.ReportWaiting, WaitCondition: "merged=https://github.com/o/r/pull/42", WaitUntil: time.Unix(1, 0).UTC()},
+		{ID: "future", State: domain.ReportWaiting, WaitCondition: "merged=https://github.com/o/r/pull/43", WaitUntil: time.Now().Add(time.Hour)},
+	}}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	srv := httptest.NewServer(httpd.NewRouterWithControl(config.Config{}, log, nil, httpd.APIDeps{Reports: svc}, httpd.ControlDeps{}))
+	defer srv.Close()
+	body, status, _ := doRequest(t, srv, "GET", "/api/v1/reports?projectId=ao", "")
+	if status != http.StatusOK || strings.Count(string(body), `"waitExpired":true`) != 1 || !reportContainsAll(string(body), `"waitUntil":"1970-01-01T00:00:01Z"`, `"waitCondition":"merged=https://github.com/o/r/pull/42"`) {
+		t.Fatalf("status=%d body=%s", status, body)
+	}
+}
