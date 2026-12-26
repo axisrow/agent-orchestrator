@@ -1,4 +1,4 @@
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Eye, RotateCcw } from "lucide-react";
 import {
 	createContext,
@@ -21,6 +21,7 @@ import { sessionAgentExited, sessionIsActive, type WorkspaceSession } from "../t
 import { deriveSessionAgentSwitchPresentation } from "../lib/agent-switch-presentation";
 import { ResumeAgentControl } from "./ResumeAgentControl";
 import { useCanResumeAgent } from "../hooks/useCanResumeAgent";
+import { sessionReviewsQueryOptions } from "../lib/session-reviews";
 import { apiErrorMessage } from "../lib/api-client";
 import { clientForSessionHost } from "../lib/host-clients";
 import { Button } from "./ui/button";
@@ -957,7 +958,7 @@ export function TerminalPane({
 		? cache.resolveCreateMux(session, terminalTarget)
 		: undefined);
 
-	return (
+	const terminal = (
 		<AttachedTerminal
 			key={terminalKey}
 			session={session}
@@ -978,6 +979,42 @@ export function TerminalPane({
 			createMux={attachedCreateMux}
 			terminalTarget={terminalTarget}
 		/>
+	);
+	if (terminalTarget.kind === "reviewer" && session && !session.cloud) {
+		return <LocalReviewerPane session={session} handleId={terminalTarget.handleId}>{terminal}</LocalReviewerPane>;
+	}
+	return terminal;
+}
+
+// An exited reviewer can retain its mux handle. A failed pass alone doesn't
+// mean the pane is dead: a restored reviewer can reuse the same handle.
+function LocalReviewerPane({ session, handleId, children }: {
+	session: WorkspaceSession;
+	handleId: string;
+	children: ReactNode;
+}) {
+	const { t } = useTranslation();
+	// Observe SessionView's host-scoped query without starting another poll.
+	const { data } = useQuery(sessionReviewsQueryOptions(session, false));
+	if (data?.reviewerActivityState !== "exited" || data.reviewerHandleId !== handleId) return children;
+
+	// Runs are newest first. Never borrow a failure from another reviewer
+	// on this worker, or skip a newer result to find an older diagnostic.
+	const surface = data.reviewerSurface;
+	const run = surface?.handleId === handleId && surface.reviewId
+		? data.runs?.find((candidate) => candidate.reviewId === surface.reviewId)
+		: undefined;
+	const failed = run?.status === "failed";
+	const cancelled = run?.status === "cancelled";
+	const diagnostic = (failed || cancelled) ? run.body?.trim() : undefined;
+	return (
+		<div className="terminal-surface h-full overflow-auto px-4 py-2 text-sm" role="status">
+			<div className="font-medium">
+				{failed ? t("pr.card.aoReviewFailed") : cancelled ? t("pr.card.aoReviewCancelled") : t("terminal.ended")}
+			</div>
+			<div className="text-muted-foreground">{t("terminal.reviewerEnded")}</div>
+			{diagnostic && <pre className="mt-2 whitespace-pre-wrap break-words text-xs">{diagnostic}</pre>}
+		</div>
 	);
 }
 
