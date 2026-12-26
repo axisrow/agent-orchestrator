@@ -20333,6 +20333,10 @@ components:
           - manual
           - agent
           type: string
+        stalledRunId:
+          description: For a confirmed manual rerun of one PR, require this stalled
+            run to still be current.
+          type: string
       type: object
     TriggerReviewResponse:
       properties:

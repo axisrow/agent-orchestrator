@@ -1499,7 +1499,7 @@ function LocalReviewsSection({
 	const queryClient = useQueryClient();
 	const workspaceKey = workspaceQueryKeyForHost(hostId);
 	const reviewsKey = sessionReviewsQueryKey(session.id, hostId);
-	const [rerunConfirmation, setRerunConfirmation] = useState<{ ownerKey: string; heads: string } | null>(null);
+	const [rerunConfirmation, setRerunConfirmation] = useState<{ ownerKey: string; heads: string; retry?: { prUrl: string; stalledRunId: string } } | null>(null);
 	const reviewsQuery = useQuery({
 		...sessionReviewsQueryOptions(session, hasPr, undefined, hostId),
 		refetchInterval: (query) => {
@@ -1590,7 +1590,7 @@ function LocalReviewsSection({
 		},
 	});
 	const triggerReview = useMutation({
-		mutationFn: async ({ ownerKey, rerun = false, prUrl }: { ownerKey: string; rerun?: boolean; prUrl?: string }) => {
+		mutationFn: async ({ ownerKey, rerun = false, prUrl, stalledRunId }: { ownerKey: string; rerun?: boolean; prUrl?: string; stalledRunId?: string }) => {
 			// Keep agent/model overrides scoped to this pass; the daemon selects the surface.
 			const reviewerConfig = reviewerModel || reviewerMode
 				? { ...(reviewerModel ? { model: reviewerModel } : {}), ...(reviewerMode ? { mode: reviewerMode } : {}) }
@@ -1598,7 +1598,13 @@ function LocalReviewsSection({
 			const selectedHarness = reviewerOverride || undefined;
 			const { data, error, response } = await clientForSessionHost(hostId).POST("/api/v1/sessions/{sessionId}/reviews/trigger", {
 				params: { path: { sessionId: session.id } },
-				body: { ...(prUrl ? { prUrl, rejectReviewedHead: true } : {}), ...(selectedHarness ? { harness: selectedHarness } : {}), ...(reviewerConfig ? { agentConfig: reviewerConfig } : {}), ...(rerun ? { rerun: true } : {}) },
+				body: {
+					...(prUrl ? { prUrl } : {}),
+					...(stalledRunId ? { stalledRunId } : {}),
+					...(selectedHarness ? { harness: selectedHarness } : {}),
+					...(reviewerConfig ? { agentConfig: reviewerConfig } : {}),
+					...(rerun ? { rerun: true } : prUrl ? { rejectReviewedHead: true } : {}),
+				},
 			});
 			if (error) throw new Error(apiErrorMessage(error, t("inspector.unableStartReview")));
 			return { data, reused: !prUrl && response?.status === 200, rerun, ownerKey, reviewsKey, workspaceKey };
@@ -1690,7 +1696,17 @@ function LocalReviewsSection({
 				onCancel={() => cancelReview.mutate()}
 				onAutoReviewChange={(enabled) => saveAutoReview.mutate(enabled)}
 				onKill={() => killReview.mutate()}
-				onRetryStalled={(prUrl) => triggerReview.mutate({ ownerKey: reviewerOwnerKey, prUrl })}
+				onRetryStalled={({ prUrl, targetSha, latestRun }) => {
+					const reviewed = reviewsQuery.data?.runs?.some((run) =>
+						run.prUrl === prUrl && run.targetSha === targetSha &&
+						(run.verdict === "approved" || run.verdict === "changes_requested"),
+					);
+					if (reviewed && latestRun) {
+						setRerunConfirmation({ ownerKey: reviewerOwnerKey, heads: reviewHeads, retry: { prUrl, stalledRunId: latestRun.id } });
+					} else {
+						triggerReview.mutate({ ownerKey: reviewerOwnerKey, prUrl });
+					}
+				}}
 				onTrigger={() => {
 					if (currentHeadReviewed) setRerunConfirmation({ ownerKey: reviewerOwnerKey, heads: reviewHeads });
 					else triggerReview.mutate({ ownerKey: reviewerOwnerKey });
@@ -1730,7 +1746,7 @@ function LocalReviewsSection({
 				onConfirm={() => {
 					if (rerunConfirmation?.ownerKey !== reviewerOwnerKey || rerunConfirmation.heads !== reviewHeads) return;
 					setRerunConfirmation(null);
-					triggerReview.mutate({ ownerKey: reviewerOwnerKey, rerun: true });
+					triggerReview.mutate({ ownerKey: reviewerOwnerKey, rerun: true, ...rerunConfirmation.retry });
 				}}
 			/>
 
@@ -2531,7 +2547,7 @@ function ReviewPanel({
 	onReviewerOverrideChange: (next: ReviewerHarness | "", config: { model?: string; mode?: string }) => void;
 	onReviewerHarnessPreviewChange: (next: ReviewerHarness | "") => void;
 	onTrigger: () => void;
-	onRetryStalled?: (prUrl: string) => void;
+	onRetryStalled?: (review: PRReviewState) => void;
 	onCancel: () => void;
 	onAutoReviewChange: (enabled: boolean) => void;
 	isAutoReviewSaving: boolean;
@@ -2618,7 +2634,7 @@ function ReviewPanel({
 					<Button
 						key={review.prUrl}
 						disabled={runDisabled || reviewRunning || isCancelling}
-						onClick={() => onRetryStalled(review.prUrl)}
+						onClick={() => onRetryStalled(review)}
 						size="sm"
 						type="button"
 						variant="secondary"

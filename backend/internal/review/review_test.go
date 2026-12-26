@@ -4656,3 +4656,37 @@ func TestAutoReviewPartialBatchStallsWithoutOpeningSession(t *testing.T) {
 		t.Fatal("logged private review details")
 	}
 }
+
+func TestConfirmedRetryOfStalledRerun(t *testing.T) {
+	for _, verdict := range []domain.ReviewVerdict{domain.VerdictApproved, domain.VerdictChangesRequested} {
+		t.Run(string(verdict), func(t *testing.T) {
+			ctx := context.Background()
+			prs := prAt("sha1")
+			first := domain.ReviewRun{ID: "first", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode, PRURL: prs.prs[0].URL, TargetSHA: "sha1", Status: domain.ReviewRunComplete, Verdict: verdict, CreatedAt: time.Unix(-1200, 0)}
+			stalled := first
+			stalled.ID, stalled.Status, stalled.Verdict, stalled.Body, stalled.CreatedAt = "stalled", domain.ReviewRunFailed, domain.VerdictNone, reviewerIdleTurnStalled, time.Unix(-600, 0)
+			store := &fakeStore{runs: []domain.ReviewRun{first, stalled}}
+			launcher := &fakeLauncher{handle: "review-mer-1"}
+			eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prs, fakeProjects{}, launcher)
+			if !Plan(prs.prs, store.runs)[0].Stalled {
+				t.Fatal("expected stalled rerun")
+			}
+			opts := TriggerOptions{PRURL: first.PRURL, RejectReviewedHead: true}
+			if _, err := eng.TriggerWithOptions(ctx, first.SessionID, opts); !errors.Is(err, ErrHeadAlreadyReviewed) {
+				t.Fatalf("unguarded retry: %v", err)
+			}
+			opts = TriggerOptions{PRURL: first.PRURL, Rerun: true, StalledRunID: stalled.ID}
+			res, err := eng.TriggerWithOptions(ctx, first.SessionID, opts)
+			if err != nil || len(res.CreatedRuns) != 1 {
+				t.Fatalf("retry: %v, created %d", err, len(res.CreatedRuns))
+			}
+			// A second confirmation from an old dialog must not re-review a new verdict.
+			if updated, err := store.UpdateReviewRunResult(ctx, res.CreatedRuns[0].ID, domain.ReviewRunComplete, verdict, "", "", "", false); err != nil || !updated {
+				t.Fatalf("submit: %v %v", updated, err)
+			}
+			if _, err := eng.TriggerWithOptions(ctx, first.SessionID, opts); !errors.Is(err, ErrStalledRunChanged) || launcher.spawnCount != 1 || len(store.runs) != 3 {
+				t.Fatalf("late verdict: %v", err)
+			}
+		})
+	}
+}

@@ -7382,6 +7382,8 @@ export interface components {
              * @enum {string}
              */
             source?: "manual" | "agent";
+            /** @description For a confirmed manual rerun of one PR, require this stalled run to still be current. */
+            stalledRunId?: string;
         };
         TriggerReviewResponse: {
             /** @description True when this request turned the worker session's review auto-inject on. */

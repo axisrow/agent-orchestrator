@@ -2539,6 +2539,31 @@ describe("SessionInspector summary reviews", () => {
     ));
   });
 
+  it.each(["approved", "changes_requested"])("confirms a stalled rerun after %s only for that PR", async (verdict) => {
+    const stalled = { ...approvedReview, id: "failed-2", status: "failed", verdict: "" };
+    const reviews = [
+      { ...reviewState(3, "needs_review", "abc123"), stalled: true, latestRun: stalled },
+      reviewState(4, "up_to_date"),
+    ];
+    const respond = commonGetsResponder();
+    getMock.mockImplementation(async (path: string) => {
+      if (path === "/api/v1/sessions/{sessionId}/reviews") {
+        return { data: { reviewerHandleId: "", reviews, runs: [{ ...approvedReview, verdict }, stalled] } };
+      }
+      return respond(path);
+    });
+    postMock.mockResolvedValue({ response: { status: 201 }, data: { reviews: [], runs: [] } });
+    renderWithQuery(<SessionInspector session={session([pr(3, "open"), pr(4, "open")], { autoReviewEnabled: true })} />);
+    await openReviewsSection();
+    await userEvent.click(await screen.findByRole("button", { name: "Re-run review #3" }));
+    expect(postMock).not.toHaveBeenCalledWith("/api/v1/sessions/{sessionId}/reviews/trigger", expect.anything());
+    await userEvent.click(await screen.findByRole("button", { name: "Re-review commit" }));
+    await waitFor(() => expect(postMock).toHaveBeenCalledWith(
+      "/api/v1/sessions/{sessionId}/reviews/trigger",
+      expect.objectContaining({ body: { prUrl: stalled.prUrl, rerun: true, stalledRunId: stalled.id } }),
+    ));
+  });
+
   it("lets the daemon select the reviewer interface", async () => {
     mockCommonGets([], "", [reviewState(3, "needs_review")]);
     postMock.mockResolvedValue({ response: { status: 200 }, data: { reviews: [], runs: [], reviewerHandleId: "" } });

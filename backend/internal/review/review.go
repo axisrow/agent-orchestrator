@@ -34,6 +34,7 @@ var (
 	ErrConflict = errors.New("review: conflict")
 
 	ErrReviewAlreadyRunning = fmt.Errorf("%w: review already running", ErrConflict)
+	ErrStalledRunChanged    = fmt.Errorf("%w: stalled review changed; refresh before retrying", ErrConflict)
 	ErrHeadAlreadyReviewed  = fmt.Errorf("%w: head already reviewed", ErrConflict)
 	// ErrPROwnedElsewhere means a named PR belongs to another active session,
 	// which a review trigger never takes over.
@@ -306,6 +307,8 @@ type TriggerOptions struct {
 	// a silent reuse: ErrReviewAlreadyRunning when a pass is already running on
 	// a PR head, ErrHeadAlreadyReviewed when every head already has a review.
 	RejectReviewedHead bool
+	// StalledRunID pins a confirmed, targeted rerun to the failure the user saw.
+	StalledRunID string
 	// Rerun reviews every open PR head again even when it already has a review,
 	// and lets a different reviewer run alongside one that is still running.
 	// The same reviewer is never started twice on one head at the same time:
@@ -429,6 +432,18 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	runs, err := e.store.ListReviewRunsBySession(ctx, workerID)
 	if err != nil {
 		return TriggerResult{}, err
+	}
+
+	if opts.StalledRunID != "" {
+		if source != domain.ReviewTriggerManual || !opts.Rerun || opts.RejectReviewedHead || strings.TrimSpace(opts.PRURL) == "" {
+			return TriggerResult{}, fmt.Errorf("%w: stalled retry requires a manual rerun of one PR", ErrInvalid)
+		}
+		// Under the worker trigger lock, check all harnesses before any reviewer
+		// changes. A new head, active pass or later verdict invalidates consent.
+		current := Plan(prs, runs)
+		if len(current) != 1 || !current[0].Stalled || current[0].LatestRun.ID != opts.StalledRunID {
+			return TriggerResult{}, ErrStalledRunChanged
+		}
 	}
 
 	if err := overrideConfig.Validate(); err != nil {

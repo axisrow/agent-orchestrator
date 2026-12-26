@@ -36,6 +36,7 @@ var (
 	ErrNotFound             = reviewcore.ErrNotFound
 	ErrConflict             = reviewcore.ErrConflict
 	ErrReviewAlreadyRunning = reviewcore.ErrReviewAlreadyRunning
+	ErrStalledRunChanged    = reviewcore.ErrStalledRunChanged
 	ErrHeadAlreadyReviewed  = reviewcore.ErrHeadAlreadyReviewed
 	ErrPROwnedElsewhere     = reviewcore.ErrPROwnedElsewhere
 	ErrAgentBinaryNotFound  = ports.ErrAgentBinaryNotFound
@@ -551,6 +552,7 @@ type TriggerRequest struct {
 	// AO does not track it yet.
 	PRURL              string
 	RejectReviewedHead bool
+	StalledRunID       string
 	Rerun              bool
 	// EnableAutoInject turns on the worker session's review auto-inject once a
 	// pass has started, so the reviewer's PR review comments reach the worker.
@@ -590,6 +592,7 @@ func (s *Service) TriggerRequested(ctx context.Context, workerID domain.SessionI
 		InterfaceMode:           req.InterfaceMode,
 		PRURL:                   strings.TrimSpace(req.PRURL),
 		RejectReviewedHead:      req.RejectReviewedHead,
+		StalledRunID:            req.StalledRunID,
 		Rerun:                   req.Rerun,
 		BranchPRLookupFoundNone: branchLookupFoundNone,
 	})

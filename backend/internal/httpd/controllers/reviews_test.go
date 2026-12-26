@@ -672,3 +672,13 @@ func TestReviewsListIncludesEveryActiveReviewer(t *testing.T) {
 		t.Fatalf("body = %s, want an empty activeReviewers array, never null", body)
 	}
 }
+
+func TestReviewsTrigger_StaleRetryReturns409(t *testing.T) {
+	svc := &fakeReviewService{triggerErr: reviewsvc.ErrStalledRunChanged}
+	srv := newReviewTestServer(t, svc)
+	body, status, _ := doRequest(t, srv, "POST", "/api/v1/sessions/mer-1/reviews/trigger", `{"prUrl":"https://github.com/o/r/pull/3","rerun":true,"stalledRunId":"failed-2"}`)
+	assertErrorCode(t, body, status, http.StatusConflict, "REVIEW_STALLED_RUN_CHANGED")
+	if req := svc.triggerRequest; !req.Rerun || req.StalledRunID != "failed-2" || req.PRURL != "https://github.com/o/r/pull/3" {
+		t.Fatalf("retry: %+v", req)
+	}
+}
