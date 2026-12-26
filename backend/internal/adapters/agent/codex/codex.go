@@ -7,7 +7,9 @@
 package codex
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
@@ -241,6 +243,17 @@ func (p *Plugin) NativeConversationExists(
 	nativeConversationID string,
 	env map[string]string,
 ) (bool, error) {
+	return inspectRollout(ctx, nativeConversationID, env, false)
+}
+
+// NativeHistoryReadyForUpdate is deliberately stricter than the existence
+// check for manual recovery. An unreadable rollout must never trigger a fresh
+// conversation or cause a running worker to be stopped.
+func (p *Plugin) NativeHistoryReadyForUpdate(ctx context.Context, _ ports.SessionRef, id string, env map[string]string) (bool, error) {
+	return inspectRollout(ctx, id, env, true)
+}
+
+func inspectRollout(ctx context.Context, nativeConversationID string, env map[string]string, forUpdate bool) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -267,7 +280,7 @@ func (p *Plugin) NativeConversationExists(
 	if resolved, err := filepath.EvalSymlinks(sessionsDir); err == nil {
 		sessionsDir = resolved
 	}
-	err := filepath.WalkDir(sessionsDir, func(_ string, entry fs.DirEntry, walkErr error) error {
+	err := filepath.WalkDir(sessionsDir, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -282,6 +295,12 @@ func (p *Plugin) NativeConversationExists(
 			return err
 		}
 		if info.Mode().IsRegular() && info.Size() > 0 {
+			if forUpdate {
+				valid, err := validUpdateRollout(ctx, path, id)
+				if err != nil || !valid {
+					return err
+				}
+			}
 			found = true
 			return fs.SkipAll
 		}
@@ -294,6 +313,46 @@ func (p *Plugin) NativeConversationExists(
 		return false, fmt.Errorf("codex: inspect rollout root %s: %w", sessionsDir, err)
 	}
 	return found, nil
+}
+
+// Validate JSONL framing and the native ID without retaining the transcript.
+// Compressed or oversized records cannot be verified here, so defer the update.
+func validUpdateRollout(ctx context.Context, path, id string) (bool, error) {
+	if !strings.HasSuffix(path, ".jsonl") {
+		return false, nil
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = file.Close() }()
+	lines := bufio.NewScanner(file)
+	lines.Buffer(nil, 8<<20)
+	seenMeta := false
+	for lines.Scan() {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		var row struct {
+			Type    string          `json:"type"`
+			Payload json.RawMessage `json:"payload"`
+		}
+		if json.Unmarshal(lines.Bytes(), &row) != nil || row.Type == "" || len(row.Payload) == 0 || row.Payload[0] != '{' {
+			return false, nil
+		}
+		if row.Type == "session_meta" {
+			var meta struct {
+				ID string `json:"id"`
+			}
+			if json.Unmarshal(row.Payload, &meta) != nil || meta.ID != id {
+				return false, nil
+			}
+			seenMeta = true
+		} else if !seenMeta {
+			return false, nil
+		}
+	}
+	return seenMeta, lines.Err()
 }
 
 func canonicalCodexThreadID(value string) (string, bool) {

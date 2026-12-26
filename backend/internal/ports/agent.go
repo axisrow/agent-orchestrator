@@ -322,6 +322,13 @@ type AgentInterfaceHandoffHistoryProbe interface {
 	) (bool, error)
 }
 
+// AgentUpdateHistoryProbe checks whether a running terminal's persisted
+// history is readable and belongs to the launch before an update stops it.
+// An inconclusive check must keep the worker running.
+type AgentUpdateHistoryProbe interface {
+	NativeHistoryReadyForUpdate(ctx context.Context, session SessionRef, nativeConversationID string, env map[string]string) (bool, error)
+}
+
 // AgentInterfaceHandoffStorageBridge is an OPTIONAL capability for adapters
 // whose native conversation files live in interface-specific storage roots.
 // Session Manager calls it only after the source controller is stopped.
