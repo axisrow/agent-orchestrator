@@ -1076,6 +1076,8 @@
 	"pr.card.aoReviewApproved": "Revisión de AO: aprobada",
 	"pr.card.aoReviewChangesRequested": "Revisión de AO: cambios solicitados",
 	"pr.card.aoReviewOutdated": "Revisión de AO desactualizada",
+	"pr.card.aoReviewFailed": "Revisión de AO: fallida",
+	"pr.card.aoReviewCancelled": "Revisión de AO: cancelada",
 	"pr.card.aoReviewRunning": "Revisión de AO: en curso",
 	"pr.card.changesRequested": "Cambios solicitados",
 	"pr.card.checksFailing": "Comprobaciones fallidas",

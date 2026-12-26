@@ -336,6 +336,75 @@ describe("cloud terminal routing", () => {
 	});
 });
 
+describe("TerminalPane local reviewer exit", () => {
+	const target = { kind: "reviewer", handleId: "pane-1", harness: "codex", sessionId: worker.id } as const;
+	const surface = { mode: "tui", reviewId: "review-1", handleId: target.handleId, harness: target.harness };
+	const failed = { reviewId: "review-1", status: "failed", verdict: "", body: "reviewer process exited before submitting a result" };
+	const exited = {
+		reviewerHandleId: target.handleId,
+		reviewerSurface: surface,
+		reviewerActivityState: "exited",
+		activeReviewers: [],
+		reviews: [{ status: "needs_review", latestRun: failed }],
+		runs: [{ ...failed, reviewId: "other", body: "other reviewer" }, failed],
+	};
+
+	it("replaces the cursor with the exited reviewer's diagnostic and reattaches on retry", async () => {
+		const view = renderPane(worker, undefined, undefined, target);
+		const update = (data: typeof exited) => act(() => {
+			view.queryClient.setQueryData(["session-reviews", worker.id], data);
+		});
+		try {
+			await screen.findByTestId("xterm");
+			update(exited);
+			expect(await screen.findByText("AO review: failed")).toBeVisible();
+			expect(screen.getByText(failed.body)).toBeVisible();
+			expect(screen.queryByText("other reviewer")).toBeNull();
+			expect(screen.queryByTestId("xterm")).toBeNull();
+
+			update({ ...exited, reviewerActivityState: "active" });
+			expect(await screen.findByTestId("xterm")).toBeVisible();
+			expect(screen.queryByText(failed.body)).toBeNull();
+		} finally {
+			view.restore();
+		}
+	});
+
+	it("shows a generic exit when the selected reviewer has no run, scoped to the session host", async () => {
+		const view = renderPane({ ...worker, hostId: "box-b" }, undefined, undefined, target);
+		try {
+			act(() => { view.queryClient.setQueryData(["session-reviews", worker.id], exited); });
+			expect(await screen.findByTestId("xterm")).toBeVisible();
+			act(() => { view.queryClient.setQueryData(["session-reviews", "box-b", worker.id], {
+				...exited, reviewerSurface: { ...surface, reviewId: "fresh-reviewer" },
+			}); });
+			expect(await screen.findByText("Terminal ended")).toBeVisible();
+			expect(screen.queryByText(failed.body)).toBeNull();
+			expect(screen.queryByTestId("xterm")).toBeNull();
+		} finally {
+			view.restore();
+		}
+	});
+
+	it("scopes exit to the selected handle and never uses an older failure for a cancellation", async () => {
+		const view = renderPane(worker, undefined, undefined, target);
+		try {
+			const key = ["session-reviews", worker.id];
+			act(() => { view.queryClient.setQueryData(key, { ...exited, reviewerHandleId: "another-pane" }); });
+			expect(await screen.findByTestId("xterm")).toBeVisible();
+			act(() => { view.queryClient.setQueryData(key, {
+				...exited,
+				runs: [{ ...failed, status: "cancelled", body: "" }, failed],
+			}); });
+			expect(await screen.findByText("AO review: cancelled")).toBeVisible();
+			expect(screen.queryByText(failed.body)).toBeNull();
+			expect(screen.queryByTestId("xterm")).toBeNull();
+		} finally {
+			view.restore();
+		}
+	});
+});
+
 describe("TerminalPane Cloud reviewer connections", () => {
 	it("dials each Cloud reviewer through the control plane by its own terminal ID", async () => {
 		const cloudSession = { ...worker, cloud: { orgId: "cloud-org" } } as WorkspaceSession;

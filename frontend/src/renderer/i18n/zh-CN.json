@@ -1054,6 +1054,8 @@
 	"pr.card.aoReviewApproved": "AO 审查：已批准",
 	"pr.card.aoReviewChangesRequested": "AO 审查：请求修改",
 	"pr.card.aoReviewOutdated": "AO 审查基于旧提交",
+	"pr.card.aoReviewFailed": "AO 审查：失败",
+	"pr.card.aoReviewCancelled": "AO 审查：已取消",
 	"pr.card.aoReviewRunning": "AO 审查：进行中",
 	"pr.card.changesRequested": "请求修改",
 	"pr.card.checksFailing": "检查失败",
