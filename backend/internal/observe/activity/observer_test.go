@@ -461,3 +461,16 @@ func TestQuotaStopUsesCurrentViewport(t *testing.T) {
 		t.Fatalf("unexpected screen fact: %+v", f)
 	}
 }
+
+func TestQuotaStopActiveRetryEmitsNothing(t *testing.T) {
+	now := time.Unix(500, 0).UTC()
+	sink := &fakeSink{}
+	runtime := &quotaViewport{screen: "HTTP 429 / [1308] Usage limit reached\n✻ Resending… (esc to interrupt · 2s)\n────────────────────────────────\n❯\n────────────────────────────────"}
+	observer := New(fakeSessions{rows: []domain.SessionRecord{activeSession(now, domain.HarnessClaudeCode)}}, sink, runtime, fakeAgents{domain.HarnessClaudeCode: claudecode.New()}, Config{Clock: func() time.Time { return now }, Logger: testLogger()})
+	if err := observer.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(sink.signals) != 0 {
+		t.Fatalf("active retry emitted %s, fact=%+v", sink.signals[0].State, sink.signals[0].TurnFailure)
+	}
+}

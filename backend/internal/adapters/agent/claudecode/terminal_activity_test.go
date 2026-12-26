@@ -295,6 +295,9 @@ func TestQuotaStopNewerResponseBoundsScreen(t *testing.T) {
 		want domain.ActivityState
 	}{
 		{claudeRateLimitBanner, domain.ActivityWaitingInput},
+		{"HTTP 429 / [1302] Rate limit reached for requests", domain.ActivityWaitingInput},
+		{"HTTP 500 / Server error", domain.ActivityIdle},
+		{"HTTP 429 is a status code", domain.ActivityIdle},
 		{"⏺ Done", domain.ActivityIdle},
 	} {
 		t.Run(tc.row, func(t *testing.T) {
@@ -306,5 +309,16 @@ func TestQuotaStopNewerResponseBoundsScreen(t *testing.T) {
 				t.Errorf("stale quota fact: %+v", got)
 			}
 		})
+	}
+}
+
+func TestQuotaStopActiveRetry(t *testing.T) {
+	plugin := &Plugin{}
+	const output = "HTTP 429 / [1308] Usage limit reached\n✻ Resending… (esc to interrupt · 2s)\n────────────────────────────────\n❯\n────────────────────────────────"
+	if state, ok := plugin.DetectTerminalActivity(output); ok {
+		t.Errorf("active retry classified as %q", state)
+	}
+	if fact := plugin.TerminalRefusal(output, time.Unix(100, 0)); fact != nil {
+		t.Errorf("stale quota fact: %+v", fact)
 	}
 }

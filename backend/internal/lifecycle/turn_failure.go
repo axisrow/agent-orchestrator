@@ -74,6 +74,14 @@ func (m *Manager) foldTurnFailure(ctx context.Context, checkpoint *domain.Sessio
 			incoming.At.Before(rec.FirstSignalAt) || incoming.At.Before(checkpoint.LatestUserPromptAt) {
 			return false
 		}
+		if checkpoint.ConversationCheckpointState == domain.ConversationCheckpointCoordination {
+			// A pre-upgrade coordination checkpoint has no reliable turn boundary.
+			var facts subagentActivityFacts
+			if err := json.Unmarshal([]byte(checkpoint.ClaudeActivityFacts), &facts); err != nil ||
+				facts.CoordinationPromptAt == 0 || incoming.At.UnixNano() < facts.CoordinationPromptAt {
+				return false
+			}
+		}
 	}
 	if s.State == domain.ActivityWaitingInput {
 		incoming.Status = domain.TurnDiagIdentified

@@ -485,6 +485,11 @@ func TestQuotaStopScreenPersistsUntilNewTurn(t *testing.T) {
 }
 
 func TestQuotaStopDelayedHook(t *testing.T) {
+	t.Run("human", func(t *testing.T) { testQuotaStopDelayedHook(t, false) })
+	t.Run("coordination", func(t *testing.T) { testQuotaStopDelayedHook(t, true) })
+}
+
+func testQuotaStopDelayedHook(t *testing.T, coordination bool) {
 	base := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
 	m, st, _ := newManager()
 	rec := turnFailureSession(st, "mer-1", base.Add(-time.Hour))
@@ -496,7 +501,22 @@ func TestQuotaStopDelayedHook(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	apply("user-prompt-submit", base.Add(-time.Minute), domain.ActivityActive, nil)
+	if coordination {
+		humanAt := base.Add(-10 * time.Minute)
+		apply("user-prompt-submit", humanAt, domain.ActivityActive, nil)
+		if err := m.ApplyActivitySignal(ctx, rec.ID, ports.ActivitySignal{
+			Valid: true, State: domain.ActivityActive, Timestamp: base.Add(-time.Minute),
+			Event: "user-prompt-submit", LaunchID: "launch-1", ConversationCheckpointOrigin: domain.ConversationCheckpointOriginCoordination,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		stored, _, _ := st.GetSession(ctx, rec.ID)
+		if stored.Metadata.ConversationCheckpointState != domain.ConversationCheckpointCoordination || !stored.Metadata.LatestUserPromptAt.Equal(humanAt) {
+			t.Fatal("coordination changed human prompt time or lost checkpoint")
+		}
+	} else {
+		apply("user-prompt-submit", base.Add(-time.Minute), domain.ActivityActive, nil)
+	}
 	screenAt := base.Add(time.Minute)
 	screen := domain.TurnFailure{At: screenAt, Source: domain.TurnFailureSourceScreen, Code: 429, ProviderCode: 1308, Reason: domain.TurnRefusalUsageLimit}
 	apply("terminal-waiting-input", screenAt, domain.ActivityWaitingInput, &screen)

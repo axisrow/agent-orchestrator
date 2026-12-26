@@ -48,6 +48,8 @@ func (p *Plugin) DetectTerminalActivity(output string) (domain.ActivityState, bo
 var claudeRefusedTurnCodeRe = regexp.MustCompile(`\b429\b`)
 
 // Some providers show the HTTP status directly instead of Claude's API Error prefix.
+var claudeHTTPStatusRe = regexp.MustCompile(`(?i)^(?:⏺\s*)?http\s+\d{3}\b`)
+var claudeRateStopRe = regexp.MustCompile(`(?i)^(?:⏺\s*)?http\s+429\s*/\s*\[1302\]\s*rate limit reached\b`)
 var claudeUsageStopRe = regexp.MustCompile(`(?i)^(?:⏺\s*)?http\s+429\s*/\s*\[1308\]\s*usage limit reached\b`)
 
 // claudeAPIErrorFrame returns Claude's API-error banner as the CURRENT
@@ -64,6 +66,9 @@ var claudeUsageStopRe = regexp.MustCompile(`(?i)^(?:⏺\s*)?http\s+429\s*/\s*\[1
 // of them. Matched on the status, not the wording: read by the composer proof
 // alone, the stop was a finished turn, and a ready PR then hid it.
 func claudeAPIErrorFrame(output string) string {
+	if claudeActiveFrameVisible(terminalSurfaceTail(output, claudeTerminalSurfaceLookbackLines)) {
+		return ""
+	}
 	lines := terminalui.PlainTerminalLines(output)
 	prompt := -1
 	for i := len(lines) - 1; i >= 0; i-- {
@@ -95,8 +100,13 @@ func claudeAPIErrorFrame(output string) string {
 			break
 		}
 		window = row + " " + window
-		if claudeUsageStopRe.MatchString(window) {
-			return window
+		// A newer HTTP response bounds the frame even without Claude's
+		// API Error prefix. Require a provider banner to park the turn.
+		if claudeHTTPStatusRe.MatchString(window) {
+			if claudeUsageStopRe.MatchString(window) || claudeRateStopRe.MatchString(window) {
+				return window
+			}
+			return ""
 		}
 		// Include the current response and its wrapped rows, but never
 		// borrow an older refusal from above that response.

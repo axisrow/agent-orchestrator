@@ -49,6 +49,8 @@ type subagentActivityFacts struct {
 	// tool-use id. Cleared at turn boundaries, so a lost post cannot wedge a
 	// stale entry past the turn it belonged to.
 	InflightTools map[string]subagentToolFlight `json:"inflightTools,omitempty"`
+	// Coordination prompts start a new turn without moving LatestUserPromptAt.
+	CoordinationPromptAt int64 `json:"coordinationPromptAt,omitempty"`
 	// TurnFailure is the durable copy of a refused turn's failure record;
 	// lifecycle mirrors the checkpoint into it (fork issue #496).
 	TurnFailure *domain.TurnFailure `json:"turnFailure,omitempty"`
@@ -75,7 +77,9 @@ func reduceSubagentActivity(
 	// Tool events may start the blob: their in-flight tracking is read-model
 	// liveness (#344), not just subagent bookkeeping, and the first turn's tool
 	// calls deserve it as much as later ones.
-	if stored == "" && s.SubagentID == "" &&
+	coordinationPrompt := rec.Harness == domain.HarnessClaudeCode && s.SubagentID == "" &&
+		s.Event == "user-prompt-submit" && s.ConversationCheckpointOrigin == domain.ConversationCheckpointOriginCoordination
+	if stored == "" && s.SubagentID == "" && !coordinationPrompt &&
 		(s.Event != "stop" || s.RunningSubagentIDs == nil) && !isToolUseEvent(s.Event) {
 		return s, "", nil
 	}
@@ -204,6 +208,9 @@ func reduceSubagentActivity(
 				delete(facts.Children, id)
 			}
 		}
+	}
+	if coordinationPrompt && at > facts.CoordinationPromptAt {
+		facts.CoordinationPromptAt = at
 	}
 	pruneSubagentFacts(&facts, at)
 	state := facts.ParentState
