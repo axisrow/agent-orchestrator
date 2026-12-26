@@ -2398,7 +2398,7 @@ func TestFetchReviewThreadsUsesLatestWindowWithoutFallbackWhenOldestResolved(t *
 	fake := newFakeGH(t)
 	fake.on(http.MethodPost, "/graphql", func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		if !strings.Contains(string(body), "reviewThreads(last:50, before:null)") {
+		if !strings.Contains(string(body), "reviewThreads(last:50, before:null)") || !strings.Contains(string(body), "isOutdated") {
 			t.Fatalf("review query should fetch latest 50, body=%s", body)
 		}
 		if !strings.Contains(string(body), "reviews(last:20, states:[APPROVED,CHANGES_REQUESTED,COMMENTED])") {
@@ -2438,7 +2438,7 @@ func TestFetchReviewThreadsUsesLatestWindowWithoutFallbackWhenOldestResolved(t *
 					},
 				}},
 				"reviewThreads": map[string]any{
-					"nodes": []any{map[string]any{"id": "latest-resolved", "path": "main.go", "line": 1, "isResolved": true, "comments": map[string]any{"nodes": []any{map[string]any{
+					"nodes": []any{map[string]any{"id": "latest-resolved", "isOutdated": true, "path": "main.go", "line": 1, "isResolved": true, "comments": map[string]any{"nodes": []any{map[string]any{
 						"id": "comment-1", "body": "fix", "url": "https://github.com/o/r/pull/1#discussion_r1", "pullRequestReview": map[string]any{"databaseId": float64(4_876_751_117)}, "author": map[string]any{"login": "alice", "__typename": "User"},
 					}}}}},
 					"pageInfo": map[string]any{"hasPreviousPage": true, "startCursor": "latest-start"},
@@ -2457,7 +2457,7 @@ func TestFetchReviewThreadsUsesLatestWindowWithoutFallbackWhenOldestResolved(t *
 	if !review.Partial {
 		t.Fatalf("review Partial = false, want true because older pages exist")
 	}
-	if len(review.Threads) != 1 || review.Threads[0].ID != "latest-resolved" {
+	if len(review.Threads) != 1 || review.Threads[0].ID != "latest-resolved" || !review.Threads[0].Outdated {
 		t.Fatalf("threads = %#v", review.Threads)
 	}
 	if len(review.Reviews) != 2 || review.Reviews[0].Author != "alice" || review.Reviews[0].URL != "https://github.com/o/r/pull/1#pullrequestreview-1" || review.Reviews[0].Body != "please address the failing test" || review.Reviews[0].TargetSHA != "head-sha-1" {
@@ -2918,7 +2918,7 @@ func TestFetchReviewThreadsBatchServesRefsFromOneQuery(t *testing.T) {
 		if !strings.Contains(string(body), `pr0: repository(owner:`) || !strings.Contains(string(body), `pr1: repository(owner:`) {
 			t.Fatalf("batch query should carry one alias per ref, body=%s", body)
 		}
-		if !strings.Contains(string(body), "reviewThreads(last:50)") {
+		if !strings.Contains(string(body), "reviewThreads(last:50)") || !strings.Contains(string(body), "isOutdated") {
 			t.Fatalf("batch query should fetch the latest thread window, body=%s", body)
 		}
 		if strings.Contains(string(body), "before:") {

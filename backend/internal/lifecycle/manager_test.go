@@ -6671,3 +6671,138 @@ func TestActivity_LatePromptDoesNotUndoALaterStop(t *testing.T) {
 		})
 	}
 }
+
+func TestReviewDigestAfterNativeClear(t *testing.T) {
+	m, st, msg := newManager()
+	rec := working("mer-1")
+	rec.Activity.State = domain.ActivityIdle
+	rec.Metadata.RuntimeLaunchID = "launch"
+	rec.Metadata.AgentSessionID = "old"
+	st.sessions[rec.ID] = rec
+	st.prs[rec.ID] = []domain.PullRequest{{URL: "pr1", SessionID: rec.ID, Number: 7}}
+	st.comments["pr1"] = []domain.PullRequestComment{
+		{ID: "1", ThreadID: "T1", Body: "first", AutoInjectReview: true},
+		{ID: "2", ThreadID: "T2", Body: "second", AutoInjectReview: true},
+		{ID: "3", ThreadID: "T3", Body: "closed", Resolved: true, AutoInjectReview: true},
+		{ID: "4", ThreadID: "T4", Body: "opted out"},
+	}
+	poll := func() {
+		if err := m.ApplyPRObservation(ctx, rec.ID, ports.PRObservation{Fetched: true, URL: "pr1"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	poll()
+	if len(msg.msgs) != 1 {
+		t.Fatal(msg.msgs)
+	}
+	msg.msgs = nil
+	start := func(source, native string) {
+		t.Helper()
+		if err := m.ApplyActivitySignal(ctx, rec.ID, ports.ActivitySignal{Event: "session-start", HookSource: source, LaunchID: "launch", AgentSessionID: native, Timestamp: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start("resume", "resumed")
+	if len(msg.msgs) != 0 {
+		t.Fatal("replayed comments on resume")
+	}
+	start("clear", "fresh")
+	start("clear", "fresh")
+	if len(msg.msgs) != 1 || !strings.Contains(msg.msgs[0], "Thread ID: T1") || !strings.Contains(msg.msgs[0], "Thread ID: T2") || strings.Contains(msg.msgs[0], "T3") || strings.Contains(msg.msgs[0], "T4") {
+		t.Fatalf("fresh conversation: %v", msg.msgs)
+	}
+	poll()
+	if len(msg.msgs) != 1 {
+		t.Fatalf("duplicate: %v", msg.msgs)
+	}
+	current := st.sessions[rec.ID]
+	current.AutoInjectReview = false
+	st.sessions[rec.ID] = current
+	start("clear", "disabled")
+	if len(msg.msgs) != 1 {
+		t.Fatalf("ignored disabled review injection: %v", msg.msgs)
+	}
+}
+
+type replayInputLease func()
+
+func (f replayInputLease) AcquireSessionInput(domain.SessionID) (func(), bool) {
+	f()
+	return func() {}, true
+}
+
+func TestReviewDigestAfterBlockedClear(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		state  domain.ActivityState
+		cancel string
+	}{
+		{"waiting", domain.ActivityWaitingInput, ""},
+		{"blocked", domain.ActivityBlocked, ""},
+		{"changed conversation", domain.ActivityBlocked, "native"},
+		{"changed launch", domain.ActivityBlocked, "launch"},
+		{"changed during admission", domain.ActivityBlocked, "admission"},
+		{"disabled", domain.ActivityWaitingInput, "policy"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, st, msg := newManager()
+			rec := working("mer-1")
+			rec.Metadata.RuntimeLaunchID = "launch"
+			rec.Metadata.AgentSessionID = "old"
+			st.sessions[rec.ID] = rec
+			st.prs[rec.ID] = []domain.PullRequest{{URL: "pr1", SessionID: rec.ID, Number: 7}}
+			st.comments["pr1"] = []domain.PullRequestComment{{ID: "1", ThreadID: "T1", Body: "fix", AutoInjectReview: true}}
+			poll := func() {
+				t.Helper()
+				if err := m.ApplyPRObservation(ctx, rec.ID, ports.PRObservation{Fetched: true, URL: "pr1"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			poll()
+			if len(msg.msgs) != 1 {
+				t.Fatal("missing initial digest")
+			}
+			msg.msgs = nil
+			rec.Activity.State = tc.state
+			st.sessions[rec.ID] = rec
+			if err := m.ApplyActivitySignal(ctx, rec.ID, ports.ActivitySignal{Event: "session-start", HookSource: "clear", LaunchID: "launch", AgentSessionID: "fresh", Timestamp: time.Now()}); err != nil {
+				t.Fatal(err)
+			}
+			poll()
+			if len(msg.msgs) != 0 {
+				t.Fatalf("sent while blocked: %v", msg.msgs)
+			}
+			// Reload the persisted reaction state before the first eligible poll.
+			m = New(st, msg)
+			rec = st.sessions[rec.ID]
+			rec.Activity.State = domain.ActivityIdle
+			switch tc.cancel {
+			case "native":
+				rec.Metadata.AgentSessionID = "other"
+			case "launch":
+				rec.Metadata.RuntimeLaunchID = "replacement"
+			case "admission":
+				m.guard.SetInputLease(replayInputLease(func() {
+					next := st.sessions[rec.ID]
+					next.Metadata.AgentSessionID = "replacement"
+					st.sessions[rec.ID] = next
+				}))
+			case "policy":
+				rec.AutoInjectReview = false
+			}
+			st.sessions[rec.ID] = rec
+			poll()
+			rec = st.sessions[rec.ID]
+			rec.AutoInjectReview = true
+			st.sessions[rec.ID] = rec
+			poll()
+			if tc.cancel != "" {
+				if len(msg.msgs) != 0 {
+					t.Fatalf("replayed stale digest: %v", msg.msgs)
+				}
+			} else if len(msg.msgs) != 1 || !strings.Contains(msg.msgs[0], "Thread ID: T1") {
+				t.Fatalf("after unblock: %v", msg.msgs)
+			}
+		})
+	}
+}

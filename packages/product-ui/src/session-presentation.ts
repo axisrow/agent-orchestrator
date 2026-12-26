@@ -475,9 +475,9 @@ export function attentionZone(input: SessionStatus | SessionStatusModel): Attent
 		case "no_signal":
 		case "ci_failed":
 		case "changes_requested":
-		case "commented":
 		case "unknown":
 			return "action";
+		case "commented":
 		case "review_pending":
 		case "merge_blocked":
 		case "pr_open":

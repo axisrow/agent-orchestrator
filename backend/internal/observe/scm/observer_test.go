@@ -432,10 +432,10 @@ func TestDomainFromObservationSnapshotsReviewInjectionPolicy(t *testing.T) {
 		Decision: string(domain.ReviewChangesRequest),
 		Reviews:  []ports.SCMReviewSummaryObservation{{ID: "r1", Author: "alice", State: string(domain.ReviewChangesRequest)}},
 		Threads: []ports.SCMReviewThreadObservation{{
-			ID: "t1", Comments: []ports.SCMReviewCommentObservation{{ID: "c1", Author: "alice", Body: "fix"}},
+			ID: "t1", Outdated: true, Comments: []ports.SCMReviewCommentObservation{{ID: "c1", Author: "alice", Body: "fix"}},
 		}},
 	}
-	_, _, reviews, _, comments := domainFromObservation(
+	_, _, reviews, threads, comments := domainFromObservation(
 		"p-1",
 		domain.SessionRecord{AutoInjectReview: false},
 		obs,
@@ -443,6 +443,9 @@ func TestDomainFromObservationSnapshotsReviewInjectionPolicy(t *testing.T) {
 		persistenceOptions{},
 		time.Unix(1, 0).UTC(),
 	)
+	if len(threads) != 1 || !threads[0].Outdated || threads[0].Resolved {
+		t.Fatalf("outdated thread: %+v", threads)
+	}
 	if len(reviews) != 1 || reviews[0].AutoInjectReview {
 		t.Fatalf("reviews = %+v, want one review snapshotted as not injected", reviews)
 	}

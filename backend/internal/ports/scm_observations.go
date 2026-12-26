@@ -296,6 +296,8 @@ type SCMReviewSummaryObservation struct {
 
 // SCMReviewThreadObservation is a normalized review thread with comments.
 type SCMReviewThreadObservation struct {
+	// Outdated records an explicit provider flag, never inferred from a missing line.
+	Outdated bool
 	// ID is the provider's stable review thread identifier.
 	ID string
 	// Path is the file path the thread is anchored to.

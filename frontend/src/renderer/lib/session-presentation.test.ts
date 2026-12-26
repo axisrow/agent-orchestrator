@@ -162,6 +162,20 @@ describe("session presentation", () => {
 		});
 	});
 
+	it("keeps an idle session with unresolved comments in review after approval", () => {
+		const session = sessionWith({
+			status: "commented",
+			scmStatus: "commented",
+			activity: { state: "idle", lastActivityAt: "" },
+			prs: [{ ...openPr, ci: "passing", review: "approved", mergeability: "mergeable", reviewComments: true }],
+		});
+		expect(getSessionStatusDotView(session)).toEqual({
+			className: "bg-status-in-review",
+			breathe: false,
+			title: "In review · Idle",
+		});
+	});
+
 	it("paints the dot from the SCM status before the aggregate status", () => {
 		expect(
 			getSessionStatusDotView(sessionWith({ status: "merge_blocked", scmStatus: "merge_blocked" })).className,

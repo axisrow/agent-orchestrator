@@ -4815,12 +4815,15 @@ func TestClaimRowsFromSCMSnapshotsSessionReviewPolicy(t *testing.T) {
 		PR: ports.SCMPRObservation{URL: "https://github.com/acme/repo/pull/7", Number: 7},
 		Review: ports.SCMReviewObservation{
 			Reviews: []ports.SCMReviewSummaryObservation{{ID: "r1", State: string(domain.ReviewChangesRequest), Body: "review body"}},
-			Threads: []ports.SCMReviewThreadObservation{{ID: "t1", IsBot: true, Comments: []ports.SCMReviewCommentObservation{{ID: "c1", Author: "human", IsBot: false, Body: "inline comment"}}}},
+			Threads: []ports.SCMReviewThreadObservation{{ID: "t1", Outdated: true, IsBot: true, Comments: []ports.SCMReviewCommentObservation{{ID: "c1", Author: "human", IsBot: false, Body: "inline comment"}}}},
 		},
 	}
 	for _, autoInject := range []bool{false, true} {
 		t.Run(fmt.Sprintf("auto_inject_%t", autoInject), func(t *testing.T) {
-			_, _, reviews, _, comments := claimRowsFromSCM("mer-1", obs, ports.ReviewWriteReplace, now, domain.SessionRecord{AutoInjectReview: autoInject})
+			_, _, reviews, threads, comments := claimRowsFromSCM("mer-1", obs, ports.ReviewWriteReplace, now, domain.SessionRecord{AutoInjectReview: autoInject})
+			if len(threads) != 1 || !threads[0].Outdated || threads[0].Resolved {
+				t.Fatalf("outdated thread: %+v", threads)
+			}
 			if len(reviews) != 1 || reviews[0].AutoInjectReview != autoInject {
 				t.Fatalf("reviews = %+v, want policy %t", reviews, autoInject)
 			}
@@ -5435,13 +5438,12 @@ func TestListPRsOrdersActiveBeforeClosedThenUpdatedDesc(t *testing.T) {
 	st := newFakeStore()
 	st.sessions["mer-1"] = domain.SessionRecord{ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker}
 	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
-	st.pr = map[domain.SessionID]domain.PRFacts{}
-	stList := &multiPRFakeStore{fakeStore: st, prs: []domain.PullRequest{
-		{URL: "closed-new", SessionID: "mer-1", Number: 1, Closed: true, UpdatedAt: now.Add(2 * time.Hour)},
-		{URL: "open-old", SessionID: "mer-1", Number: 2, UpdatedAt: now},
-		{URL: "open-new", SessionID: "mer-1", Number: 3, UpdatedAt: now.Add(time.Hour)},
-	}}
-	got, err := (&Service{store: stList}).ListPRs(context.Background(), "mer-1")
+	st.prFacts["mer-1"] = []domain.PRFacts{
+		{URL: "closed-new", Number: 1, Closed: true, UpdatedAt: now.Add(2 * time.Hour)},
+		{URL: "open-old", Number: 2, UpdatedAt: now},
+		{URL: "open-new", Number: 3, UpdatedAt: now.Add(time.Hour)},
+	}
+	got, err := (&Service{store: st}).ListPRs(context.Background(), "mer-1")
 	if err != nil {
 		t.Fatal(err)
 	}
