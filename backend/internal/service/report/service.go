@@ -136,7 +136,8 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (domain.ReportR
 	}
 	now := s.now().UTC()
 	if progress {
-		if err := s.prepareProgress(ctx, input, session.ProjectID, now); err != nil {
+		now, err = s.prepareProgress(ctx, input, session.ProjectID, now)
+		if err != nil {
 			return domain.ReportRecord{}, err
 		}
 	}

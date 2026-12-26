@@ -21,7 +21,7 @@ import (
 )
 
 func TestProgressRoundTrip(t *testing.T) {
-	for _, scenario := range []string{"complete", "failed", "overdue", "tied", "late", "long"} {
+	for _, scenario := range []string{"complete", "failed", "overdue", "tied", "late", "long", "rollback", "late-fail", "rollback-wait"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := context.Background()
 			cfg := setConfigEnv(t)
@@ -97,6 +97,36 @@ func TestProgressRoundTrip(t *testing.T) {
 			if d, err := svc.CheckProgress(ctx); err != nil || d != 5*time.Minute {
 				t.Fatalf("next=%v err=%v", d, err)
 			}
+			if scenario == "rollback" || scenario == "rollback-wait" {
+				now = start.Add(61 * time.Second)
+				run("confirm", "tick", "run1/tick")
+				now = start.Add(time.Minute)
+				if scenario == "rollback-wait" {
+					run("wait", "metrics", "test-7", start.Add(3*time.Minute).Format(time.RFC3339))
+					now = start.Add(62 * time.Second)
+					if p := read("waiting"); p.WaitingFor != "test-7" {
+						t.Fatalf("lost wait: %+v", p)
+					}
+					return
+				}
+				run("fail", "metrics", "crash")
+				now = start.Add(62 * time.Second)
+				if p := read("failed"); p.Failure != "crash" || !p.VerifiedAt.Equal(start.Add(61*time.Second)) {
+					t.Fatalf("lost failure: %+v", p)
+				}
+				if _, _, err := executeCLI(t, deps, "progress", id, "confirm", "metrics", "invalid"); err == nil {
+					t.Fatal("validation ignored failure")
+				}
+				now = start.Add(16 * time.Minute)
+				if _, err := svc.CheckProgress(ctx); err != nil {
+					t.Fatal(err)
+				}
+				records, err := store.ListProgressReports(ctx)
+				if err != nil || len(records) != 3 {
+					t.Fatalf("unexpected overdue notice: %v, rows=%d", err, len(records))
+				}
+				return
+			}
 			if scenario == "tied" {
 				run("fail", "tick", "crash")
 				read("failed")
@@ -113,16 +143,25 @@ func TestProgressRoundTrip(t *testing.T) {
 				}
 				return
 			}
-			if scenario == "late" {
+			if scenario == "late" || scenario == "late-fail" {
 				now = start.Add(6 * time.Minute)
-				run("confirm", "tick", "run1/tick")
-				read("working")
+				if scenario == "late-fail" {
+					run("fail", "tick", "crash")
+					read("failed")
+				} else {
+					run("confirm", "tick", "run1/tick")
+					read("working")
+				}
+				if _, err := svc.CheckProgress(ctx); err != nil {
+					t.Fatal(err)
+				}
+				now = now.Add(time.Minute)
 				if _, err := svc.CheckProgress(ctx); err != nil {
 					t.Fatal(err)
 				}
 				records, err := store.ListProgressReports(ctx)
 				if err != nil || len(records) != 3 || !strings.Contains(records[1].Note, `"overdue"`) {
-					t.Fatalf("missing notice before late confirmation: %v, rows=%d", err, len(records))
+					t.Fatalf("missing notice before late event: %v, rows=%d", err, len(records))
 				}
 				return
 			}
