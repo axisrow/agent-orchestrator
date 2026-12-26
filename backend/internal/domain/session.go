@@ -595,6 +595,9 @@ type Session struct {
 	ChatProviderPreserved bool          `json:"chatProviderPreserved"`
 	Status                SessionStatus `json:"status" enum:"working,pr_open,draft,ci_failed,review_pending,merge_blocked,changes_requested,commented,approved,mergeable,merged,needs_input,exited,idle,terminated,no_signal,unknown_error"`
 	SCMStatus             SessionStatus `json:"scmStatus,omitempty" enum:"pr_open,draft,ci_failed,review_pending,merge_blocked,changes_requested,commented,approved,mergeable,merged"`
+	// QuotaResetState describes the reset clock for a current usage-limit stop.
+	// Elapsed time alone never confirms capacity or starts a new turn.
+	QuotaResetState string `json:"quotaResetState,omitempty" enum:"unknown,scheduled,elapsed_unconfirmed"`
 	// KanbanColumn is where the session sits in its delivery lifecycle and
 	// which loop is turning it: an AO-driven one (validating) or the
 	// review-feedback loop whose next turn is a person's (needs_review). It is

@@ -767,6 +767,7 @@ func TestHooks_ClaudeStopFailureWithoutCauseKeepsFieldsEmpty(t *testing.T) {
 // issue, offline; no request id and no provider text ever crosses.
 func TestHooks_ClaudeStopFailurePassesRefusalCause(t *testing.T) {
 	observedAt := time.Date(2026, 12, 25, 5, 0, 0, 0, time.UTC)
+	const prefix = "API Error: Request rejected (429) · "
 	cases := []struct {
 		name       string
 		details    string
@@ -775,15 +776,16 @@ func TestHooks_ClaudeStopFailurePassesRefusalCause(t *testing.T) {
 		wantReset  time.Time
 	}{
 		{"request rate limit states no reset",
-			`[1302][Rate limit reached for requests][req_91af]`,
+			prefix + `[1302][Rate limit reached for requests][req_91af]`,
 			"rate_limit", 1302, time.Time{}},
 		{"usage window states its reset",
-			`[1308][Usage limit reached for 5 hour. Your limit will reset at 7am (UTC)][req_91af]`,
+			prefix + `[1308][Usage limit reached for 5 hour. Your limit will reset at 7am (UTC)][req_91af]`,
 			"usage_limit", 1308, observedAt.Add(2 * time.Hour)},
 		{"model not on plan offers no reset",
-			`[1311][Your current subscription plan does not yet include access to model-x][req_91af]`,
+			prefix + `[1311][Your current subscription plan does not yet include access to model-x][req_91af]`,
 			"model_unavailable", 1311, time.Time{}},
-		{"unrecognized 429 names no reason", ``, "", 0, time.Time{}},
+		{"direct HTTP usage window", `HTTP 429 / [1308] Usage limit reached for 5 hour. Your limit will reset at 7am (UTC)[req_91af]`, "usage_limit", 1308, observedAt.Add(2 * time.Hour)},
+		{"unrecognized 429 names no reason", prefix, "", 0, time.Time{}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -792,7 +794,7 @@ func TestHooks_ClaudeStopFailurePassesRefusalCause(t *testing.T) {
 			srv, capture := activityServer(t, http.StatusOK, `{"ok":true}`)
 			writeRunFileFor(t, cfg, srv)
 
-			payload := `{"session_id":"native-4","hook_event_name":"StopFailure","error":"api_error","error_details":"API Error: Request rejected (429) · ` + tc.details + `"}`
+			payload := `{"session_id":"native-4","hook_event_name":"StopFailure","error":"api_error","error_details":"` + tc.details + `"}`
 			_, _, err := executeCLI(t, Deps{
 				In:           strings.NewReader(payload),
 				ProcessAlive: func(int) bool { return true },

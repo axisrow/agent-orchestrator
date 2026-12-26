@@ -3,6 +3,7 @@ package claudecode
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
@@ -260,6 +261,87 @@ func TestDetectTerminalActivityFailsClosedOffIdle(t *testing.T) {
 			state, ok := plugin.DetectTerminalActivity(tt.output)
 			if ok {
 				t.Fatalf("DetectTerminalActivity = (%q, true), want not authoritative", state)
+			}
+		})
+	}
+}
+
+func TestQuotaStopScreenEvidence(t *testing.T) {
+	plugin := &Plugin{}
+	now := time.Unix(100, 0)
+	const banner = "HTTP 429 / [1308] Usage limit reached for 5 hour. Your limit will reset at 07:00"
+	output := claudeLimitStopScreen(banner, "❯\n")
+	if state, ok := plugin.DetectTerminalActivity(output); !ok || state != domain.ActivityWaitingInput {
+		t.Fatalf("state=%q, ok=%t", state, ok)
+	}
+	if fact := plugin.TerminalRefusal(output, now); fact == nil || fact.ProviderCode != 1308 || fact.ResetAt != nil {
+		t.Fatalf("fact=%+v", fact)
+	}
+	for _, other := range []string{
+		"Documented " + banner, banner + "\n❯ retry\n⏺ Done", claudeRateLimitBanner, claudeModelPlanBanner,
+		"[1308][Usage limit reached]\nAPI Error: Request rejected (429)",
+	} {
+		if fact := plugin.TerminalRefusal(claudeLimitStopScreen(other, "❯\n"), now); fact != nil {
+			t.Fatalf("unexpected quota evidence: %+v", fact)
+		}
+	}
+}
+
+func TestQuotaStopNewerResponseBoundsScreen(t *testing.T) {
+	plugin := &Plugin{}
+	const old = "HTTP 429 / [1308] Usage limit reached"
+	for _, tc := range []struct {
+		row  string
+		want domain.ActivityState
+	}{
+		{claudeRateLimitBanner, domain.ActivityWaitingInput},
+		{"HTTP 429 / [1302] Rate limit reached for requests", domain.ActivityWaitingInput},
+		{"HTTP 500 / Server error", domain.ActivityIdle},
+		{"⏺ API Error:\n⏺ HTTP 429 is a status code", domain.ActivityIdle},
+		{"HTTP 429 is a status code", domain.ActivityIdle},
+		{"⏺ Done", domain.ActivityIdle},
+	} {
+		t.Run(tc.row, func(t *testing.T) {
+			output := claudeLimitStopScreen(old+"\n"+tc.row, "❯\n")
+			if got, ok := plugin.DetectTerminalActivity(output); !ok || got != tc.want {
+				t.Errorf("state=%q ok=%v want=%q", got, ok, tc.want)
+			}
+			if got := plugin.TerminalRefusal(output, time.Unix(100, 0)); got != nil {
+				t.Errorf("stale quota fact: %+v", got)
+			}
+		})
+	}
+}
+
+func TestQuotaStopActiveRetry(t *testing.T) {
+	plugin := &Plugin{}
+	const output = "HTTP 429 / [1308] Usage limit reached\n✻ Resending… (esc to interrupt · 2s)\n────────────────────────────────\n❯\n────────────────────────────────"
+	if state, ok := plugin.DetectTerminalActivity(output); ok {
+		t.Errorf("active retry classified as %q", state)
+	}
+	if fact := plugin.TerminalRefusal(output, time.Unix(100, 0)); fact != nil {
+		t.Errorf("stale quota fact: %+v", fact)
+	}
+}
+
+func TestQuotaStopWrappedBanner(t *testing.T) {
+	plugin := &Plugin{}
+	const full = "⏺ API Error: HTTP 429 · [1308][Usage limit reached for 5 hour. Your limit will reset at 07:00]"
+	// Exercise every word boundary and the unspaced provider token boundary
+	// within the current three-row frame, including the work-status line.
+	for i, ch := range full {
+		if ch != ' ' && !strings.HasPrefix(full[i:], "][") {
+			continue
+		}
+		name := full[:i+1]
+		banner := name + "\n  " + full[i+1:]
+		t.Run(name, func(t *testing.T) {
+			screen := claudeLimitStopScreen(banner, "❯\n")
+			if state, ok := plugin.DetectTerminalActivity(screen); !ok || state != domain.ActivityWaitingInput {
+				t.Errorf("state=%q,ok=%v", state, ok)
+			}
+			if f := plugin.TerminalRefusal(screen, time.Unix(100, 0)); f == nil || f.ProviderCode != 1308 || f.Reason != domain.TurnRefusalUsageLimit || f.ResetAt != nil {
+				t.Errorf("wrapped refusal=%+v", f)
 			}
 		})
 	}

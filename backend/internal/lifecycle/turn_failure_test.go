@@ -447,3 +447,113 @@ func TestTurnFailureOlderDeliveryCannotRewrite(t *testing.T) {
 		t.Fatalf("fact = %+v, want the newer failure kept", got)
 	}
 }
+
+func TestQuotaStopScreenPersistsUntilNewTurn(t *testing.T) {
+	base := time.Now().UTC().Truncate(time.Second)
+	m, st, _ := newManager()
+	rec := turnFailureSession(st, "mer-1", base)
+	rec.Harness = domain.HarnessClaudeCode
+	st.sessions[rec.ID] = rec
+	apply := func(event string, state domain.ActivityState, offset time.Duration, f *domain.TurnFailure) {
+		t.Helper()
+		if err := m.ApplyActivitySignal(ctx, rec.ID, ports.ActivitySignal{
+			Valid: true, State: state, Timestamp: base.Add(offset), Event: event, LaunchID: "launch-1", TurnFailure: f,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	screen := &domain.TurnFailure{Source: domain.TurnFailureSourceScreen, Code: 429, ProviderCode: 1308, Reason: domain.TurnRefusalUsageLimit}
+	apply("terminal-waiting-input", domain.ActivityWaitingInput, time.Second, screen)
+	stored, _, _ := st.GetSession(ctx, rec.ID)
+	if !strings.Contains(stored.Metadata.ClaudeActivityFacts, `"source":"screen"`) {
+		t.Fatalf("missing durable screen evidence: %s", stored.Metadata.ClaudeActivityFacts)
+	}
+	reset := base.Add(time.Hour)
+	hook := *screen
+	hook.Source = domain.TurnFailureSourceHook
+	hook.ResetAt = &reset
+	apply("stop-failure", domain.ActivityWaitingInput, 2*time.Second, &hook)
+	apply("terminal-waiting-input", domain.ActivityWaitingInput, 2*time.Hour, screen)
+	got := recordedFailure(t, m, st, rec.ID)
+	if got == nil || got.Source != domain.TurnFailureSourceHook || got.ResetAt == nil || !got.ResetAt.Equal(reset) {
+		t.Fatalf("lost hook after reset: %+v", got)
+	}
+	apply("user-prompt-submit", domain.ActivityActive, 3*time.Hour, nil)
+	if got := recordedFailure(t, m, st, rec.ID); got != nil {
+		t.Fatalf("new turn retained quota stop: %+v", got)
+	}
+}
+
+func TestQuotaStopDelayedHook(t *testing.T) {
+	t.Run("human", func(t *testing.T) { testQuotaStopDelayedHook(t, false, false) })
+	t.Run("coordination", func(t *testing.T) { testQuotaStopDelayedHook(t, true, false) })
+	t.Run("late human prompt after coordination", func(t *testing.T) { testQuotaStopDelayedHook(t, true, true) })
+}
+
+func testQuotaStopDelayedHook(t *testing.T, coordination, delayedHuman bool) {
+	base := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	m, st, _ := newManager()
+	rec := turnFailureSession(st, "mer-1", base.Add(-time.Hour))
+	rec.Harness = domain.HarnessClaudeCode
+	st.sessions[rec.ID] = rec
+	apply := func(event string, at time.Time, state domain.ActivityState, failure *domain.TurnFailure) {
+		t.Helper()
+		signal := ports.ActivitySignal{Valid: true, State: state, Event: event, Timestamp: at, LaunchID: "launch-1", TurnFailure: failure}
+		if delayedHuman && event != "terminal-waiting-input" {
+			signal.AgentSessionID = "native-1"
+		}
+		if err := m.ApplyActivitySignal(ctx, rec.ID, signal); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if coordination {
+		humanAt := base.Add(-3 * time.Second)
+		nativeID := ""
+		if delayedHuman {
+			nativeID = "native-1"
+		} else {
+			apply("user-prompt-submit", humanAt, domain.ActivityActive, nil)
+		}
+		if err := m.ApplyActivitySignal(ctx, rec.ID, ports.ActivitySignal{
+			Valid: true, State: domain.ActivityActive, Timestamp: base.Add(-time.Second),
+			Event: "user-prompt-submit", LaunchID: "launch-1", AgentSessionID: nativeID, ConversationCheckpointOrigin: domain.ConversationCheckpointOriginCoordination,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		want := domain.ConversationCheckpointCoordination
+		if delayedHuman {
+			apply("user-prompt-submit", humanAt, domain.ActivityActive, nil)
+			want = domain.ConversationCheckpointPrompt
+		}
+		stored, _, _ := st.GetSession(ctx, rec.ID)
+		if stored.Metadata.ConversationCheckpointState != want || !stored.Metadata.LatestUserPromptAt.Equal(humanAt) {
+			t.Fatal("coordination changed human prompt time or lost checkpoint")
+		}
+	} else {
+		apply("user-prompt-submit", base.Add(-time.Second), domain.ActivityActive, nil)
+	}
+	screenAt := base.Add(time.Minute)
+	screen := domain.TurnFailure{At: screenAt, Source: domain.TurnFailureSourceScreen, Code: 429, ProviderCode: 1308, Reason: domain.TurnRefusalUsageLimit}
+	apply("terminal-waiting-input", screenAt, domain.ActivityWaitingInput, &screen)
+	reset := base.Add(time.Hour)
+	hook := screen
+	hook.Source = domain.TurnFailureSourceHook
+	hook.ResetAt = &reset
+	// A late delivery from the previous turn must not claim this screen.
+	hook.At = base.Add(-2 * time.Second)
+	apply("stop-failure", hook.At, domain.ActivityWaitingInput, &hook)
+	if got := recordedFailure(t, m, st, rec.ID); got == nil || got.Source != domain.TurnFailureSourceScreen {
+		t.Fatalf("previous turn replaced screen: %+v", got)
+	}
+	// The controller timestamps both the signal and the fact at observation.
+	hook.At = base
+	apply("stop-failure", hook.At, domain.ActivityWaitingInput, &hook)
+	got := recordedFailure(t, m, st, rec.ID)
+	if got == nil || got.Source != domain.TurnFailureSourceHook || !got.At.Equal(base) || got.ResetAt == nil || !got.ResetAt.Equal(reset) {
+		t.Fatalf("delayed hook lost: %+v", got)
+	}
+	stored, _, _ := st.GetSession(ctx, rec.ID)
+	if !stored.Activity.LastActivityAt.Equal(screenAt) || !strings.Contains(stored.Metadata.ClaudeActivityFacts, `"source":"hook"`) {
+		t.Fatalf("unexpected projection: %+v %s", stored.Activity, stored.Metadata.ClaudeActivityFacts)
+	}
+}
