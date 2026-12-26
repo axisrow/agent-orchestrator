@@ -341,8 +341,10 @@ type SessionRecord struct {
 	// and push tools denied, auto-review on, and review auto-inject off: review
 	// findings are collected in the session's review record, never routed back
 	// as a fix loop. Set at spawn; no update path can change it.
-	ReviewOnly bool              `json:"reviewOnly,omitempty"`
-	OutputType SessionOutputType `json:"outputType" enum:"none,pr,artifact,pr_artifact"`
+	ReviewOnly bool `json:"reviewOnly,omitempty"`
+	// QATargetSHA pins a QA worker to a detached checkout for its lifetime.
+	QATargetSHA string            `json:"-"`
+	OutputType  SessionOutputType `json:"outputType" enum:"none,pr,artifact,pr_artifact"`
 	// RequestedOutput is the deliverable requested at spawn. It is fixed after
 	// insertion so restore and agent switching rebuild the same worker prompt.
 	RequestedOutput RequestedOutput `json:"requestedOutput,omitempty" enum:"artifact"`

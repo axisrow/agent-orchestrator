@@ -11,6 +11,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	qacore "github.com/aoagents/agent-orchestrator/backend/internal/qa"
+	"github.com/aoagents/agent-orchestrator/backend/internal/qa/checkout"
 )
 
 // ReasonNoPR is the gate reason for a worker without a pull request.
@@ -107,6 +108,15 @@ func (c WorkspaceSHAChecker) CommitExists(ctx context.Context, worker domain.Ses
 	return c.Commits.CommitExists(ctx, root, sha+"^{commit}"), nil
 }
 
+// VerifyCheckout checks the linked QA worker rather than the implementation
+// worker, which can legitimately have moved on to another commit.
+func (c WorkspaceSHAChecker) VerifyCheckout(ctx context.Context, session domain.SessionRecord, sha string) error {
+	if !session.ReviewOnly || session.QATargetSHA != sha {
+		return errors.New("QA session is not pinned to the requested commit")
+	}
+	return checkout.Verify(ctx, session.Metadata.WorkspacePath, sha)
+}
+
 // SpawnConfig is the QA worker session started for one pass. It is
 // review-only with automatic code review off, so it can never commit, push or
 // merge and never starts a second review of the commit it tests. Its prompt
@@ -123,6 +133,7 @@ func SpawnConfig(worker domain.SessionRecord, project domain.ProjectRecord, run 
 		Prompt:        qaPrompt(run),
 		ReviewOnly:    true,
 		AutoReviewOff: true,
+		QATargetSHA:   run.TargetSHA,
 		DisplayName:   "QA " + shortSHA(run.TargetSHA),
 	}
 }
@@ -132,7 +143,7 @@ func qaPrompt(run domain.QARun) string {
 
 Answer one question: can the user do what this pull request was opened for? You do not review the code and you never replace the code review.
 
-1. Your worktree is disposable. Fetch the pull request's commit and check out exactly %[2]s detached. Never switch to the pull request's branch and never touch another worktree.
+1. AO has prepared your disposable worktree detached at %[2]s. Verify HEAD before testing. Never switch commits, fetch, or touch another worktree. Stop and report a setup problem if HEAD differs.
 2. From the pull request title and description write the scenarios to test: the user's action, the expected result and one important edge case. If the requirements do not determine the expected behaviour, record that explicitly.
 3. Build and run the change with synthetic data only: temporary data directories and their own ports, no production data, no real accounts, no writes to external systems.
 4. Walk every scenario through the interface or the CLI as a user would. Reading the diff and green tests do not count as a passed scenario.

@@ -77,7 +77,7 @@ func TestSessionLauncherStartsAReviewOnlyQASession(t *testing.T) {
 		t.Fatalf("trigger created=%t err=%v spawned=%d, want one session", res.Created, err, len(spawner.cfgs))
 	}
 	cfg := spawner.cfgs[0]
-	if !cfg.ReviewOnly || !cfg.AutoReviewOff || cfg.Kind != domain.KindWorker || cfg.ProjectID != "mer" || cfg.Branch != "" || cfg.Harness != domain.HarnessClaudeCode {
+	if !cfg.ReviewOnly || !cfg.AutoReviewOff || cfg.Kind != domain.KindWorker || cfg.ProjectID != "mer" || cfg.Branch != "" || cfg.QATargetSHA != oldSHA || cfg.Harness != domain.HarnessClaudeCode {
 		t.Fatalf("QA session config = %+v, want a review-only worker of the worker's project with code review off, on its own branch", cfg)
 	}
 	for _, want := range []string{res.Run.ID, prURL, oldSHA, string(f.worker), "ao qa submit", "--report -", "detached"} {

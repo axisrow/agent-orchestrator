@@ -75,6 +75,7 @@ type Launcher interface {
 // check the exact commit out.
 type SHAChecker interface {
 	CommitExists(ctx context.Context, worker domain.SessionRecord, sha string) (bool, error)
+	VerifyCheckout(ctx context.Context, session domain.SessionRecord, sha string) error
 }
 
 // ModeResolver reports the QA mode a worker runs under. Without one the mode
@@ -285,6 +286,23 @@ func (s *Service) Submit(ctx context.Context, workerID domain.SessionID, runID, 
 	}
 	if headOf(prs, prURL) != targetSHA {
 		return run, fmt.Errorf("%w: run %s tests %s at %s", ErrQAStale, runID, prURL, targetSHA)
+	}
+	// Do not trust a CLI-provided SHA alone. A completed report remains
+	// idempotent even after teardown of its QA session.
+	if run.Status == domain.ReviewRunRunning {
+		if run.QASessionID == "" || s.sha == nil {
+			return run, &GateError{Reason: ReasonSHAUnavailable}
+		}
+		session, found, err := s.store.GetSession(ctx, run.QASessionID)
+		if err != nil {
+			return run, err
+		}
+		if !found || session.IsTerminated {
+			return run, &GateError{Reason: FailureQASessionEnded}
+		}
+		if err := s.sha.VerifyCheckout(ctx, session, targetSHA); err != nil {
+			return run, fmt.Errorf("%w: %w", ErrQAInvalid, err)
+		}
 	}
 	verdict := domain.ReportVerdict(scenarios)
 	recorded, err := s.store.CompleteQARun(ctx, runID, verdict, scenarios, s.clock())

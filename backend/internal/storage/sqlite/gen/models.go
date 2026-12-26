@@ -782,6 +782,7 @@ type Session struct {
 	BranchNaming                     bool
 	TemporaryBranch                  string
 	ReviewOnly                       bool
+	QaTargetSha                      string
 	ProviderBaseURL                  string
 	ProviderModel                    string
 	ProvisionAttempts                sql.NullString

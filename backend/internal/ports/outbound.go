@@ -582,6 +582,8 @@ type WorkspaceConfig struct {
 	// BaseRef is the exact canonical ref selected before any best-effort fetch.
 	// Restore carries it forward without re-resolving repository defaults.
 	BaseRef string
+	// DetachedSHA requests an exact, branchless checkout instead of a branch.
+	DetachedSHA string
 	// RepoPath optionally overrides ProjectID-based repo resolution.
 	RepoPath string
 	// Path optionally supplies an existing managed worktree path for restore.

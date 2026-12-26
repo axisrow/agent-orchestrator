@@ -53,6 +53,8 @@ func (l *recordingLauncher) Launch(ctx context.Context, run domain.QARun) (domai
 // anyCommit stands in for worker checkouts that hold the commits under test.
 type anyCommit struct{}
 
+func (anyCommit) VerifyCheckout(context.Context, domain.SessionRecord, string) error { return nil }
+
 func (anyCommit) CommitExists(context.Context, domain.SessionRecord, string) (bool, error) {
 	return true, nil
 }

@@ -14,6 +14,61 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
+func TestQADetachedWorktree(t *testing.T) {
+	git := requireGit(t)
+	tmp := t.TempDir()
+	repo := setupOriginClone(t, git, tmp)
+	base, sha := pushRemoteBranchCommit(t, git, repo, "main", "feature")
+	w, err := New(Options{Binary: git, ManagedRoot: filepath.Join(tmp, "managed"), RepoResolver: StaticRepoResolver{"proj": repo}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := ports.WorkspaceConfig{ProjectID: "proj", SessionID: "qa-1", Kind: domain.KindWorker, DetachedSHA: sha}
+	ctx := context.Background()
+	for _, bad := range []string{"main", sha[:12], strings.Repeat("a", 40)} {
+		invalid := cfg
+		invalid.DetachedSHA = bad
+		if _, err := w.Create(ctx, invalid); err == nil {
+			t.Fatalf("created checkout with invalid or unavailable SHA %q", bad)
+		}
+	}
+	info, err := w.Create(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertPinned := func() {
+		t.Helper()
+		if info.Branch != "" || gitOutput(t, git, info.Path, "branch", "--show-current") != "" || gitOutput(t, git, info.Path, "rev-parse", "HEAD") != sha {
+			t.Fatalf("not pinned: %+v", info)
+		}
+	}
+	assertPinned()
+	if _, err := w.Restore(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Destroy(ctx, info); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Restore(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	assertPinned()
+	runGit(t, git, info.Path, "checkout", "--detach", base)
+	if _, err := w.Restore(ctx, cfg); err == nil {
+		t.Fatal("restored a drifted checkout")
+	}
+	if gitOutput(t, git, info.Path, "rev-parse", "HEAD") != base {
+		t.Fatal("overwrote a drifted checkout")
+	}
+	runGit(t, git, info.Path, "switch", "-c", "occupied", sha)
+	if _, err := w.Restore(ctx, cfg); err == nil {
+		t.Fatal("accepted a branch at the same SHA")
+	}
+	if err := w.Destroy(ctx, info); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestWorkspaceIntegrationCreateRestoreDestroy(t *testing.T) {
 	git := requireGit(t)
 	tmp := t.TempDir()

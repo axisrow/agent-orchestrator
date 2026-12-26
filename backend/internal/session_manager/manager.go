@@ -28,6 +28,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/orphanreap"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	aoprocess "github.com/aoagents/agent-orchestrator/backend/internal/process"
+	"github.com/aoagents/agent-orchestrator/backend/internal/qa/checkout"
 	"github.com/aoagents/agent-orchestrator/backend/internal/sessionartifacts"
 	"github.com/aoagents/agent-orchestrator/backend/internal/sessionguard"
 	"github.com/aoagents/agent-orchestrator/backend/internal/skillassets"
@@ -1329,6 +1330,12 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 		}
 	}
 
+	if cfg.QATargetSHA != "" {
+		if cfg.Kind != domain.KindWorker || !cfg.ReviewOnly || !cfg.AutoReviewOff || cfg.Branch != "" || cfg.Async || cfg.TaskPreparation != "" || projectKind != domain.ProjectKindSingleRepo {
+			return domain.SessionRecord{}, 0, 0, errors.New("QA requires a synchronous review-only worker in a single Git repository")
+		}
+		cfg.NameFromPrompt = false
+	}
 	asyncChat := cfg.Async && mode == domain.SessionModeChat && m.chat != nil && (cfg.Kind == domain.KindOrchestrator || cfg.Kind == domain.KindWorker)
 	timings.set("mode", mode)
 	timings.set("async", asyncChat)
@@ -1518,7 +1525,7 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 	branch := cfg.Branch
 	if prep != nil {
 		branch = prep.record.Metadata.Branch
-	} else if branch == "" {
+	} else if branch == "" && cfg.QATargetSHA == "" {
 		branch = DefaultSpawnBranch(id, cfg.Kind, sessionPrefix(project), projectKind, m.dataDir)
 	}
 
@@ -1567,7 +1574,10 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 		}
 	}
 	if ws.Path == "" {
-		baseRefs := m.refreshDefaultBranchesBestEffort(ctx, project)
+		var baseRefs map[string]string
+		if cfg.QATargetSHA == "" {
+			baseRefs = m.refreshDefaultBranchesBestEffort(ctx, project)
+		}
 		timings.mark("defaultBranch")
 		ws, workspaceProject, err = m.createSessionWorkspace(ctx, project, cfg, id, branch, baseRefs)
 		timings.mark("worktree")
@@ -1584,7 +1594,13 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 	}
 	// Per-project workspace provisioning: symlink shared files, then run any
 	// post-create commands (e.g. `pnpm install`) before the agent launches.
-	err = m.provisionWorkspace(ctx, project, ws.Path)
+	if cfg.QATargetSHA != "" {
+		// A PR must not inherit symlinks to the developer's files or run
+		// project setup commands outside the QA sandbox.
+		err = checkout.Verify(ctx, ws.Path, cfg.QATargetSHA)
+	} else {
+		err = m.provisionWorkspace(ctx, project, ws.Path)
+	}
 	timings.mark("provision")
 	if err != nil {
 		m.rollbackSeedSpawnWorkspace(ctx, rec, ws, workspaceProject, false, false)
@@ -1675,6 +1691,12 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 	if err := m.prepareWorkspace(ctx, agent, id, ws.Path, systemPrompt, systemPromptFile, adapterConfig, env); err != nil {
 		m.rollbackSeedSpawnWorkspace(ctx, rec, ws, workspaceProject, false, false)
 		return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnPrepare, err)
+	}
+	if rec.QATargetSHA != "" {
+		if err := checkout.Verify(ctx, ws.Path, rec.QATargetSHA); err != nil {
+			m.rollbackSeedSpawnWorkspace(ctx, rec, ws, workspaceProject, true, false)
+			return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnPrepare, err)
+		}
 	}
 	launchCfg := ports.LaunchConfig{
 		DataDir:          m.dataDir,
@@ -2078,6 +2100,9 @@ func (m *Manager) inheritedSpawnPermissions(ctx context.Context, projectID domai
 	if err != nil {
 		return "", false, false, fmt.Errorf("load parent session %s: %w", parentID, err)
 	}
+	if ok && parent.QATargetSHA != "" {
+		return "", false, false, errors.New("QA sessions cannot spawn child sessions")
+	}
 	if !ok || parent.ProjectID != projectID {
 		return "", false, false, nil
 	}
@@ -2224,6 +2249,7 @@ func (m *Manager) createSessionWorkspace(ctx context.Context, project domain.Pro
 			SessionPrefix: sessionPrefix(project),
 			Branch:        branch,
 			FreshBranch:   cfg.TaskPreparation != "",
+			DetachedSHA:   cfg.QATargetSHA,
 			BaseBranch:    baseBranch,
 			BaseRef:       baseRefs[filepath.Clean(project.Path)],
 		}
@@ -3131,7 +3157,7 @@ func (m *Manager) RetireForReplacement(ctx context.Context, id domain.SessionID)
 	}
 	m.stopPreviewBestEffort(ctx, id)
 	m.destroyBrowserBestEffort(ctx, id)
-	if rec.Metadata.WorkspacePath == "" || rec.Metadata.Branch == "" {
+	if rec.Metadata.WorkspacePath == "" || (rec.Metadata.Branch == "" && rec.QATargetSHA == "") {
 		if err := m.store.DeleteSessionWorktrees(ctx, rec.ID); err != nil {
 			return fmt.Errorf("retire replacement %s: clear restore markers: %w", id, err)
 		}
@@ -3960,6 +3986,11 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 	if err := m.prepareWorkspace(ctx, agent, rec.ID, ws.Path, systemPrompt, systemPromptFile, agentConfig, env); err != nil {
 		return RestoreResult{}, relaunchFailed("agent hooks", fmt.Errorf("%s %s: %w", operation, rec.ID, err))
 	}
+	if rec.QATargetSHA != "" {
+		if err := checkout.Verify(ctx, ws.Path, rec.QATargetSHA); err != nil {
+			return RestoreResult{}, relaunchFailed("QA checkout", err)
+		}
+	}
 	if requireNativeHistory && !forceFresh {
 		if probe, ok := agent.(ports.AgentInterfaceHandoffHistoryProbe); ok {
 			ref := ports.SessionRef{ID: string(rec.ID), WorkspacePath: ws.Path,
@@ -4254,7 +4285,7 @@ func (m *Manager) SaveAndTeardownAll(ctx context.Context) error {
 		if rec.IsTerminated || rec.IsTaskPreparation {
 			continue
 		}
-		if rec.Metadata.WorkspacePath == "" || rec.Metadata.Branch == "" {
+		if rec.Metadata.WorkspacePath == "" || (rec.Metadata.Branch == "" && rec.QATargetSHA == "") {
 			continue
 		}
 		if err := m.saveAndTeardownOne(ctx, rec); err != nil {
@@ -4367,7 +4398,7 @@ func (m *Manager) reconcileLive(ctx context.Context, rec domain.SessionRecord) e
 		return nil
 	}
 	projectKind := projectKindForSession(project, rec.ProjectID)
-	if rec.Metadata.WorkspacePath == "" || (rec.Metadata.Branch == "" && projectKind != domain.ProjectKindScratch) {
+	if rec.Metadata.WorkspacePath == "" || (rec.Metadata.Branch == "" && rec.QATargetSHA == "" && projectKind != domain.ProjectKindScratch) {
 		// The previous daemon died before Spawn committed a workspace (e.g. the
 		// app was closed while "Preparing the worker terminal" was still
 		// creating the worktree). Nothing observable was ever built, so — same
@@ -4905,6 +4936,7 @@ func (m *Manager) restoreAllSession(ctx context.Context, rec domain.SessionRecor
 			Kind:          rec.Kind,
 			SessionPrefix: sessionPrefix(project),
 			Branch:        rec.Metadata.Branch,
+			DetachedSHA:   rec.QATargetSHA,
 			BaseBranch:    project.Config.WorktreeBaseBranch(),
 			BaseRef:       rec.Metadata.DiffBaseRef,
 			Path:          rec.Metadata.WorkspacePath,
@@ -4947,6 +4979,9 @@ func (m *Manager) restoreAllSession(ctx context.Context, rec domain.SessionRecor
 		}
 	}
 	if err := m.runOwedSetup(rec.ID, recreated, func() error {
+		if rec.QATargetSHA != "" {
+			return checkout.Verify(ctx, ws.Path, rec.QATargetSHA)
+		}
 		return m.provisionWorkspace(ctx, project, ws.Path)
 	}); err != nil {
 		m.logger.Error("restore-all: setup recreated workspace failed", "sessionID", rec.ID, "error", err)
@@ -5030,6 +5065,7 @@ func (m *Manager) restoreSessionWorkspace(ctx context.Context, project domain.Pr
 			Kind:          rec.Kind,
 			SessionPrefix: sessionPrefix(project),
 			Branch:        rec.Metadata.Branch,
+			DetachedSHA:   rec.QATargetSHA,
 			BaseBranch:    project.Config.WorktreeBaseBranch(),
 			BaseRef:       rec.Metadata.DiffBaseRef,
 			Path:          rec.Metadata.WorkspacePath,
@@ -5041,6 +5077,9 @@ func (m *Manager) restoreSessionWorkspace(ctx context.Context, project domain.Pr
 			return ports.WorkspaceInfo{}, fmt.Errorf("restore attachments: %w", err)
 		}
 		if err := m.runOwedSetup(rec.ID, recreated, func() error {
+			if rec.QATargetSHA != "" {
+				return checkout.Verify(ctx, ws.Path, rec.QATargetSHA)
+			}
 			return m.provisionRecreatedWorkspace(ctx, project, ws.Path)
 		}); err != nil {
 			return ports.WorkspaceInfo{}, fmt.Errorf("setup recreated workspace: %w", err)
@@ -6415,6 +6454,7 @@ func seedRecord(cfg ports.SpawnConfig, projectConfig domain.ProjectConfig, userC
 		AutoInjectReview: !cfg.ReviewOnly,
 		AutoInjectCI:     true,
 		ReviewOnly:       cfg.ReviewOnly,
+		QATargetSHA:      cfg.QATargetSHA,
 	}
 }
 

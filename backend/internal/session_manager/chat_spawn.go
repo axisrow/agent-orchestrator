@@ -11,6 +11,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/internal/qa/checkout"
 )
 
 // The chat-mode controller launch.
@@ -240,6 +241,12 @@ func (m *Manager) launchChatController(ctx context.Context, in chatSpawn) (domai
 		}
 	}
 
+	if in.cfg.QATargetSHA != "" {
+		if err := checkout.Verify(ctx, in.workspace.Path, in.cfg.QATargetSHA); err != nil {
+			m.rollbackSeedSpawnWorkspace(ctx, in.record, in.workspace, in.workspaceProject, true, in.promptQueued)
+			return domain.SessionRecord{}, wrapSpawnStage(id, ErrSpawnPrepare, err)
+		}
+	}
 	var (
 		controllerCommitted bool
 		completionErr       error
@@ -251,6 +258,7 @@ func (m *Manager) launchChatController(ctx context.Context, in chatSpawn) (domai
 		Harness:                 in.cfg.Harness,
 		DataDir:                 m.dataDir,
 		WorkspacePath:           in.workspace.Path,
+		ReadOnly:                in.cfg.QATargetSHA != "",
 		Env:                     env,
 		Model:                   agentConfig.Model,
 		Effort:                  agentConfig.Effort,
@@ -568,6 +576,11 @@ func (m *Manager) resumeChatControllerWithWorkspace(
 		target := awakeTargets[0]
 		awakeTarget = &target
 	}
+	if rec.QATargetSHA != "" {
+		if err := checkout.Verify(ctx, ws.Path, rec.QATargetSHA); err != nil {
+			return RestoreResult{}, relaunchFailed("QA checkout", err)
+		}
+	}
 	var completionErr error
 	_, err = m.chat.StartChat(ctx, ChatStart{
 		AwakeReconnectTarget:    awakeTarget,
@@ -578,6 +591,7 @@ func (m *Manager) resumeChatControllerWithWorkspace(
 		Harness:                 rec.Harness,
 		DataDir:                 m.dataDir,
 		WorkspacePath:           ws.Path,
+		ReadOnly:                rec.QATargetSHA != "",
 		Env:                     env,
 		Model:                   agentConfig.Model,
 		Effort:                  agentConfig.Effort,

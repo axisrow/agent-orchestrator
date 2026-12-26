@@ -30,6 +30,8 @@ func (m fixedMode) QAMode(context.Context, domain.SessionRecord) qacore.Mode { r
 // allowSHA stands in for a worker checkout that has every commit.
 type allowSHA struct{}
 
+func (allowSHA) VerifyCheckout(context.Context, domain.SessionRecord, string) error { return nil }
+
 func (allowSHA) CommitExists(context.Context, domain.SessionRecord, string) (bool, error) {
 	return true, nil
 }

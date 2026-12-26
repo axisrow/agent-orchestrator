@@ -113,3 +113,29 @@ func TestQARunSessionMigrationDownDropsTheLink(t *testing.T) {
 		t.Fatalf("link after re-apply = %q err=%v, want the default empty link", link, err)
 	}
 }
+
+func TestSessionQATargetSHAMigration(t *testing.T) {
+	db := openMigratedTestDB(t)
+	v := migrationVersion(t, "session_qa_target_sha")
+	downTo(t, db, v-1)
+	now := time.Now().UTC()
+	if _, err := db.Exec(`INSERT INTO projects(id,path,registered_at) VALUES ('proj','/proj',?)`, now); err != nil {
+		t.Fatal(err)
+	}
+	for i, id := range []string{"worker", "qa", "review"} {
+		if _, err := db.Exec(`INSERT INTO sessions(id,project_id,num,kind,review_only,activity_state,activity_last_at,is_terminated,created_at,updated_at)
+  VALUES (?,'proj',?,'worker',?,'idle',?,0,?,?)`, id, i+1, i > 0, now, now, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(`INSERT INTO qa_run(id,session_id,pr_url,target_sha,qa_session_id,created_at) VALUES ('run','worker','pr','expected','qa',?)`, now); err != nil {
+		t.Fatal(err)
+	}
+	upTo(t, db, v)
+	for id, want := range map[string]string{"qa": "expected", "worker": "", "review": ""} {
+		var got string
+		if err := db.QueryRow("SELECT qa_target_sha FROM sessions WHERE id = ?", id).Scan(&got); err != nil || got != want {
+			t.Fatalf("%s got %q want %q (%v)", id, got, want, err)
+		}
+	}
+}
