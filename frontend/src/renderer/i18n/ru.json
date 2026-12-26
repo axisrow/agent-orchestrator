@@ -1626,6 +1626,8 @@
 	"settings.browserImport.warning.cookie-attributes-defaulted": "Для {{count}} файлов cookie использованы безопасные значения атрибутов, недоступных в этой версии браузера.",
 	"settings.browserImport.warning.cookie-write-failed": "AO не удалось записать {{count}} cookies в новый профиль.",
 	"settings.help": "Помощь",
+	"settings.daemonConnection": "Локальный демон · {{state}} · порт {{port}} · владелец {{owner}}",
+	"settings.daemonServiceUpgrade": "Для обновления остановите сервис и запустите его с новым бинарным файлом. Приложение не заменяет демон автоматически.",
 	"settings.diagnostics": "Диагностика",
 	"settings.diagnosticsToggleHint": "Показывать использование памяти и CPU на карточках сессий и доске, а также страницу «Диагностика».",
 	"settings.sideChats": "Боковые чаты",

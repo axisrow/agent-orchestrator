@@ -2407,6 +2407,8 @@
 	"settings.browserImport.warning.cookie-attributes-defaulted": "{{count}} cookies usaram valores seguros para atributos indisponíveis nesta versão do navegador.",
 	"settings.browserImport.warning.cookie-write-failed": "O AO não conseguiu gravar {{count}} cookies no novo perfil.",
 	"settings.help": "Help",
+	"settings.daemonConnection": "Daemon local · {{state}} · porta {{port}} · proprietário {{owner}}",
+	"settings.daemonServiceUpgrade": "Para atualizar, pare o serviço e reinicie-o com o novo binário. O aplicativo não substituirá o daemon.",
 	"settings.diagnostics": "Diagnóstico",
 	"settings.diagnosticsToggleHint": "Mostra o uso de memória e CPU nos cartões de sessão e no quadro, além da página de Diagnóstico.",
 	"settings.windowTranslucency": "Transparência da janela",
