@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -169,5 +170,82 @@ func TestPassportChatGeneration(t *testing.T) {
 	p, found, err := s.PRPassport(ctx, pr.URL, 42)
 	if err != nil || !found || len(p.Configurations) != 2 || p.Configurations[1].TurnID != "turn-current" || p.Configurations[1].RunID != "current" {
 		t.Fatalf("configurations %+v found %v err %v", p.Configurations, found, err)
+	}
+}
+
+func TestPassportReconcile(t *testing.T) {
+	for _, tc := range []string{"rename", "rename-existing", "rename-late-open", "late-open", "late-open-with-test-merge"} {
+		t.Run(tc, func(t *testing.T) {
+			ctx := t.Context()
+			s := newTestStore(t)
+			seedProject(t, s, "demo")
+			rec := sampleRecord("demo")
+			rec.Metadata.RuntimeLaunchID = "run"
+			rec.Metadata.Model = "first"
+			session, err := s.CreateSession(ctx, rec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now().UTC().Truncate(time.Second)
+			oldURL := "https://github.com/old/demo/pull/42"
+			head, merge := strings.Repeat("b", 40), strings.Repeat("c", 40)
+			pr := domain.PullRequest{URL: oldURL, Number: 42, SessionID: session.ID, HeadSHA: head,
+				Provider: "github", Host: "github.com", Repo: "old/demo",
+				Merged: true, MergedBy: "bot", MergeCommitSHA: merge, MergedAtProvider: now, UpdatedAt: now, ObservedAt: now}
+			write := func(reviews ...domain.PullRequestReview) {
+				t.Helper()
+				if err := s.WriteSCMObservation(ctx, pr, nil, reviews, nil, nil, ports.ReviewWriteReplace); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write(domain.PullRequestReview{ID: "ok", Author: "reviewer", State: domain.ReviewApproved, TargetSHA: head, SubmittedAt: now})
+			read := func(url string) domain.PRPassport {
+				t.Helper()
+				p, found, err := s.PRPassport(ctx, url, 42)
+				if err != nil || !found {
+					t.Fatalf("read %s: found=%v err=%v", url, found, err)
+				}
+				return p
+			}
+			before := read(oldURL)
+			if len(before.Configurations) != 1 || len(before.Reviews) != 1 || before.MergeActor != "bot" {
+				t.Fatalf("bad fixture %+v", before)
+			}
+			if _, err := s.UpdateSessionModel(ctx, session.ID, "later"); err != nil {
+				t.Fatal(err)
+			}
+			if strings.HasPrefix(tc, "rename") {
+				pr.URL = "https://github.com/new/demo/pull/42"
+				pr.Repo = "new/demo"
+				pr.MergedBy = ""
+				if tc == "rename-existing" {
+					write()
+				}
+				pr.URLAlias = oldURL
+				pr.ProviderID = "stable"
+			}
+			if strings.Contains(tc, "late-open") {
+				pr.HeadSHA = strings.Repeat("a", 40)
+				pr.Merged = false
+				pr.MergedBy = ""
+				pr.MergedAtProvider = time.Time{}
+				pr.MergeCommitSHA = ""
+				if tc == "late-open-with-test-merge" {
+					pr.MergeCommitSHA = strings.Repeat("d", 40)
+				}
+			}
+			write()
+			before.URL = pr.URL
+			for _, url := range []string{oldURL, pr.URL} {
+				after := read(url)
+				row, found, err := s.GetPR(ctx, url)
+				if err != nil || !found || !row.MergedAtProvider.Equal(now) {
+					t.Errorf("lost provider merge time for %s: %v %v", url, row.MergedAtProvider, err)
+				}
+				if !reflect.DeepEqual(after, before) {
+					t.Fatalf("%s: before %+v after %+v", url, before, after)
+				}
+			}
+		})
 	}
 }

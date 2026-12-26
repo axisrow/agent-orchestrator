@@ -12,6 +12,33 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
 
+const deletePRAliasPassportHeads = `-- name: DeletePRAliasPassportHeads :exec
+DELETE FROM passport_head WHERE pr_url = ?
+`
+
+func (q *Queries) DeletePRAliasPassportHeads(ctx context.Context, prUrl string) error {
+	_, err := q.db.ExecContext(ctx, deletePRAliasPassportHeads, prUrl)
+	return err
+}
+
+const deletePRAliasPassportMerges = `-- name: DeletePRAliasPassportMerges :exec
+DELETE FROM passport_merge WHERE pr_url = ?
+`
+
+func (q *Queries) DeletePRAliasPassportMerges(ctx context.Context, prUrl string) error {
+	_, err := q.db.ExecContext(ctx, deletePRAliasPassportMerges, prUrl)
+	return err
+}
+
+const deletePRAliasPassportReviews = `-- name: DeletePRAliasPassportReviews :exec
+DELETE FROM passport_review WHERE pr_url = ?
+`
+
+func (q *Queries) DeletePRAliasPassportReviews(ctx context.Context, prUrl string) error {
+	_, err := q.db.ExecContext(ctx, deletePRAliasPassportReviews, prUrl)
+	return err
+}
+
 const listPassportAOReviews = `-- name: ListPassportAOReviews :many
 SELECT id, harness, target_sha, status, verdict FROM review_run WHERE pr_url = ? ORDER BY created_at, id
 `
@@ -194,6 +221,54 @@ func (q *Queries) ListPassportUsage(ctx context.Context, prUrl string) ([]ListPa
 		return nil, err
 	}
 	return items, nil
+}
+
+const movePRAliasPassportHeads = `-- name: MovePRAliasPassportHeads :exec
+INSERT INTO passport_head (pr_url, head_sha, session_id, through_seq)
+SELECT CAST(?1 AS TEXT), old.head_sha, old.session_id, old.through_seq
+FROM passport_head AS old WHERE old.pr_url = ?2 ORDER BY old.rowid
+ON CONFLICT (pr_url, head_sha, session_id) DO UPDATE SET
+    through_seq = min(passport_head.through_seq, excluded.through_seq)
+`
+
+type MovePRAliasPassportHeadsParams struct {
+	CanonicalURL string
+	PreviousURL  string
+}
+
+// A rename can reconcile two already tracked URLs. In that case the
+// earliest boundary wins, even when it had no configuration evidence.
+func (q *Queries) MovePRAliasPassportHeads(ctx context.Context, arg MovePRAliasPassportHeadsParams) error {
+	_, err := q.db.ExecContext(ctx, movePRAliasPassportHeads, arg.CanonicalURL, arg.PreviousURL)
+	return err
+}
+
+const movePRAliasPassportMerges = `-- name: MovePRAliasPassportMerges :exec
+UPDATE OR IGNORE passport_merge SET pr_url = ?1 WHERE pr_url = ?2
+`
+
+type MovePRAliasPassportMergesParams struct {
+	CanonicalURL string
+	PreviousURL  string
+}
+
+func (q *Queries) MovePRAliasPassportMerges(ctx context.Context, arg MovePRAliasPassportMergesParams) error {
+	_, err := q.db.ExecContext(ctx, movePRAliasPassportMerges, arg.CanonicalURL, arg.PreviousURL)
+	return err
+}
+
+const movePRAliasPassportReviews = `-- name: MovePRAliasPassportReviews :exec
+UPDATE OR IGNORE passport_review SET pr_url = ?1 WHERE pr_url = ?2
+`
+
+type MovePRAliasPassportReviewsParams struct {
+	CanonicalURL string
+	PreviousURL  string
+}
+
+func (q *Queries) MovePRAliasPassportReviews(ctx context.Context, arg MovePRAliasPassportReviewsParams) error {
+	_, err := q.db.ExecContext(ctx, movePRAliasPassportReviews, arg.CanonicalURL, arg.PreviousURL)
+	return err
 }
 
 const passportMergeActor = `-- name: PassportMergeActor :one

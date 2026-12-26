@@ -35,3 +35,27 @@ JOIN usage_bindings b ON b.id = u.binding_id
 WHERE b.session_id IN (SELECT session_id FROM passport_head WHERE pr_url = ?)
 AND u.billing_provider_source = 'observed' AND u.usage_measurement_kind = 'native_reported'
 ORDER BY b.session_id, u.model_id, u.billing_provider_id;
+
+-- A rename can reconcile two already tracked URLs. In that case the
+-- earliest boundary wins, even when it had no configuration evidence.
+-- name: MovePRAliasPassportHeads :exec
+INSERT INTO passport_head (pr_url, head_sha, session_id, through_seq)
+SELECT CAST(sqlc.arg(canonical_url) AS TEXT), old.head_sha, old.session_id, old.through_seq
+FROM passport_head AS old WHERE old.pr_url = sqlc.arg(previous_url) ORDER BY old.rowid
+ON CONFLICT (pr_url, head_sha, session_id) DO UPDATE SET
+    through_seq = min(passport_head.through_seq, excluded.through_seq);
+
+-- name: DeletePRAliasPassportHeads :exec
+DELETE FROM passport_head WHERE pr_url = ?;
+
+-- name: MovePRAliasPassportReviews :exec
+UPDATE OR IGNORE passport_review SET pr_url = sqlc.arg(canonical_url) WHERE pr_url = sqlc.arg(previous_url);
+
+-- name: DeletePRAliasPassportReviews :exec
+DELETE FROM passport_review WHERE pr_url = ?;
+
+-- name: MovePRAliasPassportMerges :exec
+UPDATE OR IGNORE passport_merge SET pr_url = sqlc.arg(canonical_url) WHERE pr_url = sqlc.arg(previous_url);
+
+-- name: DeletePRAliasPassportMerges :exec
+DELETE FROM passport_merge WHERE pr_url = ?;

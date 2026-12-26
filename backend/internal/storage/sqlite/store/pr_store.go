@@ -376,6 +376,15 @@ func upsertPRWithIdentity(ctx context.Context, q *gen.Queries, pr domain.PullReq
 		if rejectReassignment && existing.SessionID != pr.SessionID {
 			return fmt.Errorf("pr %s already belongs to session %s", existing.URL, existing.SessionID)
 		}
+		// A rename can insert a fresh canonical row, bypassing UpsertPR's
+		// conflict guard against a pre-merge poll arriving after the merge.
+		if existing.URL != pr.URL && existing.PRState == domain.PRStateMerged && !pr.Merged {
+			previous := prRowFromGen(existing)
+			pr.Merged, pr.Closed, pr.Draft = true, false, false
+			pr.HeadSHA, pr.MergeCommitSHA = previous.HeadSHA, previous.MergeCommitSHA
+			pr.MergedAtProvider, pr.StateChangedAt = previous.MergedAtProvider, previous.StateChangedAt
+			pr.UpdatedAt, pr.ObservedAt = previous.UpdatedAt, previous.ObservedAt
+		}
 		if existing.URL != pr.URL && existing.ProviderID != "" {
 			if err := q.ClearPRProviderIdentity(ctx, existing.URL); err != nil {
 				return err
@@ -444,6 +453,24 @@ func findPRIdentityCandidates(ctx context.Context, q *gen.Queries, pr domain.Pul
 }
 
 func movePRAliasRows(ctx context.Context, q *gen.Queries, previousURL, canonicalURL string) error {
+	if err := q.MovePRAliasPassportHeads(ctx, gen.MovePRAliasPassportHeadsParams{CanonicalURL: canonicalURL, PreviousURL: previousURL}); err != nil {
+		return err
+	}
+	if err := q.DeletePRAliasPassportHeads(ctx, previousURL); err != nil {
+		return err
+	}
+	if err := q.MovePRAliasPassportReviews(ctx, gen.MovePRAliasPassportReviewsParams{CanonicalURL: canonicalURL, PreviousURL: previousURL}); err != nil {
+		return err
+	}
+	if err := q.DeletePRAliasPassportReviews(ctx, previousURL); err != nil {
+		return err
+	}
+	if err := q.MovePRAliasPassportMerges(ctx, gen.MovePRAliasPassportMergesParams{CanonicalURL: canonicalURL, PreviousURL: previousURL}); err != nil {
+		return err
+	}
+	if err := q.DeletePRAliasPassportMerges(ctx, previousURL); err != nil {
+		return err
+	}
 	if err := q.MovePRAliasChecks(ctx, gen.MovePRAliasChecksParams{CanonicalURL: canonicalURL, PreviousURL: previousURL}); err != nil {
 		return err
 	}
