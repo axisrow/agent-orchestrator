@@ -286,3 +286,25 @@ func TestQuotaStopScreenEvidence(t *testing.T) {
 		}
 	}
 }
+
+func TestQuotaStopNewerResponseBoundsScreen(t *testing.T) {
+	plugin := &Plugin{}
+	const old = "HTTP 429 / [1308] Usage limit reached"
+	for _, tc := range []struct {
+		row  string
+		want domain.ActivityState
+	}{
+		{claudeRateLimitBanner, domain.ActivityWaitingInput},
+		{"⏺ Done", domain.ActivityIdle},
+	} {
+		t.Run(tc.row, func(t *testing.T) {
+			output := claudeLimitStopScreen(old+"\n"+tc.row, "❯\n")
+			if got, ok := plugin.DetectTerminalActivity(output); !ok || got != tc.want {
+				t.Errorf("state=%q ok=%v want=%q", got, ok, tc.want)
+			}
+			if got := plugin.TerminalRefusal(output, time.Unix(100, 0)); got != nil {
+				t.Errorf("stale quota fact: %+v", got)
+			}
+		})
+	}
+}

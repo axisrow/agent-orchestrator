@@ -98,6 +98,11 @@ func claudeAPIErrorFrame(output string) string {
 		if claudeUsageStopRe.MatchString(window) {
 			return window
 		}
+		// Include the current response and its wrapped rows, but never
+		// borrow an older refusal from above that response.
+		if strings.HasPrefix(row, "⏺") || strings.HasPrefix(strings.ToLower(row), "api error") {
+			break
+		}
 		status = previousClaudeSurfaceLine(lines, status)
 	}
 	lower := strings.ToLower(window)

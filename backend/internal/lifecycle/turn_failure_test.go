@@ -483,3 +483,42 @@ func TestQuotaStopScreenPersistsUntilNewTurn(t *testing.T) {
 		t.Fatalf("new turn retained quota stop: %+v", got)
 	}
 }
+
+func TestQuotaStopDelayedHook(t *testing.T) {
+	base := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	m, st, _ := newManager()
+	rec := turnFailureSession(st, "mer-1", base.Add(-time.Hour))
+	rec.Harness = domain.HarnessClaudeCode
+	st.sessions[rec.ID] = rec
+	apply := func(event string, at time.Time, state domain.ActivityState, failure *domain.TurnFailure) {
+		t.Helper()
+		if err := m.ApplyActivitySignal(ctx, rec.ID, ports.ActivitySignal{Valid: true, State: state, Event: event, Timestamp: at, LaunchID: "launch-1", TurnFailure: failure}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply("user-prompt-submit", base.Add(-time.Minute), domain.ActivityActive, nil)
+	screenAt := base.Add(time.Minute)
+	screen := domain.TurnFailure{At: screenAt, Source: domain.TurnFailureSourceScreen, Code: 429, ProviderCode: 1308, Reason: domain.TurnRefusalUsageLimit}
+	apply("terminal-waiting-input", screenAt, domain.ActivityWaitingInput, &screen)
+	reset := base.Add(time.Hour)
+	hook := screen
+	hook.Source = domain.TurnFailureSourceHook
+	hook.ResetAt = &reset
+	// A late delivery from the previous turn must not claim this screen.
+	hook.At = base.Add(-2 * time.Minute)
+	apply("stop-failure", hook.At, domain.ActivityWaitingInput, &hook)
+	if got := recordedFailure(t, m, st, rec.ID); got == nil || got.Source != domain.TurnFailureSourceScreen {
+		t.Fatalf("previous turn replaced screen: %+v", got)
+	}
+	// The controller timestamps both the signal and the fact at observation.
+	hook.At = base
+	apply("stop-failure", hook.At, domain.ActivityWaitingInput, &hook)
+	got := recordedFailure(t, m, st, rec.ID)
+	if got == nil || got.Source != domain.TurnFailureSourceHook || !got.At.Equal(base) || got.ResetAt == nil || !got.ResetAt.Equal(reset) {
+		t.Fatalf("delayed hook lost: %+v", got)
+	}
+	stored, _, _ := st.GetSession(ctx, rec.ID)
+	if !stored.Activity.LastActivityAt.Equal(screenAt) || !strings.Contains(stored.Metadata.ClaudeActivityFacts, `"source":"hook"`) {
+		t.Fatalf("unexpected projection: %+v %s", stored.Activity, stored.Metadata.ClaudeActivityFacts)
+	}
+}

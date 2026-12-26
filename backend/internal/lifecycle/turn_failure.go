@@ -63,10 +63,17 @@ func (m *Manager) foldTurnFailure(ctx context.Context, checkpoint *domain.Sessio
 	if incoming.Source == "" {
 		incoming.Source = domain.TurnFailureSourceHook
 	}
-	if existing != nil && (existing.SameTurn(&incoming) || incoming.At.Before(existing.At)) {
-		// A duplicate delivery, or one older than the recorded failure: the
-		// record and its one diagnostic stand.
+	if existing != nil && existing.SameTurn(&incoming) {
 		return false
+	}
+	if existing != nil && incoming.At.Before(existing.At) {
+		// The screen timestamps discovery, while StopFailure timestamps
+		// the refusal. Only upgrade a matching pause within this turn.
+		if existing.Source != domain.TurnFailureSourceScreen || incoming.Source != domain.TurnFailureSourceHook ||
+			s.State != domain.ActivityWaitingInput || incoming.Reason != existing.Reason ||
+			incoming.At.Before(rec.FirstSignalAt) || incoming.At.Before(checkpoint.LatestUserPromptAt) {
+			return false
+		}
 	}
 	if s.State == domain.ActivityWaitingInput {
 		incoming.Status = domain.TurnDiagIdentified
