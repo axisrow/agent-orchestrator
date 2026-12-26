@@ -556,6 +556,7 @@ type PR struct {
 	ReviewPartial            bool
 	LastSeenAt               sql.NullTime
 	CIPendingSince           sql.NullTime
+	Description              string
 }
 
 type PRCheck struct {

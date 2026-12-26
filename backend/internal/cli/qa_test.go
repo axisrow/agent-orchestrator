@@ -191,7 +191,7 @@ func TestQAListPrintsModeDecisionsAndPasses(t *testing.T) {
 		_, _ = io.WriteString(w, `{"mode":"manual","prs":[
 			{"prUrl":"`+qaTestPR+`","targetSha":"`+qaTestSHA+`","reason":"not_approved","staleRun":{"id":"qa-1","targetSha":"1111111111111111111111111111111111111111","status":"failed","failureReason":"superseded by a newer commit"}},
 			{"prUrl":"https://github.com/example/repo/pull/8","targetSha":"3333333333333333333333333333333333333333","reason":"run_exists","run":{"id":"qa-3","targetSha":"3333333333333333333333333333333333333333","status":"complete","verdict":"blocked","scenarios":[{}]}}
-		],"runs":[]}`)
+		],"runs":[{"id":"qa-4","status":"failed","failureReason":"auth_required"}]}`)
 	})
 	out, stderr, err := runQA(t, "qa", "list", "mer-1")
 	if err != nil {
@@ -199,6 +199,7 @@ func TestQAListPrintsModeDecisionsAndPasses(t *testing.T) {
 	}
 	for _, want := range []string{
 		"qa mode manual",
+		"pass qa-4: launch blocked (auth_required, no verdict). Sign in on the daemon host and retry QA",
 		qaTestPR + " at 222222222222: no pass; stale pass for 111111111111: failed (superseded by a newer commit) (not_approved)",
 		"https://github.com/example/repo/pull/8 at 333333333333: blocked (1 scenario(s)) (run_exists)",
 	} {

@@ -2725,6 +2725,7 @@
 	"inspector.workersEmpty": "ワーカーはまだ起動されていません。",
 	"inspector.workersLoading": "ワーカーを読み込み中…",
 	"inspector.workersUnavailable": "現在ワーカー情報を取得できません。",
+	"qa.authRequired": "デーモンのホストで選択したエージェントにログインし、QA を再試行してください。",
 	"qa.mode": "QA 受け入れテスト",
 	"qa.off": "オフ",
 	"qa.manual": "手動",

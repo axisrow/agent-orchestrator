@@ -939,6 +939,17 @@ func (w switchTestWorkspace) ObserveWorkspace(_ context.Context, info ports.Work
 	return ports.WorkspaceObservation{Path: info.Path, Branch: info.Branch, HeadSHA: "abc123", Dirty: true, Changes: []ports.WorkspaceChange{{Status: " M", Path: "main.go"}}}, nil
 }
 
+func TestQARejectsAgentSwitch(t *testing.T) {
+	m, st, _ := newSwitchTestManager(t, &fakeRestartRuntime{fakeRuntime: &fakeRuntime{}})
+	rec := st.sessions["proj-1"]
+	rec.ReviewOnly = true
+	rec.QATargetSHA = strings.Repeat("a", 40)
+	st.sessions[rec.ID] = rec
+	if _, err := m.SwitchAgent(context.Background(), rec.ID, SwitchAgentConfig{TargetHarness: domain.HarnessCodex}); !errors.Is(err, ErrQASessionRestricted) {
+		t.Fatalf("switch agent: %v", err)
+	}
+}
+
 func newSwitchTestManager(t *testing.T, runtime runtimeController) (*Manager, *switchTestStore, *fakeMessenger) {
 	t.Helper()
 	root := t.TempDir()

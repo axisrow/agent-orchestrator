@@ -2707,6 +2707,7 @@
 	"inspector.workersEmpty": "尚未创建工作代理。",
 	"inspector.workersLoading": "正在加载工作代理…",
 	"inspector.workersUnavailable": "当前无法获取工作代理。",
+	"qa.authRequired": "请在运行守护进程的主机上登录所选智能体，然后重试 QA。",
 	"qa.mode": "QA 验收",
 	"qa.off": "关闭",
 	"qa.manual": "手动",

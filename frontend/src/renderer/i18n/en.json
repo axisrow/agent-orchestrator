@@ -1760,6 +1760,7 @@
 	"settings.project.replaceOrchestratorFailed": "Could not replace orchestrator",
 	"settings.project.restartFailed": "Orchestrator restart failed: {{error}}",
 	"settings.project.reviewers": "Reviewers",
+	"qa.authRequired": "Sign in to the selected agent on the daemon host, then retry QA.",
 	"qa.mode": "QA acceptance",
 	"qa.off": "Off",
 	"qa.manual": "Manual",

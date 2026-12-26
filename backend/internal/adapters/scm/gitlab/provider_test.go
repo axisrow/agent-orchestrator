@@ -207,6 +207,7 @@ func TestListPRsByRepo(t *testing.T) {
 			{
 				"iid":           1,
 				"title":         "Fix bug",
+				"description":   "A user can see the new total",
 				"state":         "opened",
 				"draft":         false,
 				"web_url":       "https://gitlab.com/myorg/myrepo/-/merge_requests/1",
@@ -244,6 +245,9 @@ func TestListPRsByRepo(t *testing.T) {
 	}
 	if len(prs) != 2 {
 		t.Fatalf("got %d PRs, want 2", len(prs))
+	}
+	if prs[0].Description != "A user can see the new total" {
+		t.Fatalf("missing MR description: %q", prs[0].Description)
 	}
 	if prs[0].State != "open" {
 		t.Errorf("pr[0].State = %q, want %q", prs[0].State, "open")

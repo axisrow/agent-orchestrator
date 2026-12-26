@@ -314,6 +314,55 @@ func TestBackgroundTaskPermissionsDefaultToAcceptEdits(t *testing.T) {
 	}
 }
 
+func TestQACodexChatIsReadOnlyAndRejectsChangedCheckout(t *testing.T) {
+	ctx := context.Background()
+	for _, state := range []string{"clean", "on-branch", "dirty", "wrong-head"} {
+		t.Run(state, func(t *testing.T) {
+			launcher := &recordingLauncher{}
+			m, _, _ := newChatManager(t, launcher)
+			dir := newManagerGitRepo(t)
+			sha := strings.TrimSpace(runManagerGit(t, dir, "rev-parse", "HEAD"))
+			if state != "on-branch" {
+				runManagerGit(t, dir, "checkout", "--detach", sha)
+			}
+			switch state {
+			case "dirty":
+				if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("altered"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "wrong-head":
+				runManagerGit(t, dir, "commit", "--allow-empty", "-m", "unexpected")
+			}
+			ws := &fakeWorkspace{path: dir}
+			m.workspace = ws
+			rec, _, _, err := m.Spawn(ctx, ports.SpawnConfig{
+				ProjectID: chatTestProject, Kind: domain.KindWorker, Harness: domain.HarnessCodex, RequestedMode: domain.SessionModeChat,
+				Prompt: "Synthetic QA task", QATargetSHA: sha, ReviewOnly: true, AutoReviewOff: true,
+			})
+			if state != "clean" {
+				if err == nil || len(launcher.started) != 0 {
+					t.Fatalf("unsafe start: %v, starts=%d", err, len(launcher.started))
+				}
+				return
+			}
+			if err != nil || len(launcher.started) != 1 {
+				t.Fatalf("QA start: %v, starts=%d", err, len(launcher.started))
+			}
+			start := launcher.started[0]
+			if !start.ReadOnly || start.SystemPrompt != qaSystemPrompt || ws.lastCfg.DetachedSHA != sha || ws.lastCfg.Branch != "" || len(ws.fetches) != 0 {
+				t.Fatal("unsafe QA launch config")
+			}
+			if restored, err := m.sessionSystemPrompt(ctx, rec, true); err != nil || restored != qaSystemPrompt {
+				t.Fatalf("restored instructions: %q %v", restored, err)
+			}
+			status, err := m.InterfaceTransitionStatus(ctx, rec.ID)
+			if err != nil || status.Supported || status.ReasonCode != "QA_SESSION_RESTRICTED" {
+				t.Fatalf("interface switch: %+v %v", status, err)
+			}
+		})
+	}
+}
+
 func TestChatSpawnPersistsResolvedEffort(t *testing.T) {
 	for _, tt := range []struct {
 		name     string

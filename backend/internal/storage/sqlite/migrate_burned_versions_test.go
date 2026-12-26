@@ -245,6 +245,7 @@ var shippedMigrations = map[int64]string{
 	20261222155917961: "20261222155917961_qa_run.sql",
 	20261223060330647: "20261223060330647_qa_run_session.sql",
 	20261226174328023: "20261226174328023_session_qa_target_sha.sql",
+	20261226175426590: "20261226175426590_pr_description.sql",
 	9001:              "9001_add_user_config.sql",
 	9006:              "9006_session_provider_stamp.sql",
 	9011:              "9011_gateway_entries.sql",

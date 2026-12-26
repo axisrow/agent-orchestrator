@@ -2762,6 +2762,7 @@
 	"inspector.workersEmpty": "Aún no se han creado workers.",
 	"inspector.workersLoading": "Cargando workers…",
 	"inspector.workersUnavailable": "Los workers no están disponibles ahora mismo.",
+	"qa.authRequired": "Inicia sesión en el agente elegido en el equipo del daemon y repite la prueba.",
 	"qa.mode": "Validación de QA",
 	"qa.off": "Desactivada",
 	"qa.manual": "Manual",

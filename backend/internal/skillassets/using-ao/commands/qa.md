@@ -34,7 +34,10 @@ commit. Never post the report to GitHub yourself.
 
 ## Modes and the QA session
 
-- QA is off until the project config sets `qaMode` to `manual` or `auto`.
+- In a single-repository project connected to an AO daemon, select **QA acceptance** under **Pull requests** in project settings. The default is **Off**. Choose **Manual** or **Automatic** to set `qaMode`.
+- The worker’s PR card shows the current commit, verdict, scenarios, evidence and a link to the QA session. Expand **Previous runs** to inspect reports for older commits. A stale pass cannot authorize the current head.
+- QA receives the original task and the matching PR title and description as untrusted requirements. Missing or ambiguous acceptance criteria should yield `blocked`.
+- Codex uses read-only Chat. If AO reports `QA_AUTH_REQUIRED`, sign in to the selected agent on the daemon host through its normal account settings, then retry from the PR card or CLI. An authentication failure has no verdict. It cannot satisfy the merge gate.
 - `trigger` starts one QA worker session per pass. It is review-only: it cannot commit, push or merge, automatic code review stays off for it, and AO checks out the approved commit detached in a separate worktree before starting the agent. AO verifies the checkout on restore and submit. Keep tracked files unchanged and put build outputs in a disposable directory. QA sessions cannot spawn child workers.
 - In `auto` the daemon starts one pass per approved PR head by itself.
 - `list` shows the QA session of each pass. The next sweep ends a running pass whose QA session is gone or terminated (`qa_session_ended`), or was never recorded because the daemon stopped mid-launch (`launch_interrupted`). A pass with a live session is left alone, and after such an ending the repeat is by hand.

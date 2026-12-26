@@ -86,7 +86,7 @@ func newFixture(t *testing.T) *fixture {
 	}
 	rec, err := f.store.CreateSession(f.ctx, domain.SessionRecord{
 		ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode,
-		Metadata:  domain.SessionMetadata{Branch: "feat/x", WorkspacePath: "/ws"},
+		Metadata:  domain.SessionMetadata{Branch: "feat/x", WorkspacePath: "/ws", Prompt: "Cart should show the total"},
 		CreatedAt: now, UpdatedAt: now,
 	})
 	if err != nil {
@@ -129,7 +129,7 @@ func (f *fixture) service(store qasvc.Store, mode qacore.Mode, launcher qasvc.La
 // seedPR makes the worker's PR point at sha, the way the SCM observer writes it.
 func (f *fixture) seedPR(sha string) {
 	f.t.Helper()
-	pr := domain.PullRequest{URL: prURL, SessionID: f.worker, Number: 7, Title: "Add the card", HeadSHA: sha}
+	pr := domain.PullRequest{URL: prURL, SessionID: f.worker, Number: 7, Title: "Add the card", Description: "Three items at four cost twelve", HeadSHA: sha}
 	if err := f.store.WriteSCMObservation(f.ctx, pr, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
 		f.t.Fatalf("seed PR at %s: %v", sha, err)
 	}

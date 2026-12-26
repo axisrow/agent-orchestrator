@@ -514,6 +514,7 @@ type restListPull struct {
 	State   string `json:"state"`
 	Draft   bool   `json:"draft"`
 	Title   string `json:"title"`
+	Body    string `json:"body"`
 	Head    struct {
 		Ref  string `json:"ref"`
 		SHA  string `json:"sha"`
@@ -551,6 +552,7 @@ func restListPullToSCM(pull restListPull) ports.SCMPRObservation {
 		TargetBranch:      pull.Base.Ref,
 		HeadSHA:           pull.Head.SHA,
 		Title:             pull.Title,
+		Description:       pull.Body,
 		Author:            pull.User.Login,
 		AuthorAvatarURL:   pull.User.AvatarURL,
 		BaseSHA:           pull.Base.SHA,
@@ -577,7 +579,7 @@ func buildSCMBatchQuery(refs []ports.SCMPRRef) (string, []string) {
 
 func scmPRFields() string {
 	return strings.ReplaceAll(`
-number id url state isDraft merged closed title additions deletions changedFiles
+number id url state isDraft merged closed title body additions deletions changedFiles
 mergeable mergeStateStatus reviewDecision headRefName headRefOid baseRefName baseRefOid
 createdAt updatedAt mergedAt closedAt
 author{ login avatarUrl }
@@ -701,6 +703,7 @@ func scmObservationFromGraphQL(ref ports.SCMPRRef, pr map[string]any) ports.SCMO
 			TargetBranch:             str(pr["baseRefName"]),
 			HeadSHA:                  firstNonEmpty(str(pr["headRefOid"]), latestCommitOID(pr)),
 			Title:                    str(pr["title"]),
+			Description:              str(pr["body"]),
 			Additions:                int(num(pr["additions"])),
 			Deletions:                int(num(pr["deletions"])),
 			ChangedFiles:             int(num(pr["changedFiles"])),

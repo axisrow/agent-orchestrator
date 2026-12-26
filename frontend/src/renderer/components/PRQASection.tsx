@@ -125,7 +125,7 @@ function QAReport({ run, stale, openSession }: { run: Run; stale: boolean; openS
 				<code title={run.targetSha}>{run.targetSha.slice(0, 12)}</code>
 				<time className="text-muted-foreground" dateTime={run.createdAt}>{new Date(run.createdAt).toLocaleString()}</time>
 			</div>
-			{run.failureReason && <p className="text-muted-foreground">{run.failureReason}</p>}
+			{run.failureReason && <p className="text-muted-foreground">{run.failureReason === "auth_required" ? t("qa.authRequired") : run.failureReason}</p>}
 			{!!run.scenarios?.length && <details>
 				<summary className="cursor-pointer">{t("qa.evidence")} ({run.scenarios.length})</summary>
 				{run.scenarios.map((scenario, index) => (

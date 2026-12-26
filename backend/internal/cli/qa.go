@@ -256,6 +256,8 @@ func qaRunText(run qaRun) string {
 	switch {
 	case run.Status == string(domain.ReviewRunComplete):
 		return run.Verdict + " (" + strconv.Itoa(len(run.Scenarios)) + " scenario(s))"
+	case run.Status == string(domain.ReviewRunFailed) && run.FailureReason == "auth_required":
+		return "launch blocked (auth_required, no verdict). Sign in on the daemon host and retry QA"
 	case run.Status == string(domain.ReviewRunFailed):
 		return "failed (" + run.FailureReason + ")"
 	case run.QASessionID != "":

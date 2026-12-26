@@ -185,7 +185,7 @@ func TestQARealDaemonOffline(t *testing.T) {
 			url = "https://github.com/example-invalid/qa-fixture/pull/2"
 		}
 		now := time.Now().UTC()
-		pr := domain.PullRequest{URL: url, SessionID: worker.ID, Number: 1, Title: "Synthetic local QA test", HeadSHA: head, BaseSHA: base, SourceBranch: worker.Metadata.Branch, TargetBranch: "main"}
+		pr := domain.PullRequest{URL: url, SessionID: worker.ID, Number: 1, Title: "Synthetic local QA test", Description: "Acceptance criterion: verify the synthetic output", HeadSHA: head, BaseSHA: base, SourceBranch: worker.Metadata.Branch, TargetBranch: "main"}
 		if err := st.WriteSCMObservation(ctx, pr, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
 			t.Fatal(err)
 		}
@@ -227,7 +227,19 @@ func TestQARealDaemonOffline(t *testing.T) {
 		for time.Now().Before(deadline) {
 			data, _ := os.ReadFile(callsPath)
 			if strings.Contains(string(data), qa.Metadata.WorkspacePath) && strings.Contains(string(data), res.Runs[0].ID) && strings.Contains(string(data), expectedHead) {
-				if !strings.Contains(string(data), qa.Metadata.WorkspacePath+" HEAD="+expectedHead+` branch="" `) {
+				var firstCall string
+				for _, line := range strings.Split(string(data), "\n") {
+					if strings.HasPrefix(line, qa.Metadata.WorkspacePath+" HEAD=") {
+						firstCall = line
+						break
+					}
+				}
+				for _, want := range []string{"Synthetic implementation fixture", "Synthetic local QA test", "Acceptance criterion: verify the synthetic output", res.Runs[0].ID, expectedHead} {
+					if !strings.Contains(firstCall, want) {
+						t.Fatalf("QA prompt missing %q in %s", want, firstCall)
+					}
+				}
+				if !strings.HasPrefix(firstCall, qa.Metadata.WorkspacePath+" HEAD="+expectedHead+` branch="" `) {
 					t.Fatalf("first ACP session/new was not detached at %s (current HEAD %s)", expectedHead, runGit(qa.Metadata.WorkspacePath, "rev-parse", "HEAD"))
 				}
 				t.Logf("first ACP session/new detached: %s at %s", qa.ID, expectedHead)
@@ -254,6 +266,21 @@ func TestQARealDaemonOffline(t *testing.T) {
 	checkLinked(manual, manual.head)
 	qa, _, _ := st.GetSession(ctx, mrun.QASessionID)
 	ws := qa.Metadata.WorkspacePath
+	t.Run("reject nested CLI spawn from QA", func(t *testing.T) {
+		t.Setenv("AO_SESSION_ID", string(qa.ID))
+		before, err := st.ListAllSessions(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := cli(ws, "", "spawn", "--name", "must never start", "--project", manual.project, "--harness", "opencode-v2", "--mode", "chat", "--prompt", "must never start")
+		if err == nil || !strings.Contains(out, "QA_SESSION_RESTRICTED") {
+			t.Fatalf("nested spawn: %v %s", err, out)
+		}
+		after, err := st.ListAllSessions(ctx)
+		if err != nil || len(before) != len(after) {
+			t.Fatalf("spawn created a child: %v", err)
+		}
+	})
 	// Exercise the CLI guard from an unrelated checkout. Never prepare the QA checkout for the daemon.
 	other := t.TempDir()
 	runGit(other, "clone", "--local", ws, ".")

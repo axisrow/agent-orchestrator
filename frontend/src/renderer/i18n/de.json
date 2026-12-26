@@ -2725,6 +2725,7 @@
 	"inspector.workersEmpty": "Noch keine Worker gestartet.",
 	"inspector.workersLoading": "Worker werden geladen…",
 	"inspector.workersUnavailable": "Worker sind derzeit nicht verfügbar.",
+	"qa.authRequired": "Melde dich auf dem Rechner des Daemons beim gewählten Agenten an und starte die Prüfung erneut.",
 	"qa.mode": "QA-Abnahme",
 	"qa.off": "Aus",
 	"qa.manual": "Manuell",

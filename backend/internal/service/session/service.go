@@ -1778,6 +1778,8 @@ func mapSessionError(err error) error {
 		return apierr.Conflict("HARNESS_INSTALL_ACTIVE", blocked.Error(), harnessInstallActiveDetails(blocked))
 	case errors.Is(err, sessionmanager.ErrUnsupportedModel):
 		return apierr.Invalid("UNSUPPORTED_MODEL", err.Error(), nil)
+	case errors.Is(err, sessionmanager.ErrQASessionRestricted):
+		return apierr.Forbidden("QA_SESSION_RESTRICTED", sessionmanager.ErrQASessionRestricted.Error())
 	case errors.Is(err, sessionmanager.ErrSpawnPermissionExceedsPolicy):
 		return apierr.Invalid("SPAWN_PERMISSION_EXCEEDS_POLICY", err.Error(), nil)
 	case errors.Is(err, sessionmanager.ErrTargetAgentUnauthorized):
