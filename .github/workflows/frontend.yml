@@ -6,6 +6,7 @@ name: Frontend
 # npm installs, so they run as parallel jobs instead of one serial job.
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
   pull_request:
