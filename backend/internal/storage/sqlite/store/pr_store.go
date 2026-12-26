@@ -89,7 +89,7 @@ func (s *Store) MarkPRMerged(ctx context.Context, prURL string, outcome ports.SC
 }
 
 func recordPassportHead(ctx context.Context, q *gen.Queries, url, head string, merged bool, actor string) error {
-	if err := q.RecordPassportHead(ctx, url); err != nil {
+	if err := q.RecordPassportHead(ctx, gen.RecordPassportHeadParams{URL: url, ObservedHead: head}); err != nil {
 		return fmt.Errorf("record PR association: %w", err)
 	}
 	actor = strings.TrimSpace(actor)
@@ -134,6 +134,13 @@ func (s *Store) ClaimPR(ctx context.Context, pr domain.PullRequest, checks []dom
 			outcome.OwnerTerminated = owner.IsTerminated
 			if owner.SessionID != pr.SessionID && !owner.IsTerminated && !allowActiveTakeover {
 				return ports.PRClaimedByActiveSessionError{Owner: owner.SessionID}
+			}
+		}
+		// Permission to take over a worker does not make its earlier
+		// fetch current. Reject before changing the owner or emitting CDC.
+		for _, existing := range candidates {
+			if (existing.PRState == domain.PRStateMerged && !pr.Merged) || olderPRObservation(existing, pr) {
+				return ports.ErrSCMHeadChanged
 			}
 		}
 		if err := q.ClaimPRForSession(ctx, gen.ClaimPRForSessionParams{
@@ -195,7 +202,24 @@ func writePRRows(ctx context.Context, q *gen.Queries, pr domain.PullRequest, che
 			return err
 		}
 	} else {
-		if err := upsertPRWithIdentity(ctx, q, pr, rejectReassignment); err != nil {
+		candidates, err := findPRIdentityCandidates(ctx, q, pr)
+		if err != nil {
+			return err
+		}
+		// Drop the entire stale snapshot, including review/check replacement.
+		// A rename still needs the merged row moved to its canonical URL.
+		for _, existing := range candidates {
+			if existing.PRState == domain.PRStateMerged && !pr.Merged {
+				if existing.URL == pr.URL {
+					return nil
+				}
+				continue
+			}
+			if olderPRObservation(existing, pr) {
+				return nil
+			}
+		}
+		if err := upsertPRWithIdentity(ctx, q, pr, candidates, rejectReassignment); err != nil {
 			return err
 		}
 		if err := recordPassportHead(ctx, q, pr.URL, pr.HeadSHA, pr.Merged, pr.MergedBy); err != nil {
@@ -371,13 +395,23 @@ func resolveWeakPRAlias(ctx context.Context, q *gen.Queries, pr domain.PullReque
 	return pr, nil
 }
 
-func upsertPRWithIdentity(ctx context.Context, q *gen.Queries, pr domain.PullRequest, rejectReassignment bool) error {
+// Provider timestamps order snapshots even when a slow fetch finishes
+// later. For ties or missing provider times use the observation clock.
+// A confirmed merge wins over an open row regardless of delivery order.
+func olderPRObservation(existing gen.PR, incoming domain.PullRequest) bool {
+	if existing.HeadSha == "" || (incoming.Merged && existing.PRState != domain.PRStateMerged) {
+		return false
+	}
+	storedAt, incomingAt := timeFromNull(existing.UpdatedAtProvider), incoming.UpdatedAtProvider
+	if !storedAt.IsZero() && !incomingAt.IsZero() && !storedAt.Equal(incomingAt) {
+		return incomingAt.Before(storedAt)
+	}
+	return !incoming.ObservedAt.IsZero() && incoming.ObservedAt.Before(timeFromNull(existing.ObservedAt))
+}
+
+func upsertPRWithIdentity(ctx context.Context, q *gen.Queries, pr domain.PullRequest, candidates map[string]gen.PR, rejectReassignment bool) error {
 	if pr.ProviderID == "" && pr.URLAlias == "" {
 		return q.UpsertPR(ctx, genPRParams(pr))
-	}
-	candidates, err := findPRIdentityCandidates(ctx, q, pr)
-	if err != nil {
-		return err
 	}
 	for _, existing := range candidates {
 		if existing.HeadSha == pr.HeadSHA && existing.CIPendingSince.Valid &&

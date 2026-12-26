@@ -263,11 +263,17 @@ const recordPassportHead = `-- name: RecordPassportHead :exec
 INSERT OR IGNORE INTO passport_head(pr_url, head_sha, session_id, through_seq, usage_json)
 SELECT url, lower(head_sha), session_id,
     COALESCE((SELECT max(seq) FROM passport_event WHERE session_id = pr.session_id), 0), ''
-FROM pr WHERE url = ? AND head_sha <> ''
+FROM pr WHERE url = ?1 AND head_sha <> ''
+    AND lower(head_sha) = lower(?2)
 `
 
-func (q *Queries) RecordPassportHead(ctx context.Context, url string) error {
-	_, err := q.db.ExecContext(ctx, recordPassportHead, url)
+type RecordPassportHeadParams struct {
+	URL          string
+	ObservedHead string
+}
+
+func (q *Queries) RecordPassportHead(ctx context.Context, arg RecordPassportHeadParams) error {
+	_, err := q.db.ExecContext(ctx, recordPassportHead, arg.URL, arg.ObservedHead)
 	return err
 }
 

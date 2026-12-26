@@ -377,3 +377,91 @@ func TestMarkPRMergedRollsBackPassport(t *testing.T) {
 		t.Fatalf("partial write: %+v found=%v err=%v", p, found, err)
 	}
 }
+
+func TestPassportHeadOrder(t *testing.T) {
+	for _, tc := range []string{"provider", "observed", "stale-claim", "merged-claim"} {
+		t.Run(tc, func(t *testing.T) {
+			ctx := t.Context()
+			s := newTestStore(t)
+			seedProject(t, s, "order")
+			w, err := s.CreateSession(ctx, sampleRecord("order"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			z, err := s.CreateSession(ctx, sampleRecord("order"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t1 := time.Unix(100, 0).UTC()
+			t2 := t1.Add(time.Second)
+			t3 := t2.Add(time.Second)
+			a := domain.PullRequest{URL: "https://github.com/acme/demo/pull/42", Number: 42, SessionID: w.ID, HeadSHA: strings.Repeat("a", 40), UpdatedAt: t1, ObservedAt: t1, UpdatedAtProvider: t1}
+			b := a
+			b.HeadSHA = strings.Repeat("b", 40)
+			b.UpdatedAt, b.ObservedAt, b.UpdatedAtProvider = t2, t2, t2
+			if tc == "observed" {
+				a.UpdatedAtProvider, b.UpdatedAtProvider = time.Time{}, time.Time{}
+			}
+			if tc == "merged-claim" {
+				b.Merged, b.MergedBy, b.MergeCommitSHA = true, "bot", strings.Repeat("c", 40)
+			}
+			approval := domain.PullRequestReview{ID: "review-a", Author: "reviewer", State: domain.ReviewApproved, TargetSHA: a.HeadSHA, SubmittedAt: t1}
+			write := func(pr domain.PullRequest, reviews ...domain.PullRequestReview) {
+				t.Helper()
+				if err := s.WriteSCMObservation(ctx, pr, nil, reviews, nil, nil, ports.ReviewWriteReplace); err != nil {
+					t.Fatal(err)
+				}
+			}
+			svc := prsvc.NewActionService(prsvc.ActionDeps{Store: s})
+			read := func() domain.PRPassport {
+				t.Helper()
+				p, err := svc.Passport(ctx, "42", a.URL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return p
+			}
+			write(a, approval)
+			write(b)
+			before := read()
+			if before.HeadSHA != b.HeadSHA || len(before.Reviews) != 1 || before.Reviews[0].MatchesHead {
+				t.Fatalf("unexpected B: %+v", before)
+			}
+			// A late delivery can have a newer local fetch time than the provider facts.
+			if tc != "observed" {
+				a.ObservedAt, a.UpdatedAt = t3, t3
+			}
+			if strings.HasSuffix(tc, "claim") {
+				a.SessionID = z.ID
+				if tc == "merged-claim" {
+					a.UpdatedAtProvider = t3
+				}
+				if _, err := s.ClaimPR(ctx, a, nil, nil, nil, nil, ports.ReviewWriteReplace, true); !errors.Is(err, ports.ErrSCMHeadChanged) {
+					t.Errorf("stale takeover: %v", err)
+				}
+			} else {
+				write(a, approval)
+			}
+			if got := read(); !reflect.DeepEqual(got, before) {
+				t.Errorf("stale A changed passport: %+v", got)
+			}
+			row, ok, err := s.GetPR(ctx, b.URL)
+			if err != nil || !ok || row.SessionID != w.ID || !row.UpdatedAtProvider.Equal(b.UpdatedAtProvider) || !row.ObservedAt.Equal(t2) {
+				t.Errorf("after replay owner=%s provider=%v observed=%v err=%v", row.SessionID, row.UpdatedAtProvider, row.ObservedAt, err)
+			}
+			if b.Merged {
+				return
+			}
+			// A real newer return to A is legitimate, even though A was seen before.
+			a.SessionID = w.ID
+			a.ObservedAt, a.UpdatedAt = t3, t3
+			if tc != "observed" {
+				a.UpdatedAtProvider = t3
+			}
+			write(a, approval)
+			if got := read(); got.HeadSHA != a.HeadSHA || !got.Reviews[0].MatchesHead || len(got.Associations) != 2 {
+				t.Fatalf("newer A: %+v", got)
+			}
+		})
+	}
+}

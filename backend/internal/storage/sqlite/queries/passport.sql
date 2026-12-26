@@ -2,7 +2,8 @@
 INSERT OR IGNORE INTO passport_head(pr_url, head_sha, session_id, through_seq, usage_json)
 SELECT url, lower(head_sha), session_id,
     COALESCE((SELECT max(seq) FROM passport_event WHERE session_id = pr.session_id), 0), ''
-FROM pr WHERE url = ? AND head_sha <> '';
+FROM pr WHERE url = sqlc.arg(url) AND head_sha <> ''
+    AND lower(head_sha) = lower(sqlc.arg(observed_head));
 
 -- name: RecordPassportMerge :exec
 INSERT OR IGNORE INTO passport_merge(pr_url, head_sha, actor) VALUES (?, ?, ?);
