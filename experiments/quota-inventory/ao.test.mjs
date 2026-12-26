@@ -120,3 +120,21 @@ test("structured 429 accepts only known reasons and limit classes without a prov
   assert.deepEqual(rows.map((r) => r.reason), ["rate_limit", "model_unavailable", "usage_limit", "unknown"]);
   for (const row of rows) assert.equal(row.providerCode, undefined);
 });
+
+test("panel wraps anywhere inside the provider code preserve all four digits", () => {
+  // The assistant bullet and following space occupy the first two columns.
+  const widths = [39, 40, 41, 42, 43, 44, 50, 80];
+  const rows = list(...widths.map((width) => {
+    const cut = width - 2;
+    return { screen: viewport(banner.slice(0, cut) + "\n  " + banner.slice(cut)) };
+  }));
+  assert.deepEqual(
+    rows.map((row, i) => [widths[i], row.reason, row.httpStatus, row.providerCode]),
+    widths.map((width) => [width, "rate_limit", 429, 1302]),
+  );
+});
+
+test("a literal space inside a provider code is not a panel wrap", () => {
+  const [row] = list({ screen: viewport(banner.replace("1302", "13 02")) });
+  assert.equal(row.reason, "no_visible_quota_error");
+});

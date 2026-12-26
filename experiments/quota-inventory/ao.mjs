@@ -38,7 +38,11 @@ function inspect(screen) {
   if (prompt < 0) return { terminal: "unverified" };
   const before = lines.slice(0, prompt);
   const last = before.findLastIndex((line) => /^[❯⏺]/.test(line));
-  const frame = before.slice(Math.max(0, last)).join(" ");
+  // Repair a physical wrap inside a bracketed code before flattening the rows.
+  // Keep literal spaces intact so "[13 02]" cannot become a provider code.
+  const frame = before.slice(Math.max(0, last)).join("\n")
+    .replace(/\[(\d{0,4})\n(\d{0,4})\]/g, "[$1$2]")
+    .replaceAll("\n", " ");
   if (/esc to interrupt/i.test(lines.slice(prompt + 1).join(" ")) || /esc to interrupt/i.test(frame)) {
     return { terminal: "readable", running: true };
   }
