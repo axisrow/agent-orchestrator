@@ -58,7 +58,7 @@ func TestSessionTopOrphans(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkOrphanReport(t, entries, table)
+	checkOrphanReport(t, append(entries, entries[0]), table, true)
 }
 
 func TestSessionTopOrphansWindows(t *testing.T) {
@@ -89,15 +89,34 @@ func TestSessionTopOrphansWindows(t *testing.T) {
 	rows = append(rows, procmem.Process{PID: 12, PPID: 11, Command: "agent.exe", CreationFiletime: start + 3, RSSBytes: 4096},
 		procmem.Process{PID: 70, PPID: 1, Command: "unrelated.exe", CreationFiletime: start, RSSBytes: 8192},
 		procmem.Process{PID: 92, PPID: 91, Command: "earlier.exe", CreationFiletime: start + 1, RSSBytes: 8192})
-	checkOrphanReport(t, entries, procmem.NewTable(rows...))
+	table := procmem.NewTable(rows...)
+	checkOrphanReport(t, append(entries, entries[0]), table, true)
+
+	gone, active := entries[0], entries[1]
+	active.PtyHostPID = gone.PtyHostPID
+	stale := active
+	stale.CreationFiletime--
+	t.Run("different-process", func(t *testing.T) { checkOrphanReport(t, []ptyregistry.Entry{stale, gone}, table, true) })
+	otherLaunch := gone
+	otherLaunch.LaunchID = "different"
+	for _, tc := range []struct {
+		name    string
+		entries []ptyregistry.Entry
+	}{
+		{"gone-first", []ptyregistry.Entry{gone, active}},
+		{"active-first", []ptyregistry.Entry{active, gone}},
+		{"conflicting-launch", []ptyregistry.Entry{gone, otherLaunch, gone}},
+	} {
+		t.Run(tc.name, func(t *testing.T) { checkOrphanReport(t, tc.entries, table, false) })
+	}
 }
 
-func checkOrphanReport(t *testing.T, entries []ptyregistry.Entry, table *procmem.Table) {
+func checkOrphanReport(t *testing.T, entries []ptyregistry.Entry, table *procmem.Table, wantOrphan bool) {
 	t.Helper()
 	cfg := setConfigEnv(t)
 	ptyregistry.SetRunFilePath(cfg.runFile)
 	t.Cleanup(func() { ptyregistry.SetRunFilePath("") })
-	data, err := json.Marshal(append(entries, entries[0]))
+	data, err := json.Marshal(entries)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,11 +137,19 @@ func checkOrphanReport(t *testing.T, entries []ptyregistry.Entry, table *procmem
 	writeRunFileFor(t, cfg, srv)
 	deps := Deps{ProcessAlive: func(int) bool { return true }}
 	out, stderr, err := executeCLI(t, deps, "session", "top", "--orphans", "--json")
-	if err != nil || strings.Join(strings.Fields(out), "") != `{"data":[{"id":"gone","rootPid":10,"rssBytes":7168}]}` {
+	wantJSON := `{"data":[]}`
+	if wantOrphan {
+		wantJSON = `{"data":[{"id":"gone","rootPid":10,"rssBytes":7168}]}`
+	}
+	if err != nil || strings.Join(strings.Fields(out), "") != wantJSON {
 		t.Fatalf("%v %s %s", err, stderr, out)
 	}
 	out, stderr, err = executeCLI(t, deps, "session", "top", "--orphans")
-	if err != nil || len(strings.Split(strings.TrimSpace(out), "\n")) != 2 || !strings.Contains(out, "gone") || !strings.Contains(out, "10") || !strings.Contains(out, "7.0 KB") {
+	wantText := "(no verified orphan PTY trees)"
+	if wantOrphan {
+		wantText = "ID ROOT PID RSS gone 10 7.0 KB"
+	}
+	if err != nil || strings.Join(strings.Fields(out), " ") != wantText {
 		t.Fatalf("%v %s %s", err, stderr, out)
 	}
 	if after, err := os.ReadFile(path); err != nil || string(after) != string(data) {

@@ -23,6 +23,26 @@ func VerifiedTrees(ctx context.Context, table *procmem.Table) ([]domain.OrphanMe
 }
 
 func verifiedTrees(entries []ptyregistry.Entry, table *procmem.Table) []domain.OrphanMemory {
+	// Windows proves the process identity, but cannot distinguish two
+	// owners claiming that same process. Resolve conflicts before PID
+	// deduplication so a live owner's record can never be hidden by order.
+	type windowsRoot struct {
+		pid     int
+		created uint64
+	}
+	claims := make(map[windowsRoot]ptyregistry.Entry)
+	for _, e := range entries {
+		if e.CreationFiletime == 0 {
+			continue
+		}
+		key := windowsRoot{e.PtyHostPID, e.CreationFiletime}
+		if prev, ok := claims[key]; ok && prev != e {
+			claims[key] = ptyregistry.Entry{} // permanently ambiguous
+			continue
+		}
+		claims[key] = e
+	}
+
 	var trees []domain.OrphanMemory
 	seen := map[int]bool{}
 	for _, e := range entries {
@@ -35,7 +55,7 @@ func verifiedTrees(entries []ptyregistry.Entry, table *procmem.Table) []domain.O
 		}
 		root := tree.Processes[0]
 		if e.CreationFiletime != 0 || root.CreationFiletime != 0 {
-			if !matchesWindowsTree(e, tree.Processes) {
+			if claims[windowsRoot{root.PID, root.CreationFiletime}] != e || !matchesWindowsTree(e, tree.Processes) {
 				continue
 			}
 		} else if !matchesSupervisor(e, tree.Processes) {
