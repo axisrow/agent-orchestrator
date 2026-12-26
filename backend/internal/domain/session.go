@@ -488,6 +488,16 @@ type SessionProvisionAttempts struct {
 	ArchiveRequested bool `json:"archiveRequested,omitempty"`
 }
 
+// AcceptedCoordinationID returns the delivery witnessed by the current
+// launch's checkpoint, or an empty string when there is no such evidence.
+func (s SessionRecord) AcceptedCoordinationID() string {
+	if s.Metadata.ConversationCheckpointState == ConversationCheckpointCoordination &&
+		s.Metadata.ConversationCheckpointGeneration == s.Metadata.RuntimeLaunchID {
+		return s.Metadata.ConversationCheckpointTurnID
+	}
+	return ""
+}
+
 // EligibleForChatHibernation is the cheap durable-fact filter. The chat service
 // still checks live provider work and view leases under its controller gate.
 func (s SessionRecord) EligibleForChatHibernation() bool {

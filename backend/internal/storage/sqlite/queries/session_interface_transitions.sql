@@ -101,3 +101,14 @@ ORDER BY id;
 UPDATE session_interface_transition_messages
 SET delivered_at = ?
 WHERE id = ? AND delivered_at IS NULL;
+
+-- name: AcceptSessionInterfaceTransitionMessage :exec
+UPDATE session_interface_transition_messages
+SET delivered_at = sqlc.arg(delivered_at)
+WHERE delivered_at IS NULL AND authored_by_user = 0
+  AND client_message_id = sqlc.arg(client_message_id)
+  AND transition_id IN (
+      SELECT id FROM session_interface_transitions
+      WHERE session_id = sqlc.arg(session_id)
+        AND phase IN ('completed', 'failed', 'cancelled', 'recovery_required')
+  );
