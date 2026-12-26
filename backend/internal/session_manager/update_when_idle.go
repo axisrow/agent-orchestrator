@@ -145,11 +145,11 @@ func (m *Manager) terminalResumesNatively(ctx context.Context, rec domain.Sessio
 	// explicit restore, an update can leave the worker running and wait for
 	// positive evidence from this launch instead of guessing on a read error.
 	if rec.Harness == domain.HarnessCodex {
-		probe, ok := agent.(ports.AgentInterfaceHandoffHistoryProbe)
+		probe, ok := agent.(ports.AgentUpdateHistoryProbe)
 		if !ok || !terminalRefreshIdentityVerified(rec) {
 			return false
 		}
-		exists, err := probe.NativeConversationExists(ctx, ref, rec.Metadata.AgentSessionID, env)
+		exists, err := probe.NativeHistoryReadyForUpdate(ctx, ref, rec.Metadata.AgentSessionID, env)
 		return err == nil && exists
 	}
 	return !nativeConversationMissing(ctx, agent, ref, rec.Metadata.AgentSessionID, env)

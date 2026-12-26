@@ -35,12 +35,14 @@ func TestTerminalStoppedForUpdateSurvivesTheReaperAndResumes(t *testing.T) {
 		t.Fatal(err)
 	}
 	rollout := filepath.Join(home, "sessions", "rollout-2026-08-08T10-00-00-"+thread+".jsonl")
+	plugin := &codex.Plugin{}
 	agent := struct {
 		supervisedLaunchAgent
 		ports.AgentInterfaceHandoffHistoryProbe
+		ports.AgentUpdateHistoryProbe
 	}{
 		supervisedLaunchAgent{launchArgvAgent{argv: []string{"codex", "resume", thread}}},
-		&codex.Plugin{},
+		plugin, plugin,
 	}
 	st, err := sqlite.Open(t.TempDir())
 	if err != nil {
@@ -89,7 +91,22 @@ func TestTerminalStoppedForUpdateSurvivesTheReaperAndResumes(t *testing.T) {
 	if stopped, err := m.StopHarnessSessions(ctx, domain.HarnessCodex); err == nil || len(stopped) != 0 {
 		t.Fatalf("stopped before rollout: %v, %v", stopped, err)
 	}
-	if err := os.WriteFile(rollout, []byte(`{"type":"session_meta","payload":{"id":"`+thread+`"}}`+"\n"), 0600); err != nil {
+	const meta = `{"type":"session_meta","payload":{"id":"` + thread + `"}}`
+	for _, bad := range []string{
+		"{", `{"type":"session_meta"}`, `{"type":"session_meta","payload":{"id":"019fc430-1234-7abc-8def-0123456789ac"}}`,
+		meta + "\n{", meta + "\nnull",
+	} {
+		if err := os.WriteFile(rollout, []byte(bad), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if waits, err := m.BusyHarnessSessions(ctx, domain.HarnessCodex); err != nil || len(waits) != 1 || waits[0].Reason != domain.SessionWaitResume {
+			t.Errorf("invalid rollout accepted: %q waits=%v err=%v", bad, waits, err)
+		}
+		if stopped, err := m.StopHarnessSessions(ctx, domain.HarnessCodex); err == nil || len(stopped) != 0 {
+			t.Fatalf("stopped on invalid rollout: %v, %v", stopped, err)
+		}
+	}
+	if err := os.WriteFile(rollout, []byte(meta+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	stopped, err := m.StopHarnessSessions(ctx, domain.HarnessCodex)

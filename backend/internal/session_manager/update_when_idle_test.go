@@ -67,7 +67,7 @@ type updateHistoryAgent struct {
 	err error
 }
 
-func (a *updateHistoryAgent) NativeConversationExists(_ context.Context, ref ports.SessionRef, id string, _ map[string]string) (bool, error) {
+func (a *updateHistoryAgent) NativeHistoryReadyForUpdate(_ context.Context, ref ports.SessionRef, id string, _ map[string]string) (bool, error) {
 	return id == "native-1" && ref.Metadata[ports.MetadataKeyAgentSessionID] == id && a.err == nil, a.err
 }
 
