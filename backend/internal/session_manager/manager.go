@@ -5546,10 +5546,7 @@ func (m *Manager) harnessSemanticAcceptance(harness domain.AgentHarness) bool {
 }
 
 func semanticMessageAccepted(rec domain.SessionRecord, clientMessageID string) bool {
-	return clientMessageID != "" &&
-		rec.Metadata.ConversationCheckpointState == domain.ConversationCheckpointCoordination &&
-		rec.Metadata.ConversationCheckpointGeneration == rec.Metadata.RuntimeLaunchID &&
-		rec.Metadata.ConversationCheckpointTurnID == clientMessageID
+	return clientMessageID != "" && rec.AcceptedCoordinationID() == clientMessageID
 }
 
 // InterruptTUI requests cancellation through the session's owned runtime.

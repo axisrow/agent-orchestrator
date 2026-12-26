@@ -1490,11 +1490,19 @@ func (m *Manager) deliverTransitionMessages(
 			return fmt.Errorf("recheck transition %s delivery readiness: %w", transition.ID, err)
 		}
 	}
+	tui := domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeTUI
+	if tui {
+		// The previous paste's hook may have settled a row during the idle
+		// wait. Its checkpoint may already belong to a later turn.
+		messages, err = store.ListPendingSessionInterfaceTransitionMessages(ctx, transition.ID)
+		if err != nil {
+			return fmt.Errorf("refresh transition %s messages: %w", transition.ID, err)
+		}
+	}
 	for _, message := range messages {
 		// The TUI may have accepted the paste before a crash or failed outbox
 		// ack. A matching checkpoint survives Stop, so retry only the ack.
-		accepted := domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeTUI &&
-			!message.AuthoredByUser && semanticMessageAccepted(rec, message.ClientMessageID)
+		accepted := tui && !message.AuthoredByUser && semanticMessageAccepted(rec, message.ClientMessageID)
 		if !accepted {
 			if err := m.send(ctx, transition.SessionID, message.Message, message.ClientMessageID, ports.MessageDeliveryOptions{AuthoredByUser: message.AuthoredByUser, SenderSessionID: message.SenderSessionID, InteractionAt: message.CreatedAt}); err != nil {
 				return fmt.Errorf("deliver transition %s message %d: %w", transition.ID, message.ID, err)

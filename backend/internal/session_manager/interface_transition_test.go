@@ -3479,3 +3479,134 @@ func TestTransitionMessageRetryAfterTUIRestart(t *testing.T) {
 		t.Fatalf("pending after retry = %+v err=%v", pending, err)
 	}
 }
+
+func TestTransitionAcceptanceSurvivesCheckpointReplacement(t *testing.T) {
+	for _, scenario := range []string{"cleared", "overwritten"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx, dir := t.Context(), t.TempDir()
+			now := time.Now().UTC().Add(-time.Minute)
+			st, err := sqlite.Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if st != nil {
+					_ = st.Close()
+				}
+			}()
+			if err := st.UpsertProject(ctx, domain.ProjectRecord{ID: "proj", Path: "/repo", RegisteredAt: now}); err != nil {
+				t.Fatal(err)
+			}
+			_, seed, _, _, _ := newTransitionManager(t, domain.SessionModeTUI)
+			rec := seed.sessions["session-1"]
+			rec.CreatedAt, rec.UpdatedAt, rec.FirstSignalAt, rec.Activity.LastActivityAt = now, now, now, now
+			rec, err = st.CreateSession(ctx, rec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tr, created, err := st.CreateSessionInterfaceTransition(ctx, domain.SessionInterfaceTransition{
+				ID: "transition", SessionID: rec.ID, SourceMode: domain.SessionModeChat, TargetMode: domain.SessionModeTUI,
+				Policy: domain.SessionInterfaceTransitionDrain, HistoryPolicy: domain.SessionInterfaceTransitionHistoryStrict,
+				Phase: domain.SessionInterfaceTransitionCompleted, CreatedAt: now, UpdatedAt: now,
+			})
+			if err != nil || !created {
+				t.Fatalf("transition: %v %v", created, err)
+			}
+			const first, next = "interface-transition:482", "interface-transition:483"
+			for _, key := range []string{first, next} {
+				if err := st.EnqueueSessionInterfaceTransitionMessage(ctx, tr.ID, key, "same text", now, ports.MessageDeliveryOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Interrupt the dispatcher between the first paste and its explicit ack.
+			makeManager := func(msg *fakeMessenger) *Manager {
+				return New(Deps{Runtime: &fakeRuntime{}, Agents: singleAgent{agent: transitionAgent{}}, Store: st, Messenger: msg, Lifecycle: lifecycle.New(st, nil)})
+			}
+			manager := makeManager(seed.messenger)
+			if err := manager.send(ctx, rec.ID, "same text", first, ports.MessageDeliveryOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			writes := nonEmptyWrites(seed.messenger.msgs)
+			if len(writes) != 1 || sessionDeliveryIDOf(writes[0]) != first {
+				t.Fatalf("first paste: %v", writes)
+			}
+			lcm := lifecycle.New(st, nil)
+			apply := func(signal ports.ActivitySignal) {
+				t.Helper()
+				now = now.Add(time.Second)
+				signal.Valid, signal.Timestamp = true, now
+				signal.LaunchID, signal.AgentSessionID = rec.Metadata.RuntimeLaunchID, rec.Metadata.AgentSessionID
+				if err := lcm.ApplyActivitySignal(ctx, rec.ID, signal); err != nil {
+					t.Fatal(err)
+				}
+			}
+			apply(ports.ActivitySignal{Event: "user-prompt-submit", State: domain.ActivityActive, CoordinationID: first, ConversationCheckpointOrigin: domain.ConversationCheckpointOriginCoordination})
+			apply(ports.ActivitySignal{Event: "stop", State: domain.ActivityIdle, LatestAssistantUpdate: "answered"})
+			current, ok, err := st.GetSession(ctx, rec.ID)
+			if err != nil || !ok || !semanticMessageAccepted(current, first) || current.Activity.State != domain.ActivityIdle {
+				t.Fatalf("missing acceptance after Stop: %v", err)
+			}
+			// A stale projection for the second delivery must leave it pending.
+			stale := current
+			stale.Metadata.ConversationCheckpointTurnID = next
+			if applied, err := st.UpdateSessionFromActivitySignal(ctx, stale, current.Revision-1); err != nil || applied {
+				t.Fatalf("stale projection: applied=%v err=%v", applied, err)
+			}
+			if scenario == "cleared" {
+				if changed, err := st.RecordSessionLatestUserPrompt(ctx, rec.ID, "new input", time.Now().Add(time.Second)); err != nil || !changed {
+					t.Fatalf("clear: %v %v", changed, err)
+				}
+			} else {
+				apply(ports.ActivitySignal{Event: "user-prompt-submit", State: domain.ActivityActive, CoordinationID: "session-send:other", ConversationCheckpointOrigin: domain.ConversationCheckpointOriginCoordination})
+				apply(ports.ActivitySignal{Event: "stop", State: domain.ActivityIdle})
+			}
+			if err := st.Close(); err != nil {
+				t.Fatal(err)
+			}
+			st, err = sqlite.Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			current, ok, err = st.GetSession(ctx, rec.ID)
+			if err != nil || !ok || semanticMessageAccepted(current, first) {
+				t.Fatalf("checkpoint not replaced: %v", err)
+			}
+			restored := &fakeMessenger{}
+			restarted := makeManager(restored)
+			if err := restarted.deliverAllTransitionMessages(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if got := nonEmptyWrites(restored.msgs); len(got) != 1 || sessionDeliveryIDOf(got[0]) != next {
+				t.Fatalf("expected only unaccepted message after restart, got %v", got)
+			}
+		})
+	}
+}
+
+// acceptedDuringDrainStore models the previous paste's delayed hook arriving
+// after the retry took its snapshot but before the TUI became ready again.
+type acceptedDuringDrainStore struct{ *transitionStore }
+
+func (s acceptedDuringDrainStore) ListPendingSessionInterfaceTransitionMessages(ctx context.Context, id string) ([]domain.SessionInterfaceTransitionMessage, error) {
+	rows, err := s.transitionStore.ListPendingSessionInterfaceTransitionMessages(ctx, id)
+	if err == nil && len(rows) > 0 {
+		err = s.MarkSessionInterfaceTransitionMessageDelivered(ctx, rows[0].ID, time.Now())
+	}
+	return rows, err
+}
+
+func TestTransitionRetryRechecksPendingAfterReadiness(t *testing.T) {
+	m, st, _, _, _ := newTransitionManager(t, domain.SessionModeTUI)
+	m.store = acceptedDuringDrainStore{st}
+	tr := domain.SessionInterfaceTransition{ID: "completed", SessionID: "session-1", Phase: domain.SessionInterfaceTransitionCompleted}
+	if err := st.EnqueueSessionInterfaceTransitionMessage(t.Context(), tr.ID, "interface-transition:482", "already answered", time.Now(), ports.MessageDeliveryOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.deliverTransitionMessages(t.Context(), tr); err != nil {
+		t.Fatal(err)
+	}
+	if got := nonEmptyWrites(st.messenger.msgs); len(got) != 0 {
+		t.Fatalf("replayed settled row: %v", got)
+	}
+}
