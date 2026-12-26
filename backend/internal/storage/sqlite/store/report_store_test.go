@@ -113,7 +113,7 @@ func TestReportStoreMarksRecipientlessPending(t *testing.T) {
 		got.LastError != "project has no active orchestrator" {
 		t.Fatalf("got=%+v, want pending, zero attempts, and the reason", got)
 	}
-	if _, err = s.ClaimPendingReportBatch(ctx, sess.ProjectID, "real-attempt", now); err != nil {
+	if _, err = s.ClaimPendingReportBatch(ctx, sess.ProjectID, "", "real-attempt", now); err != nil {
 		t.Fatal(err)
 	}
 	if got, _, _ = s.GetReport(ctx, rec.ID); got.DeliveryAttempts != 1 || got.LastError != "" {
@@ -145,7 +145,7 @@ func TestReportStoreSupersedesUndeliveredOnNewPrompt(t *testing.T) {
 	if _, err = s.CreateReport(ctx, held); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.ClaimPendingReportBatch(ctx, sess.ProjectID, "flight-token", now); err != nil {
+	if _, err = s.ClaimPendingReportBatch(ctx, sess.ProjectID, "", "flight-token", now); err != nil {
 		t.Fatal(err)
 	}
 	// Rows created after the claim keep their own (empty) batch: they stay
@@ -204,7 +204,7 @@ func TestReportStoreTerminationRetiresWithSourceCause(t *testing.T) {
 	if _, err = s.CreateReport(ctx, pending); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.ClaimPendingReportBatch(ctx, sess.ProjectID, "term-token", now); err != nil {
+	if _, err = s.ClaimPendingReportBatch(ctx, sess.ProjectID, "", "term-token", now); err != nil {
 		t.Fatal(err)
 	}
 	n, err := s.SupersedeSessionReports(ctx, sess.ID, domain.DeliveryEventSourceTerminated, domain.ReportTerminatedReason)
@@ -251,7 +251,7 @@ func TestReportStoreFailsQueuedBatchTerminally(t *testing.T) {
 	if _, err = s.CreateReport(ctx, rec); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.ClaimPendingReportBatch(ctx, sess.ProjectID, "queue-token", now); err != nil {
+	if _, err = s.ClaimPendingReportBatch(ctx, sess.ProjectID, "", "queue-token", now); err != nil {
 		t.Fatal(err)
 	}
 	if n, err := s.FailReportBatchTerminally(ctx, sess.ProjectID, "wrong", domain.DeliveryEventInjectFailed, "reason"); err != nil || n != 0 {
@@ -284,7 +284,7 @@ func TestReportStoreRequeuesInterruptedClaimOnRestartAndFencesOldToken(t *testin
 	if _, err = s.CreateReport(ctx, rec); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.ClaimPendingReportBatch(ctx, sess.ProjectID, "old-token", now); err != nil {
+	if _, err := s.ClaimPendingReportBatch(ctx, sess.ProjectID, "", "old-token", now); err != nil {
 		t.Fatalf("claim ok err=%v", err)
 	}
 	if err := s.Close(); err != nil {
@@ -306,7 +306,7 @@ func TestReportStoreRequeuesInterruptedClaimOnRestartAndFencesOldToken(t *testin
 	if n, err := s.AcknowledgeReportBatch(ctx, sess.ProjectID, "old-token", now.Add(time.Second)); err != nil || n != 0 {
 		t.Fatalf("stale acknowledge n=%d err=%v", n, err)
 	}
-	claimed, err := s.ClaimPendingReportBatch(ctx, sess.ProjectID, "new-token", now.Add(2*time.Second))
+	claimed, err := s.ClaimPendingReportBatch(ctx, sess.ProjectID, "", "new-token", now.Add(2*time.Second))
 	if err != nil || len(claimed) != 1 || claimed[0].DeliveryAttempts != 2 {
 		t.Fatalf("reclaim=%+v err=%v", claimed, err)
 	}
@@ -336,7 +336,7 @@ func TestReportStoreDurableBatchIdentityExcludesLaterReportsOnRetry(t *testing.T
 	}
 	create("first")
 	create("second")
-	claimed, err := s.ClaimPendingReportBatch(ctx, "ao", "token-1", now)
+	claimed, err := s.ClaimPendingReportBatch(ctx, "ao", "", "token-1", now)
 	if err != nil || len(claimed) != 2 || claimed[0].DeliveryBatchID == "" || claimed[0].DeliveryBatchID != claimed[1].DeliveryBatchID {
 		t.Fatalf("claimed = %+v, err = %v", claimed, err)
 	}
@@ -345,14 +345,14 @@ func TestReportStoreDurableBatchIdentityExcludesLaterReportsOnRetry(t *testing.T
 		t.Fatal(err)
 	}
 	create("later")
-	retried, err := s.ClaimPendingReportBatch(ctx, "ao", "token-2", now)
+	retried, err := s.ClaimPendingReportBatch(ctx, "ao", "", "token-2", now)
 	if err != nil || len(retried) != 2 || retried[0].DeliveryBatchID != batchID {
 		t.Fatalf("retried = %+v, err = %v", retried, err)
 	}
 	if _, err := s.AcknowledgeReportBatch(ctx, "ao", "token-2", now); err != nil {
 		t.Fatal(err)
 	}
-	next, err := s.ClaimPendingReportBatch(ctx, "ao", "token-3", now)
+	next, err := s.ClaimPendingReportBatch(ctx, "ao", "", "token-3", now)
 	if err != nil || len(next) != 1 || next[0].ID != "later" || next[0].DeliveryBatchID == batchID {
 		t.Fatalf("next = %+v, err = %v", next, err)
 	}
@@ -380,7 +380,7 @@ func TestReportStoreExpiresStalePendingReports(t *testing.T) {
 	}
 	// A live claim rides out its own attempt even when old.
 	create("rpt_claimed_fresh", now)
-	if _, err := s.ClaimPendingReportBatch(ctx, "ao", "hold", now); err != nil {
+	if _, err := s.ClaimPendingReportBatch(ctx, "ao", "", "hold", now); err != nil {
 		t.Fatal(err)
 	}
 	create("rpt_old", now.Add(-8*24*time.Hour))
@@ -435,14 +435,14 @@ func TestReportStoreListsStuckDeliveryCandidates(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := s.ClaimPendingReportBatch(ctx, stSess.ProjectID, "tok-old", now); err != nil {
+	if _, err := s.ClaimPendingReportBatch(ctx, stSess.ProjectID, "", "tok-old", now); err != nil {
 		t.Fatal(err)
 	}
 	if n, err := s.FailReportBatchTerminally(ctx, stSess.ProjectID, "tok-old", domain.DeliveryEventRecipientGone, "project archived: no report recipient can exist (fork issue #208)"); err != nil || n == 0 {
 		t.Fatalf("terminal fail n=%d err=%v", n, err)
 	}
 	for i := 0; i < 10; i++ {
-		if _, err := s.ClaimPendingReportBatch(ctx, aoSess.ProjectID, "tok-fresh", now); err != nil {
+		if _, err := s.ClaimPendingReportBatch(ctx, aoSess.ProjectID, "", "tok-fresh", now); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := s.ReleaseReportBatch(ctx, aoSess.ProjectID, "tok-fresh", now, "retry"); err != nil {
@@ -452,7 +452,7 @@ func TestReportStoreListsStuckDeliveryCandidates(t *testing.T) {
 	// A claim in flight is undelivered work: the sweep must keep seeing the
 	// past-threshold group while its claim is held, or a mid-delivery pass
 	// would resolve the open incident and its source key would never re-open.
-	if _, err := s.ClaimPendingReportBatch(ctx, aoSess.ProjectID, "tok-fresh", now); err != nil {
+	if _, err := s.ClaimPendingReportBatch(ctx, aoSess.ProjectID, "", "tok-fresh", now); err != nil {
 		t.Fatal(err)
 	}
 	inFlight, err := s.ListStuckDeliveryCandidates(ctx, 10, now.Add(-time.Hour))

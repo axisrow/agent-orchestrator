@@ -42,7 +42,7 @@ type DeliveryStore interface {
 	GetProject(context.Context, string) (domain.ProjectRecord, bool, error)
 	GetSession(context.Context, domain.SessionID) (domain.SessionRecord, bool, error)
 	ListPendingDeliveryProjects(context.Context) ([]domain.ProjectID, error)
-	ClaimPendingReportBatch(context.Context, domain.ProjectID, string, time.Time) ([]domain.ReportRecord, error)
+	ClaimPendingReportBatch(context.Context, domain.ProjectID, domain.SessionID, string, time.Time) ([]domain.ReportRecord, error)
 	AcknowledgeReportBatch(context.Context, domain.ProjectID, string, time.Time) (int, error)
 	ReleaseReportBatch(context.Context, domain.ProjectID, string, time.Time, string) (int, error)
 	FailReportBatchTerminally(ctx context.Context, projectID domain.ProjectID, token, cause, lastError string) (int, error)
@@ -232,7 +232,7 @@ func (c *Coordinator) ackBatch(ctx context.Context, projectID domain.ProjectID, 
 // expiry is the only exit for a recipient that never returns.
 func (c *Coordinator) deliverProject(ctx context.Context, projectID domain.ProjectID) (bool, error) {
 	if c.projectArchived(ctx, projectID) {
-		batch, err := c.claim(ctx, projectID)
+		batch, err := c.claim(ctx, projectID, "")
 		if err != nil || len(batch.Reports) == 0 {
 			return false, err
 		}
@@ -269,7 +269,7 @@ func (c *Coordinator) deliverProject(ctx context.Context, projectID domain.Proje
 		// every pass.
 		return true, nil
 	}
-	batch, err := c.claim(ctx, projectID)
+	batch, err := c.claim(ctx, projectID, target.ID)
 	if err != nil || len(batch.Reports) == 0 {
 		return false, err
 	}
@@ -408,9 +408,9 @@ type PreparedBatch struct {
 	Reports   []domain.ReportRecord
 }
 
-func (c *Coordinator) claim(ctx context.Context, projectID domain.ProjectID) (PreparedBatch, error) {
+func (c *Coordinator) claim(ctx context.Context, projectID domain.ProjectID, recipient domain.SessionID) (PreparedBatch, error) {
 	token := c.newToken()
-	reports, err := c.store.ClaimPendingReportBatch(ctx, projectID, token, c.now().UTC())
+	reports, err := c.store.ClaimPendingReportBatch(ctx, projectID, recipient, token, c.now().UTC())
 	for i := range reports {
 		session, found, lookupErr := c.store.GetSession(ctx, reports[i].SessionID)
 		if lookupErr == nil && found {
@@ -456,10 +456,10 @@ func (c *Coordinator) PreparePiggyback(ctx context.Context, target domain.Sessio
 	if err != nil || !ok {
 		return PreparedBatch{}, err
 	}
-	if rec.Kind != domain.KindOrchestrator || rec.IsTerminated || domain.NormalizeSessionMode(rec.Mode) != domain.SessionModeChat {
+	if rec.ID == "" || rec.Activity.State == domain.ActivityExited || rec.Kind != domain.KindOrchestrator || rec.IsTerminated || domain.NormalizeSessionMode(rec.Mode) != domain.SessionModeChat {
 		return PreparedBatch{}, nil
 	}
-	batch, err := c.claim(ctx, rec.ProjectID)
+	batch, err := c.claim(ctx, rec.ProjectID, rec.ID)
 	if err != nil || len(batch.Reports) == 0 {
 		return batch, err
 	}

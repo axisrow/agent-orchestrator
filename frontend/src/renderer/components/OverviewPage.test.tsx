@@ -459,6 +459,7 @@ describe("OverviewPage", () => {
 		const reports = reasons.map((lastError, i) => ({
 			id: "rpt_" + i, sessionId: "worker-" + i, projectId: "proj-beam", createdAt: "2026-12-01T10:00:00Z",
 			deliveryState: ["stale", "stale", "pending", "stale", "acknowledged"][i],
+			recipientSessionId: i === 2 ? undefined : "original-orch",
 			deliveryAttempts: i === 2 ? undefined : 1, lastError, note: "Saved text " + i,
 		}));
 		h.get.mockResolvedValueOnce({ data: { reports } });
@@ -472,6 +473,7 @@ describe("OverviewPage", () => {
 		expect(dialog.getAllByText(/Confirmed/)).toHaveLength(1);
 		for (const [i, reason] of reasons.entries()) {
 			const summary = dialog.getByText(new RegExp("worker-" + i));
+			expect(summary).toHaveTextContent(i === 2 ? "→ —" : "→ original-orch");
 			if (reason) expect(summary).toHaveTextContent(reason);
 			await userEvent.click(summary);
 			expect(dialog.getByText("Saved text " + i)).toBeVisible();

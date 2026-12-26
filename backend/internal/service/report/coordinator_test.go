@@ -72,11 +72,13 @@ func TestCoordinatorDrainsUnreadIntoOneBatchImmediately(t *testing.T) {
 func TestCoordinatorNoOrchestratorLeavesUnreadWithoutStarvingOthers(t *testing.T) {
 	now := time.Date(2026, 9, 14, 11, 0, 0, 0, time.UTC)
 	store := newCoordinatorStore(now)
-	store.add(reportAt("need", "worker", now, now, "decision"))
+	need := reportAt("need", "worker", now, now, "decision")
+	need.RecipientSessionID = "returning"
+	store.add(need)
 	other := reportAt("other", "worker2", now, now, "other project")
 	other.ProjectID = "q"
-	store.add(other)
 	store.sessions = []domain.SessionRecord{{ID: "orch-q", ProjectID: "q", Kind: domain.KindOrchestrator, Mode: domain.SessionModeChat, Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: now}}}
+	store.add(other)
 	delivery := &coordinatorDelivery{}
 	c := NewCoordinator(CoordinatorDeps{Store: store, Delivery: delivery, Now: func() time.Time { return now }, RetryDelay: 42 * time.Second})
 	ctx := context.Background()
@@ -94,11 +96,11 @@ func TestCoordinatorNoOrchestratorLeavesUnreadWithoutStarvingOthers(t *testing.T
 
 	// The orchestrator returns and the mailbox drains at the next pass; the
 	// claim clears the no-recipient label it never had to survive.
-	store.sessions = append(store.sessions, domain.SessionRecord{ID: "replacement", ProjectID: "p", Kind: domain.KindOrchestrator, Mode: domain.SessionModeChat, CreatedAt: now.Add(time.Second), Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: now}})
+	store.sessions = append(store.sessions, domain.SessionRecord{ID: "returning", ProjectID: "p", Kind: domain.KindOrchestrator, Mode: domain.SessionModeChat, CreatedAt: now.Add(time.Second), Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: now}})
 	if _, err := c.RunDue(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if len(delivery.submissions) != 2 || delivery.submissions[1].target != "replacement" {
+	if len(delivery.submissions) != 2 || delivery.submissions[1].target != "returning" {
 		t.Fatalf("resumed submissions = %#v", delivery.submissions)
 	}
 	if store.acked != 2 {
@@ -745,6 +747,13 @@ func reportAt(id string, worker domain.SessionID, created, available time.Time, 
 }
 
 func (s *coordinatorStore) add(records ...domain.ReportRecord) {
+	for i := range records {
+		for _, session := range s.sessions {
+			if session.ProjectID == records[i].ProjectID && session.Kind == domain.KindOrchestrator {
+				records[i].RecipientSessionID = session.ID
+			}
+		}
+	}
 	s.reports = append(s.reports, records...)
 }
 func (s *coordinatorStore) ListSessions(_ context.Context, projectID domain.ProjectID) ([]domain.SessionRecord, error) {
@@ -790,12 +799,12 @@ func (s *coordinatorStore) ListPendingDeliveryProjects(context.Context) ([]domai
 	return out, nil
 }
 
-func (s *coordinatorStore) ClaimPendingReportBatch(_ context.Context, project domain.ProjectID, token string, at time.Time) ([]domain.ReportRecord, error) {
+func (s *coordinatorStore) ClaimPendingReportBatch(_ context.Context, project domain.ProjectID, recipient domain.SessionID, token string, at time.Time) ([]domain.ReportRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	batchID := ""
 	for i := range s.reports {
-		if s.reports[i].ProjectID == project && s.reports[i].DeliveryState == domain.ReportPending {
+		if s.reports[i].ProjectID == project && (recipient == "" || s.reports[i].RecipientSessionID == recipient) && s.reports[i].DeliveryState == domain.ReportPending {
 			batchID = s.reports[i].DeliveryBatchID
 			if batchID == "" {
 				batchID = "report-batch:" + s.reports[i].ID
@@ -805,7 +814,7 @@ func (s *coordinatorStore) ClaimPendingReportBatch(_ context.Context, project do
 	}
 	var claimed []domain.ReportRecord
 	for i := range s.reports {
-		if s.reports[i].ProjectID == project && s.reports[i].DeliveryState == domain.ReportPending {
+		if s.reports[i].ProjectID == project && (recipient == "" || s.reports[i].RecipientSessionID == recipient) && s.reports[i].DeliveryState == domain.ReportPending {
 			if s.reports[i].DeliveryBatchID != "" && s.reports[i].DeliveryBatchID != batchID {
 				continue
 			}

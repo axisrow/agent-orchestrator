@@ -18161,6 +18161,8 @@ components:
           type: array
         projectId:
           type: string
+        recipientSessionId:
+          type: string
         repeatCount:
           format: int64
           type: integer

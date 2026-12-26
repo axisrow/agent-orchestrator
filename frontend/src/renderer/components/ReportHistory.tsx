@@ -34,7 +34,7 @@ function ReportList({ id, hostId }: WorkspaceSummary) {
 			{[...query.data].reverse().map((report) => (
 				<details className="border-t py-2" key={report.id}>
 					<summary className="cursor-pointer">
-						{report.sessionId} · {t(status(report))} · {t("reportHistory.attempts")} {report.deliveryState ? report.deliveryAttempts ?? 0 : "—"}
+						{report.sessionId} → {report.recipientSessionId || "—"} · {t(status(report))} · {t("reportHistory.attempts")} {report.deliveryState ? report.deliveryAttempts ?? 0 : "—"}
 						<span className="block text-xs text-muted-foreground">{new Date(report.createdAt).toLocaleString()} · {report.id}</span>
 						{report.lastError && <span className="block text-xs">{report.lastError}</span>}
 					</summary>

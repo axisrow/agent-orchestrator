@@ -6495,6 +6495,7 @@ export interface components {
             note?: string;
             outputs?: components["schemas"]["ReportOutputResponse"][];
             projectId: string;
+            recipientSessionId?: string;
             /** Format: int64 */
             repeatCount: number;
             sessionId: string;
