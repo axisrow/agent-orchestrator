@@ -67,8 +67,8 @@ func (c *Capturer) DeleteSession(ctx context.Context, id domain.SessionID) error
 		}
 		moved = ""
 	}
-	// Never overwrite new output during rollback. If the directory is no
-	// longer empty, leave the original in pending storage for recovery.
+	// Prefer a single rename. Concurrent output can prevent removing the
+	// replacement directory, so recover missing paths individually then.
 	restore := func(cause error, recreated bool) error {
 		if moved == "" {
 			return cause
@@ -78,7 +78,8 @@ func (c *Capturer) DeleteSession(ctx context.Context, id domain.SessionID) error
 				return errors.Join(cause, fmt.Errorf("restore artifacts from %s: unexpected file at %s", moved, dir))
 			}
 			if err := os.Remove(dir); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return errors.Join(cause, fmt.Errorf("restore artifacts from %s: %w", moved, err))
+				recoveryErr := restoreMissingArtifacts(c.dataDir, moved, dir)
+				return errors.Join(cause, fmt.Errorf("restore artifacts from %s: %w", moved, err), recoveryErr)
 			}
 		}
 		if err := os.Rename(moved, dir); err != nil {
@@ -103,6 +104,66 @@ func (c *Capturer) DeleteSession(ctx context.Context, id domain.SessionID) error
 		}
 	}
 	return nil
+}
+
+// restoreMissingArtifacts restores version blobs as well as visible files.
+// Link cannot replace concurrent output. Conflicting originals stay in the
+// unconfirmed directory, and a conflict must not stop recovery of siblings.
+func restoreMissingArtifacts(dataDir, moved, dir string) error {
+	root, err := os.OpenRoot(dataDir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	source, err := filepath.Rel(dataDir, moved)
+	if err != nil {
+		return err
+	}
+	target, err := filepath.Rel(dataDir, dir)
+	if err != nil {
+		return err
+	}
+	pending, err := root.OpenRoot(source)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = pending.Close() }()
+	var firstErr error
+	walkErr := fs.WalkDir(pending.FS(), ".", func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			firstErr = cmp.Or(firstErr, walkErr)
+			return nil
+		}
+		rel := filepath.FromSlash(path)
+		dest := filepath.Join(target, rel)
+		if entry.IsDir() {
+			if path != "." {
+				if err := root.Mkdir(dest, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+					firstErr = cmp.Or(firstErr, err)
+					return fs.SkipDir
+				}
+			}
+			info, err := root.Lstat(dest)
+			if err != nil || !info.IsDir() {
+				firstErr = cmp.Or(firstErr, err, fmt.Errorf("cannot restore directory %s", dest))
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if !entry.Type().IsRegular() {
+			return nil
+		}
+		src := filepath.Join(source, rel)
+		if err := root.Link(src, dest); err != nil {
+			if !errors.Is(err, fs.ErrExist) {
+				firstErr = cmp.Or(firstErr, err)
+			}
+		} else if err := root.Remove(src); err != nil {
+			firstErr = cmp.Or(firstErr, err)
+		}
+		return nil
+	})
+	return errors.Join(firstErr, walkErr)
 }
 
 // DeleteVersions deletes the version rows of one artifact path, and each of

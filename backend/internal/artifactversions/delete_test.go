@@ -188,23 +188,66 @@ func TestDeleteSessionPreservesUnconfirmedTrash(t *testing.T) {
 }
 
 func TestDeleteSessionRollbackKeepsConcurrentOutput(t *testing.T) {
+	for _, newPath := range []string{"report.md", "extra.txt", "images/extra.txt"} {
+		t.Run(newPath, func(t *testing.T) {
+			h := newHarness(t)
+			const original = "![chart](images/chart.png)"
+			h.write("report.md", original)
+			h.write("images/chart.png", "chart")
+			h.tick()
+			h.tick()
+			saved := h.versions("report.md")[0]
+			chart := h.versions("images/chart.png")[0]
+			h.cap.store = failedVersionDelete{versionStore: h.store, beforeFailure: func() { h.write(newPath, "new") }}
+			if err := h.cap.DeleteSession(h.ctx, h.sess.ID); err == nil {
+				t.Fatal("expected failure")
+			}
+			trash := filepath.Join(h.dataDir(), trashDir)
+			h.cap.emptyTrash(trash)
+			if data, err := h.cap.ReadVersion(h.sess, saved); err != nil || string(data) != original {
+				t.Errorf("saved report = %q, %v", data, err)
+			}
+			if data, err := h.cap.ReadVersion(h.sess, chart); err != nil || string(data) != "chart" {
+				t.Errorf("saved chart = %q, %v", data, err)
+			}
+			files := map[string]string{"report.md": original, "images/chart.png": "chart"}
+			files[newPath] = "new"
+			for path, want := range files {
+				if data, err := os.ReadFile(filepath.Join(h.dir, path)); err != nil || string(data) != want {
+					t.Errorf("%s = %q, %v", path, data, err)
+				}
+			}
+			if newPath == "report.md" {
+				entries, err := os.ReadDir(trash)
+				if err != nil || len(entries) != 1 {
+					t.Fatalf("pending recovery = %v, %v", entries, err)
+				}
+				if data, err := os.ReadFile(filepath.Join(trash, entries[0].Name(), "report.md")); err != nil || string(data) != original {
+					t.Fatalf("original report = %q, %v", data, err)
+				}
+			}
+		})
+	}
+}
+
+func TestRollbackSkipsRedirectedDirectoryAndRestoresSiblings(t *testing.T) {
 	h := newHarness(t)
-	h.write("report.md", "original")
-	h.cap.store = failedVersionDelete{versionStore: h.store, beforeFailure: func() { h.write("report.md", "new") }}
+	h.write("images/chart.png", "chart")
+	h.write("report.md", "report")
+	other := t.TempDir()
+	h.cap.store = failedVersionDelete{versionStore: h.store, beforeFailure: func() {
+		if err := os.Symlink(other, filepath.Join(h.dir, "images")); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+	}}
 	if err := h.cap.DeleteSession(h.ctx, h.sess.ID); err == nil {
 		t.Fatal("expected failure")
 	}
-	if data, err := os.ReadFile(filepath.Join(h.dir, "report.md")); err != nil || string(data) != "new" {
-		t.Fatalf("new report = %q, %v", data, err)
+	if _, err := os.Stat(filepath.Join(other, "chart.png")); !os.IsNotExist(err) {
+		t.Fatalf("redirected write: %v", err)
 	}
-	trash := filepath.Join(h.dataDir(), trashDir)
-	h.cap.emptyTrash(trash)
-	entries, err := os.ReadDir(trash)
-	if err != nil || len(entries) != 1 {
-		t.Fatalf("pending recovery = %v, %v", entries, err)
-	}
-	if data, err := os.ReadFile(filepath.Join(trash, entries[0].Name(), "report.md")); err != nil || string(data) != "original" {
-		t.Fatalf("original report = %q, %v", data, err)
+	if data, err := os.ReadFile(filepath.Join(h.dir, "report.md")); err != nil || string(data) != "report" {
+		t.Fatalf("report = %q, %v", data, err)
 	}
 }
 
