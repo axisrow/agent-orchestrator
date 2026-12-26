@@ -79,6 +79,7 @@ addresses change on restart.
 | `ao session claim-pr [<id>] <pr-ref>` | `POST /api/v1/sessions/{id}/pr/claim`        |
 | `ao orchestrator ls`                | `GET /api/v1/orchestrators`                    |
 | `ao send`                           | `POST /api/v1/sessions/{id}/send` (a reviewer handle from `ao review ls --json` — `review-<worker>`, with or without its `ptyhost-v1:` prefix — delivers into that reviewer pane) |
+| `ao progress <session> ...`          | `GET/POST /api/v1/reports`, optional session CPU from `GET /api/v1/usage/sessions/memory` |
 | `ao report ...`                     | `POST /api/v1/reports`                         |
 | `ao preview [url]`                  | `POST /api/v1/sessions/{id}/preview`           |
 | `ao preview start/status/stop`      | `POST/GET/DELETE /api/v1/sessions/{id}/preview/server` |
@@ -384,3 +385,37 @@ versions do not support canonical claims and may drop this field when saving
 project settings.
 
 Desktop web links open in the system browser by default. Set `AO_LINKS_EXTERNAL=0` before launching the desktop app to use the built-in browser by default; the link context menu offers both choices.
+
+### Headless worker progress
+
+For a project worker, register one plan immediately after spawning it. Each
+deadline is an offset from plan registration. Use increasing whole seconds
+through 45 minutes. The final criterion describes the expected result.
+
+```sh
+ao progress ao-7 plan 5m=tick-1000 15m=valid-metrics 45m=finished
+ao progress ao-7 --json
+ao progress ao-7 confirm tick-1000 run-7/replay:tick=1000
+ao progress ao-7 wait valid-metrics test-7 "$(date -u -d '+2 minutes' +%FT%TZ)"
+ao progress ao-7 confirm valid-metrics run-7/fps=59
+ao progress ao-7 confirm finished run-7/report.json
+```
+
+The example uses GNU date. Supply any future RFC3339 timestamp for the next
+check. If the test fails, report it immediately with, for example,
+`ao progress ao-7 fail valid-metrics 'test-7: Lua exception'`. Failure and
+completion end the plan. Use a new worker session for another run.
+
+The harness must verify the criterion before calling `confirm` and provide
+a unique result reference. AO checks ordering and duplicates and records
+daemon time. It does not open the reference or infer success from logs.
+The versioned checkpoint notes use the existing report mailbox. The daemon
+queues one overdue report per missed stage without stopping or extending the
+worker. Delivery depends on an available orchestrator.
+
+JSON includes the current criterion, absolute deadline, remaining budget
+in seconds and last confirmed result. An unconfirmed start or expired wait
+is `unknown`. CPU fields are percentages of a core for the runtime root and
+its descendants. They are null for ambiguous trees, samples older than 30
+seconds or missing rates, including an all-zero first sample. Read with
+`--project ao` to skip session lookup when the project is already known.

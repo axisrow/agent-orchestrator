@@ -492,6 +492,57 @@ func (q *Queries) ListPendingReportsByProjectSchedule(ctx context.Context, arg L
 	return items, nil
 }
 
+const listProgressReports = `-- name: ListProgressReports :many
+SELECT id, kind, session_id, project_id, recipient_session_id, state, note, message, created_at, delivery_state, available_at, settlement_deadline, repeat_count, claim_token, claimed_at, delivery_attempts, acknowledged_at, last_error, emitted_at, delivery_batch_id FROM deliveries
+WHERE kind = 'report' AND state = 'checkpoint' AND note GLOB 'ao-progress/v1 *'
+ORDER BY session_id, created_at, rowid
+`
+
+// Only the explicit protocol and its durable deadline notices participate.
+func (q *Queries) ListProgressReports(ctx context.Context) ([]Delivery, error) {
+	rows, err := q.db.QueryContext(ctx, listProgressReports)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Delivery{}
+	for rows.Next() {
+		var i Delivery
+		if err := rows.Scan(
+			&i.ID,
+			&i.Kind,
+			&i.SessionID,
+			&i.ProjectID,
+			&i.RecipientSessionID,
+			&i.State,
+			&i.Note,
+			&i.Message,
+			&i.CreatedAt,
+			&i.DeliveryState,
+			&i.AvailableAt,
+			&i.SettlementDeadline,
+			&i.RepeatCount,
+			&i.ClaimToken,
+			&i.ClaimedAt,
+			&i.DeliveryAttempts,
+			&i.AcknowledgedAt,
+			&i.LastError,
+			&i.EmittedAt,
+			&i.DeliveryBatchID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listReportOutputs = `-- name: ListReportOutputs :many
 SELECT report_id, position, kind, reference, label FROM report_outputs WHERE report_id = ? ORDER BY position
 `
@@ -556,7 +607,8 @@ func (q *Queries) ListReportedPRURLs(ctx context.Context, sessionID string) ([]s
 }
 
 const listReportsByProject = `-- name: ListReportsByProject :many
-SELECT id, kind, session_id, project_id, recipient_session_id, state, note, message, created_at, delivery_state, available_at, settlement_deadline, repeat_count, claim_token, claimed_at, delivery_attempts, acknowledged_at, last_error, emitted_at, delivery_batch_id FROM deliveries WHERE project_id = ? ORDER BY created_at, id
+SELECT id, kind, session_id, project_id, recipient_session_id, state, note, message, created_at, delivery_state, available_at, settlement_deadline, repeat_count, claim_token, claimed_at, delivery_attempts, acknowledged_at, last_error, emitted_at, delivery_batch_id FROM deliveries WHERE project_id = ?
+ORDER BY created_at, CASE WHEN state = 'checkpoint' AND note GLOB 'ao-progress/v1 *' THEN rowid END, id
 `
 
 func (q *Queries) ListReportsByProject(ctx context.Context, projectID string) ([]Delivery, error) {
@@ -604,7 +656,8 @@ func (q *Queries) ListReportsByProject(ctx context.Context, projectID string) ([
 }
 
 const listReportsBySession = `-- name: ListReportsBySession :many
-SELECT id, kind, session_id, project_id, recipient_session_id, state, note, message, created_at, delivery_state, available_at, settlement_deadline, repeat_count, claim_token, claimed_at, delivery_attempts, acknowledged_at, last_error, emitted_at, delivery_batch_id FROM deliveries WHERE session_id = ? ORDER BY created_at, id
+SELECT id, kind, session_id, project_id, recipient_session_id, state, note, message, created_at, delivery_state, available_at, settlement_deadline, repeat_count, claim_token, claimed_at, delivery_attempts, acknowledged_at, last_error, emitted_at, delivery_batch_id FROM deliveries WHERE session_id = ?
+ORDER BY created_at, CASE WHEN state = 'checkpoint' AND note GLOB 'ao-progress/v1 *' THEN rowid END, id
 `
 
 func (q *Queries) ListReportsBySession(ctx context.Context, sessionID string) ([]Delivery, error) {

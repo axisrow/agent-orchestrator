@@ -679,6 +679,7 @@ func Run() error {
 		}
 	}})
 	reportCoordinator = reportsvc.NewCoordinator(reportsvc.CoordinatorDeps{
+		Progress:  reportSvc.CheckProgress,
 		Store:     store,
 		Delivery:  reportSemanticDelivery{chat: chatSvc, sessions: reportSessions, store: store},
 		Log:       log,
