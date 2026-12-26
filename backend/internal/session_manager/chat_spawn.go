@@ -400,14 +400,14 @@ func (m *Manager) sessionMCPServers(rec domain.SessionRecord, env map[string]str
 	if rec.QATargetSHA == "" || len(servers) == 0 {
 		return servers
 	}
-	args := append(servers[0].Args, "--qa-sha", rec.QATargetSHA)
+	server := &servers[0]
+	server.Args = append(server.Args, "--qa-sha", rec.QATargetSHA)
 	target, port, ok := strings.Cut(os.Getenv("AO_QA_STAND"), ":")
 	if ok && target == string(rec.ProjectID)+"@"+rec.QATargetSHA {
 		if value, err := strconv.ParseUint(port, 10, 16); err == nil && value >= 1024 {
-			args = append(args, "--qa-stand-port", strconv.FormatUint(value, 10))
+			server.Args = append(server.Args, "--qa-stand-port", strconv.FormatUint(value, 10))
 		}
 	}
-	servers[0].Args = args
 	return servers
 }
 

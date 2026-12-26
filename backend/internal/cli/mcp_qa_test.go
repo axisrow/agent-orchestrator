@@ -72,7 +72,7 @@ func TestQAMCPStandOnlyReadsTheApprovedLocalBuild(t *testing.T) {
 	for _, state := range []string{"ready", "wrong-sha", "redirect", "offline", "unavailable", "too-large"} {
 		t.Run(state, func(t *testing.T) {
 			stand := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method != "GET" || r.RequestURI != "/" || r.Header.Get("Cookie") != "" || r.Header.Get("Authorization") != "" {
+				if r.Method != http.MethodGet || r.RequestURI != "/" || r.Header.Get("Cookie") != "" || r.Header.Get("Authorization") != "" {
 					t.Errorf("unexpected request: %s %s", r.Method, r.RequestURI)
 				}
 				w.Header().Set("X-AO-QA-SHA", qaTestSHA)
@@ -80,10 +80,10 @@ func TestQAMCPStandOnlyReadsTheApprovedLocalBuild(t *testing.T) {
 				case "wrong-sha":
 					w.Header().Set("X-AO-QA-SHA", strings.Repeat("a", 40))
 				case "redirect":
-					http.Redirect(w, r, "/different", 302)
+					http.Redirect(w, r, "/different", http.StatusFound)
 					return
 				case "unavailable":
-					w.WriteHeader(503)
+					w.WriteHeader(http.StatusServiceUnavailable)
 				case "too-large":
 					fmt.Fprint(w, strings.Repeat("x", 10000))
 				}
