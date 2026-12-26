@@ -1,3 +1,4 @@
+import { sessionDestination } from "../lib/session-destination";
 import { act, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { WorkspaceSession, WorkspaceSummary } from "../types/workspace";
@@ -17,6 +18,8 @@ vi.mock("../hooks/useWorkspaceQuery", async (importOriginal) => {
 		...actual,
 		useWorkspaceTraySessions: () => ({
 			data: actual.selectTraySessions(h.workspaces),
+			resolveProject: ({ sessionId, projectId }: { sessionId: string; projectId: string }) =>
+				sessionDestination(h.workspaces, sessionId, projectId),
 		}),
 	};
 });
@@ -96,6 +99,27 @@ describe("TrayRuntime", () => {
 		render(<TrayRuntime />);
 		act(() => h.listener?.({ projectId: "proj-1", sessionId: "s-need" }));
 		expect(h.navigateToSession).toHaveBeenCalledWith("proj-1", "s-need");
+	});
+
+	it("resolves moved sessions and rejects deleted entries from an old menu", () => {
+		h.workspaces = workspaces();
+		h.workspaces[0].id = "moved";
+		const view = render(<TrayRuntime />);
+		const target = { projectId: "proj-1", sessionId: "s-need" };
+		act(() => h.listener?.(target));
+		expect(h.navigateToSession).toHaveBeenCalledWith("moved", "s-need");
+		h.workspaces = [];
+		view.rerender(<TrayRuntime />);
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		act(() => {
+			h.listener?.(target);
+			h.listener?.(target);
+		});
+		expect(h.navigateToSession).toHaveBeenCalledTimes(1);
+		expect(warn.mock.calls).toEqual([
+			["ao.navigation.unavailable", { source: "tray", route: "session", reason: "stale-reference" }],
+		]);
+		warn.mockRestore();
 	});
 
 	// Issue #353: merge, review and action zones never reach the badge.

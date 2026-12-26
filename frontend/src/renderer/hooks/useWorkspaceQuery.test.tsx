@@ -641,6 +641,8 @@ describe("useWorkspaceQuery", () => {
 
 		const { result } = renderHook(() => useWorkspaceTraySessions(), { wrapper });
 		await waitFor(() => expect(result.current.isSuccess).toBe(true));
+		expect(result.current.resolveProject({ projectId: "old", sessionId: "working" })).toBe("proj-1");
+		expect(result.current.resolveProject({ projectId: "proj-1", sessionId: "gone" })).toBeUndefined();
 		expect(result.current.data).toEqual([
 			{ projectId: "proj-1", projectName: "my-app", sessionId: "needs-input", title: "Needs input" },
 			{ projectId: "proj-1", projectName: "my-app", sessionId: "blocked", title: "Blocked" },

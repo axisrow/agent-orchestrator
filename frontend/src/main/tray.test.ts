@@ -127,6 +127,14 @@ describe("createTrayController", () => {
 		expect(sessionItems(tray).map((i) => i.label)).toEqual(["Fix R&&D export  ·  Q&&A"]);
 	});
 
+	it("disables projectless entries without registering a click", () => {
+		const { controller, tray } = setup();
+		controller.setState({ sessions: [entry({ sessionId: "s1", projectId: "" })] });
+		const item = tray.template.find((row) => row.label?.includes("Session unavailable"));
+		expect(item).toMatchObject({ enabled: false });
+		expect(item?.click).toBeUndefined();
+	});
+
 	it("hands a session click to the openSession delegate", () => {
 		const { controller, tray, openSession } = setup();
 		controller.setState({ sessions: [entry({ sessionId: "s1", title: "one" })] });

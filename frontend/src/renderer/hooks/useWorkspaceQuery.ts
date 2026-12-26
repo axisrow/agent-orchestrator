@@ -1,7 +1,8 @@
 import { type QueryClient, useQueries, useQuery, useQueryClient, type Query } from "@tanstack/react-query";
 import { sessionLifecycleState } from "@aoagents/product-ui";
-import type { TraySessionEntry } from "../../shared/tray";
-import { useEffect, useMemo } from "react";
+import { sessionDestination } from "../lib/session-destination";
+import type { TrayOpenSessionTarget, TraySessionEntry } from "../../shared/tray";
+import { useCallback, useEffect, useMemo } from "react";
 import type { components } from "../../api/schema";
 import { apiClient, apiErrorCode, hasTrustedApiBaseUrl } from "../lib/api-client";
 import { CloudCpError, type CloudCpProject, type CloudCpSession } from "../lib/cloud-cp";
@@ -817,7 +818,7 @@ export function selectTraySessions(workspaces: WorkspaceSummary[]): TraySessionE
 			const lifecycle = sessionLifecycleState(session);
 			if (lifecycle !== "waiting_input" && lifecycle !== "blocked") continue;
 			entries.push({
-				projectId: session.workspaceId,
+				projectId: workspace.id,
 				projectName: workspace.name,
 				sessionId: session.id,
 				title: session.title,
@@ -840,13 +841,21 @@ export function useWorkspaceTraySessions() {
 	const cloud = useCloudProjectsQuery();
 	const cloudSessions = useCloudSessionsQuery();
 	const { org, ready } = useCloudOrg();
-	const cloudEntries = useMemo(() => {
+	const queryClient = useQueryClient();
+	const cloudWorkspaces = useMemo(() => {
 		if (!ready || !org?.id || !cloud.data) return [];
-		return selectTraySessions(cloud.data.map((project) => toCloudWorkspace(project, cloudSessions.data ?? [], org.id)));
+		return cloud.data.map((project) => toCloudWorkspace(project, cloudSessions.data ?? [], org.id));
 	}, [cloud.data, cloudSessions.data, org?.id, ready]);
+	const cloudEntries = useMemo(() => selectTraySessions(cloudWorkspaces), [cloudWorkspaces]);
+	// Read the full cache only on click. Attention may have cleared since the
+	// menu opened, and subscribing to all sessions would wake the tray on every update.
+	const resolveProject = useCallback(({ projectId, sessionId }: TrayOpenSessionTarget) => {
+		const workspaces = queryClient.getQueryData<WorkspaceSummary[]>(workspaceQueryKey) ?? [];
+		return sessionDestination([...workspaces, ...cloudWorkspaces], sessionId, projectId);
+	}, [queryClient, cloudWorkspaces]);
 	const data = useMemo(() => {
 		if (local.data === undefined) return undefined;
 		return cloudEntries.length === 0 ? local.data : [...local.data, ...cloudEntries];
 	}, [cloudEntries, local.data]);
-	return { ...local, data };
+	return { ...local, data, resolveProject };
 }

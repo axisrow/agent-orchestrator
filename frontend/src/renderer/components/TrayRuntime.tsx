@@ -1,10 +1,12 @@
 import { useEffect, useRef } from "react";
 import { useWorkspaceTraySessions } from "../hooks/useWorkspaceQuery";
+import { reportNavigationFailure } from "../lib/navigation-failure";
+import { useUiStore } from "../stores/ui-store";
 import { aoBridge } from "../lib/bridge";
 import { useNavigateToSession } from "../lib/navigate-to-session";
 
 export function TrayRuntime() {
-	const sessions = useWorkspaceTraySessions().data ?? [];
+	const { data: sessions = [], resolveProject } = useWorkspaceTraySessions();
 	const navigateToSession = useNavigateToSession();
 
 	const lastPushed = useRef<string | null>(null);
@@ -17,9 +19,16 @@ export function TrayRuntime() {
 
 	useEffect(() => {
 		return aoBridge.tray.onOpenSession((target) => {
-			navigateToSession(target.projectId, target.sessionId);
+			// A native menu may outlive the snapshot that built it.
+			const projectId = resolveProject(target);
+			if (!projectId) {
+				reportNavigationFailure({ source: "tray", route: "session", reason: target.projectId ? "stale-reference" : "missing-project" });
+				useUiStore.getState().showGlobalToast("Session unavailable", undefined, { tone: "error", dedupeKey: "tray:unavailable" });
+				return;
+			}
+			navigateToSession(projectId, target.sessionId);
 		});
-	}, [navigateToSession]);
+	}, [navigateToSession, resolveProject]);
 
 	return null;
 }
