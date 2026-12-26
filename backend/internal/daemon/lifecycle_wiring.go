@@ -506,14 +506,20 @@ func (m runtimeMessenger) Send(ctx context.Context, id domain.SessionID, message
 	}
 	handleID := rec.Metadata.RuntimeHandleID
 	if handleID == "" {
-		return fmt.Errorf("session %s: %w", id, sessionmanager.ErrIncompleteHandle)
+		return fmt.Errorf("session %s: before runtime write (missing runtime handle): %w", id, sessionmanager.ErrIncompleteHandle)
 	}
 	if m.trace != nil {
 		if delivery, ok := domain.CoordinationDeliveryID(message); ok {
 			m.trace(prompttrace.Event{At: time.Now(), Phase: prompttrace.Attempt, Session: string(id), Runtime: rec.Metadata.RuntimeLaunchID, Delivery: delivery})
 		}
 	}
-	return m.runtime.SendMessage(ctx, ports.RuntimeHandle{ID: handleID}, message)
+	err = m.runtime.SendMessage(ctx, ports.RuntimeHandle{ID: handleID}, message)
+	if err != nil && !errors.Is(err, ports.ErrMessageNotWritten) {
+		if _, report := domain.ReportDeliveryID(message); report {
+			return fmt.Errorf("%w: runtime write to %s: %w", ports.ErrReportOutcomeUnknown, id, err)
+		}
+	}
+	return err
 }
 
 // newSessionMessenger assembles the per-daemon agent messenger. For now, ao

@@ -1015,7 +1015,7 @@ func (r *Runtime) pasteMessage(ctx context.Context, id, message string) error {
 	bufferName := fmt.Sprintf("ao-send-%d-%d", os.Getpid(), sendBufferCounter.Add(1))
 	for i, piece := range chunks(message, r.chunkSize) {
 		if _, err := r.runForSession(ctx, id, setBufferArgs(bufferName, piece, i > 0)...); err != nil {
-			return fmt.Errorf("stage buffer %s: %w", bufferName, err)
+			return fmt.Errorf("%w: stage buffer %s: %w", ports.ErrMessageNotWritten, bufferName, err)
 		}
 	}
 	if _, err := r.runForSession(ctx, id, pasteBufferArgs(id, bufferName)...); err != nil {

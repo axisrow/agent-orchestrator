@@ -75,6 +75,14 @@ type AgentMessenger interface {
 	Send(ctx context.Context, id domain.SessionID, message string) error
 }
 
+// ErrMessageNotWritten marks a runtime refusal before any message text
+// could reach the recipient. A failed or partial paste must never wrap it.
+var ErrMessageNotWritten = errors.New("message not written to recipient")
+
+// ErrReportOutcomeUnknown marks dispatches that may have reached the recipient.
+// A missing acceptance signal is insufficient evidence to repeat the write.
+var ErrReportOutcomeUnknown = errors.New("report delivery outcome unknown")
+
 // ErrPromptHeldQueued reports a delivery whose text landed in the target TUI's
 // provider message queue instead of a submitted prompt: the pane write
 // succeeded, but no prompt left the composer, so no prompt-submit acceptance

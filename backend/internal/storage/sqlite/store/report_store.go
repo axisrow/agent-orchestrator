@@ -94,9 +94,9 @@ func (s *Store) ListReportsByProject(ctx context.Context, id domain.ProjectID) (
 	return s.reportsWithOutputs(ctx, rows)
 }
 
-// ClaimPendingReportBatch atomically claims every pending report for a project.
-// A due, attention, or piggyback trigger therefore includes earlier batch work.
-func (s *Store) ClaimPendingReportBatch(ctx context.Context, projectID domain.ProjectID, token string, at time.Time) ([]domain.ReportRecord, error) {
+// ClaimPendingReportBatch limits scheduling, batching and claiming to one
+// durable recipient. Only archive retirement may claim across recipients.
+func (s *Store) ClaimPendingReportBatch(ctx context.Context, projectID domain.ProjectID, recipient domain.SessionID, token string, at time.Time) ([]domain.ReportRecord, error) {
 	if projectID == "" || token == "" || at.IsZero() {
 		return nil, domain.ErrInvalidReport
 	}
@@ -104,8 +104,15 @@ func (s *Store) ClaimPendingReportBatch(ctx context.Context, projectID domain.Pr
 	defer s.writeMu.Unlock()
 	var rows []gen.Delivery
 	err := s.inTx(ctx, "claim project report batch", func(q *gen.Queries) error {
+		if recipient != "" {
+			if err := q.MarkUnroutableReports(ctx, gen.MarkUnroutableReportsParams{
+				ProjectID: string(projectID), Recipient: sql.NullString{String: string(recipient), Valid: true},
+			}); err != nil {
+				return err
+			}
+		}
 		scheduled, err := q.ListPendingReportsByProjectSchedule(ctx, gen.ListPendingReportsByProjectScheduleParams{
-			ProjectID: string(projectID), Limit: 1,
+			ProjectID: string(projectID), Recipient: string(recipient), RowLimit: 1,
 		})
 		if err != nil || len(scheduled) == 0 {
 			return err
@@ -114,13 +121,13 @@ func (s *Store) ClaimPendingReportBatch(ctx context.Context, projectID domain.Pr
 		if batchID == "" {
 			batchID = "report-batch:" + scheduled[0].ID
 			if err := q.AssignPendingReportsToBatch(ctx, gen.AssignPendingReportsToBatchParams{
-				DeliveryBatchID: batchID, ProjectID: string(projectID),
+				DeliveryBatchID: batchID, ProjectID: string(projectID), Recipient: string(recipient),
 			}); err != nil {
 				return err
 			}
 		}
 		rows, err = q.ClaimPendingReportsByBatch(ctx, gen.ClaimPendingReportsByBatchParams{
-			ProjectID: string(projectID), DeliveryBatchID: batchID,
+			ProjectID: string(projectID), DeliveryBatchID: batchID, Recipient: string(recipient),
 			ClaimToken: token, ClaimedAt: timeToNullTime(at),
 		})
 		if err != nil {
@@ -399,7 +406,8 @@ func orderedReportRows(rows []gen.Delivery) []gen.Delivery {
 
 func reportFromGen(r gen.Delivery) domain.ReportRecord {
 	return domain.ReportRecord{
-		ID: r.ID, SessionID: domain.SessionID(r.SessionID), ProjectID: domain.ProjectID(r.ProjectID),
+		RecipientSessionID: domain.SessionID(r.RecipientSessionID.String),
+		ID:                 r.ID, SessionID: domain.SessionID(r.SessionID), ProjectID: domain.ProjectID(r.ProjectID),
 		State: domain.ReportState(r.State), Note: r.Note, Message: r.Message, CreatedAt: r.CreatedAt,
 		DeliveryState: domain.ReportDeliveryState(r.DeliveryState), AvailableAt: r.AvailableAt,
 		SettlementDeadline: timeFromNull(r.SettlementDeadline), RepeatCount: r.RepeatCount,

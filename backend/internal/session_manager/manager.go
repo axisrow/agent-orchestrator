@@ -5475,6 +5475,11 @@ func (m *Manager) SendSemantic(ctx context.Context, id domain.SessionID, message
 	if err := m.send(ctx, id, wrapped, clientMessageID, ports.MessageDeliveryOptions{}); err != nil {
 		return err
 	}
+	// The TUI may already have the report. Preserve the underlying error
+	// while distinguishing this phase from a pre-dispatch refusal.
+	unknown := func(cause error) error {
+		return fmt.Errorf("%w: awaiting acceptance from %s: %w", ports.ErrReportOutcomeUnknown, id, cause)
+	}
 	deadline := time.NewTimer(10 * time.Second)
 	defer deadline.Stop()
 	ticker := time.NewTicker(m.sendConfirm.pollInterval)
@@ -5482,17 +5487,17 @@ func (m *Manager) SendSemantic(ctx context.Context, id domain.SessionID, message
 	for {
 		current, found, readErr := m.store.GetSession(ctx, id)
 		if readErr != nil {
-			return readErr
+			return unknown(readErr)
 		}
 		if !found || current.IsTerminated || current.Activity.State == domain.ActivityExited {
-			return ErrTerminated
+			return unknown(ErrTerminated)
 		}
 		if semanticMessageAccepted(current, clientMessageID) {
 			return nil
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return unknown(ctx.Err())
 		case <-deadline.C:
 			// A queue that caught the write mid-turn shows the same
 			// "not observed" deadline as a swallowed paste, but retrying it
@@ -5501,7 +5506,7 @@ func (m *Manager) SendSemantic(ctx context.Context, id domain.SessionID, message
 			if m.promptHeldQueued(ctx, current) {
 				return fmt.Errorf("%w: prompt submission was not observed; flush the queue (ctrl+x ctrl+s in the session)", ports.ErrPromptHeldQueued)
 			}
-			return fmt.Errorf("%w: prompt submission was not observed", ErrSemanticAcceptanceUnsupported)
+			return unknown(fmt.Errorf("%w: prompt submission was not observed", ErrSemanticAcceptanceUnsupported))
 		case <-ticker.C:
 		}
 	}
