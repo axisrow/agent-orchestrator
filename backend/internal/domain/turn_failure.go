@@ -51,7 +51,12 @@ const (
 // status. Raw provider messages, prompts, request ids and log excerpts never
 // reach this record.
 type TurnFailure struct {
-	At time.Time `json:"at"`
+	// NetworkState distinguishes an observed DNS error from route readiness
+	// and a continuation whose start the runtime actually confirmed.
+	NetworkState    string     `json:"networkState,omitempty"`
+	NextCheckAt     *time.Time `json:"nextCheckAt,omitempty"`
+	NetworkAttempts int        `json:"networkAttempts,omitempty"`
+	At              time.Time  `json:"at"`
 	// Source is the evidence origin: hook or transcript.
 	Source string `json:"source"`
 	// Class is the sanitized provider error-class token (e.g. api_error) when

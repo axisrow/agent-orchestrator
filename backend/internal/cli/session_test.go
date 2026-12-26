@@ -1313,3 +1313,31 @@ func TestSetupCallsHaveNoClientTimeout(t *testing.T) {
 		})
 	}
 }
+
+func TestNetworkFailureList(t *testing.T) {
+	cfg := setConfigEnv(t)
+	const session = `{"id":"demo-1","projectId":"demo","kind":"worker","activity":{"state":"idle"},"status":"mergeable","turnFailure":{"class":"enotfound","status":"identified","networkState":"Waiting for Network","nextCheckAt":"2026-12-26T10:00:00Z"}}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/healthz":
+			_, _ = io.WriteString(w, `{"status":"ok"}`)
+		case "/api/v1/sessions/demo-1":
+			_, _ = io.WriteString(w, `{"session":`+session+`}`)
+		default:
+			_, _ = io.WriteString(w, `{"sessions":[`+session+`]}`)
+		}
+	}))
+	defer srv.Close()
+	writeRunFileFor(t, cfg, srv)
+	for _, args := range [][]string{{"session", "ls", "--json"}, {"session", "get", "demo-1", "--json"}, {"session", "get", "demo-1"}} {
+		out, stderr, err := executeCLI(t, Deps{ProcessAlive: func(int) bool { return true }}, args...)
+		if err != nil {
+			t.Fatal(err, stderr)
+		}
+		for _, want := range []string{"mergeable", "enotfound", "Waiting for Network", "2026-12-26T10:00:00Z"} {
+			if !strings.Contains(strings.ToLower(out), strings.ToLower(want)) {
+				t.Fatalf("missing %s in %s", want, out)
+			}
+		}
+	}
+}

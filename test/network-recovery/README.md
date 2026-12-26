@@ -5,7 +5,16 @@ The fixture models a Claude StopFailure after the clock advances from 0 to
 10800 seconds. The wording is reported, the hook envelope and safety facts
 are synthetic. No actual incident hook was available.
 
-Proposed daemon boundaries:
+The Go tests exercise the daemon polling callback, SQLite reopen, hook
+sanitization, HTTP projection and CLI commands with synthetic inputs. Run
+from `backend/` with Go 1.27.1:
+
+```sh
+go test ./internal/lifecycle ./internal/cli ./internal/httpd/controllers -run NetworkFailure
+go test ./internal/httpd/apispec/...
+```
+
+Recovery design and remaining adapter requirements
 
 1. At lifecycle.foldTurnFailure, preserve refusal handling and the single
    bounded diagnostic for unknowns. Derive a sanitized transport fact from
@@ -21,9 +30,18 @@ Proposed daemon boundaries:
    prompt. An uncertain claim needs investigation even after restart.
    Require a correlated start before clearing the failure.
 
-This is a single-writer offline model. JSON round trips stand in for storage,
-a synchronous scripted probe stands in for bounded transport I/O, and the
-test callback stands in for delivery. AO does not currently supply all the
-positive eligibility evidence in this fixture. Production integration needs
-that evidence, atomic claim and dispatch fencing, a verified provider-specific
-probe and CLI/status projection. Do not infer safety from Idle or PR state.
+The JavaScript model simulates persistence with JSON round trips. The Go
+path uses the session activity facts and the existing revision and generation
+checks on SQLite updates. A provider supplied via `WithNetworkProvider`
+enables a single daemon poll loop. Tests use a mock that confirms or
+withholds a start. The loop stores a claim before requesting continuation.
+A lost receipt or revision race after that claim requires investigation.
+
+Without a provider, the observed Claude StopFailure wording produces a
+durable `enotfound` diagnosis with `Needs attention`. There is no automatic
+network request or terminal write. The CLI keeps the daemon's PR status
+and reports the diagnosis separately under `turnFailure`. A production
+adapter still needs an authoritative route and proof of safe continuation
+at dispatch. Transcript-only failures without a hook require integration
+with the Claude error boundary parsing in #637. The synthetic hook does
+not establish the exact payload emitted by the incident runtime.

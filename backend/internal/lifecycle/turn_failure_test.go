@@ -447,3 +447,19 @@ func TestTurnFailureOlderDeliveryCannotRewrite(t *testing.T) {
 		t.Fatalf("fact = %+v, want the newer failure kept", got)
 	}
 }
+
+func TestNetworkFailureDurable(t *testing.T) {
+	base := time.Now().UTC().Truncate(time.Second)
+	m, st, _ := newManager()
+	rec := turnFailureSession(st, "mer-1", base)
+	rec.Harness = domain.HarnessClaudeCode
+	st.sessions["mer-1"] = rec
+	signal := unknownFailureSignal(base.Add(time.Second), 0, "enotfound")
+	if err := m.ApplyActivitySignal(ctx, "mer-1", signal); err != nil {
+		t.Fatal(err)
+	}
+	got, _, _ := st.GetSession(ctx, "mer-1")
+	if !strings.Contains(got.Metadata.ClaudeActivityFacts, `"class":"enotfound"`) || got.Metadata.TurnFailure.Status != domain.TurnDiagIdentified {
+		t.Fatalf("missing durable diagnosis: %s", got.Metadata.ClaudeActivityFacts)
+	}
+}

@@ -61,6 +61,20 @@ func (m *Manager) foldTurnFailure(ctx context.Context, checkpoint *domain.Sessio
 		// record and its one diagnostic stand.
 		return false
 	}
+	if existing != nil && existing.NetworkState != "" && incoming.Class == "enotfound" && incoming.Code == 0 {
+		// Hook redelivery can have a different receipt time. A new prompt or
+		// successful boundary clears the previous claim above.
+		return false
+	}
+	if rec.Harness == domain.HarnessClaudeCode && incoming.Class == "enotfound" && incoming.Code == 0 && incoming.Reason == "" && s.State == domain.ActivityIdle {
+		incoming.Status = domain.TurnDiagIdentified
+		incoming.NetworkState = "Needs attention"
+		if m.networkProvider != nil {
+			incoming.NetworkState = waitingNetwork
+		}
+		checkpoint.TurnFailure = &incoming
+		return true
+	}
 	if s.State == domain.ActivityWaitingInput {
 		incoming.Status = domain.TurnDiagIdentified
 		if incoming.Reason == "" || incoming.Reason == domain.TurnRefusalUnknown {
@@ -78,7 +92,7 @@ func (m *Manager) foldTurnFailure(ctx context.Context, checkpoint *domain.Sessio
 	return true
 }
 
-// keepTurnFailureFacts mirrors a refused turn's failure record into the
+// keepTurnFailureFacts mirrors a refused or network-interrupted turn's failure record into the
 // harness's hook-fact blob. Every checkpoint is rebuilt from the stored
 // record, and the activity projection already persists that blob, so the
 // record — with the cause — survives it (fork issue #496). An unclassified
@@ -94,7 +108,7 @@ func keepTurnFailureFacts(harness domain.AgentHarness, checkpoint *domain.Sessio
 		return false
 	}
 	failure := checkpoint.TurnFailure
-	if failure != nil && failure.Reason == "" {
+	if failure != nil && failure.Reason == "" && failure.NetworkState == "" {
 		failure = nil
 	}
 	var facts subagentActivityFacts

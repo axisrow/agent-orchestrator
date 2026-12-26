@@ -15906,6 +15906,15 @@ components:
           type: string
         code:
           type: integer
+        networkAttempts:
+          type: integer
+        networkState:
+          type: string
+        nextCheckAt:
+          format: date-time
+          type:
+          - "null"
+          - string
         providerCode:
           type: integer
         reason:
