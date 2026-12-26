@@ -1209,17 +1209,21 @@ func (s *Service) RetryPublication(ctx context.Context, workerID domain.SessionI
 	if run.PublishState == domain.ReviewPublishPublished {
 		return run, nil
 	}
-	// Facts AO held when the run finished may be hours stale; refresh the PR
-	// so head validation below compares against the provider's current head.
-	// A failed refresh keeps the stored facts, matching the trigger path.
-	if s.prRefresher != nil {
+	// Stored facts can be stale. A marker still proves an existing publication
+	// when the provider cannot confirm that a new POST is safe.
+	var refreshErr error
+	if s.prRefresher == nil {
+		refreshErr = errors.New("pull request refresher unavailable")
+	} else {
 		refreshCtx, cancel := context.WithTimeout(ctx, prRefreshTimeout)
-		if err := s.prRefresher.RefreshPR(refreshCtx, workerID, run.PRURL); err != nil {
-			slog.Default().WarnContext(ctx, "review publication retry: refresh PR failed; using stored facts", "session", workerID, "run", runID, "err", err)
-		}
+		refreshErr = s.prRefresher.RefreshPR(refreshCtx, workerID, run.PRURL)
 		cancel()
 	}
-	s.publishOne(ctx, workerID, &run, publishExplicit, "")
+	if refreshErr != nil {
+		s.publishOne(ctx, workerID, &run, publishReconcile, fmt.Sprintf("pull request metadata could not be confirmed (%v); retry `ao review publish --session %s --run %s` when the provider is available", refreshErr, workerID, run.ID))
+	} else {
+		s.publishOne(ctx, workerID, &run, publishExplicit, "")
+	}
 	published, _, err := s.store.GetReviewRun(ctx, runID)
 	if err != nil {
 		return run, nil
@@ -1357,6 +1361,12 @@ func (s *Service) publishOne(ctx context.Context, workerID domain.SessionID, run
 		// An unconfirmed uncertain outcome stays reported: recovery only ever
 		// upgrades to published on proof, never reposts blindly.
 		return false
+	default:
+		// Pending and failed runs skip lookup, but still require a fresh PR.
+		if mode == publishReconcile {
+			s.recordPublishState(ctx, run, domain.ReviewPublishFailed, "", "", unconfirmedReason)
+			return false
+		}
 	}
 	if mode == publishAuto && run.PublishAttempts >= maxPublicationAttempts {
 		s.recordPublishState(ctx, run, domain.ReviewPublishUncertain, "", "", exhaustedPublicationError(workerID, run))
@@ -1375,6 +1385,10 @@ func (s *Service) publishOne(ctx context.Context, workerID domain.SessionID, run
 	// A newer PR head means the verdict is about code that is no longer on the
 	// PR, so publishing it there would look like an approval of the wrong
 	// change; the run is failed with the reason instead.
+	if mode == publishExplicit && strings.TrimSpace(pr.HeadSHA) == "" {
+		s.recordPublishState(ctx, run, domain.ReviewPublishUncertain, "", "", "pull request head is unknown; retry publication when the provider reports the current commit")
+		return false
+	}
 	if pr.HeadSHA != "" && pr.HeadSHA != run.TargetSHA {
 		s.recordPublishState(ctx, run, domain.ReviewPublishFailed, "", "", fmt.Sprintf("pull request head %.12s has moved past the reviewed commit %.12s; rerun the review instead of publishing a stale verdict", pr.HeadSHA, run.TargetSHA))
 		return false

@@ -1333,7 +1333,7 @@ func publicationTestService(t *testing.T, st *fakeStore, pub ports.SCMReviewPubl
 		URL: "https://github.com/acme/app/pull/9", Provider: "github", Host: "github.com",
 		Repo: "acme/app", Number: 9, HeadSHA: "sha1",
 	}}
-	return New(nil, st, WithReviewPublisher(pub))
+	return New(nil, st, WithReviewPublisher(pub), WithPRRefresher(stubRefresher{}))
 }
 
 func TestSubmitPublishesReviewOnceAndReturnsRecordedId(t *testing.T) {
