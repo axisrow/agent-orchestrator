@@ -157,3 +157,51 @@ func TestAutoRestartThirdAttemptRequiresRunningWrite(t *testing.T) {
 		t.Fatalf("recovered write: resumes=%d attempt=%d state=%+v", stub.started, stub.attempt, state)
 	}
 }
+
+func TestAutoRestartStartupThirdImmediateExit(t *testing.T) {
+	withZeroLaunchRetryBackoff(t)
+	m, st, _, _ := newLifecycleManager()
+	m.dataDir = t.TempDir()
+	queue := deferredBackground(m)
+	now := time.Unix(1700000000, 0).UTC()
+	m.clock = func() time.Time { return now }
+	rec := seededExitedSession(t, st)
+	rec.ProjectID = "mer"
+	rec.CreatedAt = now.Add(-time.Hour)
+	rec.Activity.LastActivityAt = now
+	rec.Mode = domain.SessionModeTUI
+	rec.Metadata.RuntimeHandleID = "dead"
+	rec.Metadata.RuntimeLaunchID = "old"
+	rec.Metadata.AgentSessionID = "native"
+	rec.ProvisionAttempts = &domain.SessionProvisionAttempts{Attempts: launchRetryLimit, Limit: launchRetryLimit, NextRetryAt: &now}
+	st.sessions[rec.ID] = rec
+	if err := m.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !m.interruptedRecovery(st.sessions[rec.ID]) {
+		t.Fatal("missing startup recovery intent")
+	}
+	calls := 0
+	m.launchRetryResume = func(_ context.Context, id domain.SessionID, attempt int) (RestoreResult, error) {
+		calls++
+		if attempt != launchRetryLimit {
+			t.Fatalf("unexpected attempt %d", attempt)
+		}
+		current := st.sessions[id]
+		current.Metadata.RuntimeLaunchID = "replacement"
+		current.Metadata.RuntimeReleasedLaunchID = ""
+		current.Activity.State = domain.ActivityExited
+		st.sessions[id] = current
+		return RestoreResult{Session: current}, nil
+	}
+	for range 2 {
+		if err := m.AutoRestartLaunches(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		drainDeferred(queue)
+	}
+	state := st.sessions[rec.ID].ProvisionAttempts
+	if calls != 1 || state == nil || !state.Done || state.Attempts != launchRetryLimit || state.NextRetryAt != nil {
+		t.Fatalf("calls=%d state=%+v", calls, state)
+	}
+}

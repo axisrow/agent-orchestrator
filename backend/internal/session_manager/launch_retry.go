@@ -328,13 +328,6 @@ func (m *Manager) runLaunchAttempt(id domain.SessionID, attempt int, lastError s
 		return
 	}
 	result, err := m.resumeWithLaunchRetry(ctx, id, attempt, startupRecovery)
-	// Resume can publish a new worker successfully but already observe its
-	// exit in the final session read. Count that launch against this episode
-	// before clearing the budget. A deliberate release is never a failure.
-	if err == nil && !startupRecovery && result.Session.ProvisionState == domain.SessionProvisionReady &&
-		result.Session.Activity.State == domain.ActivityExited && launchRetryEligible(result.Session) {
-		err = errors.New("agent exited during automatic resume")
-	}
 	if err == nil {
 		if result.Session.ProvisionState == domain.SessionProvisionProvisioning {
 			// The retry rebuilt the start in the background; that spawn's own
@@ -343,15 +336,42 @@ func (m *Manager) runLaunchAttempt(id domain.SessionID, attempt int, lastError s
 			m.releaseLaunchAttempt(id)
 			return
 		}
-		// Recovered. The episode ends: the counter clears, so a later exit of
-		// the same session starts a fresh budget, and the pane shows a working
-		// session rather than a stale "attempt N".
-		_, _ = m.store.SetSessionProvisionAttemptsUnlessArchived(ctx, id, nil, m.clock())
 		if startupRecovery {
 			if err := m.clearInterruptedRecovery(id); err != nil {
 				m.logger.Warn("clear startup recovery intent", "sessionID", id, "error", err)
 			}
 		}
+		// Resume can return an already exited generation, or an idle
+		// snapshot just before exit. Keep the claim and budget until the
+		// same launch survives one initial backoff interval (2s).
+		resumed := result.Session
+		if resumed.ProvisionState == domain.SessionProvisionReady && resumed.Activity.State != domain.ActivityExited {
+			timer.Reset(launchRetryBackoff[0])
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				m.releaseLaunchAttempt(id)
+				return
+			}
+			current, found, readErr := m.store.GetSession(ctx, id)
+			if readErr != nil || !found || current.Metadata.RuntimeLaunchID != resumed.Metadata.RuntimeLaunchID ||
+				current.Metadata.ControllerGeneration != resumed.Metadata.ControllerGeneration ||
+				current.ProvisionAttempts == nil || current.ProvisionAttempts.Done || current.ProvisionAttempts.Attempts != attempt {
+				// A newer launch or a manual operation owns its own outcome.
+				m.releaseLaunchAttempt(id)
+				return
+			}
+			resumed = current
+		}
+		if resumed.ProvisionState == domain.SessionProvisionReady && resumed.Activity.State == domain.ActivityExited && launchRetryEligible(resumed) {
+			err = errors.New("agent exited during automatic resume")
+		}
+	}
+	if err == nil {
+		// Recovered. The episode ends: the counter clears, so a later exit of
+		// the same session starts a fresh budget, and the pane shows a working
+		// session rather than a stale "attempt N".
+		_, _ = m.store.SetSessionProvisionAttemptsUnlessArchived(ctx, id, nil, m.clock())
 		m.releaseLaunchAttempt(id)
 		return
 	}
