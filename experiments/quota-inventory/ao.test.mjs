@@ -1,0 +1,94 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { test } from "node:test";
+
+const banner = "API Error: Request rejected (429) · [1302][Rate limit reached for requests][PRIVATE_ID]";
+const rule = "─".repeat(50);
+const viewport = (text) => `❯ synthetic task\n⏺ ${text}\n✻ Worked for 1m\n${rule}\n❯ \n${rule}`;
+const failure = {
+  type: "assistant",
+  isApiErrorMessage: true,
+  message: { content: [{ type: "text", text: banner }] },
+};
+const success = { type: "assistant", message: { stop_reason: "end_turn" } };
+
+function run(input) {
+  const result = spawnSync(process.execPath, ["ao.mjs", "quota", "list", "--json"], {
+    cwd: import.meta.dirname, input, encoding: "utf8",
+  });
+  assert.doesNotMatch(result.stdout + result.stderr, /PRIVATE_ID|synthetic task|API Error/);
+  return result;
+}
+
+function list(...sessions) {
+  const result = run(JSON.stringify({
+    sessions: sessions.map((s, i) => ({ id: "worker-" + i, harness: "claude-code", ...s })),
+  }));
+  assert.equal(result.status, 0, result.stderr);
+  const { rows } = JSON.parse(result.stdout);
+  assert.deepEqual(rows.map((r) => r.sessionId), sessions.map((_, i) => "worker-" + i));
+  return rows;
+}
+
+test("idle worker with a wrapped or unwrapped refusal, no reset", () => {
+  for (const text of [banner, banner.replace("for requests", "for\nrequests"), banner.replace("for requests", "for\n  requests")]) {
+    const [row] = list({ activity: { state: "idle" }, screen: viewport(text) });
+    assert.deepEqual(row, {
+      sessionId: "worker-0", terminal: "readable", reason: "rate_limit",
+      source: "terminal", httpStatus: 429, providerCode: 1302,
+    });
+  }
+});
+
+test("missing and empty evidence cannot certify a clean terminal", () => {
+  const rows = list({ screen: null }, { screen: " \n" }, { screen: viewport("Done") });
+  assert.deepEqual(rows.map((r) => [r.terminal, r.reason]), [
+    ["unreadable", "unverified"], ["empty", "unverified"], ["readable", "no_visible_quota_error"],
+  ]);
+});
+
+test("current structured cause wins, with a single sanitized record per worker", () => {
+  const [stored, journal] = list(
+    { turnFailure: { code: 429, providerCode: 1302 }, transcript: [failure], screen: viewport(banner) },
+    { transcript: [failure] },
+  );
+  assert.equal(stored.source, "turnFailure");
+  assert.equal(journal.source, "transcript");
+  for (const row of [stored, journal]) assert.equal(row.reason, "rate_limit");
+});
+
+test("success, a newer prompt, a newer answer or active work displaces a stop", () => {
+  const rows = list(
+    { transcript: [failure, success], screen: viewport(banner) },
+    { screen: viewport(banner + "\n❯ retry\nDone") },
+    { screen: viewport(banner + "\n⏺ Done") },
+    { screen: viewport(banner) + "\nesc to interrupt" },
+    { screen: viewport("Bash(example)\n  ⎿ " + banner) },
+  );
+  for (const row of rows) assert.equal(row.reason, "no_visible_quota_error");
+});
+
+test("other causes stay distinct", () => {
+  const rows = list(...[1308, 1311, 9999].map((code) => ({ screen: viewport(banner.replace("1302", code)) })));
+  assert.deepEqual(rows.map((r) => r.reason), ["usage_limit", "model_unavailable", "unknown"]);
+});
+
+test("invalid input fails without leaking content", () => {
+  assert.equal(run('{"PRIVATE_ID":').status, 1);
+});
+
+test("only a later successful boundary clears a timestamped StopFailure", () => {
+  const turnFailure = { code: 429, providerCode: 1302, at: "2026-01-01T10:00:00Z" };
+  const rows = list(...["09", "11"].map((hour) => ({
+    turnFailure,
+    screen: viewport(banner),
+    transcript: [{ ...success, timestamp: `2026-01-01T${hour}:00:00Z` }],
+  })));
+  assert.deepEqual(rows.map((r) => r.reason), ["rate_limit", "no_visible_quota_error"]);
+});
+
+test("untrusted structured fields cannot echo a request ID", () => {
+  const [row] = list({ turnFailure: { code: 429, providerCode: "PRIVATE_ID", reason: "PRIVATE_ID" } });
+  assert.equal(row.reason, "unknown");
+  assert.equal(row.providerCode, undefined);
+});
