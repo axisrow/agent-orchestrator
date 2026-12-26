@@ -32,3 +32,27 @@ func buildStacks(prs []domain.PRFacts) map[string]stackInfo {
 	}
 	return out
 }
+
+// stackMergeGate identifies an open root blocking an actual child, not
+// merely a mergeable PR. Return its URL to disambiguate PR numbers.
+func stackMergeGate(prs []domain.PRFacts, runs []domain.CurrentHeadReviewRun) string {
+	if len(prs) < 2 {
+		return ""
+	}
+	stacks := buildStacks(prs)
+	for i, parent := range prs {
+		if parent.Closed || parent.Merged || parent.SourceBranch == "" || !stacks[parent.URL].BottomOfStack {
+			continue
+		}
+		status := deriveSCMStatus(prs[i:i+1], runs)
+		if status != domain.StatusApproved && status != domain.StatusMergeable {
+			continue
+		}
+		for _, child := range prs {
+			if child.URL != parent.URL && !child.Merged && !child.Closed && stacks[child.URL].Blocked && child.TargetBranch == parent.SourceBranch {
+				return parent.URL
+			}
+		}
+	}
+	return ""
+}

@@ -1,13 +1,14 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useTranslation } from "react-i18next";
-import { Archive, ChevronRight, Folder, FolderOpen, GitPullRequest, Loader2, Trash2, TriangleAlert, X } from "lucide-react";
-import { getKanbanColumnView, sessionLifecycleRunning, sessionLifecycleState, sessionLifecycleStateView } from "@aoagents/product-ui";
+import { Archive, ChevronRight, Folder, FolderOpen, GitPullRequest, Loader2, PanelRightOpen, Trash2, TriangleAlert, X } from "lucide-react";
+import { getKanbanColumnView, sessionLifecycleState, sessionLifecycleStateView } from "@aoagents/product-ui";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { OverviewOrphans, OverviewResources } from "./OverviewResources";
 import { OrchestratorIcon } from "./icons";
 import { NavRowHighlight } from "./NavRowHighlight";
-import { ProductExternalLink } from "./ProductExternalLink";
+import { AppLink } from "./AppLink";
+import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Checkbox } from "./ui/checkbox";
@@ -31,7 +32,7 @@ import { useUiStore } from "../stores/ui-store";
 import type { MessageKey } from "../i18n";
 import { cn } from "../lib/utils";
 
-type StatusFilter = "all" | "working" | "idle" | "blocked" | "exited";
+type StatusFilter = "all" | "running" | "idle" | "blocked" | "exited" | "waiting" | "unknown" | "gate" | "test" | "quota";
 
 // One column of the issue's lifecycle: what the daemon's kanbanColumn already
 // answers. Spawning is the pre-worktree provisioning slice of "building".
@@ -44,33 +45,39 @@ const STAGE_FILTERS: KanbanColumn[] = ["building", "validating", "needs_review",
 const ROW_ACTION_BUTTON_CLASS =
 	"sidebar-icon-action grid size-6 shrink-0 place-items-center rounded-md !bg-transparent text-passive hover:!bg-interactive-hover focus:!bg-transparent focus-visible:!bg-interactive-hover active:!bg-interactive-hover data-[state=open]:!bg-interactive-hover hover:text-foreground focus-visible:text-foreground disabled:pointer-events-none disabled:opacity-50 data-[state=open]:text-foreground [&_svg]:size-icon-md";
 
-// The activity-level status the table scans by. Read through the session
-// lifecycle contract (#355) — the same derivation the sidebar dot, the tray
-// badge and the Running filter answer to — so the filters cannot disagree
-// with what the rows show. "Blocked" deliberately keeps matching both
-// waiting_input and blocked: both are the agent waiting on the user, which is
-// the one bucket the old status filter already lumped together. A session
-// still provisioning matches no status bucket: it is not idle yet.
-function overviewLifecycle(session: WorkspaceSession) {
-	return sessionLifecycleState(session);
+// Keep termination safeguards on the shared lifecycle. Only the overview
+// distinguishes missing telemetry and confirmed reasons for waiting.
+function overviewState(session: WorkspaceSession) {
+	const state = sessionLifecycleState(session);
+	if (session.isTerminated) return "exited";
+	if (session.statusReadiness && session.statusReadiness !== "ready") return "unknown";
+	if (state === "exited" || state === "provisioning" || session.provisionState === "failed") return state;
+	if (session.activity?.state === "blocked") return "gate";
+	const reason = session.turnFailure?.reason;
+	if (session.activity?.state === "waiting_input" && (reason === "usage_limit" || reason === "rate_limit")) return "quota";
+	if (state === "idle") {
+		if (session.qaWaitUnavailable || !session.activity || session.activity.state === "unknown" || session.status === "no_signal") return "unknown";
+		if (session.activity.state === "idle" && session.qaWait) return "test";
+		if (session.activity.state === "idle" && session.stackMergeGateUrl) return "gate";
+	}
+	return state;
+}
+
+function workerBucket(state: ReturnType<typeof overviewState>) {
+	if (state === "running" || state === "idle" || state === "exited") return state;
+	if (state === "unknown" || state === "provisioning") return "unknown";
+	return "waiting";
 }
 
 function matchesStatusFilter(session: WorkspaceSession, filter: StatusFilter): boolean {
 	if (filter === "all") return true;
-	const state = overviewLifecycle(session);
-	if (filter === "blocked") return state === "blocked" || state === "waiting_input";
-	return filter === "working" ? state === "running" : filter === "idle" ? state === "idle" : state === "exited";
+	if (session.kind !== "worker") return false;
+	const state = overviewState(session);
+	if (filter === "blocked") return state === "blocked" || state === "waiting_input" || state === "gate" || state === "quota";
+	return filter === state || filter === workerBucket(state);
 }
 
-// A session is running when its agent is executing a turn right now: the
-// contract's running state — the daemon's hook-reported activity fact, never
-// the stage/SCM chrome a row otherwise carries, and never a terminated or
-// still-provisioning session however fresh its last stage looks (issue #342).
-// One predicate for the filter, the counter, and the row marker so all three
-// answer the same question.
-function isSessionRunning(session: WorkspaceSession): boolean {
-	return sessionLifecycleRunning(session);
-}
+const waitLabels = { gate: "overview.waitGate", test: "overview.waitTest", quota: "overview.waitQuota" } as const;
 
 // Whether the session's merge gate is open, and the one fact holding it shut
 // when it is not. Reads the same facts the PR card's ao merge flow reads:
@@ -78,21 +85,22 @@ function isSessionRunning(session: WorkspaceSession): boolean {
 // unresolved comments. Returns undefined when no fact holds a verdict —
 // a closed PR shows the split-archive phrase, and an unknown CI state (the
 // fork maps cancelled checks to unknown) must not read as provider-blocked.
-function overviewMergeGate(session: WorkspaceSession, t: (key: MessageKey, values?: Record<string, unknown>) => string): { open: boolean; label: string } | undefined {
+function overviewMergeGate(session: WorkspaceSession, t: (key: MessageKey, values?: Record<string, unknown>) => string): string | undefined {
 	const [pr] = sessionPRDisplaySummaries(session);
 	if (!pr) return undefined;
-	if (pr.state === "merged") return { open: true, label: t("displayStatus.merged") };
-	if (pr.state === "closed") return { open: false, label: t("displayStatus.closedWithoutMerge") };
-	if (pr.state === "draft") return { open: false, label: t("overview.gateDraft") };
-	if (prCanMerge(pr)) return { open: true, label: t("overview.gateOpen") };
-	if (pr.review.decision === "changes_requested") return { open: false, label: t("overview.gateChanges") };
-	if (pr.review.decision === "review_required") return { open: false, label: t("overview.gateReview") };
-	if (pr.review.hasUnresolvedHumanComments) return { open: false, label: t("overview.gateComments") };
-	if (pr.ci.state === "failing") return { open: false, label: t("overview.gateCi") };
-	if (pr.mergeability.state === "conflicting") return { open: false, label: t("overview.gateConflicts") };
-	if (pr.ci.state === "pending") return { open: false, label: t("overview.gateChecks") };
+	if (pr.state === "merged") return t("displayStatus.merged");
+	if (pr.state === "closed") return t("displayStatus.closedWithoutMerge");
+	if (pr.state === "draft") return t("overview.gateDraft");
+	if (session.qaWait?.prNumber === pr.number) return t("overview.waitTest");
+	if (prCanMerge(pr)) return t("overview.gateOpen");
+	if (pr.review.decision === "changes_requested") return t("overview.gateChanges");
+	if (pr.review.decision === "review_required") return t("overview.gateReview");
+	if (pr.review.hasUnresolvedHumanComments) return t("overview.gateComments");
+	if (pr.ci.state === "failing") return t("overview.gateCi");
+	if (pr.mergeability.state === "conflicting") return t("overview.gateConflicts");
+	if (pr.ci.state === "pending") return t("overview.gateChecks");
 	if (pr.ci.state === "unknown") return undefined;
-	return { open: false, label: t("overview.gateProvider") };
+	return t("overview.gateProvider");
 }
 
 // A terminated session is history, whatever signals it still carries (issue
@@ -154,23 +162,19 @@ export function OverviewPage() {
 		const visible = workspaces.filter((project) => projectFilter === "all" || project.id === projectFilter);
 		return visible.map((project) => {
 			let hiddenArchived = 0;
-			let running = 0;
 			const matches = project.sessions.filter((session) => {
 				if (!matchesStatusFilter(session, statusFilter)) return false;
 				if (stageFilter !== "all" && (session.kanbanColumn ?? "building") !== stageFilter) return false;
 				// Running only narrows (issue #342): it never re-reveals a row the
 				// visibility rule hides, and running sessions are never terminated
 				// so the rule below cannot hide one of them.
-				if (runningOnly && !isSessionRunning(session)) return false;
+				if (runningOnly && (session.kind !== "worker" || overviewState(session) !== "running")) return false;
 				if (!archivesVisible && isArchivedRow(session)) {
 					hiddenArchived += 1;
 					return false;
 				}
 				return true;
 			});
-			for (const session of matches) {
-				if (isSessionRunning(session)) running += 1;
-			}
 			const orchestrators = matches.filter((session) => session.kind === "orchestrator");
 			const workers = matches.filter((session) => session.kind !== "orchestrator");
 			let bytes = 0;
@@ -191,12 +195,22 @@ export function OverviewPage() {
 				undelivered,
 				dirtyWorktrees: dirtyWorktreeCount(project.sessions),
 				hiddenArchived,
-				running,
 			};
 		});
 	}, [workspaces, projectFilter, statusFilter, stageFilter, runningOnly, archivesVisible, stuckBySession, worktreesBySession]);
 	const hiddenArchivedCount = groups.reduce((total, group) => total + group.hiddenArchived, 0);
-	const runningCount = groups.reduce((total, group) => total + group.running, 0);
+	const counts = useMemo(() => {
+		const totals = { running: 0, waiting: 0, idle: 0, unknown: 0, exited: 0, gate: 0, test: 0, quota: 0 };
+		for (const { sessions } of groups) {
+			for (const session of sessions) {
+				if (session.kind !== "worker" || isArchivedRow(session)) continue;
+				const state = overviewState(session);
+				totals[workerBucket(state)]++;
+				if (state === "gate" || state === "test" || state === "quota") totals[state]++;
+			}
+		}
+		return totals;
+	}, [groups]);
 
 	// Only rows the screen currently shows may join a batch: the selection is
 	// intersected with the visible (filtered, non-terminated) session ids, so a
@@ -316,7 +330,7 @@ export function OverviewPage() {
 	const stageLabel = (column: KanbanColumn) => getKanbanColumnView(column, translator(t)).label;
 
 	const terminateBlockedCount = terminateTargets.filter((session) => {
-		const state = overviewLifecycle(session);
+		const state = sessionLifecycleState(session);
 		return state === "blocked" || state === "waiting_input";
 	}).length;
 	const terminateSingle = terminateTargets.length === 1;
@@ -389,22 +403,16 @@ export function OverviewPage() {
 						>
 							{t("overview.filterRunning")}
 						</Button>
-						{(runningCount > 0 || runningOnly) && (
-							<span
-								data-testid="overview-running-count"
-								className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground"
-								title={t("overview.runningCount", { count: runningCount })}
-							>
-								{t("overview.runningCount", { count: runningCount })}
-							</span>
-						)}
 						{filterSelect(projectFilter, setProjectFilter, t("overview.filterProject"), [
 							{ value: "all", label: t("overview.filterAll") },
 							...workspaces.map((project) => ({ value: project.id, label: project.name })),
 						])}
 						{filterSelect(statusFilter, (next) => setStatusFilter(next as StatusFilter), t("overview.columnStatus"), [
 							{ value: "all", label: t("overview.filterAll") },
-							{ value: "working", label: t("overview.filterWorking") },
+							{ value: "running", label: t("overview.filterWorking") },
+							{ value: "waiting", label: t("overview.waiting") },
+							{ value: "unknown", label: t("activity.unknown") },
+							...Object.entries(waitLabels).map(([value, key]) => ({ value, label: t(key) })),
 							{ value: "idle", label: t("overview.filterIdle") },
 							{ value: "blocked", label: t("overview.filterBlocked") },
 							{ value: "exited", label: t("overview.filterExited") },
@@ -416,6 +424,18 @@ export function OverviewPage() {
 					</div>
 				</header>
 				<OverviewResources />
+				{!workspacesQuery.isLoading && !workspacesQuery.isError && (
+					<div data-testid="overview-worker-counts" className="flex flex-wrap gap-x-4 px-4 pt-2 text-xs tabular-nums text-muted-foreground">
+						<span data-testid="overview-running-count">{t("overview.runningCount", { count: counts.running })}</span>
+						<span>{t("overview.waiting")} ({counts.waiting})</span>
+						{(Object.keys(waitLabels) as Array<keyof typeof waitLabels>).map((reason) => (
+							<span key={reason}>{t(waitLabels[reason])} ({counts[reason]})</span>
+						))}
+						<span>{t("overview.filterIdle")} ({counts.idle})</span>
+						<span>{t("activity.unknown")} ({counts.unknown})</span>
+						<span>{t("overview.filterExited")} ({counts.exited})</span>
+					</div>
+				)}
 				<div className="px-4 py-3">
 					{workspacesQuery.isError ? (
 						<p role="alert" className="p-4 text-sm text-error">{t("shell.couldNotLoadProjects")}</p>
@@ -512,7 +532,7 @@ export function OverviewPage() {
 						{terminateTargets.map((session) => (
 							<li key={session.id} className="truncate">
 								{t("overview.terminateListRow", { title: session.title, project: session.workspaceName })}
-								{(overviewLifecycle(session) === "blocked" || overviewLifecycle(session) === "waiting_input") && (
+								{(sessionLifecycleState(session) === "blocked" || sessionLifecycleState(session) === "waiting_input") && (
 									<span className="text-warning"> · {t("overview.terminateWaitingLabel")}</span>
 								)}
 							</li>
@@ -692,8 +712,7 @@ function ProjectGroup({
 }
 
 // One session as a sidebar-style row: checkbox, status dot, title, then the
-// overview's facts as quiet right-aligned suffixes (undelivered count, stage,
-// PR link, merge gate, worktree size, last touch), then the row actions.
+// PR icon, worker activity, worktree size, last touch and row actions.
 function SessionRow({
 	session,
 	selected,
@@ -714,18 +733,25 @@ function SessionRow({
 	onTerminate: (session: WorkspaceSession) => void;
 }) {
 	const { t } = useTranslation();
-	// The lifecycle label comes from the contract (#355): the same state the
-	// sidebar dot and the tray badge read. It only reaches the Stage column
-	// when the session has no delivery facts to show instead — Building is a
-	// real lane (the daemon's "no PR yet"), never a lifecycle fallback, and
-	// provisioning already says Spawning below.
-	const lifecycle = sessionLifecycleStateView(sessionLifecycleState(session), (key) => t(key as MessageKey));
+	const navigate = useNavigate();
+	const state = overviewState(session);
 	const dot = getSessionStatusDotView(session);
-	const running = isSessionRunning(session);
-	const stage = getKanbanColumnView(session.kanbanColumn ?? "building", translator(t));
-	const gate = overviewMergeGate(session, t);
+	const running = state === "running";
+	const label = state === "unknown" ? t("activity.unknown")
+		: state === "running" ? t("overview.working")
+		: state === "provisioning" ? t("overview.stageSpawning")
+		: state === "gate" || state === "test" || state === "quota" ? t(waitLabels[state])
+		: sessionLifecycleStateView(state, (key) => t(key as MessageKey)).label;
+	const gate = state !== "exited" && state !== "unknown" && session.stackMergeGateUrl
+		? session.prs.find((item) => item.url === session.stackMergeGateUrl && item.state === "open")
+		: undefined;
+	const qa = state === "test" ? session.qaWait : undefined;
 	const pr = sortedPRs(session)[0];
-	const mergedStage = pr?.state === "merged" || session.status === "merged";
+	const stage = pr?.state === "merged" ? t("displayStatus.merged") : getKanbanColumnView(session.kanbanColumn ?? "building", translator(t)).label;
+	const prLabel = pr
+		? [`PR #${pr.number}`, stage, overviewMergeGate(session, t)]
+			.filter((part, i, parts) => part && parts.indexOf(part) === i).join(" · ")
+		: "";
 	const lastTouchAt = session.lastInteractionAt ?? session.lastUserMessageAt;
 	return (
 		<div
@@ -742,7 +768,7 @@ function SessionRow({
 					className="relative z-[1] mr-0.5 shrink-0"
 				/>
 			)}
-			<span className="relative z-[1] inline-flex shrink-0 items-center justify-center px-1" title={dot.title}>
+			<span className="relative z-[1] inline-flex shrink-0 items-center justify-center px-1" title={label}>
 				{session.kind === "orchestrator" ? (
 					// The orchestrator carries its own glyph in the status slot so an
 					// orchestrator row never reads as a worker at a glance (issue
@@ -770,53 +796,48 @@ function SessionRow({
 					/>
 				)}
 			</span>
-			<span className="sr-only">{lifecycle.label}</span>
 			<button
 				type="button"
 				className={cn(
-					"relative z-[1] h-8 min-w-0 flex-1 truncate text-left text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+					"relative z-[1] h-8 min-w-0 truncate text-left text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
 					session.isTerminated ? "text-muted-foreground" : "text-muted-foreground group-hover/nav-row:text-foreground",
 				)}
 				onClick={() => onOpen(session)}
 			>
 				<span className="truncate">{session.title}</span>
 			</button>
+			{pr && (
+				<Tooltip>
+					<TooltipTrigger asChild>
+						<AppLink href={pr.url} aria-label={prLabel} target="_blank" rel="noopener noreferrer" className="relative z-[1] shrink-0 rounded-sm text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring">
+							<GitPullRequest aria-hidden="true" className="size-3.5" />
+						</AppLink>
+					</TooltipTrigger>
+					<TooltipContent>{prLabel}</TooltipContent>
+				</Tooltip>
+			)}
+			<span className="flex-1" />
 			{undelivered > 0 && (
 				<span className="relative z-[1] shrink-0">
 					<BadgeCount count={undelivered} label={t("overview.undeliveredCount", { count: undelivered })} />
 				</span>
 			)}
-			<span className="relative z-[1] w-24 shrink-0 truncate text-xs text-muted-foreground" title={session.displayStatus}>
-				{session.provisionState === "provisioning"
-					? t("overview.stageSpawning")
-					: mergedStage
-						? t("displayStatus.merged")
-						: pr
-							? stage.label
-							: lifecycle.label}
-			</span>
-			<span className="relative z-[1] w-12 shrink-0 text-right">
-				{pr ? (
-					<ProductExternalLink
-						href={pr.url}
-						stopPropagation
-						className="rounded-xs font-mono text-xs text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+			{gate && (
+				<AppLink href={gate.url} target="_blank" rel="noopener noreferrer" className="relative z-[1] shrink-0 text-xs text-muted-foreground hover:underline">
+					{t("overview.columnGate")} #{gate.number}
+				</AppLink>
+			)}
+			<span className="relative z-[1] w-44 shrink-0 truncate text-xs text-muted-foreground" title={label}>
+				{qa ? (
+					<button
+						type="button"
+						className="max-w-full truncate hover:underline"
+						title={`${label} · ${qa.runId} · ${qa.qaSessionId} · ${qa.startedAt}`}
+						onClick={() => void navigate(sessionNavigateTarget(session.workspaceId, qa.qaSessionId))}
 					>
-						#{pr.number}
-					</ProductExternalLink>
-				) : (
-					<span className="text-xs text-passive">—</span>
-				)}
-			</span>
-			<span className="relative z-[1] w-36 shrink-0 truncate text-xs" title={gate?.label}>
-				{gate ? (
-					<span className="inline-flex max-w-full items-center gap-1.5">
-						<span aria-hidden="true" className={cn("size-1.5 shrink-0 rounded-full", gate.open ? "bg-status-ready" : "bg-passive")} />
-						<span className={cn("truncate", gate.open ? "text-status-ready" : "text-muted-foreground")}>{gate.label}</span>
-					</span>
-				) : (
-					<span className="text-passive">—</span>
-				)}
+						{label} #{qa.prNumber} · {formatTimeTerse(qa.startedAt)}
+					</button>
+				) : label}
 			</span>
 			<span className="relative z-[1] w-16 shrink-0 text-right">
 				{worktree ? (
@@ -839,7 +860,7 @@ function SessionRow({
 						className={ROW_ACTION_BUTTON_CLASS}
 						onClick={() => onOpenPrCard(session)}
 					>
-						<GitPullRequest aria-hidden="true" />
+						<PanelRightOpen aria-hidden="true" />
 					</button>
 				)}
 				{!session.isTerminated && (

@@ -125,3 +125,25 @@ func TestDeriveStatusDegenerateAllBlockedStillAggregates(t *testing.T) {
 		t.Fatalf("got %q want ci_failed (degenerate fallback)", got)
 	}
 }
+
+func TestStackMergeGateOnlyNamesOpenReadyParent(t *testing.T) {
+	prs := []domain.PRFacts{
+		{URL: "child", TargetBranch: "feature", SourceBranch: "followup", CI: domain.CIFailing},
+		{URL: "parent", SourceBranch: "feature", TargetBranch: "main", CI: domain.CIPassing, Mergeability: domain.MergeMergeable, Review: domain.ReviewApproved},
+	}
+	if got := stackMergeGate(prs, nil); got != "parent" {
+		t.Fatalf("gate=%q", got)
+	}
+	if got := stackMergeGate(prs, []domain.CurrentHeadReviewRun{{PRURL: "parent", Status: domain.ReviewRunRunning}}); got != "" {
+		t.Fatalf("review in progress: %q", got)
+	}
+	prs[1].Merged = true
+	if got := stackMergeGate(prs, nil); got != "" {
+		t.Fatalf("merged parent: %q", got)
+	}
+	prs[1].Merged = false
+	prs[0].TargetBranch = "main"
+	if got := stackMergeGate(prs, nil); got != "" {
+		t.Fatalf("independent PR: %q", got)
+	}
+}

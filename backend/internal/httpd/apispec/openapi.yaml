@@ -14554,6 +14554,10 @@ components:
           items:
             $ref: '#/components/schemas/SessionPRFacts'
           type: array
+        qaWait:
+          $ref: '#/components/schemas/QAWait'
+        qaWaitUnavailable:
+          type: boolean
         requestedOutput:
           enum:
           - artifact
@@ -14582,6 +14586,8 @@ components:
           - approved
           - mergeable
           - merged
+          type: string
+        stackMergeGateUrl:
           type: string
         staleBinary:
           $ref: '#/components/schemas/SessionStaleBinary'
@@ -17901,6 +17907,23 @@ components:
       - actual
       - evidence
       - outcome
+      type: object
+    QAWait:
+      properties:
+        prNumber:
+          type: integer
+        qaSessionId:
+          type: string
+        runId:
+          type: string
+        startedAt:
+          format: date-time
+          type: string
+      required:
+      - runId
+      - qaSessionId
+      - prNumber
+      - startedAt
       type: object
     RefreshSessionPRsResponse:
       properties:

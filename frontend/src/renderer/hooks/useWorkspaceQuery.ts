@@ -122,6 +122,10 @@ export function toWorkspaceSession(
 		kanbanColumn,
 		displayStatus: session.displayStatus || undefined,
 		statusReadiness,
+		stackMergeGateUrl: session.stackMergeGateUrl,
+		qaWaitUnavailable: session.qaWaitUnavailable,
+		qaWait: session.qaWait,
+		turnFailure: session.turnFailure,
 		provisionState: session.provisionState,
 		provisionError: session.provisionError || undefined,
 		provisionSteps: session.provisionSteps?.map((step) => ({

@@ -65,7 +65,10 @@ func (f *fakeAgentReadiness) RecheckAgent(agentID string) {
 	f.rechecks = append(f.rechecks, agentID)
 }
 
+func (f *fakeStore) ListRunningQARuns(context.Context) ([]domain.QARun, error) { return f.qaRuns, nil }
+
 type fakeStore struct {
+	qaRuns              []domain.QARun
 	cleanupFacts        map[domain.SessionID]domain.SessionCleanupRecord
 	sessions            map[domain.SessionID]domain.SessionRecord
 	getSessionErr       error
@@ -6699,4 +6702,43 @@ func TestResumeAgentMapsRelaunchFailureToConflict(t *testing.T) {
 	if len(sink.events) != 2 {
 		t.Fatalf("a client that left mid-relaunch is not a failure to count; events = %#v", sink.events)
 	}
+}
+
+func TestRequiredQAWaitFollowsWorkerAndHead(t *testing.T) {
+	st := newFakeStore()
+	st.sessions["worker"] = domain.SessionRecord{ID: "worker", Kind: domain.KindWorker, ProjectID: "project", Activity: domain.Activity{State: domain.ActivityIdle}}
+	st.projects["project"] = domain.ProjectRecord{Config: domain.ProjectConfig{QAMode: "manual"}}
+	st.prFacts["worker"] = []domain.PRFacts{{URL: "other", Number: 1, HeadSHA: "a"}, {URL: "target", Number: 2, HeadSHA: "b"}}
+	run := domain.QARun{ID: "qa-1", SessionID: "worker", QASessionID: "tester", PRURL: "target", TargetSHA: "b", Status: domain.ReviewRunRunning, CreatedAt: time.Now().UTC()}
+	svc := &Service{store: st}
+	check := func(want bool) {
+		t.Helper()
+		rows, err := svc.List(context.Background(), ListFilter{ProjectID: "project"})
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("rows=%d err=%v", len(rows), err)
+		}
+		one, err := svc.Get(context.Background(), "worker")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range []domain.Session{rows[0], one} {
+			wait := row.QAWait
+			if (wait != nil) != want || wait != nil && (wait.RunID != run.ID || wait.QASessionID != "tester" || wait.PRNumber != 2 || !wait.StartedAt.Equal(run.CreatedAt)) {
+				t.Fatalf("wait=%+v want=%v", wait, want)
+			}
+		}
+	}
+	st.qaRuns = []domain.QARun{run}
+	check(true)
+	st.qaRuns = nil
+	check(false)
+	st.qaRuns = []domain.QARun{run}
+	st.qaRuns[0].SessionID = "another"
+	check(false)
+	st.qaRuns[0] = run
+	st.prFacts["worker"][1].HeadSHA = "new"
+	check(false)
+	st.prFacts["worker"][1].HeadSHA = "b"
+	st.projects["project"] = domain.ProjectRecord{}
+	check(false)
 }

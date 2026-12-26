@@ -266,31 +266,100 @@ describe("OverviewPage", () => {
 		expect(screen.getByText("No sessions.")).toBeInTheDocument();
 	});
 
-	it("renders the lifecycle stage and merge gate per session row", () => {
+	it("shows the worker state and leaves PR details on the accessible link (#511)", async () => {
 		h.workspaces = workspaces();
-		h.worktrees = worktrees();
+		const worker = h.workspaces[0].sessions.find((item) => item.id === "s-gate-open")!;
+		worker.activity = { state: "active", lastActivityAt: "" };
 		renderPage();
+		const row = screen.getByRole("button", { name: "gate open" }).closest("div")!;
+		expect(row).toHaveTextContent("Working");
+		expect(row).not.toHaveTextContent("Ready");
+		const link = within(row).getByRole("link", { name: "PR #1 · Ready · Gate open" });
+		expect(link).toHaveAttribute("href", worker.prs[0].url);
+		link.focus();
+		expect(await screen.findByRole("tooltip")).toHaveTextContent("PR #1 · Ready · Gate open");
+		expect(screen.getByRole("link", { name: /PR #2 .*Checks running/ })).toBeInTheDocument();
+		expect(screen.getByRole("link", { name: /PR #3 .*Changes requested/ })).toBeInTheDocument();
+		expect(screen.getByRole("link", { name: /PR #4 .*Closed without merge/ })).toBeInTheDocument();
+		expect(screen.getByRole("link", { name: /PR #5/ })).not.toHaveAccessibleName(/Blocked by provider/);
+		expect(screen.getByRole("link", { name: "PR #6 · Merged" })).toBeInTheDocument();
+		expect(screen.getByTestId("overview-running-count")).toHaveTextContent("Running (2)");
+	});
 
-		// Stages from kanbanColumn/status: building → Working, ready → Ready,
-		// provisioning → Spawning; a merged PR reads as Merged, and the one
-		// archive-column survivor (closed PR, not terminated) stays Archive.
-		expect(screen.getByText("Spawning")).toBeInTheDocument();
-		expect(screen.getAllByText("Working").length).toBeGreaterThan(0);
-		expect(screen.getAllByText("Ready").length).toBeGreaterThan(0);
-		expect(screen.getAllByText("Merged").length).toBeGreaterThan(0);
-		expect(screen.getAllByText("Archive").length).toBeGreaterThanOrEqual(1);
+	it("partitions seven workers and clears waits on the next snapshot (#511)", async () => {
+		const user = userEvent.setup();
+		const now = "2026-12-26T01:02:03Z";
+		const activity = (state: NonNullable<WorkspaceSession["activity"]>["state"]) => ({ state, lastActivityAt: now });
+		const workers = [
+			session({ id: "running", activity: activity("active"), kanbanColumn: "ready", prs: [pr({ number: 884, url: "https://example.org/pull/884" })] }),
+			session({ id: "gate", activity: activity("blocked"), status: "needs_input" }),
+			session({
+				id: "test", status: "ci_failed",
+				stackMergeGateUrl: "https://example.org/pull/911",
+				prs: [pr({ number: 911, url: "https://example.org/pull/911" }), pr({ number: 912, url: "https://example.org/pull/912", ci: "failing" })],
+				qaWait: { runId: "pass-1", qaSessionId: "tester", prNumber: 912, startedAt: now },
+			}),
+			session({ id: "quota", activity: activity("waiting_input"), turnFailure: { at: now, reason: "usage_limit", source: "hook", status: "identified" } }),
+			session({ id: "idle", prs: [pr({ number: 3, url: "https://example.org/pull/3", ci: "pending" })] }),
+			session({ id: "unavailable", statusReadiness: "unavailable", activity: activity("active") }),
+			session({ id: "finished", activity: activity("exited") }),
+			session({ id: "archived", isTerminated: true }),
+			session({ id: "orch", kind: "orchestrator", activity: activity("active") }),
+		];
+		h.workspaces = [{ ...workspaces()[0], sessions: workers }];
+		renderPage();
+		const counts = within(screen.getByTestId("overview-worker-counts"));
+		for (const text of ["Running (1)", "Waiting (3)", "Waiting for gate (1)", "Waiting for QA (1)", "Waiting for quota (1)", "Idle (1)", "Unknown (1)", "Exited (1)"]) {
+			expect(counts.getByText(text)).toBeInTheDocument();
+		}
+		expect(screen.getByRole("button", { name: "idle" }).closest("div")).toHaveTextContent("Idle");
+		expect(screen.getByRole("link", { name: "Merge gate #911" })).toHaveAttribute("href", "https://example.org/pull/911");
+		fireEvent.click(screen.getByRole("button", { name: /Waiting for QA #912/ }));
+		expect(h.navigate).toHaveBeenCalledWith(expect.objectContaining({ params: { projectId: "proj-beam", sessionId: "tester" } }));
+		const filter = async (label: string) => {
+			await user.click(screen.getByRole("combobox", { name: "Status" }));
+			await user.click(screen.getByRole("option", { name: label }));
+		};
+		await filter("Waiting");
+		expect(document.querySelectorAll("[data-session-row]")).toHaveLength(3);
+		expect(counts.getByText("Running (0)")).toBeInTheDocument();
+		h.workspaces = [{
+			...h.workspaces[0],
+			sessions: workers.map((item) => item.id === "test" ? { ...item, qaWait: undefined } : item),
+		}];
+		await filter("Waiting for gate");
+		expect(counts.getByText("Waiting for gate (2)")).toBeInTheDocument();
+		expect(screen.getByRole("button", { name: "test" }).closest("div")).toHaveTextContent("Waiting for gate");
+		h.workspaces = [{
+			...h.workspaces[0],
+			sessions: workers.map((item) => ["gate", "test", "running"].includes(item.id)
+				? { ...item, activity: activity("idle"), status: "idle" as const, qaWait: undefined, stackMergeGateUrl: undefined }
+				: item),
+		}];
+		await filter("All");
+		expect(counts.getByText("Waiting (1)")).toBeInTheDocument();
+		expect(counts.getByText("Idle (4)")).toBeInTheDocument();
+		expect(counts.getByText("Running (0)")).toBeInTheDocument();
+		expect(screen.queryByRole("button", { name: /Waiting for QA #912/ })).not.toBeInTheDocument();
+		expect(screen.getByRole("link", { name: /PR #884 · Ready/ })).toBeInTheDocument();
+	});
 
-		// Merge gate: open only when the PR facts allow a merge; a closed PR
-		// shows the split-archive phrase, and unknown CI (cancelled checks on
-		// the fork) renders no verdict instead of a false provider-block.
-		expect(screen.getAllByText("Gate open").length).toBeGreaterThanOrEqual(1);
-		expect(screen.getByText("Checks running")).toBeInTheDocument();
-		expect(screen.getByText("Changes requested")).toBeInTheDocument();
-		expect(screen.getByText("Closed without merge")).toBeInTheDocument();
-		expect(screen.getByText("#1")).toBeInTheDocument();
-		const unknownCiRow = screen.getByRole("button", { name: "cancelled checks" }).closest("div")!;
-		expect(unknownCiRow.textContent).toContain("#5");
-		expect(unknownCiRow.textContent).not.toContain("Blocked by provider");
+	it("does not infer a wait from pending CI, a past refusal, or missing QA data", () => {
+		const now = "2026-12-26T01:02:03Z";
+		h.workspaces = [{
+			...workspaces()[0],
+			sessions: [
+				session({ id: "qa-unavailable", qaWaitUnavailable: true }),
+				session({ id: "no-activity", activity: undefined }),
+				session({ id: "recovered", turnFailure: { at: now, reason: "rate_limit", source: "hook", status: "identified" } }),
+				session({ id: "pending", prs: [pr({ number: 2, url: "https://example.org/pull/2", ci: "pending" })] }),
+			],
+		}];
+		renderPage();
+		const counts = within(screen.getByTestId("overview-worker-counts"));
+		expect(counts.getByText("Unknown (2)")).toBeInTheDocument();
+		expect(counts.getByText("Idle (2)")).toBeInTheDocument();
+		expect(counts.getByText("Waiting (0)")).toBeInTheDocument();
 	});
 
 	it("shows an idle orchestrator as Idle, not Building, in the Stage column (#355)", () => {
@@ -313,19 +382,18 @@ describe("OverviewPage", () => {
 		expect(row.textContent).not.toContain("Building");
 	});
 
-	it("keeps Building for sessions with real delivery facts and Spawning for provisioning", () => {
+	it("keeps idle workers idle even with PR facts and shows Spawning for provisioning", () => {
 		h.workspaces = workspaces();
 		h.worktrees = worktrees();
 		renderPage();
 
-		// A worker with a PR still shows its lane; the running check row stays
-		// in its delivery lane; only a real in-flight start says Spawning.
 		const checksRow = screen.getByRole("button", { name: "cancelled checks" }).closest("div")!;
-		expect(checksRow.textContent).toContain("Building");
+		expect(checksRow.textContent).toContain("Idle");
 		expect(screen.getByText("Spawning")).toBeInTheDocument();
 		// A PR-less worker executing a turn says Working, not Building.
 		const idleRow = screen.getByRole("button", { name: "executing worker" }).closest("div")!;
 		expect(idleRow.textContent).toContain("Working");
+		expect(within(idleRow).queryByRole("link")).toBeNull();
 		expect(idleRow.textContent).not.toContain("Building");
 	});
 
@@ -504,19 +572,17 @@ describe("OverviewPage", () => {
 		h.worktrees = worktrees();
 		renderPage();
 
-		// Two live agents in the fixture: the executing worker and the project
-		// orchestrator. The counter reads the same before and after the toggle,
-		// so it always answers "how many sessions are executing right now".
-		expect(screen.getByTestId("overview-running-count").textContent).toBe("Running (2)");
+		// The active orchestrator is not a worker.
+		expect(screen.getByTestId("overview-running-count").textContent).toBe("Running (1)");
 
 		await user.click(screen.getByRole("button", { name: "Running" }));
 
 		expect(screen.getByRole("button", { name: "executing worker" })).toBeInTheDocument();
-		expect(screen.getByRole("button", { name: "orchestrator" })).toBeInTheDocument();
+		expect(screen.queryByRole("button", { name: "orchestrator" })).not.toBeInTheDocument();
 		expect(screen.queryByRole("button", { name: "gate open" })).not.toBeInTheDocument();
 		expect(screen.queryByRole("button", { name: "needs you" })).not.toBeInTheDocument();
 		expect(screen.queryByRole("button", { name: "merged worker" })).not.toBeInTheDocument();
-		expect(screen.getByTestId("overview-running-count").textContent).toBe("Running (2)");
+		expect(screen.getByTestId("overview-running-count").textContent).toBe("Running (1)");
 		expect(screen.getByText("beamcraft")).toBeInTheDocument();
 	});
 
@@ -535,10 +601,10 @@ describe("OverviewPage", () => {
 		expect(screen.queryByRole("button", { name: "old worker" })).not.toBeInTheDocument();
 		expect(screen.queryByRole("button", { name: "stale review" })).not.toBeInTheDocument();
 		expect(screen.queryByRole("button", { name: "archive with pr" })).not.toBeInTheDocument();
-		expect(screen.getByTestId("overview-running-count").textContent).toBe("Running (2)");
+		expect(screen.getByTestId("overview-running-count").textContent).toBe("Running (1)");
 	});
 
-	it("passes an orchestrator through Running only while its agent is live", async () => {
+	it("excludes an idle orchestrator from Running", async () => {
 		const user = userEvent.setup();
 		const spaces = workspaces();
 		for (const project of spaces) {

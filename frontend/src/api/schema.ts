@@ -5093,6 +5093,8 @@ export interface components {
             provisionState?: "provisioning" | "ready" | "failed";
             provisionSteps?: components["schemas"]["SessionProvisionStep"][];
             prs: components["schemas"]["SessionPRFacts"][];
+            qaWait?: components["schemas"]["QAWait"];
+            qaWaitUnavailable?: boolean;
             /** @enum {string} */
             requestedOutput?: "artifact";
             reviewOnly?: boolean;
@@ -5101,6 +5103,7 @@ export interface components {
             reviewerHarness?: "claude-code" | "codex" | "opencode-v2" | "pi" | "agy";
             /** @enum {string} */
             scmStatus?: "pr_open" | "draft" | "ci_failed" | "review_pending" | "merge_blocked" | "changes_requested" | "commented" | "approved" | "mergeable" | "merged";
+            stackMergeGateUrl?: string;
             staleBinary?: components["schemas"]["SessionStaleBinary"];
             /** @enum {string} */
             status: "working" | "pr_open" | "draft" | "ci_failed" | "review_pending" | "merge_blocked" | "changes_requested" | "commented" | "approved" | "mergeable" | "merged" | "needs_input" | "exited" | "idle" | "terminated" | "no_signal" | "unknown_error";
@@ -6384,6 +6387,13 @@ export interface components {
             expected: string;
             outcome: string;
             title: string;
+        };
+        QAWait: {
+            prNumber: number;
+            qaSessionId: string;
+            runId: string;
+            /** Format: date-time */
+            startedAt: string;
         };
         RefreshSessionPRsResponse: {
             ok: boolean;

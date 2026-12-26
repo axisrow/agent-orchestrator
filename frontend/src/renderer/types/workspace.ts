@@ -169,6 +169,10 @@ export type WorkspaceSession = {
 	 * {@link status} already produced.
 	 */
 	displayStatus?: string;
+	stackMergeGateUrl?: string;
+	qaWaitUnavailable?: boolean;
+	qaWait?: components["schemas"]["QAWait"];
+	turnFailure?: components["schemas"]["DomainTurnFailure"];
 	statusReadiness?: "checking" | "ready" | "unavailable";
 	/**
 	 * How far this session's start-up got. A Chat spawn answers as soon as the
