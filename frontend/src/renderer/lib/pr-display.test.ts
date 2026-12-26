@@ -839,13 +839,16 @@ describe("prCardPresentation AO review verdict", () => {
 		expect(aoRow(presentation)).toMatchObject({ label: "AO review: changes requested", tone: "warning" });
 	});
 
-	it("renders a running pass with a breathing neutral row", () => {
+	it("waits for pickup and times only the confirmed head", () => {
+		const queued = aoRow(prCardPresentation(summary(), aoReview({ status: "running", latestRun: aoRun({ status: "running", verdict: "" }) })));
+		expect(queued).toMatchObject({ label: "AO review: queued", breathe: false });
+		expect(queued?.since).toBeUndefined();
 		const presentation = prCardPresentation(
 			summary(),
-			aoReview({ status: "running", latestRun: aoRun({ status: "running", verdict: "" }) }),
+			aoReview({ status: "running", latestRun: aoRun({ status: "running", verdict: "", startedAt: "2026-06-15T00:00:30Z" }) }),
 		);
-		expect(aoRow(presentation)).toMatchObject({ label: "AO review: running", tone: "neutral", breathe: true, since: "2026-06-15T00:00:00Z" });
-		const switched = prCardPresentation(summary(), aoReview({ status: "running", latestRun: aoRun({ status: "running", createdAt: "2026-06-15T00:01:00Z" }) }));
+		expect(aoRow(presentation)).toMatchObject({ label: "AO review: running", tone: "neutral", breathe: true, since: "2026-06-15T00:00:30Z" });
+		const switched = prCardPresentation(summary(), aoReview({ status: "running", latestRun: aoRun({ status: "running", startedAt: "2026-06-15T00:01:00Z" }) }));
 		expect(aoRow(switched)?.since).toBe("2026-06-15T00:01:00Z");
 		expect(aoRow(prCardPresentation(summary(), aoReview({ status: "running" })))?.timeUnavailable).toBe("Time unavailable");
 		expect(aoRow(prCardPresentation(summary(), aoReview({ latestRun: aoRun() })))?.since).toBeUndefined();
@@ -902,6 +905,27 @@ describe("prCardPresentation AO review verdict", () => {
 			aoRun({ id, targetSha, verdict, status: "delivered", publishState: "published" });
 		const changesRequested = delivered("run-old", "abc123", "changes_requested");
 		const card = (ao: PRReviewState) => prCardPresentation(pr, ao);
+
+		it("shows a stalled auto pass without a clock and preserves independent merge blockers", () => {
+			const latestRun = aoRun({ targetSha: "def456", status: "failed", triggerSource: "auto", verdict: "" });
+			const ao = aoReview({ status: "needs_review", targetSha: "def456", stalled: true, latestRun });
+			expect(aoRow(card(ao))).toMatchObject({ label: "AO review: stalled", tone: "warning", breathe: false });
+			expect(aoRow(card(ao))?.since).toBeUndefined();
+			expect(prCanMerge(pr, ao)).toBe(true);
+			expect(prCanMerge(pr, { ...ao, previousRun: changesRequested })).toBe(false);
+			expect(aoRow(card({ ...ao, latestRun: { ...latestRun, targetSha: "old" } }))).toBeUndefined();
+		});
+
+		it("keeps a same-head request blocking after a stalled rerun until approval", () => {
+			const latestRun = aoRun({ id: "retry", targetSha: "def456", status: "failed", verdict: "", startedAt: "2026-06-15T00:01:00Z" });
+			const previousRun = delivered("request", "def456", "changes_requested");
+			const ao = aoReview({ status: "needs_review", targetSha: "def456", stalled: true, latestRun, previousRun });
+			expect(aoRow(card(ao))).toMatchObject({ label: "AO review: stalled", breathe: false });
+			expect(aoRow(card(ao))?.since).toBeUndefined();
+			expect(prCanMerge(pr, ao)).toBe(false);
+			expect(prCanMerge({ ...pr, headSha: "next" }, ao)).toBe(false);
+			expect(prCanMerge(pr, { ...ao, previousRun: delivered("approved", "def456", "approved") })).toBe(true);
+		});
 
 		it("stays closed on a new head no review has run against, and says why", () => {
 			const ao = aoReview({ status: "needs_review", targetSha: "def456", previousRun: changesRequested });

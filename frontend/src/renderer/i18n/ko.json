@@ -1072,6 +1072,8 @@
 	"pr.card.aoReviewApproved": "AO 리뷰: 승인됨",
 	"pr.card.aoReviewChangesRequested": "AO 리뷰: 변경 요청됨",
 	"pr.card.aoReviewOutdated": "AO 리뷰가 이전 커밋 기준임",
+	"pr.card.aoReviewStalled": "AO 리뷰: 중단됨",
+	"pr.card.aoReviewQueued": "AO 리뷰: 대기 중",
 	"pr.card.aoReviewRunning": "AO 리뷰: 실행 중",
 	"pr.card.changesRequested": "변경 요청됨",
 	"pr.card.checksFailing": "검사 실패",

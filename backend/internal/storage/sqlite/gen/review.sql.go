@@ -128,6 +128,49 @@ func (q *Queries) ClearReviewerHandleByHarness(ctx context.Context, arg ClearRev
 	return err
 }
 
+const failSkippedReviewPickups = `-- name: FailSkippedReviewPickups :exec
+UPDATE review_run SET status = 'failed', body = ?1
+WHERE review_run.review_id = ?2 AND review_run.id != ?3
+  AND status = 'running' AND verdict = '' AND started_at IS NOT NULL
+  AND batch_id != '' AND batch_id = (SELECT picked.batch_id FROM review_run AS picked WHERE picked.id = ?3)
+`
+
+type FailSkippedReviewPickupsParams struct {
+	Reason   string
+	ReviewID string
+	RunID    string
+}
+
+func (q *Queries) FailSkippedReviewPickups(ctx context.Context, arg FailSkippedReviewPickupsParams) error {
+	_, err := q.db.ExecContext(ctx, failSkippedReviewPickups, arg.Reason, arg.ReviewID, arg.RunID)
+	return err
+}
+
+const failUnstartedReviewRun = `-- name: FailUnstartedReviewRun :execrows
+UPDATE review_run SET status = 'failed', body = ?
+WHERE review_run.id = ? AND started_at IS NULL AND status = 'running' AND verdict = ''
+  AND unixepoch(review_run.pickup_wait_since) IS unixepoch(?3)
+  AND NOT EXISTS (
+    SELECT 1 FROM review_run AS sibling
+    WHERE sibling.review_id = review_run.review_id AND sibling.batch_id = review_run.batch_id
+      AND sibling.batch_id != '' AND sibling.status = 'running' AND sibling.started_at IS NOT NULL
+  )
+`
+
+type FailUnstartedReviewRunParams struct {
+	Body      string
+	ID        string
+	WaitSince interface{}
+}
+
+func (q *Queries) FailUnstartedReviewRun(ctx context.Context, arg FailUnstartedReviewRunParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, failUnstartedReviewRun, arg.Body, arg.ID, arg.WaitSince)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const failUnsubmittedReviewBatchForChatTurn = `-- name: FailUnsubmittedReviewBatchForChatTurn :exec
 UPDATE review_run SET status = 'failed', body = 'reviewer Chat turn ended without submitting a result'
 WHERE status = 'running' AND verdict = '' AND batch_id != ''
@@ -300,7 +343,7 @@ func (q *Queries) GetReviewBySessionAndHarness(ctx context.Context, arg GetRevie
 }
 
 const getReviewRun = `-- name: GetReviewRun :one
-SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, publish_attempts, findings, publish_state, publish_error
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, publish_attempts, started_at, pickup_wait_since, findings, publish_state, publish_error
 FROM review_run WHERE id = ?
 `
 
@@ -325,6 +368,8 @@ func (q *Queries) GetReviewRun(ctx context.Context, id string) (ReviewRun, error
 		&i.TriggerSource,
 		&i.GithubReviewState,
 		&i.PublishAttempts,
+		&i.StartedAt,
+		&i.PickupWaitSince,
 		&i.Findings,
 		&i.PublishState,
 		&i.PublishError,
@@ -333,7 +378,7 @@ func (q *Queries) GetReviewRun(ctx context.Context, id string) (ReviewRun, error
 }
 
 const getReviewRunBySessionPRAndSHA = `-- name: GetReviewRunBySessionPRAndSHA :one
-SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, publish_attempts, findings, publish_state, publish_error
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, publish_attempts, started_at, pickup_wait_since, findings, publish_state, publish_error
 FROM review_run WHERE session_id = ? AND pr_url = ? AND target_sha = ? ORDER BY created_at DESC LIMIT 1
 `
 
@@ -364,6 +409,8 @@ func (q *Queries) GetReviewRunBySessionPRAndSHA(ctx context.Context, arg GetRevi
 		&i.TriggerSource,
 		&i.GithubReviewState,
 		&i.PublishAttempts,
+		&i.StartedAt,
+		&i.PickupWaitSince,
 		&i.Findings,
 		&i.PublishState,
 		&i.PublishError,
@@ -372,7 +419,7 @@ func (q *Queries) GetReviewRunBySessionPRAndSHA(ctx context.Context, arg GetRevi
 }
 
 const getReviewRunBySessionPRSHAAndHarness = `-- name: GetReviewRunBySessionPRSHAAndHarness :one
-SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, publish_attempts, findings, publish_state, publish_error
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, publish_attempts, started_at, pickup_wait_since, findings, publish_state, publish_error
 FROM review_run WHERE session_id = ? AND pr_url = ? AND target_sha = ? AND harness = ? ORDER BY created_at DESC LIMIT 1
 `
 
@@ -409,6 +456,8 @@ func (q *Queries) GetReviewRunBySessionPRSHAAndHarness(ctx context.Context, arg 
 		&i.TriggerSource,
 		&i.GithubReviewState,
 		&i.PublishAttempts,
+		&i.StartedAt,
+		&i.PickupWaitSince,
 		&i.Findings,
 		&i.PublishState,
 		&i.PublishError,
@@ -433,8 +482,8 @@ func (q *Queries) IncrementReviewRunPublishAttempts(ctx context.Context, id stri
 }
 
 const insertReviewRun = `-- name: InsertReviewRun :exec
-INSERT INTO review_run (id, review_id, session_id, batch_id, harness, trigger_source, pr_url, target_sha, status, verdict, body, github_review_id, created_at, auto_inject_review)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO review_run (id, review_id, session_id, batch_id, harness, trigger_source, pr_url, target_sha, status, verdict, body, github_review_id, created_at, auto_inject_review, pickup_wait_since)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
 `
 
 type InsertReviewRunParams struct {
@@ -748,7 +797,7 @@ func (q *Queries) ListRecoverableChatReviews(ctx context.Context) ([]ListRecover
 }
 
 const listReviewRunsByBatch = `-- name: ListReviewRunsByBatch :many
-SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, publish_attempts, findings, publish_state, publish_error
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, publish_attempts, started_at, pickup_wait_since, findings, publish_state, publish_error
 FROM review_run WHERE session_id = ? AND batch_id = ? ORDER BY created_at ASC, id ASC
 `
 
@@ -784,6 +833,8 @@ func (q *Queries) ListReviewRunsByBatch(ctx context.Context, arg ListReviewRunsB
 			&i.TriggerSource,
 			&i.GithubReviewState,
 			&i.PublishAttempts,
+			&i.StartedAt,
+			&i.PickupWaitSince,
 			&i.Findings,
 			&i.PublishState,
 			&i.PublishError,
@@ -802,7 +853,7 @@ func (q *Queries) ListReviewRunsByBatch(ctx context.Context, arg ListReviewRunsB
 }
 
 const listReviewRunsBySession = `-- name: ListReviewRunsBySession :many
-SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, publish_attempts, findings, publish_state, publish_error
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, publish_attempts, started_at, pickup_wait_since, findings, publish_state, publish_error
 FROM review_run WHERE session_id = ? ORDER BY created_at DESC
 `
 
@@ -833,6 +884,8 @@ func (q *Queries) ListReviewRunsBySession(ctx context.Context, sessionID domain.
 			&i.TriggerSource,
 			&i.GithubReviewState,
 			&i.PublishAttempts,
+			&i.StartedAt,
+			&i.PickupWaitSince,
 			&i.Findings,
 			&i.PublishState,
 			&i.PublishError,
@@ -851,7 +904,7 @@ func (q *Queries) ListReviewRunsBySession(ctx context.Context, sessionID domain.
 }
 
 const listReviewRunsForDelivery = `-- name: ListReviewRunsForDelivery :many
-SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, publish_attempts, findings, publish_state, publish_error
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, publish_attempts, started_at, pickup_wait_since, findings, publish_state, publish_error
 FROM review_run
 WHERE status = 'complete' AND verdict != '' AND delivered_at IS NULL AND auto_inject_review = 1
 ORDER BY created_at ASC, id ASC
@@ -888,6 +941,8 @@ func (q *Queries) ListReviewRunsForDelivery(ctx context.Context) ([]ReviewRun, e
 			&i.TriggerSource,
 			&i.GithubReviewState,
 			&i.PublishAttempts,
+			&i.StartedAt,
+			&i.PickupWaitSince,
 			&i.Findings,
 			&i.PublishState,
 			&i.PublishError,
@@ -906,7 +961,7 @@ func (q *Queries) ListReviewRunsForDelivery(ctx context.Context) ([]ReviewRun, e
 }
 
 const listReviewRunsForPublicationRecovery = `-- name: ListReviewRunsForPublicationRecovery :many
-SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, publish_attempts, findings, publish_state, publish_error
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, publish_attempts, started_at, pickup_wait_since, findings, publish_state, publish_error
 FROM review_run
 WHERE status = 'complete' AND verdict != ''
   AND publish_state IN ('uncertain', 'publishing')
@@ -945,6 +1000,8 @@ func (q *Queries) ListReviewRunsForPublicationRecovery(ctx context.Context) ([]R
 			&i.TriggerSource,
 			&i.GithubReviewState,
 			&i.PublishAttempts,
+			&i.StartedAt,
+			&i.PickupWaitSince,
 			&i.Findings,
 			&i.PublishState,
 			&i.PublishError,
@@ -1027,7 +1084,7 @@ func (q *Queries) ListReviewsBySession(ctx context.Context, sessionID domain.Ses
 }
 
 const listRunningReviewRunsBySession = `-- name: ListRunningReviewRunsBySession :many
-SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, publish_attempts, findings, publish_state, publish_error
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, github_review_state, publish_attempts, started_at, pickup_wait_since, findings, publish_state, publish_error
 FROM review_run WHERE session_id = ? AND status = 'running' AND verdict = '' ORDER BY created_at DESC
 `
 
@@ -1058,6 +1115,8 @@ func (q *Queries) ListRunningReviewRunsBySession(ctx context.Context, sessionID 
 			&i.TriggerSource,
 			&i.GithubReviewState,
 			&i.PublishAttempts,
+			&i.StartedAt,
+			&i.PickupWaitSince,
 			&i.Findings,
 			&i.PublishState,
 			&i.PublishError,
@@ -1205,6 +1264,34 @@ func (q *Queries) SetReviewInterfaceMode(ctx context.Context, arg SetReviewInter
 		arg.Column4,
 		arg.UpdatedAt,
 		arg.ID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const startReviewRun = `-- name: StartReviewRun :execrows
+UPDATE review_run SET started_at = COALESCE(started_at, CURRENT_TIMESTAMP)
+WHERE review_run.id = ? AND review_run.review_id = ? AND review_run.session_id = ? AND review_run.status = 'running'
+  AND verdict = ''
+  AND EXISTS (SELECT 1 FROM review WHERE review.id = review_run.review_id
+      AND reviewer_launch_id = ? AND reviewer_launch_id != '' AND is_archived = 0)
+`
+
+type StartReviewRunParams struct {
+	ID               string
+	ReviewID         string
+	SessionID        domain.SessionID
+	ReviewerLaunchID string
+}
+
+func (q *Queries) StartReviewRun(ctx context.Context, arg StartReviewRunParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, startReviewRun,
+		arg.ID,
+		arg.ReviewID,
+		arg.SessionID,
+		arg.ReviewerLaunchID,
 	)
 	if err != nil {
 		return 0, err

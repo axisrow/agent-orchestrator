@@ -41,6 +41,7 @@ type reviewRun struct {
 	PublishError      string     `json:"publishError,omitempty"`
 	GithubReviewID    string     `json:"githubReviewId"`
 	GithubReviewState string     `json:"githubReviewState"`
+	StartedAt         *time.Time `json:"startedAt,omitempty"`
 	CreatedAt         time.Time  `json:"createdAt"`
 	DeliveredAt       *time.Time `json:"deliveredAt,omitempty"`
 }
@@ -122,6 +123,9 @@ type submitReviewRequest struct {
 }
 
 type reviewSubmitOptions struct {
+	started      bool
+	reviewer     string
+	launch       string
 	session      string
 	runID        string
 	verdict      string
@@ -591,6 +595,9 @@ func newReviewSubmitCommand(ctx *commandContext) *cobra.Command {
 	})
 	cmd.Flags().StringVar(&opts.session, "session", "", "Worker session id (or pass it as the positional argument)")
 	cmd.Flags().StringVar(&opts.runID, "run", "", "Review run id (required)")
+	cmd.Flags().BoolVar(&opts.started, "started", false, "Acknowledge pickup of this run without recording a verdict")
+	cmd.Flags().StringVar(&opts.reviewer, "review-session", "", "Reviewer session for pickup")
+	cmd.Flags().StringVar(&opts.launch, "launch", "", "Reviewer launch for pickup")
 	cmd.Flags().StringVar(&opts.verdict, "verdict", "", "Review verdict: approved or changes_requested (required)")
 	cmd.Flags().StringVar(&opts.body, "body", "", "Review body: - to read the Markdown from stdin (so nothing is written into the worktree)")
 	cmd.Flags().StringVar(&opts.bodyFile, "body-file", "", "Review body: read the Markdown from this file (operators and scripts; reviewers pipe from stdin with --body -)")
@@ -612,6 +619,14 @@ func (c *commandContext) submitReview(cmd *cobra.Command, args []string, opts re
 	}
 	if session == "" {
 		return usageError{errors.New("usage: worker session id is required (positional or --session)")}
+	}
+	if opts.started {
+		if !sessionIDPattern.MatchString(opts.reviewer) || !sessionIDPattern.MatchString(opts.runID) || !sessionIDPattern.MatchString(opts.launch) || opts.verdict != "" || opts.body != "" || opts.reviews != "" || opts.bodyFile != "" || opts.reviewID != "" || len(opts.commentPaths)+len(opts.commentLines)+len(opts.commentBodys) > 0 {
+			return usageError{errors.New("pickup requires --run, --review-session and --launch without a result")}
+		}
+		return c.postJSON(cmd.Context(), "reviews/"+url.PathEscape(opts.reviewer)+"/activity", setReviewActivityAPIRequest{
+			Event: "review-started", State: "active", WorkerID: session, RunID: opts.runID, LaunchID: opts.launch,
+		}, nil)
 	}
 	if strings.TrimSpace(opts.reviews) != "" {
 		return c.submitReviewBatch(cmd, session, opts)
@@ -1020,16 +1035,25 @@ func formatReviewElapsed(d time.Duration) string {
 
 // reviewRunElapsed renders the elapsed-time cell for one review run, keyed to
 // that run's own timestamps so a rerun starts its own timer. Once delivery is
-// recorded the cell is the final creation→delivery duration and no longer
-// moves on repeat queries; before that only createdAt is known, so the value
-// is labelled as time since the run was queued rather than claiming an actual
-// reviewer start. "-" when the run carries no usable timestamps.
+// recorded the cell is fixed. Without a pickup, label queue age explicitly.
 func reviewRunElapsed(run *reviewRun, now time.Time) string {
 	if run == nil || run.CreatedAt.IsZero() {
 		return "-"
 	}
+	if run.StartedAt != nil {
+		if run.DeliveredAt != nil {
+			return formatReviewElapsed(run.DeliveredAt.Sub(*run.StartedAt))
+		}
+		if run.Status == "running" {
+			return formatReviewElapsed(now.Sub(*run.StartedAt)) + " since pickup"
+		}
+		return "-"
+	}
 	if run.DeliveredAt != nil {
 		return formatReviewElapsed(run.DeliveredAt.Sub(run.CreatedAt))
+	}
+	if run.Status != "running" {
+		return "-"
 	}
 	return formatReviewElapsed(now.Sub(run.CreatedAt)) + " since queued"
 }

@@ -17208,6 +17208,8 @@ components:
           type: string
         previousRun:
           $ref: '#/components/schemas/ReviewRun'
+        stalled:
+          type: boolean
         status:
           enum:
           - needs_review
@@ -18360,6 +18362,11 @@ components:
           type: string
         sessionId:
           type: string
+        startedAt:
+          format: date-time
+          type:
+          - "null"
+          - string
         status:
           type: string
         targetSha:
@@ -19417,6 +19424,8 @@ components:
         launchId:
           description: AO process generation that produced the signal.
           type: string
+        runId:
+          type: string
         state:
           description: Reviewer activity state reported by a hook. Used for reviewer-pane
             live status, not worker session state.
@@ -19426,6 +19435,8 @@ components:
           - waiting_input
           - blocked
           - exited
+          type: string
+        workerId:
           type: string
       type: object
     SetReviewActivityResponse:
@@ -20330,6 +20341,10 @@ components:
           enum:
           - manual
           - agent
+          type: string
+        stalledRunId:
+          description: For a confirmed manual rerun of one PR, require this stalled
+            run to still be current.
           type: string
       type: object
     TriggerReviewResponse:

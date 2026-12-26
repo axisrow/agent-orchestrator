@@ -181,6 +181,17 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerTool({
+		name: "ao_review_start",
+		label: "Start AO review",
+		description: "Acknowledge the single queued task you are starting now.",
+		parameters: Type.Object({ runId: Type.String() }),
+		async execute(_id, params, signal) {
+			const manifest = await activeManifest();
+			if (!manifest.tasks.some((task) => task.runId === params.runId)) throw new Error("unknown review run");
+			return run(pi, "ao", ["review", "submit", "--session", workerSession, "--run", params.runId, "--started", "--review-session", mustValue("AO_REVIEW_SESSION_ID"), "--launch", mustValue("AO_RUNTIME_LAUNCH_ID")], signal);
+		},
+	});
+	pi.registerTool({
 		name: "ao_review_submit",
 		label: "Submit AO review",
 		description: "Submit structured results for run ids in AO's exact active review manifest. The worker session is fixed by AO.",
