@@ -163,6 +163,7 @@ func TestDetectTerminalActivityWaitsAfterLimitStopTurn(t *testing.T) {
 	// The status is what matches, not the words: another API error without the
 	// resend advice is not a limit stop, and a longer number is not the code.
 	for _, banner := range []string{
+		"⏺ API Error: Request rejected (500) · request-id: masked-429-id",
 		"⏺ API Error: Request rejected (500) · Internal server error",
 		"⏺ API Error: Request rejected (500) · upstream job 42901 failed",
 	} {

@@ -43,8 +43,8 @@ func (p *Plugin) DetectTerminalActivity(output string) (domain.ActivityState, bo
 }
 
 // claudeRefusedTurnCodeRe matches the HTTP status of a refused turn in the
-// banner row. Word-bounded: a longer number in the same row cannot match.
-var claudeRefusedTurnCodeRe = regexp.MustCompile(`\b429\b`)
+// banner row. Require status delimiters: a hyphen in a request ID is a word boundary too.
+var claudeRefusedTurnCodeRe = regexp.MustCompile(`(?:^|[\s(:=])429(?:$|[\s),:;·]|\.(?:\s|$))`)
 
 // claudeApiErrorFrameVisible reports Claude's API-error banner as the CURRENT
 // turn's last row: the window directly above the current composer's upper
