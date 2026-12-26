@@ -42,6 +42,7 @@ describe("session presentation", () => {
 	it.each([
 		["approved", "merge"],
 		["needs_input", "action"],
+		["commented", "pending"],
 		["review_pending", "pending"],
 		["merge_blocked", "pending"],
 		["working", "working"],
@@ -131,6 +132,7 @@ describe("session presentation", () => {
 		["changes_requested", "needs_review"],
 		["needs_input", "needs_review"],
 		["ci_failed", "needs_review"],
+		["commented", "validating"],
 		["review_pending", "validating"],
 		["draft", "validating"],
 		["pr_open", "validating"],
