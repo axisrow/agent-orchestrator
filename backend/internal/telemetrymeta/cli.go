@@ -156,10 +156,7 @@ var legacyActorlessUserCLICommands = map[string]struct{}{
 	"ao project add":            {},
 	"ao project rm":             {},
 	"ao project set-config":     {},
-	// Fork-only command (ao ps), slotted alphabetically like the user-config
-	// entries below.
-	"ao ps": {},
-	// Fork-only command (ao qa, issue #524), slotted after ao ps.
+	// Fork-only QA commands (issue #524).
 	"ao qa":                  {},
 	"ao qa list":             {},
 	"ao qa submit":           {},

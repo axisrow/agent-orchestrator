@@ -500,6 +500,7 @@ var schemaNames = map[string]string{ //nolint:gosec // Public OpenAPI type names
 	"ControllersUsageHookMetadata":                "UsageHookMetadata",
 	"ControllersListUsageSessionsQuery":           "ListUsageSessionsQuery",
 	"ControllersListSessionMemoryResponse":        "ListSessionMemoryResponse",
+	"DomainOrphanMemory":                          "OrphanMemory",
 	"ControllersSessionMemoryResponse":            "SessionMemoryResponse",
 	"ControllersSessionMemoryProcessResponse":     "SessionMemoryProcessResponse",
 	"ControllersSystemMemoryResponse":             "SystemMemoryResponse",

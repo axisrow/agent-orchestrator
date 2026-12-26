@@ -5898,6 +5898,7 @@ export interface components {
         };
         ListSessionMemoryResponse: {
             app?: components["schemas"]["AppMemoryResponse"];
+            orphans?: null | components["schemas"]["OrphanMemory"][];
             sessions: components["schemas"]["SessionMemoryResponse"][];
             system?: components["schemas"]["SystemMemoryResponse"];
         };
@@ -6090,6 +6091,11 @@ export interface components {
             id: string;
             projectId: string;
             projectName?: string;
+        };
+        OrphanMemory: {
+            id: string;
+            rootPid: number;
+            rssBytes: number;
         };
         OrphanWorkerReapResponse: {
             killed: number;
@@ -22573,6 +22579,8 @@ export interface operations {
     listSessionMemory: {
         parameters: {
             query?: {
+                /** @description Only report verified orphan PTY trees across this instance. */
+                orphans?: boolean;
                 /** @description Optional project id filter for dashboard cards. */
                 projectId?: string;
             };

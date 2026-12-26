@@ -11854,6 +11854,12 @@ paths:
     get:
       operationId: listSessionMemory
       parameters:
+      - description: Only report verified orphan PTY trees across this instance.
+        in: query
+        name: orphans
+        schema:
+          description: Only report verified orphan PTY trees across this instance.
+          type: boolean
       - description: Optional project id filter for dashboard cards.
         in: query
         name: projectId
@@ -16666,6 +16672,12 @@ components:
       properties:
         app:
           $ref: '#/components/schemas/AppMemoryResponse'
+        orphans:
+          items:
+            $ref: '#/components/schemas/OrphanMemory'
+          type:
+          - "null"
+          - array
         sessions:
           items:
             $ref: '#/components/schemas/SessionMemoryResponse'
@@ -17162,6 +17174,20 @@ components:
       required:
       - id
       - projectId
+      type: object
+    OrphanMemory:
+      properties:
+        id:
+          type: string
+        rootPid:
+          type: integer
+        rssBytes:
+          minimum: 0
+          type: integer
+      required:
+      - id
+      - rootPid
+      - rssBytes
       type: object
     OrphanWorkerReapResponse:
       properties:

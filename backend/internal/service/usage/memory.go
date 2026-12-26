@@ -29,8 +29,9 @@ type memoryReviewerStore interface {
 // MemoryReaderDeps wires the memory reader. Snapshot defaults to a real `ps`
 // run; tests inject a parsed table.
 type MemoryReaderDeps struct {
-	Store   memorySessionStore
-	Runtime ports.RuntimeProcessRootInspector
+	VerifiedTrees func(context.Context, *procmem.Table) ([]domain.OrphanMemory, error)
+	Store         memorySessionStore
+	Runtime       ports.RuntimeProcessRootInspector
 	// Reviewers is optional: without it AppMemory cannot see reviewer-owned
 	// process trees at all (they silently fold into nothing, not into Own —
 	// the whole point is they are not a daemon descendant either).
@@ -364,4 +365,45 @@ func (r *MemoryReader) table(ctx context.Context) (cur, prev *procmem.Table, ela
 		elapsed = r.cachedAt.Sub(r.prevAt).Seconds()
 	}
 	return r.cached, r.prev, elapsed, nil
+}
+
+// ListOrphans checks all owners, including reviewers without session rows.
+// Failed owner lookups must never turn into evidence of absence.
+func (r *MemoryReader) ListOrphans(ctx context.Context) ([]domain.OrphanMemory, error) {
+	if r == nil || r.deps.Store == nil || r.deps.Reviewers == nil || r.deps.VerifiedTrees == nil {
+		return nil, procmem.ErrUnsupported
+	}
+	table, _, _, err := r.table(ctx)
+	if err != nil {
+		return nil, err
+	}
+	trees, err := r.deps.VerifiedTrees(ctx, table)
+	if err != nil {
+		return nil, err
+	}
+	sessions, err := r.deps.Store.ListAllSessions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	reviewers, err := r.deps.Reviewers.ListLiveReviewerHandles(ctx)
+	if err != nil {
+		return nil, err
+	}
+	live := map[string]bool{}
+	for _, s := range sessions {
+		if !s.IsTerminated {
+			live[string(s.ID)] = true
+			live[s.Metadata.RuntimeHandleID] = true
+		}
+	}
+	for _, h := range reviewers {
+		live[h.HandleID] = true
+	}
+	out := make([]domain.OrphanMemory, 0)
+	for _, tree := range trees {
+		if !live[tree.ID] && !live["ptyhost-v1:"+tree.ID] {
+			out = append(out, tree)
+		}
+	}
+	return out, nil
 }

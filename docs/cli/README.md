@@ -22,6 +22,19 @@ go build -o ./bin/ao ./cmd/ao
 Every product command resolves to a daemon HTTP route. Run `ao <command>
 --help` for the authoritative flag shape.
 
+### Migrating from the removed `ao ps` command
+
+Use `ao session top` for live sessions. Use `ao session top --orphans` for a
+read-only, instance-wide report of former worker or reviewer IDs, root PIDs and
+tree RSS. With `--json`, each entry in `data` has `id`, `rootPid` and `rssBytes`.
+The session filters `--project` and `--all` apply only to the live view.
+
+A PTY must match the instance registry and a direct supervisor with the same
+launch ID. Live sessions and reviewer handles take precedence. Unsupervised
+launches, missing or truncated evidence and processes without a PTY root are
+skipped. Windows process snapshots lack the necessary arguments, so an empty
+report there cannot rule out orphan trees.
+
 ### Daemon control
 
 | Command                       | Purpose                                                                                                                           |
@@ -65,6 +78,8 @@ addresses change on restart.
 | `ao cue create/list`                | `POST/GET /api/v1/projects/{id}/cues`         |
 | `ao spawn`                          | Targeted launch ensure, then `POST /api/v1/sessions` |
 | `ao session ls`                     | `GET /api/v1/sessions` plus per-session PR summaries; shows branch, PR, CI, review, unresolved threads, activity, and age. |
+| `ao session top` | `GET /api/v1/sessions?active=true` and `GET /api/v1/usage/sessions/memory` for live session RSS. |
+| `ao session top --orphans` | `GET /api/v1/usage/sessions/memory?orphans=true` for verified orphan PTY trees only. |
 | `ao session get <id>`               | `GET /api/v1/sessions/{id}`                    |
 | `ao session kill <id>`              | `POST /api/v1/sessions/{id}/kill`              |
 | `ao session restore <id>`           | `POST /api/v1/sessions/{id}/restore`           |
