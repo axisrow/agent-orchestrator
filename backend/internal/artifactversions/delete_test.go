@@ -229,3 +229,49 @@ func TestPruningPreservesBlobWhenReferenceCheckFails(t *testing.T) {
 		t.Fatal("removed blob without confirming it was unreferenced")
 	}
 }
+
+func TestDeleteVersionsChecksRootBeforeDroppingReferences(t *testing.T) {
+	h := newHarness(t)
+	h.write("report.md", "original")
+	h.tick()
+	h.tick()
+	h.sess.Metadata.ArtifactDir = filepath.Join(h.dir, "missing")
+	if err := h.cap.DeleteVersions(h.ctx, h.sess, "report.md"); err == nil {
+		t.Fatal("expected missing root error")
+	}
+	if len(h.versions("report.md")) != 1 {
+		t.Fatal("lost version reference on failed root check")
+	}
+}
+
+func TestArchivedReportSurvivesVersionExpiry(t *testing.T) {
+	h := newHarness(t)
+	h.write("report.md", "![chart](chart.png)")
+	h.write("chart.png", "shared")
+	for i := 0; i <= MaxVersionsPerFile; i++ {
+		body := "shared"
+		if i > 0 {
+			body = fmt.Sprint(i)
+		}
+		h.write("other.txt", body)
+		if i == MaxVersionsPerFile {
+			h.sess.IsTerminated = true
+		}
+		h.tick()
+		h.tick()
+	}
+	if versions := h.versions("other.txt"); len(versions) != MaxVersionsPerFile || versions[len(versions)-1].Version != 2 {
+		t.Fatal("expected oldest version to expire")
+	}
+	for path, want := range map[string]string{"report.md": "![chart](chart.png)", "chart.png": "shared"} {
+		if got, err := os.ReadFile(filepath.Join(h.dir, path)); err != nil || string(got) != want {
+			t.Fatalf("%s = %q, %v", path, got, err)
+		}
+		if rows := h.versions(path); len(rows) != 1 || rows[0].SHA256 != sum(want) {
+			t.Fatalf("lost references for %s", path)
+		}
+		if got, ok := h.blob(sum(want)); !ok || got != want {
+			t.Fatalf("lost snapshot for %s", path)
+		}
+	}
+}

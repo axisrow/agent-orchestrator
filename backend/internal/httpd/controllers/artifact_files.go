@@ -146,19 +146,21 @@ func (c *SessionsController) deleteArtifactFile(w http.ResponseWriter, r *http.R
 		writeArtifactFileNotFound(w, r)
 		return
 	}
-	if err := removeArtifactFile(sess.Metadata.ArtifactDir, clean); err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
+	staged := false
+	err = removeArtifactFile(sess.Metadata.ArtifactDir, clean, func() error {
+		staged = true
+		if c.ArtifactVersions == nil {
+			return nil
+		}
+		return c.ArtifactVersions.DeleteVersions(r.Context(), sess.SessionRecord, clean)
+	})
+	if err != nil {
+		if !staged && errors.Is(err, fs.ErrNotExist) {
 			writeArtifactFileNotFound(w, r)
 			return
 		}
 		envelope.WriteError(w, r, fmt.Errorf("delete artifact file: %w", err))
 		return
-	}
-	if c.ArtifactVersions != nil {
-		if err := c.ArtifactVersions.DeleteVersions(r.Context(), sess.SessionRecord, clean); err != nil {
-			envelope.WriteError(w, r, fmt.Errorf("delete artifact versions: %w", err))
-			return
-		}
 	}
 	updated, err := c.Svc.Get(r.Context(), sessionID(r))
 	if err != nil {
@@ -179,7 +181,9 @@ func listsArtifactFile(files []domain.SessionArtifactFile, relPath string) bool 
 
 // removeArtifactFile removes a regular file beneath dir. os.Root refuses ".."
 // and symlinks that leave dir; a symlink itself is never removed.
-func removeArtifactFile(dir, relPath string) error {
+func removeArtifactFile(dir, relPath string, deleteVersions func() error) error {
+	artifactEditMu.Lock()
+	defer artifactEditMu.Unlock()
 	if dir == "" {
 		return fs.ErrNotExist
 	}
@@ -196,12 +200,25 @@ func removeArtifactFile(dir, relPath string) error {
 	if !info.Mode().IsRegular() {
 		return fs.ErrNotExist
 	}
-	return root.Remove(name)
+	// Stage beside the original on the same filesystem. The ._ prefix is
+	// excluded from artifact listings and capture while references are removed.
+	pending := filepath.Join(filepath.Dir(name), "._ao-delete-"+rand.Text())
+	if err := root.Rename(name, pending); err != nil {
+		return err
+	}
+	if err := deleteVersions(); err != nil {
+		// Link creates the original name only if absent. Never replace a report
+		// concurrently written by the agent. Keep the staged copy for recovery.
+		if restoreErr := root.Link(pending, name); restoreErr != nil {
+			return errors.Join(err, fmt.Errorf("recover original from %s: %w", pending, restoreErr))
+		}
+		return errors.Join(err, root.Remove(pending))
+	}
+	return root.Remove(pending)
 }
 
-// artifactEditMu serialises artifact writes so two saves cannot both pass the
-// fingerprint check against the same content. saveArtifactContent and
-// restoreArtifactContent hold it.
+// artifactEditMu serialises deletion, saves and restores so an edit cannot
+// race the temporary move or pass a stale fingerprint check.
 var artifactEditMu sync.Mutex
 
 // updateArtifactFile replaces the content of one listed artifact file when

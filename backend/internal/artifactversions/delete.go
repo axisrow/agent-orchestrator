@@ -115,16 +115,16 @@ func (c *Capturer) DeleteSession(ctx context.Context, id domain.SessionID) error
 func (c *Capturer) DeleteVersions(ctx context.Context, sess domain.SessionRecord, relPath string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	delete(c.observed[sess.ID], relPath)
-	sums, err := c.store.DeleteSessionArtifactPathVersions(ctx, sess.ID, relPath)
-	if err != nil || len(sums) == 0 {
-		return err
-	}
 	root, err := os.OpenRoot(cmp.Or(sess.Metadata.ArtifactDir, sessionartifacts.Dir(c.dataDir, sess.ID)))
 	if err != nil {
 		return fmt.Errorf("delete artifact versions %s %q: %w", sess.ID, relPath, err)
 	}
 	defer func() { _ = root.Close() }()
+	delete(c.observed[sess.ID], relPath)
+	sums, err := c.store.DeleteSessionArtifactPathVersions(ctx, sess.ID, relPath)
+	if err != nil || len(sums) == 0 {
+		return err
+	}
 	blobs := blobStore{root: root}
 	removed := make(map[string]bool, len(sums))
 	for _, sum := range sums {
