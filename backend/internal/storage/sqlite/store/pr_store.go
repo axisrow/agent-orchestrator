@@ -65,21 +65,37 @@ func (s *Store) TouchPRSeen(ctx context.Context, prURL string, at time.Time) err
 // MarkPRMerged records the authoritative success returned by the provider's
 // merge endpoint without replacing concurrently refreshed CI or review facts.
 // The pr_cdc_update trigger emits the corresponding pr_updated event.
-func (s *Store) MarkPRMerged(ctx context.Context, prURL, mergeCommitSHA string, mergedAt time.Time) error {
+func (s *Store) MarkPRMerged(ctx context.Context, prURL string, outcome ports.SCMPRObservation, mergedAt time.Time) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	rows, err := s.qr.MarkPRMerged(ctx, gen.MarkPRMergedParams{
-		MergeCommitSha: mergeCommitSHA,
-		StateChangedAt: timeToNullTime(mergedAt),
-		UpdatedAt:      mergedAt,
-		ObservedAt:     timeToNullTime(mergedAt),
-		URL:            prURL,
+	return s.inTx(ctx, "persist merge outcome", func(q *gen.Queries) error {
+		rows, err := q.MarkPRMerged(ctx, gen.MarkPRMergedParams{
+			HeadSha:          outcome.HeadSHA,
+			MergedAtProvider: timeToNullTime(outcome.MergedAtProvider),
+			MergeCommitSha:   outcome.MergeCommitSHA,
+			StateChangedAt:   timeToNullTime(mergedAt),
+			UpdatedAt:        mergedAt,
+			ObservedAt:       timeToNullTime(mergedAt),
+			URL:              prURL,
+		})
+		if err != nil {
+			return fmt.Errorf("mark pr merged %s: %w", prURL, err)
+		}
+		if rows != 1 {
+			return fmt.Errorf("mark pr merged %s: updated %d rows", prURL, rows)
+		}
+		return recordPassportHead(ctx, q, prURL, outcome.HeadSHA, true, outcome.MergedBy)
 	})
-	if err != nil {
-		return fmt.Errorf("mark pr merged %s: %w", prURL, err)
+}
+
+func recordPassportHead(ctx context.Context, q *gen.Queries, url, head string, merged bool, actor string) error {
+	if err := q.RecordPassportHead(ctx, url); err != nil {
+		return fmt.Errorf("record PR association: %w", err)
 	}
-	if rows != 1 {
-		return fmt.Errorf("mark pr merged %s: updated %d rows", prURL, rows)
+	if merged && actor != "" && head != "" {
+		if err := q.RecordPassportMerge(ctx, gen.RecordPassportMergeParams{PRURL: url, HeadSha: strings.ToLower(head), Actor: actor}); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -181,13 +197,8 @@ func writePRRows(ctx context.Context, q *gen.Queries, pr domain.PullRequest, che
 		if err := upsertPRWithIdentity(ctx, q, pr, rejectReassignment); err != nil {
 			return err
 		}
-		if err := q.RecordPassportHead(ctx, pr.URL); err != nil {
-			return fmt.Errorf("record PR association: %w", err)
-		}
-		if pr.Merged && pr.MergedBy != "" && pr.HeadSHA != "" {
-			if err := q.RecordPassportMerge(ctx, gen.RecordPassportMergeParams{PRURL: pr.URL, HeadSha: strings.ToLower(pr.HeadSHA), Actor: pr.MergedBy}); err != nil {
-				return err
-			}
+		if err := recordPassportHead(ctx, q, pr.URL, pr.HeadSHA, pr.Merged, pr.MergedBy); err != nil {
+			return err
 		}
 	}
 	for _, c := range checks {

@@ -1,7 +1,9 @@
 package store_test
 
 import (
+	"database/sql"
 	"encoding/json"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -247,5 +249,39 @@ func TestPassportReconcile(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Fail the last write to verify neither the new head nor its association
+// escapes the transaction when its merge provenance cannot be saved.
+func TestMarkPRMergedRollsBackPassport(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	s := sqlitetest.MustOpenAt(t, dir)
+	seedProject(t, s, "demo")
+	session, err := s.CreateSession(ctx, sampleRecord("demo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	pr := domain.PullRequest{URL: "https://github.com/acme/demo/pull/42", Number: 42, SessionID: session.ID, HeadSHA: strings.Repeat("a", 40), UpdatedAt: now, ObservedAt: now}
+	if err := s.WriteSCMObservation(ctx, pr, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "ao.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, "CREATE TRIGGER reject_actor BEFORE INSERT ON passport_merge BEGIN SELECT RAISE(ABORT,'actor write failed'); END"); err != nil {
+		t.Fatal(err)
+	}
+	outcome := ports.SCMPRObservation{Merged: true, HeadSHA: strings.Repeat("b", 40), MergeCommitSHA: strings.Repeat("c", 40), MergedBy: "bot"}
+	if err := s.MarkPRMerged(ctx, pr.URL, outcome, now); err == nil || !strings.Contains(err.Error(), "actor write failed") {
+		t.Fatalf("unexpected write result: %v", err)
+	}
+	p, found, err := s.PRPassport(ctx, pr.URL, pr.Number)
+	if err != nil || !found || p.Merged || p.HeadSHA != pr.HeadSHA || len(p.Associations) != 1 {
+		t.Fatalf("partial write: %+v found=%v err=%v", p, found, err)
 	}
 }
