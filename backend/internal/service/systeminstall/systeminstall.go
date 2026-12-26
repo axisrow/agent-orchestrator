@@ -163,9 +163,9 @@ type Plan struct {
 	// managed installs this update side by side in AO's versioned directory
 	// (see managed.go) instead of rewriting the installed copy.
 	managed bool
-	// beforeManagedActivation acquires the launch gate after isolated staging.
+	// beforeManagedActivation journals the candidate and acquires the launch gate.
 	// It is set only for a daemon-owned update of an already verified release.
-	beforeManagedActivation func(context.Context) error
+	beforeManagedActivation func(ctx context.Context, version, dir string) error
 	// managedPin is the release a managed reinstall installs again.
 	managedPin string
 	// alsoChanges are other harnesses whose executable the run makes
@@ -899,7 +899,16 @@ func (s *Service) StartAgentOperation(ctx context.Context, target Target, method
 	go func() { //nolint:gosec // bounded daemon-owned worker intentionally outlives the request.
 		defer s.workers.Done()
 		if stageAlongside {
-			plan.beforeManagedActivation = func(ctx context.Context) error {
+			plan.beforeManagedActivation = func(ctx context.Context, version, dir string) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				// Keep launches on the verified release while the journal is slow.
+				// A staged candidate is not yet a successful switch or resume.
+				evidence := fmt.Sprintf("Staged %s %s -> %s (%s)", target, baseline.version, version, dir)
+				if err := s.transitionAgentJob(job, StatusInstalling, evidence, "", ""); err != nil {
+					return installFailed("Could not journal the staged release. The previous version remains active.", err)
+				}
 				if err := ctx.Err(); err != nil {
 					return err
 				}
@@ -907,7 +916,7 @@ func (s *Service) StartAgentOperation(ctx context.Context, target Target, method
 				s.setHarnessChanging(target, true)
 				if !tryLockFor(gate, 2*time.Second) {
 					s.setHarnessChanging(target, false)
-					return &HarnessActiveError{Target: target, Starting: true, Level: UpdateWhileRunningBlocked}
+					return installFailed("Could not acquire the launch gate to activate the staged release.", &HarnessActiveError{Target: target, Starting: true, Level: UpdateWhileRunningBlocked})
 				}
 				workerRelease = func() {
 					s.releaseHarnessChange(target, gate)

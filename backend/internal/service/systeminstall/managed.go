@@ -409,8 +409,8 @@ func (s *Service) runManagedInstall(ctx context.Context, plan Plan, baseline *in
 		}
 	}
 	if plan.beforeManagedActivation != nil {
-		if err := plan.beforeManagedActivation(ctx); err != nil {
-			return installFailed("Could not acquire the launch gate to activate the staged release.", err)
+		if err := plan.beforeManagedActivation(ctx, version, name); err != nil {
+			return err
 		}
 	}
 	previous := s.currentManagedRelease(targetDir)

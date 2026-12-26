@@ -6,7 +6,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -258,5 +260,62 @@ func TestManagedStagingFailureReservesJobUntilPersisted(t *testing.T) {
 	}
 	if record, ok, _ := store.GetAgentInstallJob(context.Background(), string(TargetCodex)); !ok || record.Status != string(StatusSucceeded) {
 		t.Fatalf("retry did not retain its durable record: %+v", record)
+	}
+}
+
+func TestManagedUpdateJournalFullBeforeActivation(t *testing.T) {
+	f := newManagedCodexFixture(t, []domain.SessionRecord{{ID: "codex-1", Harness: domain.HarnessCodex}})
+	s := f.s
+	s.goos = "linux"
+	if job := f.update(t, "1.1.0"); job.Status != StatusSucceeded {
+		t.Fatalf("baseline managed release: %+v", job)
+	}
+	// The initial reservation succeeds, but the next journal write fails.
+	// Keep the volume usable for the failure report and an explicit retry.
+	store := newInstallJobStoreFake()
+	writes := 0
+	var rejected ports.AgentInstallJobRecord
+	s.harnessUseWaitLimit = 100 * time.Millisecond
+	s.jobStore = &installJobStoreFake{upsert: func(ctx context.Context, r ports.AgentInstallJobRecord) error {
+		writes++
+		if writes == 2 {
+			rejected = r
+			if release, err := s.TryBeginHarnessUse(domain.HarnessCodex); err != nil {
+				t.Errorf("launch blocked during journal write: %v", err)
+			} else {
+				release()
+			}
+			return syscall.ENOSPC
+		}
+		return store.UpsertAgentInstallJob(ctx, r)
+	}}
+	job := f.update(t, "1.2.0")
+	launcher := filepath.Join(f.root, "bin", "codex")
+	if got := readFile(launcher); got != "1.1.0\n" {
+		t.Fatalf("launcher after journal failure = %q, want old version", got)
+	}
+	if job.Status != StatusFailed || !strings.Contains(job.Output, syscall.ENOSPC.Error()) || !strings.Contains(job.Error, "journal") {
+		t.Fatalf("missing journal failure: %+v", job)
+	}
+	if rejected.Status != string(StatusInstalling) || !strings.Contains(rejected.Output, "1.1.0") || !strings.Contains(rejected.Output, "1.2.0") {
+		t.Fatalf("missing staged versions: %+v", rejected)
+	}
+	if record, ok := s.readManagedRecord(TargetCodex); !ok || record.Dir != "v1" || f.releases.current[domain.HarnessCodex] != "v1" {
+		t.Fatalf("changed release: %+v, db=%v", record, f.releases.current)
+	}
+	if _, err := os.Stat(filepath.Join(f.root, "codex", "versions", "v2")); !os.IsNotExist(err) {
+		t.Fatalf("staging cleanup: %v", err)
+	}
+	if release, err := s.TryBeginHarnessUse(domain.HarnessCodex); err != nil {
+		t.Fatal(err)
+	} else {
+		release()
+	}
+	if record, ok, _ := store.GetAgentInstallJob(t.Context(), string(TargetCodex)); !ok || record.Status != string(StatusFailed) {
+		t.Fatalf("failure report not persisted: %+v", record)
+	}
+	s.jobStore = store
+	if retry := f.update(t, "1.2.0"); retry.Status != StatusSucceeded || readFile(launcher) != "1.2.0\n" {
+		t.Fatalf("retry after storage recovery: %+v", retry)
 	}
 }
