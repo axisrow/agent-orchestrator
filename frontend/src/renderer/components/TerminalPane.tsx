@@ -24,7 +24,8 @@ import { useCanResumeAgent } from "../hooks/useCanResumeAgent";
 import { apiErrorMessage } from "../lib/api-client";
 import { clientForSessionHost } from "../lib/host-clients";
 import { Button } from "./ui/button";
-import type { Theme } from "../stores/ui-store";
+import { useUiStore, type Theme } from "../stores/ui-store";
+import { useTerminateSession } from "../hooks/useTerminateSession";
 import {
 	useTerminalSession,
 	type AttachableTerminal,
@@ -819,6 +820,32 @@ function TerminalBootStatus({ subject, label }: { subject: string; label?: strin
 	);
 }
 
+// A seed that never acquired a workspace cannot use Restore or Resume.
+// Let the user review a new task before launching anything.
+function FailedTerminalStart({ session }: { session: WorkspaceSession }) {
+	const { t } = useTranslation();
+	const archive = useTerminateSession();
+	return (
+		<div className="terminal-surface grid h-full place-items-center p-6">
+			<div className="max-w-md space-y-3">
+				<h2 className="font-medium text-foreground">{t("terminal.startupFailed")}</h2>
+				<p className="text-sm text-muted-foreground">{session.provisionError}</p>
+				<div className="flex flex-wrap gap-2">
+					<Button onClick={() => useUiStore.getState().requestNewTask(session.workspaceId, session.hostId)}>
+						{t("shell.newTask")}
+					</Button>
+					{!session.isTerminated && (
+						<Button variant="outline" disabled={archive.isPending} onClick={() => archive.mutate(session)}>
+							{t("shell.archiveSession")}
+						</Button>
+					)}
+				</div>
+				{archive.error && <p role="alert" className="text-sm text-destructive">{apiErrorMessage(archive.error)}</p>}
+			</div>
+		</div>
+	);
+}
+
 export function TerminalPane({
 	session,
 	terminalGeneration,
@@ -859,6 +886,11 @@ export function TerminalPane({
 		terminalTarget?.kind === "reviewer" || terminalTarget?.kind === "shell"
 			? terminalTarget.handleId
 			: `${session?.terminalHandleId ?? "empty"}:${session?.terminalGeneration ?? ""}`;
+
+	if (terminalTarget.kind === "worker" && session?.mode === "tui" && !session.cloud &&
+		!session.terminalHandleId && session.provisionState === "failed" && !booting && !switchingLabel) {
+		return <FailedTerminalStart session={session} />;
+	}
 
 	if (!window.ao) {
 		// A standalone shell has no agent and no branch, so it previews as a plain

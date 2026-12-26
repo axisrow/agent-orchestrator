@@ -341,7 +341,8 @@ func (m *Manager) launchChatController(ctx context.Context, in chatSpawn) (domai
 		}
 	}
 
-	return m.getRecord(ctx, id)
+	started, readErr := m.getRecord(ctx, id)
+	return started, spawnConfirmationError(id, readErr)
 }
 
 // aoMCPServers is the tool server every chat session gets: `ao mcp` from the

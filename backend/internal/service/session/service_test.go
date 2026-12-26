@@ -6700,3 +6700,49 @@ func TestResumeAgentMapsRelaunchFailureToConflict(t *testing.T) {
 		t.Fatalf("a client that left mid-relaunch is not a failure to count; events = %#v", sink.events)
 	}
 }
+
+func TestSpawnConfirmationTimeoutDoesNotSuggestRetry(t *testing.T) {
+	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer"}
+	manager := &fakeCommander{spawnErr: &sessionmanager.SpawnConfirmationError{SessionID: "mer-1", Err: context.DeadlineExceeded}}
+	svc := NewWithDeps(Deps{Manager: manager, Store: st, Clock: time.Now})
+	_, _, _, err := svc.Spawn(context.Background(), ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex})
+	var e *apierr.Error
+	if !errors.As(err, &e) || e.Kind != apierr.KindConflict || e.Code != "SPAWN_CONFIRMATION_PENDING" || e.Details["sessionId"] != domain.SessionID("mer-1") || strings.Contains(strings.ToLower(e.Message), "retry") || !strings.Contains(e.Message, "mer-1 started") {
+		t.Fatalf("want started session and no retry advice, got %v", err)
+	}
+}
+
+type tuiSpawnCommander struct {
+	*fakeCommander
+	starting bool
+}
+
+func (c *tuiSpawnCommander) TUISpawnInProgress(domain.SessionID) bool { return c.starting }
+
+func TestAbandonedTUISeedPresentation(t *testing.T) {
+	st := newFakeStore()
+	manager := &tuiSpawnCommander{fakeCommander: &fakeCommander{}}
+	svc := NewWithDeps(Deps{Manager: manager, Store: st, SignalCapable: func(domain.AgentHarness) bool { return true }})
+	created := time.Now().Add(-time.Hour)
+	rec := domain.SessionRecord{ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, Mode: domain.SessionModeTUI,
+		CreatedAt: created, Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: created}}
+	st.sessions[rec.ID] = rec
+	read := func() domain.Session {
+		return svc.toSessionWithFacts(context.Background(), rec, nil, nil, false, "")
+	}
+	manager.starting = true
+	if read().ProvisionState == domain.SessionProvisionFailed {
+		t.Fatal("slow checkout shown as failed")
+	}
+	manager.starting = false
+	if got := read(); got.ProvisionState != domain.SessionProvisionFailed || got.ProvisionError == "" || st.sessions[rec.ID].ProvisionState == domain.SessionProvisionFailed {
+		t.Fatalf("want a read-only failure explanation, got %s: %s (%s)", got.ProvisionState, got.ProvisionError, got.Status)
+	}
+	live := rec
+	live.Metadata.RuntimeHandleID = "started"
+	st.sessions[rec.ID] = live
+	if read().ProvisionState == domain.SessionProvisionFailed {
+		t.Fatal("stale list snapshot masked a completed launch")
+	}
+}

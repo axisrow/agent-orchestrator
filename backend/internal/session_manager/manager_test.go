@@ -13390,3 +13390,71 @@ func TestResumeAgent_RuntimeFailureNamesRelaunchStep(t *testing.T) {
 		t.Fatalf("resume error = %v, want RelaunchError step runtime", err)
 	}
 }
+
+type timeoutAfterLaunchStore struct{ *fakeStore }
+
+func (s timeoutAfterLaunchStore) GetSession(ctx context.Context, id domain.SessionID) (domain.SessionRecord, bool, error) {
+	rec, ok, err := s.fakeStore.GetSession(ctx, id)
+	if rec.Metadata.RuntimeHandleID != "" {
+		return domain.SessionRecord{}, false, context.DeadlineExceeded
+	}
+	return rec, ok, err
+}
+
+func TestSpawnTimeoutReadingStartedSession(t *testing.T) {
+	m, st, rt, ws := newManager()
+	m.store = timeoutAfterLaunchStore{st}
+	_, _, _, err := m.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer"})
+	var started *SpawnConfirmationError
+	if !errors.As(err, &started) || started.SessionID != "mer-1" || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want confirmation timeout identifying mer-1, got %v", err)
+	}
+	if rt.created != 1 || rt.destroyed != 0 || ws.destroyed != 0 || st.sessions["mer-1"].Metadata.RuntimeHandleID == "" {
+		t.Fatal("expected one recorded, running worker without rollback")
+	}
+}
+
+func TestSpawnLockedWorkspaceAndStalledRollback(t *testing.T) {
+	previousBudget, previousDelay := spawnRollbackBudget, spawnRollbackRetryDelay
+	spawnRollbackBudget, spawnRollbackRetryDelay = 10*time.Millisecond, time.Millisecond
+	t.Cleanup(func() { spawnRollbackBudget, spawnRollbackRetryDelay = previousBudget, previousDelay })
+	m, st, rt, ws := newManager()
+	ws.createErr = ports.ErrWorkspaceLocked
+	st.deleteErr = context.DeadlineExceeded
+	lcm := &stallThenParkLCM{fakeLCM: &fakeLCM{store: st}, stalls: 1, parked: make(chan struct{})}
+	m.lcm = lcm
+	_, _, _, err := m.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Admit: func(_ context.Context, rec domain.SessionRecord) error {
+		if !m.TUISpawnInProgress(rec.ID) {
+			t.Fatal("slow launch must own the seed")
+		}
+		return nil
+	}})
+	if !errors.Is(err, ports.ErrWorkspaceLocked) || rt.created != 0 || m.TUISpawnInProgress("mer-1") {
+		t.Fatalf("want stopped launch before runtime creation, got %v, created=%d", err, rt.created)
+	}
+	select {
+	case <-lcm.parked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("failed checkout stayed live")
+	}
+	if rec := st.sessions["mer-1"]; !rec.IsTerminated || rec.Activity.State != domain.ActivityExited || lcm.timedOut != 1 {
+		t.Fatal("expected terminated seed after rollback timeout")
+	}
+}
+
+type timeoutRecordingLaunchLCM struct{ *fakeLCM }
+
+func (l timeoutRecordingLaunchLCM) MarkSpawned(context.Context, domain.SessionID, domain.SessionMetadata) error {
+	return context.DeadlineExceeded
+}
+
+func TestSpawnTimeoutRecordingStartedRuntime(t *testing.T) {
+	m, st, rt, _ := newManager()
+	m.lcm = timeoutRecordingLaunchLCM{&fakeLCM{store: st}}
+	rt.destroyErr = errors.New("cannot confirm runtime stopped")
+	_, _, _, err := m.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer"})
+	var started *SpawnConfirmationError
+	if !errors.As(err, &started) || started.SessionID != "mer-1" || !errors.Is(err, ErrSpawnCommit) || rt.created != 1 {
+		t.Fatalf("want started session and commit error, got %v, created=%d", err, rt.created)
+	}
+}

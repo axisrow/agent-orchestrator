@@ -1636,13 +1636,19 @@ func (s *Service) toSessionWithFacts(ctx context.Context, rec domain.SessionReco
 	}); ok {
 		readiness = recovery.SessionStatusReadiness(rec)
 	}
+	status := deriveStatus(rec, prs, runs, now, s.harnessSignals(rec.Harness))
+	if readiness == "ready" && s.abandonedTUISeed(ctx, rec, status) {
+		// Read-only presentation. Never persist a chat retry state for a TUI.
+		rec.ProvisionState = domain.SessionProvisionFailed
+		rec.ProvisionError = "Startup ended without a recorded terminal or agent signal."
+	}
 	return domain.Session{
 		SessionRecord:    rec,
 		WorkspaceCleanup: cleanup,
 		StatusReadiness:  readiness,
 		ChatProviderPreserved: rec.Mode == domain.SessionModeChat && !rec.IsTerminated &&
 			s.chatProviderPreserved != nil && s.chatProviderPreserved(rec.ID),
-		Status:           deriveStatus(rec, prs, runs, now, s.harnessSignals(rec.Harness)),
+		Status:           status,
 		SCMStatus:        deriveSCMStatus(prs, runs),
 		KanbanColumn:     presentation.Column,
 		DisplayStatus:    presentation.DisplayStatus,
@@ -1650,6 +1656,30 @@ func (s *Service) toSessionWithFacts(ctx context.Context, rec domain.SessionReco
 		ArtifactFiles:    artifactFiles,
 		PRs:              prs,
 	}
+}
+
+// A missing handle is normal during checkout. Check only untouched worker
+// seeds, after the no-signal grace period or a completed rollback.
+func (s *Service) abandonedTUISeed(ctx context.Context, rec domain.SessionRecord, status domain.SessionStatus) bool {
+	if rec.Mode != domain.SessionModeTUI || rec.Kind != domain.KindWorker || rec.ProjectID == "" ||
+		rec.LaunchClaimed() || rec.Metadata.WorkspacePath != "" || !rec.FirstSignalAt.IsZero() ||
+		!rec.Metadata.NativeIdentityObservedAt.IsZero() || rec.ProvisionState == domain.SessionProvisionFailed {
+		return false
+	}
+	if !rec.IsTerminated && (status != domain.StatusNoSignal || !rec.Activity.LastActivityAt.Equal(rec.CreatedAt)) {
+		return false
+	}
+	launches, ok := s.manager.(interface{ TUISpawnInProgress(domain.SessionID) bool })
+	if !ok || launches.TUISpawnInProgress(rec.ID) {
+		return false
+	}
+	if rec.IsTerminated {
+		return true
+	}
+	// A list snapshot may predate completion of a slow launch. Recheck the
+	// revision only for a live suspect, never for the whole archive.
+	current, found, err := s.store.GetSession(ctx, rec.ID)
+	return err == nil && found && current.Revision == rec.Revision && !current.LaunchClaimed()
 }
 
 // toAPIError maps the session engine's sentinel errors to their REST API
@@ -1911,6 +1941,12 @@ func toSpawnAPIError(err error) error {
 	var already *apierr.Error
 	if errors.As(err, &already) {
 		return already
+	}
+	var started *sessionmanager.SpawnConfirmationError
+	if errors.As(err, &started) {
+		return apierr.Conflict("SPAWN_CONFIRMATION_PENDING",
+			fmt.Sprintf("Session %s started but confirmation was interrupted. Check this session before starting another worker.", started.SessionID),
+			map[string]any{"sessionId": started.SessionID})
 	}
 	if mapped := toAPIError(err); !errors.Is(mapped, err) {
 		return mapped

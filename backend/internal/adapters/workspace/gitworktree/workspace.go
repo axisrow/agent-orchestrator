@@ -1545,6 +1545,11 @@ func (w *Workspace) existingWorktree(ctx context.Context, repo, path string, cfg
 // downstream. Locking is an explicit operator signal not to touch a worktree,
 // so recovering it automatically would be wrong even if git allowed it.
 func registeredWorktreeDirMissing(rec worktreeRecord) (bool, error) {
+	// Git registers the path before checkout finishes. An interrupted add
+	// leaves the initializing lock and potentially only a partial checkout.
+	if rec.Locked && rec.LockReason == "initializing" {
+		return false, fmt.Errorf("%w: %q is still locked as initializing. Check that git worktree add finished and verify the checkout before restarting the session", ErrWorktreeLocked, rec.Path)
+	}
 	info, err := os.Stat(rec.Path)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {

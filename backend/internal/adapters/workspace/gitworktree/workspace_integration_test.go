@@ -1689,3 +1689,32 @@ func run(t *testing.T, binary string, args ...string) {
 		t.Fatalf("%s %s: %v\n%s", binary, strings.Join(args, " "), err, out)
 	}
 }
+
+func TestWorkspaceIntegrationInterruptedCheckoutCannotBeReused(t *testing.T) {
+	git := requireGit(t)
+	tmp := t.TempDir()
+	repo := setupOriginClone(t, git, tmp)
+	ws, err := New(Options{Binary: git, ManagedRoot: filepath.Join(tmp, "managed"), RepoResolver: StaticRepoResolver{"proj": repo}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	cfg := ports.WorkspaceConfig{ProjectID: "proj", SessionID: "sess", Branch: "feature/one"}
+	info, err := ws.Create(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, git, info.Path, "read-tree", "--empty")
+	runGit(t, git, repo, "worktree", "lock", "--reason", "initializing", info.Path)
+	for name, open := range map[string]func(context.Context, ports.WorkspaceConfig) (ports.WorkspaceInfo, error){
+		"create": ws.Create, "restore": ws.Restore,
+	} {
+		got, err := open(ctx, cfg)
+		if !errors.Is(err, ErrWorktreeLocked) || !strings.Contains(err.Error(), "initializing") || got.Path != "" {
+			t.Errorf("%s returned %+v, %v, want initializing lock error and no workspace", name, got, err)
+		}
+	}
+	if gitOutput(t, git, info.Path, "ls-files") != "" || !strings.Contains(gitOutput(t, git, repo, "worktree", "list", "--porcelain"), "locked initializing") {
+		t.Fatal("retry changed the incomplete worktree")
+	}
+}

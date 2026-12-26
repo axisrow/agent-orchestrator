@@ -39,6 +39,11 @@ const openPr: WorkspaceSession["prs"][number] = {
 };
 
 describe("session presentation", () => {
+	it("identifies an unlaunched terminal instead of asking for input", () => {
+		const session = sessionWith({ mode: "tui", status: "no_signal", provisionState: "failed" });
+		expect(getSessionStatusDotView(session)).toEqual({ className: "bg-passive", breathe: false, title: "Session failed to start" });
+	});
+
 	it.each([
 		["active", "Working", true, "bg-status-working animate-status-pulse"],
 		["idle", "Idle", false, "bg-status-idle"],

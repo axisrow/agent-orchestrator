@@ -80,12 +80,17 @@ export function getSessionStatusDotView(
 		activity?: SessionActivity | null;
 		displayStatus?: string;
 		isTerminated?: boolean;
+		mode?: string;
+		terminalHandleId?: string;
 		provisionState?: string;
 		scmStatus?: SessionStatus;
 		status: SessionStatus;
 	},
 	t: TFunction = appI18n.t,
 ): SessionStatusDotView {
+	if (session.mode === "tui" && session.status === "no_signal" && session.provisionState === "failed" && !session.terminalHandleId) {
+		return { className: "bg-passive", breathe: false, title: t("terminal.startupFailed") };
+	}
 	const working = isAgentActivityWorking(session.activity);
 	const closedWithoutMerge = session.displayStatus === "Closed without merge";
 	// Waiting on the user overrides the lane: the red tone is the contract's

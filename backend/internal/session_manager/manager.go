@@ -208,6 +208,26 @@ var (
 	ErrChatController          = errors.New("chat controller")
 )
 
+// SpawnConfirmationError means launch succeeded but the caller could not
+// confirm the final record. Starting another worker could duplicate the task.
+type SpawnConfirmationError struct {
+	SessionID domain.SessionID
+	Err       error
+}
+
+func (e *SpawnConfirmationError) Error() string {
+	return fmt.Sprintf("spawn %s: confirm started session: %v", e.SessionID, e.Err)
+}
+
+func (e *SpawnConfirmationError) Unwrap() error { return e.Err }
+
+func spawnConfirmationError(id domain.SessionID, err error) error {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return &SpawnConfirmationError{SessionID: id, Err: err}
+	}
+	return err
+}
+
 // wrapSpawnStage annotates a spawn failure with a stage sentinel. The original
 // error stays in the chain so errors.Is still matches inner sentinels.
 func wrapSpawnStage(id domain.SessionID, stage, err error) error {
@@ -534,6 +554,7 @@ type Manager struct {
 	// plain goroutine; tests substitute a synchronous runner.
 	runBackground     func(func())
 	backgroundWorkers sync.WaitGroup
+	tuiSpawns         sync.Map // domain.SessionID -> struct{} while a synchronous launch owns the seed
 	asyncChatSpawnsMu sync.Mutex
 	asyncChatSpawns   map[domain.SessionID]*asyncChatSpawnRun
 	// launchRetryMu guards the launch-retry supervisor's in-memory pending set.
@@ -1157,6 +1178,12 @@ func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (domain.Sess
 	return rec, promptBytes, systemPromptBytes, err
 }
 
+// TUISpawnInProgress distinguishes a slow checkout from an abandoned seed.
+func (m *Manager) TUISpawnInProgress(id domain.SessionID) bool {
+	_, spawning := m.tuiSpawns.Load(id)
+	return spawning || m.launchInFlight(id)
+}
+
 func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spawnTimings) (domain.SessionRecord, int, int, error) {
 	if cfg.RequestedOutput == domain.RequestedOutputArtifact && m.artifactDir("") == "" {
 		return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn: %w", ErrArtifactOutputUnavailable)
@@ -1385,6 +1412,10 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 		}
 	}
 	id := rec.ID
+	if mode == domain.SessionModeTUI {
+		m.tuiSpawns.Store(id, struct{}{})
+		defer m.tuiSpawns.Delete(id)
+	}
 	timings.set("sessionID", id)
 	if cfg.Admit != nil {
 		if err := cfg.Admit(ctx, rec); err != nil {
@@ -1631,16 +1662,16 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 		}
 		if cfg.AutomationRunID != nil {
 			if err := m.markAutomationLaunchCompleted(ctx, id); err != nil {
-				return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnCommit, err)
+				return domain.SessionRecord{}, 0, 0, spawnConfirmationError(id, wrapSpawnStage(id, ErrSpawnCommit, err))
 			}
 			rec, err = m.getRecord(ctx, id)
 			if err != nil {
-				return domain.SessionRecord{}, 0, 0, err
+				return domain.SessionRecord{}, 0, 0, spawnConfirmationError(id, err)
 			}
 		}
 		if cfg.ClientRequestID != "" {
 			if err := m.store.CommitClientRequestSession(ctx, id); err != nil {
-				return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnCommit, err)
+				return domain.SessionRecord{}, 0, 0, spawnConfirmationError(id, wrapSpawnStage(id, ErrSpawnCommit, err))
 			}
 		}
 		namingHandedOff = true
@@ -1783,14 +1814,14 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 			runtimeDestroyed := m.destroySpawnRuntimeAfterFailure(ctx, handle)
 			workspaceDestroyed := m.rollbackPreparedSpawnWorkspaceAfterFailure(ctx, rec, ws, workspaceProject, runtimeDestroyed)
 			m.markSpawnFailedTerminatedAfterFailure(ctx, id, runtimeDestroyed && workspaceDestroyed)
-			return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnCommit, err)
+			return domain.SessionRecord{}, 0, 0, spawnConfirmationError(id, wrapSpawnStage(id, ErrSpawnCommit, err))
 		}
 	}
 	if err := m.lcm.MarkSpawned(ctx, id, metadata); err != nil {
 		runtimeDestroyed := m.destroySpawnRuntimeAfterFailure(ctx, handle)
 		m.rollbackPreparedSpawnWorkspaceAfterFailure(ctx, rec, ws, workspaceProject, runtimeDestroyed)
 		m.markSpawnFailedTerminatedAfterFailure(ctx, id, false)
-		return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnCommit, err)
+		return domain.SessionRecord{}, 0, 0, spawnConfirmationError(id, wrapSpawnStage(id, ErrSpawnCommit, err))
 	}
 	timings.mark("record")
 	if delivery == ports.PromptDeliveryAfterStart {
@@ -1804,17 +1835,17 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 	}
 	if cfg.AutomationRunID != nil {
 		if err := m.markAutomationLaunchCompleted(ctx, id); err != nil {
-			return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnCommit, err)
+			return domain.SessionRecord{}, 0, 0, spawnConfirmationError(id, wrapSpawnStage(id, ErrSpawnCommit, err))
 		}
 	}
 	if cfg.ClientRequestID != "" {
 		if err := m.store.CommitClientRequestSession(ctx, id); err != nil {
-			return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnCommit, err)
+			return domain.SessionRecord{}, 0, 0, spawnConfirmationError(id, wrapSpawnStage(id, ErrSpawnCommit, err))
 		}
 	}
 	rec, err = m.getRecord(ctx, id)
 	if err != nil {
-		return domain.SessionRecord{}, 0, 0, err
+		return domain.SessionRecord{}, 0, 0, spawnConfirmationError(id, err)
 	}
 	namingHandedOff = true
 	m.nameTaskBranchLater(ctx, rec, ws, workspaceProject, taskName, cancelNaming)

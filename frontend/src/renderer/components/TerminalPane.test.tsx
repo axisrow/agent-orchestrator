@@ -1613,6 +1613,22 @@ describe("terminal restore", () => {
 		} finally { view.restore(); }
 	});
 
+	it("offers recovery instead of booting an abandoned TUI seed", async () => {
+		const view = renderPane({ ...worker, mode: "tui", status: "no_signal", terminalHandleId: undefined,
+			provisionState: "failed", provisionError: "No terminal was recorded." });
+		try {
+			expect(screen.getByText("Session failed to start")).toBeInTheDocument();
+			expect(screen.getByText("No terminal was recorded.")).toBeInTheDocument();
+			expect(screen.queryByRole("status")).not.toBeInTheDocument();
+			await userEvent.click(screen.getByRole("button", { name: "New task" }));
+			expect(useUiStore.getState().newTaskRequest?.projectId).toBe(worker.workspaceId);
+			expect(postMock).not.toHaveBeenCalled();
+			await userEvent.click(screen.getByRole("button", { name: "Archive session" }));
+			await waitFor(() => expect(postMock).toHaveBeenCalledWith("/api/v1/sessions/{sessionId}/kill",
+				{ params: { path: { sessionId: worker.id } } }));
+		} finally { view.restore(); }
+	});
+
 	it("shows the recorded startup failure rather than guessing an exit reason", () => {
 		const view = renderPane({ ...worker, isTerminated: true, status: "terminated", provisionState: "failed", provisionError: "Workspace checkout failed", terminalHandleId: "term-1" });
 		try {
