@@ -21,6 +21,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/container/dockerreap"
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/reviewer"
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/runtime/runtimeselect"
+	scmgithub "github.com/aoagents/agent-orchestrator/backend/internal/adapters/scm/github"
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/workspace/gitworktree"
 	workspacerouter "github.com/aoagents/agent-orchestrator/backend/internal/adapters/workspace/router"
 	scratchworkspace "github.com/aoagents/agent-orchestrator/backend/internal/adapters/workspace/scratch"
@@ -474,7 +475,9 @@ func startSession(ctx context.Context, cfg config.Config, runtime runtimeselect.
 			capacity = 2
 		}
 		reviewOpts = append(reviewOpts,
-			reviewsvc.WithStandalone(ctx, store, scmProvider, snapshot, cfg.DataDir, min(capacity, 32)),
+			reviewsvc.WithStandalone(ctx, store, scmgithub.CheckoutSource{
+				SCMReviewSource: scmProvider, Tokens: githubTokens(), DataDir: cfg.DataDir, Logger: log,
+			}, snapshot, cfg.DataDir, min(capacity, 32)),
 			reviewsvc.WithReviewRequester(scmProvider),
 			reviewsvc.WithReviewResolver(scmProvider),
 			reviewsvc.WithReviewPublisher(scmProvider),

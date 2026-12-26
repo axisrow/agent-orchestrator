@@ -1952,6 +1952,7 @@
 	"shell.expandSidebar": "Expand sidebar",
 	"shell.goHome": "Go to home",
 	"shell.openOverview": "Open overview",
+	"overview.reviewProject": "Use reviewer settings from a matching project ID (optional)",
 	"overview.standalone": "Standalone PR reviews",
 	"overview.reviewUrl": "GitHub pull request URL",
 	"overview.requestReview": "Review and publish",

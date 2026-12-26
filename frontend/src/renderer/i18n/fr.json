@@ -2952,6 +2952,7 @@
 	"chat.mcpNotice.unavailable_many": "{{names}} n’ont pas démarré. On continue sans eux.",
 	"shell.goHome": "Aller à l’accueil",
 	"shell.openOverview": "Ouvrir la vue d’ensemble",
+	"overview.reviewProject": "Utiliser les paramètres de revue du projet correspondant par ID (facultatif)",
 	"overview.standalone": "Revues de PR indépendantes",
 	"overview.reviewUrl": "URL de la PR GitHub",
 	"overview.requestReview": "Examiner et publier",

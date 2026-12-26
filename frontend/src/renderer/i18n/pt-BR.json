@@ -2952,6 +2952,7 @@
 	"chat.mcpNotice.unavailable_many": "{{names}} não iniciaram. Continuando sem eles.",
 	"shell.goHome": "Ir para o início",
 	"shell.openOverview": "Abrir visão geral",
+	"overview.reviewProject": "Usar configurações de revisão do projeto correspondente por ID (opcional)",
 	"overview.standalone": "Revisões independentes de PR",
 	"overview.reviewUrl": "URL do PR no GitHub",
 	"overview.requestReview": "Revisar e publicar",

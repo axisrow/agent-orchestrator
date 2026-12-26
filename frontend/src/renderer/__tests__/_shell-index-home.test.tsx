@@ -1,4 +1,5 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useUiStore } from "../stores/ui-store";
 import type { WorkspaceSummary } from "../types/workspace";
@@ -10,6 +11,7 @@ const routeMocks = vi.hoisted(() => ({
 		sourceSignal?: { source: string; nonce: number } | null;
 	},
 	navigate: vi.fn(),
+	post: vi.fn(),
 	workspaces: [] as WorkspaceSummary[],
 	requirements: [] as Array<{ id: string; label: string; satisfied: boolean; required: boolean; detail: string }>,
 	authRequirement: undefined as { id: string; label: string; satisfied: boolean; required: boolean; detail: string } | undefined,
@@ -22,6 +24,11 @@ const routeMocks = vi.hoisted(() => ({
 vi.mock("@tanstack/react-router", async (importOriginal) => ({
 	...(await importOriginal<typeof import("@tanstack/react-router")>()),
 	useNavigate: () => routeMocks.navigate,
+}));
+
+vi.mock("../lib/api-client", () => ({
+	apiClient: { GET: async () => ({ data: { jobs: [] } }), POST: routeMocks.post },
+	apiErrorMessage: String,
 }));
 
 vi.mock("../hooks/useWorkspaceQuery", () => ({
@@ -88,6 +95,20 @@ describe("shell index route", () => {
 		expect(screen.getByRole("button", { name: "Open a workspace" })).toBeInTheDocument();
 		expect(screen.queryByRole("button", { name: "Clone to the cloud" })).not.toBeInTheDocument();
 		expect(routeMocks.navigate).not.toHaveBeenCalled();
+	});
+
+	it("requests a standalone review from Home with an empty registry", async () => {
+		const url = "https://github.com/fork/repo/pull/42";
+		routeMocks.post.mockResolvedValue({ data: { jobs: [] } });
+		render(<QueryClientProvider client={new QueryClient()}><HomePage /></QueryClientProvider>);
+		fireEvent.click(screen.getByText("Standalone PR reviews"));
+		fireEvent.change(await screen.findByLabelText("GitHub pull request URL"), { target: { value: url } });
+		fireEvent.click(screen.getByRole("button", { name: "Review and publish" }));
+		await waitFor(() => expect(routeMocks.post).toHaveBeenCalledExactlyOnceWith(
+			"/api/v1/reviews/standalone", { body: { prUrl: url } },
+		));
+		expect(routeMocks.navigate).not.toHaveBeenCalled();
+		expect(routeMocks.startGitHubAuth).not.toHaveBeenCalled();
 	});
 
 	it("opens the clone flow from the empty home page", () => {

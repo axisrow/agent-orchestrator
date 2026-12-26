@@ -294,11 +294,14 @@ func (k *scmPollKick) RequestSessionRefresh(id domain.SessionID) {
 }
 
 func newGitHubSCMProvider(logger *slog.Logger, httpClient *http.Client) (*scmgithub.Provider, error) {
-	tokens := scmgithub.FallbackTokenSource{
+	return scmgithub.NewProvider(scmgithub.ProviderOptions{Token: githubTokens(), SkipTokenPreflight: true, Logger: logger, HTTPClient: httpClient})
+}
+
+func githubTokens() scmgithub.TokenSource {
+	return scmgithub.FallbackTokenSource{
 		scmgithub.EnvTokenSource{EnvVars: []string{"AO_GITHUB_TOKEN"}},
 		&scmgithub.GHTokenSource{},
 	}
-	return scmgithub.NewProvider(scmgithub.ProviderOptions{Token: tokens, SkipTokenPreflight: true, Logger: logger, HTTPClient: httpClient})
 }
 
 // newGitHubRepoResolver returns the resolver that follows github.com repository

@@ -19846,6 +19846,10 @@ components:
       properties:
         baseSha:
           type: string
+        effort:
+          type: string
+        model:
+          type: string
         phase:
           type: string
         problem:
@@ -19863,6 +19867,8 @@ components:
     StandaloneReviewInput:
       properties:
         prUrl:
+          type: string
+        projectId:
           type: string
       required:
       - prUrl

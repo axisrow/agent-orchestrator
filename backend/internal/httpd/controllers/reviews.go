@@ -519,7 +519,8 @@ func writeReviewError(w http.ResponseWriter, r *http.Request, err error) {
 
 // StandaloneReviewInput accepts a PR URL, never a worker or claimed identity.
 type StandaloneReviewInput struct {
-	PRURL string `json:"prUrl"`
+	ProjectID string `json:"projectId,omitempty"`
+	PRURL     string `json:"prUrl"`
 }
 
 // StandaloneReviewsResponse contains the requested job or the saved queue.
@@ -529,7 +530,7 @@ type StandaloneReviewsResponse struct {
 
 func (c *ReviewsController) standalone(w http.ResponseWriter, r *http.Request) {
 	svc, ok := c.Svc.(interface {
-		RequestStandalone(context.Context, string) (domain.StandaloneReview, error)
+		RequestStandaloneWithProject(context.Context, string, string) (domain.StandaloneReview, error)
 		ListStandalone(context.Context) ([]domain.StandaloneReview, error)
 	})
 	if !ok {
@@ -540,12 +541,12 @@ func (c *ReviewsController) standalone(w http.ResponseWriter, r *http.Request) {
 	var err error
 	if r.Method == http.MethodPost {
 		var in StandaloneReviewInput
-		if decodeJSON(r, &in) != nil {
+		if decodeJSONStrict(r, &in) != nil {
 			envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_BODY", "Invalid request body", nil)
 			return
 		}
 		var job domain.StandaloneReview
-		job, err = svc.RequestStandalone(r.Context(), in.PRURL)
+		job, err = svc.RequestStandaloneWithProject(r.Context(), in.PRURL, in.ProjectID)
 		out.Jobs = []domain.StandaloneReview{job}
 	} else {
 		out.Jobs, err = svc.ListStandalone(r.Context())

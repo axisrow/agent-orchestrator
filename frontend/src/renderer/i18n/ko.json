@@ -2914,6 +2914,7 @@
 	"chat.mcpNotice.unavailable_other": "{{names}}을(를) 시작하지 못했습니다. 없이 계속합니다.",
 	"shell.goHome": "홈으로 이동",
 	"shell.openOverview": "개요 열기",
+	"overview.reviewProject": "일치하는 프로젝트 ID의 리뷰 설정 사용(선택 사항)",
 	"overview.standalone": "독립 PR 리뷰",
 	"overview.reviewUrl": "GitHub PR URL",
 	"overview.requestReview": "검토 및 게시",

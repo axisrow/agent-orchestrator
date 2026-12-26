@@ -2914,6 +2914,7 @@
 	"chat.mcpNotice.unavailable_other": "{{names}} を起動できませんでした。使わずに続行します。",
 	"shell.goHome": "ホームに移動",
 	"shell.openOverview": "概要を開く",
+	"overview.reviewProject": "一致するプロジェクト ID のレビュー設定を使用（任意）",
 	"overview.standalone": "独立した PR レビュー",
 	"overview.reviewUrl": "GitHub PR の URL",
 	"overview.requestReview": "レビューして公開",

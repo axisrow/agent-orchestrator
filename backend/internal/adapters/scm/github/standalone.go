@@ -13,9 +13,9 @@ import (
 
 // ReviewTarget confirms the requested PR identity and both immutable revisions.
 func (p *Provider) ReviewTarget(ctx context.Context, ref ports.SCMPRRef) (ports.SCMPRObservation, error) {
-	resp, err := p.client.doREST(ctx, http.MethodGet, repoPath(ref.Repo.Owner, ref.Repo.Name, "pulls", strconv.Itoa(ref.Number)), nil, nil)
+	resp, err := p.client.doRESTWithETag(ctx, repoPath(ref.Repo.Owner, ref.Repo.Name, "pulls", strconv.Itoa(ref.Number)), nil, "")
 	if err != nil {
-		return ports.SCMPRObservation{}, err
+		return ports.SCMPRObservation{}, errAccess
 	}
 	var pull restListPull
 	if err := json.Unmarshal(resp.Body, &pull); err != nil {
@@ -32,7 +32,7 @@ func (p *Provider) ReviewTarget(ctx context.Context, ref ports.SCMPRRef) (ports.
 func (p *Provider) ReviewPatch(ctx context.Context, ref ports.SCMPRRef, base, head string) (string, error) {
 	resp, err := p.client.doREST(ctx, http.MethodGet, repoPath(ref.Repo.Owner, ref.Repo.Name, "compare", base+"..."+head), nil, nil)
 	if err != nil {
-		return "", err
+		return "", errAccess
 	}
 	var diff struct {
 		Files []struct {

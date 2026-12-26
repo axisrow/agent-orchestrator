@@ -21,6 +21,7 @@ export function StandaloneReviews() {
 function ReviewQueue() {
 	const { t } = useTranslation();
 	const client = useQueryClient();
+	const [projectId, setProjectId] = useState("");
 	const [url, setUrl] = useState("");
 	const jobs = useQuery({
 		queryKey: [path],
@@ -33,29 +34,35 @@ function ReviewQueue() {
 	});
 	const submit = useMutation({
 		mutationFn: async (prUrl: string) => {
-			const { error } = await apiClient.POST(path, { body: { prUrl } });
+			const { error } = await apiClient.POST(path, { body: { prUrl, ...(projectId.trim() ? { projectId: projectId.trim() } : {}) } });
 			if (error) throw error;
 		},
 		onSuccess: () => {
 			setUrl("");
+			setProjectId("");
 			void client.invalidateQueries({ queryKey: [path] });
 		},
 	});
 	const problem = submit.error ?? jobs.error;
 	return (
 		<div className="mt-2 space-y-2">
-			<form className="flex items-center gap-2" onSubmit={(event) => {
+			<form className="flex flex-wrap items-center gap-2" onSubmit={(event) => {
 				event.preventDefault();
 				if (!submit.isPending) submit.mutate(url.trim());
 			}}>
-				<Input type="url" required aria-label={t("overview.reviewUrl")} placeholder={t("overview.reviewUrl")}
+				<Input className="min-w-52 flex-1" disabled={submit.isPending} type="url" required aria-label={t("overview.reviewUrl")} placeholder={t("overview.reviewUrl")}
 					value={url} onChange={(event) => setUrl(event.target.value)} />
+				<details className="w-full order-last">
+					<summary className="cursor-pointer text-xs text-muted-foreground">{t("overview.reviewProject")}</summary>
+					<Input className="mt-1" disabled={submit.isPending} aria-label={t("overview.reviewProject")}
+						value={projectId} onChange={(event) => setProjectId(event.target.value)} />
+				</details>
 				<Button size="sm" type="submit" disabled={!url.trim() || submit.isPending}>{t("overview.requestReview")}</Button>
 			</form>
 			{problem && <p role="alert" className="text-error">{apiErrorMessage(problem)}</p>}
-			{jobs.data?.map(({ run, phase, baseSha, routing, problem }) => (
+			{jobs.data?.map(({ run, phase, baseSha, routing, problem, model, effort }) => (
 				<article key={run.id} className="space-y-1 break-words rounded-md border border-border p-3 text-xs">
-					<p className="font-medium">{run.prUrl} · {phase}</p>
+					<p className="font-medium">{run.prUrl} · {phase}{model && ` · ${model}`}{effort && ` · ${effort}`}</p>
 					<p className="font-mono text-muted-foreground">{baseSha} → {run.targetSha} · {run.id}</p>
 					<p>{t("overview.reviewResult", { verdict: run.verdict || "—", publication: run.publishState, state: run.githubReviewState || "—" })} {run.githubReviewId}</p>
 					{(problem || run.publishError) && <p className="text-error">{problem} {run.publishError}</p>}

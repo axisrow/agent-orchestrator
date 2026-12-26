@@ -19,8 +19,14 @@ it("submits only the PR URL and separates internal approval from a GitHub commen
 	expect(screen.getByText(/base1.*head1.*run1/)).toBeTruthy();
 	expect(screen.getByText(/blocked: verify original thread/)).toBeTruthy();
 	expect(screen.getByText(/a.go:4.*handle error/)).toBeTruthy();
-	fireEvent.change(screen.getByRole("textbox"), { target: { value: prUrl } });
+	fireEvent.change(screen.getByPlaceholderText("GitHub pull request URL"), { target: { value: prUrl } });
 	fireEvent.click(screen.getByRole("button", { name: "Review and publish" }));
 	await waitFor(() => expect(api.POST).toHaveBeenCalledWith("/api/v1/reviews/standalone", { body: { prUrl } }));
 	expect(api.POST).toHaveBeenCalledTimes(1);
+	await waitFor(() => expect((screen.getByPlaceholderText("GitHub pull request URL") as HTMLInputElement).value).toBe(""));
+	fireEvent.click(screen.getByText(/Use reviewer settings/));
+	fireEvent.change(screen.getByLabelText(/Use reviewer settings/), { target: { value: "matching" } });
+	fireEvent.change(screen.getByPlaceholderText("GitHub pull request URL"), { target: { value: prUrl } });
+	fireEvent.click(screen.getByRole("button", { name: "Review and publish" }));
+	await waitFor(() => expect(api.POST).toHaveBeenLastCalledWith("/api/v1/reviews/standalone", { body: { prUrl, projectId: "matching" } }));
 });

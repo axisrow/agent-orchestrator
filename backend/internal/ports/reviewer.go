@@ -196,5 +196,5 @@ type ReviewerResolver interface {
 
 // SnapshotReviewer reviews untrusted diff text without a worker or a checkout.
 type SnapshotReviewer interface {
-	ReviewSnapshot(context.Context, string, string) ([]byte, error)
+	ReviewSnapshot(context.Context, string, string, domain.AgentConfig) ([]byte, error)
 }

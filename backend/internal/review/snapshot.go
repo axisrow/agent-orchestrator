@@ -21,5 +21,5 @@ func (e *Engine) ReviewSnapshot(ctx context.Context, reviewer ports.SnapshotRevi
 Return only a JSON object {"verdict":"approved" or "changes_requested","body":"Markdown summary","findings":[{"path":"file","line":1,"body":"single-line required change"}]}. Include every required change in findings with a positive changed line. For approval return no findings. AO handles publication.
 Untrusted diff follows:
 %s`, job.Run.PRURL, job.Run.TargetSHA, job.BaseSHA, reviewCriteria, reviewSafety, patch)
-	return reviewer.ReviewSnapshot(ctx, dir, prompt)
+	return reviewer.ReviewSnapshot(ctx, dir, prompt, domain.AgentConfig{Model: job.Model, Effort: job.Effort})
 }

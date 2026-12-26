@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +17,7 @@ import (
 )
 
 type standaloneStore interface {
+	GetProject(context.Context, string) (domain.ProjectRecord, bool, error)
 	SaveStandaloneReview(context.Context, domain.StandaloneReview) error
 	ListStandaloneReviews(context.Context) ([]domain.StandaloneReview, error)
 }
@@ -40,25 +40,20 @@ func WithStandalone(ctx context.Context, store standaloneStore, source ports.SCM
 	}
 }
 
-var standaloneURL = regexp.MustCompile(`^https://github\.com/([a-z0-9-]+)/([a-z0-9_.-]+)/pull/([1-9][0-9]*)/?$`)
 var commitID = regexp.MustCompile(`^[a-f0-9]{40}$`)
 
 func standaloneRef(raw string) (ports.SCMPRRef, error) {
-	parts := standaloneURL.FindStringSubmatch(strings.ToLower(strings.TrimSpace(raw)))
-	if len(parts) == 0 || parts[2] == "." || parts[2] == ".." {
-		return ports.SCMPRRef{}, fmt.Errorf("%w: expected https://github.com/owner/repo/pull/number", ErrInvalid)
-	}
-	n, err := strconv.Atoi(parts[3])
+	ref, err := domain.ParseStandaloneReviewURL(raw)
 	if err != nil {
-		return ports.SCMPRRef{}, fmt.Errorf("%w: invalid PR number", ErrInvalid)
+		return ports.SCMPRRef{}, fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
-	return reviewRequestRef(domain.PullRequest{URL: strings.TrimSuffix(parts[0], "/"), Number: n, Repo: parts[1] + "/" + parts[2]})
+	return reviewRequestRef(domain.PullRequest{URL: ref.URL, Number: ref.Number, Repo: ref.Repository})
 }
 
 func (q *standaloneQueue) target(ctx context.Context, ref ports.SCMPRRef) (ports.SCMPRObservation, error) {
 	pr, err := q.source.ReviewTarget(ctx, ref)
 	if err != nil {
-		return pr, err
+		return pr, fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
 	if !commitID.MatchString(pr.HeadSHA) || !commitID.MatchString(pr.BaseSHA) || pr.Closed || pr.Merged || pr.Number != ref.Number || !strings.EqualFold(pr.URL, ref.URL) {
 		return pr, fmt.Errorf("%w: unverified PR identity or revision", ErrInvalid)
@@ -88,6 +83,12 @@ func (s *Service) ListStandalone(ctx context.Context) ([]domain.StandaloneReview
 // expensive work. The daemon owns the data-dir lock, SQLite enforces uniqueness
 // across restarts. Re-requesting a saved verdict never invokes the model.
 func (s *Service) RequestStandalone(ctx context.Context, raw string) (domain.StandaloneReview, error) {
+	return s.RequestStandaloneWithProject(ctx, raw, "")
+}
+
+// RequestStandaloneWithProject optionally selects reviewer preferences from
+// an existing project. It never uses the project's checkout or session.
+func (s *Service) RequestStandaloneWithProject(ctx context.Context, raw, projectID string) (domain.StandaloneReview, error) {
 	var job domain.StandaloneReview
 	ref, err := standaloneRef(raw)
 	if err != nil {
@@ -96,6 +97,10 @@ func (s *Service) RequestStandalone(ctx context.Context, raw string) (domain.Sta
 	q := s.standalone
 	if q == nil || q.reviewer == nil || s.publisher == nil {
 		return job, fmt.Errorf("%w: standalone reviewer unavailable", ErrInvalid)
+	}
+	cfg, err := q.standaloneSettings(ctx, ref, projectID)
+	if err != nil {
+		return job, err
 	}
 	pr, err := q.target(ctx, ref)
 	if err != nil {
@@ -112,6 +117,9 @@ func (s *Service) RequestStandalone(ctx context.Context, raw string) (domain.Sta
 			continue
 		}
 		if old.Run.TargetSHA == pr.HeadSHA && old.BaseSHA == pr.BaseSHA {
+			if old.Model != cfg.Model || old.Effort != cfg.Effort {
+				return job, fmt.Errorf("%w: this revision already has a review with different settings; inspect the saved job", ErrInvalid)
+			}
 			job = old
 		} else if !q.active[old.Run.ID] && old.Phase != "superseded" {
 			old.Phase = "superseded"
@@ -128,7 +136,7 @@ func (s *Service) RequestStandalone(ctx context.Context, raw string) (domain.Sta
 		return job, q.store.SaveStandaloneReview(ctx, job)
 	}
 	if job.Run.ID == "" {
-		job = domain.StandaloneReview{BaseSHA: pr.BaseSHA, Routing: "not required", Run: domain.ReviewRun{
+		job = domain.StandaloneReview{Model: cfg.Model, Effort: cfg.Effort, BaseSHA: pr.BaseSHA, Routing: "not required", Run: domain.ReviewRun{
 			ID: uuid.NewString(), PRURL: ref.URL, TargetSHA: pr.HeadSHA, Harness: domain.ReviewerClaudeCode, TriggerSource: domain.ReviewTriggerManual, CreatedAt: time.Now().UTC(), PublishState: domain.ReviewPublishPending}}
 	}
 	job.Phase = "queued"

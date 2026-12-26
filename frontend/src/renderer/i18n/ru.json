@@ -2129,6 +2129,7 @@
 	"shell.expandSidebar": "Развернуть боковую панель",
 	"shell.goHome": "На главную",
 	"shell.openOverview": "Открыть обзор",
+	"overview.reviewProject": "Использовать настройки ревьюера из проекта этого репозитория по ID (необязательно)",
 	"overview.standalone": "Независимые ревью PR",
 	"overview.reviewUrl": "Ссылка на PR в GitHub",
 	"overview.requestReview": "Проверить и опубликовать",

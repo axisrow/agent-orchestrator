@@ -2914,6 +2914,7 @@
 	"chat.mcpNotice.unavailable_other": "{{names}} konnten nicht starten. Der Agent macht ohne sie weiter.",
 	"shell.goHome": "Zur Startseite",
 	"shell.openOverview": "Übersicht öffnen",
+	"overview.reviewProject": "Review-Einstellungen über passende Projekt-ID übernehmen (optional)",
 	"overview.standalone": "Unabhängige PR-Reviews",
 	"overview.reviewUrl": "GitHub-PR-URL",
 	"overview.requestReview": "Prüfen und veröffentlichen",

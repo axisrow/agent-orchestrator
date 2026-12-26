@@ -236,7 +236,7 @@ stated in the spawn output, the session prompt, and ` + "`ao session get`" + `.`
 			return ctx.reviewPR(cmd, args[0], opts)
 		},
 	}
-	cmd.Flags().StringVar(&opts.project, "project", "", "Project id to spawn the review session in (default: AO_PROJECT_ID or the current registered repo)")
+	cmd.Flags().StringVar(&opts.project, "project", "", "Project for session modes, or an explicit reviewer settings override in standalone mode")
 	cmd.Flags().StringVar(&opts.mode, "mode", "", "Force standalone (no worker), own (review+fix) or foreign (review-only session)")
 	cmd.Flags().StringVar(&opts.name, "name", "", "Display name for the spawned session (default: derived from the PR title)")
 	cmd.Flags().BoolVar(&opts.noTakeover, "no-takeover", false, "Own mode: refuse if another active session owns the PR")
@@ -246,10 +246,10 @@ stated in the spawn output, the session prompt, and ` + "`ao session get`" + `.`
 func (c *commandContext) reviewPR(cmd *cobra.Command, ref string, opts reviewPROptions) error {
 	switch opts.mode {
 	case "standalone":
-		if opts.project != "" || opts.name != "" || opts.noTakeover {
+		if opts.name != "" || opts.noTakeover {
 			return usageError{errors.New("standalone review does not accept session or ownership options")}
 		}
-		return c.standaloneReview(cmd, []string{ref}, false)
+		return c.standaloneReview(cmd, []string{ref}, false, opts.project)
 	case "", reviewModeOwn, reviewModeForeign:
 	default:
 		return usageError{fmt.Errorf(`--mode must be "own", "foreign" or "standalone"`)}
@@ -1104,32 +1104,42 @@ func readReviewItems(cmd *cobra.Command, path string) ([]submitReviewItem, error
 
 // A missing URL lists the queue, even inside a worker session.
 func newStandaloneReviewCommand(ctx *commandContext) *cobra.Command {
+	var project string
 	var asJSON bool
 	cmd := &cobra.Command{
 		Use:   "standalone [github-pr-url]",
 		Short: "Request an independent PR review or list saved jobs (no worker or claim)",
 		Args:  atMostOneArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return ctx.standaloneReview(cmd, args, asJSON)
+			return ctx.standaloneReview(cmd, args, asJSON, project)
 		},
 	}
+	cmd.Flags().StringVar(&project, "project", "", "Use reviewer settings from this matching project ID")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Output jobs as JSON")
 	return cmd
 }
 
-func (ctx *commandContext) standaloneReview(cmd *cobra.Command, args []string, asJSON bool) error {
+func (ctx *commandContext) standaloneReview(cmd *cobra.Command, args []string, asJSON bool, project string) error {
 	var res struct {
 		Jobs []domain.StandaloneReview `json:"jobs"`
 	}
 	const path = "reviews/standalone"
 	var err error
 	if len(args) == 0 {
+		if project != "" {
+			return usageError{errors.New("--project requires a PR URL")}
+		}
 		err = ctx.getJSON(cmd.Context(), path, &res)
 	} else {
-		if _, _, _, _, parseErr := cliParsePRURL(args[0]); parseErr != nil {
+		ref, parseErr := domain.ParseStandaloneReviewURL(args[0])
+		if parseErr != nil {
 			return usageError{parseErr}
 		}
-		err = ctx.postJSON(cmd.Context(), path, map[string]string{"prUrl": args[0]}, &res)
+		req := map[string]string{"prUrl": ref.URL}
+		if project != "" {
+			req["projectId"] = project
+		}
+		err = ctx.postJSON(cmd.Context(), path, req, &res)
 	}
 	if err != nil {
 		return err

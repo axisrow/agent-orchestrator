@@ -43,13 +43,35 @@ ao review standalone --json
 
 With a full GitHub URL, this requests one independent review and GitHub
 publication. The equivalent command is `ao review pr <url> --mode standalone`.
-Omit the URL to see saved jobs, or expand **Standalone PR reviews** in Overview.
+Omit the URL to see saved jobs, or expand **Standalone PR reviews** on Home or in Overview.
 The daemon sends the exact base-to-head diff to Claude Code using its
 `ANTHROPIC_API_KEY`. Use only for repositories authorized for this provider.
 The reviewer runs without tools in an empty temporary directory. Missing
 patches, comparisons with 300 or more files, and diffs exceeding 256 KiB
 block review. Set `AO_STANDALONE_REVIEW_CAPACITY` on the daemon to limit
 concurrent jobs (default 2, maximum 32).
+
+The URL alone works without a registered project or local repository. AO uses
+existing GitHub credentials to verify the PR number and owning repository,
+then fetches the PR ref and exact base commit into a private, temporary
+checkout. It checks both SHAs again and removes the checkout before the
+reviewer sees the provider diff. A changed revision or failed checkout
+blocks the job. No local origin, project setup or branch is used.
+
+To set reviewer defaults, put the following optional JSON in
+`$AO_DATA_DIR/review-defaults.json` (normally `~/.ao/data/review-defaults.json`):
+
+```json
+{"harness":"claude-code","agentConfig":{"model":"sonnet","effort":"high"}}
+```
+
+With no file, Claude Code chooses its defaults. Use `--project <id>` or the
+optional project ID in the form to take the first configured reviewer from an
+active project whose canonical repository matches the URL. The registered
+origin is checked only if no canonical repository is configured. Only Claude
+Code model and effort are applied. Provider overrides and other harnesses
+are unsupported. The saved job pins these settings. A conflicting request
+for the same revision is blocked to prevent a duplicate publication.
 
 Results describe the saved revisions. Resubmit the URL to check the current
 head and base, retry an interrupted run, or reconcile an uncertain publication.

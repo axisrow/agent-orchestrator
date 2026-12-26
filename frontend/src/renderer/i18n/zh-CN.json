@@ -2896,6 +2896,7 @@
 	"chat.mcpNotice.unavailable_other": "{{names}} 未能启动，将不使用它们继续。",
 	"shell.goHome": "返回主页",
 	"shell.openOverview": "打开总览",
+	"overview.reviewProject": "使用匹配项目 ID 的评审设置（可选）",
 	"overview.standalone": "独立 PR 审查",
 	"overview.reviewUrl": "GitHub PR 链接",
 	"overview.requestReview": "审查并发布",

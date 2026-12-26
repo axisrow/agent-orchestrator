@@ -2,6 +2,7 @@ package review
 
 import (
 	"context"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,7 +28,7 @@ func (f *standaloneFixture) ReviewTarget(_ context.Context, ref ports.SCMPRRef) 
 func (f *standaloneFixture) ReviewPatch(context.Context, ports.SCMPRRef, string, string) (string, error) {
 	return "+test", nil
 }
-func (f *standaloneFixture) ReviewSnapshot(ctx context.Context, _, _ string) ([]byte, error) {
+func (f *standaloneFixture) ReviewSnapshot(ctx context.Context, _, _ string, _ domain.AgentConfig) ([]byte, error) {
 	f.calls.Add(1)
 	f.started <- struct{}{}
 	select {
@@ -138,5 +139,42 @@ func TestStandaloneAdmissionAndRecovery(t *testing.T) {
 	reconciled := wait()[1]
 	if reconciled.Run.GithubReviewID != "43" || reconciled.Run.GithubReviewState != "COMMENTED" || f.posts.Load() != 2 || f.calls.Load() != 3 {
 		t.Fatalf("replayed instead of reconciling %+v", reconciled)
+	}
+}
+
+func TestStandaloneExplicitSettings(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	st, err := sqlite.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	p := domain.ProjectRecord{ID: "existing", Path: t.TempDir(), Kind: domain.ProjectKindSingleRepo, RepoOriginURL: "https://github.com/upstream/repo", RegisteredAt: time.Now().UTC(),
+		Config: domain.ProjectConfig{CanonicalRepoURL: "https://github.com/fork/repo", Reviewers: []domain.ReviewerConfig{{Harness: domain.ReviewerClaudeCode, AgentConfig: domain.AgentConfig{Model: "sonnet", Permissions: domain.PermissionModeAuto}}}}}
+	if err := st.UpsertProject(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	before, err := st.ListProjects(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := standaloneQueue{store: st, dir: dir}
+	fork, _ := standaloneRef("https://github.com/Fork/Repo/pull/42")
+	upstream, _ := standaloneRef("https://github.com/upstream/repo/pull/42")
+	if cfg, err := q.standaloneSettings(ctx, fork, ""); err != nil || !cfg.IsZero() {
+		t.Fatalf("implicitly inherited a project: %v", err)
+	}
+	if cfg, err := q.standaloneSettings(ctx, fork, p.ID); err != nil || cfg.Model != "sonnet" || cfg.Permissions != "" {
+		t.Fatalf("override: %+v %v", cfg, err)
+	}
+	if _, err := q.standaloneSettings(ctx, upstream, p.ID); err == nil {
+		t.Fatal("origin superseded canonical URL")
+	}
+	if _, err := q.standaloneSettings(ctx, fork, "missing"); err == nil {
+		t.Fatal("accepted missing project")
+	}
+	if after, err := st.ListProjects(ctx); err != nil || !reflect.DeepEqual(before, after) {
+		t.Fatal("changed registered project")
 	}
 }

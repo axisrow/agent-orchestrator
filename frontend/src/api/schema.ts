@@ -7165,6 +7165,8 @@ export interface components {
         };
         StandaloneReview: {
             baseSha: string;
+            effort?: string;
+            model?: string;
             phase: string;
             problem?: string;
             routing: string;
@@ -7172,6 +7174,7 @@ export interface components {
         };
         StandaloneReviewInput: {
             prUrl: string;
+            projectId?: string;
         };
         StandaloneReviewsResponse: {
             jobs: components["schemas"]["StandaloneReview"][];

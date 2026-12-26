@@ -239,6 +239,8 @@ type ReviewerHandle struct {
 // StandaloneReview keeps the provider revision separate from worker ownership.
 // Run.SessionID is always empty. A completed verdict describes this pair only.
 type StandaloneReview struct {
+	Model   string    `json:"model,omitempty"`
+	Effort  string    `json:"effort,omitempty"`
 	Run     ReviewRun `json:"run"`
 	BaseSHA string    `json:"baseSha"`
 	Phase   string    `json:"phase"`

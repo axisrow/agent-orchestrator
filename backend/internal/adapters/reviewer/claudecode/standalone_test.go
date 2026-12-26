@@ -6,6 +6,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
 
 func TestStandaloneToolIsolation(t *testing.T) {
@@ -27,11 +29,11 @@ cat
 	for _, key := range []string{"AO_SESSION_ID", "GH_TOKEN", "GITHUB_TOKEN", "AO_RUN_FILE", "ANTHROPIC_API_KEY"} {
 		t.Setenv(key, "synthetic")
 	}
-	out, err := New().ReviewSnapshot(t.Context(), root, "untrusted diff")
+	out, err := New().ReviewSnapshot(t.Context(), root, "untrusted diff", domain.AgentConfig{Model: "sonnet", Effort: "high"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, part := range []string{"<--bare>", "<--no-session-persistence>", "<--tools><>", "<--strict-mcp-config>", "<--disable-slash-commands>", "untrusted diff"} {
+	for _, part := range []string{"<--model><sonnet><--effort><high>", "<--bare>", "<--no-session-persistence>", "<--tools><>", "<--strict-mcp-config>", "<--disable-slash-commands>", "untrusted diff"} {
 		if !strings.Contains(string(out), part) {
 			t.Fatalf("missing %s in %s", part, out)
 		}

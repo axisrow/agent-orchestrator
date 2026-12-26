@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -23,8 +25,11 @@ import (
 
 type syntheticReviewer struct{ calls atomic.Int32 }
 
-func (r *syntheticReviewer) ReviewSnapshot(_ context.Context, _, prompt string) ([]byte, error) {
+func (r *syntheticReviewer) ReviewSnapshot(_ context.Context, _, prompt string, cfg domain.AgentConfig) ([]byte, error) {
 	r.calls.Add(1)
+	if cfg.Model != "sonnet" || cfg.Effort != "high" || cfg.Permissions != "" || cfg.Env != nil {
+		return nil, fmt.Errorf("unsafe reviewer defaults")
+	}
 	if !strings.Contains(prompt, "+fixed") || !strings.Contains(prompt, strings.Repeat("b", 40)) {
 		return nil, fmt.Errorf("missing exact diff")
 	}
@@ -91,7 +96,15 @@ func TestStandaloneReviewCLI(t *testing.T) {
 	}
 	defer store.Close()
 	reviewer := &syntheticReviewer{}
-	svc := reviewsvc.New(reviewcore.New(reviewcore.Deps{}), store, reviewsvc.WithReviewPublisher(provider), reviewsvc.WithStandalone(t.Context(), store, provider, reviewer, t.TempDir(), 1))
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "review-defaults.json"), []byte(`{"harness":"claude-code","agentConfig":{"model":"sonnet","effort":"high","permissions":"accept-edits","env":{"SECRET":"fixture"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := store.ListProjects(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := reviewsvc.New(reviewcore.New(reviewcore.Deps{}), store, reviewsvc.WithReviewPublisher(provider), reviewsvc.WithStandalone(t.Context(), store, provider, reviewer, dir, 1))
 	srv := httptest.NewServer(httpd.NewRouterWithControl(config.Config{}, slog.Default(), nil, httpd.APIDeps{Reviews: svc}, httpd.ControlDeps{}))
 	defer srv.Close()
 	writeRunFileFor(t, cfg, srv)
@@ -127,7 +140,7 @@ func TestStandaloneReviewCLI(t *testing.T) {
 		t.Fatal("duplicate job")
 	}
 	approved := wait()[0]
-	if approved.Run.Verdict != "approved" || approved.Run.GithubReviewState != "COMMENTED" || approved.Run.SessionID != "" || approved.Routing != "not required" || approved.BaseSHA != base {
+	if approved.Model != "sonnet" || approved.Effort != "high" || approved.Run.Verdict != "approved" || approved.Run.GithubReviewState != "COMMENTED" || approved.Run.SessionID != "" || approved.Routing != "not required" || approved.BaseSHA != base {
 		t.Fatalf("bad self review %+v", approved)
 	}
 	head.Store(strings.Repeat("c", 40))
@@ -142,6 +155,9 @@ func TestStandaloneReviewCLI(t *testing.T) {
 	stdout, _, err := executeCLI(t, aliveDeps(), "review", "standalone")
 	if err != nil || !strings.Contains(stdout, "file.go:1 handle error") || !strings.Contains(stdout, "GitHub COMMENTED") {
 		t.Fatalf("bad display %s %v", stdout, err)
+	}
+	if after, err := store.ListProjects(t.Context()); err != nil || len(before) != 0 || len(after) != 0 {
+		t.Fatal("project registry changed")
 	}
 	if sessions, err := store.ListAllSessions(t.Context()); err != nil || len(sessions) != 0 || reviewer.calls.Load() != 2 || posts.Load() != 3 {
 		t.Fatalf("sessions=%v calls=%d posts=%d err=%v", sessions, reviewer.calls.Load(), posts.Load(), err)
