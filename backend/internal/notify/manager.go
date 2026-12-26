@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -51,6 +52,9 @@ type Manager struct {
 	barrier   sync.Locker
 	clock     func() time.Time
 	newID     func() string
+	// Guarded by barrier so a resolution either cancels the timer or resolves
+	// the committed row, never slipping between the two.
+	pendingInput map[domain.SessionID]*time.Timer
 }
 
 // Deps configures a Manager.
@@ -94,6 +98,39 @@ func (m *Manager) Notify(ctx context.Context, intent Intent) error {
 	rec.ID = m.newID()
 	m.barrier.Lock()
 	defer m.barrier.Unlock()
+	if rec.Type == domain.NotificationNeedsInput && intent.DebounceNeedsInput {
+		m.deferInputLocked(rec)
+		return nil
+	}
+	return m.createLocked(ctx, rec)
+}
+
+// Codex may auto-approve a permission request while a turn is streaming.
+// Give the tool result one second to resolve it. A stable wait must ring
+// even without another hook and after the original request has returned.
+func (m *Manager) deferInputLocked(rec domain.NotificationRecord) {
+	if m.pendingInput == nil {
+		m.pendingInput = make(map[domain.SessionID]*time.Timer)
+	}
+	if m.pendingInput[rec.SessionID] != nil {
+		return
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(time.Second, func() {
+		m.barrier.Lock()
+		defer m.barrier.Unlock()
+		if m.pendingInput[rec.SessionID] != timer {
+			return // canceled or replaced while the callback waited for the lock
+		}
+		delete(m.pendingInput, rec.SessionID)
+		if err := m.createLocked(context.Background(), rec); err != nil {
+			slog.Warn("notify: deferred input notification failed", "session", rec.SessionID, "err", err)
+		}
+	})
+	m.pendingInput[rec.SessionID] = timer
+}
+
+func (m *Manager) createLocked(ctx context.Context, rec domain.NotificationRecord) error {
 	created, inserted, err := m.store.CreateNotification(ctx, rec)
 	if err != nil {
 		return fmt.Errorf("notify store: %w", err)
@@ -133,6 +170,12 @@ func (m *Manager) Resolve(ctx context.Context, res Resolution) error {
 	} else {
 		if res.SessionID == "" {
 			return errors.New("notify resolve: session id or pr url is required")
+		}
+		if res.Type == domain.NotificationNeedsInput {
+			if timer := m.pendingInput[res.SessionID]; timer != nil {
+				timer.Stop()
+				delete(m.pendingInput, res.SessionID)
+			}
 		}
 		resolved, err = m.store.ResolveSessionNotifications(ctx, res.SessionID, res.Type, at)
 	}
