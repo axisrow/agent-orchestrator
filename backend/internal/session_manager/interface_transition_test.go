@@ -3429,3 +3429,53 @@ func TestInterfaceTransitionAgyFailsWhenSourceDatabaseMissing(t *testing.T) {
 		t.Fatalf("status.ReasonCode = %q, want NATIVE_SESSION_MISSING", status.ReasonCode)
 	}
 }
+
+func TestTransitionMessageRetryAfterTUIRestart(t *testing.T) {
+	ctx := t.Context()
+	manager, store, _, _, _ := newTransitionManager(t, domain.SessionModeTUI)
+	now := time.Now()
+	transition := domain.SessionInterfaceTransition{
+		ID: "transition-completed", SessionID: "session-1",
+		SourceMode: domain.SessionModeChat, TargetMode: domain.SessionModeTUI,
+		Policy: domain.SessionInterfaceTransitionDrain, Phase: domain.SessionInterfaceTransitionCompleted,
+		CreatedAt: now, UpdatedAt: now, CompletedAt: now,
+	}
+	store.transitions[transition.ID] = transition
+	enqueue := func(key string) {
+		t.Helper()
+		if err := store.EnqueueSessionInterfaceTransitionMessage(ctx, transition.ID, key, "review is ready", now, ports.MessageDeliveryOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	enqueue("interface-transition:482")
+	store.markMessageErr = errors.New("temporary acknowledgement failure")
+	if err := manager.deliverAllTransitionMessages(ctx); !errors.Is(err, store.markMessageErr) {
+		t.Fatalf("first delivery: %v", err)
+	}
+	writes := nonEmptyWrites(store.messenger.msgs)
+	if len(writes) != 1 || sessionDeliveryIDOf(writes[0]) != "interface-transition:482" {
+		t.Fatalf("first delivery writes = %v", writes)
+	}
+
+	// Model a prompt-submit and its matching Stop. The TUI is idle again
+	// and the coordination checkpoint survives the daemon restart.
+	rec := store.sessions[transition.SessionID]
+	rec.Metadata.ConversationCheckpointState = domain.ConversationCheckpointCoordination
+	rec.Metadata.ConversationCheckpointGeneration = rec.Metadata.RuntimeLaunchID
+	rec.Metadata.ConversationCheckpointNativeID = rec.Metadata.AgentSessionID
+	rec.Metadata.ConversationCheckpointTurnID = sessionDeliveryIDOf(writes[0])
+	enqueue("interface-transition:483")
+	restarted, restored, _, _, _ := newTransitionManager(t, domain.SessionModeTUI)
+	restored.sessions[transition.SessionID] = rec
+	restored.transitions[transition.ID] = transition
+	restored.messages = store.messages
+	if err := restarted.deliverAllTransitionMessages(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := nonEmptyWrites(restored.messenger.msgs); len(got) != 1 || sessionDeliveryIDOf(got[0]) != "interface-transition:483" {
+		t.Fatalf("after restart only the new message should be written, got %v", got)
+	}
+	if pending, err := restored.ListPendingSessionInterfaceTransitionMessages(ctx, transition.ID); err != nil || len(pending) != 0 {
+		t.Fatalf("pending after retry = %+v err=%v", pending, err)
+	}
+}
