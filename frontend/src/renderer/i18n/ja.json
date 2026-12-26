@@ -1102,6 +1102,8 @@
 	"pr.facts.stale": "情報の経過 {{age}}",
 	"pr.facts.staleDetail": "この情報は古い可能性があります — プロバイダーから更新中です。",
 	"pr.openedVia": "AO 経由",
+	"pr.ready.action": "レビュー準備完了",
+	"pr.ready.failed": "この PR をレビュー準備完了にできませんでした。",
 	"pr.merge.action": "マージ",
 	"pr.merge.actionFor": "PR #{{number}} をマージ",
 	"pr.merge.blocked": "ブロック中",

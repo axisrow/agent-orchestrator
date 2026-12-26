@@ -185,3 +185,8 @@ type SCMBaseBranchPRLister interface {
 	// branch in the repository itself; pull requests from forks are not listed.
 	FindOpenPRsByBaseBranch(ctx context.Context, repo SCMRepo, base string) ([]SCMPRRef, error)
 }
+
+// SCMReadyMarker marks a draft ready for review after checking the displayed head.
+type SCMReadyMarker interface {
+	MarkPullRequestReadyForReview(ctx context.Context, pr SCMPRRef, expectedHead string) error
+}

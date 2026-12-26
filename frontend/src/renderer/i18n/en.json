@@ -1074,6 +1074,8 @@
 	"pr.facts.stale": "Facts {{age}} old",
 	"pr.facts.staleDetail": "This snapshot may be out of date — refreshing from the provider.",
 	"pr.openedVia": "via AO",
+	"pr.ready.action": "Ready for review",
+	"pr.ready.failed": "Could not mark this PR ready for review.",
 	"pr.merge.action": "Merge",
 	"pr.merge.actionFor": "Merge PR #{{number}}",
 	"pr.merge.blocked": "Blocked",

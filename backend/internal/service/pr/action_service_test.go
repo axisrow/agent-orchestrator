@@ -937,3 +937,42 @@ func TestActionServiceResolveComments_NothingToResolve(t *testing.T) {
 		t.Fatalf("writes=%d resolves=%d, want 0", writer.writeCalls, scm.resolveCalls)
 	}
 }
+
+type fakeReadyMarker struct {
+	ref  ports.SCMPRRef
+	head string
+}
+
+func (f *fakeReadyMarker) MarkPullRequestReadyForReview(_ context.Context, ref ports.SCMPRRef, head string) error {
+	f.ref, f.head = ref, head
+	return nil
+}
+
+func TestMarkReadyTrackedDraft(t *testing.T) {
+	pr, _ := mergeableActionFixture()
+	pr.SessionID = "s1"
+	store := &fakeActionStore{pr: pr, ok: true}
+	marker := &fakeReadyMarker{}
+	var refreshed domain.SessionID
+	svc := NewActionService(ActionDeps{Store: store, ReadyMarker: marker, RefreshSession: func(id domain.SessionID) { refreshed = id }})
+	req := ReadyRequest{PRID: "42", PRURL: pr.URL, ExpectedHeadSHA: pr.HeadSHA}
+	ctx := context.Background()
+	if err := svc.MarkReady(ctx, req); !errors.Is(err, ErrPRRejected) {
+		t.Fatalf("open: %v", err)
+	}
+	store.pr.Draft = true
+	store.pr.HeadSHA = strings.Repeat("b", 40)
+	if err := svc.MarkReady(ctx, req); !errors.Is(err, ErrPRHeadChanged) {
+		t.Fatalf("stale: %v", err)
+	}
+	if marker.ref.URL != "" || refreshed != "" {
+		t.Fatal("invalid action reached provider")
+	}
+	store.pr.HeadSHA = pr.HeadSHA
+	if err := svc.MarkReady(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if marker.ref.URL != pr.URL || marker.ref.Number != 42 || marker.head != pr.HeadSHA || refreshed != pr.SessionID {
+		t.Fatalf("marker=%+v refresh=%s", marker, refreshed)
+	}
+}

@@ -1084,6 +1084,8 @@
 	"pr.facts.stale": "数据已 {{age}} 未更新",
 	"pr.facts.staleDetail": "快照可能已过期——正在从服务商刷新。",
 	"pr.openedVia": "通过 AO",
+	"pr.ready.action": "准备好评审",
+	"pr.ready.failed": "无法将此 PR 标记为准备好评审。",
 	"pr.merge.action": "合并",
 	"pr.merge.actionFor": "合并 PR #{{number}}",
 	"pr.merge.blocked": "已阻止",

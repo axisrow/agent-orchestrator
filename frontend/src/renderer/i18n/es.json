@@ -1106,6 +1106,8 @@
 	"pr.facts.stale": "Datos con {{age}} de antigüedad",
 	"pr.facts.staleDetail": "Esta vista puede estar desactualizada: actualizando desde el proveedor.",
 	"pr.openedVia": "vía AO",
+	"pr.ready.action": "Lista para revisión",
+	"pr.ready.failed": "No se pudo marcar esta PR como lista para revisión.",
 	"pr.merge.action": "Fusionar",
 	"pr.merge.actionFor": "Fusionar PR #{{number}}",
 	"pr.merge.blocked": "Bloqueado",

@@ -897,6 +897,9 @@ func Run() error {
 	prMerger := newMultiSCMMerger(cfg.GitLab, log, scmHTTP)
 	if prReader != nil && prMerger != nil {
 		prActions = prsvc.NewActionService(prsvc.ActionDeps{
+			ReadyMarker:    prReader,
+			RefreshSession: scmKick.RequestSessionRefresh,
+
 			Store:        store,
 			Merger:       prMerger,
 			Reader:       prReader,
