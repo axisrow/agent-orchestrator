@@ -3,6 +3,7 @@ package domain
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -32,23 +33,23 @@ func ReportDeliveryID(message string) (string, bool) {
 	return deliveryID(message, reportDeliveryPrefix)
 }
 
-func deliveryID(message, prefix string) (string, bool) {
+// Only a harness paste header may precede the delivery marker. Other
+// leading text makes the marker part of the user's prompt.
+var pasteHeader = regexp.MustCompile(`^<pasted_content(?:\s+id="[^"<>]+")?\s*>`)
+
+func deliveryID(message string, prefixes ...string) (string, bool) {
 	message = strings.TrimSpace(message)
-	start := 0
-	if !strings.HasPrefix(message, prefix) {
-		// A harness paste envelope may precede the marker (fork issue #279):
-		// scan the head for a marker that still opens the submitted text.
-		head := message
-		if len(head) > reportDeliveryScanHead {
-			head = head[:reportDeliveryScanHead]
-		}
-		found := strings.Index(head, prefix)
-		if found < 0 {
-			return "", false
-		}
-		start = found
+	head := message[:min(len(message), reportDeliveryScanHead)]
+	if header := pasteHeader.FindString(head); header != "" {
+		head = strings.TrimSpace(head[len(header):])
 	}
-	rest := message[start+len(prefix):]
+	var rest string
+	for _, prefix := range prefixes {
+		if tail, ok := strings.CutPrefix(head, prefix); ok {
+			rest = tail
+			break
+		}
+	}
 	end := strings.Index(rest, `">`)
 	if end <= 0 || end > 128 {
 		return "", false
@@ -284,8 +285,5 @@ func WrapSessionDelivery(id, message string) string {
 
 // CoordinationDeliveryID recognizes both durable reports and session sends.
 func CoordinationDeliveryID(message string) (string, bool) {
-	if id, ok := ReportDeliveryID(message); ok {
-		return id, true
-	}
-	return deliveryID(message, `<ao-session-delivery id="`)
+	return deliveryID(message, reportDeliveryPrefix, `<ao-session-delivery id="`)
 }

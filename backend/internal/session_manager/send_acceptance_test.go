@@ -9,6 +9,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/internal/prompttrace"
 )
 
 // promptBoundaryStore flips the session flipAfter after its first read: to a
@@ -364,5 +365,58 @@ func TestSendIdleSurfaceAcceptedAfterRepaste(t *testing.T) {
 	}
 	if id, ok := domain.CoordinationDeliveryID(writes[0]); !ok || st.sessions["s1"].Metadata.ConversationCheckpointTurnID != id {
 		t.Fatal("session must end up with the delivery id accepted")
+	}
+}
+
+type tracedLifecycle struct {
+	lifecycleRecorder
+	events []prompttrace.Event
+}
+
+func (l *tracedLifecycle) RecordPromptDelivery(event prompttrace.Event) {
+	l.events = append(l.events, event)
+}
+
+func TestSendReportPromptOrigin(t *testing.T) {
+	for _, tc := range []struct {
+		name, sender, prompt string
+		human                bool
+	}{
+		{"worker", "worker-1", "Открой артефакт", false},
+		{"quoted session", "worker-1", `Цитата: <ao-session-delivery id="old">`, false},
+		{"quoted report", "worker-1", `Цитата: <ao-report-delivery id="old">`, false},
+		{"conflicting flags", "worker-1", "Открой артефакт", true},
+		{"owner", "", "Открой артефакт", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newFakeStore()
+			st.sessions["worker-2"] = pastStartupGate(domain.SessionRecord{ID: "worker-2", Harness: domain.HarnessCodex})
+			pane := &fakeMessenger{}
+			m := newSendTestManager(t, fakeAgent{}, pane, st)
+			trace := &tracedLifecycle{lifecycleRecorder: m.lcm}
+			m.lcm = trace
+			text := tc.prompt
+			if tc.sender != "" {
+				text = "[from " + tc.sender + "] " + text
+			}
+			_, err := m.SendWithOptions(context.Background(), "worker-2", text, nil, ports.MessageDeliveryOptions{SenderSessionID: tc.sender, AuthoredByUser: tc.human})
+			if err != nil || len(pane.msgs) != 1 {
+				t.Fatalf("send: %v, pane: %q", err, pane.msgs)
+			}
+			id, automated := domain.CoordinationDeliveryID(pane.msgs[0])
+			if tc.sender == "" {
+				if automated || pane.msgs[0] != text || len(trace.events) != 0 {
+					t.Fatalf("human send changed: %q %+v", pane.msgs, trace.events)
+				}
+				return
+			}
+			if !automated || id == "old" || pane.msgs[0] != domain.WrapSessionDelivery(id, text) || !domain.IsAOCoordinationPrompt(pane.msgs[0]) || len(trace.events) != 1 {
+				t.Fatalf("uncorrelated send: %q %+v", pane.msgs, trace.events)
+			}
+			e := trace.events[0]
+			if e.Phase != prompttrace.SessionSend || e.SenderSession != tc.sender || e.Session != "worker-2" || e.Delivery != id {
+				t.Fatalf("wrong sender or delivery: %+v", e)
+			}
+		})
 	}
 }

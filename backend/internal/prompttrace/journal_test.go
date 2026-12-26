@@ -17,8 +17,11 @@ func TestTraceCorrelatesOpaqueIDsAcrossWritersAndPrunesExpiredDays(t *testing.T)
 	if err := os.WriteFile(expired, []byte("old"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	for i, phase := range []Phase{Attempt, Retry, Accepted, StopObserved} {
+	for i, phase := range []Phase{SessionSend, Attempt, Retry, Accepted, StopObserved} {
 		e := Event{At: now.Add(time.Duration(i) * time.Second), Phase: phase, Session: "private-session", Delivery: "private-delivery"}
+		if phase == SessionSend {
+			e.SenderSession = "private-sender"
+		}
 		if phase == Accepted || phase == StopObserved {
 			e.Runtime = "runtime"
 			e.ProviderTurn = "provider-turn"
@@ -38,7 +41,7 @@ func TestTraceCorrelatesOpaqueIDsAcrossWritersAndPrunesExpiredDays(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, private := range []string{"private-session", "private-delivery", "provider-turn"} {
+	for _, private := range []string{"private-session", "private-delivery", "provider-turn", "private-sender"} {
 		if strings.Contains(string(body), private) {
 			t.Fatalf("stored raw identifier %q", private)
 		}
@@ -55,7 +58,15 @@ func TestTraceCorrelatesOpaqueIDsAcrossWritersAndPrunesExpiredDays(t *testing.T)
 	if err := scanner.Err(); err != nil {
 		t.Fatal(err)
 	}
-	if len(events) != 4 || events[0].Delivery == "" || events[0].Delivery != events[1].Delivery || events[0].Delivery != events[2].Delivery || events[2].ProviderTurn != events[3].ProviderTurn || events[3].Delivery != "" {
-		t.Fatalf("unjoinable or falsely attributed evidence: %+v", events)
+	if len(events) != 5 || events[0].SenderSession != fingerprint("private-sender") || events[0].Delivery == "" {
+		t.Fatalf("missing session send: %+v", events)
+	}
+	for _, event := range events[1:4] {
+		if event.Delivery != events[0].Delivery {
+			t.Fatalf("unjoinable delivery: %+v", events)
+		}
+	}
+	if events[3].ProviderTurn != events[4].ProviderTurn || events[4].Delivery != "" {
+		t.Fatalf("falsely attributed stop: %+v", events)
 	}
 }

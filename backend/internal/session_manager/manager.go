@@ -28,6 +28,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/orphanreap"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	aoprocess "github.com/aoagents/agent-orchestrator/backend/internal/process"
+	"github.com/aoagents/agent-orchestrator/backend/internal/prompttrace"
 	"github.com/aoagents/agent-orchestrator/backend/internal/sessionartifacts"
 	"github.com/aoagents/agent-orchestrator/backend/internal/sessionguard"
 	"github.com/aoagents/agent-orchestrator/backend/internal/skillassets"
@@ -5582,6 +5583,10 @@ func (m *Manager) send(ctx context.Context, id domain.SessionID, message, client
 // sendRelaunching is send, and reports whether the delivery brought an exited
 // agent back before landing.
 func (m *Manager) sendRelaunching(ctx context.Context, id domain.SessionID, message, clientMessageID string, options ports.MessageDeliveryOptions) (relaunched bool, err error) {
+	// A session sender takes precedence over a contradictory human flag.
+	if options.SenderSessionID != "" {
+		options.AuthoredByUser = false
+	}
 	// A controller transition deliberately has a short interval with no writer.
 	// Queue internal/lifecycle sends durably instead of racing either controller
 	// or dropping coordination work; the transition worker drains this outbox
@@ -5605,12 +5610,18 @@ func (m *Manager) sendRelaunching(ctx context.Context, id domain.SessionID, mess
 	}
 
 	deliveryID := ""
-	if _, coordination := domain.CoordinationDeliveryID(message); !coordination && !options.AuthoredByUser && strings.TrimSpace(message) != "" {
+	// A sender session supplies new content, even if it quotes an old
+	// delivery. Only internal sends can already carry the transport envelope.
+	_, coordination := domain.CoordinationDeliveryID(message)
+	if (options.SenderSessionID != "" || !coordination) && !options.AuthoredByUser && strings.TrimSpace(message) != "" {
 		deliveryID = clientMessageID
 		if deliveryID == "" {
 			deliveryID = "session-send:" + m.newLaunchID()
 		}
 		message = domain.WrapSessionDelivery(deliveryID, message)
+		if options.SenderSessionID != "" {
+			m.recordPromptDelivery(id, deliveryID, prompttrace.SessionSend, options.SenderSessionID)
+		}
 	}
 	if options.InteractionAt.IsZero() {
 		options.InteractionAt = m.clock()

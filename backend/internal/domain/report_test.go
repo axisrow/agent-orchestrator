@@ -99,3 +99,33 @@ func TestCoordinationDeliveryIDInsidePasteEnvelope(t *testing.T) {
 		t.Fatal("ordinary question classified as coordination")
 	}
 }
+
+func TestCoordinationDeliveryIDUsesOuterEnvelope(t *testing.T) {
+	for _, message := range []string{
+		WrapSessionDelivery("current", WrapReportDelivery("old", "quoted")),
+		WrapReportDelivery("current", WrapSessionDelivery("old", "quoted")),
+	} {
+		wrapped := `<pasted_content id="a656">` + message + "</pasted_content>"
+		if id, ok := CoordinationDeliveryID(wrapped); !ok || id != "current" {
+			t.Errorf("outer delivery = %q, %v for %q", id, ok, wrapped)
+		}
+	}
+}
+
+func TestCoordinationDeliveryIDRejectsQuotedMarkers(t *testing.T) {
+	for _, envelope := range []string{WrapSessionDelivery("old", "body"), WrapReportDelivery("old", "body")} {
+		if id, ok := CoordinationDeliveryID("<pasted_content>\n" + envelope + "</pasted_content>"); !ok || id != "old" {
+			t.Fatalf("bare paste header lost delivery: %q, %v", id, ok)
+		}
+		for _, prompt := range []string{
+			"Цитата: " + envelope,
+			`<pasted_content id="a656">Цитата: ` + envelope + "</pasted_content>",
+			"quote: <pasted_content>" + envelope + "</pasted_content>",
+			"<pasted_content_extra>" + envelope,
+		} {
+			if id, ok := CoordinationDeliveryID(prompt); ok || id != "" || IsAOCoordinationPrompt(prompt) {
+				t.Errorf("quoted prompt %q classified as delivery %q", prompt, id)
+			}
+		}
+	}
+}
