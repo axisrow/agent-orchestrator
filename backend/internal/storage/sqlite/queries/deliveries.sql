@@ -17,7 +17,8 @@ SELECT * FROM deliveries WHERE id = ?;
 SELECT * FROM report_outputs WHERE report_id = ? ORDER BY position;
 
 -- name: ListReportsBySession :many
-SELECT * FROM deliveries WHERE session_id = ? ORDER BY created_at, id;
+SELECT * FROM deliveries WHERE session_id = ?
+ORDER BY created_at, CASE WHEN state = 'checkpoint' AND note GLOB 'ao-progress/v1 *' THEN rowid END, id;
 
 -- name: ListReportedPRURLs :many
 SELECT o.reference FROM report_outputs o
@@ -26,7 +27,8 @@ WHERE r.session_id = ? AND o.kind = 'pr_created'
 ORDER BY r.created_at, r.id, o.position;
 
 -- name: ListReportsByProject :many
-SELECT * FROM deliveries WHERE project_id = ? ORDER BY created_at, id;
+SELECT * FROM deliveries WHERE project_id = ?
+ORDER BY created_at, CASE WHEN state = 'checkpoint' AND note GLOB 'ao-progress/v1 *' THEN rowid END, id;
 
 -- name: ListPendingDeliveryProjects :many
 -- Pull-semantics drain pass: every project currently holding unread report

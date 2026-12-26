@@ -68,7 +68,8 @@ func New(d Deps) *Service {
 	return &Service{store: d.Store, now: d.Now, newID: d.NewID, onCreated: d.OnCreated, artifacts: d.Artifacts}
 }
 
-// ListProject returns persisted report facts ordered by created_at then id,
+// ListProject orders by time then ID, preserving insertion order for tied
+// progress events after ordinary reports at the same instant,
 // with each report's outputs in persisted position order. It never claims,
 // acknowledges, schedules, or otherwise mutates report delivery state.
 func (s *Service) ListProject(ctx context.Context, projectID domain.ProjectID) ([]domain.ReportRecord, error) {
@@ -90,11 +91,19 @@ func (s *Service) ListProject(ctx context.Context, projectID domain.ProjectID) (
 	}
 	sort.SliceStable(reports, func(i, j int) bool {
 		if reports[i].CreatedAt.Equal(reports[j].CreatedAt) {
+			left, right := isProgress(reports[i].State, reports[i].Note), isProgress(reports[j].State, reports[j].Note)
+			if left || right {
+				return !left
+			}
 			return reports[i].ID < reports[j].ID
 		}
 		return reports[i].CreatedAt.Before(reports[j].CreatedAt)
 	})
 	return reports, nil
+}
+
+func isProgress(state domain.ReportState, note string) bool {
+	return state == domain.ReportCheckpoint && strings.HasPrefix(note, domain.ProgressPrefix)
 }
 
 // Create validates ownership and persists one pending report. Reports are
@@ -120,14 +129,14 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (domain.ReportR
 		return domain.ReportRecord{}, apierr.Invalid("REPORT_WORKER_REQUIRED", "Reports can only be created by worker sessions", nil)
 	}
 
-	progress := input.State == domain.ReportCheckpoint && strings.HasPrefix(input.Note, domain.ProgressPrefix)
+	progress := isProgress(input.State, input.Note)
 	if progress {
 		s.progressMu.Lock()
 		defer s.progressMu.Unlock()
 	}
 	now := s.now().UTC()
 	if progress {
-		if err := s.validateProgress(ctx, input, now); err != nil {
+		if err := s.prepareProgress(ctx, input, session.ProjectID, now); err != nil {
 			return domain.ReportRecord{}, err
 		}
 	}

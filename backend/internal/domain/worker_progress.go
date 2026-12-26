@@ -12,12 +12,14 @@ const ProgressPrefix = "ao-progress/v1 "
 
 const workerBudget = 45 * time.Minute
 
+// ProgressStage pairs a criterion with its deadline relative to plan registration.
 type ProgressStage struct {
 	Criterion string `json:"criterion"`
 	// Offset from the original plan, never from a reconnect or a heartbeat.
 	BySeconds int64 `json:"bySeconds"`
 }
 
+// ProgressEvent represents one plan, confirmation, wait, failure or overdue notice.
 type ProgressEvent struct {
 	Plan       []ProgressStage `json:"plan,omitempty"`
 	Stage      string          `json:"stage,omitempty"`
@@ -28,11 +30,18 @@ type ProgressEvent struct {
 	Overdue    string          `json:"overdue,omitempty"`
 }
 
+// Note encodes the event as a versioned checkpoint report.
 func (e ProgressEvent) Note() string {
 	data, _ := json.Marshal(e)
 	return ProgressPrefix + string(data)
 }
 
+// ProgressNotice uses the criterion once, keeping the notice smaller than its plan.
+func ProgressNotice(stage string) string {
+	return ProgressEvent{Overdue: stage}.Note()
+}
+
+// WorkerProgress reconstructs a single worker plan from durable checkpoints.
 type WorkerProgress struct {
 	State            string     `json:"state"`
 	Stage            string     `json:"stage,omitempty"`
@@ -69,8 +78,10 @@ func ReplayProgress(rows []ReportRecord) WorkerProgress {
 	return p
 }
 
+// ErrProgress indicates an invalid plan or an event inconsistent with the current stage.
 var ErrProgress = errors.New("expected a single plan with unique increasing checkpoints within 45m, or a fresh event for the current stage")
 
+// Apply validates an event against the current plan before updating progress.
 func (p *WorkerProgress) Apply(e ProgressEvent, at time.Time) error {
 	if at.IsZero() {
 		return ErrProgress
@@ -94,6 +105,9 @@ func (p *WorkerProgress) Apply(e ProgressEvent, at time.Time) error {
 			if strings.TrimSpace(stage.Criterion) == "" || names[stage.Criterion] || stage.BySeconds <= previous || stage.BySeconds > int64(workerBudget/time.Second) {
 				return ErrProgress
 			}
+			if err := ValidateReportContent(ReportCheckpoint, ProgressNotice(stage.Criterion), "", nil); err != nil {
+				return err
+			}
 			names[stage.Criterion] = true
 			previous = stage.BySeconds
 		}
@@ -102,6 +116,10 @@ func (p *WorkerProgress) Apply(e ProgressEvent, at time.Time) error {
 		p.seen = map[string]bool{}
 		p.advance()
 		return nil
+	}
+	// Older notices also stored the same criterion in Stage.
+	if e.Overdue != "" && e.Stage == "" {
+		e.Stage = e.Overdue
 	}
 	if p.Stage == "" || p.Failure != "" || e.Stage != p.Stage || at.Before(p.budget.StartedAt) {
 		return ErrProgress

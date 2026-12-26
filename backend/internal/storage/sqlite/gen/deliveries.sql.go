@@ -607,7 +607,8 @@ func (q *Queries) ListReportedPRURLs(ctx context.Context, sessionID string) ([]s
 }
 
 const listReportsByProject = `-- name: ListReportsByProject :many
-SELECT id, kind, session_id, project_id, recipient_session_id, state, note, message, created_at, delivery_state, available_at, settlement_deadline, repeat_count, claim_token, claimed_at, delivery_attempts, acknowledged_at, last_error, emitted_at, delivery_batch_id FROM deliveries WHERE project_id = ? ORDER BY created_at, id
+SELECT id, kind, session_id, project_id, recipient_session_id, state, note, message, created_at, delivery_state, available_at, settlement_deadline, repeat_count, claim_token, claimed_at, delivery_attempts, acknowledged_at, last_error, emitted_at, delivery_batch_id FROM deliveries WHERE project_id = ?
+ORDER BY created_at, CASE WHEN state = 'checkpoint' AND note GLOB 'ao-progress/v1 *' THEN rowid END, id
 `
 
 func (q *Queries) ListReportsByProject(ctx context.Context, projectID string) ([]Delivery, error) {
@@ -655,7 +656,8 @@ func (q *Queries) ListReportsByProject(ctx context.Context, projectID string) ([
 }
 
 const listReportsBySession = `-- name: ListReportsBySession :many
-SELECT id, kind, session_id, project_id, recipient_session_id, state, note, message, created_at, delivery_state, available_at, settlement_deadline, repeat_count, claim_token, claimed_at, delivery_attempts, acknowledged_at, last_error, emitted_at, delivery_batch_id FROM deliveries WHERE session_id = ? ORDER BY created_at, id
+SELECT id, kind, session_id, project_id, recipient_session_id, state, note, message, created_at, delivery_state, available_at, settlement_deadline, repeat_count, claim_token, claimed_at, delivery_attempts, acknowledged_at, last_error, emitted_at, delivery_batch_id FROM deliveries WHERE session_id = ?
+ORDER BY created_at, CASE WHEN state = 'checkpoint' AND note GLOB 'ao-progress/v1 *' THEN rowid END, id
 `
 
 func (q *Queries) ListReportsBySession(ctx context.Context, sessionID string) ([]Delivery, error) {

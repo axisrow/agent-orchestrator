@@ -16,7 +16,7 @@ type progressStore interface {
 	ListReportsBySession(context.Context, domain.SessionID) ([]domain.ReportRecord, error)
 }
 
-func (s *Service) validateProgress(ctx context.Context, input CreateInput, now time.Time) error {
+func (s *Service) prepareProgress(ctx context.Context, input CreateInput, project domain.ProjectID, now time.Time) error {
 	store, ok := s.store.(progressStore)
 	if !ok {
 		return errors.New("progress reader unavailable")
@@ -31,10 +31,27 @@ func (s *Service) validateProgress(ctx context.Context, input CreateInput, now t
 		return err
 	}
 	p := domain.ReplayProgress(rows)
+	before, due := p.At(now)
 	if p.Apply(e, now) != nil {
 		return invalid
 	}
+	// Persist a missed deadline before accepting evidence that advances the
+	// stage. A failed confirmation write can then be retried without a second notice.
+	if due && e.Result != "" {
+		return s.notifyOverdue(ctx, input.SessionID, project, before.Stage, now)
+	}
 	return nil
+}
+
+func (s *Service) notifyOverdue(ctx context.Context, session domain.SessionID, project domain.ProjectID, stage string, now time.Time) error {
+	rec, err := s.store.CreateReport(ctx, domain.ReportRecord{
+		ID: s.newID(), SessionID: session, ProjectID: project, State: domain.ReportCheckpoint,
+		Note: domain.ProgressNotice(stage), CreatedAt: now, AvailableAt: now, DeliveryState: domain.ReportPending, RepeatCount: 1,
+	})
+	if err == nil && s.onCreated != nil {
+		s.onCreated(rec)
+	}
+	return err
 }
 
 // CheckProgress shares the daemon delivery timer. The overdue report itself
@@ -54,6 +71,7 @@ func (s *Service) CheckProgress(ctx context.Context) (time.Duration, error) {
 	if err != nil {
 		return -1, err
 	}
+	var failures []error
 	next := time.Hour
 	for len(rows) > 0 {
 		first := rows[0]
@@ -64,16 +82,8 @@ func (s *Service) CheckProgress(ctx context.Context) (time.Duration, error) {
 		p, due := domain.ReplayProgress(rows[:n]).At(now)
 		rows = rows[n:]
 		if due {
-			notice := domain.ProgressEvent{Stage: p.Stage, Overdue: p.Stage}
-			rec, err := s.store.CreateReport(ctx, domain.ReportRecord{
-				ID: s.newID(), SessionID: first.SessionID, ProjectID: first.ProjectID, State: domain.ReportCheckpoint,
-				Note: notice.Note(), CreatedAt: now, AvailableAt: now, DeliveryState: domain.ReportPending, RepeatCount: 1,
-			})
-			if err != nil {
-				return -1, err
-			}
-			if s.onCreated != nil {
-				s.onCreated(rec)
+			if err := s.notifyOverdue(ctx, first.SessionID, first.ProjectID, p.Stage, now); err != nil {
+				failures = append(failures, err)
 			}
 		} else if p.Deadline != nil && p.Failure == "" && p.Deadline.After(now) {
 			d := p.Deadline.Sub(now)
@@ -81,6 +91,9 @@ func (s *Service) CheckProgress(ctx context.Context) (time.Duration, error) {
 				next = d
 			}
 		}
+	}
+	if len(failures) > 0 {
+		return -1, errors.Join(failures...)
 	}
 	s.progressScanAt = now.Add(next)
 	return next, nil

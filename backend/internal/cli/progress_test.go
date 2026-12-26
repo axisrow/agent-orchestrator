@@ -21,7 +21,7 @@ import (
 )
 
 func TestProgressRoundTrip(t *testing.T) {
-	for _, scenario := range []string{"complete", "failed", "overdue"} {
+	for _, scenario := range []string{"complete", "failed", "overdue", "tied", "late", "long"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := context.Background()
 			cfg := setConfigEnv(t)
@@ -45,8 +45,10 @@ func TestProgressRoundTrip(t *testing.T) {
 			deps := Deps{Now: clock, ProcessAlive: func(int) bool { return true }}
 			var svc *reportsvc.Service
 			var server *httptest.Server
+			seq := 100
+			newID := func() string { seq--; return fmt.Sprintf("rpt_%03d", seq) }
 			connect := func() {
-				svc = reportsvc.New(reportsvc.Deps{Store: store, Now: clock})
+				svc = reportsvc.New(reportsvc.Deps{Store: store, Now: clock, NewID: newID})
 				router := httpd.NewRouterWithControl(config.Config{}, slog.New(slog.NewTextHandler(io.Discard, nil)), nil, httpd.APIDeps{Reports: svc}, httpd.ControlDeps{})
 				server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					if r.URL.Path == "/api/v1/usage/sessions/memory" && scenario != "complete" {
@@ -77,9 +79,52 @@ func TestProgressRoundTrip(t *testing.T) {
 				return got
 			}
 			read("unknown")
+			if scenario == "long" {
+				name := strings.Repeat("a", 500)
+				run("plan", "5m="+name)
+				now = start.Add(6 * time.Minute)
+				if _, err := svc.CheckProgress(ctx); err != nil {
+					t.Fatal(err)
+				}
+				read("overdue")
+				records, err := store.ListProgressReports(ctx)
+				if err != nil || len(records) != 2 || records[1].Note != domain.ProgressNotice(name) {
+					t.Fatalf("long criterion: %v, rows=%d", err, len(records))
+				}
+				return
+			}
 			run("plan", "5m=tick", "15m=metrics", "45m=finish")
 			if d, err := svc.CheckProgress(ctx); err != nil || d != 5*time.Minute {
 				t.Fatalf("next=%v err=%v", d, err)
+			}
+			if scenario == "tied" {
+				run("fail", "tick", "crash")
+				read("failed")
+				now = start.Add(6 * time.Minute)
+				if _, err := svc.CheckProgress(ctx); err != nil {
+					t.Fatal(err)
+				}
+				records, err := store.ListProgressReports(ctx)
+				if err != nil || len(records) != 2 {
+					t.Fatalf("unexpected overdue notice: %v, rows=%d", err, len(records))
+				}
+				if _, _, err := executeCLI(t, deps, "progress", id, "confirm", "tick", "after-failure"); err == nil {
+					t.Fatal("validation ignored failure")
+				}
+				return
+			}
+			if scenario == "late" {
+				now = start.Add(6 * time.Minute)
+				run("confirm", "tick", "run1/tick")
+				read("working")
+				if _, err := svc.CheckProgress(ctx); err != nil {
+					t.Fatal(err)
+				}
+				records, err := store.ListProgressReports(ctx)
+				if err != nil || len(records) != 3 || !strings.Contains(records[1].Note, `"overdue"`) {
+					t.Fatalf("missing notice before late confirmation: %v, rows=%d", err, len(records))
+				}
+				return
 			}
 			now = start.Add(time.Minute)
 			if scenario == "complete" {
