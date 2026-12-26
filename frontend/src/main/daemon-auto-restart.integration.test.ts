@@ -9,7 +9,7 @@ import { daemonExitWasUngraceful, planDaemonAutoRestart } from "./daemon-auto-re
 import { resolveDaemonFromRunFile } from "../shared/daemon-attach";
 import { keepDaemonAlive, shouldLinkOnAttach } from "./daemon-owner";
 import { createListenPortScanner, parseRunFile } from "../shared/daemon-discovery";
-import { browserDaemonOwnershipDecision, browserRuntimeRecoveryDecision, keepAliveForReplacement, portHolderPidToReplace, shouldReplaceDaemonForStartup } from "../shared/daemon-takeover";
+import { browserDaemonOwnershipDecision, browserRuntimeRecoveryDecision, keepAliveForReplacement, portHolderPidToReplace, RUN_FILE_START_SKEW_MS, shouldReplaceDaemonForStartup } from "../shared/daemon-takeover";
 
 const source = ts.createSourceFile("main.ts", readFileSync(new URL("../main.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
 const functions = new Set([
@@ -63,6 +63,7 @@ function setup(service = false) {
 	const fetchMock = vi.fn(async (): Promise<unknown> => ({ ok: true, status: 202 }));
 	const probe = vi.fn(async (): Promise<unknown> => null);
 	const kill = vi.fn();
+	const processStart = vi.fn(async (): Promise<number | null> => null);
 	const inspect = vi.fn(async (): Promise<unknown> => null);
 	const direct = vi.fn(async (): Promise<unknown> => null);
 	const stage = vi.fn(async (): Promise<void> => undefined);
@@ -85,8 +86,8 @@ function setup(service = false) {
 		shouldLinkOnAttach, establishSupervisorLink, resolveDaemonFromPort: direct,
 		resolvedDaemonPort: () => 3001, readDaemonProbe: probe, daemonIdentityError: () => service ? "Different bundled binary" : null,
 		runFilePath: () => "/owned/running.json", parseRunFile, readFile: read, rm: unlink,
-		portHolderPidToReplace, readProcessStartMs: async () => null, processAlive: () => service,
-		existsSync: () => true, ensureBundledTmuxStaged: stage, keepDaemonAlive,
+		portHolderPidToReplace, RUN_FILE_START_SKEW_MS, readProcessStartMs: processStart, processAlive: () => service,
+		mkdir: vi.fn(), existsSync: () => true, ensureBundledTmuxStaged: stage, keepDaemonAlive,
 		spawn, daemonEnv, browserRuntimeToken: "test-only", createListenPortScanner,
 		RUN_FILE_FRESHNESS_SKEW_MS: 1000, RUN_FILE_POLL_MS: 100, PORT_DISCOVERY_TIMEOUT_MS: 5000,
 		DAEMON_REPLACE_SHUTDOWN_WINDOW_MS: 8000, DAEMON_REPLACE_TOTAL_BUDGET_MS: 60000, DAEMON_REPLACE_KILL_WINDOW_MS: 2000, DAEMON_REPLACE_POLL_MS: 100,
@@ -99,7 +100,7 @@ function setup(service = false) {
 	vm.runInContext(`${controller}\nfunction setDaemonStatus(status) { daemonStatus = status; }`, context);
 	if (!service) context.inspectExistingDaemon = inspect;
 	return {
-		read, unlink, spawn, children, fetch: fetchMock, probe, kill, inspect, direct, stage, supervisorDisposed, establishSupervisorLink, daemonEnv, env,
+		read, unlink, spawn, children, processStart, fetch: fetchMock, probe, kill, inspect, direct, stage, supervisorDisposed, establishSupervisorLink, daemonEnv, env,
 		setMarker(value: string | Error) { marker = value; },
 		start: () => ipc.get("daemon:start")!(), stop: () => ipc.get("daemon:stop")!(), restart: () => ipc.get("daemon:restart")!(),
 		status: () => vm.runInContext("daemonStatus", context),
@@ -388,8 +389,44 @@ describe("main.ts daemon lifecycle wiring with controlled I/O", () => {
 		expect(h.establishSupervisorLink).not.toHaveBeenCalled();
 	});
 
-	it("leaves a live but unresponsive service and its run file alone", async () => {
+	it("never posts shutdown when readiness reports a successor PID", async () => {
 		const h = setup(true);
+		h.setMarker(JSON.stringify({ pid: 42, port: 3001, owner: "app" }));
+		h.probe.mockResolvedValueOnce({ pid: 42 }).mockResolvedValueOnce({ pid: 99 });
+		await h.start();
+		expect(h.fetch).not.toHaveBeenCalled();
+		expect(h.status()).toMatchObject({ state: "error", code: "not_ready" });
+		expect(h.spawn).not.toHaveBeenCalled();
+		expect(h.kill).not.toHaveBeenCalled();
+	});
+
+	it("rechecks ownership before shutdown even when the PID and port still match", async () => {
+		const h = setup();
+		const status = { state: "ready", port: 3001, pid: 42 };
+		h.inspect.mockResolvedValueOnce({ status, owner: "app" })
+			.mockResolvedValue({ status, owner: "persistent" });
+		await h.start();
+		expect(h.fetch).not.toHaveBeenCalled();
+		expect(h.spawn).not.toHaveBeenCalled();
+		expect(h.kill).not.toHaveBeenCalled();
+	});
+
+	it("starts without signaling a process that reused a dead service PID", async () => {
+		const h = setup(true);
+		h.setMarker(JSON.stringify({ pid: 99, port: 3001, owner: "persistent", startedAt: "2026-01-01T00:00:00Z" }));
+		h.processStart.mockResolvedValue(Date.parse("2026-12-01T00:00:00Z"));
+		await h.start();
+		expect(h.spawn).toHaveBeenCalledTimes(1);
+		expect(h.processStart).toHaveBeenCalledWith(99);
+		expect(h.kill).not.toHaveBeenCalled();
+		expect(h.unlink).not.toHaveBeenCalled();
+	});
+
+	it.each([null, 0, RUN_FILE_START_SKEW_MS])("protects a possible service with start offset %s", async (offset) => {
+		const h = setup(true);
+		const startedAt = "2026-01-01T00:00:00Z";
+		h.setMarker(JSON.stringify({ pid: 99, port: 3001, startedAt }));
+		h.processStart.mockResolvedValue(offset === null ? null : Date.parse(startedAt) + offset);
 		expect(await h.start()).toMatchObject({ state: "error", code: "not_ready" });
 		expect(h.kill).not.toHaveBeenCalled();
 		expect(h.unlink).not.toHaveBeenCalled();
@@ -460,6 +497,19 @@ describe("ownership replace survives a slow-shutdown daemon", () => {
 		h.setMarker(JSON.stringify({ pid: 42, port: 3001, startedAt: new Date().toISOString() }));
 		await vi.advanceTimersByTimeAsync(400);
 		expect(h.status()).toEqual({ state: "ready", port: 3001, pid: 42, owner: "app" });
+	});
+
+	it("does not escalate when a service takes over during shutdown", async () => {
+		const h = replaceHarness();
+		h.probe.mockResolvedValue(oldDaemonProbe);
+		const started = h.start();
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(h.fetch).toHaveBeenCalledTimes(1);
+		h.inspect.mockResolvedValue({ status: { state: "ready", port: 3001, pid: 100 }, owner: "persistent" });
+		await vi.advanceTimersByTimeAsync(70_000);
+		await started;
+		expect(h.kill).not.toHaveBeenCalled();
+		expect(h.spawn).not.toHaveBeenCalled();
 	});
 
 	it("escalates to SIGKILL when the daemon still serves after the total budget", async () => {

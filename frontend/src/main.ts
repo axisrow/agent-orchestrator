@@ -117,6 +117,7 @@ import {
 	browserRuntimeRecoveryDecision,
 	keepAliveForReplacement,
 	portHolderPidToReplace,
+	RUN_FILE_START_SKEW_MS,
 	shouldReplaceDaemonForStartup,
 } from "./shared/daemon-takeover";
 import {
@@ -1715,8 +1716,24 @@ async function inspectExistingDaemon(
 // escalates to SIGKILL of the PID the dying daemon itself reported. Throwing
 // here is the last resort: the callers surface it as an error and spawn no
 // replacement.
-async function gracefullyReplaceDaemonForBrowser(status: DaemonStatus): Promise<void> {
-	if (!status.port) throw new Error("the running daemon did not report a port");
+async function gracefullyReplaceDaemonForBrowser(
+	status: DaemonStatus,
+	launch: DaemonLaunchSpec,
+	startCancelled: () => boolean,
+): Promise<void> {
+	if (status.state !== "ready" || !status.port || !status.pid) {
+		throw new Error("the running daemon did not confirm its identity and readiness");
+	}
+	// The port may have changed hands since discovery. Require a fresh app
+	// marker and matching health/readiness probes before each destructive step.
+	const confirmOwner = async () => {
+		const current = await inspectExistingDaemon(launch);
+		if (startCancelled() || current?.owner !== "app" || current.status.state !== "ready" ||
+			current.status.pid !== status.pid || current.status.port !== status.port) {
+			throw new Error("could not confirm the same app-owned daemon is still running");
+		}
+	};
+	await confirmOwner();
 	const response = await fetch(`http://127.0.0.1:${status.port}/shutdown`, { method: "POST" });
 	if (!response.ok) throw new Error(`daemon shutdown returned HTTP ${response.status}`);
 
@@ -1732,6 +1749,7 @@ async function gracefullyReplaceDaemonForBrowser(status: DaemonStatus): Promise<
 	// killDaemon's practice.
 	const pid = status.pid;
 	if (pid && pid > 1) {
+		await confirmOwner();
 		try {
 			process.kill(-pid, "SIGKILL");
 		} catch {
@@ -1928,12 +1946,13 @@ async function startDaemonInner(startEpoch: number, autoRestartIntent?: DaemonAu
 		const ownership = browserDaemonOwnershipDecision(appRunId, existing);
 		if (shouldReplaceDaemonForStartup({ ownership, forceRequested: forceReplaceAdoptedRequested })) {
 			try {
-				await gracefullyReplaceDaemonForBrowser(existing.status);
+				await gracefullyReplaceDaemonForBrowser(existing.status, launch, startCancelled);
 				replacementKeepAlive = keepAliveForReplacement({
 					ownership,
 					forceRequested: forceReplaceAdoptedRequested,
 				});
 			} catch (err) {
+				if (startCancelled()) return daemonStatus;
 				setDaemonStatus({
 					state: "error",
 					message: `Could not take ownership of the browser runtime: ${(err as Error).message}`,
@@ -1992,12 +2011,13 @@ async function startDaemonInner(startEpoch: number, autoRestartIntent?: DaemonAu
 		});
 		if (shouldReplaceDaemonForStartup({ ownership, forceRequested: forceReplaceAdoptedRequested })) {
 			try {
-				await gracefullyReplaceDaemonForBrowser(directDaemon);
+				await gracefullyReplaceDaemonForBrowser(directDaemon, launch, startCancelled);
 				replacementKeepAlive = keepAliveForReplacement({
 					ownership,
 					forceRequested: forceReplaceAdoptedRequested,
 				});
 			} catch (err) {
+				if (startCancelled()) return daemonStatus;
 				setDaemonStatus({
 					state: "error",
 					message: `Could not take ownership of the browser runtime: ${(err as Error).message}`,
@@ -2053,7 +2073,15 @@ async function startDaemonInner(startEpoch: number, autoRestartIntent?: DaemonAu
 	}
 	if (startCancelled() || (autoRestartIntent && orphanProbe)) return daemonStatus;
 	// A late responder or a hung service is not an app-owned orphan.
-	if (!autoRestartIntent && (orphanProbe || (runFile && runFile.owner !== "app" && processAlive(runFile.pid)))) {
+	let possibleService = false;
+	if (!autoRestartIntent && !orphanProbe && runFile && runFile.owner !== "app" && processAlive(runFile.pid)) {
+		// Only a process demonstrably younger than the marker rules out a hung
+		// service. Unknown timestamps must never grant permission to replace it.
+		const started = await readProcessStartMs(runFile.pid);
+		if (startCancelled()) return daemonStatus;
+		possibleService = !(runFile.startedAtMs > 0) || started === null || started <= runFile.startedAtMs + RUN_FILE_START_SKEW_MS;
+	}
+	if (orphanProbe || possibleService) {
 		setDaemonStatus({
 			state: "error",
 			code: "not_ready",
@@ -2070,7 +2098,7 @@ async function startDaemonInner(startEpoch: number, autoRestartIntent?: DaemonAu
 	});
 	// Declining to signal is otherwise silent, so say why a live process named by
 	// running.json is left alone (a hung daemon that is not replaced shows up here).
-	if (holder.pid === null && runFile && processAlive(runFile.pid)) {
+	if (holder.pid === null && runFile?.owner === "app" && processAlive(runFile.pid)) {
 		console.warn(`AO: not stopping process ${runFile.pid} named by running.json: ${holder.reason}`);
 	}
 	const holderPid = holder.pid;
