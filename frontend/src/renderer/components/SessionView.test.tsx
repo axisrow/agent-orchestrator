@@ -945,6 +945,7 @@ describe("SessionView", () => {
 		nativeFullScreenMock.mockReturnValue(false);
 		window.localStorage.clear();
 		for (const session of workspaces.flatMap((workspace) => workspace.sessions)) {
+			delete session.turnFailure;
 			delete session.activity;
 			delete session.cloud;
 			delete session.previewUrl;
@@ -1052,6 +1053,36 @@ describe("SessionView", () => {
 			}
 			return { data: { reviewerHandleId: "", reviews: [], runs: [] }, error: undefined };
 		});
+	});
+
+	it.each([
+		[1302, "rate_limit", "Request rate limit reached", "2026-12-25T07:00:00Z", false],
+		[1308, "usage_limit", "Usage limit reached", "2026-12-25T07:00:00Z", true],
+		[1308, "usage_limit", "Usage limit reached", "invalid", false],
+		[1308, "usage_limit", "Usage limit reached", undefined, false],
+		[1311, "model_unavailable", "Model unavailable on this plan", "2026-12-25T07:00:00Z", false],
+		[undefined, undefined, "Cause not recognized", undefined, false],
+		[1999, "unrecognized", "Cause not recognized", undefined, false],
+	] as const)("shows 429 cause %s (%s), checks reset %s / %s and clears on success", (providerCode, reason, label, resetAt, showReset) => {
+		const session = workerSession("sess-1");
+		session.status = "needs_input";
+		session.turnFailure = {
+			at: "2026-12-25T05:00:00Z", source: "hook", status: reason ? "identified" : "unknown",
+			code: 429, providerCode, reason, resetAt,
+		};
+		const view = render(<SessionView sessionId="sess-1" />);
+		const status = screen.getByText(/429 ·/);
+		expect(status).toHaveTextContent(providerCode ? `429 · ${providerCode} · ${label}` : `429 · ${label}`);
+		if (showReset) {
+			const time = new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "short" }).format(Date.parse(resetAt!));
+			expect(status).toHaveTextContent(`Reset at ${time}`);
+		} else {
+			expect(status).not.toHaveTextContent("Reset at");
+		}
+		delete session.turnFailure;
+		session.status = "idle";
+		view.rerender(<SessionView sessionId="sess-1" />);
+		expect(screen.queryByText(/429 ·/)).toBeNull();
 	});
 
 	it("opens the Artifacts view for an artifact and consumes its feedback request once", async () => {
