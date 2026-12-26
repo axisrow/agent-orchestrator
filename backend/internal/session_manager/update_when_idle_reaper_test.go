@@ -2,9 +2,12 @@ package sessionmanager
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/codex"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/lifecycle"
 	"github.com/aoagents/agent-orchestrator/backend/internal/observe/reaper"
@@ -25,6 +28,20 @@ func (idleRestartRuntime) RunningWorkloadCommands(context.Context, ports.Runtime
 // the recent-activity window: it must leave the session the update resumes.
 func TestTerminalStoppedForUpdateSurvivesTheReaperAndResumes(t *testing.T) {
 	ctx := context.Background()
+	const thread = "019fc430-1234-7abc-8def-0123456789ab"
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	if err := os.Mkdir(filepath.Join(home, "sessions"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	rollout := filepath.Join(home, "sessions", "rollout-2026-08-08T10-00-00-"+thread+".jsonl")
+	agent := struct {
+		supervisedLaunchAgent
+		ports.AgentInterfaceHandoffHistoryProbe
+	}{
+		supervisedLaunchAgent{launchArgvAgent{argv: []string{"codex", "resume", thread}}},
+		&codex.Plugin{},
+	}
 	st, err := sqlite.Open(t.TempDir())
 	if err != nil {
 		t.Fatalf("open store: %v", err)
@@ -47,7 +64,7 @@ func TestTerminalStoppedForUpdateSurvivesTheReaperAndResumes(t *testing.T) {
 		Metadata: domain.SessionMetadata{
 			WorkspacePath: "/ws/mer-1", Branch: "ao/mer-1",
 			RuntimeHandleID: "tmux-mer-1", RuntimeLaunchID: "launch-old",
-			AgentSessionID: "agent-x", Prompt: "continue the task",
+			AgentSessionID: thread, AgentSessionIDLaunchID: "launch-old", Prompt: "continue the task",
 		},
 	}); err != nil {
 		t.Fatalf("seed session: %v", err)
@@ -57,7 +74,7 @@ func TestTerminalStoppedForUpdateSurvivesTheReaperAndResumes(t *testing.T) {
 	lcm := lifecycle.New(st, nil)
 	m := New(Deps{
 		Runtime:     runtime,
-		Agents:      singleAgent{agent: supervisedLaunchAgent{launchArgvAgent{argv: []string{"codex", "resume", "agent-x"}}}},
+		Agents:      singleAgent{agent: agent},
 		Workspace:   &fakeWorkspace{},
 		Store:       st,
 		Messenger:   &fakeMessenger{},
@@ -68,6 +85,13 @@ func TestTerminalStoppedForUpdateSurvivesTheReaperAndResumes(t *testing.T) {
 		NewLaunchID: func() string { return "launch-new" },
 	})
 
+	// A reserved ID alone cannot justify stopping a live worker.
+	if stopped, err := m.StopHarnessSessions(ctx, domain.HarnessCodex); err == nil || len(stopped) != 0 {
+		t.Fatalf("stopped before rollout: %v, %v", stopped, err)
+	}
+	if err := os.WriteFile(rollout, []byte(`{"type":"session_meta","payload":{"id":"`+thread+`"}}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	stopped, err := m.StopHarnessSessions(ctx, domain.HarnessCodex)
 	if err != nil || len(stopped) != 1 || stopped[0] != "mer-1" {
 		t.Fatalf("stop = %v, %v; want mer-1 stopped", stopped, err)
@@ -89,6 +113,9 @@ func TestTerminalStoppedForUpdateSurvivesTheReaperAndResumes(t *testing.T) {
 			rec.IsTerminated, rec.Activity.State, rec.Metadata.RuntimeReleasedLaunchID)
 	}
 
+	if rec.Metadata.AgentSessionID != thread || rec.Metadata.WorkspacePath != "/ws/mer-1" {
+		t.Fatalf("lost resume target: %s %s", rec.Metadata.AgentSessionID, rec.Metadata.WorkspacePath)
+	}
 	if err := m.ResumeHarnessSessions(ctx, stopped); err != nil {
 		t.Fatalf("resume after update: %v", err)
 	}
