@@ -88,7 +88,7 @@ var codexManagedHooks = []codexHookSpec{
 // session-flag config, one flag per managed event. Codex executes command
 // hooks through a login shell, which may replace PATH, so every hook invokes
 // this exact AO executable instead of relying on a bare `ao` lookup.
-func appendSessionHookFlags(cmd *[]string) error {
+func appendSessionHookFlags(cmd *[]string, mode ports.PermissionMode) error {
 	executable, err := agentlaunch.Executable()
 	if err != nil {
 		return fmt.Errorf("resolve AO hook executable: %w", err)
@@ -99,13 +99,19 @@ func appendSessionHookFlags(cmd *[]string) error {
 			return fmt.Errorf("make AO hook executable absolute: %w", err)
 		}
 	}
-	appendSessionHookFlagsForExecutable(cmd, executable)
+	appendSessionHookFlagsForExecutable(cmd, executable, mode)
 	return nil
 }
 
-func appendSessionHookFlagsForExecutable(cmd *[]string, executable string) {
+func appendSessionHookFlagsForExecutable(cmd *[]string, executable string, mode ports.PermissionMode) {
 	prefix := shellQuoteHookExecutable(executable) + " hooks codex "
 	for _, spec := range codexManagedHooks {
+		// CodexPermissionArgs selects auto_review for Standard sessions.
+		// Its reviewer answers these requests, so reporting them as human
+		// waits would mint a needs_input notification on each escalation.
+		if spec.Event == "PermissionRequest" && mode == ports.PermissionModeAuto {
+			continue
+		}
 		action := strings.TrimPrefix(spec.Command, codexHookCommandPrefix)
 		matcher := ""
 		if spec.Matcher != "" {
