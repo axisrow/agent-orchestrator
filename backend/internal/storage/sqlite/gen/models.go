@@ -638,6 +638,7 @@ type PassportHead struct {
 	HeadSha    string
 	SessionID  string
 	ThroughSeq int64
+	UsageJson  string
 }
 
 type PassportMerge struct {

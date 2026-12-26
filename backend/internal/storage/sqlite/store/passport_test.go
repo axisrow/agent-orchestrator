@@ -1,8 +1,10 @@
 package store_test
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -15,6 +17,28 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
 )
+
+// Retain the provider receipts across daemon restarts. Simulate losing the
+// first response after the mock has already accepted the check.
+type mockPassportChecks struct {
+	checks    map[[2]string]domain.PassportSummary
+	writes    int
+	lookupErr error
+}
+
+func (m *mockPassportChecks) Lookup(_ context.Context, url, head string) (domain.PassportSummary, bool, error) {
+	p, ok := m.checks[[2]string{url, head}]
+	return p, ok, m.lookupErr
+}
+
+func (m *mockPassportChecks) Put(_ context.Context, url string, p domain.PassportSummary) error {
+	m.writes++
+	m.checks[[2]string{url, p.HeadSHA}] = p
+	if m.writes == 1 {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
 
 func TestPassportHistory(t *testing.T) {
 	ctx := t.Context()
@@ -94,13 +118,56 @@ func TestPassportHistory(t *testing.T) {
 		!first.Reviews[0].MatchesHead {
 		t.Fatalf("initial %+v", first)
 	}
+	// Another Claude Code worker has distinct launch settings, no usage
+	// evidence, and no proven actor even when the title names one.
+	other := pr
+	other.SessionID = b.ID
+	other.Number = 43
+	other.URL = "https://github.com/acme/demo/pull/43"
+	other.Merged = true
+	other.Title = "merged by owner with Opus"
+	if err := s.WriteSCMObservation(ctx, other, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
+		t.Fatal(err)
+	}
+	second, err := prsvc.NewActionService(prsvc.ActionDeps{Store: s}).Passport(ctx, "43", other.URL)
+	if err != nil || len(second.Configurations) != 1 || second.Configurations[0].Harness != first.Configurations[0].Harness ||
+		second.Configurations[0].RouteHost != "other.invalid" || second.Configurations[0].Effort != "low" ||
+		len(second.SessionUsage) != 0 || second.BackendModel != "unknown" || second.MergeActor != "unknown" || second.OwnerAuthorization != "unknown" {
+		t.Fatalf("other worker %+v err=%v", second, err)
+	}
+	publisher := &mockPassportChecks{checks: map[[2]string]domain.PassportSummary{}}
+	publish := func(head string) error {
+		svc := prsvc.NewActionService(prsvc.ActionDeps{Store: s})
+		return svc.PublishPassport(ctx, "42", pr.URL, head, publisher)
+	}
+	if err := publish(first.HeadSHA); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("lost response: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = sqlite.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := s.UpdateSessionModel(ctx, a.ID, "switched"); err != nil {
+		t.Fatal(err)
+	}
+	ev.ModelID = "later-model"
+	ev.SourceEventKey = "obs2"
+	if err := s.ApplyUsageChunk(ctx, source.ID, 10, now, domain.SourceCursorState{ByteOffset: 20, State: domain.UsageSourceActive, UpdatedAt: now.Add(time.Second)}, []domain.ModelUsageEvent{ev}); err != nil {
 		t.Fatal(err)
 	}
 	pr.Title = "edited into Opus"
 	write()
+	if p := read(); !reflect.DeepEqual(p.SessionUsage, first.SessionUsage) {
+		t.Errorf("later usage changed an existing head: %+v", p.SessionUsage)
+	}
 	if len(read().Configurations) != 1 {
 		t.Fatal("same head acquired later settings")
+	}
+	if err := publish(first.HeadSHA); err != nil || publisher.writes != 1 {
+		t.Errorf("restart retry: writes=%d err=%v", publisher.writes, err)
 	}
 	pr.HeadSHA = strings.Repeat("b", 40)
 	reviews = nil
@@ -111,9 +178,32 @@ func TestPassportHistory(t *testing.T) {
 	}
 	pr.Merged = true
 	pr.MergeCommitSHA = strings.Repeat("c", 40)
+	pr.MergedBy = "  "
+	write()
+	if got := read().MergeActor; got != "unknown" {
+		t.Errorf("blank actor: %q", got)
+	}
 	pr.MergedBy = "shared-bot"
 	write()
+	pr.MergedBy = ""
 	write()
+	if err := publish(first.HeadSHA); !errors.Is(err, prsvc.ErrPRHeadChanged) {
+		t.Errorf("stale publish: %v", err)
+	}
+	publisher.lookupErr = errors.New("unavailable")
+	if err := publish(pr.HeadSHA); !errors.Is(err, publisher.lookupErr) || publisher.writes != 1 {
+		t.Errorf("uncertain lookup: writes=%d err=%v", publisher.writes, err)
+	}
+	publisher.lookupErr = nil
+	for range 2 {
+		if err := publish(pr.HeadSHA); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := publisher.checks[[2]string{pr.URL, pr.HeadSHA}]
+	if len(publisher.checks) != 2 || publisher.writes != 2 || check.Workers != 2 || check.Number != 42 || check.Digest == "" {
+		t.Errorf("published checks: %+v", publisher)
+	}
 	before := read()
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
@@ -129,7 +219,9 @@ func TestPassportHistory(t *testing.T) {
 	if string(x) != string(y) {
 		t.Fatalf("replay changed report %s -> %s", x, y)
 	}
-	if len(after.Associations) != 3 ||
+	if len(after.SessionUsage) != 3 || after.SessionUsage[0].HeadSHA != first.HeadSHA ||
+		after.SessionUsage[2].HeadSHA != pr.HeadSHA || after.SessionUsage[2].Model != "later-model" ||
+		len(after.Associations) != 3 ||
 		len(after.Configurations) != 3 ||
 		after.Configurations[1].RunID != "run-b" ||
 		after.Configurations[1].RouteHost != "other.invalid" ||

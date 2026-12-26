@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +9,8 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
 
 type prIdentity struct {
@@ -137,29 +138,15 @@ func newPRPassportCommand(ctx *commandContext) *cobra.Command {
 				return err
 			}
 			if compact {
-				// Limit shareable output to a head and an opaque reference to the
-				// local report. Never forward provider routes, session IDs or free text.
-				var p struct {
-					HeadSHA      string `json:"headSha"`
-					Associations []struct {
-						HeadSHA string `json:"headSha"`
-					} `json:"associations"`
-				}
+				var p domain.PRPassport
 				if err := json.Unmarshal(report, &p); err != nil {
 					return err
 				}
-				workers := 0
-				for _, a := range p.Associations {
-					if strings.EqualFold(a.HeadSHA, p.HeadSHA) {
-						workers++
-					}
+				summary, err := p.Summary(n)
+				if err != nil {
+					return err
 				}
-				return writeJSON(cmd.OutOrStdout(), struct {
-					Number  int    `json:"number"`
-					HeadSHA string `json:"headSha"`
-					Workers int    `json:"associatedWorkers"`
-					Digest  string `json:"reportSha256"`
-				}{n, p.HeadSHA, workers, fmt.Sprintf("%x", sha256.Sum256(report))})
+				return writeJSON(cmd.OutOrStdout(), summary)
 			}
 			return writeJSON(cmd.OutOrStdout(), report)
 		},

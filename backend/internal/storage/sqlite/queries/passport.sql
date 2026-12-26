@@ -1,7 +1,7 @@
 -- name: RecordPassportHead :exec
-INSERT OR IGNORE INTO passport_head(pr_url, head_sha, session_id, through_seq)
+INSERT OR IGNORE INTO passport_head(pr_url, head_sha, session_id, through_seq, usage_json)
 SELECT url, lower(head_sha), session_id,
-    COALESCE((SELECT max(seq) FROM passport_event WHERE session_id = pr.session_id), 0)
+    COALESCE((SELECT max(seq) FROM passport_event WHERE session_id = pr.session_id), 0), ''
 FROM pr WHERE url = ? AND head_sha <> '';
 
 -- name: RecordPassportMerge :exec
@@ -29,24 +29,21 @@ SELECT id, harness, target_sha, status, verdict FROM review_run WHERE pr_url = ?
 -- name: PassportMergeActor :one
 SELECT actor FROM passport_merge WHERE pr_url = ? AND head_sha = ?;
 
--- name: ListPassportUsage :many
-SELECT DISTINCT b.session_id, u.model_id, u.billing_provider_id FROM model_usage_events u
-JOIN usage_bindings b ON b.id = u.binding_id
-WHERE b.session_id IN (SELECT session_id FROM passport_head WHERE pr_url = ?)
-AND u.billing_provider_source = 'observed' AND u.usage_measurement_kind = 'native_reported'
-ORDER BY b.session_id, u.model_id, u.billing_provider_id;
+-- If both URLs were tracked independently, retain the first observation
+-- including its original usage snapshot even if through_seq is identical.
+-- name: DropLaterPassportHeads :exec
+DELETE FROM passport_head
+WHERE passport_head.pr_url IN (sqlc.arg(canonical_url), sqlc.arg(previous_url))
+AND EXISTS (
+    SELECT 1 FROM passport_head earlier
+    WHERE earlier.pr_url IN (sqlc.arg(canonical_url), sqlc.arg(previous_url))
+      AND earlier.head_sha = passport_head.head_sha
+      AND earlier.session_id = passport_head.session_id
+      AND earlier.rowid < passport_head.rowid
+);
 
--- A rename can reconcile two already tracked URLs. In that case the
--- earliest boundary wins, even when it had no configuration evidence.
 -- name: MovePRAliasPassportHeads :exec
-INSERT INTO passport_head (pr_url, head_sha, session_id, through_seq)
-SELECT CAST(sqlc.arg(canonical_url) AS TEXT), old.head_sha, old.session_id, old.through_seq
-FROM passport_head AS old WHERE old.pr_url = sqlc.arg(previous_url) ORDER BY old.rowid
-ON CONFLICT (pr_url, head_sha, session_id) DO UPDATE SET
-    through_seq = min(passport_head.through_seq, excluded.through_seq);
-
--- name: DeletePRAliasPassportHeads :exec
-DELETE FROM passport_head WHERE pr_url = ?;
+UPDATE passport_head SET pr_url = sqlc.arg(canonical_url) WHERE pr_url = sqlc.arg(previous_url);
 
 -- name: MovePRAliasPassportReviews :exec
 UPDATE OR IGNORE passport_review SET pr_url = sqlc.arg(canonical_url) WHERE pr_url = sqlc.arg(previous_url);

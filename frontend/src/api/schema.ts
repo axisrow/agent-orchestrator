@@ -5657,6 +5657,7 @@ export interface components {
             status: string;
         };
         DomainUsageModel: {
+            headSha: string;
             model: string;
             provider: string;
             sessionId: string;

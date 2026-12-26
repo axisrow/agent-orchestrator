@@ -7,19 +7,9 @@ package gen
 
 import (
 	"context"
-	"database/sql"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
-
-const deletePRAliasPassportHeads = `-- name: DeletePRAliasPassportHeads :exec
-DELETE FROM passport_head WHERE pr_url = ?
-`
-
-func (q *Queries) DeletePRAliasPassportHeads(ctx context.Context, prUrl string) error {
-	_, err := q.db.ExecContext(ctx, deletePRAliasPassportHeads, prUrl)
-	return err
-}
 
 const deletePRAliasPassportMerges = `-- name: DeletePRAliasPassportMerges :exec
 DELETE FROM passport_merge WHERE pr_url = ?
@@ -36,6 +26,30 @@ DELETE FROM passport_review WHERE pr_url = ?
 
 func (q *Queries) DeletePRAliasPassportReviews(ctx context.Context, prUrl string) error {
 	_, err := q.db.ExecContext(ctx, deletePRAliasPassportReviews, prUrl)
+	return err
+}
+
+const dropLaterPassportHeads = `-- name: DropLaterPassportHeads :exec
+DELETE FROM passport_head
+WHERE passport_head.pr_url IN (?1, ?2)
+AND EXISTS (
+    SELECT 1 FROM passport_head earlier
+    WHERE earlier.pr_url IN (?1, ?2)
+      AND earlier.head_sha = passport_head.head_sha
+      AND earlier.session_id = passport_head.session_id
+      AND earlier.rowid < passport_head.rowid
+)
+`
+
+type DropLaterPassportHeadsParams struct {
+	CanonicalURL string
+	PreviousURL  string
+}
+
+// If both URLs were tracked independently, retain the first observation
+// including its original usage snapshot even if through_seq is identical.
+func (q *Queries) DropLaterPassportHeads(ctx context.Context, arg DropLaterPassportHeadsParams) error {
+	_, err := q.db.ExecContext(ctx, dropLaterPassportHeads, arg.CanonicalURL, arg.PreviousURL)
 	return err
 }
 
@@ -122,7 +136,7 @@ func (q *Queries) ListPassportEvents(ctx context.Context, url string) ([]Passpor
 }
 
 const listPassportHeads = `-- name: ListPassportHeads :many
-SELECT pr_url, head_sha, session_id, through_seq FROM passport_head WHERE pr_url = ? ORDER BY rowid
+SELECT pr_url, head_sha, session_id, through_seq, usage_json FROM passport_head WHERE pr_url = ? ORDER BY rowid
 `
 
 func (q *Queries) ListPassportHeads(ctx context.Context, prUrl string) ([]PassportHead, error) {
@@ -139,6 +153,7 @@ func (q *Queries) ListPassportHeads(ctx context.Context, prUrl string) ([]Passpo
 			&i.HeadSha,
 			&i.SessionID,
 			&i.ThroughSeq,
+			&i.UsageJson,
 		); err != nil {
 			return nil, err
 		}
@@ -186,49 +201,8 @@ func (q *Queries) ListPassportReviews(ctx context.Context, prUrl string) ([]Pass
 	return items, nil
 }
 
-const listPassportUsage = `-- name: ListPassportUsage :many
-SELECT DISTINCT b.session_id, u.model_id, u.billing_provider_id FROM model_usage_events u
-JOIN usage_bindings b ON b.id = u.binding_id
-WHERE b.session_id IN (SELECT session_id FROM passport_head WHERE pr_url = ?)
-AND u.billing_provider_source = 'observed' AND u.usage_measurement_kind = 'native_reported'
-ORDER BY b.session_id, u.model_id, u.billing_provider_id
-`
-
-type ListPassportUsageRow struct {
-	SessionID         domain.SessionID
-	ModelID           string
-	BillingProviderID sql.NullString
-}
-
-func (q *Queries) ListPassportUsage(ctx context.Context, prUrl string) ([]ListPassportUsageRow, error) {
-	rows, err := q.db.QueryContext(ctx, listPassportUsage, prUrl)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []ListPassportUsageRow{}
-	for rows.Next() {
-		var i ListPassportUsageRow
-		if err := rows.Scan(&i.SessionID, &i.ModelID, &i.BillingProviderID); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
 const movePRAliasPassportHeads = `-- name: MovePRAliasPassportHeads :exec
-INSERT INTO passport_head (pr_url, head_sha, session_id, through_seq)
-SELECT CAST(?1 AS TEXT), old.head_sha, old.session_id, old.through_seq
-FROM passport_head AS old WHERE old.pr_url = ?2 ORDER BY old.rowid
-ON CONFLICT (pr_url, head_sha, session_id) DO UPDATE SET
-    through_seq = min(passport_head.through_seq, excluded.through_seq)
+UPDATE passport_head SET pr_url = ?1 WHERE pr_url = ?2
 `
 
 type MovePRAliasPassportHeadsParams struct {
@@ -236,8 +210,6 @@ type MovePRAliasPassportHeadsParams struct {
 	PreviousURL  string
 }
 
-// A rename can reconcile two already tracked URLs. In that case the
-// earliest boundary wins, even when it had no configuration evidence.
 func (q *Queries) MovePRAliasPassportHeads(ctx context.Context, arg MovePRAliasPassportHeadsParams) error {
 	_, err := q.db.ExecContext(ctx, movePRAliasPassportHeads, arg.CanonicalURL, arg.PreviousURL)
 	return err
@@ -288,9 +260,9 @@ func (q *Queries) PassportMergeActor(ctx context.Context, arg PassportMergeActor
 }
 
 const recordPassportHead = `-- name: RecordPassportHead :exec
-INSERT OR IGNORE INTO passport_head(pr_url, head_sha, session_id, through_seq)
+INSERT OR IGNORE INTO passport_head(pr_url, head_sha, session_id, through_seq, usage_json)
 SELECT url, lower(head_sha), session_id,
-    COALESCE((SELECT max(seq) FROM passport_event WHERE session_id = pr.session_id), 0)
+    COALESCE((SELECT max(seq) FROM passport_event WHERE session_id = pr.session_id), 0), ''
 FROM pr WHERE url = ? AND head_sha <> ''
 `
 

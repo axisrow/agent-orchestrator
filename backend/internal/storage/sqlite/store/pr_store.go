@@ -92,7 +92,8 @@ func recordPassportHead(ctx context.Context, q *gen.Queries, url, head string, m
 	if err := q.RecordPassportHead(ctx, url); err != nil {
 		return fmt.Errorf("record PR association: %w", err)
 	}
-	if merged && actor != "" && head != "" {
+	actor = strings.TrimSpace(actor)
+	if merged && actor != "" && !strings.EqualFold(actor, "unknown") && head != "" {
 		if err := q.RecordPassportMerge(ctx, gen.RecordPassportMergeParams{PRURL: url, HeadSha: strings.ToLower(head), Actor: actor}); err != nil {
 			return err
 		}
@@ -464,10 +465,10 @@ func findPRIdentityCandidates(ctx context.Context, q *gen.Queries, pr domain.Pul
 }
 
 func movePRAliasRows(ctx context.Context, q *gen.Queries, previousURL, canonicalURL string) error {
-	if err := q.MovePRAliasPassportHeads(ctx, gen.MovePRAliasPassportHeadsParams{CanonicalURL: canonicalURL, PreviousURL: previousURL}); err != nil {
+	if err := q.DropLaterPassportHeads(ctx, gen.DropLaterPassportHeadsParams{CanonicalURL: canonicalURL, PreviousURL: previousURL}); err != nil {
 		return err
 	}
-	if err := q.DeletePRAliasPassportHeads(ctx, previousURL); err != nil {
+	if err := q.MovePRAliasPassportHeads(ctx, gen.MovePRAliasPassportHeadsParams{CanonicalURL: canonicalURL, PreviousURL: previousURL}); err != nil {
 		return err
 	}
 	if err := q.MovePRAliasPassportReviews(ctx, gen.MovePRAliasPassportReviewsParams{CanonicalURL: canonicalURL, PreviousURL: previousURL}); err != nil {

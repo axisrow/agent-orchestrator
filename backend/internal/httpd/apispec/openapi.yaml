@@ -16062,6 +16062,8 @@ components:
       type: object
     DomainUsageModel:
       properties:
+        headSha:
+          type: string
         model:
           type: string
         provider:
@@ -16069,6 +16071,7 @@ components:
         sessionId:
           type: string
       required:
+      - headSha
       - sessionId
       - provider
       - model
