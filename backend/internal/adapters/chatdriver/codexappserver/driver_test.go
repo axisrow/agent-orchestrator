@@ -304,6 +304,7 @@ func TestReconnectAdoptsInitializedHostWithoutNativeResume(t *testing.T) {
 
 	conv, err := d.Reconnect(context.Background(), ports.ChatResumeConfig{
 		SessionID: "ao-reconnect", ProviderConversationID: "thread-survived",
+		ReadOnly: true, DisableNetwork: true,
 		DataDir: t.TempDir(), WorkspacePath: "/tmp/ws",
 		PrepareEnv: func(context.Context) (map[string]string, error) {
 			prepareCalls++
@@ -314,6 +315,9 @@ func TestReconnectAdoptsInitializedHostWithoutNativeResume(t *testing.T) {
 		t.Fatalf("Resume: %v", err)
 	}
 	defer func() { _ = conv.Close() }()
+	if conv.(ports.ChatSandboxNetwork).SandboxAllowsNetwork(ports.PermissionModeBypassPermissions) {
+		t.Error("live reconnect lost the offline sandbox")
+	}
 	if got := conv.ProviderConversationID(); got != "thread-survived" {
 		t.Fatalf("provider conversation id = %q", got)
 	}
@@ -1185,6 +1189,51 @@ func TestReadOnlyTurnCannotOverrideSandbox(t *testing.T) {
 	if params["approvalPolicy"] != "never" || params["approvalsReviewer"] != "user" ||
 		!reflect.DeepEqual(params["sandboxPolicy"], map[string]any{"type": "readOnly", "networkAccess": true}) {
 		t.Fatalf("read-only turn settings = %#v", params)
+	}
+}
+
+func TestQAResumeRestoresOfflineSandbox(t *testing.T) {
+	for _, method := range []string{"thread/start", "thread/resume"} {
+		t.Run(method, func(t *testing.T) {
+			d, srv := newTestDriver(t)
+			var conv ports.ChatConversation
+			var err error
+			if method == "thread/start" {
+				conv, err = d.Start(context.Background(), ports.ChatStartConfig{WorkspacePath: "/tmp/ws", ReadOnly: true, DisableNetwork: true})
+			} else {
+				conv, err = d.Resume(context.Background(), ports.ChatResumeConfig{
+					ProviderConversationID: "thread-1", WorkspacePath: "/tmp/ws",
+					ReadOnly: true, DisableNetwork: true,
+				})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = conv.Close() }()
+			launch := srv.awaitFrame(func(f frame) bool { return f.Method == method })
+			var settings struct {
+				Config map[string]any `json:"config"`
+			}
+			if err := json.Unmarshal(launch.Params, &settings); err != nil {
+				t.Fatal(err)
+			}
+			if settings.Config["web_search"] != "disabled" || !reflect.DeepEqual(settings.Config["shell_environment_policy"], map[string]any{"inherit": "core"}) {
+				t.Error("QA did not restrict web search and shell environment")
+			}
+			if _, err := conv.SendTurn(context.Background(), ports.ChatUserMessage{
+				Text: "Inspect the synthetic build", Settings: ports.ChatTurnSettings{Approval: ports.PermissionModeBypassPermissions},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			turn := srv.awaitFrame(func(f frame) bool { return f.Method == "turn/start" })
+			var params map[string]any
+			if err := json.Unmarshal(turn.Params, &params); err != nil {
+				t.Fatal(err)
+			}
+			if params["approvalPolicy"] != "never" || !reflect.DeepEqual(params["sandboxPolicy"], map[string]any{"type": "readOnly", "networkAccess": false}) {
+				t.Fatalf("QA sandbox = %#v", params["sandboxPolicy"])
+			}
+		})
 	}
 }
 

@@ -302,9 +302,30 @@ func TestQARealDaemonOffline(t *testing.T) {
 	if out, err := cli(ws, report, args...); err == nil || !strings.Contains(out, "QA_INVALID") {
 		t.Fatalf("accepted modified QA workspace: %v %s", err, out)
 	}
+	// The offline Codex shell cannot dial AO. Exercise the same production
+	// stdio server the harness launches, including the daemon checkout guard.
+	submitTool := func(t *testing.T, session domain.SessionID, want string) {
+		t.Helper()
+		t.Setenv("AO_SESSION_ID", string(session))
+		request := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"qa_submit","arguments":{"workerId":%q,"runId":%q,"scenarios":%s}}}`, manual.worker.ID, mrun.ID, report)
+		response, err := cli(ws, request+"\n", "mcp", "--qa-sha", manual.head)
+		if err != nil || !strings.Contains(response, want) {
+			t.Fatalf("qa_submit: %v %s", err, response)
+		}
+	}
+	t.Run("offline tool rejects changed worktree", func(t *testing.T) {
+		submitTool(t, qa.ID, "QA_INVALID")
+	})
 	if err := os.WriteFile(filepath.Join(ws, "qa-fixture.txt"), content, 0600); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("offline tool rejects another session", func(t *testing.T) {
+		submitTool(t, manual.worker.ID, "not linked")
+	})
+	t.Run("offline tool submits once for the pinned session", func(t *testing.T) {
+		submitTool(t, qa.ID, "recorded passed QA result")
+	})
+	// A repeat over the operator CLI must return the same recorded result.
 	out, err = cli(ws, report, args...)
 	if err != nil || !strings.Contains(out, "recorded passed QA result") {
 		t.Fatalf("exact SHA submission failed: %v %s", err, out)

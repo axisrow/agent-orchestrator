@@ -14,12 +14,9 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// `ao mcp` is the stdio MCP server AO passes to every chat session, so the
-// agent sees html_preview and html_render in its tool list. The agent's
-// harness spawns it outside the shell sandbox, so it reaches the loopback
-// daemon even when the agent's own shell commands cannot. Hand-written, and
-// only what these two tools need: newline-delimited JSON-RPC 2.0, one request
-// at a time, nothing on stdout but replies.
+// AO starts this stdio MCP server outside the shell sandbox. It can reach
+// the loopback daemon when shell commands cannot. QA receives only the
+// session-bound tools. Other chats keep the HTML tools.
 
 const (
 	mcpDefaultProtocolVersion = "2025-06-18"
@@ -30,15 +27,19 @@ const (
 var mcpProtocolVersions = []string{mcpDefaultProtocolVersion, "2025-03-26", "2024-11-05"}
 
 func newMCPCommand(ctx *commandContext) *cobra.Command {
-	return &cobra.Command{
+	var qa qaMCPConfig
+	cmd := &cobra.Command{
 		Use:    "mcp",
 		Short:  "Serve AO's chat tools over stdio MCP (internal)",
 		Hidden: true,
 		Args:   noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return ctx.serveMCP(cmd.Context(), cmd.InOrStdin(), cmd.OutOrStdout())
+			return ctx.serveMCP(cmd.Context(), cmd.InOrStdin(), cmd.OutOrStdout(), qa)
 		},
 	}
+	cmd.Flags().StringVar(&qa.sha, "qa-sha", "", "Bind the QA tools to this commit")
+	cmd.Flags().Uint16Var(&qa.port, "qa-stand-port", 0, "Port of the host-approved loopback build")
+	return cmd
 }
 
 type mcpRequest struct {
@@ -59,13 +60,13 @@ type mcpResponse struct {
 	Error   *mcpError       `json:"error,omitempty"`
 }
 
-func (c *commandContext) serveMCP(ctx context.Context, in io.Reader, out io.Writer) error {
+func (c *commandContext) serveMCP(ctx context.Context, in io.Reader, out io.Writer, qa qaMCPConfig) error {
 	reader := bufio.NewReader(in)
 	encoder := json.NewEncoder(out)
 	for {
 		line, readErr := reader.ReadBytes('\n')
 		if line = bytes.TrimSpace(line); len(line) > 0 {
-			if resp := c.handleMCP(ctx, line); resp != nil {
+			if resp := c.handleMCP(ctx, line, qa); resp != nil {
 				if err := encoder.Encode(resp); err != nil {
 					return err
 				}
@@ -81,7 +82,7 @@ func (c *commandContext) serveMCP(ctx context.Context, in io.Reader, out io.Writ
 }
 
 // handleMCP answers one message; a notification gets no reply.
-func (c *commandContext) handleMCP(ctx context.Context, line []byte) *mcpResponse {
+func (c *commandContext) handleMCP(ctx context.Context, line []byte, qa qaMCPConfig) *mcpResponse {
 	var req mcpRequest
 	if err := json.Unmarshal(line, &req); err != nil {
 		if !json.Valid(line) {
@@ -116,17 +117,25 @@ func (c *commandContext) handleMCP(ctx context.Context, line []byte) *mcpRespons
 	case "ping":
 		resp.Result = map[string]any{}
 	case "tools/list":
-		resp.Result = map[string]any{"tools": mcpTools}
+		tools := mcpTools
+		if qa.sha != "" {
+			tools = qa.tools()
+		}
+		resp.Result = map[string]any{"tools": tools}
 	case "tools/call":
 		var p struct {
 			Name      string          `json:"name"`
 			Arguments json.RawMessage `json:"arguments"`
 		}
 		_ = json.Unmarshal(req.Params, &p)
-		switch p.Name {
-		case "html_preview":
+		switch {
+		case qa.sha != "" && p.Name == "qa_submit":
+			resp.Result = c.callQASubmit(ctx, qa.sha, p.Arguments)
+		case qa.sha != "" && qa.port >= 1024 && p.Name == "qa_stand":
+			resp.Result = qa.stand(ctx, p.Arguments)
+		case qa.sha == "" && p.Name == "html_preview":
 			resp.Result = c.callHTMLPreview(ctx, p.Arguments)
-		case "html_render":
+		case qa.sha == "" && p.Name == "html_render":
 			resp.Result = c.callHTMLRender(ctx, p.Arguments)
 		default:
 			resp.Error = &mcpError{Code: -32602, Message: fmt.Sprintf("unknown tool %q", p.Name)}

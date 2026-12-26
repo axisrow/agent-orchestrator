@@ -126,7 +126,12 @@ func TestQACodexUsesReadOnlyChatWithBoundedInput(t *testing.T) {
 	if cfg.RequestedMode != domain.SessionModeChat || !cfg.ReviewOnly || !cfg.AutoReviewOff || cfg.QATargetSHA != oldSHA {
 		t.Fatal("unsafe Codex QA launch")
 	}
-	for _, s := range []string{"private history", "<tool>", "omit me", "git checkout", "git fetch"} {
+	for _, want := range []string{"qa_submit", "qa_stand", "prebuilt CLI", "report blocked", "no network access"} {
+		if !strings.Contains(cfg.Prompt, want) {
+			t.Errorf("QA instructions missing %q", want)
+		}
+	}
+	for _, s := range []string{"private history", "<tool>", "omit me", "git checkout", "git fetch", "ao qa submit"} {
 		if strings.Contains(cfg.Prompt, s) {
 			t.Fatalf("unexpected prompt text %q", s)
 		}

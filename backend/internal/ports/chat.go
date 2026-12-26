@@ -321,7 +321,7 @@ type ChatStartConfig struct {
 	// ReadOnly requires a provider-enforced sandbox that cannot modify the
 	// workspace. It is used for review-owned conversations.
 	ReadOnly bool
-	// DisableNetwork requests tool network isolation for read-only background
+	// DisableNetwork requests tool network isolation for read-only
 	// conversations. Supporting drivers must not inherit reviewer network access.
 	DisableNetwork bool
 	// DisableTools requests text-only generation for background tasks from
@@ -370,6 +370,8 @@ type ChatResumeConfig struct {
 	Effort      string
 	Permissions PermissionMode
 	ReadOnly    bool
+	// Preserve the provider's tool network restrictions across restarts.
+	DisableNetwork bool
 	// SystemPrompt is recomputed by the session manager on restore and reapplied
 	// to the provider process. It is not persisted in the conversation transcript.
 	SystemPrompt string

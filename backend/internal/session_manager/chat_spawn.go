@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
@@ -226,7 +227,7 @@ func (m *Manager) launchChatController(ctx context.Context, in chatSpawn) (domai
 	// Chat Service retains this unprivileged base environment. The bearer is
 	// minted inside its per-session launch gate and is never cached for reuse.
 	// Role-level Env overlays the project's, matching the terminal launch.
-	env := m.runtimeEnv(id, in.record.ProjectID, in.record.IssueID, mergeEnv(in.project.Config.Env, agentConfig.Env))
+	env := m.chatRuntimeEnv(in.record, mergeEnv(in.project.Config.Env, agentConfig.Env))
 	m.applyRoleProviderPin(ctx, env, in.project.ID, in.cfg.Kind, in.project.Config)
 	if agent, ok := m.agents.Agent(in.cfg.Harness); ok {
 		m.augmentAgentRuntimeEnv(agent, env)
@@ -259,13 +260,14 @@ func (m *Manager) launchChatController(ctx context.Context, in chatSpawn) (domai
 		DataDir:                 m.dataDir,
 		WorkspacePath:           in.workspace.Path,
 		ReadOnly:                in.cfg.QATargetSHA != "",
+		DisableNetwork:          in.cfg.QATargetSHA != "",
 		Env:                     env,
 		Model:                   agentConfig.Model,
 		Effort:                  agentConfig.Effort,
 		Permissions:             agentConfig.Permissions,
 		SystemPrompt:            in.systemPrompt,
 		AdditionalDirectories:   workspaceProjectDirectories(in.workspace.Path, in.workspaceProject),
-		MCPServers:              m.aoMCPServers(env),
+		MCPServers:              m.sessionMCPServers(in.record, env),
 		ExpectedControllerOwner: in.record.ControllerOwner(),
 		PrepareControllerEnv: func(launchCtx context.Context, expected domain.SessionControllerOwner) (map[string]string, error) {
 			prepared, launchEnv, prepareErr := m.prepareChatControllerEnv(
@@ -376,6 +378,37 @@ func (m *Manager) aoMCPServers(env map[string]string) []ports.ChatMCPServerConfi
 	return []ports.ChatMCPServerConfig{{
 		Name: "ao", Type: "stdio", Command: executable, Args: []string{"mcp"}, Env: serverEnv,
 	}}
+}
+
+// QA uses the configured harness account, without project environment
+// overrides or access to the host's shared browser.
+func (m *Manager) chatRuntimeEnv(rec domain.SessionRecord, projectEnv map[string]string) map[string]string {
+	if rec.QATargetSHA == "" {
+		return m.runtimeEnv(rec.ID, rec.ProjectID, rec.IssueID, projectEnv)
+	}
+	env := m.runtimeEnv(rec.ID, rec.ProjectID, rec.IssueID, nil)
+	for _, key := range []string{EnvAgentBrowserURL, EnvAgentBrowserToken, EnvBrowserCapability} {
+		setProtectedEnv(env, key, "", envKeysCaseInsensitive)
+	}
+	return env
+}
+
+// The host may opt in one synthetic build. Never take a network destination
+// from the project, PR text, agent environment or tool arguments.
+func (m *Manager) sessionMCPServers(rec domain.SessionRecord, env map[string]string) []ports.ChatMCPServerConfig {
+	servers := m.aoMCPServers(env)
+	if rec.QATargetSHA == "" || len(servers) == 0 {
+		return servers
+	}
+	args := append(servers[0].Args, "--qa-sha", rec.QATargetSHA)
+	target, port, ok := strings.Cut(os.Getenv("AO_QA_STAND"), ":")
+	if ok && target == string(rec.ProjectID)+"@"+rec.QATargetSHA {
+		if value, err := strconv.ParseUint(port, 10, 16); err == nil && value >= 1024 {
+			args = append(args, "--qa-stand-port", strconv.FormatUint(value, 10))
+		}
+	}
+	servers[0].Args = args
+	return servers
 }
 
 func (m *Manager) stopChatAfterSpawnFailure(ctx context.Context, id domain.SessionID) {
@@ -533,7 +566,7 @@ func (m *Manager) resumeChatControllerWithWorkspace(
 	if err != nil {
 		return RestoreResult{}, relaunchFailed("workspace roots", fmt.Errorf("%s %s: workspace roots: %w", operation, rec.ID, err))
 	}
-	env := m.runtimeEnv(rec.ID, rec.ProjectID, rec.IssueID, mergeEnv(project.Config.Env, agentConfig.Env))
+	env := m.chatRuntimeEnv(rec, mergeEnv(project.Config.Env, agentConfig.Env))
 	m.applyRoleProviderPin(ctx, env, project.ID, rec.Kind, project.Config)
 	if agent, ok := m.agents.Agent(rec.Harness); ok {
 		m.augmentAgentRuntimeEnv(agent, env)
@@ -592,13 +625,14 @@ func (m *Manager) resumeChatControllerWithWorkspace(
 		DataDir:                 m.dataDir,
 		WorkspacePath:           ws.Path,
 		ReadOnly:                rec.QATargetSHA != "",
+		DisableNetwork:          rec.QATargetSHA != "",
 		Env:                     env,
 		Model:                   agentConfig.Model,
 		Effort:                  agentConfig.Effort,
 		Permissions:             agentConfig.Permissions,
 		SystemPrompt:            systemPrompt,
 		AdditionalDirectories:   additionalDirectories,
-		MCPServers:              m.aoMCPServers(env),
+		MCPServers:              m.sessionMCPServers(rec, env),
 		ExpectedControllerOwner: rec.ControllerOwner(),
 		PrepareControllerEnv: func(launchCtx context.Context, expected domain.SessionControllerOwner) (map[string]string, error) {
 			prepared, launchEnv, prepareErr := m.prepareChatControllerEnv(
