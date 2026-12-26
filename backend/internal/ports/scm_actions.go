@@ -185,3 +185,9 @@ type SCMBaseBranchPRLister interface {
 	// branch in the repository itself; pull requests from forks are not listed.
 	FindOpenPRsByBaseBranch(ctx context.Context, repo SCMRepo, base string) ([]SCMPRRef, error)
 }
+
+// SCMReviewSource supplies a read-only snapshot for a checkout-free review.
+type SCMReviewSource interface {
+	ReviewTarget(context.Context, SCMPRRef) (SCMPRObservation, error)
+	ReviewPatch(context.Context, SCMPRRef, string, string) (string, error)
+}

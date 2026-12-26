@@ -193,3 +193,8 @@ type ReviewCommandSpec struct {
 type ReviewerResolver interface {
 	Reviewer(harness domain.ReviewerHarness) (Reviewer, bool)
 }
+
+// SnapshotReviewer reviews untrusted diff text without a worker or a checkout.
+type SnapshotReviewer interface {
+	ReviewSnapshot(context.Context, string, string) ([]byte, error)
+}

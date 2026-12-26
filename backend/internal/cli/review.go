@@ -179,6 +179,7 @@ func newReviewCommand(ctx *commandContext) *cobra.Command {
 	cmd.AddCommand(newReviewCancelCommand(ctx))
 	cmd.AddCommand(newReviewTriggerCommand(ctx))
 	cmd.AddCommand(newReviewPRCommand(ctx))
+	cmd.AddCommand(newStandaloneReviewCommand(ctx))
 	return cmd
 }
 
@@ -212,10 +213,13 @@ func newReviewPRCommand(ctx *commandContext) *cobra.Command {
 	var opts reviewPROptions
 	cmd := &cobra.Command{
 		Use:   "pr <pr-ref>",
-		Short: "One entry point to review a PR: spawns the worker, claims own PRs, starts the reviewer",
+		Short: "Review a PR independently (--mode standalone) or in a worker session",
 		Long: `Review a pull request through one entry point that branches by ownership.
 
-The PR repository is compared against the project's canonical repo (see
+Use --mode standalone with a full GitHub PR URL to review and publish without
+creating or claiming a worker. See ao review standalone for the queue.
+
+Otherwise the PR repository is compared against the project's canonical repo (see
 ` + "`ao project set-config --canonical-repo-url`" + `), and its author and repository
 owner against the project's own accounts (` + "`--own-account`" + `). A match spawns a
 full implementation worker (review+fix): the PR is claimed, and when the project
@@ -233,7 +237,7 @@ stated in the spawn output, the session prompt, and ` + "`ao session get`" + `.`
 		},
 	}
 	cmd.Flags().StringVar(&opts.project, "project", "", "Project id to spawn the review session in (default: AO_PROJECT_ID or the current registered repo)")
-	cmd.Flags().StringVar(&opts.mode, "mode", "", "Force the review mode: own (review+fix) or foreign (review-only; default: detect by ownership)")
+	cmd.Flags().StringVar(&opts.mode, "mode", "", "Force standalone (no worker), own (review+fix) or foreign (review-only session)")
 	cmd.Flags().StringVar(&opts.name, "name", "", "Display name for the spawned session (default: derived from the PR title)")
 	cmd.Flags().BoolVar(&opts.noTakeover, "no-takeover", false, "Own mode: refuse if another active session owns the PR")
 	return cmd
@@ -241,9 +245,14 @@ stated in the spawn output, the session prompt, and ` + "`ao session get`" + `.`
 
 func (c *commandContext) reviewPR(cmd *cobra.Command, ref string, opts reviewPROptions) error {
 	switch opts.mode {
+	case "standalone":
+		if opts.project != "" || opts.name != "" || opts.noTakeover {
+			return usageError{errors.New("standalone review does not accept session or ownership options")}
+		}
+		return c.standaloneReview(cmd, []string{ref}, false)
 	case "", reviewModeOwn, reviewModeForeign:
 	default:
-		return usageError{fmt.Errorf(`--mode must be "own" or "foreign"`)}
+		return usageError{fmt.Errorf(`--mode must be "own", "foreign" or "standalone"`)}
 	}
 	if opts.noTakeover && opts.mode == reviewModeForeign {
 		return usageError{fmt.Errorf("--no-takeover applies to own PRs only")}
@@ -1091,4 +1100,58 @@ func readReviewItems(cmd *cobra.Command, path string) ([]submitReviewItem, error
 		return nil, usageError{errors.New("usage: --reviews requires at least one review result")}
 	}
 	return reviews, nil
+}
+
+// A missing URL lists the queue, even inside a worker session.
+func newStandaloneReviewCommand(ctx *commandContext) *cobra.Command {
+	var asJSON bool
+	cmd := &cobra.Command{
+		Use:   "standalone [github-pr-url]",
+		Short: "Request an independent PR review or list saved jobs (no worker or claim)",
+		Args:  atMostOneArg,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return ctx.standaloneReview(cmd, args, asJSON)
+		},
+	}
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output jobs as JSON")
+	return cmd
+}
+
+func (ctx *commandContext) standaloneReview(cmd *cobra.Command, args []string, asJSON bool) error {
+	var res struct {
+		Jobs []domain.StandaloneReview `json:"jobs"`
+	}
+	const path = "reviews/standalone"
+	var err error
+	if len(args) == 0 {
+		err = ctx.getJSON(cmd.Context(), path, &res)
+	} else {
+		if _, _, _, _, parseErr := cliParsePRURL(args[0]); parseErr != nil {
+			return usageError{parseErr}
+		}
+		err = ctx.postJSON(cmd.Context(), path, map[string]string{"prUrl": args[0]}, &res)
+	}
+	if err != nil {
+		return err
+	}
+	out := cmd.OutOrStdout()
+	if asJSON {
+		return writeJSON(out, res)
+	}
+	if len(res.Jobs) == 0 {
+		fmt.Fprintln(out, "No standalone reviews.")
+	}
+	for _, job := range res.Jobs {
+		r := job.Run
+		fmt.Fprintf(out, "%s  %s  %s\nhead %s  base %s\nAO verdict %s  publication %s  GitHub %s %s\nrouting %s\n", r.PRURL, r.ID, job.Phase, r.TargetSHA, job.BaseSHA, r.Verdict, r.PublishState, r.GithubReviewState, r.GithubReviewID, job.Routing)
+		for _, line := range []string{job.Problem, r.PublishError, r.Body} {
+			if line != "" {
+				fmt.Fprintln(out, domain.SanitizeControlChars(line))
+			}
+		}
+		for _, f := range r.Findings {
+			fmt.Fprintf(out, "%s:%d %s\n", domain.SanitizeControlChars(f.Path), f.Line, domain.SanitizeControlChars(f.Body))
+		}
+	}
+	return nil
 }

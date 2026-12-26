@@ -1,3 +1,4 @@
+import { StandaloneReviews } from "./StandaloneReviews";
 import { useMemo, useState, type ReactNode } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useTranslation } from "react-i18next";
@@ -415,6 +416,7 @@ export function OverviewPage() {
 						])}
 					</div>
 				</header>
+				<StandaloneReviews />
 				<OverviewResources />
 				<div className="px-4 py-3">
 					{workspacesQuery.isError ? (

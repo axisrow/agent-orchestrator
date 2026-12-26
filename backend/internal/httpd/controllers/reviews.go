@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -114,6 +115,8 @@ type ReviewsController struct {
 // Register mounts the review routes on the supplied router.
 func (c *ReviewsController) Register(r chi.Router) {
 	r.Post("/reviews/{reviewSessionID}/activity", c.activity)
+	r.Get("/reviews/standalone", c.standalone)
+	r.Post("/reviews/standalone", c.standalone)
 	r.Get("/sessions/{sessionId}/reviews", c.list)
 	r.Post("/sessions/{sessionId}/reviews/trigger", c.trigger)
 	r.Post("/sessions/{sessionId}/reviews/rerequest", c.rerequest)
@@ -512,4 +515,41 @@ func writeReviewError(w http.ResponseWriter, r *http.Request, err error) {
 		envelope.CaptureError(r, err)
 		envelope.WriteAPIError(w, r, http.StatusInternalServerError, "internal", "REVIEW_OPERATION_FAILED", "Review operation failed", map[string]any{"detail": err.Error()})
 	}
+}
+
+type StandaloneReviewInput struct {
+	PRURL string `json:"prUrl"`
+}
+type StandaloneReviewsResponse struct {
+	Jobs []domain.StandaloneReview `json:"jobs"`
+}
+
+func (c *ReviewsController) standalone(w http.ResponseWriter, r *http.Request) {
+	svc, ok := c.Svc.(interface {
+		RequestStandalone(context.Context, string) (domain.StandaloneReview, error)
+		ListStandalone(context.Context) ([]domain.StandaloneReview, error)
+	})
+	if !ok {
+		apispec.NotImplemented(w, r, r.Method, "/api/v1/reviews/standalone")
+		return
+	}
+	var out StandaloneReviewsResponse
+	var err error
+	if r.Method == http.MethodPost {
+		var in StandaloneReviewInput
+		if decodeJSON(r, &in) != nil {
+			envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_BODY", "Invalid request body", nil)
+			return
+		}
+		var job domain.StandaloneReview
+		job, err = svc.RequestStandalone(r.Context(), in.PRURL)
+		out.Jobs = []domain.StandaloneReview{job}
+	} else {
+		out.Jobs, err = svc.ListStandalone(r.Context())
+	}
+	if err != nil {
+		writeReviewError(w, r, err)
+		return
+	}
+	envelope.WriteJSON(w, http.StatusOK, out)
 }

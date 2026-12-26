@@ -461,3 +461,31 @@ func (m *Provider) FindOpenPRsByBaseBranch(ctx context.Context, repo ports.SCMRe
 	}
 	return lister.FindOpenPRsByBaseBranch(ctx, repo, base)
 }
+
+func (m *Provider) reviewSource(ref ports.SCMPRRef) (ports.SCMReviewSource, error) {
+	p, err := m.resolve(ref.Repo.Provider)
+	if err != nil {
+		return nil, err
+	}
+	source, ok := p.(ports.SCMReviewSource)
+	if !ok {
+		return nil, ports.ErrSCMUnsupported
+	}
+	return source, nil
+}
+
+func (m *Provider) ReviewTarget(ctx context.Context, ref ports.SCMPRRef) (ports.SCMPRObservation, error) {
+	source, err := m.reviewSource(ref)
+	if err != nil {
+		return ports.SCMPRObservation{}, err
+	}
+	return source.ReviewTarget(ctx, ref)
+}
+
+func (m *Provider) ReviewPatch(ctx context.Context, ref ports.SCMPRRef, base, head string) (string, error) {
+	source, err := m.reviewSource(ref)
+	if err != nil {
+		return "", err
+	}
+	return source.ReviewPatch(ctx, ref, base, head)
+}

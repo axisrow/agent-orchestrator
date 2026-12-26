@@ -235,3 +235,13 @@ type ReviewerHandle struct {
 	Harness   ReviewerHarness
 	HandleID  string
 }
+
+// StandaloneReview keeps the provider revision separate from worker ownership.
+// Run.SessionID is always empty. A completed verdict describes this pair only.
+type StandaloneReview struct {
+	Run     ReviewRun `json:"run"`
+	BaseSHA string    `json:"baseSha"`
+	Phase   string    `json:"phase"`
+	Routing string    `json:"routing"`
+	Problem string    `json:"problem,omitempty"`
+}
