@@ -10,6 +10,9 @@ import (
 // TelemetryLevel is the severity of a telemetry event.
 type TelemetryLevel string
 
+// ClaudeQuotaEvent is retained only in local telemetry.
+const ClaudeQuotaEvent = "ao.session.claude_quota"
+
 const (
 	// TelemetryLevelDebug marks verbose diagnostic events.
 	TelemetryLevelDebug TelemetryLevel = "debug"

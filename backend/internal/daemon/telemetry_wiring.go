@@ -57,6 +57,6 @@ func newTelemetrySink(cfg config.Config, store *sqlite.Store, log *slog.Logger) 
 	// The kill switch sits outermost on the remote chain so a silenced stream
 	// costs nothing downstream: no aggregation window, no rate-limit slot, no
 	// export. Local storage is unaffected, so silenced events stay debuggable.
-	denied := telemetryadapter.NewDenylistSink(aggregated, cfg.Telemetry.DisabledEvents)
+	denied := telemetryadapter.NewDenylistSink(aggregated, append([]string{ports.ClaudeQuotaEvent}, cfg.Telemetry.DisabledEvents...))
 	return telemetryadapter.NewFanoutSink(local, denied)
 }

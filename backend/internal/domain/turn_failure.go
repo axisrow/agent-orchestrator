@@ -103,13 +103,9 @@ func ParseTurnRefusal(details, class string, now time.Time) TurnRefusal {
 	details = strings.Join(strings.Fields(details), " ")
 	if m := turnRefusalRe.FindStringSubmatch(details); m != nil {
 		refusal.ProviderCode, _ = strconv.Atoi(m[1])
-		switch refusal.ProviderCode {
-		case 1302:
-			refusal.Reason = TurnRefusalRateLimit
-		case 1308:
-			refusal.Reason, refusal.ResetAt = TurnRefusalUsageLimit, parseTurnReset(m[2], now)
-		case 1311:
-			refusal.Reason = TurnRefusalModelUnavailable
+		refusal.Reason = providerRefusalReason(refusal.ProviderCode)
+		if refusal.Reason == TurnRefusalUsageLimit {
+			refusal.ResetAt = parseTurnReset(m[2], now)
 		}
 	}
 	if refusal.Reason == "" {
@@ -121,6 +117,30 @@ func ParseTurnRefusal(details, class string, now time.Time) TurnRefusal {
 		}
 	}
 	return refusal
+}
+
+// RefusalReason returns only known reasons, including for older facts that
+// carried the provider code without a reason.
+func (f TurnFailure) RefusalReason() string {
+	if reason := providerRefusalReason(f.ProviderCode); reason != "" {
+		return reason
+	}
+	return TurnRefusalReason(f.Reason, f.Class, f.Code)
+}
+
+// providerRefusalReason maps the documented structured code without requiring
+// a provider message or request ID.
+func providerRefusalReason(code int) string {
+	switch code {
+	case 1302:
+		return TurnRefusalRateLimit
+	case 1308:
+		return TurnRefusalUsageLimit
+	case 1311:
+		return TurnRefusalModelUnavailable
+	default:
+		return ""
+	}
 }
 
 // TurnRefusalReason validates a delivered refusal reason against the known

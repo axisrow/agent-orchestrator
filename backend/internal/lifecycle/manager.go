@@ -1071,7 +1071,7 @@ retryProjection:
 		(s.AgentSessionID != "" && rec.Metadata.AgentSessionIDLaunchID != s.LaunchID) ||
 		(s.TranscriptPath != "" && rec.Metadata.NativeTranscriptPath != s.TranscriptPath) ||
 		checkpointChanged || subagentFacts != storedSubagentFacts
-	nativeEvents := m.nativeIdentityEvents(rec, s, now)
+	postCommitEvents := m.nativeIdentityEvents(rec, s, now)
 	toolFlightBeforeProjection := cloneToolFlight(m.flights[id])
 	// Hooks post from their own processes and are stamped when they fire, so one
 	// can reach AO after a later one: a delivered prompt's user-prompt-submit
@@ -1094,6 +1094,17 @@ retryProjection:
 	// persists it even when the activity state itself is unchanged.
 	if s.Valid {
 		if m.foldTurnFailure(ctx, &checkpoint, rec, s, now) {
+			// Only queue new failures. The existing post-commit path discards
+			// events on a lost projection and duplicate deliveries never fold.
+			if f := checkpoint.TurnFailure; m.telemetry != nil && rec.Harness == domain.HarnessClaudeCode && f != nil && f.Code == 429 {
+				postCommitEvents = append(postCommitEvents, ports.TelemetryEvent{
+					Name: ports.ClaudeQuotaEvent, Source: "lifecycle", OccurredAt: f.At, Level: ports.TelemetryLevelInfo,
+					SessionID: &rec.ID, Payload: map[string]any{
+						"httpStatus": f.Code, "providerCode": f.ProviderCode,
+						"reason": f.RefusalReason(),
+					},
+				})
+			}
 			metadataChanged = true
 		}
 		if keepTurnFailureFacts(rec.Harness, &checkpoint) {
@@ -1145,7 +1156,7 @@ retryProjection:
 			goto retryProjection
 		}
 		m.mu.Unlock()
-		for _, ev := range nativeEvents {
+		for _, ev := range postCommitEvents {
 			m.emitTelemetry(ctx, ev)
 		}
 		return nil
@@ -1193,7 +1204,7 @@ retryProjection:
 				return nil
 			}
 			m.mu.Unlock()
-			for _, ev := range nativeEvents {
+			for _, ev := range postCommitEvents {
 				m.emitTelemetry(ctx, ev)
 			}
 			return m.acknowledgeAgentSwitchTarget(ctx, id, s, now)
@@ -1269,7 +1280,7 @@ retryProjection:
 	if err := m.acknowledgeAgentSwitchTarget(ctx, id, s, now); err != nil {
 		return err
 	}
-	for _, ev := range nativeEvents {
+	for _, ev := range postCommitEvents {
 		m.emitTelemetry(ctx, ev)
 	}
 	for _, ev := range waitingEvents {
@@ -1749,7 +1760,7 @@ func (m *Manager) emitTelemetry(ctx context.Context, ev ports.TelemetryEvent) {
 	if m.telemetry == nil {
 		return
 	}
-	if ev.RequestID == "" {
+	if ev.RequestID == "" && ev.Name != ports.ClaudeQuotaEvent {
 		ev.RequestID = reqid.FromContext(ctx)
 	}
 	m.telemetry.Emit(ctx, ev)

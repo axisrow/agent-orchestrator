@@ -22,9 +22,17 @@ transcript records through the current turn or omit them. Terminal fallback
 expects a Claude composer and a final error frame. An answer consisting
 entirely of a verbatim banner can look identical to a genuine stop.
 
-For Go integration, reuse the session snapshots in
-`backend/internal/cli/session_audit.go`, the current-frame checks in
-`backend/internal/stateaudit/screen.go` and the structured refusal in
-`backend/internal/domain/turn_failure.go`. The existing lifecycle code
-clears stored failures on later successful turns. This replay only returns
-sanitized rows. It changes no daemon event storage or logging.
+## Go CLI
+
+The Go command `ao quota list --json` reads the daemon's active session
+list and rendered screens using the same two snapshots as `ao session audit`.
+It prefers the current `turnFailure` and never reads transcript files.
+A later successful turn clears that fact. A terminal without usable
+evidence is reported as unverified. The command never sends input.
+
+With event telemetry enabled, the daemon records a new Claude HTTP 429
+as `ao.session.claude_quota` in local SQLite through the existing best-effort
+sink. A duplicate delivery does not add another record. The event includes
+the AO session ID, time, HTTP status, provider code and validated reason.
+It excludes request IDs and provider text and is blocked from remote export.
+A terminal-only observation does not create an event.
