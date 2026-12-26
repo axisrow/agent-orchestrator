@@ -2933,6 +2933,8 @@
 	"overview.waiting": "Wartend",
 	"overview.waitGate": "Wartet auf Freigabe",
 	"overview.waitTest": "Wartet auf QA",
+	"overview.waitCI": "Wartet auf CI",
+	"overview.waitCheck": "Wartet auf QA / CI",
 	"overview.waitQuota": "Wartet auf Kontingent",
 	"overview.working": "Arbeitet",
 	"overview.runningCount": "Laufend ({{count}})",

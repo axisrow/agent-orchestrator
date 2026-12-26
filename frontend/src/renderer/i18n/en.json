@@ -1971,6 +1971,8 @@
 	"overview.waiting": "Waiting",
 	"overview.waitGate": "Waiting for gate",
 	"overview.waitTest": "Waiting for QA",
+	"overview.waitCI": "Waiting for CI",
+	"overview.waitCheck": "Waiting for QA / CI",
 	"overview.waitQuota": "Waiting for quota",
 	"overview.working": "Working",
 	"overview.runningCount": "Running ({{count}})",

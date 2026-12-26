@@ -57,7 +57,7 @@ function overviewState(session: WorkspaceSession) {
 	if (session.activity?.state === "waiting_input" && (reason === "usage_limit" || reason === "rate_limit")) return "quota";
 	if (state === "idle") {
 		if (session.qaWaitUnavailable || !session.activity || session.activity.state === "unknown" || session.status === "no_signal") return "unknown";
-		if (session.activity.state === "idle" && session.qaWait) return "test";
+		if (session.activity.state === "idle" && (session.qaWait || session.watchedCI?.state === "pending")) return "test";
 		if (session.activity.state === "idle" && session.stackMergeGateUrl) return "gate";
 	}
 	return state;
@@ -77,7 +77,7 @@ function matchesStatusFilter(session: WorkspaceSession, filter: StatusFilter): b
 	return filter === state || filter === workerBucket(state);
 }
 
-const waitLabels = { gate: "overview.waitGate", test: "overview.waitTest", quota: "overview.waitQuota" } as const;
+const waitLabels = { gate: "overview.waitGate", test: "overview.waitCheck", quota: "overview.waitQuota" } as const;
 
 // Whether the session's merge gate is open, and the one fact holding it shut
 // when it is not. Reads the same facts the PR card's ao merge flow reads:
@@ -92,6 +92,7 @@ function overviewMergeGate(session: WorkspaceSession, t: (key: MessageKey, value
 	if (pr.state === "closed") return t("displayStatus.closedWithoutMerge");
 	if (pr.state === "draft") return t("overview.gateDraft");
 	if (session.qaWait?.prUrl === pr.url) return t("overview.waitTest");
+	if (session.watchedCI?.prUrl === pr.url && session.watchedCI.state === "pending") return t("overview.waitCI");
 	if (prCanMerge(pr)) return t("overview.gateOpen");
 	if (pr.review.decision === "changes_requested") return t("overview.gateChanges");
 	if (pr.review.decision === "review_required") return t("overview.gateReview");
@@ -738,12 +739,19 @@ function SessionRow({
 	const label = state === "unknown" ? t("activity.unknown")
 		: state === "running" ? t("overview.working")
 		: state === "provisioning" ? t("overview.stageSpawning")
-		: state === "gate" || state === "test" || state === "quota" ? t(waitLabels[state])
+		: state === "test" ? t(session.qaWait ? "overview.waitTest" : "overview.waitCI")
+		: state === "gate" || state === "quota" ? t(waitLabels[state])
 		: sessionLifecycleStateView(state, (key) => t(key as MessageKey)).label;
 	const gate = state !== "exited" && state !== "unknown" && session.stackMergeGateUrl
 		? session.prs.find((item) => item.url === session.stackMergeGateUrl && item.state === "open")
 		: undefined;
 	const qa = state === "test" ? session.qaWait : undefined;
+	const ci = session.activity?.state === "idle" && (state === "test" || state === "idle" || state === "gate") ? session.watchedCI : undefined;
+	const ciLabel = ci?.state === "pending" ? t("overview.waitCI")
+		: ci?.state === "passing" ? `CI · ${t("pr.ci.passing")}`
+		: ci?.state === "failing" ? `CI · ${t("pr.ci.failing")}`
+		: `CI · ${t("inspector.review.cancelled")}`;
+	const ciDetails = ci && [ciLabel, ci.name, session.id, ci.headSha, ci.since].join(" · ");
 	const pr = sortedPRs(session)[0];
 	// Older daemons only expose the session lane. With multiple PRs
 	// it may describe a different link, so omit it in that case.
@@ -830,6 +838,11 @@ function SessionRow({
 					{t("overview.columnGate")} #{gate.number}
 				</AppLink>
 			)}
+			{ci && (
+				<AppLink href={ci.url} title={ciDetails} aria-label={ciDetails} target="_blank" rel="noopener noreferrer" className="relative z-[1] shrink-0 text-xs text-muted-foreground hover:underline">
+					{ciLabel} · {formatTimeTerse(ci.since)}
+				</AppLink>
+			)}
 			<span className="relative z-[1] w-44 shrink-0 truncate text-xs text-muted-foreground" title={label}>
 				{qa ? (
 					<button
@@ -840,7 +853,7 @@ function SessionRow({
 					>
 						{label} #{qa.prNumber} · {formatTimeTerse(qa.startedAt)}
 					</button>
-				) : label}
+				) : ci?.state === "pending" ? ci.name : label}
 			</span>
 			<span className="relative z-[1] w-16 shrink-0 text-right">
 				{worktree ? (

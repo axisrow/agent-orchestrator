@@ -2915,6 +2915,8 @@
 	"overview.waiting": "等待中",
 	"overview.waitGate": "等待放行",
 	"overview.waitTest": "等待 QA 测试",
+	"overview.waitCI": "等待 CI 测试",
+	"overview.waitCheck": "等待 QA / CI 测试",
 	"overview.waitQuota": "等待配额",
 	"overview.working": "工作中",
 	"overview.runningCount": "运行中 ({{count}})",

@@ -221,6 +221,7 @@ type outputTypeReconciler interface {
 // session operations to the internal sessionmanager.Manager and owns read-model
 // assembly, including user-facing display status derivation.
 type Service struct {
+	ciWatches ciWatchCache
 	manager   commander
 	store     Store
 	prClaimer ports.PRClaimer
@@ -1647,6 +1648,7 @@ func (s *Service) toSessionWithFacts(ctx context.Context, rec domain.SessionReco
 		Status:            deriveStatus(rec, prs, runs, now, s.harnessSignals(rec.Harness)),
 		SCMStatus:         deriveSCMStatus(prs, runs),
 		StackMergeGateURL: stackMergeGate(prs, runs),
+		WatchedCI:         s.watchedCI(ctx, rec, prs),
 		KanbanColumn:      presentation.Column,
 		DisplayStatus:     presentation.DisplayStatus,
 		TerminalHandleID:  rec.Metadata.RuntimeHandleID,

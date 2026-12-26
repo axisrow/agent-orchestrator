@@ -2148,6 +2148,8 @@
 	"overview.waiting": "Ждут",
 	"overview.waitGate": "Ждёт гейта",
 	"overview.waitTest": "Ждёт тест QA",
+	"overview.waitCI": "Ожидает CI/стенда",
+	"overview.waitCheck": "Ожидает QA / CI",
 	"overview.waitQuota": "Ждёт квоту",
 	"overview.working": "Работает",
 	"overview.runningCount": "Выполняются ({{count}})",

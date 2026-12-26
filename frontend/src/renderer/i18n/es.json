@@ -2971,6 +2971,8 @@
 	"overview.waiting": "En espera",
 	"overview.waitGate": "Espera validación",
 	"overview.waitTest": "Espera QA",
+	"overview.waitCI": "Espera CI",
+	"overview.waitCheck": "Espera QA / CI",
 	"overview.waitQuota": "Espera cuota",
 	"overview.working": "Trabajando",
 	"overview.runningCount": "En ejecución ({{count}})",

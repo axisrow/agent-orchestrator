@@ -286,6 +286,29 @@ describe("OverviewPage", () => {
 		expect(screen.getByTestId("overview-running-count")).toHaveTextContent("Running (2)");
 	});
 
+	it.each([
+		["pending", "Waiting for CI"],
+		["passing", "CI · Passing"],
+		["failing", "CI · Failing"],
+		["cancelled", "CI · Cancelled"],
+	] as const)("shows a verified watch separately from PR status (%s)", (state, label) => {
+		const url = "https://github.com/acme/app/actions/runs/123";
+		const prUrl = "https://github.com/acme/app/pull/912";
+		const since = "2026-12-26T01:02:03Z";
+		const gate = "https://github.com/acme/app/pull/911";
+		h.workspaces = [{ ...workspaces()[0], sessions: [session({
+			id: "worker-7", status: "ci_failed",
+			stackMergeGateUrl: state === "pending" ? gate : undefined,
+			prs: [pr({ number: 911, url: gate }), pr({ number: 912, url: prUrl, ci: "failing" })],
+			watchedCI: { state, name: "stand", headSha: "abc123", url, prUrl, since },
+		})] }];
+		renderPage();
+		const counts = within(screen.getByTestId("overview-worker-counts"));
+		expect(counts.getByText(state === "pending" ? "Waiting for QA / CI (1)" : "Idle (1)")).toBeInTheDocument();
+		expect(screen.getByRole("link", { name: [label, "stand", "worker-7", "abc123", since].join(" · ") })).toHaveAttribute("href", url);
+		if (state === "pending") expect(screen.getByRole("link", { name: "Merge gate #911" })).toHaveAttribute("href", gate);
+	});
+
 	it("partitions seven workers and clears waits on the next snapshot (#511)", async () => {
 		const user = userEvent.setup();
 		const now = "2026-12-26T01:02:03Z";
@@ -309,7 +332,7 @@ describe("OverviewPage", () => {
 		h.workspaces = [{ ...workspaces()[0], sessions: workers }];
 		renderPage();
 		const counts = within(screen.getByTestId("overview-worker-counts"));
-		for (const text of ["Running (1)", "Waiting (3)", "Waiting for gate (1)", "Waiting for QA (1)", "Waiting for quota (1)", "Idle (1)", "Unknown (1)", "Exited (1)"]) {
+		for (const text of ["Running (1)", "Waiting (3)", "Waiting for gate (1)", "Waiting for QA / CI (1)", "Waiting for quota (1)", "Idle (1)", "Unknown (1)", "Exited (1)"]) {
 			expect(counts.getByText(text)).toBeInTheDocument();
 		}
 		expect(screen.getByRole("button", { name: "idle" }).closest("div")).toHaveTextContent("Idle");

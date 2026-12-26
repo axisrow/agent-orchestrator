@@ -5121,6 +5121,7 @@ export interface components {
             turnToolInflightName?: string;
             /** Format: date-time */
             updatedAt: string;
+            watchedCI?: components["schemas"]["WatchedCI"];
             /** @enum {string} */
             workspaceCleanup?: "pending" | "removed" | "preserved_dirty" | "failed" | "not_applicable";
         };
@@ -6913,6 +6914,8 @@ export interface components {
         SetActivityRequest: {
             /** @description Native agent session identifier used to resume its transcript. */
             agentSessionId?: string;
+            /** @description GitHub Actions run explicitly watched by a background shell. Never a command or its output. */
+            ciWatchUrl?: string;
             /**
              * @description Whether the main-turn boundary came from a human or AO coordination.
              * @enum {string}
@@ -7479,6 +7482,16 @@ export interface components {
             account?: components["schemas"]["AgentAccountResponse"];
             /** @enum {string} */
             status: "waiting" | "complete" | "duplicate" | "mismatch";
+        };
+        WatchedCI: {
+            headSha: string;
+            name: string;
+            prUrl: string;
+            /** Format: date-time */
+            since: string;
+            /** @enum {string} */
+            state: "pending" | "passing" | "failing" | "cancelled";
+            url: string;
         };
         WorkspaceCommitSummary: {
             author: string;

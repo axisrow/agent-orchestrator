@@ -2410,3 +2410,33 @@ func TestClaudeHookArtifactNudgeFailsOpen(t *testing.T) {
 		t.Fatalf("stdout=%q err=%v", stdout, err)
 	}
 }
+
+func TestHooksBackgroundCIWatch(t *testing.T) {
+	t.Setenv("AO_SESSION_ID", "ao-7")
+	t.Setenv("AO_RUNTIME_LAUNCH_ID", "launch-3")
+	cfg := setConfigEnv(t)
+	srv, capture := activityServer(t, http.StatusOK, `{"ok":true}`)
+	writeRunFileFor(t, cfg, srv)
+	for _, tc := range []struct{ command, task, want string }{
+		{"gh run watch 123 -R acme/app --exit-status", "bg-1", "https://github.com/acme/app/actions/runs/123"},
+		{"echo gh run watch 123 -R acme/app", "bg-1", ""},
+		{"gh run watch 123 -R acme/app", "", ""},
+		{"gh run watch 123 -R acme/app; echo secret", "bg-1", ""},
+	} {
+		input := `{"session_id":"native","tool_name":"Bash","tool_use_id":"tool-1","tool_input":{"command":"` + tc.command + `","run_in_background":true},"tool_response":{"backgroundTaskId":"` + tc.task + `","stdout":"private"}}`
+		_, _, err := executeCLI(t, Deps{In: strings.NewReader(input), ProcessAlive: func(int) bool { return true }}, "hooks", "claude-code", "post-tool-use")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body setActivityAPIRequest
+		if err := json.Unmarshal([]byte(capture.body), &body); err != nil {
+			t.Fatal(err)
+		}
+		if body.State != "active" || body.AgentSessionID != "native" || body.LaunchID != "launch-3" || body.ToolUseID != "tool-1" {
+			t.Fatal("missing interactive hook identity")
+		}
+		if body.CIWatchURL != tc.want || strings.Contains(string(capture.body), "private") || strings.Contains(string(capture.body), "bg-1") {
+			t.Fatalf("watch=%q want %q or leaked payload", body.CIWatchURL, tc.want)
+		}
+	}
+}

@@ -2933,6 +2933,8 @@
 	"overview.waiting": "待機中",
 	"overview.waitGate": "ゲート待ち",
 	"overview.waitTest": "QA 待ち",
+	"overview.waitCI": "CI 待ち",
+	"overview.waitCheck": "QA / CI 待ち",
 	"overview.waitQuota": "クォータ待ち",
 	"overview.working": "作業中",
 	"overview.runningCount": "実行中 ({{count}})",

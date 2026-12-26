@@ -125,6 +125,7 @@ export function toWorkspaceSession(
 		statusReadiness,
 		stackMergeGateUrl: session.stackMergeGateUrl,
 		qaWaitUnavailable: session.qaWaitUnavailable,
+		watchedCI: session.watchedCI,
 		qaWait: session.qaWait,
 		turnFailure: session.turnFailure,
 		provisionState: session.provisionState,

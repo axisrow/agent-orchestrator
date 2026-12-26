@@ -172,6 +172,7 @@ export type WorkspaceSession = {
 	displayStatus?: string;
 	stackMergeGateUrl?: string;
 	qaWaitUnavailable?: boolean;
+	watchedCI?: components["schemas"]["WatchedCI"];
 	qaWait?: components["schemas"]["QAWait"];
 	turnFailure?: components["schemas"]["DomainTurnFailure"];
 	statusReadiness?: "checking" | "ready" | "unavailable";
