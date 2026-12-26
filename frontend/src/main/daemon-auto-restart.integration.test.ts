@@ -6,15 +6,16 @@ import vm from "node:vm";
 import ts from "typescript";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { daemonExitWasUngraceful, planDaemonAutoRestart } from "./daemon-auto-restart";
-import { keepDaemonAlive } from "./daemon-owner";
+import { resolveDaemonFromPort, resolveDaemonFromRunFile } from "../shared/daemon-attach";
+import { keepDaemonAlive, shouldLinkOnAttach } from "./daemon-owner";
 import { createListenPortScanner, parseRunFile } from "../shared/daemon-discovery";
-import { browserDaemonOwnershipDecision, browserRuntimeRecoveryDecision, keepAliveForReplacement, portHolderPidToReplace, shouldReplaceDaemonForStartup } from "../shared/daemon-takeover";
+import { browserDaemonOwnershipDecision, browserRuntimeRecoveryDecision, keepAliveForReplacement, portHolderPidToReplace, RUN_FILE_START_SKEW_MS, shouldReplaceDaemonForStartup } from "../shared/daemon-takeover";
 
 const source = ts.createSourceFile("main.ts", readFileSync(new URL("../main.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
 const functions = new Set([
 	"startDaemon", "startDaemonInner", "killDaemon", "readRunFileState", "cancelDaemonAutoRestart",
 	"scheduleDaemonAutoRestart", "daemonAutoRestartMarkerMatches", "stopDaemon", "reportDaemonRestartFailure", "startDaemonForRestart", "restartDaemon",
-	"refreshDaemonStatus", "handleBrowserRuntimeRejection",
+	"refreshDaemonStatus", "handleBrowserRuntimeRejection", "inspectExistingDaemon", "inspectDaemonPort",
 	"gracefullyReplaceDaemonForBrowser", "waitForDaemonExit",
 ]);
 const controllerSource = source.statements.filter((node) => {
@@ -27,7 +28,8 @@ const controllerSource = source.statements.filter((node) => {
 	const channel = call.arguments[0];
 	return ts.isStringLiteral(channel) && (
 		(target === "ipcMain.handle" && ["daemon:start", "daemon:stop", "daemon:restart", "daemon:getStatus"].includes(channel.text)) ||
-		(target === "app.on" && channel.text === "before-quit")
+		(target === "app.on" && channel.text === "before-quit") ||
+		(target === "process.on" && channel.text === "exit")
 	);
 }).map((node) => node.getText(source)).join("\n");
 const controller = ts.transpileModule(controllerSource, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
@@ -38,7 +40,7 @@ function deferred<T>() {
 	return { promise, resolve };
 }
 
-function setup() {
+function setup(service = false) {
 	let marker: string | Error = JSON.stringify({ pid: 42, port: 3001 });
 	const read = vi.fn(async () => {
 		if (marker instanceof Error) throw marker;
@@ -56,12 +58,15 @@ function setup() {
 	});
 	const ipc = new Map<string, () => Promise<unknown> | unknown>();
 	const app = new EventEmitter();
+	const processEvents = new EventEmitter();
 	Object.assign(app, { isPackaged: false, getAppPath: () => "/owned/lab" });
 	const fetchMock = vi.fn(async (): Promise<unknown> => ({ ok: true, status: 202 }));
 	const probe = vi.fn(async (): Promise<unknown> => null);
 	const kill = vi.fn();
+	const processStart = vi.fn(async (): Promise<number | null> => null);
 	const inspect = vi.fn(async (): Promise<unknown> => null);
-	const direct = vi.fn(async (): Promise<unknown> => null);
+	const direct = vi.fn(async (_deps: Parameters<typeof resolveDaemonFromPort>[0]): Promise<unknown> => null);
+	const identity = vi.fn((): string | null => service ? "Different bundled binary" : null);
 	const stage = vi.fn(async (): Promise<void> => undefined);
 	const supervisorDisposed = vi.fn();
 	const establishSupervisorLink = vi.fn();
@@ -70,20 +75,20 @@ function setup() {
 	const context = vm.createContext({
 		console, Date, setTimeout, clearTimeout, setInterval, clearInterval, Buffer, path,
 		openSync: vi.fn(() => 73), closeSync: vi.fn(),
-		process: { env, platform: "linux", resourcesPath: "/owned/lab", kill },
+		process: { on: processEvents.on.bind(processEvents), env, platform: "linux", resourcesPath: "/owned/lab", kill },
 		os: { homedir: () => "/owned/home" }, app, ipcMain: { handle: (name: string, handler: () => unknown) => ipc.set(name, handler) },
 		browserQuitRequested: false, daemonOutput: "", supervisorLink: { dispose: supervisorDisposed }, appRunId: "test-app",
 		browserRuntimeRecoveryDecision, browserRuntimeRecoveryAttempted: false,
 		forceReplaceAdoptedRequested: false, cachedShellEnv: {}, earlyShellEnvProbe: null,
 		repairDevAcpRuntime: async () => undefined, ensureShellEnv: async () => undefined,
-		resolveDaemonLaunch: () => ({ command: "/owned/ao", args: [], cwd: "/owned/data", source: "override", shell: false }),
-		daemonLaunchEnv: () => ({}), inspectExistingDaemon: inspect, browserDaemonOwnershipDecision,
+		resolveDaemonLaunch: () => ({ command: "/owned/ao", args: [], cwd: "/owned/data", source: service ? "bundled" : "override", shell: false }),
+		daemonLaunchEnv: () => ({}), resolveDaemonFromRunFile, browserDaemonOwnershipDecision,
 		shouldReplaceDaemonForStartup, keepAliveForReplacement, fetch: fetchMock,
-		shouldLinkOnAttach: () => false, establishSupervisorLink, resolveDaemonFromPort: direct,
-		resolvedDaemonPort: () => 3001, readDaemonProbe: probe, daemonIdentityError: () => null,
+		shouldLinkOnAttach, establishSupervisorLink, resolveDaemonFromPort: direct,
+		resolvedDaemonPort: () => 3001, readDaemonProbe: probe, daemonIdentityError: identity,
 		runFilePath: () => "/owned/running.json", parseRunFile, readFile: read, rm: unlink,
-		portHolderPidToReplace, readProcessStartMs: async () => null, processAlive: () => false,
-		existsSync: () => true, ensureBundledTmuxStaged: stage, keepDaemonAlive,
+		portHolderPidToReplace, RUN_FILE_START_SKEW_MS, readProcessStartMs: processStart, processAlive: () => service,
+		mkdir: vi.fn(), existsSync: () => true, ensureBundledTmuxStaged: stage, keepDaemonAlive,
 		spawn, daemonEnv, browserRuntimeToken: "test-only", createListenPortScanner,
 		RUN_FILE_FRESHNESS_SKEW_MS: 1000, RUN_FILE_POLL_MS: 100, PORT_DISCOVERY_TIMEOUT_MS: 5000,
 		DAEMON_REPLACE_SHUTDOWN_WINDOW_MS: 8000, DAEMON_REPLACE_TOTAL_BUDGET_MS: 60000, DAEMON_REPLACE_KILL_WINDOW_MS: 2000, DAEMON_REPLACE_POLL_MS: 100,
@@ -94,14 +99,16 @@ function setup() {
 		disposeBrowserStreamLink: vi.fn(), trayLifecycle: { dispose: vi.fn() },
 	});
 	vm.runInContext(`${controller}\nfunction setDaemonStatus(status) { daemonStatus = status; }`, context);
+	if (!service) context.inspectExistingDaemon = inspect;
 	return {
-		read, unlink, spawn, children, fetch: fetchMock, probe, kill, inspect, direct, stage, supervisorDisposed, establishSupervisorLink, daemonEnv, env,
+		read, unlink, spawn, children, processStart, fetch: fetchMock, probe, kill, inspect, direct, identity, stage, supervisorDisposed, establishSupervisorLink, daemonEnv, env,
 		setMarker(value: string | Error) { marker = value; },
 		start: () => ipc.get("daemon:start")!(), stop: () => ipc.get("daemon:stop")!(), restart: () => ipc.get("daemon:restart")!(),
 		status: () => vm.runInContext("daemonStatus", context),
 		refresh: () => ipc.get("daemon:getStatus")!(),
 		rejectRuntime: () => vm.runInContext('handleBrowserRuntimeRejection("invalid-token")', context),
 		quit: () => app.emit("before-quit", { preventDefault: vi.fn() }),
+		exit: () => processEvents.emit("exit"),
 		crash(code: number | null = 1, signal: string | null = null) { children.at(-1)!.emit("exit", code, signal); },
 	};
 }
@@ -355,17 +362,144 @@ describe("main.ts daemon lifecycle wiring with controlled I/O", () => {
 		expect(h.spawn).toHaveBeenCalledTimes(1);
 	});
 
+	it.each(["persistent", "", undefined])("opens and quits without touching a service (owner %s)", async (owner) => {
+		const h = setup(true);
+		h.setMarker(JSON.stringify({ pid: 99, port: 4317, owner, appRunId: "previous-launch" }));
+		h.probe.mockResolvedValue({ pid: 99, executablePath: "/service/ao" });
+		const expected = { state: "ready", port: 4317, pid: 99, owner: owner || "headless" };
+		expect(await h.refresh()).toMatchObject(expected);
+		expect(await h.start()).toMatchObject(expected);
+		h.rejectRuntime();
+		h.quit();
+		h.exit();
+		await vi.advanceTimersByTimeAsync(6000);
+		expect(h.status()).toMatchObject(expected);
+		expect(h.establishSupervisorLink).not.toHaveBeenCalled();
+		expect(h.fetch).not.toHaveBeenCalled();
+		expect(h.kill).not.toHaveBeenCalled();
+		expect(h.unlink).not.toHaveBeenCalled();
+		expect(h.spawn).not.toHaveBeenCalled();
+	});
+
 	it.each([
-		{ name: "inherited persistent", inherit: true, owner: "persistent", initialEnv: undefined, nextEnv: undefined, keep: true },
-		{ name: "inherited headless", inherit: true, owner: undefined, initialEnv: undefined, nextEnv: undefined, keep: true },
-		{ name: "environment-selected persistent", inherit: false, owner: undefined, initialEnv: "1", nextEnv: "1", keep: true },
-		{ name: "ordinary app-owned", inherit: false, owner: undefined, initialEnv: undefined, nextEnv: undefined, keep: false },
-		{ name: "persistent after its environment flag is removed", inherit: false, owner: undefined, initialEnv: "1", nextEnv: undefined, keep: true },
-		{ name: "app-owned after its environment flag is enabled", inherit: false, owner: undefined, initialEnv: undefined, nextEnv: "1", keep: false },
-	])("preserves captured $name launch mode through automatic recovery", async ({ inherit, owner, initialEnv, nextEnv, keep }) => {
+		["missing", new Error("ENOENT")],
+		["malformed", "{"],
+		["stale", JSON.stringify({ pid: 42, port: 3001, owner: "app" })],
+	] as const)("keeps a direct attachment across refreshes with a %s marker", async (_, marker) => {
+		const h = setup(true);
+		h.setMarker(marker);
+		h.direct.mockImplementation(resolveDaemonFromPort);
+		h.identity.mockReturnValue(null);
+		h.probe.mockResolvedValue({ pid: 99 });
+		const expected = { state: "ready", pid: 99, port: 3001, owner: "headless" };
+		expect(await h.start()).toMatchObject(expected);
+		expect(await h.refresh()).toMatchObject(expected);
+		expect(await h.refresh()).toMatchObject(expected);
+		h.rejectRuntime();
+		expect(h.fetch).not.toHaveBeenCalled();
+		expect(h.establishSupervisorLink).not.toHaveBeenCalled();
+		expect(h.spawn).not.toHaveBeenCalled();
+		expect(h.kill).not.toHaveBeenCalled();
+	});
+
+	it("keeps checking a service when its valid marker disappears between polls", async () => {
+		const h = setup(true);
+		h.setMarker(JSON.stringify({ pid: 99, port: 4317, owner: "persistent" }));
+		h.direct.mockImplementation(resolveDaemonFromPort);
+		h.identity.mockReturnValue(null);
+		h.probe.mockResolvedValue({ pid: 99 });
+		expect(await h.start()).toMatchObject({ state: "ready", owner: "persistent" });
+		h.setMarker(new Error("ENOENT"));
+		expect(await h.refresh()).toMatchObject({ state: "ready", pid: 99, port: 4317, owner: "persistent" });
+		expect(h.fetch).not.toHaveBeenCalled();
+		expect(h.establishSupervisorLink).not.toHaveBeenCalled();
+	});
+
+	it("does not restore a stopped attachment from a late port response", async () => {
+		const h = setup();
+		const ready = { state: "ready", pid: 99, port: 3001 };
+		h.direct.mockResolvedValueOnce(ready);
+		await h.start();
+		const pending = deferred<typeof ready>();
+		h.direct.mockReturnValueOnce(pending.promise);
+		const refresh = h.refresh();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(h.direct).toHaveBeenCalledTimes(2);
+		h.stop();
+		pending.resolve(ready);
+		expect(await refresh).toEqual({ state: "stopped" });
+	});
+
+	it("revalidates readiness and identity on direct refresh and detects a lost listener", async () => {
+		const h = setup(true);
+		h.setMarker(new Error("ENOENT"));
+		h.direct.mockImplementation(resolveDaemonFromPort);
+		h.identity.mockReturnValue(null);
+		h.probe.mockResolvedValue({ pid: 99 });
+		expect(await h.start()).toMatchObject({ state: "ready" });
+		h.probe.mockResolvedValueOnce({ pid: 99 }).mockResolvedValueOnce({ pid: 100 });
+		expect(await h.refresh()).toMatchObject({ state: "error", code: "not_ready" });
+		h.identity.mockReturnValue("Different bundled binary");
+		expect(await h.refresh()).toMatchObject({ state: "error", code: "identity_mismatch" });
+		h.probe.mockResolvedValue(null);
+		expect(await h.refresh()).toMatchObject({ state: "stopped", code: "daemon_unreachable" });
+		expect(h.fetch).not.toHaveBeenCalled();
+		expect(h.spawn).not.toHaveBeenCalled();
+		expect(h.kill).not.toHaveBeenCalled();
+	});
+
+	it("never posts shutdown when readiness reports a successor PID", async () => {
+		const h = setup(true);
+		h.setMarker(JSON.stringify({ pid: 42, port: 3001, owner: "app" }));
+		h.probe.mockResolvedValueOnce({ pid: 42 }).mockResolvedValueOnce({ pid: 99 });
+		await h.start();
+		expect(h.fetch).not.toHaveBeenCalled();
+		expect(h.status()).toMatchObject({ state: "error", code: "not_ready" });
+		expect(h.spawn).not.toHaveBeenCalled();
+		expect(h.kill).not.toHaveBeenCalled();
+	});
+
+	it("rechecks ownership before shutdown even when the PID and port still match", async () => {
+		const h = setup();
+		const status = { state: "ready", port: 3001, pid: 42 };
+		h.inspect.mockResolvedValueOnce({ status, owner: "app" })
+			.mockResolvedValue({ status, owner: "persistent" });
+		await h.start();
+		expect(h.fetch).not.toHaveBeenCalled();
+		expect(h.spawn).not.toHaveBeenCalled();
+		expect(h.kill).not.toHaveBeenCalled();
+	});
+
+	it("starts without signaling a process that reused a dead service PID", async () => {
+		const h = setup(true);
+		h.setMarker(JSON.stringify({ pid: 99, port: 3001, owner: "persistent", startedAt: "2026-01-01T00:00:00Z" }));
+		h.processStart.mockResolvedValue(Date.parse("2026-12-01T00:00:00Z"));
+		await h.start();
+		expect(h.spawn).toHaveBeenCalledTimes(1);
+		expect(h.processStart).toHaveBeenCalledWith(99);
+		expect(h.kill).not.toHaveBeenCalled();
+		expect(h.unlink).not.toHaveBeenCalled();
+	});
+
+	it.each([null, 0, RUN_FILE_START_SKEW_MS])("protects a possible service with start offset %s", async (offset) => {
+		const h = setup(true);
+		const startedAt = "2026-01-01T00:00:00Z";
+		h.setMarker(JSON.stringify({ pid: 99, port: 3001, startedAt }));
+		h.processStart.mockResolvedValue(offset === null ? null : Date.parse(startedAt) + offset);
+		expect(await h.start()).toMatchObject({ state: "error", code: "not_ready" });
+		expect(h.kill).not.toHaveBeenCalled();
+		expect(h.unlink).not.toHaveBeenCalled();
+		expect(h.spawn).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		{ name: "environment-selected persistent", initialEnv: "1", nextEnv: "1", keep: true },
+		{ name: "ordinary app-owned", initialEnv: undefined, nextEnv: undefined, keep: false },
+		{ name: "persistent after its environment flag is removed", initialEnv: "1", nextEnv: undefined, keep: true },
+		{ name: "app-owned after its environment flag is enabled", initialEnv: undefined, nextEnv: "1", keep: false },
+	])("preserves captured $name launch mode through automatic recovery", async ({ initialEnv, nextEnv, keep }) => {
 		const h = setup();
 		h.env.AO_KEEP_DAEMON = initialEnv;
-		if (inherit) h.inspect.mockResolvedValueOnce({ status: { state: "ready", port: 3001, pid: 99 }, owner, appRunId: "previous-launch" });
 		await h.start();
 		h.setMarker(JSON.stringify({ pid: 42, port: 3001, startedAt: new Date().toISOString() }));
 		await vi.advanceTimersByTimeAsync(100);
@@ -421,7 +555,20 @@ describe("ownership replace survives a slow-shutdown daemon", () => {
 		// The same launch settles to ready through the run-file handshake.
 		h.setMarker(JSON.stringify({ pid: 42, port: 3001, startedAt: new Date().toISOString() }));
 		await vi.advanceTimersByTimeAsync(400);
-		expect(h.status()).toEqual({ state: "ready", port: 3001, pid: 42 });
+		expect(h.status()).toEqual({ state: "ready", port: 3001, pid: 42, owner: "app" });
+	});
+
+	it("does not escalate when a service takes over during shutdown", async () => {
+		const h = replaceHarness();
+		h.probe.mockResolvedValue(oldDaemonProbe);
+		const started = h.start();
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(h.fetch).toHaveBeenCalledTimes(1);
+		h.inspect.mockResolvedValue({ status: { state: "ready", port: 3001, pid: 100 }, owner: "persistent" });
+		await vi.advanceTimersByTimeAsync(70_000);
+		await started;
+		expect(h.kill).not.toHaveBeenCalled();
+		expect(h.spawn).not.toHaveBeenCalled();
 	});
 
 	it("escalates to SIGKILL when the daemon still serves after the total budget", async () => {

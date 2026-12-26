@@ -2407,6 +2407,8 @@
 	"settings.browserImport.warning.cookie-attributes-defaulted": "{{count}} cookies usaron valores seguros para atributos no disponibles en esta versión del navegador.",
 	"settings.browserImport.warning.cookie-write-failed": "AO no pudo guardar {{count}} cookies en el perfil nuevo.",
 	"settings.help": "Help",
+	"settings.daemonConnection": "Demonio local · {{state}} · puerto {{port}} · propietario {{owner}}",
+	"settings.daemonServiceUpgrade": "Para actualizar, detén el servicio y reinícialo con el nuevo binario. La aplicación no reemplazará el demonio.",
 	"settings.diagnostics": "Diagnóstico",
 	"settings.diagnosticsToggleHint": "Muestra el uso de memoria y CPU en las tarjetas de sesión y el tablero, y la página de diagnóstico.",
 	"settings.windowTranslucency": "Transparencia de la ventana",

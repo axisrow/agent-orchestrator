@@ -2374,6 +2374,8 @@
 	"settings.browserImport.warning.cookie-attributes-defaulted": "Für {{count}} Cookies wurden sichere Werte für in dieser Browserversion nicht verfügbare Attribute verwendet.",
 	"settings.browserImport.warning.cookie-write-failed": "AO konnte {{count}} Cookies nicht in das neue Profil schreiben.",
 	"settings.help": "Help",
+	"settings.daemonConnection": "Lokaler Daemon · {{state}} · Port {{port}} · Besitzer {{owner}}",
+	"settings.daemonServiceUpgrade": "Zum Aktualisieren den Dienst stoppen und mit der neuen Programmdatei neu starten. Die App ersetzt den Daemon nicht.",
 	"settings.diagnostics": "Diagnose",
 	"settings.diagnosticsToggleHint": "Speicher- und CPU-Auslastung auf Sitzungskarten und im Board sowie die Diagnoseseite anzeigen.",
 	"settings.windowTranslucency": "Fenstertransparenz",

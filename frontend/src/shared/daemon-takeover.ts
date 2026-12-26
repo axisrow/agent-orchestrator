@@ -95,26 +95,21 @@ export async function portHolderPidToReplace({
 }
 
 export type BrowserDaemonOwnershipDecision =
+	| { action: "view" }
 	| { action: "attach" }
 	| { action: "replace"; keepAlive: boolean };
 
 /**
- * A daemon belongs to the Electron launch that reported its app run id: reuse
- * within that launch is safe, and across launches we replace it gracefully,
- * preserving the original persistence mode (app-owned daemons remain app-owned;
- * persistent/headless daemons remain alive after the window closes).
- *
- * This is a daemon ownership/lifecycle decision, not an authentication one. The
- * browser runtime token is derived from the data dir and survives an app restart
- * (see browser-runtime-token.ts), so a kept-alive daemon still accepts this app
- * after a relaunch; replacing it no longer exists to repair a token mismatch.
+ * Only an explicit app owner allows takeover. A service can use a different
+ * binary or browser token and must survive even a forced browser recovery.
  */
 export function browserDaemonOwnershipDecision(
 	currentAppRunId: string,
 	existing: { owner?: string; appRunId?: string },
 ): BrowserDaemonOwnershipDecision {
+	if (existing.owner !== "app") return { action: "view" };
 	if (existing.appRunId === currentAppRunId) return { action: "attach" };
-	return { action: "replace", keepAlive: existing.owner !== "app" };
+	return { action: "replace", keepAlive: false };
 }
 
 export type BrowserRuntimeRecoveryDecision =
@@ -174,7 +169,7 @@ export function shouldReplaceDaemonForStartup(input: {
 	ownership: BrowserDaemonOwnershipDecision;
 	forceRequested: boolean;
 }): boolean {
-	return input.forceRequested || input.ownership.action === "replace";
+	return input.ownership.action !== "view" && (input.forceRequested || input.ownership.action === "replace");
 }
 
 /**

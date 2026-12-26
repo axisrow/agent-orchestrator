@@ -2428,6 +2428,8 @@
 	"settings.browserImport.warning.cookie-attributes-defaulted": "{{count}} 个 Cookie 对此浏览器版本不支持的属性使用了安全值。",
 	"settings.browserImport.warning.cookie-write-failed": "AO 无法将 {{count}} 个 Cookie 写入新配置文件。",
 	"settings.help": "帮助",
+	"settings.daemonConnection": "本地守护进程 · {{state}} · 端口 {{port}} · 所有者 {{owner}}",
+	"settings.daemonServiceUpgrade": "如需升级，请停止服务并使用新的二进制文件重新启动。应用不会替换守护进程。",
 	"settings.diagnostics": "诊断",
 	"settings.diagnosticsToggleHint": "在会话卡片和看板上显示内存和 CPU 使用情况，并显示诊断页面。",
 	"settings.windowTranslucency": "窗口透明度",

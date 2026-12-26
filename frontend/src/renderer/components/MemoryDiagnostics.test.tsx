@@ -24,6 +24,10 @@ vi.mock("../hooks/useWorkspaceQuery", () => ({
 	useWorkspaceQuery: () => ({ data: workspaces }),
 }));
 
+vi.mock("../lib/shell-context", () => ({
+	useShellMaybe: () => ({ daemonStatus: { state: "ready", port: 4317, owner: "persistent" } }),
+}));
+
 vi.mock("../lib/telemetry", () => ({ captureRendererEvent: vi.fn() }));
 
 const GIB = 1024 ** 3;
@@ -89,6 +93,8 @@ describe("MemoryDiagnostics", () => {
 				</TooltipProvider>
 			</QueryClientProvider>,
 		);
+		expect(screen.getByText(/ready .*port 4317 .*owner persistent/)).toBeInTheDocument();
+		expect(screen.getByText(/stop the service/)).toBeInTheDocument();
 		expect(await screen.findByText("s1")).toBeInTheDocument();
 		await new Promise((resolve) => setTimeout(resolve, 50));
 		// No new data arrives in this window (the next sample is two seconds
