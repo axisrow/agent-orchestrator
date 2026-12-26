@@ -4347,6 +4347,8 @@
 	"pr.card.aoReviewApproved": "AO review: approved",
 	"pr.card.aoReviewChangesRequested": "AO review: changes requested",
 	"pr.card.aoReviewOutdated": "AO review outdated",
+	"pr.card.aoReviewFailed": "Ревью AO завершилось ошибкой",
+	"pr.card.aoReviewCancelled": "Ревью AO отменено",
 	"pr.card.aoReviewRunning": "AO review: running",
 	"pr.card.noChecks": "No checks",
 	"pr.card.timeUnavailable": "Time unavailable",

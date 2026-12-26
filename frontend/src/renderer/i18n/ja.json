@@ -1072,6 +1072,8 @@
 	"pr.card.aoReviewApproved": "AOレビュー: 承認済み",
 	"pr.card.aoReviewChangesRequested": "AOレビュー: 変更リクエストあり",
 	"pr.card.aoReviewOutdated": "AOレビューは古いコミットに対するものです",
+	"pr.card.aoReviewFailed": "AOレビュー: 失敗",
+	"pr.card.aoReviewCancelled": "AOレビュー: キャンセル済み",
 	"pr.card.aoReviewRunning": "AOレビュー: 実行中",
 	"pr.card.changesRequested": "変更がリクエストされました",
 	"pr.card.checksFailing": "チェックに失敗",

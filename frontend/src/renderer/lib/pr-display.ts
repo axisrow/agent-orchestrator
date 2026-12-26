@@ -326,7 +326,7 @@ export function prCardPresentation(pr: SessionPRSummary, aoReview?: PRReviewStat
 		// on "only": behind_base, ci_failing or discussions_unresolved beside
 		// "draft" keep the plain not-mergeable verdict, matching the merge row
 		// that links those reasons. An empty list (older daemons) passes.
-		const draftOnlyBlocker = pr.state === "draft"
+		const providerOnlyBlocksDraft = pr.state === "draft"
 			&& !checkingReadiness
 			&& reviewAllowsMerge(pr.review.decision)
 			&& !pr.review.hasUnresolvedHumanComments
@@ -334,12 +334,30 @@ export function prCardPresentation(pr: SessionPRSummary, aoReview?: PRReviewStat
 			&& pr.mergeability.state !== "conflicting"
 			&& visibleMergeReasons(pr).every((reason) => reason === "draft")
 			&& (pr.ci.state === "passing" || pr.ci.state === "none");
+		if (providerOnlyBlocksDraft) {
+			// A provider decision of "none" waives a requirement, it isn't an
+			// approval. Only an existing AO hold can require a re-review.
+			const approved = aoApprovedHead(pr, aoReview);
+			const pendingVerdict = aoReview && aoReview.status !== "ineligible" && !approved
+				&& (aoReview.status !== "needs_review" || aoReview.latestRun || aoReview.previousRun);
+			if (aoHold || pendingVerdict) {
+				return { primary, supporting, statusRows, readiness: {
+					label: appI18n.t(aoHold ? "pr.merge.notMergeableYet" : "pr.card.draft"),
+					detail: aoHold === "changes_requested" ? appI18n.t("pr.merge.reasonAoChangesRequested")
+						: aoHold === "running" ? undefined : appI18n.t("inspector.review.runLatest"),
+					tone: aoHold === "changes_requested" ? "warning" : "neutral",
+				} };
+			}
+			return { primary, supporting, statusRows, readiness: {
+				label: appI18n.t("pr.merge.draftOnlyBlocker"),
+				detail: approved || pr.review.decision === "approved" ? appI18n.t("pr.merge.draftOnlyBlockerDetail") : undefined,
+				tone: "neutral",
+			} };
+		}
 		return { primary, supporting, statusRows, readiness: {
-			label: appI18n.t(draftOnlyBlocker ? "pr.merge.draftOnlyBlocker" : checkingReadiness ? "pr.merge.checkingReadiness" : mergeable ? "pr.merge.mergeable" : "pr.merge.notMergeableYet"),
-			detail: draftOnlyBlocker
-				? appI18n.t("pr.merge.draftOnlyBlockerDetail")
-				: checkingReadiness ? appI18n.t("pr.merge.checkingDetail") : mergeReadinessDetail(pr, aoHold === "changes_requested"),
-			tone: draftOnlyBlocker ? "neutral" : checkingReadiness ? "neutral" : mergeable ? "success" : "error",
+			label: appI18n.t(checkingReadiness ? "pr.merge.checkingReadiness" : mergeable ? "pr.merge.mergeable" : "pr.merge.notMergeableYet"),
+			detail: checkingReadiness ? appI18n.t("pr.merge.checkingDetail") : mergeReadinessDetail(pr, aoHold === "changes_requested"),
+			tone: checkingReadiness ? "neutral" : mergeable ? "success" : "error",
 			breathe: checkingReadiness,
 		} };
 	}
@@ -371,6 +389,8 @@ function cardStatus(
 		| "pr.card.reviewStatus"
 		| "pr.card.aoReviewApproved"
 		| "pr.card.aoReviewChangesRequested"
+		| "pr.card.aoReviewFailed"
+		| "pr.card.aoReviewCancelled"
 		| "pr.card.aoReviewRunning"
 		| "pr.card.aoReviewOutdated"
 		| "pr.facts.stale",
@@ -517,6 +537,13 @@ function aoRunStale(pr: SessionPRSummary, targetSha: string | undefined): boolea
 	return Boolean(targetSha && pr.headSha && targetSha.toLowerCase() !== pr.headSha.toLowerCase());
 }
 
+function aoApprovedHead(pr: SessionPRSummary, ao: PRReviewState | undefined): boolean {
+	const run = ao?.latestRun;
+	return ao?.status === "up_to_date" && run?.verdict === "approved"
+		&& (run.status === "complete" || run.status === "delivered")
+		&& Boolean(pr.headSha && run.targetSha && !aoRunStale(pr, run.targetSha));
+}
+
 function aoReviewCardRow(pr: SessionPRSummary, ao: PRReviewState | undefined): PRCardStatus | undefined {
 	if (!ao) return undefined;
 	// `ao_review` keeps this row's React key and reviewDetailsAction handling
@@ -525,7 +552,11 @@ function aoReviewCardRow(pr: SessionPRSummary, ao: PRReviewState | undefined): P
 	if (ao.status === "running" && !latestStale) {
 		return cardStatus("ao_review", "pr.card.aoReviewRunning", "neutral", undefined, [], undefined, true, ao.latestRun?.createdAt);
 	}
-	if (ao.status === "up_to_date" && !latestStale) {
+	if (pr.state === "draft" && !latestStale && ao.status === "needs_review") {
+		if (ao.latestRun?.status === "failed") return cardStatus("ao_review", "pr.card.aoReviewFailed", "warning");
+		if (ao.latestRun?.status === "cancelled") return cardStatus("ao_review", "pr.card.aoReviewCancelled", "neutral");
+	}
+	if (pr.state === "draft" ? aoApprovedHead(pr, ao) : ao.status === "up_to_date" && !latestStale) {
 		return cardStatus("ao_review", "pr.card.aoReviewApproved", "success");
 	}
 	if (ao.status === "changes_requested" && !latestStale) {

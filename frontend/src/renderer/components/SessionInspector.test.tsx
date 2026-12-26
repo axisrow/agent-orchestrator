@@ -1169,6 +1169,28 @@ describe("SessionInspector PR section", () => {
     targetSha: "abc123",
   };
 
+  it("shows a failed draft re-review and the remaining AO hold in the PR card", async () => {
+    const ao = reviewState(7, "needs_review", "def456");
+    mockCommonGets([], "", [{
+      ...ao,
+      previousRun: changesRequestedOnOldHead,
+      latestRun: { ...approvedReview, prUrl: ao.prUrl, targetSha: ao.targetSha, status: "failed", verdict: "", publishState: "pending" },
+    }]);
+    renderWithQuery(<SessionInspector session={session([pr(7, "draft")])} />, undefined, (client) => {
+      seedPRSummaries(client, [prSummary(7, "draft", {
+        url: ao.prUrl,
+        headSha: ao.targetSha,
+        ci: { autoInjectCI: true, state: "none", failingChecks: [] },
+        mergeability: { state: "blocked", reasons: ["draft"], prUrl: ao.prUrl, conflictFiles: [] },
+      })]);
+    });
+
+    const card = prSection("Pull request");
+    expect(await card.findByText("AO review: failed")).toBeInTheDocument();
+    expect(card.getByText(/A re-review must approve the latest commit/)).toBeInTheDocument();
+    expect(card.queryByText(/Draft is the only blocker|Approved —|AO review: running/)).not.toBeInTheDocument();
+  });
+
   it("does not offer Merge while AO changes_requested awaits a re-review of the new head", async () => {
     renderAfterPushedFix({ ...reviewState(7, "needs_review", "def456"), previousRun: changesRequestedOnOldHead });
 
