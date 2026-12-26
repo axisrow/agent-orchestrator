@@ -858,6 +858,16 @@ function mockShellCreation() {
 	};
 }
 
+function seedQueued(view: { client: { setQueryData: (key: readonly unknown[], data: unknown) => void } }) {
+	act(() => view.client.setQueryData(["session-reviews", "sess-1"], {
+		reviewerHandleId: "",
+		reviewerHarness: "claude-code",
+		reviews: [{ prUrl: "https://github.com/o/r/pull/1", prNumber: 1, targetSha: "sha1", status: "running" }],
+		runs: [{ id: "run-1", status: "running", prUrl: "https://github.com/o/r/pull/1", targetSha: "sha1" }],
+		activeReviewers: [{ mode: "tui", reviewId: "review-1", harness: "claude-code", handleId: "" }],
+	}));
+}
+
 function workerSession(sessionId: string): WorkspaceSession {
 	const session = workspaces[0].sessions.find((item) => item.id === sessionId);
 	if (!session) throw new Error(`missing test session ${sessionId}`);
@@ -4302,6 +4312,30 @@ describe("SessionView", () => {
 		expect(screen.getByTestId("chat-surface")).toBeInTheDocument();
 	});
 
+	it.each(["chat", "startup"])("hides the worker 429 during reviewer %s and restores it on return", async (tab) => {
+		const worker = workerSession("sess-1");
+		worker.mode = "chat";
+		worker.status = "needs_input";
+		worker.turnFailure = {
+			at: "2026-12-25T05:00:00Z", source: "hook", status: "identified",
+			code: 429, providerCode: 1302, reason: "rate_limit",
+		};
+		const view = render(<SessionView sessionId="sess-1" />);
+		expect(screen.getByText(/429 · 1302/)).toBeInTheDocument();
+		if (tab === "chat") {
+			fireEvent.click(screen.getByRole("button", { name: "open reviewer chat" }));
+			expect(screen.getByTestId("reviewer-chat-surface")).toHaveTextContent("review-1");
+		} else {
+			seedQueued(view);
+			await waitFor(() => expect(screen.getByTestId("reviewer-starting-tab")).toHaveTextContent("reviewer starting selected"));
+		}
+		expect(screen.queryByText(/429 · 1302/)).not.toBeInTheDocument();
+
+		fireEvent.click(screen.getByRole("button", { name: "return to chat" }));
+		expect(screen.queryByTestId("reviewer-chat-surface")).not.toBeInTheDocument();
+		expect(screen.getByText(/429 · 1302/)).toBeInTheDocument();
+	});
+
 	it("returns to worker Chat after review feedback is sent", () => {
 		const worker = workerSession("sess-1");
 		worker.mode = "chat";
@@ -6050,16 +6084,6 @@ describe("SessionView queued reviewer dismissal", () => {
 		// own terminal target back on mount.
 		act(() => useUiStore.getState().setActiveShellTerminal(null));
 		act(() => useUiStore.getState().setTerminalTab("sess-1", { terminalTarget: { kind: "worker" }, reviewerChatId: null }));
-	}
-
-	function seedQueued(view: { client: { setQueryData: (key: readonly unknown[], data: unknown) => void } }) {
-		act(() => view.client.setQueryData(["session-reviews", "sess-1"], {
-			reviewerHandleId: "",
-			reviewerHarness: "claude-code",
-			reviews: [{ prUrl: "https://github.com/o/r/pull/1", prNumber: 1, targetSha: "sha1", status: "running" }],
-			runs: [{ id: "run-1", status: "running", prUrl: "https://github.com/o/r/pull/1", targetSha: "sha1" }],
-			activeReviewers: [{ mode: "tui", reviewId: "review-1", harness: "claude-code", handleId: "" }],
-		}));
 	}
 
 	it("keeps the chat tab selected after the user explicitly leaves the queued card", async () => {

@@ -1611,14 +1611,16 @@ export function SessionView({ sessionId, cloudOrgId, projectId, hostId }: Sessio
 		setHandoffDialogOpen(false);
 	}, [sessionId]);
 
+	const visibleTerminalKind = reviewerChatId || (reviewerStartingSelected && reviewerStarting) ? "reviewer" : routedTerminalTarget.kind;
+
 	// The pane shows one terminal at a time, so selecting a shell or the reviewer
 	// takes the agent's terminal off screen while the route still points here.
 	// Publish which one is showing: the notification runtime lives outside this
 	// subtree and must not treat "on the session route" as "watching the agent".
 	useEffect(() => {
-		setVisibleTerminalKind(uiSessionId, reviewerChatId || (reviewerStartingSelected && reviewerStarting) ? "reviewer" : routedTerminalTarget.kind);
+		setVisibleTerminalKind(uiSessionId, visibleTerminalKind);
 		return () => clearVisibleTerminalKind(uiSessionId);
-	}, [clearVisibleTerminalKind, reviewerChatId, reviewerStarting, reviewerStartingSelected, routedTerminalTarget.kind, uiSessionId, setVisibleTerminalKind]);
+	}, [clearVisibleTerminalKind, visibleTerminalKind, uiSessionId, setVisibleTerminalKind]);
 
 	const prepareFilesInspector = useCallback(() => {
 		if (browserOnly) return;
@@ -2051,7 +2053,7 @@ export function SessionView({ sessionId, cloudOrgId, projectId, hostId }: Sessio
 							className="relative z-chrome flex h-inspector-tabs w-full shrink-0 overflow-hidden"
 							data-testid="session-topbar-host"
 						/>
-						{!terminated && routedTerminalTarget.kind === "worker" && !fileTabs.activePath && session?.turnFailure?.code === 429 && (
+						{!terminated && visibleTerminalKind === "worker" && !fileTabs.activePath && session?.turnFailure?.code === 429 && (
 							<TurnRefusalStatus failure={session.turnFailure} />
 						)}
 						<div className="relative min-h-0 flex-1" ref={bindHandoffDialogContainer}>
