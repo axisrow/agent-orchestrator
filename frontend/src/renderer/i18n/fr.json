@@ -1620,6 +1620,7 @@
 	"settings.updates.channel.nightlyShort": "Nightly",
 	"settings.updates.channel.stable": "Stable",
 	"session.notFound": "Session introuvable. Elle a peut-être été nettoyée — choisissez-en une autre dans la barre latérale.",
+	"session.projectUnavailable": "Ce projet est archivé ou indisponible. Impossible de restaurer la session.",
 	"session.actionsMenu": "Actions de session",
 	"switchAgent.action": "Changer d’agent",
 	"switchAgent.checkingStatus": "Vérification de l’état du changement…",

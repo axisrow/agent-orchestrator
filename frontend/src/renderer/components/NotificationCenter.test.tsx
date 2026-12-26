@@ -916,6 +916,25 @@ describe("NotificationCenter", () => {
 		});
 	});
 
+	it("opens retained history without restoring when the project is no longer listed", async () => {
+		useLoudMode(); // Quiet mode hides read, resolved rows.
+		workspaceQueryMock.mockReturnValue({ data: [], isSuccess: true, isError: false, refetch: vi.fn() });
+		const retained = { ...allNotifications[3], resolvedAt: "2026-07-19T10:00:00Z" };
+		notificationQueryMock.mockImplementation((status: NotificationListStatus) => status === "all" ? {
+			...stableAllQuery,
+			data: { pageParams: [""], pages: [{ notifications: [retained], unreadCount: 0, unresolvedCount: 0 }] },
+		} : notificationQueryResult(status));
+		renderNotificationCenter();
+		await userEvent.click(screen.getByRole("button", { name: /notifications/i }));
+		expect(screen.queryByRole("button", { name: "Restore session" })).not.toBeInTheDocument();
+		await userEvent.click(await screen.findByText(retained.body));
+		expect(navigateMock).toHaveBeenCalledWith({
+			to: "/projects/$projectId/sessions/$sessionId",
+			params: { projectId: retained.projectId, sessionId: retained.sessionId },
+		});
+		expect(restoreSessionMock).not.toHaveBeenCalled();
+	});
+
 	it("does not open terminated sessions from the row and restores them instead", async () => {
 		renderNotificationCenter();
 		await clickOpen();

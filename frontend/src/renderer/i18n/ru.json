@@ -2090,6 +2090,7 @@
 	"settings.updates.updateTo": "Обновить до {{version}}",
 	"settings.updates.updateToLatest": "Обновить до последней версии",
 	"session.notFound": "Сессия не найдена. Возможно, она была очищена — выберите другую на боковой панели.",
+	"session.projectUnavailable": "Проект в архиве или недоступен. Восстановить сессию нельзя.",
 	"session.noLongerShared": "Этот сеанс больше не открыт для вас. Выберите другой на боковой панели.",
 	"session.actionsMenu": "Действия сессии",
 	"settings.updates.updateFailed": "Не удалось обновить.",

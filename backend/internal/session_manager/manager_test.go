@@ -5055,6 +5055,32 @@ func TestKill_RuntimeDestroyFailureLeavesSessionActive(t *testing.T) {
 	}
 }
 
+func TestRestoreUnavailableProject(t *testing.T) {
+	for _, state := range []string{"archived", "missing"} {
+		t.Run(state, func(t *testing.T) {
+			m, st, rt, ws := newManager()
+			seedTerminal(st, "mer-1", domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "b", AgentSessionID: "agent-x"})
+			before := st.sessions["mer-1"]
+			if state == "archived" {
+				st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer", ArchivedAt: time.Now()}
+			} else {
+				delete(st.projects, "mer")
+			}
+
+			_, err := m.RestoreWithMode(ctx, "mer-1")
+			if !errors.Is(err, ErrProjectNotResolvable) {
+				t.Fatalf("restore = %v, want ErrProjectNotResolvable", err)
+			}
+			if len(ws.restoreConfigs) != 0 || ws.createCount != 0 || ws.destroyed != 0 || rt.created != 0 {
+				t.Fatal("restore touched workspace or runtime")
+			}
+			if !reflect.DeepEqual(before, st.sessions["mer-1"]) {
+				t.Fatal("restore changed terminated session")
+			}
+		})
+	}
+}
+
 func TestRestore_ReopensTerminal(t *testing.T) {
 	m, st, rt, _ := newManager()
 	seedTerminal(st, "mer-1", domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "b", AgentSessionID: "agent-x"})
@@ -7430,6 +7456,7 @@ func TestRestore_OrchestratorRederivesSystemPrompt(t *testing.T) {
 
 func TestRestore_FallsBackToInlineWhenPromptFileUnavailable(t *testing.T) {
 	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID: "mer-1", ProjectID: "mer", Kind: domain.KindOrchestrator, Harness: domain.HarnessClaudeCode, IsTerminated: true,
 		Metadata: domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "b", AgentSessionID: "agent-x"},
@@ -7464,6 +7491,7 @@ func TestRestore_FallsBackToInlineWhenPromptFileUnavailable(t *testing.T) {
 
 func TestRestore_PromptFileFailureBlocksFileOnlyHarness(t *testing.T) {
 	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessAgy, IsTerminated: true,
 		Metadata: domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "b", AgentSessionID: "agent-x", Prompt: "do it"},
@@ -7496,6 +7524,7 @@ func TestRestore_PromptFileFailureBlocksFileOnlyHarness(t *testing.T) {
 // system prompt alongside the persisted task prompt.
 func TestRestore_FallbackLaunchCarriesSystemPrompt(t *testing.T) {
 	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID: "mer-1", ProjectID: "mer", Kind: domain.KindOrchestrator, IsTerminated: true,
 		Metadata: domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "b", Prompt: "kick off"},
@@ -7599,6 +7628,7 @@ func TestRestore_NativeAfterStartAgentResumesPassively(t *testing.T) {
 
 func TestRestore_CodexWithoutAgentSessionIDFallsBackToSavedPrompt(t *testing.T) {
 	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IsTerminated: true,
 		Metadata: domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "b", Prompt: "continue the task"},
@@ -7641,6 +7671,7 @@ func TestRestore_CodexWithoutAgentSessionIDFallsBackToSavedPrompt(t *testing.T) 
 
 func TestRestore_OpenCodeWithoutAgentSessionIDFallsBackToSavedPrompt(t *testing.T) {
 	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessOpenCodeV2, IsTerminated: true,
 		Metadata: domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "b", Prompt: "continue the task"},
@@ -7687,6 +7718,7 @@ func TestRestore_AgyAndOMPWithoutAgentSessionIDFallBackToSavedPrompt(t *testing.
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := newFakeStore()
+			st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 			st.sessions["mer-1"] = domain.SessionRecord{
 				ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, Harness: tc.harness, IsTerminated: true,
 				Metadata: domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "b", Prompt: "continue the task"},
@@ -7735,6 +7767,7 @@ func TestRestore_AgyAndOMPWithAgentSessionIDUseNativeResume(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := newFakeStore()
+			st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 			st.sessions["mer-1"] = domain.SessionRecord{
 				ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, Harness: tc.harness, IsTerminated: true,
 				Metadata: domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "b", AgentSessionID: tc.name + "-native-1", Prompt: "continue the task"},
@@ -7787,6 +7820,7 @@ func TestRestore_AgyAndOMPPromptlessWorkersWithoutAgentSessionIDNotResumable(t *
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := newFakeStore()
+			st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 			st.sessions["mer-1"] = domain.SessionRecord{
 				ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, Harness: tc.harness, IsTerminated: true,
 				Metadata: domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "b"},
@@ -7825,6 +7859,7 @@ func TestRestore_AgyAndOMPPromptlessWorkersWithoutAgentSessionIDNotResumable(t *
 
 func TestRestore_ClaudeCodeWithoutRestoreCommandFallsBackToSavedPrompt(t *testing.T) {
 	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode, IsTerminated: true,
 		Metadata: domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "b", Prompt: "continue the task"},
@@ -7868,6 +7903,7 @@ func TestRestore_ClaudeCodeWithoutRestoreCommandFallsBackToSavedPrompt(t *testin
 // every boot abandoned the orchestrator and spawned a fresh one.
 func TestRestore_PromptlessOrchestratorResumesViaAdapter(t *testing.T) {
 	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID: "mer-1", ProjectID: "mer", Kind: domain.KindOrchestrator, IsTerminated: true,
 		// No AgentSessionID, no Prompt: exactly how orchestrators are persisted.
@@ -7897,6 +7933,7 @@ func TestRestore_PromptlessOrchestratorResumesViaAdapter(t *testing.T) {
 // abandon it and mint a new one (which caused the id-increment bug).
 func TestRestore_PromptlessUnresumableRelaunchesFresh(t *testing.T) {
 	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID: "mer-1", ProjectID: "mer", Kind: domain.KindOrchestrator, IsTerminated: true,
 		// No AgentSessionID, no Prompt: exactly how an orchestrator is persisted.
@@ -7928,6 +7965,7 @@ func TestRestore_PromptlessUnresumableRelaunchesFresh(t *testing.T) {
 // (runtime.Create must NOT be called).
 func TestRestore_PromptlessWorkerNotResumable(t *testing.T) {
 	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, IsTerminated: true,
 		// No AgentSessionID, no Prompt: promptless worker with no resume handle.
@@ -8002,6 +8040,7 @@ func (a *lostDerivedConversationAgent) NativeConversationExists(
 // workspace instead of being stranded.
 func TestRestore_LostNativeConversationRelaunchesFresh(t *testing.T) {
 	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, IsTerminated: true,
 		// An id was reserved, but no prompt was saved: without the probe this
@@ -8069,6 +8108,7 @@ func TestRestore_PromptlessLostNativeConversationDeliversStandingInstructions(t 
 
 func TestRestore_LostDerivedNativeConversationRelaunchesFresh(t *testing.T) {
 	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, IsTerminated: true,
 		Metadata: domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "ao/mer-1/root"},
@@ -8099,6 +8139,7 @@ func TestRestore_LostDerivedNativeConversationRelaunchesFresh(t *testing.T) {
 // not the one from its original spawn.
 func TestRestore_WorkerPointsAtCurrentOrchestrator(t *testing.T) {
 	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 	st.sessions["mer-9"] = domain.SessionRecord{ID: "mer-9", ProjectID: "mer", Kind: domain.KindOrchestrator}
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, IsTerminated: true,

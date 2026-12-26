@@ -1395,6 +1395,19 @@ describe("terminal restore", () => {
 		}
 	});
 
+	it("refreshes stale project eligibility when archival races a restore click", async () => {
+		postMock.mockResolvedValueOnce({ error: { code: "PROJECT_NOT_RESOLVABLE" } });
+		const view = renderPane({ ...worker, status: "terminated", terminalHandleId: "term-1" });
+		const invalidate = vi.spyOn(view.queryClient, "invalidateQueries").mockResolvedValue(undefined);
+		try {
+			await userEvent.click(screen.getByRole("button", { name: "Restore session" }));
+			await waitFor(() => expect(invalidate).toHaveBeenCalledWith({ queryKey: workspaceQueryKey }));
+			expect(postMock).toHaveBeenCalledTimes(1);
+		} finally {
+			view.restore();
+		}
+	});
+
 	// The agent process died but the session row did not. Recovery here is
 	// resume-agent (keeps worktree + native conversation), never restore.
 	describe("agent exited while the session row is alive", () => {

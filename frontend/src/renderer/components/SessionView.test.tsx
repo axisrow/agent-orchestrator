@@ -236,7 +236,7 @@ const { workspaces, workspaceQueryState, shellTerminalsState } = vi.hoisted(() =
 		{ id: "proj-1", name: "my-app", path: "/p", type: "main", sessions: [worker, secondWorker, orchestrator] },
 		{ id: "proj-2", name: "other-app", path: "/q", type: "main", sessions: [crossProjectWorker] },
 	];
-	const workspaceQueryState: { data: WorkspaceSummary[] | undefined; isLoading: boolean; directLoading?: boolean } = {
+	const workspaceQueryState: { data: WorkspaceSummary[] | undefined; isLoading: boolean; directLoading?: boolean; directSession?: WorkspaceSession } = {
 		data: workspaces,
 		isLoading: false,
 	};
@@ -810,7 +810,7 @@ vi.mock("../hooks/useWorkspaceQuery", () => ({
 		return ({
 		data: workspaceQueryState.data
 			?.flatMap((workspace) => workspace.sessions)
-			.find((session) => session.id === sessionId),
+			.find((session) => session.id === sessionId) ?? workspaceQueryState.directSession,
 		isLoading: workspaceQueryState.directLoading ?? workspaceQueryState.isLoading,
 		});
 	},
@@ -961,6 +961,7 @@ describe("SessionView", () => {
 		workspaceQueryState.data = workspaces;
 		workspaceQueryState.isLoading = false;
 		workspaceQueryState.directLoading = undefined;
+		workspaceQueryState.directSession = undefined;
 		useUiStore.setState({
 			activeShellTerminalHandleId: null,
 			workspaceFileOpenRequest: null,
@@ -1126,6 +1127,24 @@ describe("SessionView", () => {
 		session.activity = { state: "exited", lastActivityAt: "" };
 		view.rerender(<SessionView sessionId="sess-1" />);
 		await act(async () => {});
+		expect(resumeAgentPostMock).not.toHaveBeenCalled();
+	});
+
+	it.each(["notification", "deep link", "open tab"])("blocks restore after project archival via %s", (entry) => {
+		const session = workerSession("sess-1");
+		session.isTerminated = true;
+		session.status = "terminated";
+		workspaceQueryState.directSession = session;
+		const route = () => <SessionView projectId={entry === "deep link" ? undefined : session.workspaceId} sessionId={session.id} />;
+		if (entry !== "open tab") workspaceQueryState.data = [];
+		const view = render(route());
+		if (entry === "open tab") {
+			expect(screen.getByTestId("session-detail")).toBeInTheDocument();
+			workspaceQueryState.data = [];
+			view.rerender(route());
+		}
+		expect(screen.getByText(/project is archived or unavailable/i)).toBeInTheDocument();
+		expect(screen.queryByTestId("session-detail")).not.toBeInTheDocument();
 		expect(resumeAgentPostMock).not.toHaveBeenCalled();
 	});
 

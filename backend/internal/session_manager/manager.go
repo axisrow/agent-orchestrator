@@ -3329,16 +3329,21 @@ func (m *Manager) RestoreWithMode(ctx context.Context, id domain.SessionID) (res
 	if !rec.IsTerminated {
 		return RestoreResult{}, fmt.Errorf("restore %s: %w", id, ErrNotRestorable)
 	}
+	project, err := m.loadProject(ctx, rec.ProjectID)
+	if err != nil {
+		return RestoreResult{}, fmt.Errorf("restore %s: %w", id, err)
+	}
+	// Check before clearing retry state or touching the workspace. Direct
+	// session reads can outlive the project's active registration.
+	if rec.ProjectID != "" && (project.ID == "" || !project.ArchivedAt.IsZero()) {
+		return RestoreResult{}, fmt.Errorf("restore %s: project %q is archived or missing: %w", id, rec.ProjectID, ErrProjectNotResolvable)
+	}
 	if launchRetryArchiveRequested(rec) {
 		if err := m.clearLaunchRetry(ctx, id); err != nil {
 			return RestoreResult{}, fmt.Errorf("restore %s: clear archive retry fence: %w", id, err)
 		}
 	}
 	meta := rec.Metadata
-	project, err := m.loadProject(ctx, rec.ProjectID)
-	if err != nil {
-		return RestoreResult{}, fmt.Errorf("restore %s: %w", id, err)
-	}
 	// Mirror Kill's incomplete-handle guard: a session whose spawn failed before
 	// the workspace landed has neither WorkspacePath nor Branch, and there is
 	// nothing meaningful to restore from. Surface this as a typed 409 instead of

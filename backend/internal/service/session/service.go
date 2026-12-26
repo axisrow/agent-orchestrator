@@ -908,6 +908,9 @@ func (s *Service) lockOrchestratorProject(projectID domain.ProjectID) func() {
 func (s *Service) Restore(ctx context.Context, id domain.SessionID) (RestoreOutcome, error) {
 	res, err := s.manager.RestoreWithMode(ctx, id)
 	if err != nil {
+		if errors.Is(err, sessionmanager.ErrProjectNotResolvable) {
+			return RestoreOutcome{}, apierr.Invalid("PROJECT_NOT_RESOLVABLE", "Cannot restore session: the project is archived, missing, or has no repository.", nil)
+		}
 		apiErr := toAPIError(err)
 		s.emitRelaunchFailed(ctx, "restore_session", id, err, apiErr)
 		return RestoreOutcome{}, apiErr

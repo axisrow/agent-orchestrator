@@ -4406,6 +4406,15 @@ func TestSendWithoutChatControllerIsControllerNotReady(t *testing.T) {
 	}
 }
 
+func TestRestoreExplainsUnavailableProject(t *testing.T) {
+	svc := &Service{manager: &fakeCommander{restoreErr: fmt.Errorf("restore mer-1: %w", sessionmanager.ErrProjectNotResolvable)}}
+	_, err := svc.Restore(context.Background(), "mer-1")
+	var e *apierr.Error
+	if !errors.As(err, &e) || e.Kind != apierr.KindInvalid || e.Code != "PROJECT_NOT_RESOLVABLE" || !strings.Contains(e.Message, "archived") {
+		t.Fatalf("restore error = %v, want explicit project unavailability", err)
+	}
+}
+
 func TestRestoreMapsManagerModeToServiceView(t *testing.T) {
 	st := newFakeStore()
 	rec := domain.SessionRecord{
