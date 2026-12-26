@@ -582,6 +582,7 @@ func (r SessionRecord) LaunchClaimed() bool {
 
 // QAWait identifies a required acceptance pass running against a current PR head.
 type QAWait struct {
+	PRURL       string    `json:"prUrl"`
 	RunID       string    `json:"runId"`
 	QASessionID SessionID `json:"qaSessionId"`
 	PRNumber    int       `json:"prNumber"`

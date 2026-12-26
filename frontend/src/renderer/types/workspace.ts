@@ -39,6 +39,7 @@ export type PRState = "open" | "draft" | "merged" | "closed";
  * renders a flat list of PRs, not a stack tree.
  */
 export type PullRequestFacts = {
+	kanbanColumn?: KanbanColumn;
 	url: string;
 	number: number;
 	state: PRState;

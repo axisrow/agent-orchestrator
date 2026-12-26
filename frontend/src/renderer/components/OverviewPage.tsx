@@ -71,7 +71,7 @@ function workerBucket(state: ReturnType<typeof overviewState>) {
 
 function matchesStatusFilter(session: WorkspaceSession, filter: StatusFilter): boolean {
 	if (filter === "all") return true;
-	if (session.kind !== "worker") return false;
+	if (session.kind !== "worker" || isArchivedRow(session)) return false;
 	const state = overviewState(session);
 	if (filter === "blocked") return state === "blocked" || state === "waiting_input" || state === "gate" || state === "quota";
 	return filter === state || filter === workerBucket(state);
@@ -91,7 +91,7 @@ function overviewMergeGate(session: WorkspaceSession, t: (key: MessageKey, value
 	if (pr.state === "merged") return t("displayStatus.merged");
 	if (pr.state === "closed") return t("displayStatus.closedWithoutMerge");
 	if (pr.state === "draft") return t("overview.gateDraft");
-	if (session.qaWait?.prNumber === pr.number) return t("overview.waitTest");
+	if (session.qaWait?.prUrl === pr.url) return t("overview.waitTest");
 	if (prCanMerge(pr)) return t("overview.gateOpen");
 	if (pr.review.decision === "changes_requested") return t("overview.gateChanges");
 	if (pr.review.decision === "review_required") return t("overview.gateReview");
@@ -153,10 +153,8 @@ export function OverviewPage() {
 		[inventoryQuery.data],
 	);
 
-	// Showing archives is an explicit choice: the toggle, an Archive stage
-	// filter, or an Exited status filter (issue #333). Otherwise the
-	// visibility rule below keeps archived rows off the default view.
-	const archivesVisible = showArchived || statusFilter === "exited" || stageFilter === "archive";
+	// Worker status filters always exclude history, just like the counts.
+	const archivesVisible = showArchived || stageFilter === "archive";
 
 	const groups = useMemo(() => {
 		const visible = workspaces.filter((project) => projectFilter === "all" || project.id === projectFilter);
@@ -747,7 +745,12 @@ function SessionRow({
 		: undefined;
 	const qa = state === "test" ? session.qaWait : undefined;
 	const pr = sortedPRs(session)[0];
-	const stage = pr?.state === "merged" ? t("displayStatus.merged") : getKanbanColumnView(session.kanbanColumn ?? "building", translator(t)).label;
+	// Older daemons only expose the session lane. With multiple PRs
+	// it may describe a different link, so omit it in that case.
+	const lane = pr?.kanbanColumn ?? (session.prs.length === 1 ? session.kanbanColumn : undefined);
+	const stage = pr?.state === "merged" ? t("displayStatus.merged")
+		: pr?.state === "closed" ? t("displayStatus.closedWithoutMerge")
+		: lane ? getKanbanColumnView(lane, translator(t)).label : undefined;
 	const prLabel = pr
 		? [`PR #${pr.number}`, stage, overviewMergeGate(session, t)]
 			.filter((part, i, parts) => part && parts.indexOf(part) === i).join(" · ")

@@ -6390,6 +6390,7 @@ export interface components {
         };
         QAWait: {
             prNumber: number;
+            prUrl: string;
             qaSessionId: string;
             runId: string;
             /** Format: date-time */
@@ -6742,6 +6743,8 @@ export interface components {
         SessionPRFacts: {
             /** @enum {string} */
             ci: "unknown" | "pending" | "passing" | "failing" | "none";
+            /** @enum {string} */
+            kanbanColumn?: "validating" | "needs_review" | "ready";
             /** @enum {string} */
             mergeability: "unknown" | "mergeable" | "conflicting" | "blocked" | "unstable";
             number: number;

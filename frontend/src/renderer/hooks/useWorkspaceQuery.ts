@@ -48,6 +48,7 @@ function toAgentSwitchSummary(agentSwitch: components["schemas"]["AgentSwitch"])
 function toPullRequestFacts(pr: components["schemas"]["SessionPRFacts"]): PullRequestFacts {
 	return {
 		url: pr.url,
+		kanbanColumn: pr.kanbanColumn,
 		number: pr.number,
 		state: pr.state as PRState,
 		ci: pr.ci,

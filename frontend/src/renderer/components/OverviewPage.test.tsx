@@ -297,7 +297,7 @@ describe("OverviewPage", () => {
 				id: "test", status: "ci_failed",
 				stackMergeGateUrl: "https://example.org/pull/911",
 				prs: [pr({ number: 911, url: "https://example.org/pull/911" }), pr({ number: 912, url: "https://example.org/pull/912", ci: "failing" })],
-				qaWait: { runId: "pass-1", qaSessionId: "tester", prNumber: 912, startedAt: now },
+				qaWait: { runId: "pass-1", qaSessionId: "tester", prUrl: "https://example.org/pull/912", prNumber: 912, startedAt: now },
 			}),
 			session({ id: "quota", activity: activity("waiting_input"), turnFailure: { at: now, reason: "usage_limit", source: "hook", status: "identified" } }),
 			session({ id: "idle", prs: [pr({ number: 3, url: "https://example.org/pull/3", ci: "pending" })] }),
@@ -501,17 +501,47 @@ describe("OverviewPage", () => {
 		expect(screen.queryByTestId("overview-archived-count")).not.toBeInTheDocument();
 	});
 
-	it("treats an Exited status filter as an explicit request for archived rows", async () => {
-		const user = userEvent.setup();
-		h.workspaces = workspaces();
-		h.worktrees = worktrees();
+	it("keeps the linked PR stage separate from the session lane", () => {
+		h.workspaces = [{ ...workspaces()[0], sessions: [session({
+			id: "stack", kanbanColumn: "ready",
+			prs: [
+				pr({ number: 7, url: "https://github.com/acme/a/pull/7", ci: "failing", kanbanColumn: "validating" }),
+				pr({ number: 8, url: "https://github.com/acme/a/pull/8", kanbanColumn: "ready" }),
+			],
+		})] }];
 		renderPage();
+		const link = screen.getByRole("link");
+		expect(link).toHaveAttribute("href", "https://github.com/acme/a/pull/7");
+		expect(link).toHaveAccessibleName("PR #7 · Validating · CI failing");
+	});
 
+	it.each(["a", "b"])("attributes QA only to the matching repository (%s)", (repo) => {
+		const url = "https://github.com/acme/a/pull/7";
+		h.workspaces = [{ ...workspaces()[0], sessions: [session({
+			id: "two-repos", kanbanColumn: "ready",
+			prs: [pr({ number: 7, url, kanbanColumn: "ready" }), pr({ number: 7, url: "https://github.com/acme/b/pull/7" })],
+			qaWait: { runId: "run", qaSessionId: "tester", prNumber: 7, prUrl: `https://github.com/acme/${repo}/pull/7`, startedAt: "2026-12-26T01:02:03Z" },
+		})] }];
+		renderPage();
+		const link = screen.getByRole("link");
+		expect(link).toHaveAttribute("href", url);
+		expect(link).toHaveAccessibleName(repo === "a" ? "PR #7 · Ready · Waiting for QA" : "PR #7 · Ready · Gate open");
+	});
+
+	it("keeps Exited rows aligned with the count even when showing archives", async () => {
+		const user = userEvent.setup();
+		h.workspaces = [{ ...workspaces()[0], sessions: [
+			session({ id: "finished", activity: { state: "exited", lastActivityAt: "" } }),
+			session({ id: "archived", isTerminated: true }),
+		] }];
+		renderPage();
+		await user.click(screen.getByRole("button", { name: "Show archived" }));
+		expect(screen.getByRole("button", { name: "archived" })).toBeInTheDocument();
 		await user.click(screen.getByRole("combobox", { name: "Status" }));
 		await user.click(screen.getByRole("option", { name: "Exited" }));
-
-		expect(screen.getByRole("button", { name: "stale review" })).toBeInTheDocument();
-		expect(screen.queryByTestId("overview-archived-count")).not.toBeInTheDocument();
+		expect(screen.getByText("Exited (1)")).toBeInTheDocument();
+		expect(screen.getByRole("button", { name: "finished" })).toBeInTheDocument();
+		expect(document.querySelectorAll("[data-session-row]")).toHaveLength(1);
 	});
 
 	it("shows undelivered counters from the delivery journal", () => {

@@ -1347,6 +1347,7 @@ type DelegateTaskResponse struct {
 
 // SessionPRFacts is the pull-request read shape returned under session PR routes.
 type SessionPRFacts struct {
+	KanbanColumn   domain.KanbanColumn   `json:"kanbanColumn,omitempty" enum:"validating,needs_review,ready"`
 	URL            string                `json:"url"`
 	Number         int                   `json:"number"`
 	State          string                `json:"state" enum:"draft,open,merged,closed"`

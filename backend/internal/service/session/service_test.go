@@ -6723,7 +6723,7 @@ func TestRequiredQAWaitFollowsWorkerAndHead(t *testing.T) {
 		}
 		for _, row := range []domain.Session{rows[0], one} {
 			wait := row.QAWait
-			if (wait != nil) != want || wait != nil && (wait.RunID != run.ID || wait.QASessionID != "tester" || wait.PRNumber != 2 || !wait.StartedAt.Equal(run.CreatedAt)) {
+			if (wait != nil) != want || wait != nil && (wait.PRURL != run.PRURL || wait.RunID != run.ID || wait.QASessionID != "tester" || wait.PRNumber != 2 || !wait.StartedAt.Equal(run.CreatedAt)) {
 				t.Fatalf("wait=%+v want=%v", wait, want)
 			}
 		}
@@ -6741,4 +6741,21 @@ func TestRequiredQAWaitFollowsWorkerAndHead(t *testing.T) {
 	st.prFacts["worker"][1].HeadSHA = "b"
 	st.projects["project"] = domain.ProjectRecord{}
 	check(false)
+}
+
+func TestSessionListKeepsEachPRLane(t *testing.T) {
+	st := newFakeStore()
+	st.sessions["worker"] = domain.SessionRecord{ID: "worker", Kind: domain.KindWorker, ProjectID: "project", AutoInjectCI: true}
+	st.prFacts["worker"] = []domain.PRFacts{
+		{URL: "a", Number: 7, CI: domain.CIFailing, Mergeability: domain.MergeUnstable},
+		{URL: "b", Number: 8, CI: domain.CIPassing, Mergeability: domain.MergeMergeable},
+	}
+	rows, err := (&Service{store: st}).List(context.Background(), ListFilter{ProjectID: "project"})
+	if err != nil || len(rows) != 1 || len(rows[0].PRs) != 2 {
+		t.Fatalf("rows=%v err=%v", rows, err)
+	}
+	row := rows[0]
+	if row.KanbanColumn != domain.KanbanReady || row.PRs[0].KanbanColumn != domain.KanbanValidating || row.PRs[1].KanbanColumn != domain.KanbanReady {
+		t.Fatalf("session=%s PRs=%+v", row.KanbanColumn, row.PRs)
+	}
 }

@@ -55,7 +55,7 @@ func (s *Service) attachQAWaits(ctx context.Context, sessions []domain.Session) 
 				enabled[row.ProjectID] = mode == qa.ModeManual || mode == qa.ModeAuto
 			}
 			if enabled[row.ProjectID] {
-				row.QAWait = &domain.QAWait{RunID: run.ID, QASessionID: run.QASessionID, PRNumber: pr.Number, StartedAt: run.CreatedAt}
+				row.QAWait = &domain.QAWait{PRURL: pr.URL, RunID: run.ID, QASessionID: run.QASessionID, PRNumber: pr.Number, StartedAt: run.CreatedAt}
 			}
 			break
 		}
