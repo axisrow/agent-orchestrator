@@ -13,6 +13,14 @@ export {
 	noop as apiErrorCode, noop as apiErrorMessage, noop as infiniteQueryOptions,
 	noop as recordDirectWorkerInteraction, noop as subscribeWorkspaceFileChanges,
 	noop as useEffect, noop as useInfiniteQuery, noop as useIsMutating,
-	noop as useQueryClient, noop as useRestoreSession, noop as useState,
+	noop as useRestoreSession, noop as useState,
 	noop as workspaceQueryKeyForHost,
 };
+
+export function useQueryClient() {
+	const cache = new Map();
+	return {
+		getQueryData: key => cache.get(key),
+		setQueryData: (key, value) => cache.set(key, value),
+	};
+}
