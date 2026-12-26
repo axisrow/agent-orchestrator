@@ -2119,12 +2119,13 @@ func (e *Engine) reconcileStalledReviewerTurn(ctx stdctx.Context, review domain.
 			stalledBody = reviewerBlockedTurnStalled
 		}
 	}
-	// A pane heartbeat is not pickup. Only a confirmed task on this queue
-	// explains why its siblings are still waiting.
-	busy := make(map[string]bool)
+	// A confirmed task occupies this reviewer even when a later trigger
+	// adds a separate batch. A pane heartbeat alone is not pickup.
+	busy := false
 	for _, run := range runs {
 		if run.ReviewID == review.ID && run.Status == domain.ReviewRunRunning && run.StartedAt != nil {
-			busy[run.BatchID] = true
+			busy = true
+			break
 		}
 	}
 	changed := false
@@ -2136,7 +2137,7 @@ func (e *Engine) reconcileStalledReviewerTurn(ctx stdctx.Context, review domain.
 		body := stalledBody
 		if body == "" {
 			switch {
-			case run.StartedAt == nil && !busy[run.BatchID] && !run.PickupWaitSince.IsZero() && now.Sub(run.PickupWaitSince) >= reviewPickupGrace:
+			case run.StartedAt == nil && !busy && !run.PickupWaitSince.IsZero() && now.Sub(run.PickupWaitSince) >= reviewPickupGrace:
 				body = reviewerPickupExpired
 			case stale && run.StartedAt != nil && now.Sub(*run.StartedAt) >= reviewRunMaxDuration:
 				body = reviewerRunExpired

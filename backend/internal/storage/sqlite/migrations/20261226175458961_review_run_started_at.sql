@@ -3,15 +3,15 @@ ALTER TABLE review_run ADD COLUMN started_at TIMESTAMP;
 -- Null on pre-upgrade rows whose reviewers never received a pickup command.
 ALTER TABLE review_run ADD COLUMN pickup_wait_since TIMESTAMP;
 
--- A shared reviewer processes the queue sequentially. Give remaining heads
--- a full pickup window after a confirmed sibling finishes.
+-- One reviewer can receive multiple batches. Give all waiting heads a
+-- full pickup window after confirmed work finishes, preserving legacy NULLs.
 -- +goose StatementBegin
 CREATE TRIGGER review_run_advance_queue
 AFTER UPDATE OF status ON review_run
-WHEN OLD.status = 'running' AND NEW.status != 'running' AND OLD.started_at IS NOT NULL AND OLD.batch_id != ''
+WHEN OLD.status = 'running' AND NEW.status != 'running' AND OLD.started_at IS NOT NULL
 BEGIN
     UPDATE review_run SET pickup_wait_since = CURRENT_TIMESTAMP
-    WHERE review_id = OLD.review_id AND batch_id = OLD.batch_id AND status = 'running' AND started_at IS NULL;
+    WHERE review_id = OLD.review_id AND status = 'running' AND started_at IS NULL AND pickup_wait_since IS NOT NULL;
 END;
 -- +goose StatementEnd
 

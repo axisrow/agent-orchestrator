@@ -3,9 +3,11 @@ package review
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -4757,7 +4759,13 @@ func TestUnclaimedBatchExpiresDespitePaneHeartbeat(t *testing.T) {
 	if _, err := eng.reconcileStalledReviewerTurn(ctx, row, store.runs); err != nil || store.runs[0].Status != domain.ReviewRunRunning {
 		t.Fatalf("active sibling did not protect queue: %v", err)
 	}
-	store.runs = []domain.ReviewRun{run}
+	sibling.BatchID = "earlier"
+	store.runs = []domain.ReviewRun{run, sibling}
+	if _, err := eng.reconcileStalledReviewerTurn(ctx, row, store.runs); err != nil || store.runs[0].Status != domain.ReviewRunRunning {
+		t.Fatalf("earlier batch did not protect same reviewer: %v", err)
+	}
+	sibling.ReviewID = "another-reviewer"
+	store.runs = []domain.ReviewRun{run, sibling}
 	if _, err := eng.reconcileStalledReviewerTurn(ctx, row, store.runs); err != nil {
 		t.Fatal(err)
 	}
@@ -4903,5 +4911,78 @@ func TestSiblingPickupAfterSweepSnapshotProtectsQueue(t *testing.T) {
 	pickup(0)
 	if changed, err := eng.reconcileStalledReviewerTurn(ctx, row, runs); err != nil || changed {
 		t.Fatalf("stale sweep expired a sibling: changed=%v err=%v", changed, err)
+	}
+}
+
+func TestLaterBatchWaitsForBusyReviewer(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st := sqlitetest.MustOpenAt(t, dir)
+	worker := liveWorker()
+	seedReviewWorker(t, st, worker)
+	prs := prAt("sha1")
+	launcher := &fakeLauncher{handle: "review-mer-1", alive: true}
+	eng := newEngineForTest(st, fakeSessions{rec: worker, ok: true}, &prs, fakeProjects{}, launcher)
+	now := time.Now().UTC()
+	eng.clock = func() time.Time { return now }
+	triggerOne := func() domain.ReviewRun {
+		t.Helper()
+		res, err := eng.TriggerWithOptions(ctx, worker.ID, TriggerOptions{Source: domain.ReviewTriggerManual})
+		if err != nil || len(res.CreatedRuns) != 1 {
+			t.Fatalf("trigger: %v %+v", err, res)
+		}
+		return res.CreatedRuns[0]
+	}
+	a := triggerOne()
+	launch := launcher.gotSpec.LaunchID
+	if ok, err := st.StartReviewRun(ctx, a.ID, a.ReviewID, worker.ID, launch); err != nil || !ok {
+		t.Fatalf("pickup A: %v %v", ok, err)
+	}
+	prs.prs = append(prs.prs, domain.PullRequest{URL: "https://github.com/o/r/pull/2", Number: 2, HeadSHA: "sha2"})
+	b := triggerOne()
+	if a.BatchID == b.BatchID || a.ReviewID != b.ReviewID || !launcher.notified || launcher.gotSpec.LaunchID != launch {
+		t.Fatal("expected two batches on the same live reviewer")
+	}
+	// Age the SQLite-owned timestamp without sleeping. B would have expired
+	// already if this reviewer were free.
+	db, err := sql.Open("sqlite", filepath.Join(dir, "ao.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, err := db.ExecContext(ctx, "UPDATE review_run SET pickup_wait_since = datetime('now', '-6 minutes') WHERE id = ?", b.ID); err != nil {
+		t.Fatal(err)
+	}
+	queued := func() domain.ReviewRun {
+		t.Helper()
+		run, ok, err := st.GetReviewRun(ctx, b.ID)
+		if err != nil || !ok || run.Status != domain.ReviewRunRunning || run.StartedAt != nil {
+			t.Fatalf("B no longer queued: status=%s body=%q err=%v", run.Status, run.Body, err)
+		}
+		return run
+	}
+	old := queued().PickupWaitSince
+	now = old.Add(6 * time.Minute)
+	if err := eng.ReconcileStalledReviewerTurns(ctx); err != nil {
+		t.Fatal(err)
+	}
+	queued()
+	// A stale sweep snapshot may not include the other batch's pickup.
+	if changed, err := st.FailUnstartedReviewRun(ctx, b.ID, reviewerPickupExpired, old); err != nil || changed {
+		t.Fatalf("expired B during A: %v %v", changed, err)
+	}
+	if ok, err := st.UpdateReviewRunResult(ctx, a.ID, domain.ReviewRunComplete, domain.VerdictApproved, "", "", "", false); err != nil || !ok {
+		t.Fatalf("submit A: %v %v", ok, err)
+	}
+	fresh := queued().PickupWaitSince
+	if !fresh.After(old) {
+		t.Fatal("B did not receive a fresh pickup window")
+	}
+	now = fresh.Add(4 * time.Minute)
+	if err := eng.ReconcileStalledReviewerTurns(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := st.StartReviewRun(ctx, b.ID, b.ReviewID, worker.ID, launch); err != nil || !ok {
+		t.Fatalf("pickup B: %v %v", ok, err)
 	}
 }

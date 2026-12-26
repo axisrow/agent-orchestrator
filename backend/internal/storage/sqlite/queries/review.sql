@@ -260,8 +260,8 @@ WHERE review_run.id = ? AND started_at IS NULL AND status = 'running' AND verdic
   AND unixepoch(review_run.pickup_wait_since) IS unixepoch(sqlc.narg(wait_since))
   AND NOT EXISTS (
     SELECT 1 FROM review_run AS sibling
-    WHERE sibling.review_id = review_run.review_id AND sibling.batch_id = review_run.batch_id
-      AND sibling.batch_id != '' AND sibling.status = 'running' AND sibling.started_at IS NOT NULL
+    WHERE review_run.pickup_wait_since IS NOT NULL AND sibling.review_id = review_run.review_id
+      AND sibling.status = 'running' AND sibling.started_at IS NOT NULL
   );
 
 -- name: FailSkippedReviewPickups :exec
