@@ -178,16 +178,35 @@ func parseTurnReset(message string, now time.Time) *time.Time {
 		if err != nil {
 			continue
 		}
-		reset := time.Date(local.Year(), local.Month(), local.Day(), t.Hour(), t.Minute(), 0, 0, loc)
-		if !reset.After(now) {
-			reset = reset.AddDate(0, 0, 1)
+		for day := 0; day <= 1; day++ {
+			date := local.AddDate(0, 0, day)
+			reset := time.Date(date.Year(), date.Month(), date.Day(), t.Hour(), t.Minute(), 0, 0, loc)
+			if reset.Hour() != t.Hour() || reset.Minute() != t.Minute() || repeatedClock(reset) {
+				return nil
+			}
+			if TurnResetValid(reset, now) {
+				return &reset
+			}
 		}
-		if !TurnResetValid(reset, now) {
-			return nil
-		}
-		return &reset
 	}
 	return nil
+}
+
+// repeatedClock checks whether a neighboring zone offset gives another
+// instant with the same wall time. Offset changes need not be one hour.
+func repeatedClock(t time.Time) bool {
+	start, end := t.ZoneBounds()
+	_, offset := t.Zone()
+	for _, adjacent := range []time.Time{start.Add(-time.Second), end} {
+		_, other := adjacent.In(t.Location()).Zone()
+		if other != offset {
+			_, actual := t.Add(time.Duration(offset-other) * time.Second).Zone()
+			if actual == other {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // SameTurn reports whether a recorded failure and an incoming delivery
@@ -202,18 +221,22 @@ func (f *TurnFailure) SameTurn(in *TurnFailure) bool {
 
 // turnErrorContextRe parses a status code the provider stated explicitly
 // ("status 429", "HTTP 503", "code: 529").
-var turnErrorContextRe = regexp.MustCompile(`(?i)(?:^|[\s(])(?:status(?:\s*code)?|code|http)[\s:=(]{0,3}(\d{3})(?:$|[\s),:;·]|\.(?:\s|$))`)
+var turnErrorContextRe = regexp.MustCompile(`(?i)(?:^|[\s(])(?:status(?:\s*code)?|code|http|request rejected)[\s:=(]{0,3}(\d{3})(?:$|[\s),:;·]|\.(?:\s|$))`)
 
 // turnErrorBareRe parses a rate-limit status named on its own. Only the two
 // provider rate-limit codes match bare: other three-digit numbers are too
 // likely to be fragments of ids or quoted log text.
 var turnErrorBareRe = regexp.MustCompile(`(?:^|[\s(:=])(429|529)(?:$|[\s),:;·]|\.(?:\s|$))`)
 
+// A request identifier can itself be numeric or contain a colon and a status-like suffix.
+var turnRequestIDRe = regexp.MustCompile(`(?i)\brequest[-_ ]?id\s*[:=]\s*\S+`)
+
 // ParseTurnErrorStatus extracts a provider status code from a failure's own
 // error details. It reads only explicit statements — a status/code/http
 // prefix, or a bare provider rate-limit code — never free text, quoted error
 // examples, or id fragments. 0 means nothing reliable.
 func ParseTurnErrorStatus(details string) int {
+	details = turnRequestIDRe.ReplaceAllString(details, " ")
 	for _, re := range []*regexp.Regexp{turnErrorContextRe, turnErrorBareRe} {
 		if m := re.FindStringSubmatch(details); m != nil {
 			code, err := strconv.Atoi(m[1])

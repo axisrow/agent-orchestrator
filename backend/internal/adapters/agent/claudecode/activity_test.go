@@ -39,6 +39,8 @@ func TestDeriveActivityState(t *testing.T) {
 		{"stop-failure 429 model not on plan -> waiting_input", "stop-failure", `{"error":"api_error","error_details":"API Error: Request rejected (429) · [1311][Your current subscription plan does not yet include access to GLM-5.3-FlashX]"}`, domain.ActivityWaitingInput, true},
 		{"stop-failure 429 without a recognized reason -> waiting_input", "stop-failure", `{"error":"api_error","error_details":"API Error: Request rejected (429)"}`, domain.ActivityWaitingInput, true},
 		{"stop-failure request ID containing 429 -> idle", "stop-failure", `{"error":"api_error","error_details":"API Error: Request rejected (500) · request-id: masked-429-id"}`, domain.ActivityIdle, true},
+		{"stop-failure numeric ID containing 429 -> idle", "stop-failure", `{"error":"api_error","error_details":"API Error: Request rejected (500) · request-id: 429"}`, domain.ActivityIdle, true},
+		{"stop-failure colon ID containing 429 -> idle", "stop-failure", `{"error":"api_error","error_details":"API Error: Request rejected (500) · request-id: masked:429"}`, domain.ActivityIdle, true},
 		{"stop-failure non-429 server error -> idle", "stop-failure", `{"error":"api_error","error_details":"API Error: Request rejected (500) · Internal server error"}`, domain.ActivityIdle, true},
 		{"stop-failure 429 inside a longer number -> idle", "stop-failure", `{"error":"api_error","error_details":"upstream job 42901 failed"}`, domain.ActivityIdle, true},
 		{"stop-failure other error -> idle", "stop-failure", `{"error":"invalid_model","error_details":"model not found"}`, domain.ActivityIdle, true},

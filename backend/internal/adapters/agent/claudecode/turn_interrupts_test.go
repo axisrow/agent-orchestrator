@@ -183,6 +183,8 @@ func TestClaudeRefusalRequiresCurrentAPIError(t *testing.T) {
 		"later prompt":   refused + "\n" + transcriptPrompt,
 		"sidechain":      strings.Replace(refused, `"type":"assistant"`, `"type":"assistant","isSidechain":true`, 1),
 		"unbracketed ID": strings.Replace(refused, "(429)", "(500) · request-id: masked-429-id", 1),
+		"numeric ID":     strings.Replace(refused, "(429)", "(500) · request-id: 429", 1),
+		"colon ID":       strings.Replace(refused, "(429)", "(500) · request-id: masked:429", 1),
 		"non-429":        strings.Replace(refused, "(429)", "(500) [masked-429-id]", 1),
 		"no timestamp":   strings.Replace(refused, "2026-12-25T05:00:00Z", "", 1),
 	} {

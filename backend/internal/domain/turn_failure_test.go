@@ -24,7 +24,12 @@ func TestParseTurnErrorStatus(t *testing.T) {
 		{"expired login", "login has expired, sign in again", 0},
 		{"empty", "", 0},
 		// Id fragments and quoted examples are not status codes.
-		{"unbracketed ID", "API Error: Request rejected (500) · request-id: masked-429-id", 0},
+		{"unbracketed ID", "API Error: Request rejected (500) · request-id: masked-429-id", 500},
+		{"numeric ID", "API Error: Request rejected (500) · request-id: 429", 500},
+		{"colon ID", "API Error: Request rejected (500) · request-id: masked:429", 500},
+		{"ID alone", "request-id: masked:429", 0},
+		{"ID only numeric", "request-id: 429", 0},
+		{"429 before ID", "API Error: Request rejected (429) · request-id: 500", 429},
 		{"ID with code fragment", "request-id: masked-code-429-id", 0},
 		{"ID with numeric suffix", "request-id: masked-429", 0},
 		{"ID before real status", "masked-429-id HTTP 529", 529},
@@ -155,6 +160,30 @@ func TestTurnRefusalRejectsPartialReset(t *testing.T) {
 		got := ParseTurnRefusal("[1308][Usage limit reached. Your limit will reset at "+clock+"]", "api_error", now)
 		if got.Reason != TurnRefusalUsageLimit || got.ProviderCode != 1308 || got.ResetAt != nil {
 			t.Errorf("%q: expected usage limit without reset, got %+v", clock, got)
+		}
+	}
+}
+
+func TestTurnRefusalResetDST(t *testing.T) {
+	loc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		month   time.Month
+		day     int
+		clock   string
+		wantUTC string
+	}{
+		{time.March, 8, "02:30", ""},
+		{time.March, 8, "03:30", "07:30"},
+		{time.November, 1, "01:30", ""},
+		{time.November, 1, "02:30", "07:30"},
+	} {
+		now := time.Date(2026, tc.month, tc.day, 0, 0, 0, 0, loc)
+		got := ParseTurnRefusal("[1308][Usage limit reached. Reset at "+tc.clock+" (America/New_York)]", "api_error", now)
+		if got.Reason != TurnRefusalUsageLimit || (got.ResetAt == nil) != (tc.wantUTC == "") || (got.ResetAt != nil && got.ResetAt.UTC().Format("15:04") != tc.wantUTC) {
+			t.Errorf("%s %s: unexpected refusal %+v", tc.month, tc.clock, got)
 		}
 	}
 }
