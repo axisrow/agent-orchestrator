@@ -324,45 +324,12 @@ func (m *Manager) ApplyPRObservation(ctx context.Context, id domain.SessionID, o
 		if err != nil {
 			return fmt.Errorf("list persisted reviews for %s: %w", o.URL, err)
 		}
-		comments, err := m.store.ListPRComments(ctx, o.URL)
+		n, err := m.reviewCommentNudge(ctx, o)
 		if err != nil {
-			return fmt.Errorf("list persisted comments for %s: %w", o.URL, err)
+			return err
 		}
-		// The worker posts with the PR author's account, so its own replies
-		// ("Fixed in abc123") come back as review comments; never inject them.
-		// Unknown author (no PR row yet): nothing is filtered.
-		var prAuthor string
-		if pr, ok, err := m.store.GetPR(ctx, o.URL); err == nil && ok {
-			prAuthor = pr.Author
-		}
-		o.Comments = prCommentObservations(withoutPRAuthorReplies(comments, prAuthor))
-
-		if hasUnresolvedComments(o.Comments) {
-			// One digest per PR, not one message per comment: every nudge carries
-			// the full preamble and closing boilerplate, so N comments meant N
-			// separate walls in the agent's chat (#60). All injectable comments
-			// ride in one message, so the #5640 attempt-budget starvation (a
-			// shared slot starving later comments) cannot happen either.
-			injectable := make([]ports.PRCommentObservation, 0, len(o.Comments))
-			for _, comment := range unresolvedReviewComments(o.Comments) {
-				if comment.AutoInjectReview {
-					injectable = append(injectable, comment)
-				}
-			}
-			if len(injectable) > 0 {
-				msg := formatReviewCommentsMessage(injectable)
-				if ident != "your PR" {
-					msg = strings.Replace(msg, "your PR", ident, 1)
-				}
-				if o.URL != "" {
-					msg += "\nPR: " + domain.SanitizeControlChars(o.URL)
-				}
-				sig := reviewCommentsSignature(injectable)
-				if sig == "" {
-					sig = string(o.Review)
-				}
-				nudges = append(nudges, pendingNudge{key: "review-comments:" + o.URL, sig: sig, msg: msg, maxAttempts: reviewMaxNudge})
-			}
+		if n != nil {
+			nudges = append(nudges, *n)
 		}
 
 		if o.Review == domain.ReviewChangesRequest {
@@ -504,7 +471,10 @@ func (m *Manager) rearmMergeConflict(ctx context.Context, prURL string) error {
 	if m.guard == nil || prURL == "" {
 		return nil
 	}
-	key := mergeConflictKey(prURL)
+	return m.rearmReaction(ctx, prURL, mergeConflictKey(prURL))
+}
+
+func (m *Manager) rearmReaction(ctx context.Context, prURL, key string) error {
 	defer m.react.lockKey(key)()
 	m.react.mu.Lock()
 	defer m.react.mu.Unlock()
@@ -921,13 +891,75 @@ func prIdentity(o ports.PRObservation) string {
 	return id
 }
 
-func hasUnresolvedComments(comments []ports.PRCommentObservation) bool {
-	for _, c := range comments {
-		if !c.Resolved {
-			return true
+// Reuse the persisted review digest on native clear, without replaying CI,
+// merge conflicts, or other reactions. A suppressed delivery can retry on poll.
+func (m *Manager) replayReviewComments(ctx context.Context, rec domain.SessionRecord) error {
+	if cannotNudge(rec) || !rec.AutoInjectReview {
+		return nil
+	}
+	prs, err := m.store.ListPRsBySession(ctx, rec.ID)
+	if err != nil {
+		return err
+	}
+	for _, pr := range prs {
+		if pr.Merged || pr.Closed || pr.URL == "" {
+			continue
+		}
+		n, err := m.reviewCommentNudge(ctx, ports.PRObservation{URL: pr.URL, Number: pr.Number})
+		if err != nil {
+			return err
+		}
+		if n != nil {
+			current, ok, err := m.store.GetSession(ctx, rec.ID)
+			if err != nil || !ok || current.Metadata.AgentSessionID != rec.Metadata.AgentSessionID || cannotNudge(current) {
+				return err
+			}
+			if err := m.rearmReaction(ctx, pr.URL, n.key); err != nil {
+				return err
+			}
+			if _, err := m.sendOnce(ctx, rec.ID, pr.URL, n.key, n.sig, n.msg, n.maxAttempts, false); err != nil {
+				return err
+			}
 		}
 	}
-	return false
+	return nil
+}
+
+func (m *Manager) reviewCommentNudge(ctx context.Context, o ports.PRObservation) (*pendingNudge, error) {
+	comments, err := m.store.ListPRComments(ctx, o.URL)
+	if err != nil {
+		return nil, fmt.Errorf("list persisted comments for %s: %w", o.URL, err)
+	}
+	// The worker posts with the PR author's account, so its own replies
+	// ("Fixed in abc123") come back as review comments; never inject them.
+	// Unknown author (no PR row yet): nothing is filtered.
+	var prAuthor string
+	if pr, ok, err := m.store.GetPR(ctx, o.URL); err == nil && ok {
+		prAuthor = pr.Author
+	}
+	o.Comments = prCommentObservations(withoutPRAuthorReplies(comments, prAuthor))
+
+	var injectable []ports.PRCommentObservation
+	for _, comment := range unresolvedReviewComments(o.Comments) {
+		if comment.AutoInjectReview {
+			injectable = append(injectable, comment)
+		}
+	}
+	if len(injectable) == 0 {
+		return nil, nil
+	}
+	msg := formatReviewCommentsMessage(injectable)
+	if ident := prIdentity(o); ident != "your PR" {
+		msg = strings.Replace(msg, "your PR", ident, 1)
+	}
+	if o.URL != "" {
+		msg += "\nPR: " + domain.SanitizeControlChars(o.URL)
+	}
+	sig := reviewCommentsSignature(injectable)
+	if sig == "" {
+		sig = string(o.Review)
+	}
+	return &pendingNudge{key: "review-comments:" + o.URL, sig: sig, msg: msg, maxAttempts: reviewMaxNudge}, nil
 }
 
 func failedPRChecks(checks []ports.PRCheckObservation) []ports.PRCheckObservation {

@@ -594,11 +594,19 @@ func TestActionServiceMerge_PublishedReviewCommentsDoNotBlockMerge(t *testing.T)
 		t.Fatalf("merge calls = %d, want 1", scm.mergeCalls)
 	}
 
+	// A stale finding remains attributable by review id after approval,
+	// even when both AO and the human use the same provider login.
+	scm.review.Decision = string(domain.ReviewApproved)
+	scm.review.Threads[0].Outdated = true
+	if _, err := svc.Merge(context.Background(), MergeRequest{PRID: "42", PRURL: pr.URL, ExpectedHeadSHA: pr.HeadSHA}); err != nil || scm.mergeCalls != 2 {
+		t.Fatalf("approved stale AO finding: %v calls=%d", err, scm.mergeCalls)
+	}
+
 	// The same thread from a reviewer AO did not publish stays a blocker.
 	store.published = []string{"0000000001"}
 	svc = NewActionService(ActionDeps{Store: store, Reader: scm, Merger: scm})
 	_, err := svc.Merge(context.Background(), MergeRequest{PRID: "42", PRURL: pr.URL, ExpectedHeadSHA: pr.HeadSHA})
-	if !errors.Is(err, ErrPRPreconditions) || scm.mergeCalls != 1 {
+	if !errors.Is(err, ErrPRPreconditions) || scm.mergeCalls != 2 {
 		t.Fatalf("human thread error = %v, calls = %d", err, scm.mergeCalls)
 	}
 }

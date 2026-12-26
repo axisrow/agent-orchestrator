@@ -7,6 +7,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/pkg/contract"
 )
 
 // The Kanban column may only be decided by a review pass against the PR's
@@ -654,4 +655,74 @@ func TestListPRFactsForSessionMarksAnAnsweredChangesRequest(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestOutdatedAOThreadAfterApproval(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	seedProject(t, s, "mer")
+	r, err := s.CreateSession(ctx, sampleRecord("mer"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	const url = "pr/ao"
+	if err := s.UpsertReview(ctx, domain.Review{ID: "rev", SessionID: r.ID, ProjectID: "mer", Harness: "claude-code", PRURL: url, CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	run := domain.ReviewRun{ID: "old", ReviewID: "rev", SessionID: r.ID, Harness: "claude-code", PRURL: url, TargetSHA: "old", Status: domain.ReviewRunComplete, Verdict: domain.VerdictChangesRequested, GithubReviewID: "101", CreatedAt: now}
+	if err := s.InsertReviewRun(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	check := func(head, id string, outdated, want bool) {
+		t.Helper()
+		pr := domain.PullRequest{URL: url, SessionID: r.ID, Number: 7, HeadSHA: head, CI: domain.CIPassing, Mergeability: domain.MergeMergeable, Review: domain.ReviewApproved, UpdatedAt: now, ObservedAt: now}
+		threads := []domain.PullRequestReviewThread{{ThreadID: "T", Outdated: outdated, UpdatedAt: now}}
+		comments := []domain.PullRequestComment{{ThreadID: "T", ID: "c", ReviewID: id, Author: "same-login", Body: "feedback", CreatedAt: now}}
+		if err := s.WriteSCMObservation(ctx, pr, nil, nil, threads, comments, ports.ReviewWriteReplace); err != nil {
+			t.Fatal(err)
+		}
+		single, err := s.ListPRFactsForSession(ctx, r.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		batch, err := s.ListPRFactsForSessions(ctx, []domain.SessionID{r.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		display, ok, err := s.GetDisplayPRFactsForSession(ctx, r.ID)
+		if err != nil || !ok || display.ReviewComments != want {
+			t.Fatalf("display: %+v %v", display, err)
+		}
+		if !want {
+			status := contract.DeriveSCMStatus([]contract.PRFacts{{Review: display.Review, CI: display.CI, Mergeability: display.Mergeability, ReviewComments: display.ReviewComments}})
+			if status != contract.StatusApproved {
+				t.Fatalf("status = %s, want approved", status)
+			}
+			stored, err := s.ListPRReviewThreads(ctx, url)
+			if err != nil || len(stored) != 1 || stored[0].Resolved || !stored[0].Outdated {
+				t.Fatalf("provider facts lost: %+v %v", stored, err)
+			}
+		}
+		for _, rows := range [][]domain.PRFacts{single, batch[r.ID]} {
+			if len(rows) != 1 || rows[0].ReviewComments != want {
+				t.Fatalf("head=%s review=%s outdated=%t want comments=%t got %+v", head, id, outdated, want, rows)
+			}
+		}
+	}
+	check("new", "101", true, true)
+	run.ID, run.TargetSHA, run.GithubReviewID, run.Verdict, run.CreatedAt = "approval", "new", "102", domain.VerdictApproved, now.Add(time.Minute)
+	if err := s.InsertReviewRun(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	check("new", "101", true, false)
+	check("new", "101", false, true)
+	check("new", "human", true, true)
+	check("new", "102", true, true)
+	check("next", "101", true, true)
+	run.ID, run.Verdict, run.GithubReviewID, run.CreatedAt = "retry", domain.VerdictChangesRequested, "103", now.Add(2*time.Minute)
+	if err := s.InsertReviewRun(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	check("new", "101", true, true)
 }

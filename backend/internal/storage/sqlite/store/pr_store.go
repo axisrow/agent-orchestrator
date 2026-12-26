@@ -918,7 +918,7 @@ func genReviewThreadParams(prURL string, th domain.PullRequestReviewThread) gen.
 		PRURL: prURL, ThreadID: th.ThreadID, Path: th.Path,
 		Line: int64(th.Line), Resolved: boolInt(th.Resolved),
 		IsBot: boolInt(th.IsBot), SemanticHash: th.SemanticHash,
-		UpdatedAt: th.UpdatedAt,
+		UpdatedAt: th.UpdatedAt, Outdated: boolInt(th.Outdated),
 	}
 }
 
@@ -926,7 +926,7 @@ func reviewThreadFromGen(th gen.PRReviewThread) domain.PullRequestReviewThread {
 	return domain.PullRequestReviewThread{
 		ThreadID: th.ThreadID, Path: th.Path, Line: int(th.Line),
 		Resolved: th.Resolved != 0, IsBot: th.IsBot != 0,
-		SemanticHash: th.SemanticHash, UpdatedAt: th.UpdatedAt,
+		SemanticHash: th.SemanticHash, UpdatedAt: th.UpdatedAt, Outdated: th.Outdated != 0,
 	}
 }
 

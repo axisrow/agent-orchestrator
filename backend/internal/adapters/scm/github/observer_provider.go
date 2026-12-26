@@ -1024,7 +1024,7 @@ func buildReviewThreadsQuery(ref ports.SCMPRRef, beforeCursor string, includeRev
 	}
 	return fmt.Sprintf(`query{
 repo: repository(owner:%s,name:%s){ pullRequest(number:%d){ reviewDecision%s reviewThreads(last:%d, before:%s){ nodes{
-  id isResolved path line
+  id isResolved isOutdated path line
   comments(first:%d){ nodes{ id body url pullRequestReview{ databaseId } author{ login __typename } } }
 } pageInfo{ hasPreviousPage startCursor } } } }
 }`, graphQLString(ref.Repo.Owner), graphQLString(ref.Repo.Name), ref.Number, reviewSelection, githubReviewThreadPageSize, before, githubReviewCommentLimitPerThread)
@@ -1041,7 +1041,7 @@ func buildReviewThreadsBatchQuery(refs []ports.SCMPRRef) (string, []string) {
 		alias := fmt.Sprintf("pr%d", i)
 		aliases[i] = alias
 		_, _ = fmt.Fprintf(&b, "%s: repository(owner:%s,name:%s){ pullRequest(number:%d){ reviewDecision reviewSummaries: reviews(last:%d, states:[APPROVED,CHANGES_REQUESTED,COMMENTED]){ nodes{ id state url submittedAt body commit{ oid } author{ login __typename } } } reviewThreads(last:%d){ nodes{"+
-			" id isResolved path line"+
+			" id isResolved isOutdated path line"+
 			" comments(first:%d){ nodes{ id body url pullRequestReview{ databaseId } author{ login __typename } } }"+
 			" } pageInfo{ hasPreviousPage startCursor } } } }\n", // closes the thread nodes; after pageInfo: reviewThreads, pullRequest, repository
 			alias, graphQLString(ref.Repo.Owner), graphQLString(ref.Repo.Name), ref.Number, githubReviewSummaryLimit, githubReviewThreadPageSize, githubReviewCommentLimitPerThread)
@@ -1084,6 +1084,7 @@ func scmThreadFromGraphQL(th map[string]any) ports.SCMReviewThreadObservation {
 		Path:     str(th["path"]),
 		Line:     int(num(th["line"])),
 		Resolved: boolv(th["isResolved"]),
+		Outdated: boolv(th["isOutdated"]),
 	}
 	comments, _ := th["comments"].(map[string]any)
 	commentNodes := nodes(comments["nodes"])

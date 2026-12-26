@@ -767,6 +767,15 @@ func (m *Manager) ApplyActivitySignal(ctx context.Context, id domain.SessionID, 
 			return ctx.Err()
 		}
 	}
+	// Only replay after the identity write commits and the lifecycle lock is released.
+	var cleared *domain.SessionRecord
+	defer func() {
+		if cleared != nil {
+			if err := m.replayReviewComments(ctx, *cleared); err != nil {
+				slog.Default().Warn("lifecycle: replay review comments after native clear", "session", id, "err", err)
+			}
+		}
+	}()
 	projectionAttempts := 0
 	originalSignal := s
 retryProjection:
@@ -1112,6 +1121,9 @@ retryProjection:
 	project := func(next domain.SessionRecord) (applied, retry bool, err error) {
 		applied, err = m.store.UpdateSessionFromActivitySignal(ctx, next, observedRevision)
 		if applied {
+			if err == nil && nativeIdentityChanged && s.Event == "session-start" && s.HookSource == "clear" && s.LaunchID != "" && s.LaunchID == rec.Metadata.RuntimeLaunchID {
+				cleared = &next
+			}
 			return applied, false, err
 		}
 		m.restoreToolFlightLocked(id, toolFlightBeforeProjection)

@@ -608,6 +608,7 @@ type PRReviewThread struct {
 	IsBot        int64
 	SemanticHash string
 	UpdatedAt    time.Time
+	Outdated     int64
 }
 
 type PRURLAlias struct {
@@ -878,6 +879,11 @@ type ShellTerminal struct {
 	SessionID                 sql.NullString
 	Transient                 bool
 	PreviewCapabilityVerifier string
+}
+
+type SupersededAoComment struct {
+	PRURL     string
+	CommentID string
 }
 
 type TelemetryEvent struct {
