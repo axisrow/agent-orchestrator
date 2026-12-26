@@ -467,6 +467,9 @@ type SessionProvisionStep struct {
 // with the error and the countdown, so a transient launch failure no longer
 // reads as a dead session.
 type SessionProvisionAttempts struct {
+	// SourceLaunchID fences an interrupted reservation from a completed PTY
+	// restart whose replacement exited before acknowledging the launch.
+	SourceLaunchID string `json:"sourceLaunchId,omitempty"`
 	// Attempts is how many automatic attempts have been made in this episode.
 	Attempts int `json:"attempts"`
 	// Limit is the episode's attempt budget; the session is left for manual

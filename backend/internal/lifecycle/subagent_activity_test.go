@@ -671,3 +671,37 @@ func TestClaudeActivityFactsTrackInFlightToolCalls(t *testing.T) {
 		t.Fatalf("inflight after stop = %+v, want swept", calls)
 	}
 }
+
+func TestCodexLaunchEvidenceFencedByGeneration(t *testing.T) {
+	store := newFakeStore()
+	store.sessions["ao-1"] = domain.SessionRecord{
+		ID: "ao-1", Harness: domain.HarnessCodex, Mode: domain.SessionModeTUI,
+		Activity: domain.Activity{State: domain.ActivityIdle},
+		Metadata: domain.SessionMetadata{RuntimeLaunchID: "current", AgentSessionID: "previous", AgentSessionIDLaunchID: "old"},
+	}
+	m := New(store, nil)
+	apply := func(generation, event string, state domain.ActivityState, code *int) {
+		t.Helper()
+		if err := m.ApplyActivitySignal(t.Context(), "ao-1", ports.ActivitySignal{Valid: true, LaunchID: generation, Event: event, State: state, ExitCode: code}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	code := 23
+	apply("old", "process-exited", domain.ActivityExited, &code)
+	if pending, got := store.sessions["ao-1"].CodexLaunchEvidence(); !pending || got != nil {
+		t.Fatal("stale launch changed evidence")
+	}
+	apply("current", "process-exited", domain.ActivityExited, &code)
+	apply("current", "process-exited", domain.ActivityExited, nil)
+	if pending, got := store.sessions["ao-1"].CodexLaunchEvidence(); !pending || got == nil || *got != code {
+		t.Fatalf("exit lost: %+v", store.sessions["ao-1"].Metadata.CodexActivityFacts)
+	}
+	rec := store.sessions["ao-1"]
+	rec.Metadata.RuntimeLaunchID = "healthy"
+	rec.Activity.State = domain.ActivityIdle
+	store.sessions["ao-1"] = rec
+	apply("healthy", "user-prompt-submit", domain.ActivityActive, nil)
+	if pending, got := store.sessions["ao-1"].CodexLaunchEvidence(); pending || got != nil {
+		t.Fatal("missing acknowledgement or stale exit")
+	}
+}

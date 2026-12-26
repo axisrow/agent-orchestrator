@@ -570,3 +570,14 @@ func TestSessionsAPI_PostToolUseReconcilesPushWatch(t *testing.T) {
 		t.Fatalf("push watch calls = %d, want 1 (stop must not reconcile)", pushWatch.calls)
 	}
 }
+
+func TestSessionsAPI_ActivityForwardsExitCode(t *testing.T) {
+	rec := &fakeActivityRecorder{}
+	srv := newActivityTestServer(t, rec)
+	_, status, _ := doRequest(t, srv, "POST", "/api/v1/sessions/ao-1/activity",
+		`{"state":"exited","event":"process-exited","launchId":"current","exitCode":23}`)
+	sig := rec.gotSignal
+	if status != http.StatusOK || sig.LaunchID != "current" || sig.ExitCode == nil || *sig.ExitCode != 23 {
+		t.Fatalf("exit status=%d signal=%+v", status, sig)
+	}
+}

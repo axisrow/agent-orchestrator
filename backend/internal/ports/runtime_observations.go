@@ -37,6 +37,7 @@ type RuntimeFacts struct {
 // a hook and persisted for later restore. A signal without these fields keeps
 // plain state-only semantics.
 type ActivitySignal struct {
+	ExitCode  *int
 	Valid     bool
 	State     domain.ActivityState
 	Timestamp time.Time

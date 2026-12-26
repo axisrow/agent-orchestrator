@@ -3,6 +3,9 @@ package sessionmanager
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -529,4 +532,89 @@ func TestManualResumeClearsLaunchRetryEpisode(t *testing.T) {
 	if state := st.sessions[rec.ID].ProvisionAttempts; state != nil {
 		t.Fatalf("attempt state after manual resume = %+v, want cleared", state)
 	}
+}
+
+type handshakeAgent struct{ supervisedLaunchAgent }
+
+func (handshakeAgent) GetRestoreCommand(context.Context, ports.RestoreConfig) ([]string, bool, error) {
+	return nil, false, nil
+}
+
+func (handshakeAgent) GetLaunchCommand(_ context.Context, cfg ports.LaunchConfig) ([]string, error) {
+	return []string{"codex", cfg.Prompt}, nil
+}
+
+func TestCodexPreHandshakeEpisode(t *testing.T) {
+	withZeroLaunchRetryBackoff(t)
+	rt := &fakeRestartRuntime{fakeRuntime: &fakeRuntime{aliveByHandle: map[string]bool{"tmux-mer-1": true}}}
+	m, st, _ := newExitedResumeManager(t, rt, handshakeAgent{})
+	rec := st.sessions["mer-1"]
+	rec.Mode = domain.SessionModeTUI
+	rec.Metadata.AgentSessionID = ""
+	rec.Activity.LastActivityAt = time.Now()
+	st.sessions[rec.ID] = rec
+	for i := 0; i < 6; i++ {
+		// Reconstruct the manager over the durable row, losing all in-memory claims.
+		if i > 0 {
+			m, _, _ = newExitedResumeManager(t, rt, handshakeAgent{})
+			m.store = st
+			m.lcm = &fakeLCM{store: st}
+			if err := m.recordTerminalStoppedAtStartup(ctx, st.sessions[rec.ID]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		m.newLaunchID = func() string { return fmt.Sprintf("launch-%d", i+1) }
+		deferred := deferredBackground(m)
+		if i > 0 {
+			m.considerLaunchRetry(rec)
+		} // delayed snapshot from the original exit
+		for range 2 {
+			if err := m.AutoRestartLaunches(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		drainDeferred(deferred)
+		current := st.sessions[rec.ID]
+		if rt.restarted != min(i+1, 3) {
+			t.Fatalf("sweep %d: restarts=%d, attempts=%+v", i, rt.restarted, current.ProvisionAttempts)
+		}
+		if slices.Contains(rt.lastCfg.Argv, rec.Metadata.Prompt) {
+			t.Error("replayed saved prompt")
+		}
+		if current.Metadata.Prompt != rec.Metadata.Prompt {
+			t.Fatal("lost saved prompt")
+		}
+		rt.exitedLaunches[current.Metadata.RuntimeLaunchID] = true
+		current.Activity.State = domain.ActivityExited
+		current.Metadata.CodexActivityFacts = fmt.Sprintf(`{"launchId":%q,"exitCode":23}`, current.Metadata.RuntimeLaunchID)
+		st.sessions[rec.ID] = current
+	}
+	state := st.sessions[rec.ID].ProvisionAttempts
+	if state == nil || !state.Done || state.Attempts != 3 || !strings.Contains(state.LastError, "23") || !strings.Contains(state.LastError, "launch-3") {
+		t.Fatalf("final state = %+v", state)
+	}
+}
+
+func TestCodexRetryRecoveryAndManualStop(t *testing.T) {
+	withZeroLaunchRetryBackoff(t)
+	m, st, _ := newExitedResumeManager(t, &fakeRuntime{}, handshakeAgent{})
+	deferred := deferredBackground(m)
+	rec := st.sessions["mer-1"]
+	rec.Mode = domain.SessionModeTUI
+	rec.Metadata.AgentSessionIDLaunchID = rec.Metadata.RuntimeLaunchID
+	rec.ProvisionAttempts = &domain.SessionProvisionAttempts{SourceLaunchID: "previous", Attempts: 3, Limit: 3}
+	st.sessions[rec.ID] = rec
+	m.considerLaunchRetry(rec)
+	current := st.sessions[rec.ID]
+	if a := current.ProvisionAttempts; a == nil || a.Attempts != 1 || a.Done {
+		t.Fatalf("healthy launch did not earn fresh budget: %+v", a)
+	}
+	current.Metadata.RuntimeReleasedLaunchID = current.Metadata.RuntimeLaunchID
+	st.sessions[rec.ID] = current
+	m.launchRetryResume = func(context.Context, domain.SessionID, int) error { t.Fatal("manual stop relaunched"); return nil }
+	drainDeferred(deferred)
+	if err := m.AutoRestartLaunches(ctx); err != nil {
+		t.Fatal(err)
+	}
+	drainDeferred(deferred)
 }

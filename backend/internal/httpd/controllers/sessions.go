@@ -2591,6 +2591,7 @@ func (c *SessionsController) activity(w http.ResponseWriter, r *http.Request) {
 	// never match its pre/post counterpart, so overlong values are dropped by
 	// the CLI; the cap here is defense against non-AO callers).
 	sig := ports.ActivitySignal{
+		ExitCode:                     in.ExitCode,
 		Timestamp:                    in.ObservedAt,
 		Valid:                        state != "",
 		State:                        state,

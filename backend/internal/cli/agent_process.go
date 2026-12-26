@@ -86,7 +86,7 @@ func (c *commandContext) runSupervisedProcess(ctx context.Context, sessionID, re
 
 	if err := child.Start(); err != nil {
 		_, _ = fmt.Fprintf(c.deps.Err, "ao: start managed agent: %v\n", err)
-		c.reportSupervisedExit(sessionID, reviewID, launchID)
+		c.reportSupervisedExit(sessionID, reviewID, launchID, nil)
 		return
 	}
 
@@ -98,15 +98,16 @@ func (c *commandContext) runSupervisedProcess(ctx context.Context, sessionID, re
 	_ = child.Wait()
 	signal.Stop(interrupts)
 
-	c.reportSupervisedExit(sessionID, reviewID, launchID)
+	code := child.ProcessState.ExitCode()
+	c.reportSupervisedExit(sessionID, reviewID, launchID, &code)
 }
 
-func (c *commandContext) reportSupervisedExit(sessionID, reviewID, launchID string) {
+func (c *commandContext) reportSupervisedExit(sessionID, reviewID, launchID string, code *int) {
 	ctx, cancel := context.WithTimeout(context.Background(), supervisedExitReportTimeout)
 	defer cancel()
 	activityID := sessionID
 	path := "sessions/" + url.PathEscape(sessionID) + "/activity"
-	var req any = setActivityAPIRequest{State: "exited", Event: "process-exited", LaunchID: launchID}
+	var req any = setActivityAPIRequest{ExitCode: code, State: "exited", Event: "process-exited", LaunchID: launchID}
 	if reviewID != "" {
 		activityID = reviewID
 		path = "reviews/" + url.PathEscape(reviewID) + "/activity"

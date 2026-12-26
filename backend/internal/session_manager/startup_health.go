@@ -78,6 +78,17 @@ func (m *Manager) checkSessionHealth(ctx context.Context, rec domain.SessionReco
 // resumable, like a Chat whose host is gone. Releasing the launch first stops
 // the reaper from reading that death as a crash and archiving the session.
 func (m *Manager) recordTerminalStoppedAtStartup(ctx context.Context, rec domain.SessionRecord) error {
+	// Do not convert an outstanding supervised exit into a deliberate stop
+	// just because its PTY disappeared while the daemon was down.
+	if state := rec.ProvisionAttempts; state != nil && state.SourceLaunchID != "" && !state.ArchiveRequested &&
+		rec.Metadata.RuntimeReleasedLaunchID != rec.Metadata.RuntimeLaunchID {
+		if pending, _ := rec.CodexLaunchEvidence(); pending {
+			if rec.Activity.State == domain.ActivityExited {
+				return nil
+			}
+			return m.recordAgentExited(ctx, rec)
+		}
+	}
 	if err := m.noteInterruptedTerminalRecovery(rec); err != nil {
 		return fmt.Errorf("record startup recovery intent: %w", err)
 	}

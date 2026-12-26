@@ -6700,3 +6700,28 @@ func TestResumeAgentMapsRelaunchFailureToConflict(t *testing.T) {
 		t.Fatalf("a client that left mid-relaunch is not a failure to count; events = %#v", sink.events)
 	}
 }
+
+func TestCodexRetryDoesNotReportReadyUntilHandshake(t *testing.T) {
+	svc := &Service{store: &fakeStore{}, clock: time.Now}
+	rec := domain.SessionRecord{
+		ID: "s", Harness: domain.HarnessCodex, Mode: domain.SessionModeTUI,
+		Metadata:          domain.SessionMetadata{RuntimeLaunchID: "new"},
+		ProvisionState:    domain.SessionProvisionReady,
+		ProvisionAttempts: &domain.SessionProvisionAttempts{SourceLaunchID: "old", Attempts: 3, Limit: 3, LastError: "exit code 23"},
+	}
+	view := func() domain.Session { return svc.toSessionWithFacts(t.Context(), rec, nil, nil, false, "") }
+	if got := view(); got.ProvisionState != domain.SessionProvisionProvisioning {
+		t.Fatalf("waiting: %s", got.ProvisionState)
+	}
+	rec.ProvisionAttempts.Done = true
+	rec.Activity.State = domain.ActivityExited
+	if got := view(); got.ProvisionState != domain.SessionProvisionFailed || got.ProvisionError != "exit code 23" {
+		t.Fatalf("failed: %s %s", got.ProvisionState, got.ProvisionError)
+	}
+	rec.ProvisionAttempts.Done = false
+	rec.Activity.State = domain.ActivityIdle
+	rec.Metadata.AgentSessionID, rec.Metadata.AgentSessionIDLaunchID = "native", "new"
+	if got := view(); got.ProvisionState != domain.SessionProvisionReady || got.ProvisionAttempts != nil {
+		t.Fatalf("recovered: %s %+v", got.ProvisionState, got.ProvisionAttempts)
+	}
+}

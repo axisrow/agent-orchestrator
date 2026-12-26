@@ -37,14 +37,16 @@ type subagentToolFlight struct {
 }
 
 type subagentActivityFacts struct {
-	LaunchID        string                       `json:"launchId"`
-	NativeSessionID string                       `json:"nativeSessionId,omitempty"`
-	ParentState     domain.ActivityState         `json:"parentState"`
-	ParentAt        int64                        `json:"parentAt"`
-	LastChildAt     int64                        `json:"lastChildAt,omitempty"`
-	SnapshotAt      int64                        `json:"snapshotAt,omitempty"`
-	Children        map[string]subagentChildFact `json:"children,omitempty"`
-	PendingSpawns   map[string]int64             `json:"pendingSpawns,omitempty"`
+	ExitCode           *int                         `json:"exitCode,omitempty"`
+	PromptAcknowledged bool                         `json:"promptAcknowledged,omitempty"`
+	LaunchID           string                       `json:"launchId"`
+	NativeSessionID    string                       `json:"nativeSessionId,omitempty"`
+	ParentState        domain.ActivityState         `json:"parentState"`
+	ParentAt           int64                        `json:"parentAt"`
+	LastChildAt        int64                        `json:"lastChildAt,omitempty"`
+	SnapshotAt         int64                        `json:"snapshotAt,omitempty"`
+	Children           map[string]subagentChildFact `json:"children,omitempty"`
+	PendingSpawns      map[string]int64             `json:"pendingSpawns,omitempty"`
 	// InflightTools tracks parent and child tool calls in flight, keyed by
 	// tool-use id. Cleared at turn boundaries, so a lost post cannot wedge a
 	// stale entry past the turn it belonged to.
@@ -75,7 +77,9 @@ func reduceSubagentActivity(
 	// Tool events may start the blob: their in-flight tracking is read-model
 	// liveness (#344), not just subagent bookkeeping, and the first turn's tool
 	// calls deserve it as much as later ones.
-	if stored == "" && s.SubagentID == "" &&
+	exit := rec.Harness == domain.HarnessCodex && s.Event == "process-exited" && s.State == domain.ActivityExited && s.ExitCode != nil
+	ack := rec.Harness == domain.HarnessCodex && s.Event == "user-prompt-submit" && s.SubagentID == ""
+	if !exit && !ack && stored == "" && s.SubagentID == "" &&
 		(s.Event != "stop" || s.RunningSubagentIDs == nil) && !isToolUseEvent(s.Event) {
 		return s, "", nil
 	}
@@ -93,6 +97,12 @@ func reduceSubagentActivity(
 	}
 	if s.AgentSessionID != "" {
 		facts.NativeSessionID = s.AgentSessionID
+	}
+	if exit {
+		facts.ExitCode = s.ExitCode
+	}
+	if ack {
+		facts.PromptAcknowledged = true
 	}
 	if facts.Children == nil {
 		facts.Children = make(map[string]subagentChildFact)

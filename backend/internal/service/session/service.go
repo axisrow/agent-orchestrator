@@ -1636,6 +1636,17 @@ func (s *Service) toSessionWithFacts(ctx context.Context, rec domain.SessionReco
 	}); ok {
 		readiness = recovery.SessionStatusReadiness(rec)
 	}
+	// Durable provisioning describes workspace ownership. Expose the
+	// supervised launch separately from a successful terminal allocation.
+	if a := rec.ProvisionAttempts; a != nil && a.SourceLaunchID != "" && !a.ArchiveRequested && !rec.IsTerminated && !rec.RuntimeReleased() {
+		if pending, _ := rec.CodexLaunchEvidence(); !pending {
+			rec.ProvisionAttempts = nil
+		} else if a.Done {
+			rec.ProvisionState, rec.ProvisionError = domain.SessionProvisionFailed, a.LastError
+		} else {
+			rec.ProvisionState = domain.SessionProvisionProvisioning
+		}
+	}
 	return domain.Session{
 		SessionRecord:    rec,
 		WorkspaceCleanup: cleanup,

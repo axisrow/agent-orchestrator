@@ -5598,6 +5598,7 @@ export interface components {
             limit: number;
             /** Format: date-time */
             nextRetryAt?: null | string;
+            sourceLaunchId?: string;
         };
         DomainTurnFailure: {
             /** Format: date-time */
@@ -6926,6 +6927,7 @@ export interface components {
             errorStatus?: number;
             /** @description AO hook sub-command that produced this state (e.g. post-tool-use). */
             event?: string;
+            exitCode?: null | number;
             /** @description Provider's own SessionStart sub-source when exposed (Claude's startup|resume|clear|compact|fork). */
             hookSource?: string;
             /** @description Latest assistant update exposed by the provider hook. */

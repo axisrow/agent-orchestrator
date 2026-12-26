@@ -55,6 +55,7 @@ const (
 // lifted from the payload when present. All four are optional: an old daemon
 // decodes the body leniently and simply ignores them.
 type setActivityAPIRequest struct {
+	ExitCode                     *int                                `json:"exitCode,omitempty"`
 	ObservedAt                   time.Time                           `json:"observedAt,omitempty"`
 	State                        string                              `json:"state,omitempty"`
 	Event                        string                              `json:"event,omitempty"`

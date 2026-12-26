@@ -15893,6 +15893,8 @@ components:
           type:
           - "null"
           - string
+        sourceLaunchId:
+          type: string
       required:
       - attempts
       - limit
@@ -19267,6 +19269,10 @@ components:
         event:
           description: AO hook sub-command that produced this state (e.g. post-tool-use).
           type: string
+        exitCode:
+          type:
+          - "null"
+          - integer
         hookSource:
           description: Provider's own SessionStart sub-source when exposed (Claude's
             startup|resume|clear|compact|fork).

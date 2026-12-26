@@ -3975,7 +3975,16 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 	var initialization ports.NativeRestoreInitialization
 	var delivery ports.PromptDeliveryStrategy
 	var mode RestoreMode
-	if restorer, ok := agent.(ports.AgentInteractiveNativeRestorer); ok && !forceFresh {
+	// A missing acknowledgement cannot prove the original turn was never
+	// delivered. Retry the terminal without sending the saved prompt again.
+	pending, _ := rec.CodexLaunchEvidence()
+	passiveRetry := operation == "launch retry" && pending && !requireNativeHistory
+	if passiveRetry {
+		meta := rec.Metadata
+		meta.Prompt = ""
+		argv, delivery, mode, err = freshLaunchArgv(ctx, agent, rec.ID, ws.Path, meta,
+			systemPrompt, systemPromptFile, agentConfig, rec.Kind, m.dataDir, true, rec.ReviewOnly)
+	} else if restorer, ok := agent.(ports.AgentInteractiveNativeRestorer); ok && !forceFresh {
 		identityUnverified := rec.Metadata.RuntimeLaunchID != "" && rec.Metadata.AgentSessionIDLaunchID != rec.Metadata.RuntimeLaunchID
 		if identityUnverified && requireNativeHistory {
 			err = ErrNotResumable
@@ -4029,7 +4038,10 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 		pinReviewOnlyLaunchPolicy(&launchCfg)
 	}
 	afterStartPrompt := rec.Metadata.Prompt
-	if delivery == ports.PromptDeliveryAfterStart && mode != RestoreModeNative {
+	if passiveRetry {
+		launchCfg.Prompt, afterStartPrompt = "", ""
+	}
+	if delivery == ports.PromptDeliveryAfterStart && mode != RestoreModeNative && !passiveRetry {
 		afterStartPrompt, err = buildAfterStartPrompt(ctx, agent, launchCfg)
 		if err != nil {
 			m.cleanupSystemPromptDir(rec.ID)
