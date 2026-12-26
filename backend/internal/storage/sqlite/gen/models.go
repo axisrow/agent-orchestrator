@@ -880,6 +880,14 @@ type ShellTerminal struct {
 	PreviewCapabilityVerifier string
 }
 
+type StandaloneReview struct {
+	ID      string
+	PRURL   string
+	HeadSha string
+	BaseSha string
+	Payload string
+}
+
 type TelemetryEvent struct {
 	ID          string
 	OccurredAt  time.Time
