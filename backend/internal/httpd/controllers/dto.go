@@ -27,11 +27,15 @@ import (
 // loopback API, it is not cryptographic proof of worker authorship. Reports do
 // not mutate or derive authoritative session status.
 type CreateReportRequest struct {
-	SessionID string                `json:"sessionId"`
-	State     string                `json:"state,omitempty" enum:"checkpoint,needs_input,stuck,done"`
-	Note      string                `json:"note,omitempty" maxLength:"1000"`
-	Message   string                `json:"message,omitempty" maxLength:"1000"`
-	Outputs   []ReportOutputRequest `json:"outputs,omitempty"`
+	SessionID     string `json:"sessionId"`
+	State         string `json:"state,omitempty" enum:"checkpoint,needs_input,stuck,done,blocked,waiting"`
+	WaitFor       string `json:"waitFor,omitempty"`
+	WaitCondition string `json:"waitCondition,omitempty"`
+	RequestID     string `json:"requestId,omitempty" maxLength:"128"`
+
+	Note    string                `json:"note,omitempty" maxLength:"1000"`
+	Message string                `json:"message,omitempty" maxLength:"1000"`
+	Outputs []ReportOutputRequest `json:"outputs,omitempty"`
 }
 
 // ReportOutputRequest is one ordered structured output reference.
@@ -57,6 +61,9 @@ type ReportOutputResponse struct {
 // ReportResponse is one persisted worker claim. Delivery fields surface the
 // outbox state for the fork's developer-mode board indicator.
 type ReportResponse struct {
+	WaitCondition    string                 `json:"waitCondition,omitempty"`
+	WaitUntil        *time.Time             `json:"waitUntil,omitempty"`
+	WaitExpired      bool                   `json:"waitExpired,omitempty"`
 	ID               string                 `json:"id"`
 	SessionID        string                 `json:"sessionId"`
 	ProjectID        string                 `json:"projectId"`

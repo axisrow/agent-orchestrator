@@ -1,9 +1,10 @@
 -- name: CreateReport :one
 INSERT INTO deliveries (
     id, session_id, project_id, state, note, message, created_at, available_at,
-    settlement_deadline, repeat_count
+    settlement_deadline, repeat_count, worker_claim, wait_condition, wait_until
 )
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(id) DO NOTHING
 RETURNING *;
 
 -- name: CreateReportOutput :exec

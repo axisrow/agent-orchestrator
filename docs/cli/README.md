@@ -162,14 +162,27 @@ takeover, concurrent provider changes, and worktree preservation can be handled
 together.
 
 `ao report` persists a worker-originated coordination claim before reporting
-success. Checkpoints, free-form messages, and output-only reports batch until
-another flush or the first report's one-hour fallback. The first `--done`
-report opens a fixed five-minute settlement window. `--needs-input` delivers
-immediately without interrupting current orchestrator work. `--stuck` requests
-an interrupt at most once per worker every three minutes and coalesces equal
-repeats. Reports route to the active project orchestrator at each attempt and
-remain pending when none is active. AO never spawns an orchestrator to deliver
-a report.
+success. The existing pull mailbox delivers reports at safe points. A report
+never starts a session or accepts work. Legacy free-form text, output-only,
+`--checkpoint`, `--needs-input` and `--stuck` remain available.
+
+```bash
+ao report --blocked --note "Need a reviewer" --request-id review-1
+ao report --waiting --condition checks-passed=https://github.com/o/r/pull/42 --for 10m --note "CI" --request-id ci-1
+ao report --done --note "Ready for review" --request-id result-1
+```
+
+A blocked note gives the reason. A wait names a GitHub PR or GitLab MR and
+a predicate (`checks-passed` or `merged`) for the recipient to verify. The
+daemon records a deadline 1m–24h from submission. The read projection exposes
+`waitCondition`, `waitUntil` and `waitExpired` (true once due). Expiry alone
+does not poll the provider, wake a worker or indicate success. A done note
+is a claim even if it includes outputs. Verify results independently.
+
+Reuse the optional `--request-id` within one worker session for retries of
+the same payload. This returns the original record without extending a wait.
+Changed payloads conflict. For keyed reports keep text within 1000 characters
+and attach longer content explicitly with `--artifact`.
 
 Scheduled delivery and exact same-turn user-message piggyback use Chat's
 durable semantic message boundary. Supported TUIs acknowledge delivery only

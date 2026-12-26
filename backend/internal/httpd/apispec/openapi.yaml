@@ -15499,6 +15499,9 @@ components:
           items:
             $ref: '#/components/schemas/ReportOutputRequest'
           type: array
+        requestId:
+          maxLength: 128
+          type: string
         sessionId:
           type: string
         state:
@@ -15507,6 +15510,12 @@ components:
           - needs_input
           - stuck
           - done
+          - blocked
+          - waiting
+          type: string
+        waitCondition:
+          type: string
+        waitFor:
           type: string
       required:
       - sessionId
@@ -18168,6 +18177,15 @@ components:
           type: string
         state:
           type: string
+        waitCondition:
+          type: string
+        waitExpired:
+          type: boolean
+        waitUntil:
+          format: date-time
+          type:
+          - "null"
+          - string
       required:
       - id
       - sessionId

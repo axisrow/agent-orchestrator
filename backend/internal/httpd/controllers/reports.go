@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -134,6 +135,7 @@ func (c *ReportsController) list(w http.ResponseWriter, r *http.Request) {
 		envelope.WriteErrorWithCode(w, r, err, "REPORT_LIST_FAILED", "Unable to list reports")
 		return
 	}
+	now := time.Now()
 	response := ListReportsResponse{Reports: make([]ReportResponse, len(records))}
 	for i, record := range records {
 		outputs := make([]ReportOutputResponse, len(record.Outputs))
@@ -147,6 +149,11 @@ func (c *ReportsController) list(w http.ResponseWriter, r *http.Request) {
 			Outputs: outputs, CreatedAt: record.CreatedAt, RepeatCount: record.RepeatCount,
 			DeliveryState: string(record.DeliveryState), DeliveryAttempts: record.DeliveryAttempts,
 			AvailableAt: &availableAt, LastError: record.LastError,
+		}
+		if record.State == domain.ReportWaiting {
+			response.Reports[i].WaitCondition = record.WaitCondition
+			response.Reports[i].WaitUntil = &record.WaitUntil
+			response.Reports[i].WaitExpired = !now.Before(record.WaitUntil)
 		}
 	}
 	envelope.WriteJSON(w, http.StatusOK, response)
@@ -170,7 +177,7 @@ func (c *ReportsController) create(w http.ResponseWriter, r *http.Request) {
 	}
 	rec, err := c.Svc.Create(r.Context(), reportsvc.CreateInput{
 		SessionID: domain.SessionID(req.SessionID), State: domain.ReportState(req.State),
-		Note: req.Note, Message: req.Message, Outputs: outputs,
+		WaitFor: req.WaitFor, WaitCondition: req.WaitCondition, RequestID: req.RequestID, Note: req.Note, Message: req.Message, Outputs: outputs,
 	})
 	if err != nil {
 		envelope.WriteErrorWithCode(w, r, err, "REPORT_CREATE_FAILED", "Unable to create report")
