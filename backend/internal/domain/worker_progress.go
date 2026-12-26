@@ -174,7 +174,8 @@ func (p WorkerProgress) At(now time.Time) (WorkerProgress, bool) {
 		p.State = "failed"
 	case p.Stage == "":
 		p.State = "completed"
-	case !now.Before(*p.Deadline):
+	case p.notified || !now.Before(*p.Deadline):
+		// A recorded deadline breach survives clock rollback until the stage changes.
 		p.State = "overdue"
 		return p, !p.notified
 	case p.CheckAt != nil:

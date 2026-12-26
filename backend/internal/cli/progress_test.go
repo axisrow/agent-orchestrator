@@ -31,7 +31,7 @@ func TestProgressRoundTrip(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = store.Close() }()
-			start := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+			start := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
 			now := start
 			clock := func() time.Time { return now }
 			if err := store.UpsertProject(ctx, domain.ProjectRecord{ID: "ao", Path: "/tmp/ao", RegisteredAt: now}); err != nil {
@@ -206,6 +206,7 @@ func TestProgressRoundTrip(t *testing.T) {
 			if _, err := svc.CheckProgress(ctx); err != nil {
 				t.Fatal(err)
 			}
+			read(scenario)
 			server.Close()
 			if err := store.Close(); err != nil {
 				t.Fatal(err)
@@ -215,6 +216,14 @@ func TestProgressRoundTrip(t *testing.T) {
 				t.Fatal(err)
 			}
 			connect()
+			// Reconnect with the clock behind the already observed 10:05 deadline.
+			now = start.Add(4 * time.Minute)
+			if _, err := svc.CheckProgress(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if p := read(scenario); p.Stage != "tick" || !p.Deadline.Equal(start.Add(5*time.Minute)) {
+				t.Fatalf("stage changed after clock rollback: %+v", p)
+			}
 			now = start.Add(48 * time.Minute)
 			if _, err := svc.CheckProgress(ctx); err != nil {
 				t.Fatal(err)
