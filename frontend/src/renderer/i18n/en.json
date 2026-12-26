@@ -1874,6 +1874,7 @@
 	"settings.updates.channel.nightlyShort": "Nightly",
 	"settings.updates.channel.stable": "Stable",
 	"session.notFound": "Session not found. It may have been cleaned up — pick another from the sidebar.",
+	"session.projectUnavailable": "This project is archived or unavailable. The session cannot be restored.",
 	"session.actionsMenu": "Session actions",
 	"switchAgent.action": "Switch agent",
 	"switchAgent.checkingStatus": "Checking switch status…",

@@ -1981,6 +1981,16 @@ export function SessionView({ sessionId, cloudOrgId, projectId, hostId }: Sessio
 			inspectorMotionReadyRef.current = null;
 		};
 	}, [hasInspector, uiSessionId]);
+	// Direct reads retain terminated sessions after their project leaves the
+	// active list. Gate both terminal and chat, including already-open tabs.
+	if (session && terminated && !hostId && !session.cloud && session.workspaceId &&
+		(workspaceQuery.isError || !workspaces.some((workspace) => workspace.kind !== "cloud" && workspace.id === session.workspaceId))) {
+		return (
+			<div className="grid h-full place-items-center p-6 text-center font-mono text-xs text-passive" role="status">
+				{workspaceQuery.isLoading ? t("common.loading") : t("session.projectUnavailable")}
+			</div>
+		);
+	}
 	// A Cloud tab may arrive before the paginated workspace cache contains its
 	// row. Keep the session surface (and its switch control) mounted while the
 	// direct control-plane lookup is in flight; only show "not found" after
