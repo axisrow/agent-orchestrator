@@ -313,6 +313,13 @@ func (m *Manager) runLaunchAttempt(id domain.SessionID, attempt int, lastError s
 		return
 	}
 	result, err := m.resumeWithLaunchRetry(ctx, id, attempt, startupRecovery)
+	// Resume can publish a new worker successfully but already observe its
+	// exit in the final session read. Count that launch against this episode
+	// before clearing the budget. A deliberate release is never a failure.
+	if err == nil && !startupRecovery && result.Session.ProvisionState == domain.SessionProvisionReady &&
+		result.Session.Activity.State == domain.ActivityExited && launchRetryEligible(result.Session) {
+		err = errors.New("agent exited during automatic resume")
+	}
 	if err == nil {
 		if result.Session.ProvisionState == domain.SessionProvisionProvisioning {
 			// The retry rebuilt the start in the background; that spawn's own
@@ -378,7 +385,7 @@ func (m *Manager) clearLaunchRetry(ctx context.Context, id domain.SessionID) err
 // in production. attempt names the attempt the supervisor is running.
 func (m *Manager) resumeWithLaunchRetry(ctx context.Context, id domain.SessionID, attempt int, startupRecovery bool) (RestoreResult, error) {
 	if m.launchRetryResume != nil {
-		return RestoreResult{}, m.launchRetryResume(ctx, id, attempt)
+		return m.launchRetryResume(ctx, id, attempt)
 	}
 	if startupRecovery {
 		return m.resumeAgentWithOperation(ctx, id, true, "startup crash recovery", false)
