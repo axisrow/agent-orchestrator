@@ -173,7 +173,7 @@ test("lightweight export cannot reuse a different project's or goal's recommenda
 	const call = client(t);
 	for (const [id, edit] of Object.entries({
 		both: { projectId: "B", answers: { goal: "notes", behavior: "open", acceptance: "read hello" } },
-		project: { projectId: "B" }, goal: { answers: { goal: "notes" } },
+		project: { projectId: "B" }, goal: { answers: { goal: "notes", behavior: calculator.answers.behavior, acceptance: calculator.answers.acceptance } },
 	})) {
 		const first = call("save", { id, ...calculator });
 		const next = call("save", { id, previous: first.hash, ...edit });
@@ -219,4 +219,34 @@ test("new scope clears a previous greenfield decision", t => {
 	call("approve", { previous: next.hash, by: "owner" }, /reuse/);
 	assert.equal(next.answers.greenfieldReason, undefined);
 	assert.equal(next.answers.research, undefined);
+});
+
+test("nonGoals checks normalized lines without matching substrings", t => {
+	const call = client(t);
+	const save = (nonGoals, error) => call("save", { ...calculator, spec: {
+		...calculatorSpec, nonGoals, milestones: [{ ...milestone, deliverable: "integer addition" }],
+	} }, error);
+	const control = "sync\ninteger addition history";
+	for (const value of ["sync\ninteger addition", "integer  addition", "sync\r\n INTEGER\tAddition \n"]) {
+		save(value, /nonGoals/);
+	}
+	const { hash: previous } = save(control);
+	call("approve", { previous, by: "owner" });
+	assert.equal(call("export", { previous }).workItems[0].deliverable, "integer addition");
+});
+
+test("changing a lightweight goal requires both behavior and acceptance again", t => {
+	const call = client(t);
+	const first = call("save", { ...calculator, answers: { ...calculator.answers, behavior: "add integers" } });
+	const research = { fork: { solution: "B/docs", fit: "renders text" } };
+	const next = call("save", { previous: first.hash, answers: { goal: "notes", research } });
+	call("export", { previous: next.hash }, /incomplete/);
+	assert.deepEqual(next.question.schema.required, ["behavior"]);
+	const partial = call("save", { previous: next.hash, answers: { behavior: "open notes" } });
+	assert.deepEqual(partial.question.schema.required, ["acceptance"]);
+	call("export", { previous: partial.hash }, /incomplete/);
+	const ready = call("save", { previous: partial.hash, answers: { acceptance: "read hello", research } });
+	const [item] = call("export", { previous: ready.hash }).workItems;
+	assert.equal(item.deliverable, "open notes");
+	assert.equal(item.acceptance, "read hello");
 });

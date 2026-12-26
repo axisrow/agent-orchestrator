@@ -54,10 +54,10 @@ function workItems(plan) {
 	const { scope, nonGoals, verification } = spec ?? {};
 	const items = spec ? orderedMilestones(spec) : [{ id: "goal", deliverable: behavior, acceptance, dependsOn: [] }];
 	if (spec) {
-		const normalize = text => text.trim().toLowerCase();
-		const excluded = normalize(nonGoals);
+		const normalize = text => text.trim().replace(/\s+/g, " ").toLowerCase();
+		const excluded = new Set(nonGoals.split(/[\r\n\u2028\u2029]/).map(normalize));
 		if ([goal, scope, behavior, ...items.map(item => item.deliverable)]
-			.some(text => present(text) && normalize(text) === excluded)) {
+			.some(text => present(text) && excluded.has(normalize(text)))) {
 			throw Error("Spec nonGoals conflict with required work");
 		}
 	}
@@ -81,6 +81,11 @@ function revise(input, current, report) {
 	}
 	const projectId = input.projectId === undefined ? current?.projectId : input.projectId;
 	if (projectId !== undefined && !present(projectId)) throw Error("Invalid projectId");
+	if (current && answers.goal !== current.answers.goal) {
+		for (const key of ["behavior", "acceptance"]) {
+			if (!Object.hasOwn(input.answers, key)) delete answers[key];
+		}
+	}
 	// Decisions apply only to the project and requirements that were reviewed.
 	const requirementsChanged = current && (projectId !== current.projectId ||
 		Object.keys(input.answers ?? {}).some(key =>
