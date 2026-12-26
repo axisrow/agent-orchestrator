@@ -446,6 +446,7 @@ var schemaNames = map[string]string{ //nolint:gosec // Public OpenAPI type names
 	"AgentProbeResult":                                    "ProbeAgentResponse",
 	"AgentReadiness":                                      "AgentReadinessResponse",
 	"ControllersEnsureAgentReadinessRequest":              "EnsureAgentReadinessRequest",
+	"DomainHarnessModule":                                 "HarnessModule",
 	"DomainAgentReadinessSnapshot":                        "AgentReadinessSnapshot",
 	"DomainAgentInstallationObservation":                  "AgentInstallationObservation",
 	"DomainAgentAuthDiagnostic":                           "AgentAuthDiagnostic",

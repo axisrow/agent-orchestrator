@@ -156,7 +156,7 @@ func newReadinessCoordinator(cfg readinessCoordinatorConfig) *readinessCoordinat
 			label = id
 		}
 		c.entries[id] = &readinessEntry{snapshot: domain.AgentReadinessSnapshot{
-			ID: id, Label: label,
+			ID: id, Label: label, Module: item.Manifest.Module,
 			Installation: domain.AgentInstallationObservation{
 				State: domain.AgentInstallationUnknown, Freshness: domain.AgentReadinessStale,
 				ReasonCode: domain.AgentReadinessReasonNotChecked, Reason: "Installation has not been checked yet.",
@@ -512,7 +512,10 @@ func (c *readinessCoordinator) runCheck(id string, purpose domain.AgentReadiness
 	c.mu.Lock()
 	entry := c.entries[id]
 	if needed&readinessInvalidateInstallation != 0 {
-		if installFailed {
+		if installFailed && entry.snapshot.Module != nil {
+			entry.snapshot.Installation = install
+			entry.snapshot.Authentication = inconclusiveAuthentication(c.now())
+		} else if installFailed {
 			preserveInstallationFailure(&entry.snapshot.Installation, install)
 		} else {
 			entry.snapshot.Installation = install
@@ -525,7 +528,9 @@ func (c *readinessCoordinator) runCheck(id string, purpose domain.AgentReadiness
 	if installFailed {
 		entry.snapshot.Authentication.Freshness = domain.AgentReadinessStale
 	} else if auth.ReasonCode != "" {
-		if authFailed {
+		if authFailed && entry.snapshot.Module != nil {
+			entry.snapshot.Authentication = auth
+		} else if authFailed {
 			preserveAuthenticationFailure(&entry.snapshot.Authentication, auth)
 		} else {
 			recovered = entry.snapshot.Authentication.State == domain.AgentAuthenticationUnauthorized &&
@@ -579,6 +584,19 @@ func (c *readinessCoordinator) checkInstallation(item agentregistry.HarnessAgent
 	var err error
 	if resolver, ok := item.Agent.(ports.AgentBinaryPresenceResolver); presenceOnly && ok {
 		path, err = resolver.ResolveBinaryPresence(ctx)
+	} else if resolver, ok := item.Agent.(ports.AgentVersionResolver); ok {
+		var version string
+		path, version, err = resolver.InstalledVersion(ctx)
+		if err == nil && path != "" {
+			observation := successfulInstallation(attempted, domain.AgentInstallationInstalled, domain.AgentReadinessReasonInstalled, item.Manifest.Name+" is installed.")
+			observation.Version = version
+			return observation, false
+		}
+		if errors.Is(err, ports.ErrAgentIncompatible) {
+			observation := successfulInstallation(attempted, domain.AgentInstallationUnknown, "incompatible", err.Error())
+			observation.Version = version
+			return observation, false
+		}
 	} else if resolver, ok := item.Agent.(ports.AgentBinaryResolver); ok {
 		path, err = resolver.ResolveBinary(ctx)
 	} else {
