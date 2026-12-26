@@ -48,6 +48,7 @@ func (p *Plugin) DetectTerminalActivity(output string) (domain.ActivityState, bo
 var claudeRefusedTurnCodeRe = regexp.MustCompile(`\b429\b`)
 
 // Some providers show the HTTP status directly instead of Claude's API Error prefix.
+var claudeAPIHeaderRe = regexp.MustCompile(`(?i)^(?:⏺\s*)?api error:?$`)
 var claudeHTTPStatusRe = regexp.MustCompile(`(?i)^(?:⏺\s*)?http\s+\d{3}\b`)
 var claudeRateStopRe = regexp.MustCompile(`(?i)^(?:⏺\s*)?http\s+429\s*/\s*\[1302\]\s*rate limit reached\b`)
 var claudeUsageStopRe = regexp.MustCompile(`(?i)^(?:⏺\s*)?http\s+429\s*/\s*\[1308\]\s*usage limit reached\b`)
@@ -99,12 +100,24 @@ func claudeAPIErrorFrame(output string) string {
 			// above it belongs to an earlier turn, banner included.
 			break
 		}
-		window = row + " " + window
+		// A physical wrap must preserve the provider's [code][message] token.
+		if strings.HasSuffix(row, "]") && strings.HasPrefix(window, "[") {
+			window = row + window
+		} else {
+			window = row + " " + window
+		}
 		// A newer HTTP response bounds the frame even without Claude's
 		// API Error prefix. Require a provider banner to park the turn.
 		if claudeHTTPStatusRe.MatchString(window) {
 			if claudeUsageStopRe.MatchString(window) || claudeRateStopRe.MatchString(window) {
 				return window
+			}
+			// A bare HTTP row can continue a wrapped API Error header.
+			// Never cross a response marker or pull in an older banner.
+			above := previousClaudeSurfaceLine(lines, status)
+			if above >= 0 && !strings.HasPrefix(row, "⏺") && claudeAPIHeaderRe.MatchString(strings.TrimSpace(lines[above])) {
+				status = above
+				continue
 			}
 			return ""
 		}

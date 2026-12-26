@@ -485,11 +485,12 @@ func TestQuotaStopScreenPersistsUntilNewTurn(t *testing.T) {
 }
 
 func TestQuotaStopDelayedHook(t *testing.T) {
-	t.Run("human", func(t *testing.T) { testQuotaStopDelayedHook(t, false) })
-	t.Run("coordination", func(t *testing.T) { testQuotaStopDelayedHook(t, true) })
+	t.Run("human", func(t *testing.T) { testQuotaStopDelayedHook(t, false, false) })
+	t.Run("coordination", func(t *testing.T) { testQuotaStopDelayedHook(t, true, false) })
+	t.Run("late human prompt after coordination", func(t *testing.T) { testQuotaStopDelayedHook(t, true, true) })
 }
 
-func testQuotaStopDelayedHook(t *testing.T, coordination bool) {
+func testQuotaStopDelayedHook(t *testing.T, coordination, delayedHuman bool) {
 	base := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
 	m, st, _ := newManager()
 	rec := turnFailureSession(st, "mer-1", base.Add(-time.Hour))
@@ -497,25 +498,39 @@ func testQuotaStopDelayedHook(t *testing.T, coordination bool) {
 	st.sessions[rec.ID] = rec
 	apply := func(event string, at time.Time, state domain.ActivityState, failure *domain.TurnFailure) {
 		t.Helper()
-		if err := m.ApplyActivitySignal(ctx, rec.ID, ports.ActivitySignal{Valid: true, State: state, Event: event, Timestamp: at, LaunchID: "launch-1", TurnFailure: failure}); err != nil {
+		signal := ports.ActivitySignal{Valid: true, State: state, Event: event, Timestamp: at, LaunchID: "launch-1", TurnFailure: failure}
+		if delayedHuman && event != "terminal-waiting-input" {
+			signal.AgentSessionID = "native-1"
+		}
+		if err := m.ApplyActivitySignal(ctx, rec.ID, signal); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if coordination {
-		humanAt := base.Add(-10 * time.Minute)
-		apply("user-prompt-submit", humanAt, domain.ActivityActive, nil)
+		humanAt := base.Add(-3 * time.Second)
+		nativeID := ""
+		if delayedHuman {
+			nativeID = "native-1"
+		} else {
+			apply("user-prompt-submit", humanAt, domain.ActivityActive, nil)
+		}
 		if err := m.ApplyActivitySignal(ctx, rec.ID, ports.ActivitySignal{
-			Valid: true, State: domain.ActivityActive, Timestamp: base.Add(-time.Minute),
-			Event: "user-prompt-submit", LaunchID: "launch-1", ConversationCheckpointOrigin: domain.ConversationCheckpointOriginCoordination,
+			Valid: true, State: domain.ActivityActive, Timestamp: base.Add(-time.Second),
+			Event: "user-prompt-submit", LaunchID: "launch-1", AgentSessionID: nativeID, ConversationCheckpointOrigin: domain.ConversationCheckpointOriginCoordination,
 		}); err != nil {
 			t.Fatal(err)
 		}
+		want := domain.ConversationCheckpointCoordination
+		if delayedHuman {
+			apply("user-prompt-submit", humanAt, domain.ActivityActive, nil)
+			want = domain.ConversationCheckpointPrompt
+		}
 		stored, _, _ := st.GetSession(ctx, rec.ID)
-		if stored.Metadata.ConversationCheckpointState != domain.ConversationCheckpointCoordination || !stored.Metadata.LatestUserPromptAt.Equal(humanAt) {
+		if stored.Metadata.ConversationCheckpointState != want || !stored.Metadata.LatestUserPromptAt.Equal(humanAt) {
 			t.Fatal("coordination changed human prompt time or lost checkpoint")
 		}
 	} else {
-		apply("user-prompt-submit", base.Add(-time.Minute), domain.ActivityActive, nil)
+		apply("user-prompt-submit", base.Add(-time.Second), domain.ActivityActive, nil)
 	}
 	screenAt := base.Add(time.Minute)
 	screen := domain.TurnFailure{At: screenAt, Source: domain.TurnFailureSourceScreen, Code: 429, ProviderCode: 1308, Reason: domain.TurnRefusalUsageLimit}
@@ -525,7 +540,7 @@ func testQuotaStopDelayedHook(t *testing.T, coordination bool) {
 	hook.Source = domain.TurnFailureSourceHook
 	hook.ResetAt = &reset
 	// A late delivery from the previous turn must not claim this screen.
-	hook.At = base.Add(-2 * time.Minute)
+	hook.At = base.Add(-2 * time.Second)
 	apply("stop-failure", hook.At, domain.ActivityWaitingInput, &hook)
 	if got := recordedFailure(t, m, st, rec.ID); got == nil || got.Source != domain.TurnFailureSourceScreen {
 		t.Fatalf("previous turn replaced screen: %+v", got)

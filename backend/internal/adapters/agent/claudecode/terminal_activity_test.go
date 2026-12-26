@@ -297,6 +297,7 @@ func TestQuotaStopNewerResponseBoundsScreen(t *testing.T) {
 		{claudeRateLimitBanner, domain.ActivityWaitingInput},
 		{"HTTP 429 / [1302] Rate limit reached for requests", domain.ActivityWaitingInput},
 		{"HTTP 500 / Server error", domain.ActivityIdle},
+		{"⏺ API Error:\n⏺ HTTP 429 is a status code", domain.ActivityIdle},
 		{"HTTP 429 is a status code", domain.ActivityIdle},
 		{"⏺ Done", domain.ActivityIdle},
 	} {
@@ -320,5 +321,28 @@ func TestQuotaStopActiveRetry(t *testing.T) {
 	}
 	if fact := plugin.TerminalRefusal(output, time.Unix(100, 0)); fact != nil {
 		t.Errorf("stale quota fact: %+v", fact)
+	}
+}
+
+func TestQuotaStopWrappedBanner(t *testing.T) {
+	plugin := &Plugin{}
+	const full = "⏺ API Error: HTTP 429 · [1308][Usage limit reached for 5 hour. Your limit will reset at 07:00]"
+	// Exercise every word boundary and the unspaced provider token boundary
+	// within the current three-row frame, including the work-status line.
+	for i, ch := range full {
+		if ch != ' ' && !strings.HasPrefix(full[i:], "][") {
+			continue
+		}
+		name := full[:i+1]
+		banner := name + "\n  " + full[i+1:]
+		t.Run(name, func(t *testing.T) {
+			screen := claudeLimitStopScreen(banner, "❯\n")
+			if state, ok := plugin.DetectTerminalActivity(screen); !ok || state != domain.ActivityWaitingInput {
+				t.Errorf("state=%q,ok=%v", state, ok)
+			}
+			if f := plugin.TerminalRefusal(screen, time.Unix(100, 0)); f == nil || f.ProviderCode != 1308 || f.Reason != domain.TurnRefusalUsageLimit || f.ResetAt != nil {
+				t.Errorf("wrapped refusal=%+v", f)
+			}
+		})
 	}
 }
