@@ -205,9 +205,11 @@ with `400 INVALID_REQUESTED_OUTPUT`.
 (it is meant to run inside a session), not a flag. With no argument it
 autodetects an `index.html` in the session workspace. Relative file targets are
 resolved from the session workspace root, regardless of the shell's current
-directory, and served through AO's confined loopback preview origin. Absolute
-paths and `file://` URLs must resolve inside that workspace; explicit HTTP and
-HTTPS targets remain regular browser URLs.
+directory, and served through AO's confined loopback preview origin. An absolute
+path to a listed Markdown report opens on this session's artifact origin.
+Other absolute paths and `file://` URLs must resolve inside the workspace.
+HTTP and HTTPS targets remain regular browser URLs. If preview fails, report
+the error and stop. An external application requires explicit owner approval.
 
 `ao preview start [configuration]` loads `.ao/launch.json` from the session
 workspace, starts that exact command under a session-owned supervisor, selects

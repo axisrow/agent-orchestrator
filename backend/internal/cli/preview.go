@@ -48,7 +48,8 @@ func newPreviewCommand(ctx *commandContext) *cobra.Command {
 			"With no argument it opens the workspace's static entry point, falling\n" +
 			"back to this session's existing preview target when no entry point exists.\n" +
 			"A workspace-root-relative Markdown or HTML path opens through AO's isolated\n" +
-			"file preview. Use `ao preview start` for a configured dev server and\n" +
+			"file preview. For a listed Markdown report, pass its absolute artifact path.\n" +
+			"Use `ao preview start` for a configured dev server and\n" +
 			"`ao preview clear` to empty the panel.",
 		Example: `  ao preview
   ao preview README.md
@@ -134,7 +135,10 @@ func (c *commandContext) openPreview(ctx context.Context, target string) error {
 	if err != nil {
 		return err
 	}
-	return c.postJSON(ctx, path, previewAPIRequest{Url: target}, nil)
+	if err := c.postJSON(ctx, path, previewAPIRequest{Url: target}, nil); err != nil {
+		return fmt.Errorf("%w. Report this error. Do not launch an external application without explicit owner approval", err)
+	}
+	return nil
 }
 
 // clearPreview empties the desktop browser panel for the current session

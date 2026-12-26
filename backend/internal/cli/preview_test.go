@@ -355,3 +355,16 @@ func TestPreview_BlankSessionIDIsUsageError(t *testing.T) {
 		t.Fatal("daemon should not be contacted when AO_SESSION_ID is blank")
 	}
 }
+
+func TestPreview_DeniedReportStopsWithDaemonError(t *testing.T) {
+	t.Setenv("AO_SESSION_ID", "worker-2")
+	cfg := setConfigEnv(t)
+	srv, capture := previewServer(t, http.StatusForbidden,
+		`{"error":"forbidden","code":"PREVIEW_FILE_OUTSIDE_WORKSPACE","message":"Outside workspace"}`)
+	writeRunFileFor(t, cfg, srv)
+	t.Setenv("PATH", t.TempDir())
+	_, _, err := executeCLI(t, Deps{ProcessAlive: func(int) bool { return true }}, "preview", "/synthetic/report.md")
+	if capture.path != "/api/v1/sessions/worker-2/preview" || ExitCode(err) != 1 || !strings.Contains(err.Error(), "PREVIEW_FILE_OUTSIDE_WORKSPACE") || !strings.Contains(err.Error(), "Do not launch") {
+		t.Fatalf("route=%q err=%v", capture.path, err)
+	}
+}

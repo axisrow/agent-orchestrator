@@ -1521,7 +1521,8 @@ func (c *SessionsController) streamWorkspaceChanges(w http.ResponseWriter, r *ht
 //     when no entry point exists.
 //   - An explicit workspace-local path (e.g. `index.html`, `./dist/index.html`)
 //     is served through the preview/files route so local files load.
-//   - Absolute paths and file: URLs are accepted only when their fully resolved
+//   - Absolute paths to listed Markdown reports use the session artifact origin.
+//   - Other absolute paths and file: URLs are accepted only when their fully resolved
 //     target remains inside the fully resolved session workspace. They use the
 //     workspace-confined preview origin rather than an automatable file: URL.
 //   - External http(s) URLs and host:port dev servers are kept verbatim.
@@ -1546,8 +1547,8 @@ func (c *SessionsController) setPreview(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	// Passive preview intentionally accepts an explicit external URL or an
-	// existing workspace-local file. Arbitrary local files are rejected by every
-	// browser surface because the target remains available to session automation.
+	// existing workspace-local file or listed report. Reject arbitrary files
+	// because the target remains available to session automation.
 	// Managed process execution uses the separately capability-protected
 	// /preview/server route.
 	previewURL := strings.TrimSpace(in.URL)
@@ -1571,7 +1572,7 @@ func (c *SessionsController) setPreview(w http.ResponseWriter, r *http.Request) 
 		}
 	} else {
 		var resolveErr error
-		previewURL, resolveErr = resolvePreviewTarget(r, sessionID(r), sess.Metadata.WorkspacePath, previewURL, in.RequireWorkspaceFile)
+		previewURL, resolveErr = resolveSessionPreview(r, sess, previewURL, in.RequireWorkspaceFile)
 		if resolveErr != nil {
 			writePreviewResolveError(w, r, resolveErr)
 			return
@@ -2984,6 +2985,27 @@ func resolveLocalPreview(r *http.Request, id domain.SessionID, workspacePath, ra
 	}
 	resolved, err := previewFileURL(r, id, entry.Path)
 	return resolved, true, err
+}
+
+// A report is identified by the session and its listed relative path. Never
+// turn an arbitrary absolute path into a new preview root.
+func resolveSessionPreview(r *http.Request, sess domain.Session, raw string, workspaceOnly bool) (string, error) {
+	dir := sess.Metadata.ArtifactDir
+	if !workspaceOnly && filepath.IsAbs(dir) && filepath.IsAbs(raw) && !containsParentPathSegment(raw) {
+		rel, err := filepath.Rel(dir, raw)
+		if err == nil && filepath.IsLocal(rel) {
+			name := filepath.ToSlash(rel)
+			if !previewutil.IsMarkdownPath(name) || !listsArtifactFile(sess.ArtifactFiles, name) {
+				return "", errPreviewFileOutsideWorkspace
+			}
+			entry, ok := previewutil.EntryAtPath(dir, name)
+			if !ok || entry.Path != name {
+				return "", errPreviewFileNotFound
+			}
+			return previewutil.ArtifactFileURL("http://"+r.Host, sess.ID, name)
+		}
+	}
+	return resolvePreviewTarget(r, sess.ID, sess.Metadata.WorkspacePath, raw, workspaceOnly)
 }
 
 func resolvePreviewTarget(r *http.Request, id domain.SessionID, workspacePath, raw string, requireWorkspaceFile bool) (string, error) {
