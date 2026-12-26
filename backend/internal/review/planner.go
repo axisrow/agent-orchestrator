@@ -30,6 +30,7 @@ type PRReviewState struct {
 	Title       string            `json:"title"`
 	TargetSHA   string            `json:"targetSha"`
 	Status      StateStatus       `json:"status" enum:"needs_review,running,up_to_date,changes_requested,ineligible"`
+	Stalled     bool              `json:"stalled,omitempty"`
 	LatestRun   *domain.ReviewRun `json:"latestRun,omitempty"`
 	PreviousRun *domain.ReviewRun `json:"previousRun,omitempty"`
 }
@@ -68,7 +69,11 @@ func Plan(prs []domain.PullRequest, runs []domain.ReviewRun) []PRReviewState {
 				review.Status = ReviewStateUpToDate
 			case run.Verdict == domain.VerdictChangesRequested:
 				review.Status = ReviewStateChangesRequested
-			case run.Status == domain.ReviewRunFailed || run.Status == domain.ReviewRunCancelled:
+			case run.Status == domain.ReviewRunFailed:
+				switch run.Body {
+				case reviewerIdleTurnStalled, reviewerWaitingTurnStalled, reviewerBlockedTurnStalled, reviewerRunExpired:
+					review.Stalled = true
+				}
 				review.Status = ReviewStateNeedsReview
 			default:
 				review.Status = ReviewStateNeedsReview

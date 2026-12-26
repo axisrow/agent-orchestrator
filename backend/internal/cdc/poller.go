@@ -2,6 +2,7 @@ package cdc
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"time"
@@ -112,6 +113,14 @@ func (p *Poller) Poll(ctx context.Context) error {
 	for _, e := range evs {
 		if e.Seq <= p.lastSeq {
 			continue // idempotent guard
+		}
+		// One committed event per run, including bulk cancellation and supersession.
+		// Never log the full payload, review text or repository URL.
+		if e.Type == EventReviewRunCreated || e.Type == EventReviewRunUpdated {
+			var run struct{ ID, Status, TargetSHA string }
+			if json.Unmarshal(e.Payload, &run) == nil && run.ID != "" {
+				p.logger.InfoContext(ctx, "review run", "event", e.Type, "run_id", run.ID, "session", e.SessionID, "head", run.TargetSHA, "status", run.Status, "seq", e.Seq)
+			}
 		}
 		p.bcast.Publish(e)
 		p.lastSeq = e.Seq

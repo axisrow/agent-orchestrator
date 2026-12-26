@@ -109,6 +109,7 @@ type Projects interface {
 
 // Deps wires the engine.
 type Deps struct {
+	Logger *slog.Logger
 	// HarnessUse, when set, is held across each reviewer launch.
 	HarnessUse HarnessUseGate
 	Store      Store
@@ -130,6 +131,7 @@ type Deps struct {
 
 // Engine is the core code-review engine.
 type Engine struct {
+	logger     *slog.Logger
 	harnessUse HarnessUseGate
 	store      Store
 	sessions   Sessions
@@ -155,6 +157,9 @@ const autoReviewFailedRetryLimit = 3
 
 // New wires an Engine from its dependencies, defaulting the clock and id source.
 func New(d Deps) *Engine {
+	if d.Logger == nil {
+		d.Logger = slog.Default()
+	}
 	clock := d.Clock
 	if clock == nil {
 		clock = func() time.Time { return time.Now().UTC() }
@@ -164,6 +169,7 @@ func New(d Deps) *Engine {
 		newID = uuid.NewString
 	}
 	return &Engine{
+		logger:       d.Logger,
 		store:        d.Store,
 		harnessUse:   d.HarnessUse,
 		sessions:     d.Sessions,
@@ -847,6 +853,10 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	}
 	for i := range created {
 		created[i].ReviewID = reviewRow.ID
+	}
+	// A successful handoff covers the queue. There is no per-head pickup acknowledgement.
+	for _, run := range queueRuns {
+		e.logger.InfoContext(ctx, "review queue dispatched", "run_id", run.ID, "session", workerID, "batch", run.BatchID)
 	}
 	triggerRuns := append([]domain.ReviewRun{}, created...)
 	triggerRuns = append(triggerRuns, runs...)
@@ -1800,6 +1810,7 @@ func replaceReviewLatestRun(reviews []PRReviewState, prURL, targetSHA string, ru
 	for i := range reviews {
 		if reviews[i].PRURL == prURL && reviews[i].TargetSHA == targetSHA {
 			reviews[i].LatestRun = &run
+			reviews[i].Stalled = false
 			if run.Status == domain.ReviewRunRunning {
 				reviews[i].Status = ReviewStateRunning
 			}

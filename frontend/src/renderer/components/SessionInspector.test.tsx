@@ -2521,6 +2521,24 @@ describe("SessionInspector summary reviews", () => {
     expect(onOpenReviewerTerminal).not.toHaveBeenCalled();
   });
 
+  it("retries only the stalled PR while automatic review is enabled", async () => {
+    mockCommonGets([], "", [
+      { ...reviewState(3, "needs_review", "abc123"), stalled: true,
+        latestRun: { ...approvedReview, triggerSource: "auto", status: "failed", verdict: "" } },
+      reviewState(4, "up_to_date"),
+    ]);
+    postMock.mockResolvedValue({ response: { status: 201 }, data: { reviews: [], runs: [] } });
+    renderWithQuery(
+      <SessionInspector session={session([pr(3, "open"), pr(4, "open")], { autoReviewEnabled: true })} />,
+    );
+    await openReviewsSection();
+    await userEvent.click(await screen.findByRole("button", { name: "Re-run review #3" }));
+    await waitFor(() => expect(postMock).toHaveBeenCalledWith(
+      "/api/v1/sessions/{sessionId}/reviews/trigger",
+      expect.objectContaining({ body: { prUrl: approvedReview.prUrl, rejectReviewedHead: true } }),
+    ));
+  });
+
   it("lets the daemon select the reviewer interface", async () => {
     mockCommonGets([], "", [reviewState(3, "needs_review")]);
     postMock.mockResolvedValue({ response: { status: 200 }, data: { reviews: [], runs: [], reviewerHandleId: "" } });

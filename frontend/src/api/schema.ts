@@ -6109,6 +6109,7 @@ export interface components {
             prNumber: number;
             prUrl: string;
             previousRun?: components["schemas"]["ReviewRun"];
+            stalled?: boolean;
             /** @enum {string} */
             status: "needs_review" | "running" | "up_to_date" | "changes_requested" | "ineligible";
             targetSha: string;

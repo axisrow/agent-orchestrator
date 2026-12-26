@@ -1,14 +1,17 @@
 package review
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/cdc"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
@@ -4574,5 +4577,82 @@ func TestListFailsStalledReviewerTurn(t *testing.T) {
 	}
 	if res.Reviews[0].Status != ReviewStateNeedsReview {
 		t.Fatalf("review state = %s, want needs_review", res.Reviews[0].Status)
+	}
+}
+
+func TestAutoReviewPartialBatchStallsWithoutOpeningSession(t *testing.T) {
+	ctx := context.Background()
+	st := newSQLiteReviewStore(t)
+	worker := liveWorker()
+	seedReviewWorker(t, st, worker)
+	prs := fakePRs{prs: []domain.PullRequest{
+		{URL: "https://github.com/o/r/pull/1", Number: 1, HeadSHA: "sha1"},
+		{URL: "https://github.com/o/r/pull/2", Number: 2, HeadSHA: "sha2"},
+	}}
+	eng := newEngineForTest(st, fakeSessions{rec: worker, ok: true}, prs, fakeProjects{}, &fakeLauncher{handle: "review-mer-1", alive: true})
+	now := time.Now().UTC()
+	eng.clock = func() time.Time { return now }
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	eng.logger = logger
+	poller := cdc.NewPoller(st, cdc.NewBroadcaster(), cdc.PollerConfig{Logger: logger})
+	res, err := eng.TriggerWithOptions(ctx, worker.ID, TriggerOptions{Source: domain.ReviewTriggerAuto})
+	if err != nil || len(res.CreatedRuns) != 2 {
+		t.Fatalf("auto batch: %+v %v", res, err)
+	}
+	first, second := res.CreatedRuns[0], res.CreatedRuns[1]
+	if ok, err := st.UpdateReviewRunResult(ctx, first.ID, domain.ReviewRunComplete, domain.VerdictApproved, "private text", "", "", true); err != nil || !ok {
+		t.Fatalf("submit: %v %v", ok, err)
+	}
+	row, ok, err := st.GetReviewBySession(ctx, worker.ID)
+	if err != nil || !ok {
+		t.Fatalf("review: %v %v", ok, err)
+	}
+	row.ReviewerActivityState = domain.ActivityIdle
+	row.UpdatedAt = now
+	if err := st.UpsertReview(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(3 * time.Minute)
+	if err := eng.ReconcileStalledReviewerTurns(ctx); err != nil {
+		t.Fatal(err)
+	}
+	runs, err := st.ListReviewRunsBySession(ctx, worker.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	states := Plan(prs.prs, runs)
+	if states[0].Status != ReviewStateUpToDate || states[1].Status != ReviewStateNeedsReview || !states[1].Stalled || states[1].LatestRun.ID != second.ID {
+		t.Fatalf("after idle sweep: %+v", states)
+	}
+	retry, err := eng.TriggerWithOptions(ctx, worker.ID, TriggerOptions{PRURL: second.PRURL, RejectReviewedHead: true})
+	if err != nil || len(retry.CreatedRuns) != 1 || retry.CreatedRuns[0].PRURL != second.PRURL || retry.Reviews[len(retry.Reviews)-1].Stalled {
+		t.Fatalf("retry: %+v %v", retry, err)
+	}
+	if n, err := st.CancelRunningReviewRunsBySession(ctx, worker.ID, "cancelled"); err != nil || n != 1 {
+		t.Fatalf("cancel: %d %v", n, err)
+	}
+	if err := poller.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, check := range []struct {
+		run    domain.ReviewRun
+		status string
+	}{
+		{first, "complete"}, {second, "failed"}, {retry.CreatedRuns[0], "cancelled"},
+	} {
+		run := check.run
+		if !strings.Contains(logs.String(), "review queue dispatched\" run_id="+run.ID) {
+			t.Fatalf("missing dispatch for %s: %s", run.ID, logs.String())
+		}
+		for _, want := range []string{"running", check.status} {
+			entry := fmt.Sprintf("run_id=%s session=%s head=%s status=%s", run.ID, worker.ID, run.TargetSHA, want)
+			if !strings.Contains(logs.String(), entry) {
+				t.Fatalf("missing %s: %s", entry, logs.String())
+			}
+		}
+	}
+	if strings.Contains(logs.String(), "private text") || strings.Contains(logs.String(), "github.com") {
+		t.Fatal("logged private review details")
 	}
 }

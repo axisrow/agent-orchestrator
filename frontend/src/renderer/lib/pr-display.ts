@@ -522,6 +522,9 @@ function aoReviewCardRow(pr: SessionPRSummary, ao: PRReviewState | undefined): P
 	// `ao_review` keeps this row's React key and reviewDetailsAction handling
 	// distinct from the GitHub review-decision row above.
 	const latestStale = aoRunStale(pr, ao.latestRun?.targetSha);
+	if (ao.status === "needs_review" && ao.stalled && !latestStale) {
+		return cardStatus("ao_review", "pr.card.aoReviewStalled", "warning");
+	}
 	if (ao.status === "running" && !latestStale) {
 		return cardStatus("ao_review", "pr.card.aoReviewRunning", "neutral", undefined, [], undefined, true, ao.latestRun?.createdAt);
 	}

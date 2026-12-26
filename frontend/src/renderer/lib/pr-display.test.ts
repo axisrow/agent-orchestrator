@@ -903,6 +903,16 @@ describe("prCardPresentation AO review verdict", () => {
 		const changesRequested = delivered("run-old", "abc123", "changes_requested");
 		const card = (ao: PRReviewState) => prCardPresentation(pr, ao);
 
+		it("shows a stalled auto pass without a clock and preserves independent merge blockers", () => {
+			const latestRun = aoRun({ targetSha: "def456", status: "failed", triggerSource: "auto", verdict: "" });
+			const ao = aoReview({ status: "needs_review", targetSha: "def456", stalled: true, latestRun });
+			expect(aoRow(card(ao))).toMatchObject({ label: "AO review: stalled", tone: "warning", breathe: false });
+			expect(aoRow(card(ao))?.since).toBeUndefined();
+			expect(prCanMerge(pr, ao)).toBe(true);
+			expect(prCanMerge(pr, { ...ao, previousRun: changesRequested })).toBe(false);
+			expect(aoRow(card({ ...ao, latestRun: { ...latestRun, targetSha: "old" } }))).toBeUndefined();
+		});
+
 		it("stays closed on a new head no review has run against, and says why", () => {
 			const ao = aoReview({ status: "needs_review", targetSha: "def456", previousRun: changesRequested });
 			expect(prCanMerge(pr, ao)).toBe(false);

@@ -1590,7 +1590,7 @@ function LocalReviewsSection({
 		},
 	});
 	const triggerReview = useMutation({
-		mutationFn: async ({ ownerKey, rerun = false }: { ownerKey: string; rerun?: boolean }) => {
+		mutationFn: async ({ ownerKey, rerun = false, prUrl }: { ownerKey: string; rerun?: boolean; prUrl?: string }) => {
 			// Keep agent/model overrides scoped to this pass; the daemon selects the surface.
 			const reviewerConfig = reviewerModel || reviewerMode
 				? { ...(reviewerModel ? { model: reviewerModel } : {}), ...(reviewerMode ? { mode: reviewerMode } : {}) }
@@ -1598,10 +1598,10 @@ function LocalReviewsSection({
 			const selectedHarness = reviewerOverride || undefined;
 			const { data, error, response } = await clientForSessionHost(hostId).POST("/api/v1/sessions/{sessionId}/reviews/trigger", {
 				params: { path: { sessionId: session.id } },
-				body: { ...(selectedHarness ? { harness: selectedHarness } : {}), ...(reviewerConfig ? { agentConfig: reviewerConfig } : {}), ...(rerun ? { rerun: true } : {}) },
+				body: { ...(prUrl ? { prUrl, rejectReviewedHead: true } : {}), ...(selectedHarness ? { harness: selectedHarness } : {}), ...(reviewerConfig ? { agentConfig: reviewerConfig } : {}), ...(rerun ? { rerun: true } : {}) },
 			});
 			if (error) throw new Error(apiErrorMessage(error, t("inspector.unableStartReview")));
-			return { data, reused: response?.status === 200, rerun, ownerKey, reviewsKey, workspaceKey };
+			return { data, reused: !prUrl && response?.status === 200, rerun, ownerKey, reviewsKey, workspaceKey };
 		},
 		onMutate: async () => {
 			await queryClient.cancelQueries({ queryKey: reviewsKey });
@@ -1690,6 +1690,7 @@ function LocalReviewsSection({
 				onCancel={() => cancelReview.mutate()}
 				onAutoReviewChange={(enabled) => saveAutoReview.mutate(enabled)}
 				onKill={() => killReview.mutate()}
+				onRetryStalled={(prUrl) => triggerReview.mutate({ ownerKey: reviewerOwnerKey, prUrl })}
 				onTrigger={() => {
 					if (currentHeadReviewed) setRerunConfirmation({ ownerKey: reviewerOwnerKey, heads: reviewHeads });
 					else triggerReview.mutate({ ownerKey: reviewerOwnerKey });
@@ -2502,6 +2503,7 @@ function ReviewPanel({
 	onReviewerOverrideChange,
 	onReviewerHarnessPreviewChange,
 	onTrigger,
+	onRetryStalled,
 	onCancel,
 	onAutoReviewChange,
 	onKill,
@@ -2529,6 +2531,7 @@ function ReviewPanel({
 	onReviewerOverrideChange: (next: ReviewerHarness | "", config: { model?: string; mode?: string }) => void;
 	onReviewerHarnessPreviewChange: (next: ReviewerHarness | "") => void;
 	onTrigger: () => void;
+	onRetryStalled?: (prUrl: string) => void;
 	onCancel: () => void;
 	onAutoReviewChange: (enabled: boolean) => void;
 	isAutoReviewSaving: boolean;
@@ -2611,6 +2614,18 @@ function ReviewPanel({
 							{apiErrorMessage(error, t("inspector.reviewRequestFailed"))}
 					</p>
 				) : null}
+				{onRetryStalled && openReviewStates.filter((review) => review.stalled && review.status === "needs_review").map((review) => (
+					<Button
+						key={review.prUrl}
+						disabled={runDisabled || reviewRunning || isCancelling}
+						onClick={() => onRetryStalled(review.prUrl)}
+						size="sm"
+						type="button"
+						variant="secondary"
+					>
+						{t("inspector.review.rerun")} #{review.prNumber}
+					</Button>
+				))}
 				{reviewFailure ? (
 					<p className="m-0 rounded-md border border-error/28 bg-error/8 px-2.5 py-2 text-xs leading-normal text-error" role="status">
 						<span className="font-semibold">
