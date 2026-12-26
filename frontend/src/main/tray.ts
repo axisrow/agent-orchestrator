@@ -74,7 +74,7 @@ export function createTrayController(options: TrayControllerOptions): TrayContro
 		const label = entry.projectName ? `${title}  ·  ${entry.projectName}` : title;
 		return {
 			label: label.replaceAll("&", "&&"),
-			click: () => options.openSession({ projectId: entry.projectId, sessionId: entry.sessionId }),
+			click: () => options.openSession({ cloudOrgId: entry.cloudOrgId, projectId: entry.projectId, sessionId: entry.sessionId }),
 		};
 	};
 

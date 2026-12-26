@@ -806,6 +806,7 @@ export function useWorkspaceScope(projectId?: string, sessionId?: string, hostId
 export function selectTraySessions(workspaces: WorkspaceSummary[]): TraySessionEntry[] {
 	const entries: TraySessionEntry[] = [];
 	for (const workspace of workspaces) {
+		if (workspace.kind === "cloud" && !workspace.cloudOrgId) continue;
 		for (const session of workerSessions(workspace.sessions)) {
 			// The badge is a human-input queue and nothing else (#353): a session
 			// counts while the lifecycle contract has it waiting on the user —
@@ -818,6 +819,7 @@ export function selectTraySessions(workspaces: WorkspaceSummary[]): TraySessionE
 			const lifecycle = sessionLifecycleState(session);
 			if (lifecycle !== "waiting_input" && lifecycle !== "blocked") continue;
 			entries.push({
+				cloudOrgId: workspace.cloudOrgId ?? null,
 				projectId: workspace.id,
 				projectName: workspace.name,
 				sessionId: session.id,
@@ -849,9 +851,12 @@ export function useWorkspaceTraySessions() {
 	const cloudEntries = useMemo(() => selectTraySessions(cloudWorkspaces), [cloudWorkspaces]);
 	// Read the full cache only on click. Attention may have cleared since the
 	// menu opened, and subscribing to all sessions would wake the tray on every update.
-	const resolveProject = useCallback(({ projectId, sessionId }: TrayOpenSessionTarget) => {
-		const workspaces = queryClient.getQueryData<WorkspaceSummary[]>(workspaceQueryKey) ?? [];
-		return sessionDestination([...workspaces, ...cloudWorkspaces], sessionId, projectId);
+	const resolveProject = useCallback(({ cloudOrgId, projectId, sessionId }: TrayOpenSessionTarget) => {
+		// IDs can be reused across sources. Only follow moves inside the original scope.
+		const workspaces = cloudOrgId === null
+			? queryClient.getQueryData<WorkspaceSummary[]>(workspaceQueryKey) ?? []
+			: cloudWorkspaces.filter((workspace) => workspace.cloudOrgId === cloudOrgId);
+		return sessionDestination(workspaces, sessionId, projectId);
 	}, [queryClient, cloudWorkspaces]);
 	const data = useMemo(() => {
 		if (local.data === undefined) return undefined;

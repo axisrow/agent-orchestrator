@@ -140,8 +140,12 @@ function useNotificationTargetNavigation() {
 	return { openPrimary, openSession };
 }
 
+function hostSessionKey(id: string, host: HostId = LOCAL_HOST) {
+	return `host:${refKey({ host, id })}`;
+}
+
 function notificationSessionKey(workspace: WorkspaceSummary, sessionId: string) {
-	return workspace.kind === "cloud" ? cloudRowKey(sessionId) : sessionUiKey(sessionId, workspace.hostId);
+	return workspace.kind === "cloud" ? cloudRowKey(sessionId) : hostSessionKey(sessionId, workspace.hostId);
 }
 
 function useSessionTerminationLookup(
@@ -219,7 +223,7 @@ function NotificationWorkspaceState({
 		for (const workspace of remoteWorkspaces.data) {
 			if (!workspace.hostId || !remoteWorkspaces.loadedSessionHostIds.includes(workspace.hostId) || remoteWorkspaces.failedHostIds.includes(workspace.hostId)) continue;
 			for (const session of workspace.sessions) {
-				ids.add(sessionUiKey(session.id, workspace.hostId));
+				ids.add(hostSessionKey(session.id, workspace.hostId));
 			}
 		}
 		return ids;
@@ -670,7 +674,7 @@ export function NotificationCenter({ style }: NotificationCenterProps) {
 	const restoreAndOpen = useCallback((notification: NotificationDTO, hostId: HostId) => {
 		const sessionId = notification.target.sessionId || notification.sessionId;
 		if (!sessionId) return;
-		void restoreThenOpen(sessionId, hostId, sessionUiKey(sessionId, hostId), () => openSession(notification, hostId));
+		void restoreThenOpen(sessionId, hostId, hostSessionKey(sessionId, hostId), () => openSession(notification, hostId));
 	}, [openSession, restoreThenOpen]);
 
 	// Cloud sessions live in the same workspace tree as local ones, keyed by
@@ -982,7 +986,7 @@ export function NotificationCenter({ style }: NotificationCenterProps) {
 							}
 							const { hostId, label, notification } = row;
 							const sessionId = notification.target.sessionId || notification.sessionId;
-							const sessionKey = sessionId ? sessionUiKey(sessionId, hostId) : undefined;
+							const sessionKey = sessionId ? hostSessionKey(sessionId, hostId) : undefined;
 							const sessionReady = hostId === LOCAL_HOST ? sessionsReady : Boolean(sessionKey && loadedRemoteSessionIds.has(sessionKey));
 							const meta = sessionKey ? sessionMeta.get(sessionKey) : undefined;
 							const resolved = { ...notification, projectId: meta?.projectId.trim() ?? "" };

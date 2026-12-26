@@ -1298,6 +1298,7 @@ describe("NotificationCenter cloud rows", () => {
 					id: "proj-1",
 					name: "acme/app",
 					sessions: [
+						{ id: "cloud:csess-gone", isTerminated: false, status: "working", title: "Local prefixed ID" },
 						{ id: "csess-gone", isTerminated: false, status: "working", title: "Unrelated local session" },
 						{ id: "sess-1", isTerminated: false, status: "needs_input", title: "Checkout flow" },
 						{ id: "sess-2", isTerminated: false, status: "ready_to_merge", title: "Checkout flow" },

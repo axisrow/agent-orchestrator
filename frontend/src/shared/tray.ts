@@ -1,10 +1,8 @@
 // The tray surfaces only sessions whose agent is waiting on the user. Merge
 // and action zones stay in the sidebar and board; they never reach the badge
 // or the menu, so the count means "someone is blocked on you" and nothing else.
-export type TraySessionEntry = {
-	projectId: string;
+export type TraySessionEntry = TrayOpenSessionTarget & {
 	projectName: string;
-	sessionId: string;
 	title: string;
 };
 
@@ -13,6 +11,8 @@ export type TrayAttentionState = {
 };
 
 export type TrayOpenSessionTarget = {
+	// null explicitly means local. Keep the original scope across queued IPC clicks.
+	cloudOrgId: string | null;
 	projectId: string;
 	sessionId: string;
 };
