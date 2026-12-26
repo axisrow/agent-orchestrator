@@ -916,6 +916,17 @@ describe("prCardPresentation AO review verdict", () => {
 			expect(aoRow(card({ ...ao, latestRun: { ...latestRun, targetSha: "old" } }))).toBeUndefined();
 		});
 
+		it("keeps a same-head request blocking after a stalled rerun until approval", () => {
+			const latestRun = aoRun({ id: "retry", targetSha: "def456", status: "failed", verdict: "", startedAt: "2026-06-15T00:01:00Z" });
+			const previousRun = delivered("request", "def456", "changes_requested");
+			const ao = aoReview({ status: "needs_review", targetSha: "def456", stalled: true, latestRun, previousRun });
+			expect(aoRow(card(ao))).toMatchObject({ label: "AO review: stalled", breathe: false });
+			expect(aoRow(card(ao))?.since).toBeUndefined();
+			expect(prCanMerge(pr, ao)).toBe(false);
+			expect(prCanMerge({ ...pr, headSha: "next" }, ao)).toBe(false);
+			expect(prCanMerge(pr, { ...ao, previousRun: delivered("approved", "def456", "approved") })).toBe(true);
+		});
+
 		it("stays closed on a new head no review has run against, and says why", () => {
 			const ao = aoReview({ status: "needs_review", targetSha: "def456", previousRun: changesRequested });
 			expect(prCanMerge(pr, ao)).toBe(false);

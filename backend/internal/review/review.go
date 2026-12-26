@@ -78,7 +78,7 @@ type Store interface {
 	ListReviewsBySession(ctx stdctx.Context, id domain.SessionID) ([]domain.Review, error)
 	ClearReviewerHandleByHarness(ctx stdctx.Context, id domain.SessionID, harness domain.ReviewerHarness) error
 	InsertReviewRun(ctx stdctx.Context, r domain.ReviewRun) error
-	FailUnstartedReviewRun(ctx stdctx.Context, id, body string) (bool, error)
+	FailUnstartedReviewRun(ctx stdctx.Context, id, body string, waitSince time.Time) (bool, error)
 	UpdateReviewRunResult(ctx stdctx.Context, id string, status domain.ReviewRunStatus, verdict domain.ReviewVerdict, body, findingsJSON, githubReviewID string, autoInjectReview bool) (bool, error)
 	UpdateReviewAgentSessionID(ctx stdctx.Context, id, agentSessionID string) (bool, error)
 	SupersedeStaleRunningReviewRuns(ctx stdctx.Context, sessionID domain.SessionID, prURL, targetSHA, body string) (int64, error)
@@ -2152,7 +2152,7 @@ func (e *Engine) reconcileStalledReviewerTurn(ctx stdctx.Context, review domain.
 		var err error
 		if run.StartedAt == nil {
 			// A pickup may have committed since the sweep took its snapshot.
-			updated, err = e.store.FailUnstartedReviewRun(ctx, run.ID, body)
+			updated, err = e.store.FailUnstartedReviewRun(ctx, run.ID, body, run.PickupWaitSince)
 		} else {
 			updated, err = e.store.UpdateReviewRunResult(ctx, run.ID, domain.ReviewRunFailed, domain.VerdictNone, body, "", "", run.AutoInjectReview)
 		}

@@ -1052,6 +1052,9 @@ func reviewRunElapsed(run *reviewRun, now time.Time) string {
 	if run.DeliveredAt != nil {
 		return formatReviewElapsed(run.DeliveredAt.Sub(run.CreatedAt))
 	}
+	if run.Status != "running" {
+		return "-"
+	}
 	return formatReviewElapsed(now.Sub(run.CreatedAt)) + " since queued"
 }
 

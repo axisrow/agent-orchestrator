@@ -241,10 +241,14 @@ func (s *Store) UpdateReviewActivity(ctx context.Context, id string, state domai
 }
 
 // FailUnstartedReviewRun fails a queued run only while it still awaits pickup.
-func (s *Store) FailUnstartedReviewRun(ctx context.Context, id, body string) (bool, error) {
+func (s *Store) FailUnstartedReviewRun(ctx context.Context, id, body string, waitSince time.Time) (bool, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	n, err := s.qw.FailUnstartedReviewRun(ctx, gen.FailUnstartedReviewRunParams{ID: id, Body: body})
+	n, err := s.qw.FailUnstartedReviewRun(ctx, gen.FailUnstartedReviewRunParams{
+		ID: id, Body: body,
+		// Match SQLite CURRENT_TIMESTAMP, including NULL for legacy runs.
+		WaitSince: sql.NullString{String: waitSince.UTC().Format(time.DateTime), Valid: !waitSince.IsZero()},
+	})
 	return n > 0, err
 }
 
@@ -253,8 +257,17 @@ func (s *Store) FailUnstartedReviewRun(ctx context.Context, id, body string) (bo
 func (s *Store) StartReviewRun(ctx context.Context, runID, reviewID string, worker domain.SessionID, launchID string) (bool, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	n, err := s.qw.StartReviewRun(ctx, gen.StartReviewRunParams{ID: runID, ReviewID: reviewID, SessionID: worker, ReviewerLaunchID: launchID})
-	return n > 0, err
+	var started bool
+	err := s.inTx(ctx, "start review run", func(q *gen.Queries) error {
+		n, err := q.StartReviewRun(ctx, gen.StartReviewRunParams{ID: runID, ReviewID: reviewID, SessionID: worker, ReviewerLaunchID: launchID})
+		if err != nil || n == 0 {
+			return err
+		}
+		started = true
+		// Only a validated pickup can advance this reviewer's sequential queue.
+		return q.FailSkippedReviewPickups(ctx, gen.FailSkippedReviewPickupsParams{RunID: runID, ReviewID: reviewID, Reason: domain.ReviewRunSkipped})
+	})
+	return started && err == nil, err
 }
 
 // InsertReviewRun records a new review pass. A unique-constraint hit on the

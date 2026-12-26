@@ -128,18 +128,43 @@ func (q *Queries) ClearReviewerHandleByHarness(ctx context.Context, arg ClearRev
 	return err
 }
 
+const failSkippedReviewPickups = `-- name: FailSkippedReviewPickups :exec
+UPDATE review_run SET status = 'failed', body = ?1
+WHERE review_run.review_id = ?2 AND review_run.id != ?3
+  AND status = 'running' AND verdict = '' AND started_at IS NOT NULL
+  AND batch_id != '' AND batch_id = (SELECT picked.batch_id FROM review_run AS picked WHERE picked.id = ?3)
+`
+
+type FailSkippedReviewPickupsParams struct {
+	Reason   string
+	ReviewID string
+	RunID    string
+}
+
+func (q *Queries) FailSkippedReviewPickups(ctx context.Context, arg FailSkippedReviewPickupsParams) error {
+	_, err := q.db.ExecContext(ctx, failSkippedReviewPickups, arg.Reason, arg.ReviewID, arg.RunID)
+	return err
+}
+
 const failUnstartedReviewRun = `-- name: FailUnstartedReviewRun :execrows
 UPDATE review_run SET status = 'failed', body = ?
-WHERE id = ? AND started_at IS NULL AND status = 'running' AND verdict = ''
+WHERE review_run.id = ? AND started_at IS NULL AND status = 'running' AND verdict = ''
+  AND unixepoch(review_run.pickup_wait_since) IS unixepoch(?3)
+  AND NOT EXISTS (
+    SELECT 1 FROM review_run AS sibling
+    WHERE sibling.review_id = review_run.review_id AND sibling.batch_id = review_run.batch_id
+      AND sibling.batch_id != '' AND sibling.status = 'running' AND sibling.started_at IS NOT NULL
+  )
 `
 
 type FailUnstartedReviewRunParams struct {
-	Body string
-	ID   string
+	Body      string
+	ID        string
+	WaitSince interface{}
 }
 
 func (q *Queries) FailUnstartedReviewRun(ctx context.Context, arg FailUnstartedReviewRunParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, failUnstartedReviewRun, arg.Body, arg.ID)
+	result, err := q.db.ExecContext(ctx, failUnstartedReviewRun, arg.Body, arg.ID, arg.WaitSince)
 	if err != nil {
 		return 0, err
 	}

@@ -19,6 +19,10 @@ var ErrDuplicateReviewRun = errors.New("domain: review run already exists for se
 // the coordinator re-arms the same target SHA.
 const ReviewRunCancelledByKill = "cancelled because reviewer session was killed"
 
+// ReviewRunSkipped is recorded when a sequential reviewer picks up another
+// task in the same batch without submitting its previous result.
+const ReviewRunSkipped = "reviewer moved to another task without submitting a result"
+
 // Review is the per-worker, per-reviewer-harness code-review record. A repeat
 // trigger for the same harness reuses this row; the per-pass facts live on
 // ReviewRun.

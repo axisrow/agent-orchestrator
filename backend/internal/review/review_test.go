@@ -249,9 +249,9 @@ func (f *fakeStore) UpdateReviewAgentSessionID(_ context.Context, id, agentSessi
 	return true, nil
 }
 
-func (f *fakeStore) FailUnstartedReviewRun(ctx context.Context, id, body string) (bool, error) {
+func (f *fakeStore) FailUnstartedReviewRun(ctx context.Context, id, body string, waitSince time.Time) (bool, error) {
 	run, ok, err := f.GetReviewRun(ctx, id)
-	if !ok || err != nil || run.StartedAt != nil {
+	if !ok || err != nil || run.StartedAt != nil || !run.PickupWaitSince.Equal(waitSince) {
 		return false, err
 	}
 	return f.UpdateReviewRunResult(ctx, id, domain.ReviewRunFailed, domain.VerdictNone, body, "", "", run.AutoInjectReview)
@@ -4635,7 +4635,7 @@ func TestAutoReviewPartialBatchStallsWithoutOpeningSession(t *testing.T) {
 	if err != nil || picked.StartedAt == nil {
 		t.Fatalf("no pickup: %+v %v", picked, err)
 	}
-	if updated, err := st.FailUnstartedReviewRun(ctx, first.ID, reviewerPickupExpired); err != nil || updated {
+	if updated, err := st.FailUnstartedReviewRun(ctx, first.ID, reviewerPickupExpired, first.PickupWaitSince); err != nil || updated {
 		t.Fatalf("stale sweep overwrote pickup: %v %v", updated, err)
 	}
 	queued, _, err := st.GetReviewRun(ctx, second.ID)
@@ -4708,6 +4708,8 @@ func TestConfirmedRetryOfStalledRerun(t *testing.T) {
 			prs := prAt("sha1")
 			first := domain.ReviewRun{ID: "first", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode, PRURL: prs.prs[0].URL, TargetSHA: "sha1", Status: domain.ReviewRunComplete, Verdict: verdict, CreatedAt: time.Unix(-1200, 0)}
 			stalled := first
+			started := time.Unix(-590, 0)
+			stalled.StartedAt = &started
 			stalled.ID, stalled.Status, stalled.Verdict, stalled.Body, stalled.CreatedAt = "stalled", domain.ReviewRunFailed, domain.VerdictNone, reviewerIdleTurnStalled, time.Unix(-600, 0)
 			store := &fakeStore{runs: []domain.ReviewRun{first, stalled}}
 			launcher := &fakeLauncher{handle: "review-mer-1"}
@@ -4723,6 +4725,10 @@ func TestConfirmedRetryOfStalledRerun(t *testing.T) {
 			res, err := eng.TriggerWithOptions(ctx, first.SessionID, opts)
 			if err != nil || len(res.CreatedRuns) != 1 {
 				t.Fatalf("retry: %v, created %d", err, len(res.CreatedRuns))
+			}
+			state := res.Reviews[0]
+			if state.Stalled || state.Status != ReviewStateRunning || state.LatestRun.ID != res.CreatedRuns[0].ID || state.LatestRun.StartedAt != nil {
+				t.Fatalf("retry inherited the previous run: %+v", state)
 			}
 			// A second confirmation from an old dialog must not re-review a new verdict.
 			if updated, err := store.UpdateReviewRunResult(ctx, res.CreatedRuns[0].ID, domain.ReviewRunComplete, verdict, "", "", "", false); err != nil || !updated {
@@ -4802,5 +4808,100 @@ func TestSequentialReviewPickupsDoNotShareThePaneTimer(t *testing.T) {
 		if ok, err := st.StartReviewRun(ctx, task.RunID, spec.ReviewSessionID, worker.ID, spec.LaunchID); err != nil || ok {
 			t.Fatalf("late pickup: %v %v", ok, err)
 		}
+	}
+}
+
+func pickupBatch(t *testing.T) (*Engine, *sqlite.Store, []domain.PullRequest, func(int)) {
+	t.Helper()
+	ctx := context.Background()
+	st := newSQLiteReviewStore(t)
+	worker := liveWorker()
+	seedReviewWorker(t, st, worker)
+	prs := fakePRs{prs: []domain.PullRequest{
+		{URL: "https://github.com/o/r/pull/1", Number: 1, HeadSHA: "sha1"},
+		{URL: "https://github.com/o/r/pull/2", Number: 2, HeadSHA: "sha2"},
+		{URL: "https://github.com/o/r/pull/3", Number: 3, HeadSHA: "sha3"},
+	}}
+	launcher := &fakeLauncher{handle: "review-mer-1", alive: true}
+	eng := newEngineForTest(st, fakeSessions{rec: worker, ok: true}, prs, fakeProjects{}, launcher)
+	eng.clock = func() time.Time { return time.Now().UTC().Add(-10 * time.Minute) }
+	res, err := eng.TriggerWithOptions(ctx, worker.ID, TriggerOptions{Source: domain.ReviewTriggerAuto})
+	if err != nil || len(res.CreatedRuns) != 3 {
+		t.Fatalf("batch: %v %+v", err, res)
+	}
+	spec := launcher.specs[0]
+	return eng, st, prs.prs, func(i int) {
+		t.Helper()
+		if ok, err := st.StartReviewRun(ctx, spec.ReviewQueue[i].RunID, spec.ReviewSessionID, worker.ID, spec.LaunchID); err != nil || !ok {
+			t.Fatalf("pickup %d: %v %v", i, ok, err)
+		}
+	}
+}
+
+func TestSkippedSubmitDoesNotKeepBatchAlive(t *testing.T) {
+	ctx := context.Background()
+	eng, st, prs, pickup := pickupBatch(t)
+	worker := liveWorker().ID
+	pickup(0)
+	pickup(1)
+	runs, err := st.ListReviewRunsBySession(ctx, worker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterPickup := Plan(prs, runs)
+	if !afterPickup[0].Stalled || afterPickup[0].LatestRun.Verdict != domain.VerdictNone || afterPickup[1].LatestRun.StartedAt == nil || afterPickup[2].LatestRun.StartedAt != nil {
+		t.Fatalf("after pickup B: %+v", afterPickup)
+	}
+	b := afterPickup[1].LatestRun
+	if ok, err := st.UpdateReviewRunResult(ctx, b.ID, domain.ReviewRunComplete, domain.VerdictApproved, "", "", "", false); err != nil || !ok {
+		t.Fatalf("submit B: %v %v", ok, err)
+	}
+	// A sweep from before B finished cannot consume C's new pickup window.
+	c := afterPickup[2].LatestRun
+	if changed, err := st.FailUnstartedReviewRun(ctx, c.ID, reviewerPickupExpired, c.PickupWaitSince.Add(-6*time.Minute)); err != nil || changed {
+		t.Fatalf("old pickup window expired C: changed=%v err=%v", changed, err)
+	}
+	now := time.Now().UTC().Add(6 * time.Minute)
+	eng.clock = func() time.Time { return now }
+	row, ok, err := st.GetReviewBySession(ctx, worker)
+	if err != nil || !ok {
+		t.Fatalf("review: %v %v", ok, err)
+	}
+	row.UpdatedAt = now
+	row.ReviewerActivityState = domain.ActivityActive
+	if err := st.UpsertReview(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.ReconcileStalledReviewerTurns(ctx); err != nil {
+		t.Fatal(err)
+	}
+	runs, err = st.ListReviewRunsBySession(ctx, worker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	states := Plan(prs, runs)
+	if !states[0].Stalled || states[1].Status != ReviewStateUpToDate || !states[2].Stalled || states[2].LatestRun.StartedAt != nil {
+		t.Fatalf("after fresh heartbeat: %+v", states)
+	}
+}
+
+func TestSiblingPickupAfterSweepSnapshotProtectsQueue(t *testing.T) {
+	ctx := context.Background()
+	eng, st, _, pickup := pickupBatch(t)
+	worker := liveWorker().ID
+	runs, err := st.ListRunningReviewRunsBySession(ctx, worker)
+	if err != nil || len(runs) != 3 {
+		t.Fatalf("snapshot: %v %d", err, len(runs))
+	}
+	row, ok, err := st.GetReviewBySession(ctx, worker)
+	if err != nil || !ok {
+		t.Fatalf("review: %v %v", ok, err)
+	}
+	eng.clock = func() time.Time { return time.Now().UTC().Add(6 * time.Minute) }
+	row.UpdatedAt = eng.clock()
+	row.ReviewerActivityState = domain.ActivityActive
+	pickup(0)
+	if changed, err := eng.reconcileStalledReviewerTurn(ctx, row, runs); err != nil || changed {
+		t.Fatalf("stale sweep expired a sibling: changed=%v err=%v", changed, err)
 	}
 }

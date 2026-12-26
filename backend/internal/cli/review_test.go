@@ -844,8 +844,9 @@ func TestReviewRunElapsed(t *testing.T) {
 		// the run was queued, not claimed as an actual reviewer start.
 		{"confirmed", &reviewRun{Status: "running", CreatedAt: created, StartedAt: &pickup}, "20s since pickup"},
 		{"completed", &reviewRun{Status: "complete", CreatedAt: created, StartedAt: &pickup}, "-"},
+		{"stalled before pickup", &reviewRun{Status: "failed", CreatedAt: created}, "-"},
 		{"delivered after pickup", &reviewRun{CreatedAt: created, StartedAt: &pickup, DeliveredAt: &delivered}, "20s"},
-		{"running since created", &reviewRun{CreatedAt: created}, "24m 28s since queued"},
+		{"running since created", &reviewRun{Status: "running", CreatedAt: created}, "24m 28s since queued"},
 		// Delivered: the final duration is fixed and must not grow on repeat queries.
 		{"delivered final", &reviewRun{CreatedAt: created, DeliveredAt: &delivered}, "24m 28s"},
 	}

@@ -256,4 +256,16 @@ WHERE review_run.id = ? AND review_run.review_id = ? AND review_run.session_id =
 
 -- name: FailUnstartedReviewRun :execrows
 UPDATE review_run SET status = 'failed', body = ?
-WHERE id = ? AND started_at IS NULL AND status = 'running' AND verdict = '';
+WHERE review_run.id = ? AND started_at IS NULL AND status = 'running' AND verdict = ''
+  AND unixepoch(review_run.pickup_wait_since) IS unixepoch(sqlc.narg(wait_since))
+  AND NOT EXISTS (
+    SELECT 1 FROM review_run AS sibling
+    WHERE sibling.review_id = review_run.review_id AND sibling.batch_id = review_run.batch_id
+      AND sibling.batch_id != '' AND sibling.status = 'running' AND sibling.started_at IS NOT NULL
+  );
+
+-- name: FailSkippedReviewPickups :exec
+UPDATE review_run SET status = 'failed', body = sqlc.arg(reason)
+WHERE review_run.review_id = sqlc.arg(review_id) AND review_run.id != sqlc.arg(run_id)
+  AND status = 'running' AND verdict = '' AND started_at IS NOT NULL
+  AND batch_id != '' AND batch_id = (SELECT picked.batch_id FROM review_run AS picked WHERE picked.id = sqlc.arg(run_id));

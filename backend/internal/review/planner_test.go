@@ -127,3 +127,19 @@ func withClosed(pr domain.PullRequest) domain.PullRequest {
 	pr.Closed = true
 	return pr
 }
+
+func TestStalledRerunPreservesCurrentHeadVerdict(t *testing.T) {
+	prs := []domain.PullRequest{planPR("pr1", 1, "sha")}
+	runs := []domain.ReviewRun{
+		{ID: "requested", PRURL: "pr1", TargetSHA: "sha", Status: domain.ReviewRunDelivered, Verdict: domain.VerdictChangesRequested, CreatedAt: time.Unix(1, 0)},
+		{ID: "stalled", PRURL: "pr1", TargetSHA: "sha", Status: domain.ReviewRunFailed, Body: reviewerPickupExpired, CreatedAt: time.Unix(3, 0)},
+	}
+	got := Plan(prs, runs)[0]
+	if !got.Stalled || got.Status != ReviewStateNeedsReview || got.LatestRun.ID != "stalled" || got.PreviousRun == nil || got.PreviousRun.Verdict != domain.VerdictChangesRequested {
+		t.Fatalf("lost merge blocker: %+v", got)
+	}
+	runs = append(runs, domain.ReviewRun{ID: "approved", PRURL: "pr1", TargetSHA: "sha", Status: domain.ReviewRunComplete, Verdict: domain.VerdictApproved, CreatedAt: time.Unix(2, 0)})
+	if got := Plan(prs, runs)[0]; got.PreviousRun == nil || got.PreviousRun.ID != "approved" {
+		t.Fatalf("lost newer approval: %+v", got)
+	}
+}
