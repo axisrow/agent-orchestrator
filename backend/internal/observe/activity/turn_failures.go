@@ -142,6 +142,9 @@ func (o *TurnFailureObserver) Poll(ctx context.Context) error {
 		for _, session := range sessions {
 			watched[session.ID] = true
 			o.reconcile(ctx, session, detector)
+			if session.Activity.State == domain.ActivityWaitingInput {
+				o.reconcileQuota(ctx, session.ID)
+			}
 		}
 	}
 	for id := range o.watches {
@@ -150,6 +153,25 @@ func (o *TurnFailureObserver) Poll(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// quotaReconciler decides a turn a provider refused and left waiting for a
+// resend (fork issue #678). Optional: a sink without it is only reconciled for
+// turn ends.
+type quotaReconciler interface {
+	ReconcileQuotaInterruption(ctx context.Context, id domain.SessionID) error
+}
+
+// reconcileQuota gives one quota-interrupted turn its clock tick. This tick
+// already lists exactly the live sessions that may hold one.
+func (o *TurnFailureObserver) reconcileQuota(ctx context.Context, id domain.SessionID) {
+	r, ok := o.sink.(quotaReconciler)
+	if !ok {
+		return
+	}
+	if err := r.ReconcileQuotaInterruption(ctx, id); err != nil {
+		o.logger.Error("turn failure observer: quota reconcile failed", "session", id, "err", err)
+	}
 }
 
 // detector returns the harness's turn-end capability.

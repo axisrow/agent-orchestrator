@@ -312,7 +312,10 @@ type Manager struct {
 	orchestratorNotices  orchestratorNotifier
 	// dataDir backs ReconcileSessionOutputType's artifact-dir fallback for
 	// sessions rows created before session_output_type/artifact_dir existed.
-	dataDir     string
+	dataDir string
+	// quota proves a provider's quota is back before an interrupted turn is
+	// resumed (fork issue #678). Nil keeps every such turn waiting.
+	quota       ports.QuotaVerifier
 	promptTrace func(prompttrace.Event)
 
 	mu        sync.Mutex

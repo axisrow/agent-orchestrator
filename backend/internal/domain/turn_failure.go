@@ -69,6 +69,40 @@ type TurnFailure struct {
 	// ResetAt is the reset time the provider stated explicitly and that parsed
 	// to a plausible instant. Nil when it stated none or an unusable one.
 	ResetAt *time.Time `json:"resetAt,omitempty"`
+	// Reconcile is the one automatic decision taken for a quota-interrupted
+	// turn (fork issue #678). It rides the record into the durable hook-fact
+	// blob, so a duplicate tick or a daemon restart never repeats it.
+	Reconcile *TurnReconcile `json:"reconcile,omitempty"`
+}
+
+// Turn-reconcile outcomes (fork issue #678).
+const (
+	// TurnReconcileResumed: quota was verified back and the same session was
+	// asked to continue the interrupted turn once.
+	TurnReconcileResumed = "resumed"
+	// TurnReconcileMergedExternally: the session's PR merged elsewhere while it
+	// was interrupted; the stale resume is retired.
+	TurnReconcileMergedExternally = "merged_externally"
+	// TurnReconcilePRClosedUnmerged: the PR closed without a merge; the work is
+	// not complete and is left to the user.
+	TurnReconcilePRClosedUnmerged = "pr_closed_unmerged"
+	// TurnReconcileBlocked: the turn was not resumed and will not be
+	// automatically; Reason says why.
+	TurnReconcileBlocked = "blocked"
+)
+
+// TurnReconcile is the durable receipt of the one decision taken for a
+// quota-interrupted turn. It never carries provider text.
+type TurnReconcile struct {
+	At time.Time `json:"at"`
+	// Outcome is one of TurnReconcileResumed, TurnReconcileMergedExternally,
+	// TurnReconcilePRClosedUnmerged, or TurnReconcileBlocked.
+	Outcome string `json:"outcome"`
+	Reason  string `json:"reason,omitempty"`
+	// PRURL and MergeCommitSHA identify the merge an external-merge outcome
+	// was read from.
+	PRURL          string `json:"prURL,omitempty"`
+	MergeCommitSHA string `json:"mergeCommitSHA,omitempty"`
 }
 
 // TurnRefusal is the structured cause of a refused turn: the provider's own

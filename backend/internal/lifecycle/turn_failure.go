@@ -66,6 +66,11 @@ func (m *Manager) foldTurnFailure(ctx context.Context, checkpoint *domain.Sessio
 		if incoming.Reason == "" || incoming.Reason == domain.TurnRefusalUnknown {
 			incoming.Status = domain.TurnDiagUnknown
 		}
+		// A resumed turn the provider refused again stays in its episode: the
+		// one automatic decision was spent (fork issue #678).
+		if existing != nil && existing.Reconcile != nil && existing.Reconcile.Outcome == domain.TurnReconcileResumed {
+			incoming.Reconcile = existing.Reconcile
+		}
 		checkpoint.TurnFailure = &incoming
 		return true
 	}
