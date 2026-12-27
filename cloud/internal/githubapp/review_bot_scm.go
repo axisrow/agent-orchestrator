@@ -116,9 +116,19 @@ func (b botReader) snapshot(ctx context.Context, p botPull, previous string) (bo
 			Pull        *struct{} `json:"pull_request"`
 		}
 		if err := b.get(ctx, fmt.Sprintf("/issues/%d", n), &issue); err != nil {
+			// Closing keywords in PR text can reference a missing issue.
+			if errors.As(err, &he) && he.StatusCode == http.StatusNotFound {
+				continue
+			}
 			return s, err
 		}
-		if issue.Number != n || issue.Pull != nil || len(issue.Body) > 16<<10 {
+		if issue.Number != n {
+			return s, bot.ErrIncomplete
+		}
+		if issue.Pull != nil { // GitHub shares the number space with pull requests.
+			continue
+		}
+		if len(issue.Body) > 16<<10 {
 			return s, bot.ErrIncomplete
 		}
 		s.Issues = append(s.Issues, fmt.Sprintf("#%d %s\n%s", n, issue.Title, issue.Body))

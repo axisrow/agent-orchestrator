@@ -7,10 +7,12 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -184,11 +186,94 @@ func TestReviewBotAuthoritativeRoles(t *testing.T) {
 	}
 }
 
+func TestReviewBotSnapshotLinkedIssues(t *testing.T) {
+	base, head := strings.Repeat("b", 40), strings.Repeat("a", 40)
+	pr := botPull{Base: botRef{SHA: base}, Head: botRef{SHA: head}, Changed: 1,
+		Title: "Fixes #20", Body: "Keep this description. Closes #21. Resolves #20."}
+	const valid = `{"number":20,"title":"task","body":"criteria"}`
+	const other = "#21 other\nmore criteria"
+
+	snapshot := func(t *testing.T, status int, body string) (bot.Snapshot, error) {
+		t.Helper()
+		var reads []string
+		tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method != http.MethodGet {
+				t.Fatalf("unexpected method %s", r.Method)
+			}
+			code, data := http.StatusOK, ""
+			switch path := strings.TrimPrefix(r.URL.Path, "/repos/"+botScope.Repository); path {
+			case "/compare/" + base + "..." + head:
+				data = fmt.Sprintf(`{"merge_base_commit":{"sha":%q},"files":[{"filename":"x","changes":1,"patch":"@@ -0,0 +1 @@\n+ok"}]}`, base)
+			case "/contents/AGENTS.md":
+				data = `{"content":"cnVsZXM=","encoding":"base64","type":"file"}`
+			case "/issues/20":
+				reads = append(reads, path)
+				if status == 0 {
+					return nil, io.ErrUnexpectedEOF
+				}
+				code, data = status, body
+			case "/issues/21":
+				reads = append(reads, path)
+				data = `{"number":21,"title":"other","body":"more criteria"}`
+			case "/issues/22":
+				code = http.StatusNotFound
+			default:
+				t.Fatalf("unexpected path %s", path)
+			}
+			return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(data)), Header: http.Header{}, Request: r}, nil
+		})
+		client := &Client{apiBaseURL: "https://api.github.test", httpClient: &http.Client{Transport: tr}}
+		reader := botReader{app: &ReviewApp{scope: botScope, client: client}, token: "fixture"}
+		s, err := reader.snapshot(t.Context(), pr, "")
+		if err == nil && !slices.Equal(reads, []string{"/issues/20", "/issues/21"}) {
+			t.Fatalf("expected one read per distinct reference, got %v", reads)
+		}
+		return s, err
+	}
+
+	for _, tc := range []struct {
+		name   string
+		code   int
+		data   string
+		issues []string
+	}{
+		{"missing", 404, `{"message":"Not Found"}`, []string{other}},
+		{"pull request", 200, `{"number":20,"pull_request":{},"body":"not an issue"}`, []string{other}},
+		{"valid", 200, valid, []string{"#20 task\ncriteria", other}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := snapshot(t, tc.code, tc.data)
+			if err != nil || !slices.Equal(s.Issues, tc.issues) || s.Title != pr.Title || s.Description != pr.Body ||
+				s.Rules != "rules" || s.MergeBase != base || len(s.Files) != 1 || s.Files[0].Patch != "@@ -0,0 +1 @@\n+ok" {
+				t.Fatalf("unexpected snapshot %+v, err %v", s, err)
+			}
+		})
+	}
+	for _, status := range []int{401, 403, 429, 503} {
+		var he *HTTPError
+		if _, err := snapshot(t, status, "{}"); !errors.As(err, &he) || he.StatusCode != status {
+			t.Fatalf("HTTP %d was not propagated: %v", status, err)
+		}
+	}
+	if _, err := snapshot(t, 0, ""); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatal("network error was not propagated", err)
+	}
+	for _, body := range []string{`{"number":99,"pull_request":{}}`, `{"number":20,"body":"` + strings.Repeat("x", (16<<10)+1) + `"}`} {
+		if _, err := snapshot(t, 200, body); !errors.Is(err, bot.ErrIncomplete) {
+			t.Fatal("invalid issue should fail closed", err)
+		}
+	}
+	pr.Body += " Fixes #22. Closes #23."
+	if _, err := snapshot(t, 404, "{}"); !errors.Is(err, bot.ErrIncomplete) {
+		t.Fatal("missing issues must still count toward the lookup limit", err)
+	}
+}
+
 func TestReviewBotExactReadAndSingleWriteShape(t *testing.T) {
 	head, base := strings.Repeat("a", 40), strings.Repeat("b", 40)
 	target := bot.Target{Number: 40, RepoID: 10, HeadRepoID: 10, HeadRef: "worker", BaseRef: "main", DefaultBranch: "main", Open: true, Head: head, Base: base}
 	q := bot.Request{Scope: botScope, Target: target, Op: "snapshot"}
-	writes := 0
+	writes, issueReads := 0, 0
 	reviews := "[]"
 	extra := ""
 	manual := "[]"
@@ -233,7 +318,7 @@ func TestReviewBotExactReadAndSingleWriteShape(t *testing.T) {
 		case "/app/installations/9":
 			return fmt.Sprintf(`{"id":9,"app_id":1234,"app_slug":"aomate","repository_selection":"selected","permissions":{"metadata":"read","pull_requests":"write","contents":"read","issues":"read"%s}}`, extra), 200
 		case "/pulls/40":
-			return fmt.Sprintf(`{"number":40,"state":"open","title":"Fixes #20","html_url":"https://github.com/axisrow/agent-orchestrator/pull/40","changed_files":1,"base":{"ref":"main","sha":%q,"repo":{"id":10,"full_name":"axisrow/agent-orchestrator","default_branch":"main"}},"head":{"ref":"worker","sha":%q,"repo":{"id":10}}}`, base, head), 200
+			return fmt.Sprintf(`{"number":40,"state":"open","title":"Fixes #20","body":"Closes #22. Fixes #20.","html_url":"https://github.com/axisrow/agent-orchestrator/pull/40","changed_files":1,"base":{"ref":"main","sha":%q,"repo":{"id":10,"full_name":"axisrow/agent-orchestrator","default_branch":"main"}},"head":{"ref":"worker","sha":%q,"repo":{"id":10}}}`, base, head), 200
 		case "/compare/" + base + "..." + head:
 			return fmt.Sprintf(`{"merge_base_commit":{"sha":%q},"files":[{"filename":"x","changes":1,"patch":"@@ -0,0 +1 @@\n+ok"}]}`, base), 200
 		case "/contents/AGENTS.md":
@@ -243,6 +328,12 @@ func TestReviewBotExactReadAndSingleWriteShape(t *testing.T) {
 			return `{"content":"cnVsZXM=","encoding":"base64","type":"file"}`, 200
 		case "/issues/20":
 			return `{"number":20,"title":"task","body":"criteria"}`, 200
+		case "/issues/22":
+			issueReads++
+			if issueReads == 1 {
+				return "{}", http.StatusServiceUnavailable
+			}
+			return "{}", http.StatusNotFound
 		case "/pulls/40/reviews":
 			return reviews, 200
 		case "/issues/40/comments":
@@ -254,8 +345,15 @@ func TestReviewBotExactReadAndSingleWriteShape(t *testing.T) {
 	})
 	inbox := &testInbox{}
 	a := ReviewApp{scope: botScope, client: newAppTestClient(t, "https://api.github.test", &http.Client{Transport: tr}), store: inbox}
+	// A transient error must abort the snapshot. A fresh read of the same
+	// revision can then succeed without the missing issue from the PR body.
+	var he *HTTPError
+	if _, err := a.Call(t.Context(), q); !errors.As(err, &he) || he.StatusCode != http.StatusServiceUnavailable || writes != 0 {
+		t.Fatal("snapshot should stop on a transient error", err, writes)
+	}
 	data, err := a.Call(t.Context(), q)
-	if err != nil || data.Snapshot.Rules != "rules" || len(data.Snapshot.Issues) != 1 {
+	if err != nil || data.Snapshot.Rules != "rules" || data.Snapshot.Description != "Closes #22. Fixes #20." ||
+		!slices.Equal(data.Snapshot.Issues, []string{"#20 task\ncriteria"}) || issueReads != 2 {
 		t.Fatal(data, err)
 	}
 	q.Op = "publish"
