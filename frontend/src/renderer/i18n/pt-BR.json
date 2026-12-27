@@ -2956,6 +2956,7 @@
 	"overview.reviewUrl": "URL do PR no GitHub",
 	"overview.botDisabled": "Desativado",
 	"overview.botAuto": "Automático",
+	"overview.botPaused": "Em pausa",
 	"overview.botManual": "Manual",
 	"overview.botPublish": "Publica revisões",
 	"overview.botShadow": "Apenas resultados locais",

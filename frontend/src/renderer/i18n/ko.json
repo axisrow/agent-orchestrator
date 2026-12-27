@@ -2918,6 +2918,7 @@
 	"overview.reviewUrl": "GitHub PR URL",
 	"overview.botDisabled": "비활성화",
 	"overview.botAuto": "자동",
+	"overview.botPaused": "일시 중지됨",
 	"overview.botManual": "수동",
 	"overview.botPublish": "리뷰 게시",
 	"overview.botShadow": "로컬 결과만 표시",

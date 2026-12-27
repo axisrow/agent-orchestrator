@@ -2133,6 +2133,7 @@
 	"overview.reviewUrl": "Ссылка на PR в GitHub",
 	"overview.botDisabled": "Отключён",
 	"overview.botAuto": "Автоматически",
+	"overview.botPaused": "Приостановлено",
 	"overview.botManual": "По команде",
 	"overview.botPublish": "Публикация включена",
 	"overview.botShadow": "Только локальные результаты",

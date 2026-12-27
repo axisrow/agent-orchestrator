@@ -5,7 +5,9 @@ import { apiClient, apiErrorMessage } from "../lib/api-client";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 
+const botName = "AO Mate";
 const commands = ["review", "full review", "pause", "resume"] as const;
+const commandLabel = (cmd: (typeof commands)[number]) => `@aomate ${cmd}`;
 type BotCommand = (typeof commands)[number] | "cancel" | "reconcile" | "retry delivery";
 const path = "/api/v1/reviews/standalone";
 
@@ -65,7 +67,7 @@ function ReviewQueue() {
 		<div className="mt-2 space-y-2">
 			{bot && (
 				<div className="space-y-1">
-					<p className="font-medium">AO Mate · {bot.repository}</p>
+					<p className="font-medium">{botName} · {bot.repository}</p>
 					<p className="text-xs text-muted-foreground">
 						{!bot.enabled ? (
 							t("overview.botDisabled")
@@ -79,7 +81,7 @@ function ReviewQueue() {
 					{bot.enabled &&
 						bot.paused?.map((prUrl) => (
 							<p key={prUrl} className="flex flex-wrap items-center gap-2 text-xs">
-								@aomate pause · {prUrl} {action(prUrl, "resume", "@aomate resume")}
+								{t("overview.botPaused")} · {prUrl} {action(prUrl, "resume", commandLabel("resume"))}
 							</p>
 						))}
 				</div>
@@ -105,9 +107,9 @@ function ReviewQueue() {
 					type="submit"
 					disabled={!url.trim() || submit.isPending || jobs.isPending || (isPilot && !bot?.enabled)}
 				>
-					{isPilot ? "@aomate review" : t("overview.requestReview")}
+					{isPilot ? commandLabel("review") : t("overview.requestReview")}
 				</Button>
-				{isPilot && bot?.enabled && commands.slice(1).map((cmd) => action(url.trim(), cmd, `@aomate ${cmd}`))}
+				{isPilot && bot?.enabled && commands.slice(1).map((cmd) => action(url.trim(), cmd, commandLabel(cmd)))}
 			</form>
 			{problem && (
 				<p role="alert" className="text-error">
@@ -120,7 +122,7 @@ function ReviewQueue() {
 						{run.prUrl} · {phase}
 					</p>
 					{botScope && (
-						<p>AO Mate · {[botMode, run.harness, botModel, botCoverage].filter(Boolean).join(" · ")}</p>
+						<p>{botName} · {[botMode, run.harness, botModel, botCoverage].filter(Boolean).join(" · ")}</p>
 					)}
 					{botScope && bot?.enabled && phase !== "superseded" && (
 						<div className="flex flex-wrap gap-2">

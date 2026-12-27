@@ -2918,6 +2918,7 @@
 	"overview.reviewUrl": "GitHub-PR-URL",
 	"overview.botDisabled": "Deaktiviert",
 	"overview.botAuto": "Automatisch",
+	"overview.botPaused": "Pausiert",
 	"overview.botManual": "Manuell",
 	"overview.botPublish": "Veröffentlicht Reviews",
 	"overview.botShadow": "Nur lokale Ergebnisse",

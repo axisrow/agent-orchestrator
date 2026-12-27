@@ -2900,6 +2900,7 @@
 	"overview.reviewUrl": "GitHub PR 链接",
 	"overview.botDisabled": "已停用",
 	"overview.botAuto": "自动",
+	"overview.botPaused": "已暂停",
 	"overview.botManual": "手动",
 	"overview.botPublish": "发布评审",
 	"overview.botShadow": "仅显示本地结果",

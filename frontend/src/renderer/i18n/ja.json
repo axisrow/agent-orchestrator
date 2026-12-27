@@ -2918,6 +2918,7 @@
 	"overview.reviewUrl": "GitHub PR の URL",
 	"overview.botDisabled": "無効",
 	"overview.botAuto": "自動",
+	"overview.botPaused": "一時停止中",
 	"overview.botManual": "手動",
 	"overview.botPublish": "レビューを公開",
 	"overview.botShadow": "ローカル結果のみ",

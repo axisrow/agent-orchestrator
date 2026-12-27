@@ -82,3 +82,27 @@ it("sends @aomate full review only for the opted-in PR and shows shadow mode", a
 		}),
 	);
 });
+
+it("shows the pause status and resumes the exact saved PR", async () => {
+	const prUrl = "https://github.com/axisrow/agent-orchestrator/pull/43";
+	api.GET.mockResolvedValue({
+		data: {
+			bot: { enabled: true, repository: "axisrow/agent-orchestrator", automatic: true, publish: false, paused: [prUrl] },
+			jobs: [],
+		},
+	});
+	api.POST.mockResolvedValue({ data: {} });
+	render(
+		<QueryClientProvider client={new QueryClient()}>
+			<StandaloneReviews />
+		</QueryClientProvider>,
+	);
+	fireEvent.click(screen.getByText("Standalone PR reviews"));
+	expect(await screen.findByText(`Paused · ${prUrl}`)).toBeTruthy();
+	fireEvent.click(screen.getByRole("button", { name: "@aomate resume" }));
+	await waitFor(() =>
+		expect(api.POST).toHaveBeenLastCalledWith("/api/v1/reviews/standalone", {
+			body: { prUrl, botCommand: "resume" },
+		}),
+	);
+});

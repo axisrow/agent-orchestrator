@@ -1956,6 +1956,7 @@
 	"overview.reviewUrl": "GitHub pull request URL",
 	"overview.botDisabled": "Disabled",
 	"overview.botAuto": "Automatic",
+	"overview.botPaused": "Paused",
 	"overview.botManual": "Manual",
 	"overview.botPublish": "Publishes reviews",
 	"overview.botShadow": "Local results only",
