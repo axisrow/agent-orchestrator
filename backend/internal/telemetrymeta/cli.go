@@ -173,7 +173,8 @@ var legacyActorlessUserCLICommands = map[string]struct{}{
 	"ao review cancel":       {},
 	"ao review ls":           {},
 	// Fork-only command (ao review pr), slotted with the review family.
-	"ao review pr": {},
+	"ao review pr":         {},
+	"ao review standalone": {},
 	// Fork-only publish-only recovery (issue #402), same family.
 	"ao review publish":      {},
 	"ao review submit":       {},

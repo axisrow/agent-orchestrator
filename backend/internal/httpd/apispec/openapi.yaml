@@ -5354,6 +5354,104 @@ paths:
       summary: Report a reviewer-owned hook signal
       tags:
       - reviews
+  /api/v1/reviews/standalone:
+    get:
+      operationId: listStandaloneReviews
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandaloneReviewsResponse'
+          description: OK
+        "422":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Unprocessable Entity
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: List independent PR review jobs
+      tags:
+      - reviews
+    post:
+      operationId: requestStandaloneReview
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StandaloneReviewInput'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandaloneReviewsResponse'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "422":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Unprocessable Entity
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Request an independent PR review without a worker
+      tags:
+      - reviews
+  /api/v1/reviews/standalone/submit:
+    post:
+      operationId: submitStandaloneReview
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StandaloneSubmitInput'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReviewRunResponse'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "422":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Unprocessable Entity
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Record the active independent reviewer's result
+      tags:
+      - reviews
   /api/v1/sessions:
     get:
       operationId: listSessions
@@ -19791,6 +19889,69 @@ components:
       required:
       - sessionId
       - paths
+      type: object
+    StandaloneReview:
+      properties:
+        baseSha:
+          type: string
+        githubCommentId:
+          type: string
+        githubCommentUrl:
+          type: string
+        phase:
+          type: string
+        problem:
+          type: string
+        routing:
+          type: string
+        run:
+          $ref: '#/components/schemas/ReviewRun'
+      required:
+      - run
+      - baseSha
+      - phase
+      - routing
+      type: object
+    StandaloneReviewInput:
+      properties:
+        prUrl:
+          type: string
+      required:
+      - prUrl
+      type: object
+    StandaloneReviewsResponse:
+      properties:
+        isolatedLaunchConfigured:
+          description: Supported host and sandbox setting. The daemon verifies isolation
+            before queuing and again at launch.
+          type: boolean
+        jobs:
+          items:
+            $ref: '#/components/schemas/StandaloneReview'
+          type: array
+      required:
+      - jobs
+      - isolatedLaunchConfigured
+      type: object
+    StandaloneSubmitInput:
+      properties:
+        body:
+          type: string
+        comments:
+          items:
+            $ref: '#/components/schemas/ControllersSubmitReviewComment'
+          type: array
+        launchId:
+          type: string
+        runId:
+          type: string
+        verdict:
+          type: string
+      required:
+      - runId
+      - launchId
+      - verdict
+      - body
       type: object
     StartAgentAccountLoginRequest:
       properties:

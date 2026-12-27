@@ -224,6 +224,10 @@ func sessionsHaveProcesses(ctx context.Context, pids []int) bool {
 	return false
 }
 
+// A private server per launch prevents a pre-existing tmux server's cached
+// environment and user configuration from reintroducing publication credentials.
+var reviewSocket = regexp.MustCompile(`^ao-review-pr-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
 type execRunner struct{}
 
 func (execRunner) Run(ctx context.Context, env []string, name string, args ...string) ([]byte, error) {
@@ -240,6 +244,9 @@ func (execRunner) Run(ctx context.Context, env []string, name string, args ...st
 	// it. Explicit values still arrive through buildLaunchCommand's per-pane
 	// exports, not this ambient base. See envfilter for what's dropped and why.
 	cmd.Env = envfilter.DropParentSessionMarkers(append(envfilter.StripGitIdentity(os.Environ()), env...))
+	if len(args) >= 2 && args[0] == "-L" && reviewSocket.MatchString(args[1]) {
+		cmd.Env = envfilter.WithoutSCMCredentials(cmd.Env)
+	}
 	// Run from a stable directory, not whatever the daemon process's cwd happens
 	// to be. The first tmux CLI call auto-starts tmux's persistent server, which
 	// inherits ITS launching process's cwd and keeps it for the server's entire
@@ -368,16 +375,24 @@ func (r *Runtime) Create(ctx context.Context, cfg ports.RuntimeConfig) (ports.Ru
 		return ports.RuntimeHandle{}, tmuxCreateFailure(err)
 	}
 
-	launchCmd := buildLaunchCommand(cfg)
-	args := newSessionArgs(id, cfg.WorkspacePath, r.shell, launchCmd)
-	if _, err := r.run(ctx, args...); err != nil {
+	socket := r.socketName
+	if cfg.Env[envfilter.StandaloneRunID] != "" {
+		socket = "ao-" + id
+		if !reviewSocket.MatchString(socket) || socket == r.socketName {
+			return ports.RuntimeHandle{}, tmuxCreateFailure(errors.New("tmux runtime: expected a private reviewer socket"))
+		}
+		err = r.createStandalone(ctx, socket, id, cfg)
+	} else {
+		_, err = r.run(ctx, newSessionArgs(id, cfg.WorkspacePath, r.shell, buildLaunchCommand(cfg))...)
+	}
+	if err != nil {
 		return ports.RuntimeHandle{}, tmuxPossibleCreateFailure(
 			fmt.Errorf("tmux runtime: create session %s: %w", id, err),
 			ports.RuntimeHandle{ID: id},
 			ports.RuntimeCleanupNotAttempted,
 		)
 	}
-	r.rememberSessionSocket(id, r.socketName)
+	r.rememberSessionSocket(id, socket)
 	handle := ports.RuntimeHandle{ID: id}
 	if err := r.verifyPaneWorkingDirectory(ctx, id, cfg.WorkspacePath); err != nil {
 		return ports.RuntimeHandle{}, r.failedCreatedRuntime(handle, err)
@@ -385,27 +400,27 @@ func (r *Runtime) Create(ctx context.Context, cfg ports.RuntimeConfig) (ports.Ru
 
 	// Hide the status bar in the embedded terminal: it clutters the view and
 	// was not designed for the in-browser display context.
-	if _, err := r.run(ctx, setStatusOffArgs(id)...); err != nil {
+	if _, err := r.runForSession(ctx, id, setStatusOffArgs(id)...); err != nil {
 		return ports.RuntimeHandle{}, r.failedCreatedRuntime(handle, fmt.Errorf("tmux runtime: set status %s: %w", id, err))
 	}
 
 	// Enable mouse mode so the embedded terminal's SGR wheel reports scroll the
 	// pane (see setMouseOnArgs). Without it, wheel scrolling silently no-ops.
-	if _, err := r.run(ctx, setMouseOnArgs(id)...); err != nil {
+	if _, err := r.runForSession(ctx, id, setMouseOnArgs(id)...); err != nil {
 		return ports.RuntimeHandle{}, r.failedCreatedRuntime(handle, fmt.Errorf("tmux runtime: set mouse %s: %w", id, err))
 	}
 
 	// Size the shared window to the largest attached client, not the most recent
 	// one, so a small secondary viewer (e.g. the phone) can't strip down a larger
 	// client's view (see setWindowSizeLargestArgs).
-	if _, err := r.run(ctx, setWindowSizeLargestArgs(id)...); err != nil {
+	if _, err := r.runForSession(ctx, id, setWindowSizeLargestArgs(id)...); err != nil {
 		return ports.RuntimeHandle{}, r.failedCreatedRuntime(handle, fmt.Errorf("tmux runtime: set window-size %s: %w", id, err))
 	}
 
 	// Make the attach client exit when this session is destroyed rather than
 	// hop onto one of the user's own sessions under a `detach-on-destroy off`
 	// tmux.conf (see setDetachOnDestroyOnArgs).
-	if _, err := r.run(ctx, setDetachOnDestroyOnArgs(id)...); err != nil {
+	if _, err := r.runForSession(ctx, id, setDetachOnDestroyOnArgs(id)...); err != nil {
 		return ports.RuntimeHandle{}, r.failedCreatedRuntime(handle, fmt.Errorf("tmux runtime: set detach-on-destroy %s: %w", id, err))
 	}
 
@@ -417,6 +432,22 @@ func (r *Runtime) Create(ctx context.Context, cfg ports.RuntimeConfig) (ports.Ru
 		return ports.RuntimeHandle{}, r.failedCreatedRuntime(handle, fmt.Errorf("tmux runtime: session %s exited before ready", id))
 	}
 	return handle, nil
+}
+
+// Pass model configuration via the new server's environment. The normal
+// per-pane export script would expose those values in argv and pane history.
+func (r *Runtime) createStandalone(ctx context.Context, socket, id string, cfg ports.RuntimeConfig) error {
+	env := make([]string, 0, len(cfg.Env))
+	for _, key := range sortedKeys(cfg.Env) {
+		if !envfilter.IsSCMSource(key) {
+			env = append(env, key+"="+cfg.Env[key])
+		}
+	}
+	cfg.Env = map[string]string{"AO_SUPERVISED_PROCESS": "1", "PATH": cfg.Env["PATH"]}
+	args := append([]string{"-L", socket, "-f", os.DevNull},
+		newSessionArgs(id, cfg.WorkspacePath, "/bin/sh", buildLaunchCommand(cfg))...)
+	_, err := r.runCommandEnv(ctx, env, r.binary, args...)
+	return err
 }
 
 func (r *Runtime) failedCreatedRuntime(handle ports.RuntimeHandle, cause error) error {
@@ -437,6 +468,9 @@ func (r *Runtime) Restart(ctx context.Context, handle ports.RuntimeHandle, cfg p
 	expectedID, err := tmuxSessionName(cfg.SessionID)
 	if err != nil {
 		return ports.RuntimeHandle{}, err
+	}
+	if cfg.Env[envfilter.StandaloneRunID] != "" {
+		return ports.RuntimeHandle{}, errors.New("tmux runtime: independent reviews require a fresh launch")
 	}
 	if expectedID != id {
 		return ports.RuntimeHandle{}, fmt.Errorf("tmux runtime: restart handle %s does not match session %s", id, cfg.SessionID)
@@ -1101,7 +1135,11 @@ func (r *Runtime) Attach(ctx context.Context, handle ports.RuntimeHandle, rows, 
 		return nil, fmt.Errorf("tmux runtime: attach session %s: %w", id, err)
 	}
 	argv := r.attachCommandForSocket(id, socketName)
-	return ptyexec.Spawn(ctx, argv, attachEnv(envfilter.DropParentSessionMarkers(os.Environ())), rows, cols)
+	env := envfilter.DropParentSessionMarkers(os.Environ())
+	if reviewSocket.MatchString(socketName) {
+		env = envfilter.WithoutSCMCredentials(env)
+	}
+	return ptyexec.Spawn(ctx, argv, attachEnv(env), rows, cols)
 }
 
 // attachCommand returns the argv to attach a terminal to the session.
@@ -1209,9 +1247,6 @@ func (r *Runtime) runForSession(ctx context.Context, id string, args ...string) 
 }
 
 func (r *Runtime) socketForSession(ctx context.Context, id string) (string, error) {
-	if r.socketName == "" {
-		return "", nil
-	}
 	r.socketMu.RLock()
 	socketName, ok := r.sessionSockets[id]
 	r.socketMu.RUnlock()
@@ -1219,6 +1254,18 @@ func (r *Runtime) socketForSession(ctx context.Context, id string) (string, erro
 		return socketName, nil
 	}
 
+	// On recovery an older independent review may still be on the ordinary
+	// socket. Only continue discovery after confirmed absence on its own.
+	if private := "ao-" + id; reviewSocket.MatchString(private) {
+		out, err := r.runOnSocket(ctx, private, hasSessionArgs(id)...)
+		if err == nil || !confirmedAbsentOutput(err, string(out)) {
+			r.rememberSessionSocket(id, private)
+			return private, nil
+		}
+	}
+	if r.socketName == "" {
+		return "", nil
+	}
 	out, err := r.runOnSocket(ctx, r.socketName, hasSessionArgs(id)...)
 	if err == nil {
 		r.rememberSessionSocket(id, r.socketName)
@@ -1293,9 +1340,13 @@ func (r *Runtime) forgetSessionSocket(id string) {
 }
 
 func (r *Runtime) runCommand(ctx context.Context, name string, args ...string) ([]byte, error) {
+	return r.runCommandEnv(ctx, nil, name, args...)
+}
+
+func (r *Runtime) runCommandEnv(ctx context.Context, env []string, name string, args ...string) ([]byte, error) {
 	cmdCtx, cancel := context.WithTimeout(ctx, r.timeout)
 	defer cancel()
-	out, err := r.runner.Run(cmdCtx, nil, name, args...)
+	out, err := r.runner.Run(cmdCtx, env, name, args...)
 	if cmdCtx.Err() != nil {
 		return out, cmdCtx.Err()
 	}

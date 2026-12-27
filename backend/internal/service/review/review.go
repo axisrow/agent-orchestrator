@@ -111,8 +111,9 @@ type Reducer interface {
 
 // Service is the API-facing review service. It delegates to the core engine.
 type Service struct {
-	engine *reviewcore.Engine
-	store  Store
+	standalone *standaloneQueue
+	engine     *reviewcore.Engine
+	store      Store
 	// publishMu serializes provider publication attempts so concurrent or
 	// repeated identical submissions observe each other's outcome instead of
 	// creating duplicate reviews.
@@ -1062,19 +1063,8 @@ func (s *Service) submitOne(ctx context.Context, workerID domain.SessionID, revi
 	if runID == "" {
 		return domain.ReviewRun{}, false, fmt.Errorf("%w: review run id is required", ErrInvalid)
 	}
-	if !verdict.Valid() {
-		return domain.ReviewRun{}, false, fmt.Errorf("%w: verdict must be %q or %q", ErrInvalid, domain.VerdictApproved, domain.VerdictChangesRequested)
-	}
-	if verdict == domain.VerdictChangesRequested && body == "" {
-		return domain.ReviewRun{}, false, fmt.Errorf("%w: a changes_requested review requires a body", ErrInvalid)
-	}
-	for _, finding := range findings {
-		if finding.Path == "" || finding.Body == "" || finding.Line <= 0 {
-			return domain.ReviewRun{}, false, fmt.Errorf("%w: each inline finding requires a path, a positive line, and a single-line body", ErrInvalid)
-		}
-		if strings.ContainsAny(finding.Body, "\n\r") {
-			return domain.ReviewRun{}, false, fmt.Errorf("%w: inline finding bodies must be single-line; multi-line prose belongs in the review body", ErrInvalid)
-		}
+	if err := validateVerdict(verdict, body, findings); err != nil {
+		return domain.ReviewRun{}, false, err
 	}
 	findingsJSON, err := json.Marshal(findings)
 	if err != nil {
@@ -1419,6 +1409,12 @@ func (s *Service) publishOne(ctx context.Context, workerID domain.SessionID, run
 		return false
 	}
 	run.PublishAttempts = attempts
+	return publishVerdict(ctx, s.publisher, ref, run, s.recordPublishState)
+}
+
+// publishVerdict submits a session review with the self-review fallback.
+// The caller durably records intent first.
+func publishVerdict(ctx context.Context, publisher ports.SCMReviewPublisher, ref ports.SCMPRRef, run *domain.ReviewRun, record func(context.Context, *domain.ReviewRun, domain.ReviewRunPublishState, string, domain.GithubReviewState, string)) bool {
 	comments := make([]ports.SCMReviewComment, 0, len(run.Findings))
 	for _, finding := range run.Findings {
 		comments = append(comments, ports.SCMReviewComment{Path: finding.Path, Line: finding.Line, Body: finding.Body})
@@ -1430,7 +1426,7 @@ func (s *Service) publishOne(ctx context.Context, workerID domain.SessionID, run
 	// state are recorded — the loss of the verdict state stays visible in
 	// review_run instead of degrading silently.
 	event := contract.ReviewEventForVerdict(run.Verdict)
-	result, err := s.publisher.PublishReview(ctx, ports.SCMReviewPublishRequest{PR: ref, CommitSHA: run.TargetSHA, Event: event, Body: run.Body + "\n\n" + reviewPublishMarker(run), Comments: comments})
+	result, err := publisher.PublishReview(ctx, ports.SCMReviewPublishRequest{PR: ref, CommitSHA: run.TargetSHA, Event: event, Body: run.Body + "\n\n" + reviewPublishMarker(run), Comments: comments})
 	if err != nil {
 		// An unknown-outcome failure (transport outage, 5xx — the adapter
 		// classifies them) or a cancelled call means the review may or may not
@@ -1440,26 +1436,26 @@ func (s *Service) publishOne(ctx context.Context, workerID domain.SessionID, run
 			// Fork issue #407: this is the timeout whose outcome the automatic
 			// recovery exists for — report it and arm one bounded background
 			// pass (the true return is what schedules it).
-			s.recordPublishState(ctx, run, domain.ReviewPublishUncertain, "", "", fmt.Sprintf("publication outcome unknown: %v", err))
+			record(ctx, run, domain.ReviewPublishUncertain, "", "", fmt.Sprintf("publication outcome unknown: %v", err))
 			return true
 		}
 		if event != "COMMENT" {
 			reason := fmt.Sprintf("published as COMMENT: provider rejected %s (%v)", event, err)
 			slog.Default().WarnContext(ctx, "review verdict event rejected; publishing as COMMENT", "run", run.ID, "event", event, "err", err)
-			fallback, fallbackErr := s.publisher.PublishReview(ctx, ports.SCMReviewPublishRequest{PR: ref, CommitSHA: run.TargetSHA, Event: "COMMENT", Body: run.Body + "\n\n" + reviewPublishMarker(run), Comments: comments})
+			fallback, fallbackErr := publisher.PublishReview(ctx, ports.SCMReviewPublishRequest{PR: ref, CommitSHA: run.TargetSHA, Event: "COMMENT", Body: run.Body + "\n\n" + reviewPublishMarker(run), Comments: comments})
 			switch {
 			case fallbackErr == nil:
-				s.recordPublishState(ctx, run, domain.ReviewPublishPublished, fallback.ReviewID, githubStateFromPublication(fallback, "COMMENT"), reason)
+				record(ctx, run, domain.ReviewPublishPublished, fallback.ReviewID, githubStateFromPublication(fallback, "COMMENT"), reason)
 			case publishOutcomeUnknown(fallbackErr):
 				// The fallback may have landed; record uncertainty rather than
 				// failing, so recovery reconciles against the provider.
-				s.recordPublishState(ctx, run, domain.ReviewPublishUncertain, "", "", fmt.Sprintf("COMMENT fallback outcome unknown: %v", fallbackErr))
+				record(ctx, run, domain.ReviewPublishUncertain, "", "", fmt.Sprintf("COMMENT fallback outcome unknown: %v", fallbackErr))
 				return true
 			default:
 				if len(comments) == 0 {
 					// The body-only attempt below is identical to the COMMENT
 					// fallback just rejected: nothing left to try.
-					s.recordPublishState(ctx, run, domain.ReviewPublishFailed, "", "", err.Error())
+					record(ctx, run, domain.ReviewPublishFailed, "", "", err.Error())
 					return false
 				}
 				// Issue #221: with findings attached, the fallback can fail for
@@ -1473,27 +1469,27 @@ func (s *Service) publishOne(ctx context.Context, workerID domain.SessionID, run
 				// so this attempt cannot duplicate anything.
 				reason := fmt.Sprintf("published as body-only COMMENT: provider rejected %s (%v) and the inline comments (%v)", event, err, fallbackErr)
 				slog.Default().WarnContext(ctx, "review inline comments rejected; publishing findings as body text", "run", run.ID, "event", event, "err", err, "fallbackErr", fallbackErr)
-				bodyOnly, lastErr := s.publisher.PublishReview(ctx, ports.SCMReviewPublishRequest{PR: ref, CommitSHA: run.TargetSHA, Event: "COMMENT", Body: run.Body + "\n\n" + renderFindingsAsText(run.Findings) + "\n\n" + reviewPublishMarker(run)})
+				bodyOnly, lastErr := publisher.PublishReview(ctx, ports.SCMReviewPublishRequest{PR: ref, CommitSHA: run.TargetSHA, Event: "COMMENT", Body: run.Body + "\n\n" + renderFindingsAsText(run.Findings) + "\n\n" + reviewPublishMarker(run)})
 				switch {
 				case lastErr == nil:
-					s.recordPublishState(ctx, run, domain.ReviewPublishPublished, bodyOnly.ReviewID, githubStateFromPublication(bodyOnly, "COMMENT"), reason)
+					record(ctx, run, domain.ReviewPublishPublished, bodyOnly.ReviewID, githubStateFromPublication(bodyOnly, "COMMENT"), reason)
 				case publishOutcomeUnknown(lastErr):
 					// The body-only attempt may have landed; same uncertainty
 					// contract as the COMMENT fallback above.
-					s.recordPublishState(ctx, run, domain.ReviewPublishUncertain, "", "", fmt.Sprintf("body-only COMMENT outcome unknown: %v", lastErr))
+					record(ctx, run, domain.ReviewPublishUncertain, "", "", fmt.Sprintf("body-only COMMENT outcome unknown: %v", lastErr))
 					return true
 				default:
 					// Report the verdict-event rejection: it is the cause the run
 					// was published for, and no review exists to reconcile.
-					s.recordPublishState(ctx, run, domain.ReviewPublishFailed, "", "", err.Error())
+					record(ctx, run, domain.ReviewPublishFailed, "", "", err.Error())
 				}
 			}
 			return false
 		}
-		s.recordPublishState(ctx, run, domain.ReviewPublishFailed, "", "", err.Error())
+		record(ctx, run, domain.ReviewPublishFailed, "", "", err.Error())
 		return false
 	}
-	s.recordPublishState(ctx, run, domain.ReviewPublishPublished, result.ReviewID, githubStateFromPublication(result, event), "")
+	record(ctx, run, domain.ReviewPublishPublished, result.ReviewID, githubStateFromPublication(result, event), "")
 	return false
 }
 
@@ -1540,10 +1536,14 @@ func reviewPublishMarker(run *domain.ReviewRun) string {
 func renderFindingsAsText(findings []domain.ReviewFinding) string {
 	var b strings.Builder
 	b.WriteString("**Inline findings (the provider rejected inline anchors; kept as text):**")
-	for _, finding := range findings {
-		fmt.Fprintf(&b, "\n- `%s:%d` — %s", finding.Path, finding.Line, finding.Body)
-	}
+	writeFindings(&b, findings)
 	return b.String()
+}
+
+func writeFindings(b *strings.Builder, findings []domain.ReviewFinding) {
+	for _, finding := range findings {
+		fmt.Fprintf(b, "\n- `%s:%d` — %s", finding.Path, finding.Line, finding.Body)
+	}
 }
 
 // findPublishedReview asks the provider whether this run's publication already
@@ -1740,4 +1740,22 @@ func (s *Service) SendMessageToReviewer(ctx context.Context, ref, message string
 // ArchiveReviewer retires the reviewer surface while preserving its history.
 func (s *Service) ArchiveReviewer(ctx context.Context, workerID domain.SessionID) error {
 	return s.engine.ArchiveReviewer(ctx, workerID)
+}
+
+func validateVerdict(verdict domain.ReviewVerdict, body string, findings []domain.ReviewFinding) error {
+	if !verdict.Valid() {
+		return fmt.Errorf("%w: verdict must be %q or %q", ErrInvalid, domain.VerdictApproved, domain.VerdictChangesRequested)
+	}
+	if verdict == domain.VerdictChangesRequested && body == "" {
+		return fmt.Errorf("%w: a changes_requested review requires a body", ErrInvalid)
+	}
+	for _, finding := range findings {
+		if finding.Path == "" || finding.Body == "" || finding.Line <= 0 {
+			return fmt.Errorf("%w: each inline finding requires a path, a positive line, and a single-line body", ErrInvalid)
+		}
+		if strings.ContainsAny(finding.Body, "\n\r") {
+			return fmt.Errorf("%w: inline finding bodies must be single-line; multi-line prose belongs in the review body", ErrInvalid)
+		}
+	}
+	return nil
 }

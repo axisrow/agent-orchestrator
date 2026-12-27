@@ -49,6 +49,7 @@ func setReviewEnv(t *testing.T) testConfig {
 	cfg := setConfigEnv(t)
 	t.Setenv("AO_SESSION_ID", "")
 	t.Setenv("AO_REVIEW_SESSION_ID", "")
+	t.Setenv(envStandaloneReviewRunID, "")
 	return cfg
 }
 

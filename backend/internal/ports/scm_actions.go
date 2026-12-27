@@ -21,6 +21,13 @@ var ErrSCMUnsupported = errors.New("scm: unsupported operation")
 // for example an invalid base change or a validation failure.
 var ErrSCMRejected = errors.New("scm: provider rejected mutation")
 
+// ErrSCMAuthRequired and ErrSCMAccessDenied distinguish a missing login from
+// a signed-in account that cannot access the requested resource.
+var (
+	ErrSCMAuthRequired = errors.New("SCM sign-in required")
+	ErrSCMAccessDenied = errors.New("SCM access denied")
+)
+
 // SCMMergeMethod identifies the provider merge strategy.
 type SCMMergeMethod string
 
@@ -110,16 +117,18 @@ type SCMReviewPublishRequest struct {
 	Event     string
 	Body      string
 	Comments  []SCMReviewComment
+	// ConversationComment posts only Body to the PR discussion. It never
+	// submits a formal review, even a review with the COMMENT event.
+	ConversationComment bool
 }
 
-// SCMReviewPublishResult reports the provider-created review. State is the
-// review state the provider assigned (a ports-level echo of the provider's own
-// vocabulary, e.g. GitHub's APPROVED); empty when the provider does not report
-// one.
+// SCMReviewPublishResult reports either a review with its provider state
+// or a conversation comment with only CommentID and HTMLURL.
 type SCMReviewPublishResult struct {
-	ReviewID string
-	HTMLURL  string
-	State    string
+	ReviewID  string
+	CommentID string
+	HTMLURL   string
+	State     string
 }
 
 // SCMReviewPublisher publishes pull-request reviews through an SCM provider.
@@ -138,11 +147,14 @@ type SCMReviewPublisher interface {
 type SCMReviewPublicationLookup struct {
 	BodyMarker string
 	Body       string
+	// OwnCommentOnly requires the exact saved body and the authenticated
+	// publisher in the PR discussion. A pasted marker is insufficient.
+	OwnCommentOnly bool
 }
 
 // SCMReviewPublicationMatch describes the publication a lookup found. For a
 // review it is the provider's own result shape. Comment reports the match is a
-// PR conversation comment — a manual publication, not a review: it proves the
+// PR conversation comment. Manual or automatic, it proves the
 // verdict is visible on the provider but is not an approval, so recovery must
 // surface it without republishing and without counting it as one.
 type SCMReviewPublicationMatch struct {
@@ -184,4 +196,10 @@ type SCMBaseBranchPRLister interface {
 	// FindOpenPRsByBaseBranch returns the open pull requests whose base is
 	// branch in the repository itself; pull requests from forks are not listed.
 	FindOpenPRsByBaseBranch(ctx context.Context, repo SCMRepo, base string) ([]SCMPRRef, error)
+}
+
+// SCMReviewSource supplies a read-only snapshot for a checkout-free review.
+type SCMReviewSource interface {
+	ReviewTarget(context.Context, SCMPRRef) (SCMPRObservation, error)
+	ReviewPatch(context.Context, SCMPRRef, string, string) (string, error)
 }
