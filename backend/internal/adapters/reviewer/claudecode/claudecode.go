@@ -8,6 +8,9 @@ package claudecode
 
 import (
 	"context"
+	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -143,7 +146,24 @@ func (r *Reviewer) PreLaunch(ctx context.Context, inv ports.ReviewInvocation) er
 	if !ok {
 		return nil
 	}
+	var env map[string]string
+	if dir := inv.Config.Env["CLAUDE_CONFIG_DIR"]; inv.Standalone && dir != "" {
+		// Match the cloud harness's first-run settings in a NEW directory.
+		// The native PreLaunch below adds trust for only this workspace.
+		if dir != filepath.Join(inv.WorkspacePath, "trust") {
+			return errors.New("invalid standalone Claude configuration directory")
+		}
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			return err
+		}
+		const initial = `{"hasCompletedOnboarding":true,"hasSeenAutoDefaultNudge":true,"theme":"dark"}`
+		if err := os.WriteFile(filepath.Join(dir, ".claude.json"), []byte(initial), 0o600); err != nil {
+			return err
+		}
+		env = map[string]string{"CLAUDE_CONFIG_DIR": dir}
+	}
 	return pl.PreLaunch(ctx, ports.LaunchConfig{
+		Env:           env,
 		Config:        inv.Config,
 		SessionID:     workeragent.SessionUUID(inv.ReviewerID),
 		WorkspacePath: inv.WorkspacePath,

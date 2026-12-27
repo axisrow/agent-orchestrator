@@ -32,6 +32,7 @@ func newAgentProcessSuperviseCommand(ctx *commandContext) *cobra.Command {
 	var reviewID string
 	var activityReviewID string
 	var launchID string
+	var confined bool
 	cmd := &cobra.Command{
 		Use:    "supervise (--session <id>|--review <id>) [--activity-review <id>] --launch <id> -- <command> [args...]",
 		Short:  "Supervise one managed agent process (internal)",
@@ -69,7 +70,7 @@ func newAgentProcessSuperviseCommand(ctx *commandContext) *cobra.Command {
 			if activityReviewID == "" {
 				activityReviewID = reviewID
 			}
-			ctx.runSupervisedProcess(cmd.Context(), sessionID, activityReviewID, launchID, args)
+			ctx.runSupervisedProcess(cmd.Context(), sessionID, activityReviewID, launchID, args, confined)
 			return nil
 		},
 	}
@@ -77,15 +78,28 @@ func newAgentProcessSuperviseCommand(ctx *commandContext) *cobra.Command {
 	cmd.Flags().StringVar(&reviewID, "review", "", "AO review id")
 	cmd.Flags().StringVar(&activityReviewID, "activity-review", "", "AO review id to receive process activity")
 	cmd.Flags().StringVar(&launchID, "launch", "", "AO process launch id")
+	cmd.Flags().BoolVar(&confined, "standalone-sandbox", false, "Require standalone reviewer confinement")
 	return cmd
 }
 
-func (c *commandContext) runSupervisedProcess(ctx context.Context, sessionID, reviewID, launchID string, argv []string) {
-	child := exec.CommandContext(ctx, argv[0], argv[1:]...) //nolint:gosec,forbidigo // interactive CLI child must inherit the caller's console.
-	// Recheck at the last exec boundary, including after a shell or PTY
-	// host has reconstructed its environment.
-	if os.Getenv(envStandaloneReviewRunID) != "" {
-		child.Env = envfilter.WithoutSCMCredentials(os.Environ())
+func (c *commandContext) runSupervisedProcess(ctx context.Context, sessionID, reviewID, launchID string, argv []string, confined bool) {
+	var child *exec.Cmd
+	if confined {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		var err error
+		child, err = c.confineReviewer(ctx, launchID, argv)
+		if err != nil {
+			_, _ = fmt.Fprintf(c.deps.Err, "ao: standalone sandbox: %v\n", err)
+			return
+		}
+	} else {
+		child = exec.CommandContext(ctx, argv[0], argv[1:]...) //nolint:gosec,forbidigo // interactive CLI child must inherit the caller's console.
+		// Recheck at the last exec boundary, including after a shell or PTY
+		// host has reconstructed its environment.
+		if os.Getenv(envStandaloneReviewRunID) != "" {
+			child.Env = envfilter.WithoutSCMCredentials(os.Environ())
+		}
 	}
 	child.Stdin = c.deps.In
 	child.Stdout = c.deps.Out

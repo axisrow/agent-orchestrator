@@ -155,6 +155,7 @@ type reviewTriggerOptions struct {
 // review.agentLauncher.runtimeEnv). Reviewers review; they never start reviews.
 const envReviewSessionID = "AO_REVIEW_SESSION_ID"
 const envStandaloneReviewRunID = envfilter.StandaloneRunID
+const standaloneSubmitPath = "reviews/standalone/submit"
 
 func inReviewerPane() bool {
 	return strings.TrimSpace(os.Getenv(envReviewSessionID)) != "" || os.Getenv(envStandaloneReviewRunID) != ""
@@ -692,7 +693,7 @@ func (c *commandContext) submitReview(cmd *cobra.Command, args []string, opts re
 	}
 	path := "sessions/" + url.PathEscape(session) + "/reviews/submit"
 	if standalone != "" {
-		path = "reviews/standalone/submit"
+		path = standaloneSubmitPath
 	}
 	var res reviewRunResponse
 	if err := c.postReviewJSON(cmd.Context(), path, submitReviewRequest{LaunchID: launchID, RunID: runID, Verdict: verdict, Body: body, Comments: findings}, &res); err != nil {

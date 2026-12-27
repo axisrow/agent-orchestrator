@@ -2,6 +2,7 @@ package claudecode
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -168,6 +169,38 @@ func TestPreLaunchInstallsSelectedReviewerHooksAndTrustsWorkspace(t *testing.T) 
 	}
 	if len(agent.prelaunch) != 1 || agent.prelaunch[0].WorkspacePath != "/ws/w1" || agent.prelaunch[0].SessionID == "" {
 		t.Fatalf("prelaunch = %#v, want trusted workspace with pinned session id", agent.prelaunch)
+	}
+}
+
+func TestStandaloneSandboxPreLaunchUsesFreshTrust(t *testing.T) {
+	dir, host := t.TempDir(), t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", host)
+	if err := os.WriteFile(filepath.Join(host, ".claude.json"), []byte(`{"account":"host-fixture"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	inv := ports.ReviewInvocation{ReviewerID: "isolated", Standalone: true, WorkspacePath: dir}
+	inv.Config.Env = map[string]string{"CLAUDE_CONFIG_DIR": filepath.Join(dir, "trust")}
+	r := New()
+	if err := r.PreLaunch(t.Context(), inv); err != nil {
+		t.Fatal(err)
+	}
+	read := func(root string) string {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join(root, ".claude.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	sandbox := read(inv.Config.Env["CLAUDE_CONFIG_DIR"])
+	var config struct {
+		HasCompletedOnboarding bool
+		Projects               map[string]struct{ HasTrustDialogAccepted bool }
+	}
+	if json.Unmarshal([]byte(sandbox), &config) != nil || !config.HasCompletedOnboarding || len(config.Projects) != 1 ||
+		!config.Projects[filepath.ToSlash(dir)].HasTrustDialogAccepted || strings.Contains(sandbox, "host-fixture") ||
+		read(host) != `{"account":"host-fixture"}` {
+		t.Fatal("standalone first-run config or trust crossed account boundaries")
 	}
 }
 

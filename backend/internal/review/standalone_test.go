@@ -10,10 +10,62 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/pkg/agentcreds"
 )
+
+func TestStandaloneSandboxFailsClosed(t *testing.T) {
+	t.Setenv(agentlaunch.StandaloneSandboxEnv, "unsupported")
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := &fakeRuntime{}
+	resolver := fakeReviewerResolver{reviewer: &fakeReviewerForPreflight{Argv: []string{executable}}, ok: true}
+	dir := t.TempDir()
+	engine := New(Deps{Launcher: NewLauncher(resolver, rt, dir)})
+	job := domain.StandaloneReview{Run: domain.ReviewRun{ID: uuid.NewString(), Harness: domain.ReviewerClaudeCode}, LaunchID: uuid.NewString()}
+	if err := engine.PreflightStandalone(t.Context(), dir); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "sandbox") {
+		t.Fatalf("admission error = %v", err)
+	}
+	if _, err := engine.RunStandalone(t.Context(), dir, job, "diff", nil, nil); !errors.Is(err, ErrInvalid) || rt.created {
+		t.Fatalf("unsafe fallback, created=%t, err=%v", rt.created, err)
+	}
+}
+
+func TestStandaloneSandboxUsesOnlyPairedNativeCredentials(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", dir)
+	t.Setenv("ANTHROPIC_BASE_URL", agentlaunch.StandaloneGateway)
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "ambient-fixture")
+	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "excluded-fixture")
+	ctx := t.Context()
+	for _, gateway := range []map[string]string{
+		{"ANTHROPIC_BASE_URL": agentlaunch.StandaloneGateway},
+		{"ANTHROPIC_AUTH_TOKEN": "other-fixture"},
+		{"ANTHROPIC_BASE_URL": "https://api.z.ai.example.invalid/api/anthropic", "ANTHROPIC_AUTH_TOKEN": "other-fixture"},
+	} {
+		if _, err := confinedClaudeEnv(ctx, gateway, dir); !errors.Is(err, ports.ErrChatAuthRequired) || strings.Contains(err.Error(), "fixture") {
+			t.Fatal("missing, unrelated or unsafe gateway did not return safe sign-in guidance")
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(`{"env":{"ANTHROPIC_BASE_URL":"https://api.z.ai/api/anthropic"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := confinedClaudeEnv(ctx, nil, dir); !errors.Is(err, ports.ErrChatAuthRequired) {
+		t.Fatal("partial user configuration borrowed ambient credentials")
+	}
+	env, err := confinedClaudeEnv(ctx, map[string]string{
+		"ANTHROPIC_BASE_URL": agentlaunch.StandaloneGateway + "/", "ANTHROPIC_AUTH_TOKEN": "app-fixture",
+		"ANTHROPIC_MODEL": "test-model", "GH_TOKEN": "excluded-fixture",
+	}, dir)
+	if err != nil || len(env) != 4 || env["ANTHROPIC_AUTH_TOKEN"] != "app-fixture" || env["ANTHROPIC_MODEL"] != "test-model" ||
+		env["CLAUDE_CONFIG_DIR"] != filepath.Join(dir, "trust") || env["ANTHROPIC_BASE_URL"] != agentlaunch.StandaloneGateway {
+		t.Fatal("wrong credential scope")
+	}
+}
 
 func TestStandaloneReviewerUsesNativePreflightAndGate(t *testing.T) {
 	executable, err := os.Executable()

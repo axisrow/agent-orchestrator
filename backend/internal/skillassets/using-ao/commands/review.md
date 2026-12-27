@@ -55,6 +55,22 @@ patches, comparisons with 300 or more files, and diffs exceeding 256 KiB
 block review. Set `AO_STANDALONE_REVIEW_CAPACITY` on the daemon to limit
 concurrent jobs (default 2, maximum 32).
 
+For isolated standalone review on Debian Linux amd64, set
+`AO_STANDALONE_REVIEW_SANDBOX=bwrap` on the **daemon** before startup.
+It requires bubblewrap with unprivileged user namespaces, systemd socket
+utilities, a native Claude Code binary and an existing paired Z.AI Coding
+Plan gateway login for `https://api.z.ai/api/anthropic`. AO checks the
+configuration before queuing and again at launch. An unsupported setting
+or unavailable sandbox fails the request. There is no unconfined retry.
+Leaving the option unset retains the normal shared account environment
+and does not isolate the reviewer from host files or local services.
+
+The isolated reviewer has a fresh home and private PID and network
+namespaces. Its two local connections carry the current run's submit and
+TLS to the fixed model destination. Only the daemon publishes. The reviewer
+and its descendants can see the native model credential. Use a trusted
+Claude Code installation and a host approved for this provider.
+
 If sign-in is required, reconnect GitHub on the machine running AO
 (`gh auth login`) or sign in to Claude Code in AO as directed, then resubmit
 the URL. If GitHub denied the comment, check the account's permission to comment.

@@ -617,6 +617,10 @@ func (l *agentLauncher) launchReviewerTerminalWithMode(ctx context.Context, spec
 		env["AO_REVIEW_TASK_FILE"] = inv.TaskPromptFile
 	}
 	argv := cmd.Argv
+	confined := spec.Standalone != nil && spec.Standalone.Confined
+	if confined && strings.TrimSpace(spec.LaunchID) == "" {
+		return LaunchResult{}, errors.New("standalone sandbox requires a launch id")
+	}
 	if strings.TrimSpace(spec.LaunchID) != "" {
 		executable, resolveErr := l.executable()
 		if resolveErr != nil {
@@ -624,6 +628,9 @@ func (l *agentLauncher) launchReviewerTerminalWithMode(ctx context.Context, spec
 		}
 		env[sessionmanager.EnvSupervisedProcess] = "1"
 		supervisorArgv := []string{executable, "agent-process", "supervise", "--session", handleID}
+		if confined {
+			supervisorArgv = append(supervisorArgv, "--standalone-sandbox")
+		}
 		if reviewID := strings.TrimSpace(spec.ReviewSessionID); reviewID != "" {
 			supervisorArgv = append(supervisorArgv, "--activity-review", reviewID)
 		}
@@ -631,10 +638,11 @@ func (l *agentLauncher) launchReviewerTerminalWithMode(ctx context.Context, spec
 		argv = append(supervisorArgv, argv...)
 	}
 	handle, err := l.runtime.Create(ctx, ports.RuntimeConfig{
-		SessionID:     domain.SessionID(handleID),
-		WorkspacePath: workingDirectory,
-		Argv:          argv,
-		Env:           env,
+		SessionID:               domain.SessionID(handleID),
+		WorkspacePath:           workingDirectory,
+		ExitOnCommandCompletion: confined,
+		Argv:                    argv,
+		Env:                     env,
 	})
 	if err != nil {
 		return LaunchResult{}, fmt.Errorf("reviewer runtime: %w", agentlaunch.RedactError(err, spec.ProjectEnv))

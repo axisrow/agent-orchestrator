@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -14,12 +15,14 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/pkg/agentcreds"
 )
 
 // StandaloneTarget carries the SCM comparison, never a worker checkout.
 type StandaloneTarget struct {
-	BaseSHA string
-	Diff    string
+	BaseSHA  string
+	Diff     string
+	Confined bool
 }
 
 func (spec LaunchSpec) handleID() string {
@@ -49,23 +52,62 @@ func (e *Engine) PreflightStandalone(ctx context.Context, dir string) error {
 		return err
 	}
 	defer release()
-	return e.standalonePreflight(ctx, domain.ReviewerClaudeCode, filepath.Join(dir, "standalone-reviews"))
+	_, err = e.standalonePreflight(ctx, domain.ReviewerClaudeCode, filepath.Join(dir, "standalone-reviews"), os.Getenv(agentlaunch.StandaloneSandboxEnv))
+	return err
 }
 
-func (e *Engine) standalonePreflight(ctx context.Context, harness domain.ReviewerHarness, workspace string) error {
+func (e *Engine) standalonePreflight(ctx context.Context, harness domain.ReviewerHarness, workspace, sandbox string) (domain.AgentConfig, error) {
+	var config domain.AgentConfig
 	if e.launcher == nil {
-		return errors.New("reviewer launcher unavailable")
+		return config, errors.New("reviewer launcher unavailable")
 	}
 	err := e.launcher.Preflight(ctx, harness, workspace, domain.ReviewerInterfaceTUI)
 	switch {
 	case errors.Is(err, ports.ErrChatAuthRequired):
-		return &ports.ReviewerAuthRequiredError{Guidance: "Please sign in to Claude Code in AO, then resubmit the PR URL."}
+		return config, &ports.ReviewerAuthRequiredError{Guidance: "Please sign in to Claude Code in AO, then resubmit the PR URL."}
 	case errors.Is(err, exec.ErrNotFound):
-		return fmt.Errorf("%w: install Claude Code on the machine running AO, then resubmit the PR URL", ports.ErrAgentBinaryNotFound)
+		return config, fmt.Errorf("%w: install Claude Code on the machine running AO, then resubmit the PR URL", ports.ErrAgentBinaryNotFound)
 	case err != nil:
-		return fmt.Errorf("reviewer preflight: %w", err)
+		return config, fmt.Errorf("reviewer preflight: %w", err)
 	}
-	return nil
+	config = e.reviewerProviderConfig(ctx, config, "", "")
+	if sandbox != "" {
+		if err := agentlaunch.CheckStandaloneSandbox(ctx, sandbox); err != nil {
+			return domain.AgentConfig{}, fmt.Errorf("%w: %w", ErrInvalid, err)
+		}
+		config.Env, err = confinedClaudeEnv(ctx, config.Env, workspace)
+	}
+	return config, err
+}
+
+// Keep the URL and its native credential together. Never combine a partial
+// app gateway or user settings entry with an unrelated ambient account.
+func confinedClaudeEnv(ctx context.Context, env map[string]string, workspace string) (map[string]string, error) {
+	if len(env) == 0 {
+		settings := agentcreds.ResolveClaudeSettings(ctx, "", nil, agentcreds.ResolveOptions{
+			ConfigDir: os.Getenv("CLAUDE_CONFIG_DIR"), Env: func(string) string { return "" },
+		})
+		env = settings.Env
+		_, urlSet := env["ANTHROPIC_BASE_URL"]
+		_, tokenSet := env["ANTHROPIC_AUTH_TOKEN"]
+		if !urlSet && !tokenSet {
+			env["ANTHROPIC_BASE_URL"] = os.Getenv("ANTHROPIC_BASE_URL")
+			env["ANTHROPIC_AUTH_TOKEN"] = os.Getenv("ANTHROPIC_AUTH_TOKEN")
+		}
+		env["ANTHROPIC_MODEL"] = settings.Model
+		if settings.Model == "" {
+			env["ANTHROPIC_MODEL"] = os.Getenv("ANTHROPIC_MODEL")
+		}
+	}
+	if strings.TrimSuffix(env["ANTHROPIC_BASE_URL"], "/") != agentlaunch.StandaloneGateway || strings.TrimSpace(env["ANTHROPIC_AUTH_TOKEN"]) == "" {
+		return nil, &ports.ReviewerAuthRequiredError{Guidance: "Sandboxed Claude Code requires the existing Z.AI Coding Plan sign-in in AO. Check the app gateway, then resubmit the PR URL."}
+	}
+	return map[string]string{
+		"ANTHROPIC_BASE_URL":   agentlaunch.StandaloneGateway,
+		"ANTHROPIC_AUTH_TOKEN": env["ANTHROPIC_AUTH_TOKEN"],
+		"ANTHROPIC_MODEL":      env["ANTHROPIC_MODEL"],
+		"CLAUDE_CONFIG_DIR":    filepath.Join(workspace, "trust"),
+	}, nil
 }
 
 // RunStandalone uses the normal reviewer gate, credentials, hooks, sandbox and
@@ -85,15 +127,16 @@ func (e *Engine) RunStandalone(ctx context.Context, dir string, job domain.Stand
 		return LaunchResult{}, err
 	}
 	mode := domain.ReviewerInterfaceTUI
-	if err := e.standalonePreflight(ctx, run.Harness, workspace); err != nil {
+	sandbox := os.Getenv(agentlaunch.StandaloneSandboxEnv)
+	config, err := e.standalonePreflight(ctx, run.Harness, workspace, sandbox)
+	if err != nil {
 		return LaunchResult{}, err
 	}
-	config := e.reviewerProviderConfig(ctx, domain.AgentConfig{}, "", "")
 	launch, err := e.launcher.Spawn(ctx, LaunchSpec{
 		RunID: run.ID, BatchID: run.ID, LaunchID: job.LaunchID, Harness: run.Harness,
 		WorkspacePath: workspace, InterfaceMode: mode, AgentConfig: config,
 		PRURL: run.PRURL, TargetSHA: run.TargetSHA,
-		Standalone: &StandaloneTarget{BaseSHA: job.BaseSHA, Diff: patch},
+		Standalone: &StandaloneTarget{BaseSHA: job.BaseSHA, Diff: patch, Confined: sandbox != ""},
 	})
 	if err != nil {
 		return launch, agentlaunch.RedactError(err, config.Env)
