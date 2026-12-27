@@ -23,7 +23,7 @@ import (
 	sm "github.com/aoagents/agent-orchestrator/backend/internal/session_manager"
 )
 
-type agents679 struct{ stubAgents }
+type agents679 struct{}
 
 func (agents679) Agent(h domain.AgentHarness) (ports.Agent, bool) {
 	if h == domain.HarnessCodex {
@@ -386,6 +386,64 @@ func TestProbe679Fresh(t *testing.T) {
 			}
 			if d := s.receipt(r.w.ID); d != nil && d.Outcome == domain.TurnReconcileMergedExternally {
 				t.Error("false completion")
+			}
+		})
+	}
+}
+
+// An observed merge cannot have happened after the observation or in the future.
+func TestQuotaReconcileMergeTimestampConsistency(t *testing.T) {
+	for _, kind := range []string{"past", "absent", "future", "after_observation"} {
+		t.Run(kind, func(t *testing.T) {
+			r := setup679(t)
+			s := r.s
+			ctx := context.Background()
+			at := r.now
+			id := r.w.ID
+			if err := s.store.UpsertReview(ctx, domain.Review{ID: "rev", SessionID: id, ProjectID: r.w.ProjectID, Harness: domain.ReviewerCodex, PRURL: quotaPRURL, ReviewerHandleID: "fake", ReviewerLaunchID: "launch", ReviewerActivityState: domain.ActivityActive, CreatedAt: at, UpdatedAt: at}); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.store.InsertReviewRun(ctx, domain.ReviewRun{ID: "run", ReviewID: "rev", SessionID: id, Harness: domain.ReviewerCodex, PRURL: quotaPRURL, TargetSHA: "h1", Status: domain.ReviewRunRunning, CreatedAt: at}); err != nil {
+				t.Fatal(err)
+			}
+			r.now = r.now.Add(2 * time.Minute)
+			merged := r.now.Add(-time.Minute)
+			if kind == "absent" {
+				merged = time.Time{}
+			}
+			if kind == "future" {
+				merged = r.now.Add(24 * time.Hour)
+			}
+			seenAt := r.now
+			if kind == "after_observation" {
+				merged = r.now.Add(-time.Second)
+				seenAt = r.now.Add(-2 * time.Second)
+			}
+			s.observePR(domain.PullRequest{SessionID: id, URL: quotaPRURL, Number: 7, Merged: true, HeadSHA: "h1", MergeCommitSHA: "m1", MergedAtProvider: merged}, seenAt)
+			prs, err := s.store.ListPRsBySession(ctx, id)
+			if err != nil || len(prs) != 1 || !prs[0].MergedAtProvider.Equal(merged) || !prs[0].LastSeenAt.Equal(seenAt) {
+				t.Fatalf("invalid fixture %+v %v", prs, err)
+			}
+			t.Logf("now=%v seen=%v merged=%v", r.now, prs[0].LastSeenAt, prs[0].MergedAtProvider)
+			s.poll()
+			r.status()
+			r.restart()
+			s.poll()
+			v := r.status()
+			run, ok, err := s.store.GetReviewRun(ctx, "run")
+			t.Logf("review=%s cancels=%d", run.Status, r.cancels)
+			d := s.receipt(id)
+			if kind != "past" {
+				if err != nil || !ok || run.Status != domain.ReviewRunRunning || d != nil || r.cancels != 0 || len(r.writes) != 0 || v.Status == domain.StatusMerged {
+					t.Errorf("untrusted merge changed review=%v cancels=%d status=%s receipt=%+v", run.Status, r.cancels, v.Status, d)
+				}
+				return
+			}
+			if err != nil || !ok || run.Status != domain.ReviewRunCancelled || d == nil || d.ReviewRetiredAt == nil || d.Outcome != domain.TurnReconcileMergedExternally || r.cancels != 1 || len(r.writes) != 0 || s.ws.destroyed != 0 {
+				t.Fatal("retirement failed")
+			}
+			if v.Status != domain.StatusMerged || v.SCMStatus != domain.StatusMerged || v.DisplayStatus != "Merged" {
+				t.Error("still needs input after merge")
 			}
 		})
 	}

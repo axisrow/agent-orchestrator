@@ -103,6 +103,7 @@ func loadQuotaObservation(rec domain.SessionRecord) *quotaObservation {
 	return facts.QuotaObservation
 }
 
+// NewSiblingQuotaEvidence verifies fresh terminal evidence from an explicitly bound sibling account.
 func NewSiblingQuotaEvidence(sessions quotaSessionLister, clock func() time.Time) ports.QuotaVerifier {
 	return &siblingQuotaEvidence{sessions: sessions, clock: clock}
 }

@@ -139,8 +139,8 @@ func (m *Manager) ReconcileQuotaInterruption(ctx context.Context, id domain.Sess
 		}
 		switch {
 		case pr.Merged:
-			if pr.MergedAtProvider.IsZero() || pr.MergeCommitSHA == "" {
-				return nil // no verified merge time or commit
+			if pr.MergedAtProvider.IsZero() || pr.MergeCommitSHA == "" || pr.MergedAtProvider.After(now) || pr.MergedAtProvider.After(pr.LastSeenAt) {
+				return nil // no verified, chronologically consistent merge time or commit
 			}
 			if merged != nil {
 				return nil // multiple new merges cannot identify the interrupted work
