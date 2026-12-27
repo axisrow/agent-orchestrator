@@ -8,6 +8,7 @@ package claudecode
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"time"
 
@@ -93,6 +94,13 @@ var reviewerDisallowedTools = []string{
 // through an AO-owned prompt file so only the short task-file reference is
 // terminal-visible.
 func (r *Reviewer) ReviewCommand(ctx context.Context, inv ports.ReviewInvocation) (ports.ReviewCommandSpec, error) {
+	allowed, denied := reviewerAllowedTools, reviewerDisallowedTools
+	if inv.Standalone {
+		// No checkout. Only the task file is needed. The existing hooks
+		// check the exact submit pipeline instead of granting shell prefixes.
+		allowed = []string{"Read(./prompts/**)"}
+		denied = append(slices.Clone(denied), "Bash(gh:*)", "Bash(git:*)")
+	}
 	agentSessionID := workeragent.SessionUUID(inv.ReviewerID)
 	argv, err := r.agent.GetLaunchCommand(ctx, ports.LaunchConfig{
 		Config: inv.Config,
@@ -109,8 +117,8 @@ func (r *Reviewer) ReviewCommand(ctx context.Context, inv ports.ReviewInvocation
 		// Set an explicit non-bypass mode instead of deferring to the user's
 		// Claude defaultMode, which may itself be bypassPermissions.
 		Permissions:     ports.PermissionModeAuto,
-		AllowedTools:    reviewerAllowedTools,
-		DisallowedTools: reviewerDisallowedTools,
+		AllowedTools:    allowed,
+		DisallowedTools: denied,
 	})
 	if err != nil {
 		return ports.ReviewCommandSpec{}, err

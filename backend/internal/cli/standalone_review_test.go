@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -82,6 +83,7 @@ func TestStandaloneReviewCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", home)
+	t.Setenv("AO_GITHUB_TOKEN", "daemon-publish-fixture")
 	const url = "https://github.com/o/r/pull/42"
 	var head atomic.Value
 	head.Store(strings.Repeat("a", 40))
@@ -89,6 +91,11 @@ func TestStandaloneReviewCLI(t *testing.T) {
 	var posts atomic.Int32
 	var published atomic.Value
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer daemon-publish-fixture" {
+			t.Error("missing daemon publication credential")
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.URL.Path == "/repos/o/r/pulls/42":
@@ -125,7 +132,7 @@ func TestStandaloneReviewCLI(t *testing.T) {
 		}
 	}))
 	defer api.Close()
-	provider, err := github.NewProvider(github.ProviderOptions{RESTBase: api.URL})
+	provider, err := github.NewProvider(github.ProviderOptions{RESTBase: api.URL, Token: github.EnvTokenSource{EnvVars: []string{"AO_GITHUB_TOKEN"}}, SkipTokenPreflight: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +165,7 @@ func TestStandaloneReviewCLI(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%v %s", err, stderr)
 		}
-		if strings.Contains(stdout, "launchId") || strings.Contains(stdout, "\"attempt\"") {
+		if strings.Contains(stdout, "daemon-publish-fixture") || strings.Contains(stdout, "launchId") || strings.Contains(stdout, "\"attempt\"") {
 			t.Fatal("private launch leaked")
 		}
 		var res struct{ Jobs []domain.StandaloneReview }
@@ -195,15 +202,19 @@ func TestStandaloneReviewCLI(t *testing.T) {
 			t.Fatal("wrong standalone auth or launch context")
 		}
 		argv := strings.Join(pane.Argv, " ")
-		for _, want := range []string{"agent-process supervise", "--session-id", "Bash(git push:*)", "Bash(gh pr merge:*)", "Edit", "Write", "Bash(ao review submit:*)", "task.md"} {
+		for _, want := range []string{"agent-process supervise", "--session-id", "Bash(git push:*)", "Bash(gh pr merge:*)", "Edit", "Write", "Bash(gh:*)", "Bash(git:*)", "task.md"} {
 			if !strings.Contains(argv, want) {
-				t.Fatalf("missing %s in %q", want, argv)
+				t.Fatalf("missing reviewer argument %s", want)
 			}
 		}
-		if strings.Contains(argv, "--bare") || strings.Contains(argv, "bypassPermissions") || strings.Contains(argv, "+fixed") {
+		if strings.Contains(argv, "Bash(gh pr view:*)") || strings.Contains(argv, "Bash(printf:*)") || strings.Contains(argv, "--bare") || strings.Contains(argv, "bypassPermissions") || strings.Contains(argv, "+fixed") {
 			t.Fatal("unsafe reviewer launch")
 		}
-		task, err := os.ReadFile(filepath.Join(pane.WorkspacePath, "prompts", "requests", id, id, "task.md"))
+		taskFile := filepath.Join(pane.WorkspacePath, "prompts", "requests", id, id, "task.md")
+		if env["AO_REVIEW_TASK_FILE"] != taskFile || env["AO_GITHUB_TOKEN"] != "" {
+			t.Fatal("wrong credential or task scope")
+		}
+		task, err := os.ReadFile(taskFile)
 		if err != nil || !strings.Contains(string(task), "+fixed") || !strings.Contains(string(task), base) || !strings.Contains(string(task), head.Load().(string)) || !strings.Contains(string(task), "ao review submit --run "+id) || strings.Contains(string(task), "--session") {
 			t.Fatalf("bad task %s %v", task, err)
 		}
@@ -300,6 +311,9 @@ func TestStandaloneReviewerPermissionHook(t *testing.T) {
 		{strings.Replace(command, "run-1", "run-2", 1), "deny"},
 		{strings.Replace(command, "--run", "--session worker-1 --run", 1), "deny"},
 		{command + " && git push", "deny"},
+		{"ao review submit --session worker-1 --run run-1 --started --review-session review-1 --launch launch-1", "deny"},
+		{strings.Replace(command, "approved", "changes_requested", 1), "deny"},
+		{command + " --comment-path file.go --comment-line 1 --comment-body 'extra'", "deny"},
 		{"gh pr merge 42", "deny"},
 		{"git commit -am fix", "deny"},
 	} {
@@ -309,5 +323,100 @@ func TestStandaloneReviewerPermissionHook(t *testing.T) {
 		if err != nil || json.Unmarshal([]byte(out), &res) != nil || res.HookSpecificOutput.Decision.Behavior != tc.want {
 			t.Errorf("command %q: %s %v", tc.command, out, err)
 		}
+	}
+}
+
+func TestStandaloneReviewerChildCredentials(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fixture")
+	}
+	t.Setenv(envStandaloneReviewRunID, "standalone")
+	t.Setenv("AO_GITHUB_TOKEN", "publish-fixture")
+	t.Setenv("GH_TOKEN", "gh-fixture")
+	t.Setenv("GITHUB_TOKEN", "github-fixture")
+	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "model-fixture")
+	out, _, err := executeCLI(t, aliveDeps(), "agent-process", "supervise", "--session", "review-test", "--launch", "launch", "--", "/bin/sh", "-c",
+		`/bin/sh -c 'test -z "$AO_GITHUB_TOKEN$GH_TOKEN$GITHUB_TOKEN" && test "$GIT_CONFIG_GLOBAL" = /dev/null && test "$GH_CONFIG_DIR" = /dev/null && test "$CLAUDE_CODE_OAUTH_TOKEN" = model-fixture && echo clean'`)
+	if err != nil || strings.TrimSpace(out) != "clean" {
+		t.Fatal("the reviewer child did not receive an isolated environment")
+	}
+	if os.Getenv("AO_GITHUB_TOKEN") != "publish-fixture" {
+		t.Fatal("modified the parent environment")
+	}
+}
+
+func TestStandaloneReviewPreToolUse(t *testing.T) {
+	t.Setenv(envStandaloneReviewRunID, "run-1")
+	t.Setenv("AO_REVIEW_WORKER_SESSION_ID", "")
+	task := filepath.Join(t.TempDir(), "task.md")
+	t.Setenv("AO_REVIEW_TASK_FILE", task)
+	const submit = "printf '%s' 'ok' | ao review submit --run run-1 --verdict approved --body -"
+	for _, tc := range []struct {
+		tool, path, command string
+		deny                bool
+	}{
+		{"Read", task, "", false},
+		{"Bash", "", submit, false},
+		{"Read", "/home/fixture/.config/gh/hosts.yml", "", true},
+		{"Read", "/proc/self/environ", "", true},
+		{"Grep", "", "", true},
+		{"Bash", "", "gh auth token", true},
+		{"Bash", "", "git credential fill", true},
+		{"Bash", "", "printf '%s' fixture", true},
+		{"Bash", "", submit + " && gh pr merge", true},
+		{"Bash", "", strings.Replace(submit, "run-1", "other", 1), true},
+	} {
+		payload := fmt.Sprintf(`{"tool_name":%q,"tool_input":{"file_path":%q,"command":%q}}`, tc.tool, tc.path, tc.command)
+		out, _, err := executeCLI(t, Deps{In: strings.NewReader(payload)}, "hooks", "claude-code", "pre-tool-use")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !tc.deny && out == "" {
+			continue
+		}
+		var res claudePreToolUseDenyOutput
+		if !tc.deny || json.Unmarshal([]byte(out), &res) != nil || res.HookSpecificOutput.PermissionDecision != "deny" || res.HookSpecificOutput.HookEventName != "PreToolUse" {
+			t.Errorf("unexpected tool decision for %s (deny = %v)", tc.tool, tc.deny)
+		}
+	}
+}
+
+// An ordinary git credential lookup can use the account config or the
+// checkout surrounding AO_DATA_DIR even if all token variables are gone.
+func TestStandaloneReviewGitCredentialDiscovery(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fixture")
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git unavailable")
+	}
+	dir := t.TempDir()
+	t.Chdir(dir)
+	t.Setenv("HOME", dir)
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_COUNT", "0")
+	t.Setenv("GIT_CONFIG_PARAMETERS", "")
+	t.Setenv("GIT_TERMINAL_PROMPT", "0")
+	t.Setenv("GIT_ASKPASS", "false")
+	t.Setenv("GIT_DIR", filepath.Join(dir, ".git"))
+	if err := exec.Command("git", "init", "--template=", "-q").Run(); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.Command("git", "config", "--local", "credential.helper", "!f() { echo username=fixture; echo password=synthetic; }; f").Run(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Unsetenv("GIT_DIR"); err != nil {
+		t.Fatal(err)
+	}
+	const probe = `printf 'protocol=https\nhost=fixture.invalid\n\n' | git credential fill >/dev/null 2>&1`
+	if err := exec.Command("/bin/sh", "-c", probe).Run(); err != nil {
+		t.Fatal("fixture credential helper not observable in the control")
+	}
+	t.Setenv(envStandaloneReviewRunID, "standalone")
+	out, _, err := executeCLI(t, aliveDeps(), "agent-process", "supervise", "--session", "review-test", "--launch", "launch", "--", "/bin/sh", "-c", probe+" || echo blocked")
+	if err != nil || strings.TrimSpace(out) != "blocked" {
+		t.Fatal("reviewer discovered local Git credentials")
 	}
 }

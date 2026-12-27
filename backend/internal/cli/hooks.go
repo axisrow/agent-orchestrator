@@ -695,18 +695,24 @@ func (c *commandContext) emitArtifactNudge(agent, event, sessionID string, paylo
 // auto-allow: `printf '%s'` performs no format interpretation and a
 // single-quoted operand (quote-backslash-quote-quote for embedded single
 // quotes, as the prompt instructs) cannot expand or run anything. The captured
-// worker id must match AO_REVIEW_WORKER_SESSION_ID. A standalone reviewer
-// must instead supply its exact run id and omit the worker flag.
+// session id is checked against AO_REVIEW_WORKER_SESSION_ID after the match.
 // There is deliberately no gh api alternative: publication is daemon-owned
 // since #5701.
 const reviewerSubmitJSONLiteral = `'[^']*(?:'\\''[^']*)*'`
 
-var reviewerSubmitCommandPattern = regexp.MustCompile(`^printf '%s' ` + reviewerSubmitJSONLiteral + ` \| ao review submit(?: --session (?P<session>[A-Za-z0-9_-]+))? --run (?P<run>[A-Za-z0-9_-]+) --verdict (?:approved|changes_requested) --body -(?: --comment-path [A-Za-z0-9_./-]+ --comment-line [0-9]+ --comment-body ` + reviewerSubmitJSONLiteral + `)*$`)
+var reviewerSubmitCommandPattern = regexp.MustCompile(`^printf '%s' ` + reviewerSubmitJSONLiteral + ` \| ao review submit --session (?P<session>[A-Za-z0-9_-]+) --run [A-Za-z0-9_-]+ --verdict (?:approved|changes_requested) --body -(?: --comment-path [A-Za-z0-9_./-]+ --comment-line [0-9]+ --comment-body ` + reviewerSubmitJSONLiteral + `)*$`)
 
 const reviewerPermissionDenyMessage = "AO headless reviewer: no human can answer permission prompts. " +
 	"Use only the allowlisted read commands (git diff/log/show/status, gh pr view/diff/checks, Read, Grep, Glob) " +
 	"and the exact single-line `printf '%s' '<review markdown>' | ao review submit ...` command from the review task. " +
 	"AO publishes the GitHub review; do not run gh api."
+
+// Independent reviewers cannot pick up a worker's task or name a session.
+// Require at least one inline finding for changes_requested and none for
+// approved, matching SubmitStandalone before admitting a shell invocation.
+var standaloneSubmitCommand = regexp.MustCompile(`^printf '%s' ` + reviewerSubmitJSONLiteral +
+	` \| ao review submit --run ([A-Za-z0-9_-]+) --verdict (?:approved --body -|changes_requested --body -` +
+	`(?: --comment-path [A-Za-z0-9_./-]+ --comment-line [1-9][0-9]* --comment-body ` + reviewerSubmitJSONLiteral + `)+)$`)
 
 // reviewerPermissionDecision answers a Claude Code reviewer's PermissionRequest:
 // allow the exact submit shapes, deny everything else so the session degrades
@@ -715,14 +721,33 @@ func reviewerPermissionDecision(payload []byte, workerSessionID, standaloneRunID
 	var p struct {
 		ToolName  string `json:"tool_name"`
 		ToolInput struct {
-			Command string `json:"command"`
+			Command  string `json:"command"`
+			FilePath string `json:"file_path"`
 		} `json:"tool_input"`
 	}
-	_ = json.Unmarshal(payload, &p)
 	var out claudePermissionHookOutput
 	out.HookSpecificOutput.HookEventName = "PermissionRequest"
 	out.HookSpecificOutput.Decision.Behavior = "deny"
 	out.HookSpecificOutput.Decision.Message = reviewerPermissionDenyMessage
+	if standaloneRunID != "" {
+		out.HookSpecificOutput.Decision.Message = "Only read the specified AO task file and submit its exact review command."
+	}
+	if json.Unmarshal(payload, &p) != nil {
+		return out
+	}
+	if standaloneRunID != "" {
+		if workerSessionID != "" {
+			return out
+		}
+		task := os.Getenv("AO_REVIEW_TASK_FILE")
+		read := p.ToolName == "Read" && filepath.IsAbs(task) && filepath.FromSlash(p.ToolInput.FilePath) == task
+		submit := standaloneSubmitCommand.FindStringSubmatch(strings.TrimSpace(p.ToolInput.Command))
+		if read || (p.ToolName == "Bash" && len(submit) == 2 && submit[1] == standaloneRunID) {
+			out.HookSpecificOutput.Decision.Behavior = "allow"
+			out.HookSpecificOutput.Decision.Message = ""
+		}
+		return out
+	}
 	if p.ToolName != "Bash" {
 		return out
 	}
@@ -730,12 +755,9 @@ func reviewerPermissionDecision(payload []byte, workerSessionID, standaloneRunID
 	if m == nil {
 		return out
 	}
-	session := m[reviewerSubmitCommandPattern.SubexpIndex("session")]
-	if standaloneRunID != "" {
-		if workerSessionID != "" || session != "" || m[reviewerSubmitCommandPattern.SubexpIndex("run")] != standaloneRunID {
-			return out
-		}
-	} else if workerSessionID == "" || session != workerSessionID {
+	if session := m[reviewerSubmitCommandPattern.SubexpIndex("session")]; workerSessionID == "" || (session != "" && session != workerSessionID) {
+		// An unset AO_REVIEW_WORKER_SESSION_ID means a broken launch (the
+		// launcher always sets it); admit nothing rather than any worker.
 		return out
 	}
 	out.HookSpecificOutput.Decision.Behavior = "allow"
@@ -808,8 +830,24 @@ func (c *commandContext) runHook(ctx context.Context, agent, event string) error
 	}
 	if standalone := os.Getenv(envStandaloneReviewRunID); standalone != "" {
 		// Standalone jobs have no activity receiver in the worker lifecycle.
-		if agent == string(domain.HarnessClaudeCode) && event == "permission-request" && sessionIDPattern.MatchString(standalone) {
-			return c.runReviewHook(ctx, agent, event, standalone)
+		if agent == string(domain.HarnessClaudeCode) && (event == "pre-tool-use" || event == "permission-request") {
+			// Check every tool, including reads and commands auto-approved
+			// by account settings that never raise a PermissionRequest.
+			payload, err := c.readHookPayload(ctx)
+			if err != nil || !sessionIDPattern.MatchString(standalone) {
+				payload = nil
+			}
+			out := reviewerPermissionDecision(payload, os.Getenv("AO_REVIEW_WORKER_SESSION_ID"), standalone)
+			if event == "permission-request" {
+				return json.NewEncoder(c.deps.Out).Encode(out)
+			}
+			if out.HookSpecificOutput.Decision.Behavior != "allow" {
+				var deny claudePreToolUseDenyOutput
+				deny.HookSpecificOutput.HookEventName = "PreToolUse"
+				deny.HookSpecificOutput.PermissionDecision = "deny"
+				deny.HookSpecificOutput.PermissionDecisionReason = out.HookSpecificOutput.Decision.Message
+				return json.NewEncoder(c.deps.Out).Encode(deny)
+			}
 		}
 		return nil
 	}
@@ -1059,7 +1097,7 @@ func (c *commandContext) runReviewHook(ctx context.Context, agent, event, review
 	}
 	if domain.AgentHarness(agent) == domain.HarnessClaudeCode && event == "permission-request" {
 		// Answered here, so the reviewer never parks in blocked (#4810).
-		out := reviewerPermissionDecision(payload, strings.TrimSpace(os.Getenv("AO_REVIEW_WORKER_SESSION_ID")), os.Getenv(envStandaloneReviewRunID))
+		out := reviewerPermissionDecision(payload, strings.TrimSpace(os.Getenv("AO_REVIEW_WORKER_SESSION_ID")), "")
 		if err := json.NewEncoder(c.deps.Out).Encode(out); err != nil {
 			c.reportHookFailure(agent, event, reviewSessionID, fmt.Errorf("write permission response: %w", err))
 		}

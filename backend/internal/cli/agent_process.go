@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/envfilter"
 )
 
 const supervisedExitReportTimeout = 5 * time.Second
@@ -80,6 +82,11 @@ func newAgentProcessSuperviseCommand(ctx *commandContext) *cobra.Command {
 
 func (c *commandContext) runSupervisedProcess(ctx context.Context, sessionID, reviewID, launchID string, argv []string) {
 	child := exec.CommandContext(ctx, argv[0], argv[1:]...) //nolint:gosec,forbidigo // interactive CLI child must inherit the caller's console.
+	// Recheck at the last exec boundary, including after a shell or PTY
+	// host has reconstructed its environment.
+	if os.Getenv(envStandaloneReviewRunID) != "" {
+		child.Env = envfilter.WithoutSCMCredentials(os.Environ())
+	}
 	child.Stdin = c.deps.In
 	child.Stdout = c.deps.Out
 	child.Stderr = c.deps.Err

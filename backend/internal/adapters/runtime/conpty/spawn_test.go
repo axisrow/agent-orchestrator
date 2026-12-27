@@ -455,3 +455,28 @@ func TestCreatePassesHostOptionsToSpawner(t *testing.T) {
 		t.Fatalf("spawner options = %+v, want %+v", got, want)
 	}
 }
+
+func TestStandaloneReviewPTYCredentials(t *testing.T) {
+	base := []string{
+		"AO_GITHUB_TOKEN=publish-fixture", "GH_TOKEN=ambient-fixture", "GITHUB_TOKEN=ambient-fixture",
+		"GH_ENTERPRISE_TOKEN=ambient-fixture", "GITHUB_ENTERPRISE_TOKEN=ambient-fixture",
+		"GH_CONFIG_DIR=/ambient-fixture", "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http.extraHeader",
+		"GIT_CONFIG_VALUE_0=ambient-fixture", "GIT_ASKPASS=ambient-fixture", "SSH_AUTH_SOCK=ambient-fixture",
+		"CLAUDE_CODE_OAUTH_TOKEN=model-login", "HOME=/account",
+	}
+	env := interactiveTerminalEnv(base, map[string]string{
+		"AO_REVIEW_STANDALONE_RUN_ID": "run", "gh_token": "overlay-fixture",
+		"ANTHROPIC_AUTH_TOKEN": "model-gateway",
+	}, []string{"GiThUb_ToKeN=argv-fixture"})
+	if strings.Contains(strings.Join(env, "\n"), "-fixture") || slices.Contains(env, "GIT_CONFIG_COUNT=1") {
+		t.Fatal("SCM credential source reached the review host")
+	}
+	for _, entry := range []string{"GH_PROMPT_DISABLED=1", "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "HOME=/account", "CLAUDE_CODE_OAUTH_TOKEN=model-login", "ANTHROPIC_AUTH_TOKEN=model-gateway"} {
+		if !slices.Contains(env, entry) {
+			t.Errorf("missing %s", strings.SplitN(entry, "=", 2)[0])
+		}
+	}
+	if !slices.Contains(interactiveTerminalEnv(base, nil, nil), "GH_TOKEN=ambient-fixture") {
+		t.Fatal("changed worker credential handling")
+	}
+}

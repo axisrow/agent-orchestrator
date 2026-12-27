@@ -14,6 +14,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/authprobe"
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/chatdriver/processenv"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/envfilter"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	aoprocess "github.com/aoagents/agent-orchestrator/backend/internal/process"
 	"github.com/aoagents/agent-orchestrator/backend/pkg/agentcreds"
@@ -415,7 +416,7 @@ var claudeAuthCommand = func(ctx context.Context, binary, workingDir string, env
 	if strings.TrimSpace(workingDir) != "" {
 		cmd.Dir = workingDir
 	}
-	cmd.Env = processenv.Merge(env)
+	cmd.Env = envfilter.WithoutSCMCredentials(processenv.Merge(env))
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

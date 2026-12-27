@@ -17,6 +17,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/envfilter"
 )
 
 const (
@@ -153,7 +154,7 @@ type reviewTriggerOptions struct {
 // envReviewSessionID is set only inside reviewer panes (see
 // review.agentLauncher.runtimeEnv). Reviewers review; they never start reviews.
 const envReviewSessionID = "AO_REVIEW_SESSION_ID"
-const envStandaloneReviewRunID = "AO_REVIEW_STANDALONE_RUN_ID"
+const envStandaloneReviewRunID = envfilter.StandaloneRunID
 
 func inReviewerPane() bool {
 	return strings.TrimSpace(os.Getenv(envReviewSessionID)) != "" || os.Getenv(envStandaloneReviewRunID) != ""

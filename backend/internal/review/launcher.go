@@ -13,6 +13,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/envfilter"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	sessionmanager "github.com/aoagents/agent-orchestrator/backend/internal/session_manager"
 )
@@ -357,6 +358,7 @@ func normalizeStoredReviewerHandle(handleID string) string {
 func (l *agentLauncher) invocation(spec LaunchSpec) ports.ReviewInvocation {
 	prompt, systemPrompt := reviewTexts(spec)
 	return ports.ReviewInvocation{
+		Standalone:      spec.Standalone != nil,
 		ReviewerID:      spec.handleID(),
 		RunID:           spec.RunID,
 		WorkerSessionID: spec.WorkerID,
@@ -611,6 +613,9 @@ func (l *agentLauncher) launchReviewerTerminalWithMode(ctx context.Context, spec
 		workingDirectory = spec.WorkspacePath
 	}
 	env := l.runtimeEnv(ctx, spec, cmd.Argv, cmd.Env)
+	if inv.Standalone {
+		env["AO_REVIEW_TASK_FILE"] = inv.TaskPromptFile
+	}
 	argv := cmd.Argv
 	if strings.TrimSpace(spec.LaunchID) != "" {
 		executable, resolveErr := l.executable()
@@ -737,9 +742,9 @@ func (l *agentLauncher) runtimeEnv(ctx context.Context, spec LaunchSpec, argv []
 		// Explicit empty values mask any ambient daemon identity inherited
 		// by a PTY. Never point standalone hooks at an unrelated worker.
 		env[sessionmanager.EnvSessionID] = ""
-		env["AO_REVIEW_STANDALONE_RUN_ID"] = spec.RunID
+		env[envfilter.StandaloneRunID] = spec.RunID
 	} else {
-		delete(env, "AO_REVIEW_STANDALONE_RUN_ID")
+		delete(env, envfilter.StandaloneRunID)
 	}
 	env[sessionmanager.EnvDataDir] = l.dataDir
 	if strings.TrimSpace(l.runFile) != "" {
@@ -767,6 +772,13 @@ func (l *agentLauncher) runtimeEnv(ctx context.Context, spec LaunchSpec, argv []
 		}
 		for key, value := range loginEnv {
 			env[key] = value
+		}
+	}
+	if spec.Standalone != nil {
+		for key := range env {
+			if envfilter.IsSCMSource(key) {
+				delete(env, key)
+			}
 		}
 	}
 	return env
