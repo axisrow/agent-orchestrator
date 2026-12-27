@@ -96,7 +96,7 @@ var reviewerDisallowedTools = []string{
 // interactive auto-mode consent there, even with hasSeenAutoDefaultNudge.
 // Keep the existing PreToolUse and PermissionRequest hooks in control.
 func reviewerPermissions(inv ports.ReviewInvocation) ports.PermissionMode {
-	if inv.Standalone && inv.Config.Env["CLAUDE_CONFIG_DIR"] == filepath.Join(inv.WorkspacePath, "trust") {
+	if inv.Standalone {
 		return ports.PermissionModeDefault
 	}
 	return ports.PermissionModeAuto
@@ -162,7 +162,7 @@ func (r *Reviewer) PreLaunch(ctx context.Context, inv ports.ReviewInvocation) er
 		return nil
 	}
 	var env map[string]string
-	if dir := inv.Config.Env["CLAUDE_CONFIG_DIR"]; inv.Standalone && dir != "" {
+	if dir := inv.Config.Env["CLAUDE_CONFIG_DIR"]; inv.Standalone {
 		// Match the cloud harness's first-run settings in a NEW directory.
 		// The native PreLaunch below adds trust for only this workspace.
 		if dir != filepath.Join(inv.WorkspacePath, "trust") {

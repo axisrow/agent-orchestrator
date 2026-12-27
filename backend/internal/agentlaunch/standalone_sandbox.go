@@ -3,6 +3,7 @@ package agentlaunch
 import (
 	"context"
 	"errors"
+	"os"
 	"runtime"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/process"
@@ -47,11 +48,27 @@ func StandaloneSandboxArgs() []string {
 	return args
 }
 
+// StandaloneSandboxConfigured is a cheap capability hint for queue readers.
+// Admission and launch must still run the actual isolation probe.
+func StandaloneSandboxConfigured() bool {
+	return standaloneSandboxConfig(runtime.GOOS, runtime.GOARCH, os.Getenv(StandaloneSandboxEnv)) == nil
+}
+
+func standaloneSandboxConfig(goos, arch, mode string) error {
+	if goos == "darwin" {
+		return errors.New("macOS has no supported local standalone reviewer sandbox. In Overview, select a connected HTTPS host running AO on Debian Linux amd64 with AO_STANDALONE_REVIEW_SANDBOX=bwrap, or run the command on that host")
+	}
+	if mode != "bwrap" || goos != "linux" || arch != "amd64" {
+		return errors.New("standalone sandbox requires AO_STANDALONE_REVIEW_SANDBOX=bwrap on the AO daemon. Set it on a Debian Linux amd64 host and restart the daemon")
+	}
+	return nil
+}
+
 // CheckStandaloneSandbox fails before allocating a reviewer if the selected
 // confinement cannot run. Probe only trusted system tools with an empty home.
 func CheckStandaloneSandbox(ctx context.Context, mode string) error {
-	if mode != "bwrap" || runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
-		return errors.New("standalone sandbox requires AO_STANDALONE_REVIEW_SANDBOX=bwrap on Debian Linux amd64")
+	if err := standaloneSandboxConfig(runtime.GOOS, runtime.GOARCH, mode); err != nil {
+		return err
 	}
 	args := append(StandaloneSandboxArgs(), "--remount-ro", "/", "/bin/bash", "--noprofile", "--norc", "-c",
 		"systemd-socket-activate --version && /usr/lib/systemd/systemd-socket-proxyd --version")

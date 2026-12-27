@@ -627,7 +627,7 @@ func (l *agentLauncher) launchReviewerTerminalWithMode(ctx context.Context, spec
 		env["AO_REVIEW_TASK_FILE"] = inv.TaskPromptFile
 	}
 	argv := cmd.Argv
-	confined := spec.Standalone != nil && spec.Standalone.Confined
+	confined := spec.Standalone != nil
 	if confined && strings.TrimSpace(spec.LaunchID) == "" {
 		return LaunchResult{}, errors.New("standalone sandbox requires a launch id")
 	}

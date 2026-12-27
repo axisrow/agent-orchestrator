@@ -9,6 +9,8 @@ import (
 
 func TestReviewTextsIncludesMultiPRQueue(t *testing.T) {
 	spec := launchSpec()
+	spec.ReviewSessionID = "review-1"
+	spec.LaunchID = "launch-1"
 	spec.RunID = "run-2"
 	spec.PRURL = "https://github.com/o/r/pull/2"
 	spec.TargetSHA = "sha2"
@@ -21,6 +23,7 @@ func TestReviewTextsIncludesMultiPRQueue(t *testing.T) {
 	prompt, _ := reviewTexts(spec)
 	for _, want := range []string{
 		"AO created 2 review tasks",
+		"--run <run-id> --started --review-session review-1 --launch launch-1",
 		"Review every queued PR, submitting each result with its own run id",
 		"Complete every review task in the queue autonomously",
 		"Do not ask the user whether to continue to the next PR",

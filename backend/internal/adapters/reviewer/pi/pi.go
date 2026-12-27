@@ -122,7 +122,7 @@ func (r *Reviewer) ReviewCommand(ctx context.Context, inv ports.ReviewInvocation
 		"--no-context-files",
 		"--no-approve",
 		"--extension", extensionPath,
-		"--tools", "ao_read,ao_search,git_inspect,github_post_review,ao_review_submit",
+		"--tools", "ao_read,ao_search,git_inspect,github_post_review,ao_review_submit,ao_review_start",
 		"--session-dir", sessionDir,
 	}
 	if inv.SystemPromptFile != "" {
@@ -192,4 +192,4 @@ func (*Reviewer) ReviewCancel(context.Context) (ports.ReviewCancelSpec, error) {
 
 const piPolicy = `Pi reviewer security policy
 
-You are running in Pi's interactive TUI with no built-in tools and no project or user resources. Use only the AO review tools supplied by the loaded AO extension. Use github_post_review instead of the task file's gh command, and use ao_review_submit instead of its ao CLI command. Those structured tools enforce the current review queue and do not provide arbitrary shell execution. Never ask for or attempt to enable other tools or resources.`
+You are running in Pi's interactive TUI with no built-in tools and no project or user resources. Use only the AO review tools supplied by the loaded AO extension. Use github_post_review instead of the task file's gh command, use ao_review_start for the --started acknowledgement, and use ao_review_submit instead of its ao CLI command. Those structured tools enforce the current review queue and do not provide arbitrary shell execution. Never ask for or attempt to enable other tools or resources.`

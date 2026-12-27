@@ -1,8 +1,12 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { apiClient, apiErrorMessage } from "../lib/api-client";
+import { useConnectedHosts } from "../hooks/useHostConnection";
+import { apiErrorMessage } from "../lib/api-client";
+import { clientForSessionHost, connectedHost, labelForHost } from "../lib/host-clients";
+import { LOCAL_HOST, type HostId } from "../lib/hosts";
 import { ProductExternalLink } from "./ProductExternalLink";
+import { SettingsOptionMenu } from "./settings/SettingsOptionMenu";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 
@@ -11,6 +15,14 @@ const commands = ["review", "full review", "pause", "resume"] as const;
 const commandLabel = (cmd: (typeof commands)[number]) => `@aomate ${cmd}`;
 type BotCommand = (typeof commands)[number] | "cancel" | "reconcile" | "retry delivery";
 const path = "/api/v1/reviews/standalone";
+
+function matchesPilot(url: string, repository?: string) {
+	return !!repository && url.trim().toLowerCase().startsWith(`https://github.com/${repository}/pull/`);
+}
+
+function secureHost(id: HostId) {
+	return connectedHost(id)?.url.startsWith("https://");
+}
 
 export function StandaloneReviews() {
 	const { t } = useTranslation();
@@ -28,37 +40,83 @@ export function StandaloneReviews() {
 
 function ReviewQueue() {
 	const { t } = useTranslation();
+	const [host, setHost] = useState(LOCAL_HOST);
+	const hosts = useConnectedHosts().filter(secureHost);
+	const offline = host !== LOCAL_HOST && !hosts.includes(host);
+	return <>
+		{(hosts.length > 0 || offline) && <SettingsOptionMenu
+			aria-label={t("remote.host")}
+			value={host}
+			options={[
+				{ value: LOCAL_HOST, label: t("settings.harness.thisComputer") },
+				...hosts.map((id) => ({ value: id, label: labelForHost(id) ?? id })),
+				...(offline ? [{ value: host, label: t("remote.hostLabel", { hostId: host }) }] : []),
+			]}
+			onChange={setHost}
+			triggerClassName="mt-2 w-fit max-w-full"
+		/>}
+		{offline ? <p role="alert" className="text-error">{t("remote.hostOffline")}</p> : <HostQueue key={host} host={host} />}
+	</>;
+}
+
+function HostQueue({ host }: { host: HostId }) {
+	const { t } = useTranslation();
 	const client = useQueryClient();
 	const [url, setUrl] = useState("");
+	const queryKey = [path, host];
+	const api = () => {
+		if (host !== LOCAL_HOST && !secureHost(host)) throw new Error(t("remote.hostOffline"));
+		return clientForSessionHost(host);
+	};
+	const readQueue = async (target: ReturnType<typeof api>, signal?: AbortSignal) => {
+		const { data, error } = await target.GET(path, { signal, cache: "no-store", redirect: "error" });
+		if (error) throw error;
+		return data;
+	};
 	const jobs = useQuery({
-		queryKey: [path],
-		queryFn: async () => {
-			const { data, error } = await apiClient.GET(path);
-			if (error) throw error;
-			return data;
-		},
+		queryKey,
+		queryFn: ({ signal }) => readQueue(api(), signal),
 		refetchInterval: 5000,
+		gcTime: 0,
 	});
+	const ready = !jobs.error && jobs.data?.isolatedLaunchConfigured === true;
 	const submit = useMutation({
 		mutationFn: async ({ prUrl, botCommand }: { prUrl: string; botCommand?: BotCommand }) => {
-			const { error } = await apiClient.POST(path, { body: botCommand ? { prUrl, botCommand } : { prUrl } });
+			// A cached queue may predate a reconnect or a daemon downgrade.
+			const target = api();
+			const latest = await readQueue(target);
+			if (api() !== target) throw new Error(t("remote.hostOffline"));
+			if (latest?.isolatedLaunchConfigured !== true) {
+				throw new Error(t(latest?.isolatedLaunchConfigured === false ? "overview.reviewHostRequired" : "remote.hostIncompatible"));
+			}
+			// A reconnect must not turn a bot command into a regular comment
+			// or silently switch a local-only request to publication.
+			const current = latest.bot;
+			const changed = !current?.enabled || current.repository !== jobs.data?.bot?.repository ||
+				current.publish !== jobs.data?.bot?.publish;
+			if (matchesPilot(prUrl, current?.repository) !== !!botCommand || (botCommand && changed)) {
+				void client.invalidateQueries({ queryKey });
+				throw new Error(t("overview.botPolicyChanged"));
+			}
+			const body = botCommand ? { prUrl, botCommand } : { prUrl };
+			const { error } = await target.POST(path, { body, redirect: "error" });
 			if (error) throw error;
 		},
 		onSuccess: () => {
 			setUrl("");
-			void client.invalidateQueries({ queryKey: [path] });
+			void client.invalidateQueries({ queryKey });
 		},
 	});
 	const problem = submit.error ?? jobs.error;
 	const bot = jobs.data?.bot;
-	const isPilot = !!bot && url.trim().toLowerCase().startsWith(`https://github.com/${bot.repository}/pull/`);
+	const isPilot = matchesPilot(url, bot?.repository);
 	const action = (prUrl: string, botCommand: BotCommand, label: string) => (
 		<Button
 			key={botCommand}
 			size="sm"
 			type="button"
 			variant="outline"
-			disabled={submit.isPending}
+			disabled={!ready || submit.isPending}
 			onClick={() => submit.mutate({ prUrl, botCommand })}
 		>
 			{label}
@@ -91,7 +149,7 @@ function ReviewQueue() {
 				className="flex flex-wrap items-center gap-2"
 				onSubmit={(event) => {
 					event.preventDefault();
-					if (!submit.isPending && (!isPilot || bot?.enabled))
+					if (ready && url.trim() && !submit.isPending && (!isPilot || bot?.enabled))
 						submit.mutate({ prUrl: url.trim(), botCommand: isPilot ? "review" : undefined });
 				}}
 			>
@@ -106,12 +164,15 @@ function ReviewQueue() {
 				<Button
 					size="sm"
 					type="submit"
-					disabled={!url.trim() || submit.isPending || jobs.isPending || (isPilot && !bot?.enabled)}
+					disabled={!ready || !url.trim() || submit.isPending || (isPilot && !bot?.enabled)}
 				>
 					{isPilot ? commandLabel("review") : t("overview.requestReview")}
 				</Button>
 				{isPilot && bot?.enabled && commands.slice(1).map((cmd) => action(url.trim(), cmd, commandLabel(cmd)))}
 			</form>
+			{!problem && jobs.isSuccess && !ready && <p role="alert" className="text-error">
+				{t(jobs.data?.isolatedLaunchConfigured === false ? "overview.reviewHostRequired" : "remote.hostIncompatible")}
+			</p>}
 			{problem && (
 				<p role="alert" className="text-error">
 					{apiErrorMessage(problem)}

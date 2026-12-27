@@ -183,23 +183,18 @@ func TestStandaloneSandboxExplicitPermissionMode(t *testing.T) {
 	}
 	t.Setenv("PATH", dir)
 	inv := ports.ReviewInvocation{ReviewerID: "isolated", Standalone: true, WorkspacePath: dir}
-	for _, mode := range []string{"auto", "default"} {
-		if mode == "default" {
-			inv.Config.Env = map[string]string{"CLAUDE_CONFIG_DIR": filepath.Join(dir, "trust")}
-		}
-		spec, err := New().ReviewCommand(t.Context(), inv)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := flagValue(spec.Argv, "--permission-mode"); got != mode {
-			t.Errorf("permission mode = %q, want explicit %q", got, mode)
-		}
-		denied := strings.Split(flagValue(spec.Argv, "--disallowedTools"), ",")
-		if flagValue(spec.Argv, "--allowedTools") != "Read(./prompts/**)" ||
-			!contains(denied, "Bash(gh:*)") || !contains(denied, "Bash(git:*)") ||
-			(mode == "default" && strings.Contains(flagValue(spec.Argv, "--settings"), "auto")) {
-			t.Errorf("unexpected standalone tool or settings policy with %s", mode)
-		}
+	spec, err := New().ReviewCommand(t.Context(), inv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := flagValue(spec.Argv, "--permission-mode"); got != "default" {
+		t.Errorf("permission mode = %q, want explicit default", got)
+	}
+	denied := strings.Split(flagValue(spec.Argv, "--disallowedTools"), ",")
+	if flagValue(spec.Argv, "--allowedTools") != "Read(./prompts/**)" ||
+		!contains(denied, "Bash(gh:*)") || !contains(denied, "Bash(git:*)") ||
+		strings.Contains(flagValue(spec.Argv, "--settings"), "auto") {
+		t.Error("unexpected standalone tool or settings policy")
 	}
 }
 
@@ -210,8 +205,11 @@ func TestStandaloneSandboxPreLaunchUsesFreshTrust(t *testing.T) {
 		t.Fatal(err)
 	}
 	inv := ports.ReviewInvocation{ReviewerID: "isolated", Standalone: true, WorkspacePath: dir}
-	inv.Config.Env = map[string]string{"CLAUDE_CONFIG_DIR": filepath.Join(dir, "trust")}
 	r := New()
+	if err := r.PreLaunch(t.Context(), inv); err == nil {
+		t.Fatal("standalone prelaunch accepted the host profile")
+	}
+	inv.Config.Env = map[string]string{"CLAUDE_CONFIG_DIR": filepath.Join(dir, "trust")}
 	if err := r.PreLaunch(t.Context(), inv); err != nil {
 		t.Fatal(err)
 	}

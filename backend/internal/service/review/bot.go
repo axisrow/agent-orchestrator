@@ -4,10 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 
-	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
@@ -86,9 +84,6 @@ func (n nativeBotReviewer) Preflight(ctx context.Context) error {
 	if q == nil || q.runner == nil || n.service.engine == nil || q.ctx.Err() != nil {
 		return botservice.ErrRunner
 	}
-	if os.Getenv(agentlaunch.StandaloneSandboxEnv) != "bwrap" {
-		return botservice.ErrIsolation
-	}
 	return nativeBotError(q.runner.PreflightStandalone(ctx, q.dir))
 }
 
@@ -113,9 +108,6 @@ func (n nativeBotReviewer) Review(ctx context.Context, job *domain.StandaloneRev
 	}
 	if err := q.ctx.Err(); err != nil {
 		return err
-	}
-	if os.Getenv(agentlaunch.StandaloneSandboxEnv) != "bwrap" {
-		return botservice.ErrIsolation
 	}
 	q.mu.Lock()
 	if q.active[job.Run.ID] != nil {

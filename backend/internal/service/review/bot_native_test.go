@@ -45,7 +45,13 @@ func newMateFixture(t *testing.T) *mateFixture {
 
 func (f *mateFixture) boot(ctx context.Context, t *testing.T, synthetic bool) *botservice.Service {
 	t.Helper()
-	f.service = New(reviewcore.New(reviewcore.Deps{Launcher: f}), f.store, WithStandalone(ctx, f.store, nil, t.TempDir(), 1))
+	f.service = New(reviewcore.New(reviewcore.Deps{Launcher: f, CheckStandaloneSandbox: func(_ context.Context, mode string) error {
+		// Exercise the sign-in check independently of this host's namespace support.
+		if mode != "bwrap" {
+			return errors.New("sandbox unavailable")
+		}
+		return nil
+	}}), f.store, WithStandalone(ctx, f.store, nil, t.TempDir(), 1))
 	if synthetic {
 		f.service.standalone.runner = f
 	}

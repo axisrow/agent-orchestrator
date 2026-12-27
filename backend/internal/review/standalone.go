@@ -22,10 +22,9 @@ import (
 
 // StandaloneTarget carries the SCM comparison, never a worker checkout.
 type StandaloneTarget struct {
-	BaseSHA  string
-	Diff     string
-	Confined bool
-	Bot      bool
+	BaseSHA string
+	Diff    string
+	Bot     bool
 }
 
 func (spec LaunchSpec) handleID() string {
@@ -55,14 +54,17 @@ func (e *Engine) PreflightStandalone(ctx context.Context, dir string) error {
 		return err
 	}
 	defer release()
-	_, err = e.standalonePreflight(ctx, domain.ReviewerClaudeCode, filepath.Join(dir, "standalone-reviews"), os.Getenv(agentlaunch.StandaloneSandboxEnv))
+	_, err = e.standalonePreflight(ctx, domain.ReviewerClaudeCode, filepath.Join(dir, "standalone-reviews"))
 	return err
 }
 
-func (e *Engine) standalonePreflight(ctx context.Context, harness domain.ReviewerHarness, workspace, sandbox string) (domain.AgentConfig, error) {
+func (e *Engine) standalonePreflight(ctx context.Context, harness domain.ReviewerHarness, workspace string) (domain.AgentConfig, error) {
 	var config domain.AgentConfig
 	if e.launcher == nil {
 		return config, errors.New("reviewer launcher unavailable")
+	}
+	if err := e.checkStandaloneSandbox(ctx, os.Getenv(agentlaunch.StandaloneSandboxEnv)); err != nil {
+		return config, fmt.Errorf("%w: standalone review blocked: %w", ErrInvalid, err)
 	}
 	err := e.launcher.Preflight(ctx, harness, workspace, domain.ReviewerInterfaceTUI)
 	switch {
@@ -70,18 +72,11 @@ func (e *Engine) standalonePreflight(ctx context.Context, harness domain.Reviewe
 		return config, &ports.ReviewerAuthRequiredError{Guidance: "Please sign in to Claude Code in AO, then resubmit the PR URL."}
 	case errors.Is(err, exec.ErrNotFound):
 		return config, fmt.Errorf("%w: install Claude Code on the machine running AO, then resubmit the PR URL", ports.ErrAgentBinaryNotFound)
-	case err != nil && sandbox != "":
-		return config, errors.New("isolated reviewer preflight failed. Check Claude Code availability and sign-in in AO")
 	case err != nil:
-		return config, fmt.Errorf("reviewer preflight: %w", err)
+		return config, errors.New("isolated reviewer preflight failed. Check Claude Code availability and sign-in in AO")
 	}
 	config = e.reviewerProviderConfig(ctx, config, "", "")
-	if sandbox != "" {
-		if err := agentlaunch.CheckStandaloneSandbox(ctx, sandbox); err != nil {
-			return domain.AgentConfig{}, fmt.Errorf("%w: %w", ErrInvalid, err)
-		}
-		config.Env, err = confinedClaudeEnv(ctx, config.Env, workspace)
-	}
+	config.Env, err = confinedClaudeEnv(ctx, config.Env, workspace)
 	return config, err
 }
 
@@ -160,33 +155,26 @@ func (e *Engine) RunStandalone(ctx context.Context, dir string, job domain.Stand
 		return LaunchResult{}, err
 	}
 	mode := domain.ReviewerInterfaceTUI
-	sandbox := os.Getenv(agentlaunch.StandaloneSandboxEnv)
-	// Webhook jobs can only enter the confined native path, even if the
-	// operator changed the environment after admission.
-	if job.BotScope != "" && (sandbox != "bwrap" || run.Harness != domain.ReviewerClaudeCode || run.SessionID != "" || run.AutoInjectReview) {
-		return LaunchResult{}, fmt.Errorf("%w: AO Mate requires an independent sandboxed Claude Code reviewer", ErrInvalid)
+	if job.BotScope != "" && (run.Harness != domain.ReviewerClaudeCode || run.SessionID != "" || run.AutoInjectReview) {
+		return LaunchResult{}, fmt.Errorf("%w: AO Mate requires an independent Claude Code reviewer", ErrInvalid)
 	}
-	config, err := e.standalonePreflight(ctx, run.Harness, workspace, sandbox)
+	config, err := e.standalonePreflight(ctx, run.Harness, workspace)
 	if err != nil {
 		return LaunchResult{}, err
 	}
 	log := slog.With("run", run.ID)
-	log.InfoContext(ctx, "standalone reviewer spawning", "confined", sandbox != "", "effort_configured", config.Env["CLAUDE_CODE_EFFORT_LEVEL"] != "")
+	log.InfoContext(ctx, "standalone reviewer spawning", "effort_configured", config.Env["CLAUDE_CODE_EFFORT_LEVEL"] != "")
 	launch, err := e.launcher.Spawn(ctx, LaunchSpec{
 		RunID: run.ID, BatchID: run.ID, LaunchID: job.LaunchID, Harness: run.Harness,
 		WorkspacePath: workspace, InterfaceMode: mode, AgentConfig: config,
 		PRURL: run.PRURL, TargetSHA: run.TargetSHA,
-		Standalone: &StandaloneTarget{BaseSHA: job.BaseSHA, Diff: patch, Confined: sandbox != "", Bot: job.BotScope != ""},
+		Standalone: &StandaloneTarget{BaseSHA: job.BaseSHA, Diff: patch, Bot: job.BotScope != ""},
 	})
 	if err != nil {
-		if sandbox != "" {
-			// A short-lived child may exit before tmux returns a handle.
-			snapshot := sandboxProgress(workspace)
-			log.WarnContext(ctx, "standalone reviewer spawn failed", "progress", snapshot)
-			return launch, fmt.Errorf("could not start the isolated reviewer (%s). Check Claude Code and the terminal runtime on the AO host", snapshot)
-		}
-		log.WarnContext(ctx, "standalone reviewer spawn failed")
-		return launch, agentlaunch.RedactError(err, config.Env)
+		// A short-lived child may exit before tmux returns a handle.
+		snapshot := sandboxProgress(workspace)
+		log.WarnContext(ctx, "standalone reviewer spawn failed", "progress", snapshot)
+		return launch, fmt.Errorf("could not start the isolated reviewer (%s). Check Claude Code and the terminal runtime on the AO host", snapshot)
 	}
 	runtime := "tmux"
 	if strings.HasPrefix(launch.HandleID, runtimeHandlePrefix) {
@@ -198,12 +186,6 @@ func (e *Engine) RunStandalone(ctx context.Context, dir string, job domain.Stand
 		return launch, err
 	}
 	last := ""
-	progress := func() string {
-		if sandbox == "" {
-			return "sandbox=off"
-		}
-		return sandboxProgress(workspace)
-	}
 	// No worker lifecycle owns this pane. Hold the capacity slot until
 	// submit, confirmed process exit, timeout or daemon shutdown.
 	poll := time.NewTicker(2 * time.Second)
@@ -211,15 +193,15 @@ func (e *Engine) RunStandalone(ctx context.Context, dir string, job domain.Stand
 	for {
 		select {
 		case <-submitted:
-			log.InfoContext(ctx, "standalone reviewer submitted", "progress", progress())
+			log.InfoContext(ctx, "standalone reviewer submitted", "progress", sandboxProgress(workspace))
 			return launch, nil
 		case <-ctx.Done():
-			snapshot := progress()
+			snapshot := sandboxProgress(workspace)
 			log.WarnContext(ctx, "standalone reviewer stopped", "reason", ctx.Err(), "progress", snapshot)
 			return launch, fmt.Errorf("waiting for reviewer submit (runtime=%s %s): %w", runtime, snapshot, ctx.Err())
 		case <-poll.C:
 			alive, probeErr := e.launcher.Alive(ctx, launch.HandleID, job.LaunchID)
-			snapshot := progress()
+			snapshot := sandboxProgress(workspace)
 			// The private tmux server disappears with its only pane. Its
 			// confirmed absence is conclusive, unlike a transient probe error.
 			if !alive && (probeErr == nil || errors.Is(probeErr, ports.ErrRuntimeUnavailable)) {

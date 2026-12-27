@@ -6144,6 +6144,7 @@ export interface components {
             prNumber: number;
             prUrl: string;
             previousRun?: components["schemas"]["ReviewRun"];
+            stalled?: boolean;
             /** @enum {string} */
             status: "needs_review" | "running" | "up_to_date" | "changes_requested" | "ineligible";
             targetSha: string;
@@ -6619,6 +6620,8 @@ export interface components {
             publishState: string;
             reviewId: string;
             sessionId: string;
+            /** Format: date-time */
+            startedAt?: null | string;
             status: string;
             targetSha: string;
             /** @enum {string} */
@@ -7041,11 +7044,13 @@ export interface components {
             event?: string;
             /** @description AO process generation that produced the signal. */
             launchId?: string;
+            runId?: string;
             /**
              * @description Reviewer activity state reported by a hook. Used for reviewer-pane live status, not worker session state.
              * @enum {string}
              */
             state?: "active" | "idle" | "waiting_input" | "blocked" | "exited";
+            workerId?: string;
         };
         SetReviewActivityResponse: {
             ok: boolean;
@@ -7207,6 +7212,8 @@ export interface components {
         };
         StandaloneReviewsResponse: {
             bot?: components["schemas"]["ReviewBotStatus"];
+            /** @description Supported host and sandbox setting. The daemon verifies isolation before queuing and again at launch. */
+            isolatedLaunchConfigured: boolean;
             jobs: components["schemas"]["StandaloneReview"][];
         };
         StandaloneSubmitInput: {
@@ -7452,6 +7459,8 @@ export interface components {
              * @enum {string}
              */
             source?: "manual" | "agent";
+            /** @description For a confirmed manual rerun of one PR, require this stalled run to still be current. */
+            stalledRunId?: string;
         };
         TriggerReviewResponse: {
             /** @description True when this request turned the worker session's review auto-inject on. */

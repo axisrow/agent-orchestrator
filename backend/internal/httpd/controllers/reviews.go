@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apispec"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/envelope"
@@ -181,11 +182,12 @@ func (c *ReviewsController) activity(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	agentSessionID := capActivityMeta(domain.SanitizeControlChars(strings.TrimSpace(in.AgentSessionID)))
-	if state == "" && agentSessionID == "" {
+	if state == "" && agentSessionID == "" && in.RunID == "" {
 		envelope.WriteJSON(w, http.StatusOK, SetReviewActivityResponse{OK: true, ReviewSessionID: reviewSessionID})
 		return
 	}
 	if err := c.Svc.ApplyReviewActivitySignal(r.Context(), reviewSessionID, reviewsvc.ActivitySignal{
+		RunID: in.RunID, WorkerID: domain.SessionID(in.WorkerID),
 		Event:          capActivityMeta(domain.SanitizeControlChars(in.Event)),
 		State:          state,
 		AgentSessionID: agentSessionID,
@@ -240,6 +242,7 @@ func (c *ReviewsController) trigger(w http.ResponseWriter, r *http.Request) {
 		InterfaceMode:      in.InterfaceMode,
 		PRURL:              strings.TrimSpace(in.PRURL),
 		RejectReviewedHead: in.RejectReviewedHead,
+		StalledRunID:       in.StalledRunID,
 		Rerun:              in.Rerun,
 		EnableAutoInject:   in.EnableAutoInject,
 	})
@@ -496,6 +499,8 @@ func writeReviewError(w http.ResponseWriter, r *http.Request, err error) {
 		envelope.WriteAPIError(w, r, http.StatusNotFound, "not_found", "REVIEW_NOT_FOUND", err.Error(), nil)
 	case errors.Is(err, reviewsvc.ErrReviewAlreadyRunning):
 		envelope.WriteAPIError(w, r, http.StatusConflict, "conflict", "REVIEW_ALREADY_RUNNING", err.Error(), nil)
+	case errors.Is(err, reviewsvc.ErrStalledRunChanged):
+		envelope.WriteAPIError(w, r, http.StatusConflict, "conflict", "REVIEW_STALLED_RUN_CHANGED", err.Error(), nil)
 	case errors.Is(err, reviewsvc.ErrHeadAlreadyReviewed):
 		envelope.WriteAPIError(w, r, http.StatusConflict, "conflict", "REVIEW_HEAD_ALREADY_REVIEWED", err.Error(), nil)
 	case errors.Is(err, reviewsvc.ErrPROwnedElsewhere):
@@ -562,8 +567,9 @@ func (c *ReviewsController) submitStandalone(w http.ResponseWriter, r *http.Requ
 
 // StandaloneReviewsResponse contains the requested job or the saved queue.
 type StandaloneReviewsResponse struct {
-	Bot  *domain.ReviewBotStatus   `json:"bot,omitempty"`
-	Jobs []domain.StandaloneReview `json:"jobs"`
+	Bot                      *domain.ReviewBotStatus   `json:"bot,omitempty"`
+	Jobs                     []domain.StandaloneReview `json:"jobs"`
+	IsolatedLaunchConfigured bool                      `json:"isolatedLaunchConfigured" description:"Supported host and sandbox setting. The daemon verifies isolation before queuing and again at launch."`
 }
 
 func (c *ReviewsController) standalone(w http.ResponseWriter, r *http.Request) {
@@ -575,7 +581,7 @@ func (c *ReviewsController) standalone(w http.ResponseWriter, r *http.Request) {
 		apispec.NotImplemented(w, r, r.Method, "/api/v1/reviews/standalone")
 		return
 	}
-	var out StandaloneReviewsResponse
+	out := StandaloneReviewsResponse{IsolatedLaunchConfigured: agentlaunch.StandaloneSandboxConfigured()}
 	var err error
 	if r.Method == http.MethodPost {
 		var in StandaloneReviewInput

@@ -114,6 +114,8 @@ type usageHookMetadata struct {
 // Reviewer hooks only persist reviewer-owned restore metadata for now; they do
 // not feed worker lifecycle/tool-flight state.
 type setReviewActivityAPIRequest struct {
+	RunID          string `json:"runId,omitempty"`
+	WorkerID       string `json:"workerId,omitempty"`
 	State          string `json:"state,omitempty"`
 	Event          string `json:"event,omitempty"`
 	AgentSessionID string `json:"agentSessionId,omitempty"`
@@ -700,6 +702,8 @@ func (c *commandContext) emitArtifactNudge(agent, event, sessionID string, paylo
 // since #5701.
 const reviewerSubmitJSONLiteral = `'[^']*(?:'\\''[^']*)*'`
 
+var reviewerPickupCommandPattern = regexp.MustCompile(`^ao review submit --session ([A-Za-z0-9_-]+) --run [A-Za-z0-9_-]+ --started --review-session [A-Za-z0-9_-]+ --launch [A-Za-z0-9_-]+$`)
+
 var reviewerSubmitCommandPattern = regexp.MustCompile(`^printf '%s' ` + reviewerSubmitJSONLiteral + ` \| ao review submit --session (?P<session>[A-Za-z0-9_-]+) --run [A-Za-z0-9_-]+ --verdict (?:approved|changes_requested) --body -(?: --comment-path [A-Za-z0-9_./-]+ --comment-line [0-9]+ --comment-body ` + reviewerSubmitJSONLiteral + `)*$`)
 
 const reviewerPermissionDenyMessage = "AO headless reviewer: no human can answer permission prompts. " +
@@ -707,12 +711,16 @@ const reviewerPermissionDenyMessage = "AO headless reviewer: no human can answer
 	"and the exact single-line `printf '%s' '<review markdown>' | ao review submit ...` command from the review task. " +
 	"AO publishes the GitHub review; do not run gh api."
 
+// Preserve simple unquoted paths. All other paths must be one nonempty
+// single-quoted shell word. Only the literal apostrophe escape may break it.
+const standaloneCommentPath = `(?:[A-Za-z0-9_./-]+|'(?:[^'\x00\r\n]|'\\'')+')`
+
 // Independent reviewers cannot pick up a worker's task or name a session.
 // Require at least one inline finding for changes_requested and none for
 // approved, matching SubmitStandalone before admitting a shell invocation.
 var standaloneSubmitCommand = regexp.MustCompile(`^printf '%s' ` + reviewerSubmitJSONLiteral +
 	` \| ao review submit --run ([A-Za-z0-9_-]+) --verdict (?:approved --body -|changes_requested --body -` +
-	`(?: --comment-path [A-Za-z0-9_./-]+ --comment-line [1-9][0-9]* --comment-body ` + reviewerSubmitJSONLiteral + `)+)$`)
+	`(?: --comment-path ` + standaloneCommentPath + ` --comment-line [1-9][0-9]* --comment-body ` + reviewerSubmitJSONLiteral + `)+)$`)
 
 // reviewerPermissionDecision answers a Claude Code reviewer's PermissionRequest:
 // allow the exact submit shapes, deny everything else so the session degrades
@@ -749,6 +757,11 @@ func reviewerPermissionDecision(payload []byte, workerSessionID, standaloneRunID
 		return out
 	}
 	if p.ToolName != "Bash" {
+		return out
+	}
+	if pickup := reviewerPickupCommandPattern.FindStringSubmatch(strings.TrimSpace(p.ToolInput.Command)); len(pickup) == 2 && pickup[1] == workerSessionID {
+		out.HookSpecificOutput.Decision.Behavior = "allow"
+		out.HookSpecificOutput.Decision.Message = ""
 		return out
 	}
 	m := reviewerSubmitCommandPattern.FindStringSubmatch(strings.TrimSpace(p.ToolInput.Command))

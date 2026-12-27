@@ -20,6 +20,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/pkg/agentcreds"
@@ -34,6 +35,7 @@ var (
 	ErrConflict = errors.New("review: conflict")
 
 	ErrReviewAlreadyRunning = fmt.Errorf("%w: review already running", ErrConflict)
+	ErrStalledRunChanged    = fmt.Errorf("%w: stalled review changed; refresh before retrying", ErrConflict)
 	ErrHeadAlreadyReviewed  = fmt.Errorf("%w: head already reviewed", ErrConflict)
 	// ErrPROwnedElsewhere means a named PR belongs to another active session,
 	// which a review trigger never takes over.
@@ -77,6 +79,7 @@ type Store interface {
 	ListReviewsBySession(ctx stdctx.Context, id domain.SessionID) ([]domain.Review, error)
 	ClearReviewerHandleByHarness(ctx stdctx.Context, id domain.SessionID, harness domain.ReviewerHarness) error
 	InsertReviewRun(ctx stdctx.Context, r domain.ReviewRun) error
+	FailUnstartedReviewRun(ctx stdctx.Context, id, body string, waitSince time.Time) (bool, error)
 	UpdateReviewRunResult(ctx stdctx.Context, id string, status domain.ReviewRunStatus, verdict domain.ReviewVerdict, body, findingsJSON, githubReviewID string, autoInjectReview bool) (bool, error)
 	UpdateReviewAgentSessionID(ctx stdctx.Context, id, agentSessionID string) (bool, error)
 	SupersedeStaleRunningReviewRuns(ctx stdctx.Context, sessionID domain.SessionID, prURL, targetSHA, body string) (int64, error)
@@ -109,6 +112,7 @@ type Projects interface {
 
 // Deps wires the engine.
 type Deps struct {
+	Logger *slog.Logger
 	// HarnessUse, when set, is held across each reviewer launch.
 	HarnessUse HarnessUseGate
 	Store      Store
@@ -123,6 +127,10 @@ type Deps struct {
 	// pin resolves against. Nil means none are configured.
 	ProviderEntries func(ctx stdctx.Context) []agentcreds.GatewayEntry
 
+	// CheckStandaloneSandbox probes OS support. The supervisor always confines
+	// standalone launches, even when a test supplies a fake host probe.
+	CheckStandaloneSandbox func(stdctx.Context, string) error
+
 	// Clock and NewID are injectable for deterministic tests.
 	Clock func() time.Time
 	NewID func() string
@@ -130,6 +138,7 @@ type Deps struct {
 
 // Engine is the core code-review engine.
 type Engine struct {
+	logger     *slog.Logger
 	harnessUse HarnessUseGate
 	store      Store
 	sessions   Sessions
@@ -144,7 +153,8 @@ type Engine struct {
 	chatRecoveryDone <-chan struct{}
 
 	// providerEntries supplies the stored gateway entries (see Deps.ProviderEntries).
-	providerEntries func(ctx stdctx.Context) []agentcreds.GatewayEntry
+	providerEntries        func(ctx stdctx.Context) []agentcreds.GatewayEntry
+	checkStandaloneSandbox func(stdctx.Context, string) error
 
 	// triggerMu guards triggerLocks; triggerLocks holds one mutex per worker
 	// session so concurrent Trigger calls for the same worker serialise (see
@@ -163,6 +173,9 @@ const autoReviewFailedRetryLimit = 3
 
 // New wires an Engine from its dependencies, defaulting the clock and id source.
 func New(d Deps) *Engine {
+	if d.Logger == nil {
+		d.Logger = slog.Default()
+	}
 	clock := d.Clock
 	if clock == nil {
 		clock = func() time.Time { return time.Now().UTC() }
@@ -171,7 +184,11 @@ func New(d Deps) *Engine {
 	if newID == nil {
 		newID = uuid.NewString
 	}
+	if d.CheckStandaloneSandbox == nil {
+		d.CheckStandaloneSandbox = agentlaunch.CheckStandaloneSandbox
+	}
 	return &Engine{
+		logger:       d.Logger,
 		store:        d.Store,
 		harnessUse:   d.HarnessUse,
 		sessions:     d.Sessions,
@@ -184,7 +201,8 @@ func New(d Deps) *Engine {
 
 		chatRecoveryDone: d.ChatRecoveryDone,
 
-		providerEntries: d.ProviderEntries,
+		providerEntries:        d.ProviderEntries,
+		checkStandaloneSandbox: d.CheckStandaloneSandbox,
 	}
 }
 
@@ -308,6 +326,8 @@ type TriggerOptions struct {
 	// a silent reuse: ErrReviewAlreadyRunning when a pass is already running on
 	// a PR head, ErrHeadAlreadyReviewed when every head already has a review.
 	RejectReviewedHead bool
+	// StalledRunID pins a confirmed, targeted rerun to the failure the user saw.
+	StalledRunID string
 	// Rerun reviews every open PR head again even when it already has a review,
 	// and lets a different reviewer run alongside one that is still running.
 	// The same reviewer is never started twice on one head at the same time:
@@ -431,6 +451,18 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	runs, err := e.store.ListReviewRunsBySession(ctx, workerID)
 	if err != nil {
 		return TriggerResult{}, err
+	}
+
+	if opts.StalledRunID != "" {
+		if source != domain.ReviewTriggerManual || !opts.Rerun || opts.RejectReviewedHead || strings.TrimSpace(opts.PRURL) == "" {
+			return TriggerResult{}, fmt.Errorf("%w: stalled retry requires a manual rerun of one PR", ErrInvalid)
+		}
+		// Under the worker trigger lock, check all harnesses before any reviewer
+		// changes. A new head, active pass or later verdict invalidates consent.
+		current := Plan(prs, runs)
+		if len(current) != 1 || !current[0].Stalled || current[0].LatestRun.ID != opts.StalledRunID {
+			return TriggerResult{}, ErrStalledRunChanged
+		}
 	}
 
 	if err := overrideConfig.Validate(); err != nil {
@@ -858,6 +890,10 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	}
 	for i := range created {
 		created[i].ReviewID = reviewRow.ID
+	}
+	// A successful handoff covers the queue. There is no per-head pickup acknowledgement.
+	for _, run := range queueRuns {
+		e.logger.InfoContext(ctx, "review queue dispatched", "run_id", run.ID, "session", workerID, "batch", run.BatchID)
 	}
 	triggerRuns := append([]domain.ReviewRun{}, created...)
 	triggerRuns = append(triggerRuns, runs...)
@@ -1811,6 +1847,7 @@ func replaceReviewLatestRun(reviews []PRReviewState, prURL, targetSHA string, ru
 	for i := range reviews {
 		if reviews[i].PRURL == prURL && reviews[i].TargetSHA == targetSHA {
 			reviews[i].LatestRun = &run
+			reviews[i].Stalled = false
 			if run.Status == domain.ReviewRunRunning {
 				reviews[i].Status = ReviewStateRunning
 			}
@@ -2060,11 +2097,9 @@ const (
 	// reviewerBlockedTurnStalled is the failed-run reason when the reviewer
 	// stayed reported blocked without submitting (#501).
 	reviewerBlockedTurnStalled = "reviewer turn stalled on a blocked reviewer without submitting a result"
-	// reviewerRunExpired is the failed-run reason when a pass outlived the run
-	// time budget while nothing verified its turn — a never-picked-up pass on
-	// a hookless, stale-active pane (#502), not a pass a working reviewer
-	// still serves.
-	reviewerRunExpired = "review pass did not submit a result within an hour"
+	reviewerPickupExpired      = "reviewer did not acknowledge pickup within five minutes"
+	reviewPickupGrace          = 5 * time.Minute
+	reviewerRunExpired         = "review pass did not submit a result within an hour"
 )
 
 const (
@@ -2105,6 +2140,15 @@ func (e *Engine) reconcileStalledReviewerTurn(ctx stdctx.Context, review domain.
 			stalledBody = reviewerBlockedTurnStalled
 		}
 	}
+	// A confirmed task occupies this reviewer even when a later trigger
+	// adds a separate batch. A pane heartbeat alone is not pickup.
+	busy := false
+	for _, run := range runs {
+		if run.ReviewID == review.ID && run.Status == domain.ReviewRunRunning && run.StartedAt != nil {
+			busy = true
+			break
+		}
+	}
 	changed := false
 	var errs []error
 	for _, run := range runs {
@@ -2112,17 +2156,33 @@ func (e *Engine) reconcileStalledReviewerTurn(ctx stdctx.Context, review domain.
 			continue
 		}
 		body := stalledBody
-		if body == "" && stale && !run.CreatedAt.IsZero() && now.Sub(run.CreatedAt) >= reviewRunMaxDuration {
-			body = reviewerRunExpired
+		if body == "" {
+			switch {
+			case run.StartedAt == nil && !busy && !run.PickupWaitSince.IsZero() && now.Sub(run.PickupWaitSince) >= reviewPickupGrace:
+				body = reviewerPickupExpired
+			case stale && run.StartedAt != nil && now.Sub(*run.StartedAt) >= reviewRunMaxDuration:
+				body = reviewerRunExpired
+			case stale && run.StartedAt == nil && run.PickupWaitSince.IsZero() && !run.CreatedAt.IsZero() && now.Sub(run.CreatedAt) >= reviewRunMaxDuration:
+				// Legacy reviewers were never asked for an acknowledgement.
+				body = reviewerRunExpired
+			}
 		}
 		if body == "" {
 			continue
 		}
-		if _, err := e.store.UpdateReviewRunResult(ctx, run.ID, domain.ReviewRunFailed, domain.VerdictNone, body, "", "", run.AutoInjectReview); err != nil {
+		var updated bool
+		var err error
+		if run.StartedAt == nil {
+			// A pickup may have committed since the sweep took its snapshot.
+			updated, err = e.store.FailUnstartedReviewRun(ctx, run.ID, body, run.PickupWaitSince)
+		} else {
+			updated, err = e.store.UpdateReviewRunResult(ctx, run.ID, domain.ReviewRunFailed, domain.VerdictNone, body, "", "", run.AutoInjectReview)
+		}
+		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
-		changed = true
+		changed = changed || updated
 	}
 	return changed, errors.Join(errs...)
 }

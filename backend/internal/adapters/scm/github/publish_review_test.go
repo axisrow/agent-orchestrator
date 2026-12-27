@@ -15,20 +15,64 @@ func TestStandaloneCommentLookupRequiresPublisherAndExactBody(t *testing.T) {
 	f := newFakeGH(t)
 	const marker = "<!-- ao-review-run:run-9 -->"
 	const body = "APPROVED\n\n" + marker
-	f.on(http.MethodGet, "/user", func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprint(w, `{"login":"publisher","type":"User"}`)
+	f.on(http.MethodPost, "/graphql", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"data":{"viewer":{"login":"publisher","databaseId":123}}}`)
 	})
 	f.on(http.MethodGet, "/repos/octo/hello/issues/42/comments", func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprintf(w, `[{"id":1,"body":%[1]q,"user":{"login":"other"}},
-			{"id":2,"body":%[2]q,"user":{"login":"publisher"}},
+		fmt.Fprintf(w, `[{"id":1,"body":%[1]q,"user":{"login":"other","id":456}},
+			{"id":2,"body":%[2]q,"user":{"login":"publisher","id":123}},
 			{"id":3,"body":%[1]q},
-			{"id":4,"body":%[3]q,"user":{"login":"publisher"}}]`, body, marker, "quoted "+body)
+			{"id":4,"body":%[3]q,"user":{"login":"publisher","id":123}},
+			{"id":5,"body":%[4]q,"user":{"login":"publisher","id":123}}]`, body, marker, "quoted "+body, " "+body)
 	})
 	p := newProviderForTest(t, f)
 	ref := ports.SCMPRRef{Number: 42, Repo: ports.SCMRepo{Owner: "octo", Name: "hello"}}
 	lookup := ports.SCMReviewPublicationLookup{BodyMarker: marker, Body: body, OwnCommentOnly: true}
 	if match, found, err := p.FindPublishedReview(t.Context(), ref, lookup); err != nil || found {
 		t.Fatalf("mismatched author or body: %+v, %v", match, err)
+	}
+}
+
+func TestStandaloneCommentLookupInstallationToken(t *testing.T) {
+	f := newFakeGH(t)
+	const marker = "<!-- ao-review-run:run-9 -->"
+	const body = "CHANGES_REQUESTED\n\n" + marker
+	f.on(http.MethodGet, "/user", func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "Resource not accessible by integration", http.StatusForbidden)
+	})
+	f.on(http.MethodPost, "/graphql", func(w http.ResponseWriter, r *http.Request) {
+		var q struct{ Query string }
+		if json.NewDecoder(r.Body).Decode(&q) != nil || !strings.Contains(q.Query, "viewer") || !strings.Contains(q.Query, "databaseId") {
+			t.Error("missing authenticated viewer lookup")
+		}
+		fmt.Fprint(w, `{"data":{"viewer":{"login":"fixture[bot]","databaseId":123}}}`)
+	})
+	f.on(http.MethodGet, "/repos/octo/hello/issues/42/comments", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintf(w, `[{"id":1,"body":%[1]q,"user":{"login":"github-actions[bot]","id":456}},
+			{"id":2,"body":%[1]q,"user":{"login":"fixture[bot]","id":456}},
+			{"id":3,"body":%[1]q,"user":{"login":"other","id":123}},
+			{"id":4,"body":%[2]q,"user":{"login":"fixture[bot]","id":123}},
+			{"id":5,"body":%[1]q,"user":{"login":"fixture[bot]","id":123}}]`, body, marker)
+	})
+	p := newProviderForTest(t, f)
+	ref := ports.SCMPRRef{Number: 42, Repo: ports.SCMRepo{Owner: "octo", Name: "hello"}}
+	lookup := ports.SCMReviewPublicationLookup{BodyMarker: marker, Body: body, OwnCommentOnly: true}
+	if match, found, err := p.FindPublishedReview(t.Context(), ref, lookup); err != nil || !found || !match.Comment || match.ReviewID != "5" {
+		t.Fatalf("could not recover the installation's own comment: %+v, %v", match, err)
+	}
+	if f.callsTo(http.MethodGet, "/user") != 0 {
+		t.Fatal("installation recovery must not depend on GET /user")
+	}
+	for _, response := range []string{
+		`{"data":{"viewer":{"login":"fixture[bot]"}}}`,
+		`{"data":{"viewer":{"databaseId":123}}}`,
+		`{"data":{"viewer":{"login":"fixture[bot]","databaseId":123.4}}}`,
+		`{"data":{"viewer":{"login":"fixture[bot]","databaseId":123}},"errors":[{"message":"sensitive-fixture"}]}`,
+	} {
+		f.on(http.MethodPost, "/graphql", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, response) })
+		if _, found, err := p.FindPublishedReview(t.Context(), ref, lookup); found || !errors.Is(err, ports.ErrSCMPublishOutcomeUnknown) || strings.Contains(err.Error(), "sensitive-fixture") {
+			t.Fatalf("unverified publisher accepted or unsafe error: %v", err)
+		}
 	}
 }
 

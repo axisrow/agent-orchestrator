@@ -184,14 +184,22 @@ func (p *Provider) listPullRequestReviews(ctx context.Context, ref ports.SCMPRRe
 func (p *Provider) findPublicationComment(ctx context.Context, ref ports.SCMPRRef, lookup ports.SCMReviewPublicationLookup) (ports.SCMReviewPublicationMatch, bool, error) {
 	savedBody := strings.TrimSpace(lookup.Body)
 	var author string
+	var authorID int64
 	if lookup.OwnCommentOnly {
-		identity, err := p.AuthenticatedIdentity(ctx)
-		if err != nil {
+		// GET /user is not an installation-token endpoint. Resolve the
+		// current token's viewer on each reconciliation, including Actions
+		// bots. Never infer the publisher from a runner variable or a login
+		// copied into the comment.
+		data, err := p.client.doGraphQL(ctx, `query { viewer { login databaseId } }`, nil)
+		if errors.Is(err, ErrAuthFailed) {
 			return ports.SCMReviewPublicationMatch{}, false, standaloneAccessError(0, err)
 		}
-		author = identity.Login
-		if author == "" || !strings.Contains(savedBody, lookup.BodyMarker) {
-			return ports.SCMReviewPublicationMatch{}, false, fmt.Errorf("github scm: cannot verify comment author or run marker")
+		viewer, _ := data["viewer"].(map[string]any)
+		author = strings.TrimSpace(str(viewer["login"]))
+		id := num(viewer["databaseId"])
+		authorID = int64(id)
+		if err != nil || author == "" || authorID <= 0 || float64(authorID) != id || !strings.Contains(savedBody, lookup.BodyMarker) {
+			return ports.SCMReviewPublicationMatch{}, false, fmt.Errorf("%w: cannot verify GitHub comment author or run marker. Check access and resubmit the PR URL to check again without reposting", ports.ErrSCMPublishOutcomeUnknown)
 		}
 	}
 	for page := 1; ; page++ {
@@ -213,6 +221,7 @@ func (p *Provider) findPublicationComment(ctx context.Context, ref ports.SCMPRRe
 			HTMLURL string `json:"html_url"`
 			Body    string `json:"body"`
 			User    struct {
+				ID    int64  `json:"id"`
 				Login string `json:"login"`
 			} `json:"user"`
 		}
@@ -222,7 +231,7 @@ func (p *Provider) findPublicationComment(ctx context.Context, ref ports.SCMPRRe
 		for _, comment := range comments {
 			// For automatic publication the manual-paste heuristic below is
 			// insufficient. Never infer a verdict from third-party text.
-			if lookup.OwnCommentOnly && (comment.ID <= 0 || !strings.EqualFold(comment.User.Login, author) || strings.TrimSpace(comment.Body) != savedBody) {
+			if lookup.OwnCommentOnly && (comment.ID <= 0 || comment.User.ID != authorID || !strings.EqualFold(comment.User.Login, author) || comment.Body != lookup.Body) {
 				continue
 			}
 			if strings.Contains(comment.Body, lookup.BodyMarker) || (savedBody != "" && strings.Contains(comment.Body, savedBody)) {
