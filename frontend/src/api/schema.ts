@@ -5641,10 +5641,19 @@ export interface components {
             code?: number;
             providerCode?: number;
             reason?: string;
+            reconcile?: components["schemas"]["DomainTurnReconcile"];
             /** Format: date-time */
             resetAt?: null | string;
             source: string;
             status: string;
+        };
+        DomainTurnReconcile: {
+            /** Format: date-time */
+            at: string;
+            mergeCommitSHA?: string;
+            outcome: string;
+            prURL?: string;
+            reason?: string;
         };
         EndpointsResponse: {
             endpoints: components["schemas"]["MobileEndpoint"][];
