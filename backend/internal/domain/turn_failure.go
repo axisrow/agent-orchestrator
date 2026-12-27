@@ -99,10 +99,21 @@ type TurnReconcile struct {
 	// TurnReconcilePRClosedUnmerged, or TurnReconcileBlocked.
 	Outcome string `json:"outcome"`
 	Reason  string `json:"reason,omitempty"`
-	// PRURL and MergeCommitSHA identify the merge an external-merge outcome
-	// was read from.
+	// PRURL, HeadSHA and MergeCommitSHA identify the pull request an
+	// external-merge receipt was read at, and the exact head that merged.
 	PRURL          string `json:"prURL,omitempty"`
+	HeadSHA        string `json:"headSHA,omitempty"`
 	MergeCommitSHA string `json:"mergeCommitSHA,omitempty"`
+	// ReviewRetiredAt is when the worker's pending review of that merged PR
+	// was retired. Nil while it still is not.
+	ReviewRetiredAt *time.Time `json:"reviewRetiredAt,omitempty"`
+	// DeliveryID names the one resume message. AcceptedAt is when its session
+	// accepted it; nil means decided but not accepted. Attempts counts
+	// deliveries of it, so a crash between the record and the send is
+	// recovered a bounded number of times and never replayed blind.
+	DeliveryID string     `json:"deliveryID,omitempty"`
+	AcceptedAt *time.Time `json:"acceptedAt,omitempty"`
+	Attempts   int        `json:"attempts,omitempty"`
 }
 
 // TurnRefusal is the structured cause of a refused turn: the provider's own

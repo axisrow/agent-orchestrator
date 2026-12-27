@@ -316,7 +316,16 @@ type Manager struct {
 	// quota proves a provider's quota is back before an interrupted turn is
 	// resumed (fork issue #678). Nil keeps every such turn unresumed; the
 	// outcomes SCM facts decide still are.
-	quota       ports.QuotaVerifier
+	quota ports.QuotaVerifier
+	// quotaHead, quotaResumer and staleReviewRetirer carry the same reconcile:
+	// the session's exact workspace head, the delivery a session must accept,
+	// and the end of a review its merged PR made obsolete.
+	quotaHead          QuotaHeadSource
+	quotaResumer       ports.SemanticMessenger
+	staleReviewRetirer func(context.Context, domain.SessionID) error
+	// quotaTried holds the sessions this manager already sent a resume to. A
+	// delivery it cannot see the end of is left to a later manager.
+	quotaTried  map[domain.SessionID]bool
 	promptTrace func(prompttrace.Event)
 
 	mu        sync.Mutex

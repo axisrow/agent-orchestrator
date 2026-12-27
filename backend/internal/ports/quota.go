@@ -27,3 +27,12 @@ const (
 type QuotaVerifier interface {
 	VerifyQuota(ctx context.Context, rec domain.SessionRecord) QuotaState
 }
+
+// SemanticMessenger delivers an internal message and returns only after the
+// target session's agent accepted that exact message. A repeat with the same
+// clientMessageID is a no-op once accepted, and a surface that would queue the
+// text is refused instead of written (ErrPromptHeldQueued), so a caller
+// recovering a delivery it cannot see the end of never appends a second copy.
+type SemanticMessenger interface {
+	SendSemantic(ctx context.Context, id domain.SessionID, message, clientMessageID string) error
+}
