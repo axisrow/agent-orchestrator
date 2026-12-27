@@ -11,8 +11,10 @@ import (
 	"time"
 )
 
+// PilotRepository is the only repository eligible for the pilot.
 const PilotRepository = "axisrow/agent-orchestrator"
 const (
+	// Mention is the sole accepted prefix for PR comment commands.
 	Mention = "@aomate"
 	Review  = "review"
 	Full    = "full review"
@@ -21,6 +23,7 @@ const (
 )
 
 var (
+	// ErrDenied reports an operation outside the trusted scope or policy.
 	ErrDenied      = errors.New("review bot: access denied")
 	ErrStale       = errors.New("review bot: revision or policy changed")
 	ErrIncomplete  = errors.New("review bot: incomplete diff or required context")
@@ -31,6 +34,7 @@ var (
 	sha            = regexp.MustCompile("^[0-9a-f]{40}$")
 )
 
+// Command accepts one complete supported command and ignores other comments.
 func Command(body string) string {
 	s := strings.TrimSpace(body)
 	if len(s) > 2 && strings.HasPrefix(s, "`") && strings.HasSuffix(s, "`") {
@@ -49,6 +53,7 @@ func Command(body string) string {
 	return ""
 }
 
+// Scope binds the app and its actor to one installation and repository.
 type Scope struct {
 	Login          string
 	AppID          int64
@@ -58,18 +63,22 @@ type Scope struct {
 	Repository     string
 }
 
+// Valid checks the pilot allowlist and all required identity fields.
 func (s Scope) Valid() bool {
 	return actor.MatchString(s.Login) && s.AppID > 0 && s.InstallationID > 0 && s.RepositoryID > 0 && s.ActorID > 0 && s.Repository == PilotRepository
 }
 
+// Key partitions durable state by numeric provider identities.
 func (s Scope) Key() string {
 	return fmt.Sprintf("%d:%d:%d:%d", s.AppID, s.InstallationID, s.RepositoryID, s.ActorID)
 }
 
+// URL builds the canonical GitHub pull request URL.
 func (s Scope) URL(number int) string {
 	return fmt.Sprintf("https://github.com/%s/pull/%d", s.Repository, number)
 }
 
+// Event carries the routing facts of a signed webhook delivery.
 type Event struct {
 	Delivery, Digest, Action, Command string
 	Number                            int
@@ -77,6 +86,7 @@ type Event struct {
 	Created                           time.Time
 }
 
+// Target describes the current PR identity, revision and policy inputs.
 type Target struct {
 	Number                                      int
 	RepoID, HeadRepoID                          int64
@@ -85,14 +95,17 @@ type Target struct {
 	Labels                                      []string
 }
 
+// Valid checks repository identity and the shape of both commit IDs.
 func (t Target) Valid(s Scope) bool {
 	return s.Valid() && t.Number > 0 && t.RepoID == s.RepositoryID && t.HeadRepoID > 0 && sha.MatchString(t.Head) && sha.MatchString(t.Base) && t.HeadRef != "" && t.BaseRef != "" && t.DefaultBranch != ""
 }
 
+// Same compares both repositories, branches and commits for one pull request.
 func (t Target) Same(u Target) bool {
 	return t.Number == u.Number && t.RepoID == u.RepoID && t.HeadRepoID == u.HeadRepoID && t.Head == u.Head && t.Base == u.Base && t.BaseRef == u.BaseRef && t.HeadRef == u.HeadRef
 }
 
+// Eligible checks the open state, draft flag, base branch and opt-out label.
 func (t Target) Eligible() bool {
 	if !t.Open || t.Draft || t.BaseRef != t.DefaultBranch {
 		return false
@@ -105,6 +118,7 @@ func (t Target) Eligible() bool {
 	return true
 }
 
+// File records a provider patch and its expected count of changed lines.
 type File struct {
 	Filename string
 	Previous string `json:"previous_filename"`
@@ -112,6 +126,7 @@ type File struct {
 	Changes  int
 }
 
+// Snapshot contains the comparison and untrusted context supplied to a reviewer.
 type Snapshot struct {
 	MergeBase                 string
 	Files                     []File
@@ -123,6 +138,7 @@ type Snapshot struct {
 	Changed   []string
 }
 
+// Finding ties a required correction to literal evidence on an added line.
 type Finding struct {
 	Path     string `json:"path"`
 	Line     int    `json:"line"`
@@ -131,6 +147,7 @@ type Finding struct {
 	Severity string `json:"severity"`
 }
 
+// Result carries a proposed verdict and its supporting findings.
 type Result struct {
 	Verdict  string    `json:"verdict"`
 	Body     string    `json:"body"`
@@ -138,23 +155,28 @@ type Result struct {
 	Findings []Finding `json:"findings"`
 }
 
+// Publication describes a single review submission for a saved run.
 type Publication struct {
 	RunID, Body, Event string
 	Findings           []Finding
 }
 
+// Marker correlates a remote review with the original run during reconciliation.
 func (p Publication) Marker() string { return "<!-- ao-review-run:" + p.RunID + " -->" }
 
+// Proof records the provider identity and outcome of a review.
 type Proof struct {
 	ID, NodeID, State, Commit, URL string
 	ActorID                        int64
 	Manual                         bool
 }
 
+// Verified requires the configured actor, exact head and a submitted review state.
 func (p Proof) Verified(s Scope, t Target) bool {
 	return s.Valid() && t.Valid(s) && !p.Manual && p.ID != "" && p.ActorID == s.ActorID && p.Commit == t.Head && (p.State == "APPROVED" || p.State == "CHANGES_REQUESTED" || p.State == "COMMENTED")
 }
 
+// Request selects a gateway operation within the configured scope.
 type Request struct {
 	Scope       Scope
 	Op          string
@@ -164,6 +186,7 @@ type Request struct {
 	Publication Publication
 }
 
+// Response carries the typed result of a gateway operation.
 type Response struct {
 	Event    *Event
 	Target   Target
@@ -173,6 +196,7 @@ type Response struct {
 	Error    string
 }
 
+// Broker provides the restricted transport between daemon and gateway.
 type Broker interface {
 	Call(context.Context, Request) (Response, error)
 }

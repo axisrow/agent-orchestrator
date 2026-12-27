@@ -16,16 +16,19 @@ type Origin struct {
 	Conversation, Generation string
 }
 
+// Ownership reads the session and PR facts required to validate an origin receipt.
 type Ownership interface {
 	PROwner(context.Context, string) (domain.SessionID, bool, error)
 	GetSession(context.Context, domain.SessionID) (domain.SessionRecord, bool, error)
 	ListPRsBySession(context.Context, domain.SessionID) ([]domain.PullRequest, error)
 }
 
+// Messenger sends a correlated message to an existing session.
 type Messenger interface {
 	SendSemantic(context.Context, domain.SessionID, string, string) error
 }
 
+// LocalExecutor checks local ownership against an operator-supplied receipt.
 type LocalExecutor struct {
 	Scope   bot.Scope
 	Origins []Origin
@@ -33,6 +36,7 @@ type LocalExecutor struct {
 	Sender  Messenger
 }
 
+// Resolve requires one matching original worker, launch, conversation and revision.
 func (x LocalExecutor) Resolve(ctx context.Context, t bot.Target) (string, error) {
 	if !t.Valid(x.Scope) || !t.Eligible() || t.HeadRepoID != t.RepoID || x.Store == nil || x.Sender == nil {
 		return "", ErrOwner
@@ -79,6 +83,7 @@ func (x LocalExecutor) Resolve(ctx context.Context, t bot.Target) (string, error
 	return "", ErrOwner
 }
 
+// Deliver revalidates the recipient immediately before sending the findings.
 func (x LocalExecutor) Deliver(ctx context.Context, t bot.Target, id, key, body string) error {
 	current, err := x.Resolve(ctx, t)
 	if err != nil || current != id || key == "" || body == "" {

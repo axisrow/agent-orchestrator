@@ -35,7 +35,7 @@ func readBotSettings(path string) (botSettings, error) {
 		return c, svc.ErrDisabled
 	}
 	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 || info.Size() > 256<<10 {
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o022 != 0 || info.Size() > 256<<10 {
 		return c, svc.ErrDisabled
 	}
 	raw, err := os.ReadFile(path)

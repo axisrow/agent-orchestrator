@@ -128,12 +128,6 @@ type Deps struct {
 	NewID func() string
 }
 
-// SetIndependentAutomaticRepository is called during daemon composition,
-// before auto-review starts. Manual session triggers remain available.
-func (e *Engine) SetIndependentAutomaticRepository(repo string) {
-	e.independentPrefix = "https://github.com/" + strings.ToLower(repo) + "/pull/"
-}
-
 // Engine is the core code-review engine.
 type Engine struct {
 	harnessUse HarnessUseGate
@@ -157,6 +151,12 @@ type Engine struct {
 	// lockWorker). Distinct workers never contend.
 	triggerMu    sync.Mutex
 	triggerLocks map[domain.SessionID]*sync.Mutex
+}
+
+// SetIndependentAutomaticRepository is called during daemon composition,
+// before auto-review starts. Manual session triggers remain available.
+func (e *Engine) SetIndependentAutomaticRepository(repo string) {
+	e.independentPrefix = "https://github.com/" + strings.ToLower(repo) + "/pull/"
 }
 
 const autoReviewFailedRetryLimit = 3

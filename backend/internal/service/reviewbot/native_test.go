@@ -2,6 +2,7 @@ package reviewbot
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -47,7 +48,7 @@ func TestNativeSubscriptionPreflight(t *testing.T) {
 		n.Profiles = append(n.Profiles, Profile{AccountID: id, Harness: domain.ReviewerClaudeCode, Model: "review-1"})
 	}
 	j := domain.StandaloneReview{Run: domain.ReviewRun{PRURL: scope.URL(12), TargetSHA: target(12).Head}, BaseSHA: target(12).Base}
-	if _, _, _, err := n.Review(t.Context(), j, snapshot(), nil); err != ErrQuota || r.prompt != "" {
+	if _, _, _, err := n.Review(t.Context(), j, snapshot(), nil); !errors.Is(err, ErrQuota) || r.prompt != "" {
 		t.Fatal(err)
 	}
 	n.Profiles = append(n.Profiles, Profile{AccountID: "authorized", Harness: domain.ReviewerClaudeCode, Model: "review-1"})
@@ -56,7 +57,7 @@ func TestNativeSubscriptionPreflight(t *testing.T) {
 		t.Fatal(err, r.prompt)
 	}
 	j.Run.SessionID = "worker"
-	if _, _, _, err := n.Review(t.Context(), j, snapshot(), nil); err != ErrRunner {
+	if _, _, _, err := n.Review(t.Context(), j, snapshot(), nil); !errors.Is(err, ErrRunner) {
 		t.Fatal("worker attached")
 	}
 }
@@ -89,7 +90,7 @@ func TestOriginReceiptRequiresUnchangedWorkerConversation(t *testing.T) {
 	rev := target(12)
 	s := &originStore{owner: "owner", rec: domain.SessionRecord{ID: "owner", Kind: domain.KindWorker, AutoInjectReview: true, Activity: domain.Activity{State: domain.ActivityIdle}, Metadata: domain.SessionMetadata{Branch: rev.HeadRef, AgentSessionID: "original", AgentSessionIDLaunchID: "gen", RuntimeLaunchID: "gen"}}, pr: domain.PullRequest{URL: scope.URL(12), Number: 12, HeadSHA: rev.Head, BaseSHA: rev.Base, SourceBranch: rev.HeadRef, SessionID: "owner"}}
 	x := LocalExecutor{Scope: scope, Store: s, Sender: s}
-	if _, err := x.Resolve(t.Context(), rev); err != ErrOwner {
+	if _, err := x.Resolve(t.Context(), rev); !errors.Is(err, ErrOwner) {
 		t.Fatal("guessed owner")
 	}
 	receipt := Origin{Number: 12, Head: rev.Head, Base: rev.Base, SessionID: "owner", Branch: rev.HeadRef, Generation: "gen", Conversation: "original"}
@@ -100,16 +101,16 @@ func TestOriginReceiptRequiresUnchangedWorkerConversation(t *testing.T) {
 	for _, change := range []func(*originStore){
 		func(s *originStore) { s.owner = "other" }, func(s *originStore) { s.rec.Metadata.RuntimeLaunchID = "restart" }, func(s *originStore) { s.rec.Metadata.AgentSessionID = "forked" }, func(s *originStore) { s.rec.AutoInjectReview = false }, func(s *originStore) { s.rec.ReviewOnly = true }, func(s *originStore) { s.pr.HeadSHA = "stale" }, func(s *originStore) { s.rec.IsTerminated = true },
 	} {
-		copy := *s
-		change(&copy)
-		x.Store = &copy
-		if err := x.Deliver(t.Context(), rev, "owner", "corr", "evidence"); err != ErrOwner {
+		candidate := *s
+		change(&candidate)
+		x.Store = &candidate
+		if err := x.Deliver(t.Context(), rev, "owner", "corr", "evidence"); !errors.Is(err, ErrOwner) {
 			t.Error("wrong recipient")
 		}
 	}
 	x.Store = s
 	x.Origins = append(x.Origins, receipt)
-	if _, err := x.Resolve(t.Context(), rev); err != ErrOwner || s.sent != 1 {
+	if _, err := x.Resolve(t.Context(), rev); !errors.Is(err, ErrOwner) || s.sent != 1 {
 		t.Fatal("ambiguous receipt")
 	}
 	if !rev.Valid(scope) || scope.Repository != bot.PilotRepository {

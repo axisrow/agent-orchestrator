@@ -14,9 +14,10 @@ import (
 )
 
 var (
-	hunk        = regexp.MustCompile("^@@ -([0-9]+)(?:,([0-9]+))? [+]([0-9]+)(?:,([0-9]+))? @@")
-	sensitive   = regexp.MustCompile("(?i)(gh[pousr]_[a-z0-9]{12,}|github_pat_|sk-[a-zA-Z0-9_-]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY|authorization: *bearer [a-z0-9._-]{8,}|xox[baprs]-[a-z0-9]{8,})")
-	secret      = regexp.MustCompile("(?i)(gh[pousr]_[a-z0-9]{12,}|github_pat_|sk-[a-zA-Z0-9_-]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY|authorization: *bearer |xox[baprs]-|<!--|<img|!\\[)")
+	hunk      = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? [+](\d+)(?:,(\d+))? @@`)
+	sensitive = regexp.MustCompile("(?i)(gh[pousr]_[a-z0-9]{12,}|github_pat_|sk-[a-zA-Z0-9_-]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY|authorization: *bearer [a-z0-9._-]{8,}|xox[baprs]-[a-z0-9]{8,})")
+	secret    = regexp.MustCompile(`(?i)(gh[pousr]_[a-z0-9]{12,}|github_pat_|sk-[a-zA-Z0-9_-]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY|authorization: *bearer |xox[baprs]-|<!--|<img|!\[)`)
+	// ErrEvidence indicates that a result cannot be supported by the exact diff.
 	ErrEvidence = errors.New("review bot: invalid result or unsupported evidence")
 )
 
@@ -96,6 +97,7 @@ func AddedLines(f File) (map[int]string, error) {
 	return out, nil
 }
 
+// Index verifies completeness and maps each changed path to its added lines.
 func (s Snapshot) Index() (map[string]map[int]string, error) {
 	if !sha.MatchString(s.MergeBase) || len(s.Files) == 0 || len(s.Files) >= 300 {
 		return nil, ErrIncomplete
@@ -124,10 +126,12 @@ func clean(s string) bool {
 	return strings.TrimSpace(s) != "" && !secret.MatchString(s) && strings.IndexFunc(s, func(r rune) bool { return unicode.IsControl(r) && r != '\n' && r != '\t' || unicode.Is(unicode.Cf, r) }) < 0
 }
 
+// Fingerprint identifies a repeated finding even when its line number shifts.
 func (f Finding) Fingerprint() string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(f.Path+"\x00"+strings.TrimSpace(f.Evidence)+"\x00"+strings.Join(strings.Fields(strings.ToLower(f.Body)), " "))))
 }
 
+// Validate checks the verdict, coverage and line evidence before publication.
 func Validate(raw []byte, snap Snapshot) (Result, error) {
 	var r Result
 	if len(raw) > 64<<10 {

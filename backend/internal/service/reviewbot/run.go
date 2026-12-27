@@ -135,7 +135,7 @@ func (s *Service) analyze(ctx context.Context, j *domain.StandaloneReview, m *me
 	if err != nil {
 		return err
 	}
-	if err = s.check(ctx, m.Target); err != nil {
+	if err := s.check(ctx, m.Target); err != nil {
 		return err
 	}
 	// Full rechecks of an already posted delta can never silently replace the
@@ -235,7 +235,7 @@ func (s *Service) publish(ctx context.Context, j *domain.StandaloneReview, m *me
 			return bot.ErrUnavailable
 		}
 	}
-	if err = s.check(ctx, m.Target); err != nil {
+	if err := s.check(ctx, m.Target); err != nil {
 		return err
 	}
 	q.Op = "publish"
@@ -247,7 +247,7 @@ func (s *Service) publish(ctx context.Context, j *domain.StandaloneReview, m *me
 	m.Lookups = 0
 	j.Phase = "publishing"
 	m.Due = s.now().Add(30 * time.Second)
-	if err = s.saveAttempt(ctx, *j, *m); err != nil {
+	if err := s.saveAttempt(ctx, *j, *m); err != nil {
 		return err
 	}
 	response, err := s.call(ctx, q)
@@ -341,10 +341,10 @@ func (s *Service) execute(ctx context.Context, j *domain.StandaloneReview, m *me
 	}
 	m.DeliveryID = fmt.Sprintf("ao-review-%x", sha256.Sum256([]byte(r.ID+"\x00"+id+"\x00"+message.String())))
 	j.Routing = "dispatching"
-	if err = s.saveAttempt(ctx, *j, *m); err != nil {
+	if err := s.saveAttempt(ctx, *j, *m); err != nil {
 		return err
 	}
-	if err = s.check(ctx, m.Target); err != nil {
+	if err := s.check(ctx, m.Target); err != nil {
 		return err
 	}
 	if err = s.executor.Deliver(ctx, m.Target, id, m.DeliveryID, message.String()); err != nil {

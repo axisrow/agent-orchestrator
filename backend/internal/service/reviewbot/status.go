@@ -16,6 +16,7 @@ func sanitizedError(err error) error {
 	return errors.New(reason(err))
 }
 
+// Status reports active policy and paused pull requests for the local UI.
 func (s *Service) Status(ctx context.Context) (*domain.ReviewBotStatus, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -33,6 +34,7 @@ func (s *Service) Status(ctx context.Context) (*domain.ReviewBotStatus, error) {
 	return out, nil
 }
 
+// Request checks the current target before applying a local queue command.
 func (s *Service) Request(ctx context.Context, n int, cmd string) (domain.StandaloneReview, error) {
 	var empty domain.StandaloneReview
 	if n < 1 || cmd == "" {

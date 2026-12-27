@@ -31,6 +31,7 @@ func (s *Service) AttachBot(cfg botservice.Config, store botservice.Store, broke
 	return b, nil
 }
 
+// BotStatus reports the opt-in state without exposing connection settings.
 func (s *Service) BotStatus(ctx context.Context) (*domain.ReviewBotStatus, error) {
 	if s.independent == nil {
 		return nil, nil
@@ -41,6 +42,7 @@ func (s *Service) BotStatus(ctx context.Context) (*domain.ReviewBotStatus, error
 	return s.independent.bot.Status(ctx)
 }
 
+// BotCommand submits an allowed local command for the configured pilot repository.
 func (s *Service) BotCommand(ctx context.Context, raw, cmd string) (domain.StandaloneReview, error) {
 	var empty domain.StandaloneReview
 	ref, err := standaloneRef(raw)
@@ -50,7 +52,7 @@ func (s *Service) BotCommand(ctx context.Context, raw, cmd string) (domain.Stand
 	b := s.independent.bot
 	job, err := b.Request(ctx, ref.Number, cmd)
 	if err != nil {
-		return empty, fmt.Errorf("%w: %s", ErrInvalid, err)
+		return empty, fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
 	return job, nil
 }

@@ -12,6 +12,7 @@ import (
 	bot "github.com/aoagents/agent-orchestrator/backend/pkg/reviewbot"
 )
 
+// Profile binds a harness and model to one configured AO account.
 type Profile struct {
 	Harness          domain.ReviewerHarness
 	Model, AccountID string
@@ -19,14 +20,17 @@ type Profile struct {
 
 var modelName = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 
+// Valid checks the harness, model identifier and explicit account selection.
 func (p Profile) Valid() bool {
 	return (p.Harness == domain.ReviewerCodex || p.Harness == domain.ReviewerClaudeCode) && modelName.MatchString(p.Model) && p.AccountID != ""
 }
 
+// Subscriptions provides account homes and current quota for subscription logins.
 type Subscriptions interface {
 	ReviewSubscription(context.Context, string, domain.AgentAccountProvider, string) (string, domain.AgentAccountLimits, error)
 }
 
+// Native adapts the shared AO review engine to the bot evidence contract.
 type Native struct {
 	Engine      *reviewcore.Engine
 	Dir         string
@@ -49,6 +53,7 @@ func usable(l domain.AgentAccountLimits) bool {
 	return true
 }
 
+// Review selects an eligible subscription and validates its result against the supplied snapshot.
 func (n Native) Review(ctx context.Context, j domain.StandaloneReview, snap bot.Snapshot, old []domain.ReviewFinding) (bot.Result, domain.ReviewerHarness, string, error) {
 	var empty bot.Result
 	if n.Engine == nil || n.Accounts == nil || n.Runner == nil || j.Run.SessionID != "" || j.Run.AutoInjectReview {

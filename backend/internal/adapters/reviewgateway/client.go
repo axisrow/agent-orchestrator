@@ -16,12 +16,16 @@ import (
 	bot "github.com/aoagents/agent-orchestrator/backend/pkg/reviewbot"
 )
 
+// Config identifies the gateway endpoint, trust root and daemon client certificate.
 type Config struct{ Endpoint, ServerCA, ClientCert, ClientKey string }
+
+// Client sends typed review operations to a single gateway.
 type Client struct {
 	endpoint string
 	client   *http.Client
 }
 
+// New validates the HTTPS endpoint and constructs an mTLS client that refuses redirects.
 func New(c Config) (*Client, error) {
 	u, err := url.Parse(c.Endpoint)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Path != "/review/v1" || u.RawQuery != "" || u.Fragment != "" {
@@ -43,13 +47,14 @@ func New(c Config) (*Client, error) {
 	return &Client{c.Endpoint, &http.Client{Transport: tr, Timeout: 50 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
 
+// Call bounds both payloads and exposes only known gateway errors.
 func (c *Client) Call(ctx context.Context, q bot.Request) (bot.Response, error) {
 	var empty bot.Response
 	raw, err := json.Marshal(q)
 	if err != nil || len(raw) > 128<<10 {
 		return empty, bot.ErrDenied
 	}
-	req, err := http.NewRequestWithContext(ctx, "POST", c.endpoint, bytes.NewReader(raw))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(raw))
 	if err != nil {
 		return empty, bot.ErrDenied
 	}
@@ -58,11 +63,11 @@ func (c *Client) Call(ctx context.Context, q bot.Request) (bot.Response, error) 
 	if err != nil {
 		return empty, bot.ErrUnavailable
 	}
-	defer r.Body.Close()
-	if r.StatusCode == 403 || r.StatusCode == 400 {
+	defer func() { _ = r.Body.Close() }()
+	if r.StatusCode == http.StatusForbidden || r.StatusCode == http.StatusBadRequest {
 		return empty, bot.ErrDenied
 	}
-	if r.StatusCode != 200 {
+	if r.StatusCode != http.StatusOK {
 		return empty, bot.ErrUnavailable
 	}
 	b, err := io.ReadAll(io.LimitReader(r.Body, (2<<20)+1))

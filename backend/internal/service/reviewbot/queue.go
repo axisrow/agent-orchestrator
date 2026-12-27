@@ -18,22 +18,26 @@ import (
 	bot "github.com/aoagents/agent-orchestrator/backend/pkg/reviewbot"
 )
 
+// Store checkpoints scheduling state together with the corresponding standalone runs.
 type Store interface {
 	LoadReviewBot(context.Context, string) ([]byte, error)
 	SaveReviewBot(context.Context, string, []byte, []domain.StandaloneReview) error
 	ListStandaloneReviews(context.Context) ([]domain.StandaloneReview, error)
 }
 
+// Reviewer evaluates an immutable comparison and previous findings without a worker.
 type Reviewer interface {
 	Review(context.Context, domain.StandaloneReview, bot.Snapshot, []domain.ReviewFinding) (bot.Result, domain.ReviewerHarness, string, error)
 }
 
+// Executor verifies and contacts the original implementation session.
 type Executor interface {
 	// Resolve must require an original, revision-bound implementation receipt.
 	Resolve(context.Context, bot.Target) (string, error)
 	Deliver(context.Context, bot.Target, string, string, string) error
 }
 
+// Config contains the opt-in policy for one installation and repository.
 type Config struct {
 	Scope            bot.Scope
 	Automatic        bool
@@ -42,6 +46,7 @@ type Config struct {
 	DisabledCommands []string
 }
 
+// Service owns admission, scheduling and recovery for one configured scope.
 type Service struct {
 	cfg      Config
 	store    Store
@@ -83,6 +88,7 @@ type state struct {
 }
 
 var (
+	// ErrFull indicates that admission must wait for queue capacity.
 	ErrFull     = errors.New("review bot: waiting for queue capacity")
 	ErrDisabled = errors.New("review bot: repository disabled")
 	ErrConflict = errors.New("review bot: revision belongs to an existing independent review")
@@ -91,6 +97,7 @@ var (
 	ErrRunner   = errors.New("review bot: native reviewer unavailable")
 )
 
+// New validates the policy and binds the scheduler to its storage and gateway.
 func New(c Config, s Store, b bot.Broker, e Reviewer, x Executor) (*Service, error) {
 	if !c.Scope.Valid() || s == nil || b == nil || e == nil {
 		return nil, ErrDisabled
@@ -105,7 +112,7 @@ func (s *Service) load(ctx context.Context) (state, error) {
 		return st, err
 	}
 	if len(raw) > 0 {
-		if err = json.Unmarshal(raw, &st); err != nil {
+		if err := json.Unmarshal(raw, &st); err != nil {
 			return st, err
 		}
 	}
@@ -391,13 +398,14 @@ func (s *Service) scan(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if err = s.accept(ctx, bot.Event{Action: "scan", Number: n}, t); err != nil {
+		if err := s.accept(ctx, bot.Event{Action: "scan", Number: n}, t); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// Run polls the gateway and processes eligible jobs until the daemon stops.
 func (s *Service) Run(ctx context.Context) {
 	go func() {
 		nextScan := s.now().Add(10 * time.Minute)
@@ -501,7 +509,7 @@ func (s *Service) claim(ctx context.Context) (domain.StandaloneReview, metadata,
 	if j.Run.Verdict == domain.VerdictNone {
 		j.Run.Status = domain.ReviewRunRunning
 	}
-	if err = s.save(ctx, st, j); err != nil {
+	if err := s.save(ctx, st, j); err != nil {
 		return empty, m, ctx, err
 	}
 	s.active = j.Run.ID

@@ -10,6 +10,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/gen"
 )
 
+// LoadReviewBot returns saved scheduler state for the requested installation scope.
 func (s *Store) LoadReviewBot(ctx context.Context, key string) ([]byte, error) {
 	raw, err := s.qr.LoadReviewBotState(ctx, key)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -35,7 +36,7 @@ func (s *Store) SaveReviewBot(ctx context.Context, key string, raw []byte, jobs 
 			if err != nil {
 				return err
 			}
-			if err = q.SaveStandaloneReview(ctx, gen.SaveStandaloneReviewParams{ID: j.Run.ID, PRURL: j.Run.PRURL, HeadSha: j.Run.TargetSHA, BaseSha: j.BaseSHA, Payload: string(data)}); err != nil {
+			if err := q.SaveStandaloneReview(ctx, gen.SaveStandaloneReviewParams{ID: j.Run.ID, PRURL: j.Run.PRURL, HeadSha: j.Run.TargetSHA, BaseSha: j.BaseSHA, Payload: string(data)}); err != nil {
 				return err
 			}
 		}

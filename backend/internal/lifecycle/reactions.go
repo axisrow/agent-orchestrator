@@ -1293,6 +1293,7 @@ func reactionKeyTargetsPR(key, prURL string) bool {
 
 type reviewBotActor struct{ prefix, login string }
 
+// SetIndependentReviewBot reserves the named bot feedback for verified executor delivery.
 func (m *Manager) SetIndependentReviewBot(repo, login string) {
 	m.independentBot.Store(&reviewBotActor{"https://github.com/" + strings.ToLower(repo) + "/pull/", strings.TrimSuffix(normalizeCommentAuthor(login), "[bot]")})
 }
