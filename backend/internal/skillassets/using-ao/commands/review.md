@@ -44,9 +44,10 @@ ao review standalone --json
 With a full GitHub URL, this requests one independent review and GitHub
 publication. The equivalent command is `ao review pr <url> --mode standalone`.
 Omit the URL to see saved jobs, or expand **Standalone PR reviews** in Overview.
-The daemon sends the exact base-to-head diff to Claude Code using its
-`ANTHROPIC_API_KEY`. Use only for repositories authorized for this provider.
-The reviewer runs without tools in an empty temporary directory. Missing
+AO launches its regular read-only Claude Code reviewer with the existing
+sign-in or app-wide gateway settings. No project, worker, or additional key
+is required. Only request reviews for repositories authorized for this provider.
+The reviewer gets the exact base-to-head diff in a private directory. Missing
 patches, comparisons with 300 or more files, and diffs exceeding 256 KiB
 block review. Set `AO_STANDALONE_REVIEW_CAPACITY` on the daemon to limit
 concurrent jobs (default 2, maximum 32).

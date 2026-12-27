@@ -69,6 +69,8 @@ type Launcher interface {
 
 // LaunchSpec is the engine's request to (re)launch a reviewer for one pass.
 type LaunchSpec struct {
+	// Standalone is set only for an independent review of an immutable diff.
+	Standalone      *StandaloneTarget
 	RunID           string
 	BatchID         string
 	ReviewSessionID string
@@ -355,7 +357,7 @@ func normalizeStoredReviewerHandle(handleID string) string {
 func (l *agentLauncher) invocation(spec LaunchSpec) ports.ReviewInvocation {
 	prompt, systemPrompt := reviewTexts(spec)
 	return ports.ReviewInvocation{
-		ReviewerID:      reviewerHandleID(spec.WorkerID),
+		ReviewerID:      spec.handleID(),
 		RunID:           spec.RunID,
 		WorkerSessionID: spec.WorkerID,
 		AgentSessionID:  spec.AgentSessionID,
@@ -391,6 +393,9 @@ func (l *agentLauncher) prepareInvocation(ctx context.Context, spec LaunchSpec) 
 		return ports.ReviewInvocation{}, fmt.Errorf("reviewer prompt batch and run ids are required")
 	}
 	promptRoot := filepath.Join(l.dataDir, "prompts", string(spec.WorkerID), "reviewer")
+	if spec.Standalone != nil {
+		promptRoot = filepath.Join(spec.WorkspacePath, "prompts")
+	}
 	requestDir := filepath.Join(promptRoot, "requests", spec.BatchID, spec.RunID)
 	if err := os.MkdirAll(requestDir, 0o700); err != nil {
 		return ports.ReviewInvocation{}, fmt.Errorf("create reviewer prompt directory: %w", err)
@@ -585,19 +590,21 @@ func (l *agentLauncher) launchReviewerTerminalWithMode(ctx context.Context, spec
 			return LaunchResult{}, fmt.Errorf("reviewer command: %w", err)
 		}
 	}
-	handleID := reviewerHandleID(spec.WorkerID)
-	// The reviewer handle is stable per worker, so a still-live pane from a
-	// previous pass would otherwise block `tmux new-session` (duplicate name) or,
-	// worse, keep serving under its old harness. Destroy any stale pane on this
-	// handle first so the reviewer always (re)launches under spec.Harness's
-	// sandbox/permissions/env — which are applied only here at Create, never by
-	// Notify. Destroy is idempotent when no pane exists (first spawn / dead pane).
-	// A pane on the native PTY host is reachable only through its prefixed
-	// handle: left behind, it collides with the create below, which then
-	// reports it and falls back to tmux.
-	_ = l.runtime.Destroy(ctx, ports.RuntimeHandle{ID: runtimeHandlePrefix + handleID})
-	if err := l.runtime.Destroy(ctx, ports.RuntimeHandle{ID: handleID}); err != nil {
-		return LaunchResult{}, fmt.Errorf("reviewer replace stale pane: %w", err)
+	handleID := inv.ReviewerID
+	if spec.Standalone == nil {
+		// The reviewer handle is stable per worker, so a still-live pane from a
+		// previous pass would otherwise block `tmux new-session` (duplicate name) or,
+		// worse, keep serving under its old harness. Destroy any stale pane on this
+		// handle first so the reviewer always (re)launches under spec.Harness's
+		// sandbox/permissions/env — which are applied only here at Create, never by
+		// Notify. Destroy is idempotent when no pane exists (first spawn / dead pane).
+		// A pane on the native PTY host is reachable only through its prefixed
+		// handle: left behind, it collides with the create below, which then
+		// reports it and falls back to tmux.
+		_ = l.runtime.Destroy(ctx, ports.RuntimeHandle{ID: runtimeHandlePrefix + handleID})
+		if err := l.runtime.Destroy(ctx, ports.RuntimeHandle{ID: handleID}); err != nil {
+			return LaunchResult{}, fmt.Errorf("reviewer replace stale pane: %w", err)
+		}
 	}
 	workingDirectory := cmd.WorkingDirectory
 	if workingDirectory == "" {
@@ -726,6 +733,14 @@ func (l *agentLauncher) runtimeEnv(ctx context.Context, spec LaunchSpec, argv []
 		env[sessionmanager.EnvRuntimeLaunchID] = spec.LaunchID
 	}
 	env[sessionmanager.EnvProjectID] = string(spec.ProjectID)
+	if spec.Standalone != nil {
+		// Explicit empty values mask any ambient daemon identity inherited
+		// by a PTY. Never point standalone hooks at an unrelated worker.
+		env[sessionmanager.EnvSessionID] = ""
+		env["AO_REVIEW_STANDALONE_RUN_ID"] = spec.RunID
+	} else {
+		delete(env, "AO_REVIEW_STANDALONE_RUN_ID")
+	}
 	env[sessionmanager.EnvDataDir] = l.dataDir
 	if strings.TrimSpace(l.runFile) != "" {
 		env[EnvRunFile] = l.runFile

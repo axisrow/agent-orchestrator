@@ -117,6 +117,7 @@ func (c *ReviewsController) Register(r chi.Router) {
 	r.Post("/reviews/{reviewSessionID}/activity", c.activity)
 	r.Get("/reviews/standalone", c.standalone)
 	r.Post("/reviews/standalone", c.standalone)
+	r.Post("/reviews/standalone/submit", c.submitStandalone)
 	r.Get("/sessions/{sessionId}/reviews", c.list)
 	r.Post("/sessions/{sessionId}/reviews/trigger", c.trigger)
 	r.Post("/sessions/{sessionId}/reviews/rerequest", c.rerequest)
@@ -520,6 +521,38 @@ func writeReviewError(w http.ResponseWriter, r *http.Request, err error) {
 // StandaloneReviewInput accepts a PR URL, never a worker or claimed identity.
 type StandaloneReviewInput struct {
 	PRURL string `json:"prUrl"`
+}
+
+// StandaloneSubmitInput binds a single result to an active reviewer launch.
+type StandaloneSubmitInput struct {
+	RunID    string                `json:"runId"`
+	LaunchID string                `json:"launchId"`
+	Verdict  string                `json:"verdict"`
+	Body     string                `json:"body"`
+	Comments []SubmitReviewComment `json:"comments,omitempty"`
+}
+
+func (c *ReviewsController) submitStandalone(w http.ResponseWriter, r *http.Request) {
+	svc, ok := c.Svc.(interface {
+		SubmitStandalone(context.Context, string, reviewsvc.SubmittedReview) (domain.ReviewRun, error)
+	})
+	if !ok {
+		apispec.NotImplemented(w, r, r.Method, "/api/v1/reviews/standalone/submit")
+		return
+	}
+	var in StandaloneSubmitInput
+	if decodeJSONStrict(r, &in) != nil {
+		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_BODY", "Invalid request body", nil)
+		return
+	}
+	run, err := svc.SubmitStandalone(r.Context(), in.LaunchID, reviewsvc.SubmittedReview{
+		RunID: in.RunID, Verdict: domain.ReviewVerdict(in.Verdict), Body: in.Body, Findings: findingsFromInput(in.Comments),
+	})
+	if err != nil {
+		writeReviewError(w, r, err)
+		return
+	}
+	envelope.WriteJSON(w, http.StatusOK, ReviewRunResponse{Review: run})
 }
 
 // StandaloneReviewsResponse contains the requested job or the saved queue.

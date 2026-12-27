@@ -467,14 +467,12 @@ func startSession(ctx context.Context, cfg config.Config, runtime runtimeselect.
 		reviewsvc.WithCodexAccountOperationGate(codexOperationGate),
 	}
 	if scmProvider != nil {
-		adapter, _ := reviewers.Reviewer(domain.ReviewerClaudeCode)
-		snapshot, _ := adapter.(ports.SnapshotReviewer)
 		capacity, err := strconv.Atoi(os.Getenv("AO_STANDALONE_REVIEW_CAPACITY"))
 		if err != nil || capacity < 1 {
 			capacity = 2
 		}
 		reviewOpts = append(reviewOpts,
-			reviewsvc.WithStandalone(ctx, store, scmProvider, snapshot, cfg.DataDir, min(capacity, 32)),
+			reviewsvc.WithStandalone(ctx, store, scmProvider, cfg.DataDir, min(capacity, 32)),
 			reviewsvc.WithReviewRequester(scmProvider),
 			reviewsvc.WithReviewResolver(scmProvider),
 			reviewsvc.WithReviewPublisher(scmProvider),

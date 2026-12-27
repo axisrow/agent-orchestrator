@@ -7,37 +7,81 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/reviewer"
+	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/runtime/runtimeselect"
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/scm/github"
+	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/config"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
 	reviewsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/review"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
+	"github.com/aoagents/agent-orchestrator/backend/pkg/agentcreds"
 )
 
-type syntheticReviewer struct{ calls atomic.Int32 }
-
-func (r *syntheticReviewer) ReviewSnapshot(_ context.Context, _, prompt string) ([]byte, error) {
-	r.calls.Add(1)
-	if !strings.Contains(prompt, "+fixed") || !strings.Contains(prompt, strings.Repeat("b", 40)) {
-		return nil, fmt.Errorf("missing exact diff")
-	}
-	if strings.Contains(prompt, strings.Repeat("c", 40)) {
-		return []byte(`{"verdict":"changes_requested","body":"Please fix","findings":[{"path":"file.go","line":1,"body":"handle error"}]}`), nil
-	}
-	return []byte(`{"verdict":"approved","body":"Looks good"}`), nil
+// Intercept only the terminal boundary. The registry, provider selection,
+// Claude Code adapter, pre-launch hooks and command are the production ones.
+type standaloneTerminal struct {
+	runtimeselect.Runtime
+	launched   chan ports.RuntimeConfig
+	destroyed  chan string
+	authChecks atomic.Int32
 }
 
-// Exercise Cobra, the real daemon router, SQLite, the engine and GitHub REST
-// adapter together. No session manager, runtime, workplace or real token.
+func (r *standaloneTerminal) AuthStatus(_ context.Context, h domain.ReviewerHarness) (ports.AgentAuthStatus, bool, error) {
+	if h != domain.ReviewerClaudeCode {
+		return ports.AgentAuthStatusUnauthorized, true, nil
+	}
+	r.authChecks.Add(1)
+	return ports.AgentAuthStatusAuthorized, true, nil
+}
+func (r *standaloneTerminal) Create(_ context.Context, cfg ports.RuntimeConfig) (ports.RuntimeHandle, error) {
+	r.launched <- cfg
+	return ports.RuntimeHandle{ID: "ptyhost-v1:" + string(cfg.SessionID)}, nil
+}
+func (r *standaloneTerminal) Destroy(_ context.Context, h ports.RuntimeHandle) error {
+	r.destroyed <- h.ID
+	return nil
+}
+func (*standaloneTerminal) IsChildAlive(context.Context, ports.RuntimeHandle) (bool, error) {
+	return true, nil
+}
+func (*standaloneTerminal) IsExactSupervisedProcessAlive(context.Context, ports.RuntimeHandle, ports.SupervisedProcessRef) (bool, error) {
+	return true, nil
+}
+func (*standaloneTerminal) HasSupervisedProcessRecord(context.Context, ports.RuntimeHandle) (bool, error) {
+	return true, nil
+}
+
+// Exercise Cobra, the daemon router, SQLite, the native launcher, reviewer
+// submit and the GitHub REST adapter without a session manager or live token.
 func TestStandaloneReviewCLI(t *testing.T) {
 	cfg := setReviewEnv(t)
+	home, dir := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("AO_REVIEW_WORKER_SESSION_ID", "")
+	t.Setenv(envStandaloneReviewRunID, "")
+	binary := "claude"
+	if runtime.GOOS == "windows" {
+		binary += ".exe"
+	}
+	if err := os.WriteFile(filepath.Join(home, binary), []byte("synthetic"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", home)
 	const url = "https://github.com/o/r/pull/42"
 	var head atomic.Value
 	head.Store(strings.Repeat("a", 40))
@@ -90,8 +134,21 @@ func TestStandaloneReviewCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	reviewer := &syntheticReviewer{}
-	svc := reviewsvc.New(reviewcore.New(reviewcore.Deps{}), store, reviewsvc.WithReviewPublisher(provider), reviewsvc.WithStandalone(t.Context(), store, provider, reviewer, t.TempDir(), 1))
+	registry, err := reviewer.NewResolver()
+	if err != nil {
+		t.Fatal(err)
+	}
+	terminal := &standaloneTerminal{launched: make(chan ports.RuntimeConfig, 4), destroyed: make(chan string, 8)}
+	engine := reviewcore.New(reviewcore.Deps{
+		Launcher: reviewcore.NewLauncher(registry, terminal, dir, reviewcore.WithAgentAuth(terminal), reviewcore.WithRunFilePath(cfg.runFile)),
+		ProviderEntries: func(context.Context) []agentcreds.GatewayEntry {
+			return []agentcreds.GatewayEntry{
+				{Scope: agentcreds.GatewayScopeProject, ProjectID: "other", BaseURL: "https://other.invalid"},
+				{Scope: agentcreds.GatewayScopeApp, BaseURL: "https://app.invalid"},
+			}
+		},
+	})
+	svc := reviewsvc.New(engine, store, reviewsvc.WithReviewPublisher(provider), reviewsvc.WithStandalone(t.Context(), store, provider, dir, 1))
 	srv := httptest.NewServer(httpd.NewRouterWithControl(config.Config{}, slog.Default(), nil, httpd.APIDeps{Reviews: svc}, httpd.ControlDeps{}))
 	defer srv.Close()
 	writeRunFileFor(t, cfg, srv)
@@ -100,6 +157,9 @@ func TestStandaloneReviewCLI(t *testing.T) {
 		stdout, stderr, err := executeCLI(t, aliveDeps(), append([]string{"review", "standalone", "--json"}, args...)...)
 		if err != nil {
 			t.Fatalf("%v %s", err, stderr)
+		}
+		if strings.Contains(stdout, "launchId") || strings.Contains(stdout, "\"attempt\"") {
+			t.Fatal("private launch leaked")
 		}
 		var res struct{ Jobs []domain.StandaloneReview }
 		if err := json.Unmarshal([]byte(stdout), &res); err != nil || len(res.Jobs) == 0 {
@@ -122,17 +182,80 @@ func TestStandaloneReviewCLI(t *testing.T) {
 		t.Fatal("job timed out")
 		return nil
 	}
-	id := call(url)[0].Run.ID
+	submit := func(id, verdict string, comments ...string) ports.RuntimeConfig {
+		t.Helper()
+		var pane ports.RuntimeConfig
+		select {
+		case pane = <-terminal.launched:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no native launch: %+v", call())
+		}
+		env := pane.Env
+		if env[envStandaloneReviewRunID] != id || env["AO_REVIEW_WORKER_SESSION_ID"] != "" || env["AO_PROJECT_ID"] != "" || env["AO_SESSION_ID"] != "" || env["AO_RUNTIME_LAUNCH_ID"] == "" || env["AO_RUN_FILE"] != cfg.runFile || env["ANTHROPIC_API_KEY"] != "" || env["ANTHROPIC_BASE_URL"] != "https://app.invalid" || env["HOME"] != agentlaunch.RealUserHome() {
+			t.Fatal("wrong standalone auth or launch context")
+		}
+		argv := strings.Join(pane.Argv, " ")
+		for _, want := range []string{"agent-process supervise", "--session-id", "Bash(git push:*)", "Bash(gh pr merge:*)", "Edit", "Write", "Bash(ao review submit:*)", "task.md"} {
+			if !strings.Contains(argv, want) {
+				t.Fatalf("missing %s in %q", want, argv)
+			}
+		}
+		if strings.Contains(argv, "--bare") || strings.Contains(argv, "bypassPermissions") || strings.Contains(argv, "+fixed") {
+			t.Fatal("unsafe reviewer launch")
+		}
+		task, err := os.ReadFile(filepath.Join(pane.WorkspacePath, "prompts", "requests", id, id, "task.md"))
+		if err != nil || !strings.Contains(string(task), "+fixed") || !strings.Contains(string(task), base) || !strings.Contains(string(task), head.Load().(string)) || !strings.Contains(string(task), "ao review submit --run "+id) || strings.Contains(string(task), "--session") {
+			t.Fatalf("bad task %s %v", task, err)
+		}
+		t.Setenv(envStandaloneReviewRunID, id)
+		t.Setenv("AO_RUNTIME_LAUNCH_ID", env["AO_RUNTIME_LAUNCH_ID"])
+		defer t.Setenv(envStandaloneReviewRunID, "")
+		for _, cmd := range [][]string{{"trigger", "worker-1"}, {"pr", url, "--mode", "own"}, {"standalone", url}} {
+			if _, _, err := executeCLI(t, aliveDeps(), append([]string{"review"}, cmd...)...); ExitCode(err) != 2 {
+				t.Fatalf("reviewer started another review %v: %v", cmd, err)
+			}
+		}
+		for _, bad := range [][]string{{"--session", "unrelated", "--run", id}, {"--run", "unrelated"}} {
+			args := append([]string{"review", "submit", "--body", "-", "--verdict", "approved"}, bad...)
+			if _, _, err := executeCLI(t, aliveDeps(), args...); err == nil {
+				t.Fatalf("accepted %v", args)
+			}
+		}
+		deps := aliveDeps()
+		deps.In = strings.NewReader("Review summary")
+		args := append([]string{"review", "submit", "--run", id, "--verdict", verdict, "--body", "-"}, comments...)
+		out, stderr, err := executeCLI(t, deps, args...)
+		if err != nil || !strings.Contains(out, "recorded "+verdict) {
+			t.Fatalf("submit failed %s %s %v", out, stderr, err)
+		}
+		return pane
+	}
+	if _, stderr, err := executeCLI(t, aliveDeps(), "review", "pr", url, "--mode", "standalone"); err != nil {
+		t.Fatalf("request failed %s %v", stderr, err)
+	}
+	id := call()[0].Run.ID
 	if got := call("https://github.com/O/R/pull/42")[0].Run.ID; got != id {
 		t.Fatal("duplicate job")
 	}
+	first := submit(id, "approved")
 	approved := wait()[0]
+	if got := <-terminal.destroyed; got != "ptyhost-v1:"+string(first.SessionID) {
+		t.Fatalf("removed unrelated pane %q", got)
+	}
+	if _, err := os.Stat(first.WorkspacePath); !os.IsNotExist(err) {
+		t.Fatal("private workspace left behind")
+	}
 	if approved.Run.Verdict != "approved" || approved.Run.GithubReviewState != "COMMENTED" || approved.Run.SessionID != "" || approved.Routing != "not required" || approved.BaseSHA != base {
 		t.Fatalf("bad self review %+v", approved)
 	}
 	head.Store(strings.Repeat("c", 40))
-	if call(url)[0].Run.ID == id {
+	second := call(url)[0].Run.ID
+	if second == id {
 		t.Fatal("stale job reused")
+	}
+	next := submit(second, "changes_requested", "--comment-path", "file.go", "--comment-line", "1", "--comment-body", "handle error")
+	if first.SessionID == next.SessionID || first.WorkspacePath == next.WorkspacePath {
+		t.Fatal("reused reviewer")
 	}
 	jobs := wait()
 	if len(jobs) != 2 || jobs[1].Phase != "superseded" || jobs[0].Run.GithubReviewID != "12" || !strings.Contains(jobs[0].Routing, "blocked") {
@@ -143,8 +266,8 @@ func TestStandaloneReviewCLI(t *testing.T) {
 	if err != nil || !strings.Contains(stdout, "file.go:1 handle error") || !strings.Contains(stdout, "GitHub COMMENTED") {
 		t.Fatalf("bad display %s %v", stdout, err)
 	}
-	if sessions, err := store.ListAllSessions(t.Context()); err != nil || len(sessions) != 0 || reviewer.calls.Load() != 2 || posts.Load() != 3 {
-		t.Fatalf("sessions=%v calls=%d posts=%d err=%v", sessions, reviewer.calls.Load(), posts.Load(), err)
+	if sessions, err := store.ListAllSessions(t.Context()); err != nil || len(sessions) != 0 || terminal.authChecks.Load() != 2 || posts.Load() != 3 {
+		t.Fatalf("sessions=%v calls=%d posts=%d err=%v", sessions, terminal.authChecks.Load(), posts.Load(), err)
 	}
 }
 
@@ -161,6 +284,30 @@ func TestStandalonePRModeBypassesWorkerPath(t *testing.T) {
 		capture.path = ""
 		if _, _, err := executeCLI(t, aliveDeps(), append([]string{"review"}, args...)...); err == nil || strings.HasPrefix(capture.path, "/api/") {
 			t.Fatalf("accepted %v", args)
+		}
+	}
+}
+
+func TestStandaloneReviewerPermissionHook(t *testing.T) {
+	setReviewEnv(t)
+	t.Setenv(envStandaloneReviewRunID, "run-1")
+	t.Setenv("AO_RUNTIME_LAUNCH_ID", "launch-1")
+	t.Setenv("AO_REVIEW_WORKER_SESSION_ID", "")
+	const command = "printf '%s' 'Looks good' | ao review submit --run run-1 --verdict approved --body -"
+	for _, tc := range []struct{ command, want string }{
+		{command, "allow"},
+		{strings.Replace(command, "approved", "changes_requested", 1) + " --comment-path file.go --comment-line 1 --comment-body 'fix'", "allow"},
+		{strings.Replace(command, "run-1", "run-2", 1), "deny"},
+		{strings.Replace(command, "--run", "--session worker-1 --run", 1), "deny"},
+		{command + " && git push", "deny"},
+		{"gh pr merge 42", "deny"},
+		{"git commit -am fix", "deny"},
+	} {
+		payload := fmt.Sprintf(`{"tool_name":"Bash","tool_input":{"command":%q}}`, tc.command)
+		out, _, err := executeCLI(t, Deps{In: strings.NewReader(payload)}, "hooks", "claude-code", "permission-request")
+		var res claudePermissionHookOutput
+		if err != nil || json.Unmarshal([]byte(out), &res) != nil || res.HookSpecificOutput.Decision.Behavior != tc.want {
+			t.Errorf("command %q: %s %v", tc.command, out, err)
 		}
 	}
 }

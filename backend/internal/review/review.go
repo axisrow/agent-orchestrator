@@ -2561,6 +2561,36 @@ func mergeReviewerAgentConfig(base, override domain.AgentConfig) domain.AgentCon
 	return base
 }
 
+// reviewerProviderConfig applies the same provider pin or default gateway to
+// every reviewer launch. An independent review has app scope only.
+func (e *Engine) reviewerProviderConfig(ctx stdctx.Context, config domain.AgentConfig, pin string, project domain.ProjectID) domain.AgentConfig {
+	var entries []agentcreds.GatewayEntry
+	if e.providerEntries != nil {
+		entries = e.providerEntries(ctx)
+	}
+	if project == "" {
+		var app []agentcreds.GatewayEntry
+		for _, entry := range entries {
+			if entry.Scope == agentcreds.GatewayScopeApp {
+				app = append(app, entry)
+			}
+		}
+		entries = app
+	}
+	launchEnv := agentcreds.ProviderLaunchEnv(pin, string(project), entries)
+	if len(launchEnv) != 0 {
+		env := make(map[string]string, len(config.Env)+len(launchEnv))
+		for k, v := range config.Env {
+			env[k] = v
+		}
+		for k, v := range launchEnv {
+			env[k] = v
+		}
+		config.Env = env
+	}
+	return config
+}
+
 func (e *Engine) projectReviewerSelection(
 	ctx stdctx.Context,
 	worker domain.SessionRecord,
@@ -2574,27 +2604,8 @@ func (e *Engine) projectReviewerSelection(
 		}
 	}
 	if len(cfg.Reviewers) > 0 {
-		config := cfg.Reviewers[0].AgentConfig
-		// A provider pin or the default gateway entry rides in AgentConfig.Env:
-		// the launcher merges that env into the reviewer process, same transport
-		// as the session launch path. AO no longer writes Claude settings files,
-		// so this overlay is the only channel that carries the configured
-		// gateway to a reviewer.
-		var entries []agentcreds.GatewayEntry
-		if e.providerEntries != nil {
-			entries = e.providerEntries(ctx)
-		}
-		launchEnv := agentcreds.ProviderLaunchEnv(cfg.Reviewers[0].Provider, string(worker.ProjectID), entries)
-		if len(launchEnv) > 0 {
-			env := make(map[string]string, len(config.Env)+len(launchEnv))
-			for key, value := range config.Env {
-				env[key] = value
-			}
-			for key, value := range launchEnv {
-				env[key] = value
-			}
-			config.Env = env
-		}
+		reviewer := cfg.Reviewers[0]
+		config := e.reviewerProviderConfig(ctx, reviewer.AgentConfig, reviewer.Provider, worker.ProjectID)
 		return cfg.Reviewers[0].Harness, config, false, nil
 	}
 	harness, config := cfg.DefaultWorkerReviewer()

@@ -2,10 +2,11 @@ package review
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
 )
 
 type standaloneStore interface {
@@ -23,20 +25,45 @@ type standaloneStore interface {
 }
 
 type standaloneQueue struct {
-	ctx      context.Context
-	store    standaloneStore
-	source   ports.SCMReviewSource
-	reviewer ports.SnapshotReviewer
-	dir      string
-	slots    chan struct{}
-	mu       sync.Mutex
-	active   map[string]bool
+	ctx    context.Context
+	store  standaloneStore
+	source ports.SCMReviewSource
+	dir    string
+	slots  chan struct{}
+	mu     sync.Mutex
+	active map[string]*standaloneAttempt
+}
+
+// The queue mutex protects submission and teardown. Only the goroutine
+// holding the capacity slot publishes a recorded verdict.
+type standaloneAttempt struct {
+	job       domain.StandaloneReview
+	submitted chan struct{}
 }
 
 // WithStandalone connects the independent queue to the daemon lifetime and capacity.
-func WithStandalone(ctx context.Context, store standaloneStore, source ports.SCMReviewSource, reviewer ports.SnapshotReviewer, dir string, capacity int) Option {
+func WithStandalone(ctx context.Context, store standaloneStore, source ports.SCMReviewSource, dir string, capacity int) Option {
 	return func(s *Service) {
-		s.standalone = &standaloneQueue{ctx: ctx, store: store, source: source, reviewer: reviewer, dir: dir, slots: make(chan struct{}, max(1, capacity)), active: make(map[string]bool)}
+		s.standalone = &standaloneQueue{ctx: ctx, store: store, source: source, dir: dir, slots: make(chan struct{}, max(1, capacity)), active: make(map[string]*standaloneAttempt)}
+		// The daemon holds the data-directory lock. A saved attempt predates
+		// this process and cannot submit to it or be reused for a retry.
+		jobs, err := store.ListStandaloneReviews(ctx)
+		if err != nil {
+			slog.Error("list interrupted standalone reviews", "error", err)
+			return
+		}
+		for _, job := range jobs {
+			if job.LaunchID == "" {
+				continue
+			}
+			if err := s.stopStandalone(&job, nil); err != nil {
+				slog.Error("clean up interrupted standalone reviewer", "run", job.Run.ID, "error", err)
+				continue
+			}
+			if err := store.SaveStandaloneReview(ctx, job); err != nil {
+				slog.Error("save interrupted standalone review", "run", job.Run.ID, "error", err)
+			}
+		}
 	}
 }
 
@@ -76,7 +103,7 @@ func (s *Service) ListStandalone(ctx context.Context) ([]domain.StandaloneReview
 	defer q.mu.Unlock()
 	jobs, err := q.store.ListStandaloneReviews(ctx)
 	for i, j := range jobs {
-		if !q.active[j.Run.ID] && (j.Phase == "running" || j.Phase == "queued" || j.Phase == "publishing") {
+		if q.active[j.Run.ID] == nil && (j.Phase == "running" || j.Phase == "queued" || j.Phase == "publishing") {
 			jobs[i].Phase = "interrupted"
 			jobs[i].Problem = "Submit the PR URL again to resume or reconcile this run."
 		}
@@ -94,7 +121,7 @@ func (s *Service) RequestStandalone(ctx context.Context, raw string) (domain.Sta
 		return job, err
 	}
 	q := s.standalone
-	if q == nil || q.reviewer == nil || s.publisher == nil {
+	if q == nil || s.engine == nil || s.publisher == nil {
 		return job, fmt.Errorf("%w: standalone reviewer unavailable", ErrInvalid)
 	}
 	pr, err := q.target(ctx, ref)
@@ -113,14 +140,14 @@ func (s *Service) RequestStandalone(ctx context.Context, raw string) (domain.Sta
 		}
 		if old.Run.TargetSHA == pr.HeadSHA && old.BaseSHA == pr.BaseSHA {
 			job = old
-		} else if !q.active[old.Run.ID] && old.Phase != "superseded" {
+		} else if q.active[old.Run.ID] == nil && old.Phase != "superseded" {
 			old.Phase = "superseded"
 			if err := q.store.SaveStandaloneReview(ctx, old); err != nil {
 				return job, err
 			}
 		}
 	}
-	if q.active[job.Run.ID] {
+	if q.active[job.Run.ID] != nil {
 		return job, nil
 	}
 	if job.Run.PublishState == domain.ReviewPublishPublished {
@@ -139,7 +166,7 @@ func (s *Service) RequestStandalone(ctx context.Context, raw string) (domain.Sta
 	if err := q.store.SaveStandaloneReview(ctx, job); err != nil {
 		return job, err
 	}
-	q.active[job.Run.ID] = true
+	q.active[job.Run.ID] = &standaloneAttempt{}
 	go s.runStandalone(ref, job)
 	return job, nil
 }
@@ -179,9 +206,101 @@ func (q *standaloneQueue) verify(ctx context.Context, ref ports.SCMPRRef, job *d
 	return nil
 }
 
+// SubmitStandalone accepts the result only from the current launch. The
+// durable verdict precedes both acknowledgement and daemon-side publication.
+func (s *Service) SubmitStandalone(ctx context.Context, launchID string, result SubmittedReview) (domain.ReviewRun, error) {
+	q := s.standalone
+	if q == nil || launchID == "" || result.RunID == "" || result.GithubReviewID != "" {
+		return domain.ReviewRun{}, fmt.Errorf("%w: standalone launch and run required", ErrInvalid)
+	}
+	if err := validateVerdict(result.Verdict, result.Body, result.Findings); err != nil {
+		return domain.ReviewRun{}, err
+	}
+	if strings.TrimSpace(result.Body) == "" || (result.Verdict == domain.VerdictChangesRequested) != (len(result.Findings) > 0) {
+		return domain.ReviewRun{}, fmt.Errorf("%w: review requires a summary and findings consistent with the verdict", ErrInvalid)
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	attempt := q.active[result.RunID]
+	if attempt == nil || attempt.submitted == nil || attempt.job.LaunchID != launchID || q.ctx.Err() != nil {
+		return domain.ReviewRun{}, fmt.Errorf("%w: inactive standalone review launch", ErrInvalid)
+	}
+	job := attempt.job
+	run := &job.Run
+	if run.Verdict != domain.VerdictNone {
+		if result.Verdict == run.Verdict && result.Body == run.Body && slices.Equal(result.Findings, run.Findings) {
+			return *run, nil
+		}
+		return domain.ReviewRun{}, fmt.Errorf("%w: standalone verdict already recorded", ErrInvalid)
+	}
+	run.Status, run.Verdict, run.Body, run.Findings = domain.ReviewRunComplete, result.Verdict, result.Body, result.Findings
+	if run.Verdict == domain.VerdictChangesRequested {
+		// A transferable claim or reported PR URL cannot establish the
+		// original implementer's identity or authorize resuming a session.
+		job.Routing = "blocked: no verified original session and acknowledged delivery route. Verify the original AO or cloud thread and send these findings there manually."
+	}
+	job.Phase = "publishing"
+	if err := q.store.SaveStandaloneReview(ctx, job); err != nil {
+		return domain.ReviewRun{}, err
+	}
+	attempt.job = job
+	close(attempt.submitted)
+	return *run, nil
+}
+
+func (s *Service) stopStandalone(job *domain.StandaloneReview, launch *reviewcore.LaunchResult) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.standalone.ctx), 10*time.Second)
+	defer cancel()
+	if launch == nil && job.HandleID != "" {
+		launch = &reviewcore.LaunchResult{HandleID: job.HandleID}
+	}
+	if err := s.engine.StopStandalone(ctx, s.standalone.dir, job.LaunchID, launch); err != nil {
+		return fmt.Errorf("clean up standalone reviewer: %w", err)
+	}
+	job.LaunchID, job.HandleID = "", ""
+	return nil
+}
+
+func (s *Service) awaitStandalone(ctx context.Context, job *domain.StandaloneReview, patch string) error {
+	q := s.standalone
+	job.LaunchID = uuid.NewString()
+	if err := q.store.SaveStandaloneReview(ctx, *job); err != nil {
+		job.LaunchID = ""
+		return err
+	}
+	attempt := &standaloneAttempt{job: *job, submitted: make(chan struct{})}
+	q.mu.Lock()
+	q.active[job.Run.ID] = attempt
+	q.mu.Unlock()
+	// Persist the actual backend handle before waiting. A direct PTY host
+	// must not require a separate tmux installation to recover after restart.
+	started := func(handle string) error {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		attempt.job.HandleID = handle
+		return q.store.SaveStandaloneReview(ctx, attempt.job)
+	}
+	launch, err := s.engine.RunStandalone(ctx, q.dir, *job, patch, started, attempt.submitted)
+	q.mu.Lock()
+	attempt.submitted = nil
+	*job = attempt.job
+	q.mu.Unlock()
+	// A successful submission is authoritative even when the process exits
+	// or the daemon stops at the same instant.
+	if job.Run.Verdict != domain.VerdictNone {
+		err = nil
+	}
+	return errors.Join(err, s.stopStandalone(job, &launch))
+}
+
 func (s *Service) executeStandalone(ctx context.Context, ref ports.SCMPRRef, j *domain.StandaloneReview) error {
 	q := s.standalone
 	run := &j.Run
+	if j.LaunchID != "" {
+		if err := s.stopStandalone(j, nil); err != nil {
+			return err
+		}
+	}
 	if err := q.verify(ctx, ref, j); err != nil {
 		return err
 	}
@@ -197,32 +316,7 @@ func (s *Service) executeStandalone(ctx context.Context, ref ports.SCMPRRef, j *
 		if strings.TrimSpace(patch) == "" {
 			return fmt.Errorf("empty review diff")
 		}
-		out, err := s.engine.ReviewSnapshot(ctx, q.reviewer, q.dir, *j, patch)
-		if err != nil {
-			return err
-		}
-		var result struct {
-			Verdict  domain.ReviewVerdict
-			Body     string
-			Findings []domain.ReviewFinding
-		}
-		if err := json.Unmarshal(out, &result); err != nil {
-			return fmt.Errorf("invalid reviewer response: %w", err)
-		}
-		if err := validateVerdict(result.Verdict, result.Body, result.Findings); err != nil {
-			return err
-		}
-		if strings.TrimSpace(result.Body) == "" || (result.Verdict == domain.VerdictChangesRequested) != (len(result.Findings) > 0) {
-			return fmt.Errorf("review requires a summary and findings consistent with the verdict")
-		}
-		run.Status, run.Verdict, run.Body, run.Findings = domain.ReviewRunComplete, result.Verdict, result.Body, result.Findings
-		if run.Verdict == domain.VerdictChangesRequested {
-			// Claims and reported URLs are transferable. Neither proves original
-			// authorship or authority to resume a worker or cloud conversation.
-			j.Routing = "blocked: no verified original session and acknowledged delivery route. Verify the original AO or cloud thread and send these findings there manually."
-		}
-		j.Phase = "publishing"
-		if err := q.store.SaveStandaloneReview(ctx, *j); err != nil {
+		if err := s.awaitStandalone(ctx, j, patch); err != nil {
 			return err
 		}
 	}

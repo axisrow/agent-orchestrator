@@ -111,8 +111,10 @@ type submitReviewItem struct {
 	GithubReviewID string `json:"githubReviewId,omitempty"`
 }
 
-// submitReviewRequest mirrors controllers.SubmitReviewInput.
+// submitReviewRequest mirrors the worker and standalone submission bodies.
+// Only standalone submissions carry a launch ID.
 type submitReviewRequest struct {
+	LaunchID       string                `json:"launchId,omitempty"`
 	RunID          string                `json:"runId,omitempty"`
 	Verdict        string                `json:"verdict,omitempty"`
 	Body           string                `json:"body,omitempty"`
@@ -151,6 +153,11 @@ type reviewTriggerOptions struct {
 // envReviewSessionID is set only inside reviewer panes (see
 // review.agentLauncher.runtimeEnv). Reviewers review; they never start reviews.
 const envReviewSessionID = "AO_REVIEW_SESSION_ID"
+const envStandaloneReviewRunID = "AO_REVIEW_STANDALONE_RUN_ID"
+
+func inReviewerPane() bool {
+	return strings.TrimSpace(os.Getenv(envReviewSessionID)) != "" || os.Getenv(envStandaloneReviewRunID) != ""
+}
 
 // reviewTargetSession resolves the worker session a review command acts on:
 // the explicit argument or --session, otherwise the calling AO session.
@@ -171,7 +178,7 @@ type reviewListOptions struct {
 func newReviewCommand(ctx *commandContext) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "review",
-		Short: "Manage AO code reviews of a worker's PR",
+		Short: "Manage AO pull request reviews",
 	}
 	cmd.AddCommand(newReviewListCommand(ctx))
 	cmd.AddCommand(newReviewSubmitCommand(ctx))
@@ -244,6 +251,9 @@ stated in the spawn output, the session prompt, and ` + "`ao session get`" + `.`
 }
 
 func (c *commandContext) reviewPR(cmd *cobra.Command, ref string, opts reviewPROptions) error {
+	if inReviewerPane() {
+		return usageError{errors.New("ao review pr cannot run inside a reviewer")}
+	}
 	switch opts.mode {
 	case "standalone":
 		if opts.project != "" || opts.name != "" || opts.noTakeover {
@@ -587,7 +597,7 @@ func newReviewSubmitCommand(ctx *commandContext) *cobra.Command {
 	var opts reviewSubmitOptions
 	cmd := &cobra.Command{
 		Use:   "submit [worker-session-id]",
-		Short: "Record a reviewer's result for a worker's PR",
+		Short: "Record a reviewer's result for a PR",
 		Args:  atMostOneArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return ctx.submitReview(cmd, args, opts)
@@ -619,7 +629,15 @@ func (c *commandContext) submitReview(cmd *cobra.Command, args []string, opts re
 	if len(args) == 1 {
 		session = strings.TrimSpace(args[0])
 	}
-	if session == "" {
+	standalone := os.Getenv(envStandaloneReviewRunID)
+	var launchID string
+	if standalone != "" {
+		launchID = validLaunchID(os.Getenv("AO_RUNTIME_LAUNCH_ID"))
+		if session != "" || opts.reviews != "" || opts.bodyFile != "" || opts.body != "-" ||
+			launchID == "" || standalone != strings.TrimSpace(opts.runID) || os.Getenv("AO_REVIEW_WORKER_SESSION_ID") != "" {
+			return usageError{errors.New("standalone reviewer must submit its own run with --body - and no worker session")}
+		}
+	} else if session == "" {
 		return usageError{errors.New("usage: worker session id is required (positional or --session)")}
 	}
 	if strings.TrimSpace(opts.reviews) != "" {
@@ -672,8 +690,18 @@ func (c *commandContext) submitReview(cmd *cobra.Command, args []string, opts re
 		return usageError{errors.New("a changes_requested review requires a body: pipe the Markdown from stdin with --body -, or pass a staged file with --body-file <path>")}
 	}
 	path := "sessions/" + url.PathEscape(session) + "/reviews/submit"
+	if standalone != "" {
+		path = "reviews/standalone/submit"
+	}
 	var res reviewRunResponse
-	if err := c.postReviewJSON(cmd.Context(), path, submitReviewRequest{RunID: runID, Verdict: verdict, Body: body, Comments: findings}, &res); err != nil {
+	if err := c.postReviewJSON(cmd.Context(), path, submitReviewRequest{LaunchID: launchID, RunID: runID, Verdict: verdict, Body: body, Comments: findings}, &res); err != nil {
+		return err
+	}
+	if standalone != "" {
+		if res.Review.ID != runID || res.Review.Verdict != verdict {
+			return errors.New("daemon returned a mismatched standalone review result")
+		}
+		_, err = fmt.Fprintf(cmd.OutOrStdout(), "recorded %s review for %s\nCheck publication with ao review standalone\n", verdict, runID)
 		return err
 	}
 	// A submit response always carries the recorded run's ID and verdict; a
@@ -882,7 +910,7 @@ approval and does not authorize merging.`,
 }
 
 func (c *commandContext) triggerReview(cmd *cobra.Command, args []string, opts reviewTriggerOptions) error {
-	if strings.TrimSpace(os.Getenv(envReviewSessionID)) != "" {
+	if inReviewerPane() {
 		return usageError{errors.New("ao review trigger cannot run inside a reviewer: reviewers review the requested PR and submit with `ao review submit`; they never start reviews")}
 	}
 	session := reviewTargetSession(args, opts.session)
@@ -1118,6 +1146,9 @@ func newStandaloneReviewCommand(ctx *commandContext) *cobra.Command {
 }
 
 func (ctx *commandContext) standaloneReview(cmd *cobra.Command, args []string, asJSON bool) error {
+	if len(args) != 0 && inReviewerPane() {
+		return usageError{errors.New("cannot start an independent review inside a reviewer")}
+	}
 	var res struct {
 		Jobs []domain.StandaloneReview `json:"jobs"`
 	}

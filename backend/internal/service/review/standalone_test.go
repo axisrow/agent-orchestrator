@@ -15,8 +15,11 @@ import (
 )
 
 type standaloneFixture struct {
+	reviewcore.Launcher
+	svc          *Service
+	destroyed    chan string
 	base         atomic.Value
-	started      chan struct{}
+	started      chan reviewcore.LaunchSpec
 	proceed      chan struct{}
 	calls, posts atomic.Int32
 }
@@ -27,15 +30,29 @@ func (f *standaloneFixture) ReviewTarget(_ context.Context, ref ports.SCMPRRef) 
 func (f *standaloneFixture) ReviewPatch(context.Context, ports.SCMPRRef, string, string) (string, error) {
 	return "+test", nil
 }
-func (f *standaloneFixture) ReviewSnapshot(ctx context.Context, _, _ string) ([]byte, error) {
+func (f *standaloneFixture) Preflight(context.Context, domain.ReviewerHarness, string, ...domain.ReviewerInterfaceMode) error {
+	return nil
+}
+func (f *standaloneFixture) Destroy(_ context.Context, id string) error {
+	if f.destroyed != nil {
+		f.destroyed <- id
+	}
+	return nil
+}
+func (f *standaloneFixture) Spawn(ctx context.Context, spec reviewcore.LaunchSpec) (reviewcore.LaunchResult, error) {
 	f.calls.Add(1)
-	f.started <- struct{}{}
+	f.started <- spec
 	select {
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return reviewcore.LaunchResult{}, ctx.Err()
 	case <-f.proceed:
 	}
-	return []byte(`{"verdict":"approved","body":"ok"}`), nil
+	result := SubmittedReview{RunID: spec.RunID, Verdict: domain.VerdictApproved, Body: "ok"}
+	if _, err := f.svc.SubmitStandalone(ctx, spec.LaunchID, result); err != nil {
+		return reviewcore.LaunchResult{}, err
+	}
+	_, err := f.svc.SubmitStandalone(ctx, spec.LaunchID, result)
+	return reviewcore.LaunchResult{HandleID: "review-pr-" + spec.LaunchID}, err
 }
 func (f *standaloneFixture) PublishReview(context.Context, ports.SCMReviewPublishRequest) (ports.SCMReviewPublishResult, error) {
 	f.posts.Add(1)
@@ -52,9 +69,10 @@ func TestStandaloneAdmissionAndRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	f := &standaloneFixture{started: make(chan struct{}, 8), proceed: make(chan struct{})}
+	f := &standaloneFixture{started: make(chan reviewcore.LaunchSpec, 8), proceed: make(chan struct{})}
 	f.base.Store(strings.Repeat("b", 40))
-	svc := New(reviewcore.New(reviewcore.Deps{}), st, WithReviewPublisher(f), WithStandalone(ctx, st, f, f, t.TempDir(), 1))
+	svc := New(reviewcore.New(reviewcore.Deps{Launcher: f}), st, WithReviewPublisher(f), WithStandalone(ctx, st, f, t.TempDir(), 1))
+	f.svc = svc
 	const url = "https://github.com/o/r/pull/42"
 	for _, bad := range []string{"42", "https://example.com/o/r/pull/42", "https://github.com/o/../pull/42", url + "?other"} {
 		if _, err := svc.RequestStandalone(ctx, bad); err == nil {
@@ -82,7 +100,22 @@ func TestStandaloneAdmissionAndRecovery(t *testing.T) {
 		}
 	}
 	select {
-	case <-f.started:
+	case spec := <-f.started:
+		if spec.RunID != first || spec.WorkerID != "" || spec.ProjectID != "" || spec.Standalone == nil || spec.Standalone.Diff != "+test" {
+			t.Fatal("wrong reviewer context")
+		}
+		for _, tc := range []struct {
+			id     string
+			result SubmittedReview
+		}{
+			{"stale", SubmittedReview{RunID: first, Verdict: domain.VerdictApproved, Body: "ok"}},
+			{spec.LaunchID, SubmittedReview{RunID: "unrelated", Verdict: domain.VerdictApproved, Body: "ok"}},
+			{spec.LaunchID, SubmittedReview{RunID: first, Verdict: domain.VerdictChangesRequested, Body: "missing finding"}},
+		} {
+			if _, err := svc.SubmitStandalone(ctx, tc.id, tc.result); err == nil {
+				t.Fatal("accepted invalid submission")
+			}
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("missing reviewer")
 	}
@@ -138,5 +171,35 @@ func TestStandaloneAdmissionAndRecovery(t *testing.T) {
 	reconciled := wait()[1]
 	if reconciled.Run.GithubReviewID != "43" || reconciled.Run.GithubReviewState != "COMMENTED" || f.posts.Load() != 2 || f.calls.Load() != 3 {
 		t.Fatalf("replayed instead of reconciling %+v", reconciled)
+	}
+}
+
+func TestStandaloneRestartRetiresOnlyRecordedTerminal(t *testing.T) {
+	ctx := t.Context()
+	st, err := sqlite.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	const launchID = "27607acf-3834-40b6-aa7f-bda8f34bd450"
+	job := domain.StandaloneReview{
+		Phase: "running", LaunchID: launchID, HandleID: "ptyhost-v1:review-pr-" + launchID,
+		Run:     domain.ReviewRun{ID: "run-1", PRURL: "https://github.com/o/r/pull/42", TargetSHA: strings.Repeat("a", 40)},
+		BaseSHA: strings.Repeat("b", 40),
+	}
+	if err := st.SaveStandaloneReview(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	f := &standaloneFixture{destroyed: make(chan string, 2)}
+	svc := New(reviewcore.New(reviewcore.Deps{Launcher: f}), st, WithStandalone(ctx, st, f, t.TempDir(), 1))
+	if len(f.destroyed) != 1 || <-f.destroyed != job.HandleID {
+		t.Fatal("recovery must target only the persisted PTY handle")
+	}
+	jobs, err := svc.ListStandalone(ctx)
+	if err != nil || len(jobs) != 1 || jobs[0].LaunchID != "" || jobs[0].HandleID != "" || jobs[0].Phase != "interrupted" {
+		t.Fatalf("bad recovery %+v %v", jobs, err)
+	}
+	if _, err := svc.SubmitStandalone(ctx, launchID, SubmittedReview{RunID: job.Run.ID, Verdict: domain.VerdictApproved, Body: "stale"}); err == nil {
+		t.Fatal("accepted a pre-restart submit")
 	}
 }

@@ -8,9 +8,15 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/gen"
 )
 
+type savedStandaloneReview struct {
+	domain.StandaloneReview
+	Attempt string `json:"attempt,omitempty"`
+	Handle  string `json:"handle,omitempty"`
+}
+
 // SaveStandaloneReview checkpoints one independent run in the daemon database.
 func (s *Store) SaveStandaloneReview(ctx context.Context, job domain.StandaloneReview) error {
-	data, err := json.Marshal(job)
+	data, err := json.Marshal(savedStandaloneReview{StandaloneReview: job, Attempt: job.LaunchID, Handle: job.HandleID})
 	if err != nil {
 		return err
 	}
@@ -33,9 +39,13 @@ func (s *Store) ListStandaloneReviews(ctx context.Context) ([]domain.StandaloneR
 	}
 	jobs := make([]domain.StandaloneReview, len(rows))
 	for i, data := range rows {
-		if err := json.Unmarshal([]byte(data), &jobs[i]); err != nil {
+		var row savedStandaloneReview
+		if err := json.Unmarshal([]byte(data), &row); err != nil {
 			return nil, err
 		}
+		jobs[i] = row.StandaloneReview
+		jobs[i].LaunchID = row.Attempt
+		jobs[i].HandleID = row.Handle
 	}
 	return jobs, nil
 }

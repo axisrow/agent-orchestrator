@@ -239,9 +239,13 @@ type ReviewerHandle struct {
 // StandaloneReview keeps the provider revision separate from worker ownership.
 // Run.SessionID is always empty. A completed verdict describes this pair only.
 type StandaloneReview struct {
-	Run     ReviewRun `json:"run"`
-	BaseSHA string    `json:"baseSha"`
-	Phase   string    `json:"phase"`
-	Routing string    `json:"routing"`
-	Problem string    `json:"problem,omitempty"`
+	// LaunchID and HandleID fence submissions and cleanup to one attempt.
+	// The store persists them privately, outside the public queue.
+	HandleID string    `json:"-"`
+	LaunchID string    `json:"-"`
+	Run      ReviewRun `json:"run"`
+	BaseSHA  string    `json:"baseSha"`
+	Phase    string    `json:"phase"`
+	Routing  string    `json:"routing"`
+	Problem  string    `json:"problem,omitempty"`
 }

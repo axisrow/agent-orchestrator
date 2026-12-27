@@ -102,6 +102,11 @@ func (c *commandContext) runSupervisedProcess(ctx context.Context, sessionID, re
 }
 
 func (c *commandContext) reportSupervisedExit(sessionID, reviewID, launchID string) {
+	// The standalone queue probes the exact supervised process. Its terminal
+	// name is not a worker session to which activity can be delivered.
+	if os.Getenv(envStandaloneReviewRunID) != "" {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), supervisedExitReportTimeout)
 	defer cancel()
 	activityID := sessionID

@@ -552,6 +552,7 @@ var schemaNames = map[string]string{ //nolint:gosec // Public OpenAPI type names
 	"ControllersQARunResponse":     "QARunResponse",
 	// domain review entities
 	"DomainStandaloneReview":               "StandaloneReview",
+	"ControllersStandaloneSubmitInput":     "StandaloneSubmitInput",
 	"ControllersStandaloneReviewInput":     "StandaloneReviewInput",
 	"ControllersStandaloneReviewsResponse": "StandaloneReviewsResponse",
 	"DomainReviewRun":                      "ReviewRun",
@@ -2279,6 +2280,17 @@ func reviewOperations() []operation {
 			reqBody: controllers.StandaloneReviewInput{},
 			resps: []respUnit{
 				{http.StatusOK, controllers.StandaloneReviewsResponse{}},
+				{http.StatusBadRequest, envelope.APIError{}},
+				{http.StatusUnprocessableEntity, envelope.APIError{}},
+				{http.StatusNotImplemented, envelope.APIError{}},
+			},
+		},
+		{
+			method: http.MethodPost, path: "/api/v1/reviews/standalone/submit", id: "submitStandaloneReview", tag: "reviews",
+			summary: "Record the active independent reviewer's result",
+			reqBody: controllers.StandaloneSubmitInput{},
+			resps: []respUnit{
+				{http.StatusOK, controllers.ReviewRunResponse{}},
 				{http.StatusBadRequest, envelope.APIError{}},
 				{http.StatusUnprocessableEntity, envelope.APIError{}},
 				{http.StatusNotImplemented, envelope.APIError{}},
