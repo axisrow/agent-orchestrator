@@ -177,11 +177,12 @@ func (c *ReviewsController) activity(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	agentSessionID := capActivityMeta(domain.SanitizeControlChars(strings.TrimSpace(in.AgentSessionID)))
-	if state == "" && agentSessionID == "" {
+	if state == "" && agentSessionID == "" && in.RunID == "" {
 		envelope.WriteJSON(w, http.StatusOK, SetReviewActivityResponse{OK: true, ReviewSessionID: reviewSessionID})
 		return
 	}
 	if err := c.Svc.ApplyReviewActivitySignal(r.Context(), reviewSessionID, reviewsvc.ActivitySignal{
+		RunID: in.RunID, WorkerID: domain.SessionID(in.WorkerID),
 		Event:          capActivityMeta(domain.SanitizeControlChars(in.Event)),
 		State:          state,
 		AgentSessionID: agentSessionID,
@@ -236,6 +237,7 @@ func (c *ReviewsController) trigger(w http.ResponseWriter, r *http.Request) {
 		InterfaceMode:      in.InterfaceMode,
 		PRURL:              strings.TrimSpace(in.PRURL),
 		RejectReviewedHead: in.RejectReviewedHead,
+		StalledRunID:       in.StalledRunID,
 		Rerun:              in.Rerun,
 		EnableAutoInject:   in.EnableAutoInject,
 	})
@@ -488,6 +490,8 @@ func writeReviewError(w http.ResponseWriter, r *http.Request, err error) {
 		envelope.WriteAPIError(w, r, http.StatusNotFound, "not_found", "REVIEW_NOT_FOUND", err.Error(), nil)
 	case errors.Is(err, reviewsvc.ErrReviewAlreadyRunning):
 		envelope.WriteAPIError(w, r, http.StatusConflict, "conflict", "REVIEW_ALREADY_RUNNING", err.Error(), nil)
+	case errors.Is(err, reviewsvc.ErrStalledRunChanged):
+		envelope.WriteAPIError(w, r, http.StatusConflict, "conflict", "REVIEW_STALLED_RUN_CHANGED", err.Error(), nil)
 	case errors.Is(err, reviewsvc.ErrHeadAlreadyReviewed):
 		envelope.WriteAPIError(w, r, http.StatusConflict, "conflict", "REVIEW_HEAD_ALREADY_REVIEWED", err.Error(), nil)
 	case errors.Is(err, reviewsvc.ErrPROwnedElsewhere):

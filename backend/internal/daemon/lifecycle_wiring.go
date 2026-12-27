@@ -442,6 +442,7 @@ func startSession(ctx context.Context, cfg config.Config, runtime runtimeselect.
 		codexProxy = settings.CodexProxyURL
 	}
 	reviewEngine := reviewcore.New(reviewcore.Deps{
+		Logger: log,
 		// The manager's installer gate is bound after the installer is built.
 		HarnessUse: mgr,
 		Store:      store,

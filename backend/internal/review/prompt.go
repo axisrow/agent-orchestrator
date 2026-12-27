@@ -37,6 +37,9 @@ For each queued PR, review its changes by diffing the checkout against the PR's 
    - If the command reports that GitHub publication failed, rerunning the exact same command is safe: the recorded result is returned and publication is retried. If it reports an unknown publication outcome, check the pull request instead of resubmitting.
    - After the command reports "recorded", the review is complete for that PR; move on to the next queued PR, and finish when the queue is empty.`,
 		spec.WorkerID, queueText, spec.WorkerID)
+	if spec.ReviewSessionID != "" && spec.LaunchID != "" {
+		prompt = fmt.Sprintf("Immediately before starting work on each PR, acknowledge only that task, substituting its own run id. Never acknowledge the whole queue in advance. This records pickup only. Skip a task rejected as inactive.\n\n    ao review submit --session %s --run <run-id> --started --review-session %s --launch %s\n\n", spec.WorkerID, spec.ReviewSessionID, spec.LaunchID) + prompt
+	}
 	return prompt, systemPrompt
 }
 
