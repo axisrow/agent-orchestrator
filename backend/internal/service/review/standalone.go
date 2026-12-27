@@ -175,6 +175,7 @@ func (s *Service) RequestStandalone(ctx context.Context, raw string) (domain.Sta
 	}
 	job.Phase = "queued"
 	job.Problem = ""
+	job.Run.PublishError = ""
 	if job.Run.Verdict == domain.VerdictNone {
 		job.Run.Status = domain.ReviewRunRunning
 	}
@@ -199,8 +200,11 @@ func (s *Service) runStandalone(ref ports.SCMPRRef, job domain.StandaloneReview)
 	defer cancel()
 	err := s.executeStandalone(ctx, ref, &job)
 	if err != nil {
-		job.Problem = err.Error()
 		job.Phase = "blocked"
+		// Publication failures already carry the actionable error on the run.
+		if job.Run.PublishError == "" {
+			job.Problem = err.Error()
+		}
 		if job.Run.Verdict == domain.VerdictNone {
 			job.Run.Status = domain.ReviewRunFailed
 		}
@@ -343,7 +347,6 @@ func (s *Service) executeStandalone(ctx context.Context, ref ports.SCMPRRef, j *
 		return s.reconcileStandalone(ctx, ref, j, body)
 	}
 	j.Phase = "publishing"
-	run.PublishError = ""
 	run.PublishState = domain.ReviewPublishPublishing
 	run.PublishAttempts++
 	if err := q.store.SaveStandaloneReview(ctx, *j); err != nil {
@@ -356,9 +359,8 @@ func (s *Service) executeStandalone(ctx context.Context, ref ports.SCMPRRef, j *
 		return s.reconcileStandalone(ctx, ref, j, body)
 	}
 	if err != nil {
-		j.Phase = "blocked"
 		run.PublishState, run.PublishError = domain.ReviewPublishFailed, err.Error()
-		return nil
+		return err
 	}
 	recordStandaloneComment(j, result.CommentID)
 	return nil

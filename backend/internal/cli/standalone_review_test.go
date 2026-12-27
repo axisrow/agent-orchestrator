@@ -348,7 +348,7 @@ func TestStandaloneReviewCLI(t *testing.T) {
 	third := call(url)[0].Run.ID
 	submit(third, "approved")
 	blocked := wait("blocked")[0]
-	if blocked.Run.Verdict != "approved" || blocked.Run.PublishState != "failed" || !strings.Contains(blocked.Run.PublishError, "cannot post the PR comment") || strings.Contains(blocked.Run.PublishError, "sensitive-fixture") {
+	if blocked.Problem != "" || blocked.Run.Verdict != "approved" || blocked.Run.PublishState != "failed" || !strings.Contains(blocked.Run.PublishError, "cannot post the PR comment") || strings.Contains(blocked.Run.PublishError, "sensitive-fixture") {
 		t.Fatalf("lost verdict or unsafe publication error: %+v", blocked)
 	}
 	// Reposting a definitively rejected comment must not need a model login.
