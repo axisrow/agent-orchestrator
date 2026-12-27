@@ -22,6 +22,8 @@ import (
 // Never execute a floating installer or accept an artifact URL from a client.
 const grokPin = "1.0.116"
 
+var managedGrokVersion = regexp.MustCompile(`^v\d+$`)
+
 var grokDigests = map[string]map[string]string{
 	"1.0.115": {
 		"linux-x86_64":  "fe2545711127d4f8690e849dd33afc606c91275ac89726709103039377332b72",
@@ -81,7 +83,7 @@ func (s *Service) stageGrok(ctx context.Context, dir, pin string, out io.Writer)
 	if digest == "" || s.goos != runtime.GOOS {
 		return ErrInstallMethod
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
 	if err != nil {
 		return err
 	}
@@ -90,9 +92,9 @@ func (s *Service) stageGrok(ctx context.Context, dir, pin string, out io.Writer)
 	if err != nil {
 		return err
 	}
-	defer res.Body.Close()
+	defer func() { _ = res.Body.Close() }()
 	if res.StatusCode != http.StatusOK {
-		return fmt.Errorf("Grok download returned HTTP %d", res.StatusCode)
+		return fmt.Errorf("grok: download returned HTTP %d", res.StatusCode)
 	}
 	path := filepath.Join(dir, "grok")
 	if err := writeVerifiedGrok(path, res.Body, digest); err != nil {
@@ -107,7 +109,7 @@ func (s *Service) stageGrok(ctx context.Context, dir, pin string, out io.Writer)
 }
 
 func writeVerifiedGrok(path string, r io.Reader, digest string) error {
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
@@ -117,16 +119,16 @@ func writeVerifiedGrok(path string, r io.Reader, digest string) error {
 		return err
 	}
 	if fmt.Sprintf("%x", hash.Sum(nil)) != digest {
-		return errors.New("Grok Build checksum mismatch")
+		return errors.New("grok: checksum mismatch")
 	}
-	return os.Chmod(path, 0700)
+	return os.Chmod(path, 0o700) //nolint:gosec // Only the owner can run the checksum-verified CLI.
 }
 
 // Called under the same per-harness gate as launches. Never replace an
 // external installation, an unknown channel or a partially committed switch.
 func (s *Service) checkManagedGrok(ctx context.Context) error {
 	record, ok := s.readManagedRecord(TargetGrok)
-	if !ok || s.releases == nil || s.sessions == nil || record.CLI != "grok" || record.BinRel != "grok" || record.Method != "official-installer" || grokDigests[record.Version] == nil || !regexp.MustCompile("^v[0-9]+$").MatchString(record.Dir) {
+	if !ok || s.releases == nil || s.sessions == nil || record.CLI != "grok" || record.BinRel != "grok" || record.Method != "official-installer" || grokDigests[record.Version] == nil || !managedGrokVersion.MatchString(record.Dir) {
 		return ErrInstallOwner
 	}
 	launcher := filepath.Join(s.ManagedBinDir(), "grok")
@@ -179,7 +181,7 @@ func (s *Service) uninstallGrok(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer root.Close()
+	defer func() { _ = root.Close() }()
 	if err := root.Remove("bin/grok"); err != nil {
 		return err
 	}

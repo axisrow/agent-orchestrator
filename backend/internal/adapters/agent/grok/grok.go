@@ -134,7 +134,7 @@ func (p *Plugin) GetConfigSpec(ctx context.Context) (ports.ConfigSpec, error) {
 // `grok -h` output. Default omits the flag so Grok uses its config.
 func (p *Plugin) GetLaunchCommand(ctx context.Context, cfg ports.LaunchConfig) (cmd []string, err error) {
 	if len(cfg.AllowedTools)+len(cfg.DisallowedTools) > 0 || cfg.Env["XAI_API_KEY"] != "" || cfg.Env["GROK_HOME"] != "" {
-		return nil, fmt.Errorf("Grok Build does not support restricted tool lists or project credential overrides")
+		return nil, fmt.Errorf("grok: Grok Build does not support restricted tool lists or project credential overrides")
 	}
 	binary, err := p.launchBinary(ctx)
 	if err != nil {
@@ -169,7 +169,7 @@ func (p *Plugin) GetPromptDeliveryStrategy(ctx context.Context, _ ports.LaunchCo
 // "n" means "No, quit". Its screen also shows the "Grok Build" footer.
 const grokTrustDialogMarker = "Do you trust the contents of this directory?"
 
-// Wait for the inline TUI and fail closed at a folder trust prompt.
+// PromptReadinessHints waits for the inline TUI and blocks on Grok's trust dialog.
 func (p *Plugin) PromptReadinessHints(ctx context.Context, _ ports.LaunchConfig) (ports.PromptReadinessHints, error) {
 	if err := ctx.Err(); err != nil {
 		return ports.PromptReadinessHints{}, err
@@ -221,7 +221,7 @@ func (p *Plugin) GetRestoreCommand(ctx context.Context, cfg ports.RestoreConfig)
 		return nil, false, err
 	}
 	if len(cfg.AllowedTools)+len(cfg.DisallowedTools) > 0 {
-		return nil, false, fmt.Errorf("Grok Build cannot resume with restricted tool lists")
+		return nil, false, fmt.Errorf("grok: Grok Build cannot resume with restricted tool lists")
 	}
 	agentSessionID := strings.TrimSpace(cfg.Session.Metadata[ports.MetadataKeyAgentSessionID])
 	if agentSessionID == "" {
@@ -305,5 +305,5 @@ func systemPromptTextFrom(inline, file string) (string, error) {
 	return strings.TrimRight(string(data), "\n"), nil
 }
 
-// Native resume always targets the exact captured session.
+// SupportsTerminalVersionRefresh relies on resume targeting the exact captured session.
 func (*Plugin) SupportsTerminalVersionRefresh() bool { return true }

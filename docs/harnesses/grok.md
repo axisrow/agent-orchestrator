@@ -13,6 +13,14 @@ Sign in through the native login action in Settings. A public model list alone d
 
 Select terminal mode with `--agent grok --mode tui`. AO requires sandbox support, suppresses automatic CLI updates and waits for the terminal before sending a task. A folder trust prompt blocks delivery. Restore uses the native ID captured by session hooks. Chat/ACP is unavailable in this integration.
 
+## First launch in a project worktree
+
+AO does not accept folder prompts. By default Grok retains its own decisions. A new worktree can trigger the dialog even when the source repository is already trusted. AO blocks task delivery and may discard the worktree on failed spawn.
+
+To explicitly authorize future worker worktrees for one project, set `AO_GROK_TRUST_WORKTREE_ROOT` in the daemon environment before starting AO. Use the absolute physical path of `<AO_DATA_DIR>/worktrees/<project-id>`, the direct parent of that project's worker directories. Only grant this if you trust the code and hooks in **every** worktree AO will create there, including incoming branches. Never use a shared or untrusted root. A project environment variable cannot grant this permission.
+
+For a matching session ID and direct child with a Git worktree file, AO records only that folder in Grok's `trusted_folders.toml` before launch. Existing denials, malformed files and linked files block this step. Removing the variable stops new grants. Revoke previous decisions separately in Grok. This does not grant standalone sessions or nested directories automatic trust.
+
 ## Provenance and verification
 
 The Go terminal adapter and version parser are adapted from [OrchestratorInc/agent-orchestrator](https://github.com/OrchestratorInc/agent-orchestrator/tree/3fe8abb735f19c7e4d331387a40909c2ae2f8849/backend/internal/adapters/agent/grok) under Apache-2.0. The fork uses its own readiness rules, interactive sandbox options and managed installer. It does not import the upstream credential-file parser.

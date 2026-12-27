@@ -513,13 +513,13 @@ func (c *commandContext) preflightSpawnAgentAuth(ctx context.Context, cmd *cobra
 	snapshot := readiness.Agents[0]
 	if agentID == "grok" {
 		if snapshot.Installation.State == "not_installed" {
-			return fmt.Errorf("Grok Build is missing. Run ao agent install grok")
+			return fmt.Errorf("spawn: Grok Build is missing. Run ao agent install grok")
 		}
 		if snapshot.Installation.State != "installed" {
-			return fmt.Errorf("Grok Build launch blocked: %s", snapshot.Installation.Reason)
+			return fmt.Errorf("spawn: Grok Build launch blocked: %s", snapshot.Installation.Reason)
 		}
 		if snapshot.Authentication.State != "authorized" || snapshot.EffectiveReadiness != "ready" {
-			return fmt.Errorf("Grok Build login unconfirmed. Sign in through Settings and check grok usage --json")
+			return fmt.Errorf("spawn: Grok Build login unconfirmed. Sign in through Settings and check grok usage --json")
 		}
 		return nil
 	}

@@ -230,8 +230,10 @@ type AgentOperation string
 
 const (
 	// AgentOperationInstall requests a first-time installation.
-	AgentOperationInstall   AgentOperation = "install"
-	AgentOperationPin       AgentOperation = "pin"
+	AgentOperationInstall AgentOperation = "install"
+	// AgentOperationPin selects a verified managed release.
+	AgentOperationPin AgentOperation = "pin"
+	// AgentOperationUninstall removes the active managed release.
 	AgentOperationUninstall AgentOperation = "uninstall"
 	// AgentOperationReinstall requests an explicit rebuild of an existing installation.
 	AgentOperationReinstall AgentOperation = "reinstall"

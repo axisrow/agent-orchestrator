@@ -28,7 +28,7 @@ func TestGrokSymlinkLaunchAndRecovery(t *testing.T) {
 case "$2" in
 --version) echo "grok $TEST_VERSION (public release 1.0.116)" ;;
 --help) echo "Grok Build --permission-mode --resume --rules --no-alt-screen $TEST_SANDBOX models" ;;
-usage) echo "$TEST_USAGE" ;;
+usage) [ "$TEST_USAGE" != "offline" ] || exit 1; echo "$TEST_USAGE" ;;
 models) echo "$TEST_AUTH"; echo "Available models: grok";;
 --no-alt-screen) [ "$3 $4" = "--sandbox enabled" ] || exit 2
 if [ "$5" = "-r" ]; then echo "resume $6"; else read task; echo "task $task"; fi ;;
@@ -62,12 +62,12 @@ esac
 		}
 	}
 	t.Setenv("TEST_AUTH", "You are logged in with a Grok account.")
-	for _, usage := range []string{"", "{}", `{"authenticated":false,"limit":100}`, `{"error":"unavailable"}`} {
+	for _, usage := range []string{"offline", "", "{}", `{"authenticated":false,"limit":100}`, `{"error":"unavailable"}`} {
 		t.Setenv("TEST_USAGE", usage)
 		if status, err := New().AuthStatus(ctx); err != nil || status != ports.AgentAuthStatusConfigured {
 			t.Fatalf("unverified account %v %v", status, err)
 		}
-		if _, err := New().GetLaunchCommand(ctx, ports.LaunchConfig{}); !errors.Is(err, ports.ErrAgentAuthRequired) {
+		if _, err := New().GetLaunchCommand(ctx, ports.LaunchConfig{}); !errors.Is(err, ports.ErrAgentAuthRequired) || !strings.Contains(err.Error(), "plan unconfirmed") {
 			t.Fatal(err)
 		}
 	}

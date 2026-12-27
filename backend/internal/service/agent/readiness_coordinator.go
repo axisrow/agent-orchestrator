@@ -584,23 +584,26 @@ func (c *readinessCoordinator) checkInstallation(item agentregistry.HarnessAgent
 	var err error
 	if resolver, ok := item.Agent.(ports.AgentBinaryPresenceResolver); presenceOnly && ok {
 		path, err = resolver.ResolveBinaryPresence(ctx)
-	} else if resolver, ok := item.Agent.(ports.AgentVersionResolver); ok {
-		var version string
-		path, version, err = resolver.InstalledVersion(ctx)
-		if err == nil && path != "" {
-			observation := successfulInstallation(attempted, domain.AgentInstallationInstalled, domain.AgentReadinessReasonInstalled, item.Manifest.Name+" is installed.")
-			observation.Version = version
-			return observation, false
-		}
-		if errors.Is(err, ports.ErrAgentIncompatible) {
-			observation := successfulInstallation(attempted, domain.AgentInstallationUnknown, "incompatible", err.Error())
-			observation.Version = version
-			return observation, false
-		}
-	} else if resolver, ok := item.Agent.(ports.AgentBinaryResolver); ok {
-		path, err = resolver.ResolveBinary(ctx)
 	} else {
-		return successfulInstallation(attempted, domain.AgentInstallationUnknown, domain.AgentReadinessReasonInstallCheckUnsupported, "Installation checks are not supported for this harness."), false
+		switch resolver := item.Agent.(type) {
+		case ports.AgentVersionResolver:
+			var version string
+			path, version, err = resolver.InstalledVersion(ctx)
+			if err == nil && path != "" {
+				observation := successfulInstallation(attempted, domain.AgentInstallationInstalled, domain.AgentReadinessReasonInstalled, item.Manifest.Name+" is installed.")
+				observation.Version = version
+				return observation, false
+			}
+			if errors.Is(err, ports.ErrAgentIncompatible) {
+				observation := successfulInstallation(attempted, domain.AgentInstallationUnknown, "incompatible", err.Error())
+				observation.Version = version
+				return observation, false
+			}
+		case ports.AgentBinaryResolver:
+			path, err = resolver.ResolveBinary(ctx)
+		default:
+			return successfulInstallation(attempted, domain.AgentInstallationUnknown, domain.AgentReadinessReasonInstallCheckUnsupported, "Installation checks are not supported for this harness."), false
+		}
 	}
 	if errors.Is(err, ports.ErrAgentBinaryIdentityUnknown) {
 		return successfulInstallation(attempted, domain.AgentInstallationUnknown, domain.AgentReadinessReasonInstallIdentityPending, item.Manifest.Name+" is present but its identity has not been confirmed."), false
