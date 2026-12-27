@@ -48,22 +48,21 @@ GitHub approval or change request. Use `ao review pr <url> --mode standalone`
 for the same behavior.
 Omit the URL to see saved jobs, or expand **Standalone PR reviews** in Overview.
 AO launches its regular read-only Claude Code reviewer with the existing
-sign-in or app-wide gateway settings. No project, worker, or additional key
+Z.AI Coding Plan sign-in. No project, worker, or additional key
 is required. Only request reviews for repositories authorized for this provider.
 The reviewer gets the exact base-to-head diff in a private directory. Missing
 patches, comparisons with 300 or more files, and diffs exceeding 256 KiB
 block review. Set `AO_STANDALONE_REVIEW_CAPACITY` on the daemon to limit
 concurrent jobs (default 2, maximum 32).
 
-For isolated standalone review on Debian Linux amd64, set
+Standalone review requires isolation on Debian Linux amd64. Set
 `AO_STANDALONE_REVIEW_SANDBOX=bwrap` on the **daemon** before startup.
 It requires bubblewrap with unprivileged user namespaces, systemd socket
 utilities, a native Claude Code binary and an existing paired Z.AI Coding
 Plan gateway login for `https://api.z.ai/api/anthropic`. AO checks the
-configuration before queuing and again at launch. An unsupported setting
-or unavailable sandbox fails the request. There is no unconfined retry.
-Leaving the option unset retains the normal shared account environment
-and does not isolate the reviewer from host files or local services.
+configuration before queuing and again at launch. A missing or unsupported
+setting or an unavailable sandbox blocks the request. There is no unconfined
+retry. Reviewing a worker session does not require this setting.
 
 The isolated reviewer has a fresh home and private PID and network
 namespaces. Its two local connections carry the current run's submit and
@@ -90,8 +89,11 @@ If sign-in is required, reconnect GitHub on the machine running AO
 (`gh auth login`) or sign in to Claude Code in AO as directed, then resubmit
 the URL. If GitHub denied the comment, check the account's permission to comment.
 Resubmitting the same head and base reuses the saved verdict without a model
-call. When the outcome is uncertain, AO checks for its own matching comment
-without posting again. Check `ao review standalone` for the link or error.
+call. After an uncertain response, AO uses GitHub's GraphQL viewer to verify
+the current account or bot. The author's ID and login, full comment and run
+marker must match. If verification fails, the outcome remains uncertain and
+resubmitting checks again without posting. Check `ao review standalone` for
+the link or error.
 
 Approval ends the job. A claim alone cannot prove which session originally
 implemented the change. When routing is blocked, verify the original AO or

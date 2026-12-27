@@ -707,12 +707,16 @@ const reviewerPermissionDenyMessage = "AO headless reviewer: no human can answer
 	"and the exact single-line `printf '%s' '<review markdown>' | ao review submit ...` command from the review task. " +
 	"AO publishes the GitHub review; do not run gh api."
 
+// Preserve simple unquoted paths. All other paths must be one nonempty
+// single-quoted shell word. Only the literal apostrophe escape may break it.
+const standaloneCommentPath = `(?:[A-Za-z0-9_./-]+|'(?:[^'\x00\r\n]|'\\'')+')`
+
 // Independent reviewers cannot pick up a worker's task or name a session.
 // Require at least one inline finding for changes_requested and none for
 // approved, matching SubmitStandalone before admitting a shell invocation.
 var standaloneSubmitCommand = regexp.MustCompile(`^printf '%s' ` + reviewerSubmitJSONLiteral +
 	` \| ao review submit --run ([A-Za-z0-9_-]+) --verdict (?:approved --body -|changes_requested --body -` +
-	`(?: --comment-path [A-Za-z0-9_./-]+ --comment-line [1-9][0-9]* --comment-body ` + reviewerSubmitJSONLiteral + `)+)$`)
+	`(?: --comment-path ` + standaloneCommentPath + ` --comment-line [1-9][0-9]* --comment-body ` + reviewerSubmitJSONLiteral + `)+)$`)
 
 // reviewerPermissionDecision answers a Claude Code reviewer's PermissionRequest:
 // allow the exact submit shapes, deny everything else so the session degrades

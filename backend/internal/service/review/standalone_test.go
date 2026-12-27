@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
@@ -67,6 +68,9 @@ func (f *standaloneFixture) FindPublishedReview(_ context.Context, _ ports.SCMPR
 }
 
 func TestStandaloneAdmissionAndRecovery(t *testing.T) {
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	t.Setenv("ANTHROPIC_BASE_URL", agentlaunch.StandaloneGateway)
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "fixture")
 	ctx := t.Context()
 	st, err := sqlite.Open(t.TempDir())
 	if err != nil {
@@ -75,7 +79,8 @@ func TestStandaloneAdmissionAndRecovery(t *testing.T) {
 	defer st.Close()
 	f := &standaloneFixture{started: make(chan reviewcore.LaunchSpec, 8), proceed: make(chan struct{})}
 	f.base.Store(strings.Repeat("b", 40))
-	svc := New(reviewcore.New(reviewcore.Deps{Launcher: f}), st, WithReviewPublisher(f), WithStandalone(ctx, st, f, t.TempDir(), 1))
+	engine := reviewcore.New(reviewcore.Deps{Launcher: f, CheckStandaloneSandbox: func(context.Context, string) error { return nil }})
+	svc := New(engine, st, WithReviewPublisher(f), WithStandalone(ctx, st, f, t.TempDir(), 1))
 	f.svc = svc
 	const url = "https://github.com/o/r/pull/42"
 	for _, bad := range []string{"42", "https://example.com/o/r/pull/42", "https://github.com/o/../pull/42", url + "?other"} {

@@ -684,7 +684,7 @@ func (c *commandContext) submitReview(cmd *cobra.Command, args []string, opts re
 			return usageError{errors.New("--body only accepts - (stdin): pipe the review Markdown from stdin, or pass a staged file with --body-file <path>")}
 		}
 	}
-	findings, err := pairReviewFindings(opts.commentPaths, opts.commentLines, opts.commentBodys)
+	findings, err := pairReviewFindings(opts.commentPaths, opts.commentLines, opts.commentBodys, standalone != "")
 	if err != nil {
 		return err
 	}
@@ -785,7 +785,7 @@ func (c *commandContext) submitReviewBatch(cmd *cobra.Command, session string, o
 // finding, and any incomplete group is rejected instead of silently reordered.
 // Finding bodies are single-line by contract — multi-line prose belongs in the
 // review body, not in shell-quoted flag values.
-func pairReviewFindings(paths []string, lines []int, bodys []string) ([]submitReviewComment, error) {
+func pairReviewFindings(paths []string, lines []int, bodys []string, literalPaths bool) ([]submitReviewComment, error) {
 	if len(paths) == 0 && len(lines) == 0 && len(bodys) == 0 {
 		return nil, nil
 	}
@@ -794,10 +794,14 @@ func pairReviewFindings(paths []string, lines []int, bodys []string) ([]submitRe
 	}
 	findings := make([]submitReviewComment, 0, len(paths))
 	for i := range paths {
-		findPath := strings.TrimSpace(paths[i])
+		// A standalone diff may name a file with leading or trailing spaces.
+		findPath := paths[i]
+		if !literalPaths {
+			findPath = strings.TrimSpace(findPath)
+		}
 		findBody := bodys[i]
 		switch {
-		case findPath == "":
+		case strings.TrimSpace(findPath) == "":
 			return nil, usageError{fmt.Errorf("inline finding %d: --comment-path must not be blank", i+1)}
 		case strings.ContainsAny(findPath, "\n\r"):
 			return nil, usageError{fmt.Errorf("inline finding %d: --comment-path must be a single line", i+1)}

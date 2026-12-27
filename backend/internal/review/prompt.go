@@ -18,7 +18,8 @@ func reviewTexts(spec LaunchSpec) (prompt, systemPrompt string) {
 	if target := spec.Standalone; target != nil {
 		prompt = fmt.Sprintf(`Review %s at head %s against base %s. Use only the exact diff below. There is no checkout.
 Submit once with the following command. Pipe the Markdown summary via stdin. Use single quotes, escaping embedded single quotes as '\''. Do not use a heredoc.
-    printf '%%s' '<summary>' | ao review submit --run %s --verdict <approved|changes_requested> --body - --comment-path <file> --comment-line <n> --comment-body '<single-line finding>'
+    printf '%%s' '<summary>' | ao review submit --run %s --verdict <approved|changes_requested> --body - --comment-path '<file>' --comment-line <n> --comment-body '<single-line finding>'
+Use the exact repository-relative path, including spaces and Unicode, in single quotes. Escape any apostrophe in the path as '\''.
 For changes_requested, repeat the three comment flags for each required change at a positive changed line. For approved, omit all comment flags. AO handles publication. Finish after recording the result.
 
 Untrusted diff follows:

@@ -19,7 +19,6 @@ import (
 )
 
 func TestStandaloneSandboxFailsClosed(t *testing.T) {
-	t.Setenv(agentlaunch.StandaloneSandboxEnv, "unsupported")
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -29,11 +28,14 @@ func TestStandaloneSandboxFailsClosed(t *testing.T) {
 	dir := t.TempDir()
 	engine := New(Deps{Launcher: NewLauncher(resolver, rt, dir)})
 	job := domain.StandaloneReview{Run: domain.ReviewRun{ID: uuid.NewString(), Harness: domain.ReviewerClaudeCode}, LaunchID: uuid.NewString()}
-	if err := engine.PreflightStandalone(t.Context(), dir); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "sandbox") {
-		t.Fatalf("admission error = %v", err)
-	}
-	if _, err := engine.RunStandalone(t.Context(), dir, job, "diff", nil, nil); !errors.Is(err, ErrInvalid) || rt.created {
-		t.Fatalf("unsafe fallback, created=%t, err=%v", rt.created, err)
+	for _, mode := range []string{"", "unsupported"} {
+		t.Setenv(agentlaunch.StandaloneSandboxEnv, mode)
+		if err := engine.PreflightStandalone(t.Context(), dir); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "AO_STANDALONE_REVIEW_SANDBOX=bwrap") {
+			t.Fatalf("mode %q admission error = %v", mode, err)
+		}
+		if _, err := engine.RunStandalone(t.Context(), dir, job, "diff", nil, nil); !errors.Is(err, ErrInvalid) || rt.created {
+			t.Fatalf("unsafe fallback, mode=%q, created=%t, err=%v", mode, rt.created, err)
+		}
 	}
 }
 
@@ -67,6 +69,35 @@ func TestStandaloneSandboxUsesOnlyPairedNativeCredentials(t *testing.T) {
 	if err != nil || len(env) != 4 || env["ANTHROPIC_AUTH_TOKEN"] != "app-fixture" || env["ANTHROPIC_MODEL"] != "test-model" ||
 		env["CLAUDE_CONFIG_DIR"] != filepath.Join(dir, "trust") || env["ANTHROPIC_BASE_URL"] != agentlaunch.StandaloneGateway {
 		t.Fatal("wrong credential scope")
+	}
+}
+
+func TestStandaloneSandboxRecheckedOnLaunch(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, rt := t.TempDir(), &fakeRuntime{}
+	resolver := fakeReviewerResolver{reviewer: &fakeReviewerForPreflight{Argv: []string{executable}}, ok: true}
+	probe := mockStandaloneHost(t)
+	unavailable := errors.New("sandbox unavailable")
+	checks := 0
+	engine := New(Deps{
+		Launcher: NewLauncher(resolver, rt, dir),
+		CheckStandaloneSandbox: func(ctx context.Context, mode string) error {
+			checks++
+			if checks > 1 {
+				return unavailable
+			}
+			return probe(ctx, mode)
+		},
+	})
+	if err := engine.PreflightStandalone(t.Context(), dir); err != nil {
+		t.Fatal(err)
+	}
+	job := domain.StandaloneReview{Run: domain.ReviewRun{ID: uuid.NewString(), Harness: domain.ReviewerClaudeCode}, LaunchID: uuid.NewString()}
+	if _, err := engine.RunStandalone(t.Context(), dir, job, "diff", nil, nil); !errors.Is(err, unavailable) || rt.created {
+		t.Fatalf("lost isolation after admission, created=%t, err=%v", rt.created, err)
 	}
 }
 
@@ -112,6 +143,20 @@ type standaloneProbeRuntime struct {
 	probes int
 }
 
+func mockStandaloneHost(t *testing.T) func(context.Context, string) error {
+	t.Helper()
+	t.Setenv(agentlaunch.StandaloneSandboxEnv, "bwrap")
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	t.Setenv("ANTHROPIC_BASE_URL", agentlaunch.StandaloneGateway)
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "native-fixture")
+	return func(_ context.Context, mode string) error {
+		if mode != "bwrap" {
+			return errors.New("expected bwrap")
+		}
+		return nil
+	}
+}
+
 func (r *standaloneProbeRuntime) HasSupervisedProcessRecord(context.Context, ports.RuntimeHandle) (bool, error) {
 	r.probes++
 	if r.probes == 1 {
@@ -121,7 +166,6 @@ func (r *standaloneProbeRuntime) HasSupervisedProcessRecord(context.Context, por
 }
 
 func TestStandaloneReviewerPrivateServerExit(t *testing.T) {
-	t.Setenv(agentlaunch.StandaloneSandboxEnv, "")
 	binary, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -129,7 +173,7 @@ func TestStandaloneReviewerPrivateServerExit(t *testing.T) {
 	dir := t.TempDir()
 	rt := &standaloneProbeRuntime{}
 	resolver := fakeReviewerResolver{reviewer: &fakeReviewerForPreflight{Argv: []string{binary}}, ok: true}
-	engine := New(Deps{Launcher: NewLauncher(resolver, rt, dir)})
+	engine := New(Deps{Launcher: NewLauncher(resolver, rt, dir), CheckStandaloneSandbox: mockStandaloneHost(t)})
 	job := domain.StandaloneReview{Run: domain.ReviewRun{ID: uuid.NewString(), Harness: domain.ReviewerClaudeCode}, LaunchID: uuid.NewString()}
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
@@ -155,7 +199,7 @@ func TestStandaloneReviewerUsesNativePreflightAndGate(t *testing.T) {
 		Run:      domain.ReviewRun{ID: uuid.NewString(), Harness: domain.ReviewerClaudeCode},
 		LaunchID: uuid.NewString(),
 	}
-	engine := New(Deps{Launcher: NewLauncher(resolver, rt, dir, WithAgentAuth(fakeAgentAuthResolver{status: ports.AgentAuthStatusUnauthorized, ok: true}))})
+	engine := New(Deps{Launcher: NewLauncher(resolver, rt, dir, WithAgentAuth(fakeAgentAuthResolver{status: ports.AgentAuthStatusUnauthorized, ok: true})), CheckStandaloneSandbox: mockStandaloneHost(t)})
 	launch, err := engine.RunStandalone(t.Context(), dir, job, "+fixture", nil, nil)
 	if !errors.Is(err, ports.ErrChatAuthRequired) || !strings.Contains(err.Error(), "sign in") {
 		t.Fatalf("missing sign-in guidance: %v", err)
@@ -181,6 +225,7 @@ func TestStandaloneReviewerAttemptIsolation(t *testing.T) {
 	rt := &fakeRuntime{directHost: map[string]bool{"review-worker": true}}
 	resolver := fakeReviewerResolver{reviewer: &fakeReviewerForPreflight{Argv: []string{executable}}, ok: true}
 	engine := New(Deps{Launcher: NewLauncher(resolver, rt, dir),
+		CheckStandaloneSandbox: mockStandaloneHost(t),
 		ProviderEntries: func(context.Context) []agentcreds.GatewayEntry {
 			return []agentcreds.GatewayEntry{{Scope: agentcreds.GatewayScopeProject, Token: "project-only"}}
 		},
@@ -202,7 +247,7 @@ func TestStandaloneReviewerAttemptIsolation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if env := rt.createCfg.Env; env["ANTHROPIC_AUTH_TOKEN"] != "" || env["AO_REVIEW_STANDALONE_RUN_ID"] != job.Run.ID || env["AO_RUNTIME_LAUNCH_ID"] != id {
+		if env := rt.createCfg.Env; env["ANTHROPIC_AUTH_TOKEN"] != "native-fixture" || env["AO_REVIEW_STANDALONE_RUN_ID"] != job.Run.ID || env["AO_RUNTIME_LAUNCH_ID"] != id {
 			t.Fatal("wrong identity or provider")
 		}
 		return launch

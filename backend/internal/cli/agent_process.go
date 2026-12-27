@@ -11,8 +11,6 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
-
-	"github.com/aoagents/agent-orchestrator/backend/internal/envfilter"
 )
 
 const supervisedExitReportTimeout = 5 * time.Second
@@ -70,6 +68,9 @@ func newAgentProcessSuperviseCommand(ctx *commandContext) *cobra.Command {
 			if activityReviewID == "" {
 				activityReviewID = reviewID
 			}
+			if os.Getenv(envStandaloneReviewRunID) != "" && !confined {
+				return fmt.Errorf("standalone review blocked: missing sandbox flag")
+			}
 			ctx.runSupervisedProcess(cmd.Context(), sessionID, activityReviewID, launchID, args, confined)
 			return nil
 		},
@@ -97,11 +98,6 @@ func (c *commandContext) runSupervisedProcess(ctx context.Context, sessionID, re
 		}
 	} else {
 		child = exec.CommandContext(ctx, argv[0], argv[1:]...) //nolint:gosec,forbidigo // interactive CLI child must inherit the caller's console.
-		// Recheck at the last exec boundary, including after a shell or PTY
-		// host has reconstructed its environment.
-		if os.Getenv(envStandaloneReviewRunID) != "" {
-			child.Env = envfilter.WithoutSCMCredentials(os.Environ())
-		}
 	}
 	child.Stdin = c.deps.In
 	child.Stdout = c.deps.Out

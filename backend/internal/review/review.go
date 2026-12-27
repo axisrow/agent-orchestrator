@@ -20,6 +20,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/pkg/agentcreds"
@@ -123,6 +124,10 @@ type Deps struct {
 	// pin resolves against. Nil means none are configured.
 	ProviderEntries func(ctx stdctx.Context) []agentcreds.GatewayEntry
 
+	// CheckStandaloneSandbox probes OS support. The supervisor always confines
+	// standalone launches, even when a test supplies a fake host probe.
+	CheckStandaloneSandbox func(stdctx.Context, string) error
+
 	// Clock and NewID are injectable for deterministic tests.
 	Clock func() time.Time
 	NewID func() string
@@ -142,7 +147,8 @@ type Engine struct {
 	chatRecoveryDone <-chan struct{}
 
 	// providerEntries supplies the stored gateway entries (see Deps.ProviderEntries).
-	providerEntries func(ctx stdctx.Context) []agentcreds.GatewayEntry
+	providerEntries        func(ctx stdctx.Context) []agentcreds.GatewayEntry
+	checkStandaloneSandbox func(stdctx.Context, string) error
 
 	// triggerMu guards triggerLocks; triggerLocks holds one mutex per worker
 	// session so concurrent Trigger calls for the same worker serialise (see
@@ -163,6 +169,9 @@ func New(d Deps) *Engine {
 	if newID == nil {
 		newID = uuid.NewString
 	}
+	if d.CheckStandaloneSandbox == nil {
+		d.CheckStandaloneSandbox = agentlaunch.CheckStandaloneSandbox
+	}
 	return &Engine{
 		store:        d.Store,
 		harnessUse:   d.HarnessUse,
@@ -176,7 +185,8 @@ func New(d Deps) *Engine {
 
 		chatRecoveryDone: d.ChatRecoveryDone,
 
-		providerEntries: d.ProviderEntries,
+		providerEntries:        d.ProviderEntries,
+		checkStandaloneSandbox: d.CheckStandaloneSandbox,
 	}
 }
 

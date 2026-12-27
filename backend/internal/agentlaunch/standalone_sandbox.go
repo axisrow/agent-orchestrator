@@ -51,7 +51,7 @@ func StandaloneSandboxArgs() []string {
 // confinement cannot run. Probe only trusted system tools with an empty home.
 func CheckStandaloneSandbox(ctx context.Context, mode string) error {
 	if mode != "bwrap" || runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
-		return errors.New("standalone sandbox requires AO_STANDALONE_REVIEW_SANDBOX=bwrap on Debian Linux amd64")
+		return errors.New("standalone sandbox requires AO_STANDALONE_REVIEW_SANDBOX=bwrap on the AO daemon. Set it on a Debian Linux amd64 host and restart the daemon")
 	}
 	args := append(StandaloneSandboxArgs(), "--remount-ro", "/", "/bin/bash", "--noprofile", "--norc", "-c",
 		"systemd-socket-activate --version && /usr/lib/systemd/systemd-socket-proxyd --version")
