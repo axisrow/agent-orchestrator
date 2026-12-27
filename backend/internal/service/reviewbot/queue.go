@@ -27,7 +27,8 @@ type Store interface {
 
 // Reviewer evaluates an immutable comparison and previous findings without a worker.
 type Reviewer interface {
-	Review(context.Context, domain.StandaloneReview, bot.Snapshot, []domain.ReviewFinding) (bot.Result, domain.ReviewerHarness, string, error)
+	Preflight(context.Context) error
+	Review(context.Context, *domain.StandaloneReview, string, func(context.Context, domain.StandaloneReview) error) error
 }
 
 // Executor verifies and contacts the original implementation session.
@@ -67,6 +68,7 @@ type control struct {
 }
 
 type metadata struct {
+	Submitted                                                                             *submission `json:",omitempty"`
 	CanPublish                                                                            bool
 	ContextHash                                                                           string
 	Lookups, Deferrals                                                                    int
@@ -98,6 +100,10 @@ var (
 	ErrOwner = errors.New("review bot: no verified original executor")
 	// ErrQuota defers review when no eligible subscription has verified capacity.
 	ErrQuota = errors.New("review bot: no eligible subscription with verified quota")
+	// ErrAuth indicates that the existing native sign-in is missing.
+	ErrAuth = errors.New("review bot: sign in to the existing Claude Code coding plan in AO")
+	// ErrIsolation blocks execution without the native standalone sandbox.
+	ErrIsolation = errors.New("review bot: AO_STANDALONE_REVIEW_SANDBOX=bwrap and working isolation are required")
 	// ErrRunner reports that the requested reviewer could not complete the run.
 	ErrRunner = errors.New("review bot: native reviewer unavailable")
 )
@@ -449,7 +455,7 @@ func (s *Service) Run(ctx context.Context) {
 }
 
 func reason(err error) string {
-	for _, e := range []error{bot.ErrStale, bot.ErrRejected, bot.ErrDenied, bot.ErrRate, bot.ErrIncomplete, bot.ErrEvidence, ErrQuota, ErrRunner, ErrOwner, ErrFull, ErrConflict, context.DeadlineExceeded, context.Canceled} {
+	for _, e := range []error{bot.ErrStale, bot.ErrRejected, bot.ErrDenied, bot.ErrRate, bot.ErrIncomplete, bot.ErrEvidence, ErrQuota, ErrAuth, ErrIsolation, ErrRunner, ErrOwner, ErrFull, ErrConflict, context.DeadlineExceeded, context.Canceled} {
 		if errors.Is(err, e) {
 			return e.Error()
 		}
@@ -532,7 +538,24 @@ func (s *Service) saveAttempt(ctx context.Context, j domain.StandaloneReview, m 
 	if err != nil {
 		return err
 	}
-	if st.Meta[j.Run.ID].LaunchID != m.LaunchID || s.active != j.Run.ID {
+	if s.active != j.Run.ID {
+		return bot.ErrStale
+	}
+	if token := st.Meta[j.Run.ID].LaunchID; token != m.LaunchID {
+		// Cancellation invalidates the claim before StopStandalone finishes.
+		// Only the active run can own the private handle. Release it after
+		// confirmed teardown without restoring any superseded state or verdict.
+		if token == "" && j.LaunchID == "" && j.HandleID == "" {
+			for _, current := range st.Jobs {
+				if current.Run.ID == j.Run.ID && current.BotScope == j.BotScope && current.LaunchID != "" {
+					current.LaunchID, current.HandleID = "", ""
+					if err := s.save(ctx, st, current); err != nil {
+						return err
+					}
+					break
+				}
+			}
+		}
 		return bot.ErrStale
 	}
 	st.Meta[j.Run.ID] = m

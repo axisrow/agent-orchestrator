@@ -195,9 +195,3 @@ type ReviewCommandSpec struct {
 type ReviewerResolver interface {
 	Reviewer(harness domain.ReviewerHarness) (Reviewer, bool)
 }
-
-// BotSnapshotReviewer reads an immutable bundle without an SCM or submit capability.
-// Standalone interactive reviewers continue to use Reviewer through RunStandalone.
-type BotSnapshotReviewer interface {
-	ReviewSnapshot(context.Context, string, string) ([]byte, error)
-}

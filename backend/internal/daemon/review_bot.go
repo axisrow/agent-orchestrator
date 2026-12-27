@@ -8,15 +8,9 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"strings"
 
-	claude "github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/claudecode"
-	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/codex"
-	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/reviewer/subscription"
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/reviewgateway"
-	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/lifecycle"
-	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	reviewsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/review"
 	svc "github.com/aoagents/agent-orchestrator/backend/internal/service/reviewbot"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
@@ -24,9 +18,8 @@ import (
 
 type botSettings struct {
 	svc.Config
-	Gateway  reviewgateway.Config
-	Profiles []svc.Profile
-	Origins  []svc.Origin
+	Gateway reviewgateway.Config
+	Origins []svc.Origin
 }
 
 func readBotSettings(path string) (botSettings, error) {
@@ -44,18 +37,13 @@ func readBotSettings(path string) (botSettings, error) {
 	}
 	d := json.NewDecoder(bytes.NewReader(raw))
 	d.DisallowUnknownFields()
-	if d.Decode(&c) != nil || d.Decode(new(any)) != io.EOF || !c.Scope.Valid() || len(c.Profiles) == 0 || len(c.Profiles) > 8 {
+	if d.Decode(&c) != nil || d.Decode(new(any)) != io.EOF || !c.Scope.Valid() {
 		return c, svc.ErrDisabled
-	}
-	for _, p := range c.Profiles {
-		if !p.Valid() {
-			return c, svc.ErrDisabled
-		}
 	}
 	return c, nil
 }
 
-func startReviewBot(ctx context.Context, dataDir, codexHome string, accounts svc.Subscriptions, gate ports.CodexOperationGate, service reviewsvc.Manager, store *sqlite.Store, manager sessionLifecycle, lcm *lifecycle.Manager, log *slog.Logger) {
+func startReviewBot(ctx context.Context, service reviewsvc.Manager, store *sqlite.Store, manager sessionLifecycle, lcm *lifecycle.Manager, log *slog.Logger) {
 	path := os.Getenv("AO_REVIEW_BOT_CONFIG")
 	if path == "" {
 		return
@@ -67,7 +55,7 @@ func startReviewBot(ctx context.Context, dataDir, codexHome string, accounts svc
 	}
 	fail := func() {
 		// Reserve the opted-in URL even when the gateway cannot be initialized.
-		_, _ = reviews.AttachBot(svc.Config{}, store, nil, svc.Native{}, nil)
+		_, _ = reviews.AttachBot(svc.Config{}, store, nil, nil)
 		log.Error("review bot disabled by invalid configuration")
 	}
 	c, err := readBotSettings(path)
@@ -81,24 +69,9 @@ func startReviewBot(ctx context.Context, dataDir, codexHome string, accounts svc
 		fail()
 		return
 	}
-	claudeHome := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR"))
-	if claudeHome == "" {
-		if home, err := os.UserHomeDir(); err == nil {
-			claudeHome = filepath.Join(home, ".claude")
-		}
-	}
-	native := svc.Native{Dir: dataDir, Accounts: accounts, Profiles: c.Profiles, Gate: gate,
-		DeviceHomes: map[domain.AgentAccountProvider]string{domain.AgentAccountProviderCodex: codexHome, domain.AgentAccountProviderClaude: claudeHome},
-		Runner: func(p svc.Profile, home string) ports.BotSnapshotReviewer {
-			bin := claude.New().ResolveBinary
-			if p.Harness == domain.ReviewerCodex {
-				bin = codex.New().ResolveBinary
-			}
-			return subscription.Snapshot{Home: home, Harness: p.Harness, Model: p.Model, Binary: bin}
-		}}
 	sender, _ := manager.(svc.Messenger)
 	x := svc.LocalExecutor{Scope: c.Scope, Origins: c.Origins, Store: store, Sender: sender}
-	b, err := reviews.AttachBot(c.Config, store, gateway, native, x)
+	b, err := reviews.AttachBot(c.Config, store, gateway, x)
 	if err != nil {
 		fail()
 		return

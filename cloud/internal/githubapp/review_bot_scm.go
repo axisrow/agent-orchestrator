@@ -246,7 +246,7 @@ func (b botReader) publish(ctx context.Context, q bot.Request) (bot.Proof, error
 		return none, bot.ErrDenied
 	}
 	revision := fmt.Sprintf("%d:%s:%s", q.Target.Number, q.Target.Head, q.Target.Base)
-	if err := a.store.ReserveReview(ctx, key, revision, p.RunID, fmt.Sprintf("%x", sha256.Sum256(encoded)), q.Op == "retry"); err != nil {
+	if err := a.store.ReserveReview(ctx, key, revision, p.RunID, fmt.Sprintf("%x", sha256.Sum256(encoded))); err != nil {
 		return none, err
 	}
 	var created botReview

@@ -2,98 +2,108 @@ package reviewbot
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
-	"math"
-	"regexp"
+	"fmt"
+	"io"
+	"strings"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
-	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
-	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
 	bot "github.com/aoagents/agent-orchestrator/backend/pkg/reviewbot"
 )
 
-// Profile binds a harness and model to one configured AO account.
-type Profile struct {
-	Harness          domain.ReviewerHarness
-	Model, AccountID string
-}
-
-var modelName = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
-
-// Valid checks the harness, model identifier and explicit account selection.
-func (p Profile) Valid() bool {
-	return (p.Harness == domain.ReviewerCodex || p.Harness == domain.ReviewerClaudeCode) && modelName.MatchString(p.Model) && p.AccountID != ""
-}
-
-// Subscriptions provides account homes and current quota for subscription logins.
-type Subscriptions interface {
-	ReviewSubscription(context.Context, string, domain.AgentAccountProvider, string) (string, domain.AgentAccountLimits, error)
-}
-
-// Native adapts the shared AO review engine to the bot evidence contract.
-type Native struct {
-	Engine      *reviewcore.Engine
-	Dir         string
-	Accounts    Subscriptions
-	Profiles    []Profile
-	DeviceHomes map[domain.AgentAccountProvider]string
-	Gate        ports.CodexOperationGate
-	Runner      func(Profile, string) ports.BotSnapshotReviewer
-}
-
-func usable(l domain.AgentAccountLimits) bool {
-	if len(l.Windows) == 0 || l.ExtraUsage != nil && l.ExtraUsage.Enabled {
+// Use the ordinary standalone submit endpoint and flags. Only the summary
+// and each finding's body carry additional, untrusted evidence for AO Mate.
+// Path, line and verdict are supplied once, by the existing scoped command.
+func decodeField(raw string, out any) bool {
+	if len(raw) > 64<<10 {
 		return false
 	}
-	for _, w := range l.Windows {
-		if math.IsNaN(w.UsedPercent) || w.UsedPercent < 0 || w.UsedPercent >= 100 {
-			return false
-		}
-	}
-	return true
+	d := json.NewDecoder(strings.NewReader(raw))
+	d.DisallowUnknownFields()
+	return d.Decode(out) == nil && d.Decode(new(any)) == io.EOF
 }
 
-// Review selects an eligible subscription and validates its result against the supplied snapshot.
-func (n Native) Review(ctx context.Context, j domain.StandaloneReview, snap bot.Snapshot, old []domain.ReviewFinding) (bot.Result, domain.ReviewerHarness, string, error) {
+func submittedEvidence(run domain.ReviewRun, snap bot.Snapshot) (bot.Result, error) {
+	var summary struct{ Body, Coverage string }
+	if !decodeField(run.Body, &summary) || len(run.Findings) > 50 {
+		return bot.Result{}, bot.ErrEvidence
+	}
+	result := bot.Result{Verdict: string(run.Verdict), Body: summary.Body, Coverage: summary.Coverage, Findings: make([]bot.Finding, 0, len(run.Findings))}
+	for _, comment := range run.Findings {
+		var detail struct{ Body, Severity, Evidence string }
+		if !decodeField(comment.Body, &detail) {
+			return bot.Result{}, bot.ErrEvidence
+		}
+		result.Findings = append(result.Findings, bot.Finding{Path: comment.Path, Line: comment.Line, Body: detail.Body, Severity: detail.Severity, Evidence: detail.Evidence})
+	}
+	raw, err := json.Marshal(result)
+	if err != nil {
+		return bot.Result{}, bot.ErrEvidence
+	}
+	return bot.Validate(raw, snap)
+}
+
+// A submit can be acknowledged immediately before the daemon exits. Persist
+// the validated result in the same transaction as the attempt, then resume
+// only against the identical bundle. Do not call the reviewer a second time.
+type submission struct {
+	InputHash string
+	Result    bot.Result
+}
+
+type reviewInput struct {
+	Snapshot bot.Snapshot
+	Previous []domain.ReviewFinding
+}
+
+func (s *Service) nativeResult(ctx context.Context, j *domain.StandaloneReview, m *metadata, snap bot.Snapshot, old []domain.ReviewFinding) (bot.Result, error) {
 	var empty bot.Result
-	if n.Engine == nil || n.Accounts == nil || n.Runner == nil || j.Run.SessionID != "" || j.Run.AutoInjectReview {
-		return empty, "", "", ErrRunner
-	}
-	data, err := json.Marshal(struct {
-		Snapshot bot.Snapshot
-		Previous []domain.ReviewFinding
-	}{snap, old})
+	data, err := json.Marshal(reviewInput{Snapshot: snap, Previous: old})
 	if err != nil || !bot.SafeInput(data) {
-		return empty, "", "", bot.ErrIncomplete
+		return empty, bot.ErrIncomplete
 	}
-	for _, p := range n.Profiles {
-		if !p.Valid() {
-			return empty, "", "", ErrRunner
-		}
-		provider, _ := domain.AgentAccountProviderFor(domain.AgentHarness(p.Harness))
-		release := func() {}
-		if p.Harness == domain.ReviewerCodex {
-			if n.Gate == nil {
-				continue
+	digest := fmt.Sprintf("%x", sha256.Sum256(data))
+	if j.LaunchID != "" || j.HandleID != "" {
+		// The standalone startup sweep could not prove the old process stopped.
+		return empty, ErrRunner
+	}
+	if m.Submitted == nil {
+		// A full recheck has its own launch. Its temporary verdict must not
+		// overwrite the already-published ledger entry.
+		attempt := domain.StandaloneReview{BaseSHA: j.BaseSHA, BotScope: j.BotScope, Phase: "running",
+			Run: domain.ReviewRun{ID: j.Run.ID, PRURL: j.Run.PRURL, TargetSHA: j.Run.TargetSHA, Harness: domain.ReviewerClaudeCode, Status: domain.ReviewRunRunning}}
+		save := func(writeCtx context.Context, a domain.StandaloneReview) error {
+			if a.LaunchID == "" || a.Run.ID != j.Run.ID || a.BotScope != j.BotScope || a.BaseSHA != j.BaseSHA || a.Run.TargetSHA != j.Run.TargetSHA || a.Run.PRURL != j.Run.PRURL || a.Run.SessionID != "" || a.Run.AutoInjectReview {
+				return bot.ErrDenied
 			}
-			release, err = n.Gate.AcquireShared(ctx)
-			if err != nil {
-				return empty, "", "", ErrRunner
+			job, meta := *j, *m
+			job.LaunchID, job.HandleID = a.LaunchID, a.HandleID
+			job.Run.Harness = domain.ReviewerClaudeCode
+			if a.Run.Verdict != domain.VerdictNone {
+				result, err := submittedEvidence(a.Run, snap)
+				if err != nil {
+					return err
+				}
+				meta.Submitted = &submission{InputHash: digest, Result: result}
 			}
+			if err := s.saveAttempt(writeCtx, job, meta); err != nil {
+				return err
+			}
+			*j, *m = job, meta
+			return nil
 		}
-		home, limits, err := n.Accounts.ReviewSubscription(ctx, p.AccountID, provider, n.DeviceHomes[provider])
-		if err != nil || home == "" || !usable(limits) {
-			release()
-			continue
-		}
-		j.Run.Harness = p.Harness
-		raw, err := n.Engine.ReviewBotSnapshot(ctx, n.Runner(p, home), n.Dir, j, string(data))
-		release()
+		err = s.engine.Review(ctx, &attempt, string(data), save)
+		j.LaunchID, j.HandleID = attempt.LaunchID, attempt.HandleID
 		if err != nil {
-			return empty, p.Harness, p.Model, ErrRunner
+			return empty, err
 		}
-		result, err := bot.Validate(raw, snap)
-		return result, p.Harness, p.Model, err
 	}
-	return empty, "", "", ErrQuota
+	if m.Submitted == nil {
+		return empty, ErrRunner
+	}
+	if m.Submitted.InputHash != digest {
+		return empty, bot.ErrStale
+	}
+	return m.Submitted.Result, nil
 }

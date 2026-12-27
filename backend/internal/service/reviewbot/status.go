@@ -47,6 +47,28 @@ func (s *Service) Request(ctx context.Context, n int, cmd string) (domain.Standa
 	if !t.Eligible() && cmd != bot.Pause && cmd != bot.Resume && cmd != "cancel" {
 		return empty, bot.ErrStale
 	}
+	// Reconciliation and duplicate commands need no model access. Probe only
+	// new local requests, outside the queue mutex. RunStandalone checks again.
+	if cmd == bot.Review || cmd == bot.Full {
+		s.mu.Lock()
+		st, loadErr := s.load(ctx)
+		s.mu.Unlock()
+		if loadErr != nil {
+			return empty, bot.ErrUnavailable
+		}
+		fresh := true
+		for _, j := range st.Jobs {
+			if j.Run.PRURL == s.cfg.Scope.URL(n) && j.Run.TargetSHA == t.Head && j.BaseSHA == t.Base {
+				fresh = j.BotScope == s.cfg.Scope.Key() && j.Run.Verdict == domain.VerdictNone && j.Phase != "running" && j.Phase != "queued" && st.Meta[j.Run.ID].Submitted == nil
+				break
+			}
+		}
+		if fresh {
+			if err := s.engine.Preflight(ctx); err != nil {
+				return empty, sanitizedError(err)
+			}
+		}
+	}
 	if err = s.accept(ctx, bot.Event{Action: "local", Number: n, Command: cmd}, t); err != nil {
 		return empty, sanitizedError(err)
 	}

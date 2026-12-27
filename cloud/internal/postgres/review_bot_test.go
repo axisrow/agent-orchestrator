@@ -61,7 +61,7 @@ func TestReviewBotInboxReplayRevocationAndPostBudget(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 6 {
 		wg.Go(func() {
-			if s.ReserveReview(ctx, key, "rev", "run", "hash", false) == nil {
+			if s.ReserveReview(ctx, key, "rev", "run", "hash") == nil {
 				success.Add(1)
 			}
 		})
@@ -70,20 +70,20 @@ func TestReviewBotInboxReplayRevocationAndPostBudget(t *testing.T) {
 	if success.Load() != 1 {
 		t.Fatal("reservation race", success.Load())
 	}
-	if s.ReserveReview(ctx, key, "rev", "run", "hash", true) == nil {
+	if s.ReserveReview(ctx, key, "rev", "run", "hash") == nil {
 		t.Fatal("early retry")
 	}
 	if _, err = s.pool.Exec(ctx, "UPDATE ao_review_bot_attempt SET attempted_at=now()-interval '31 seconds' WHERE scope=$1", key); err != nil {
 		t.Fatal(err)
 	}
-	if s.ReserveReview(ctx, key, "rev", "run", "changed", true) == nil {
+	if s.ReserveReview(ctx, key, "rev", "run", "changed") == nil {
 		t.Fatal("mutated retry")
 	}
-	if err = s.ReserveReview(ctx, key, "rev", "run", "hash", true); err != nil {
-		t.Fatal(err)
+	if s.ReserveReview(ctx, key, "rev", "run", "hash") == nil || s.ReserveReview(ctx, key, "rev", "new-run", "hash") == nil {
+		t.Fatal("a lost response must never grant a second POST, even after the delay or a restart")
 	}
-	if s.ReserveReview(ctx, key, "rev", "run", "hash", true) == nil {
-		t.Fatal("third POST")
+	if err = s.ReserveReview(ctx, key, "next-rev", "new-run", "hash"); err != nil {
+		t.Fatal(err)
 	}
 	if err = s.PutReviewEvent(ctx, key, bot.Event{Action: "revoke"}); err != nil {
 		t.Fatal(err)

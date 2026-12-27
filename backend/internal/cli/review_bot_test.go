@@ -32,7 +32,7 @@ func TestReviewBotCLIWithoutProjectOrWorker(t *testing.T) {
 	store := sqlitetest.MustOpen(t)
 	svcReview := reviewsvc.New(reviewcore.New(reviewcore.Deps{}), store)
 	scope := bot.Scope{AppID: 1, InstallationID: 2, RepositoryID: 3, ActorID: 4, Login: "test-app", Repository: bot.PilotRepository}
-	_, err := svcReview.AttachBot(svc.Config{Scope: scope}, store, botTargetOnly{}, svc.Native{}, nil)
+	_, err := svcReview.AttachBot(svc.Config{Scope: scope}, store, botTargetOnly{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,6 +58,24 @@ func TestReviewBotCLIWithoutProjectOrWorker(t *testing.T) {
 	url := scope.URL(42)
 	if len(call(url, "--bot", "pause").Bot.Paused) != 1 || len(call(url, "--bot", "resume").Bot.Paused) != 0 {
 		t.Fatal("pause state")
+	}
+	// An unconfigured daemon must not schedule a fresh native launch.
+	if _, _, err := executeCLI(t, aliveDeps(), "review", "standalone", "--json", url, "--bot", "review"); err == nil || len(call().Jobs) != 0 {
+		t.Fatal("accepted a fresh review without a native runtime")
+	}
+	// Replay the existing queued revision. Control operations and dedup do
+	// not require signing in again or invoking a reviewer.
+	target, err := (botTargetOnly{}).Call(t.Context(), bot.Request{Op: "target", Scope: scope, Target: bot.Target{Number: 42}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := domain.StandaloneReview{BotScope: scope.Key(), Phase: "queued", BaseSHA: target.Target.Base, Run: domain.ReviewRun{ID: "queued", PRURL: url, TargetSHA: target.Target.Head}}
+	state, err := json.Marshal(map[string]any{"Meta": map[string]any{"queued": map[string]any{"Target": target.Target}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveReviewBot(t.Context(), scope.Key(), state, []domain.StandaloneReview{job}); err != nil {
+		t.Fatal(err)
 	}
 	full := call(url, "--bot", "full review")
 	if len(full.Jobs) != 1 || full.Jobs[0].BotMode != "full" || full.Jobs[0].Run.SessionID != "" || full.Jobs[0].Run.AutoInjectReview {

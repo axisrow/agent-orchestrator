@@ -43,7 +43,10 @@ func (i *testInbox) NextReviewEvent(context.Context, string) (*bot.Event, error)
 }
 
 func (i *testInbox) AckReviewEvent(context.Context, string, string) error { return nil }
-func (i *testInbox) ReserveReview(context.Context, string, string, string, string, bool) error {
+func (i *testInbox) ReserveReview(context.Context, string, string, string, string) error {
+	if i.reserved > 0 {
+		return bot.ErrUnavailable
+	}
 	i.reserved++
 	return nil
 }
@@ -281,6 +284,11 @@ func TestReviewBotExactReadAndSingleWriteShape(t *testing.T) {
 		t.Fatal(grants)
 	}
 	q.Op = "retry"
+	// The earlier POST is still invisible to GET. The RPC must not post again.
+	reviews = "[]"
+	if _, err := a.Call(t.Context(), q); err != bot.ErrUnavailable || writes != 1 {
+		t.Fatal("invisible POST was retried", err, writes)
+	}
 	reviews = "[" + reviewed + "]"
 	got, err = a.Call(t.Context(), q)
 	if err != nil || got.Proof.ID != "80" || writes != 1 || inbox.reserved != 1 {

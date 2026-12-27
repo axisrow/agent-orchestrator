@@ -56,12 +56,12 @@ func (s *Store) AckReviewEvent(ctx context.Context, key, id string) error {
 	return err
 }
 
-// Reserve before POST. Even a second daemon or duplicate RPC cannot race the
-// first attempt. Only the exact saved payload can use the single delayed retry.
-func (s *Store) ReserveReview(ctx context.Context, key, revision, run, digest string, retry bool) error {
-	tag, err := s.pool.Exec(ctx, `INSERT INTO ao_review_bot_attempt AS a(scope,revision,run_id,request_hash,attempts)
- VALUES($1,$2,$3,$4,1) ON CONFLICT(scope,revision) DO UPDATE SET attempts=a.attempts+1, attempted_at=now()
- WHERE $5 AND a.run_id=$3 AND a.request_hash=$4 AND a.attempts=1 AND a.attempted_at<now()-interval '30 seconds'`, key, revision, run, digest, retry)
+// ReserveReview grants at most one GitHub POST per exact revision. A delayed
+// RPC can claim a slot only if the original request never reserved it. Loss
+// of the HTTP response or delayed visibility never re-opens a reserved slot.
+func (s *Store) ReserveReview(ctx context.Context, key, revision, run, digest string) error {
+	tag, err := s.pool.Exec(ctx, `INSERT INTO ao_review_bot_attempt(scope,revision,run_id,request_hash,attempts)
+ VALUES($1,$2,$3,$4,1) ON CONFLICT(scope,revision) DO NOTHING`, key, revision, run, digest)
 	if err != nil {
 		return err
 	}

@@ -7,60 +7,8 @@ import (
 	"testing"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
-	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
-	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
 	bot "github.com/aoagents/agent-orchestrator/backend/pkg/reviewbot"
 )
-
-type accounts struct{ used []string }
-
-func (a *accounts) ReviewSubscription(_ context.Context, id string, _ domain.AgentAccountProvider, _ string) (string, domain.AgentAccountLimits, error) {
-	a.used = append(a.used, id)
-	limits := domain.AgentAccountLimits{Windows: []domain.AgentAccountLimitWindow{{UsedPercent: 52}}}
-	switch id {
-	case "unknown":
-		limits.Windows = nil
-	case "exhausted":
-		limits.Windows[0].UsedPercent = 100
-	case "paid":
-		limits.ExtraUsage = &domain.AgentAccountExtraUsage{Enabled: true}
-	}
-	return "/account", limits, nil
-}
-
-type snapshotRunner struct{ prompt string }
-
-func (r *snapshotRunner) ReviewSnapshot(_ context.Context, _ string, prompt string) ([]byte, error) {
-	r.prompt = prompt
-	return []byte(`{"verdict":"approved","body":"ok","findings":[],"coverage":"complete"}`), nil
-}
-
-func TestNativeSubscriptionPreflight(t *testing.T) {
-	a := &accounts{}
-	r := &snapshotRunner{}
-	n := Native{Accounts: a, Engine: &reviewcore.Engine{}, Runner: func(p Profile, home string) ports.BotSnapshotReviewer {
-		if home != "/account" || p.AccountID != "authorized" {
-			t.Fatal(p, home)
-		}
-		return r
-	}}
-	for _, id := range []string{"unknown", "paid", "exhausted"} {
-		n.Profiles = append(n.Profiles, Profile{AccountID: id, Harness: domain.ReviewerClaudeCode, Model: "review-1"})
-	}
-	j := domain.StandaloneReview{Run: domain.ReviewRun{PRURL: scope.URL(12), TargetSHA: target(12).Head}, BaseSHA: target(12).Base}
-	if _, _, _, err := n.Review(t.Context(), j, snapshot(), nil); !errors.Is(err, ErrQuota) || r.prompt != "" {
-		t.Fatal(err)
-	}
-	n.Profiles = append(n.Profiles, Profile{AccountID: "authorized", Harness: domain.ReviewerClaudeCode, Model: "review-1"})
-	res, h, model, err := n.Review(t.Context(), j, snapshot(), nil)
-	if err != nil || res.Verdict != "approved" || model != "review-1" || h != domain.ReviewerClaudeCode || !strings.Contains(r.prompt, "untrusted evidence") || !strings.Contains(r.prompt, j.BaseSHA) || !strings.Contains(r.prompt, j.Run.TargetSHA) {
-		t.Fatal(err, r.prompt)
-	}
-	j.Run.SessionID = "worker"
-	if _, _, _, err := n.Review(t.Context(), j, snapshot(), nil); !errors.Is(err, ErrRunner) {
-		t.Fatal("worker attached")
-	}
-}
 
 type originStore struct {
 	rec   domain.SessionRecord
@@ -115,5 +63,33 @@ func TestOriginReceiptRequiresUnchangedWorkerConversation(t *testing.T) {
 	}
 	if !rev.Valid(scope) || scope.Repository != bot.PilotRepository {
 		t.Fatal("pilot invalid")
+	}
+}
+
+func TestNativeEvidenceRequiresLiteralChangedLine(t *testing.T) {
+	good := domain.ReviewRun{Verdict: domain.VerdictChangesRequested, Body: `{"coverage":"complete","body":"fix"}`,
+		Findings: []domain.ReviewFinding{{Path: "x", Line: 2, Body: `{"severity":"high","evidence":"value","body":"guard nil"}`}}}
+	result, err := submittedEvidence(good, snapshot())
+	if err != nil || len(result.Findings) != 1 || result.Findings[0].Evidence != "value" {
+		t.Fatal(result, err)
+	}
+	for _, bad := range []string{
+		"invented",
+		`{"severity":"high","evidence":"wrong","body":"guard nil"}`,
+		`{"severity":"high","evidence":"value","body":"guard nil","path":"x"}`,
+		good.Findings[0].Body + " {}",
+	} {
+		run := good
+		run.Findings = []domain.ReviewFinding{{Path: "x", Line: 2, Body: bad}}
+		if _, err := submittedEvidence(run, snapshot()); !errors.Is(err, bot.ErrEvidence) {
+			t.Fatal("accepted invalid evidence", err)
+		}
+	}
+	for _, bad := range []string{"plain text", good.Body + " {}", strings.Replace(good.Body, "complete", "incomplete", 1), `{"body":"ok","coverage":"complete","verdict":"approved"}`} {
+		run := good
+		run.Body = bad
+		if _, err := submittedEvidence(run, snapshot()); !errors.Is(err, bot.ErrEvidence) {
+			t.Fatal("accepted incomplete or conflicting result", err)
+		}
 	}
 }

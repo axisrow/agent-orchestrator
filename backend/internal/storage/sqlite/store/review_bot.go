@@ -32,7 +32,9 @@ func (s *Store) SaveReviewBot(ctx context.Context, key string, raw []byte, jobs 
 			if j.BotScope != key || j.Run.SessionID != "" || j.Run.AutoInjectReview {
 				return errors.New("invalid independent review identity")
 			}
-			data, err := json.Marshal(j)
+			// Reuse the standalone private attempt envelope. Launch and handle
+			// must survive daemon restart but never appear in the HTTP DTO.
+			data, err := json.Marshal(savedStandaloneReview{StandaloneReview: j, Attempt: j.LaunchID, Handle: j.HandleID})
 			if err != nil {
 				return err
 			}

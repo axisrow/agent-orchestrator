@@ -384,8 +384,11 @@ func TestStandaloneReviewerPermissionHook(t *testing.T) {
 	t.Setenv("AO_RUNTIME_LAUNCH_ID", "launch-1")
 	t.Setenv("AO_REVIEW_WORKER_SESSION_ID", "")
 	const command = "printf '%s' 'Looks good' | ao review submit --run run-1 --verdict approved --body -"
+	const evidence = `printf '%s' '{"coverage":"complete","body":"summary"}' | ao review submit --run run-1 --verdict changes_requested --body - --comment-path src/file.go --comment-line 1 --comment-body '{"severity":"high","evidence":"return x","body":"guard x"}'`
 	for _, tc := range []struct{ command, want string }{
 		{command, "allow"},
+		{evidence, "allow"},
+		{strings.Replace(evidence, "run-1", "run-2", 1), "deny"},
 		{strings.Replace(command, "approved", "changes_requested", 1) + " --comment-path file.go --comment-line 1 --comment-body 'fix'", "allow"},
 		{strings.Replace(command, "run-1", "run-2", 1), "deny"},
 		{strings.Replace(command, "--run", "--session worker-1 --run", 1), "deny"},

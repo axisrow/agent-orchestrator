@@ -123,7 +123,7 @@ func (s *Service) analyze(ctx context.Context, j *domain.StandaloneReview, m *me
 		}
 	}
 	m.MergeBase = snap.MergeBase
-	result, harness, model, err := s.engine.Review(ctx, *j, snap, old.Run.Findings)
+	result, err := s.nativeResult(ctx, j, m, snap, old.Run.Findings)
 	if err != nil {
 		return err
 	}
@@ -138,6 +138,7 @@ func (s *Service) analyze(ctx context.Context, j *domain.StandaloneReview, m *me
 	if err := s.check(ctx, m.Target); err != nil {
 		return err
 	}
+	m.Submitted = nil
 	// Full rechecks of an already posted delta can never silently replace the
 	// provider's decision or publish another review of the same revision.
 	if m.Recheck {
@@ -154,12 +155,12 @@ func (s *Service) analyze(ctx context.Context, j *domain.StandaloneReview, m *me
 		}
 		return nil
 	}
-	m.Model = model
+	m.Model = ""
 	m.Coverage = result.Coverage
 	m.Inline = nil
 	m.Fingerprints = nil
 	run := &j.Run
-	run.Harness = harness
+	run.Harness = domain.ReviewerClaudeCode
 	run.Verdict = domain.ReviewVerdict(result.Verdict)
 	run.Body = result.Body
 	run.Status = domain.ReviewRunComplete

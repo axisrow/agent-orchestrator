@@ -20,7 +20,7 @@ type ReviewInbox interface {
 	ReviewRevoked(context.Context, string) (bool, error)
 	NextReviewEvent(context.Context, string) (*bot.Event, error)
 	AckReviewEvent(context.Context, string, string) error
-	ReserveReview(context.Context, string, string, string, string, bool) error
+	ReserveReview(context.Context, string, string, string, string) error
 }
 
 // ReviewApp has no push, merge, checkout, OAuth or worker-claim surface.

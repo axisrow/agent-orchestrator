@@ -2,6 +2,7 @@ package reviewbot
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -34,23 +35,23 @@ func snapshot() bot.Snapshot {
 }
 
 type fixture struct {
-	t                                           *testing.T
-	cfg                                         Config
-	store                                       *sqlite.Store
-	s                                           *Service
-	now                                         time.Time
-	target                                      bot.Target
-	events                                      []bot.Event
-	snap                                        bot.Snapshot
-	result                                      bot.Result
-	seen                                        bot.Snapshot
-	calls, posts, reads, deliveries, resolves   int
-	found                                       bot.Proof
-	proofState                                  string
-	posted                                      bot.Publication
-	modelError, sendError, postError, findError error
-	owner                                       string
-	onRun                                       func()
+	t                                                  *testing.T
+	cfg                                                Config
+	store                                              *sqlite.Store
+	s                                                  *Service
+	now                                                time.Time
+	target                                             bot.Target
+	events                                             []bot.Event
+	snap                                               bot.Snapshot
+	result                                             bot.Result
+	seen                                               bot.Snapshot
+	calls, posts, retries, reads, deliveries, resolves int
+	found                                              bot.Proof
+	proofState                                         string
+	posted                                             bot.Publication
+	modelError, sendError, postError, findError        error
+	owner                                              string
+	onRun                                              func()
 }
 
 func setup(t *testing.T) *fixture {
@@ -85,7 +86,11 @@ func (f *fixture) Call(_ context.Context, q bot.Request) (bot.Response, error) {
 		r.Target.Number = q.Target.Number
 	case "snapshot":
 		r.Snapshot = f.snap
-	case "publish", "retry":
+	case "retry":
+		// A lost response after reservation can never grant another POST.
+		f.retries++
+		return r, bot.ErrUnavailable
+	case "publish":
 		f.posts++
 		f.posted = q.Publication
 		if f.postError != nil {
@@ -118,16 +123,37 @@ func (f *fixture) Call(_ context.Context, q bot.Request) (bot.Response, error) {
 	return r, nil
 }
 
-func (f *fixture) Review(_ context.Context, j domain.StandaloneReview, s bot.Snapshot, _ []domain.ReviewFinding) (bot.Result, domain.ReviewerHarness, string, error) {
+func (f *fixture) Preflight(context.Context) error { return nil }
+
+func (f *fixture) Review(ctx context.Context, j *domain.StandaloneReview, input string, save func(context.Context, domain.StandaloneReview) error) error {
 	if j.Run.SessionID != "" || j.Run.AutoInjectReview {
 		f.t.Fatal("worker attached")
 	}
+	var in reviewInput
+	if err := json.Unmarshal([]byte(input), &in); err != nil {
+		f.t.Fatal(err)
+	}
 	f.calls++
-	f.seen = s
+	f.seen = in.Snapshot
+	j.LaunchID, j.HandleID = "fixture-launch", "fixture-handle"
+	defer func() { j.LaunchID, j.HandleID = "", "" }()
+	if err := save(ctx, *j); err != nil {
+		return err
+	}
 	if f.onRun != nil {
 		f.onRun()
 	}
-	return f.result, domain.ReviewerCodex, "test", f.modelError
+	if f.modelError != nil {
+		return f.modelError
+	}
+	j.Run.Verdict = domain.ReviewVerdict(f.result.Verdict)
+	body, _ := json.Marshal(map[string]string{"body": f.result.Body, "coverage": f.result.Coverage})
+	j.Run.Body = string(body)
+	for _, finding := range f.result.Findings {
+		data, _ := json.Marshal(map[string]string{"body": finding.Body, "evidence": finding.Evidence, "severity": finding.Severity})
+		j.Run.Findings = append(j.Run.Findings, domain.ReviewFinding{Path: finding.Path, Line: finding.Line, Body: string(data)})
+	}
+	return save(ctx, *j)
 }
 
 func (f *fixture) Resolve(context.Context, bot.Target) (string, error) {
@@ -277,6 +303,16 @@ func TestExactRevisionFencesLostAndCancelledModel(t *testing.T) {
 			switch mode {
 			case "cancel":
 				f.phase("cancelled")
+				if j := f.jobs()[0]; j.LaunchID != "" || j.HandleID != "" {
+					t.Fatal("stopped launch prevents a new request", j)
+				}
+				f.onRun = nil
+				f.cmd(bot.Review)
+				f.step(true)
+				f.phase("complete")
+				if f.posts != 1 || f.calls != 2 {
+					t.Fatal("cancelled attempt must never publish")
+				}
 			case "failed", "evidence":
 				f.phase("blocked")
 			default:
@@ -320,13 +356,13 @@ func TestReconciliationAfterRestartAndBoundedRecovery(t *testing.T) {
 			}
 		}
 		g.phase("blocked")
-		if g.posts > 2 || g.reads > 4 || g.calls != 1 || g.resolves > 0 {
+		if g.posts != 1 || g.retries > 1 || g.reads > 4 || g.calls != 1 || g.resolves > 0 {
 			t.Fatal(g.posts, g.reads)
 		}
-		before := g.posts
+		before := g.posts + g.retries
 		g.cmd("reconcile")
 		g.step(true)
-		if g.posts != before {
+		if g.posts+g.retries != before {
 			t.Fatal("manual reconciliation posted")
 		}
 	}

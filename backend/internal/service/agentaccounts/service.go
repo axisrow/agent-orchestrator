@@ -1061,27 +1061,3 @@ func (s *Service) Usage(ctx context.Context, days int) ([]AccountUsage, error) {
 	sort.Slice(out, func(i, j int) bool { return out[i].AccountID < out[j].AccountID })
 	return out, nil
 }
-
-// ReviewSubscription probes a named account without changing defaults,
-// binding a worker, signing in, or purchasing a quota reset.
-func (s *Service) ReviewSubscription(ctx context.Context, id string, provider domain.AgentAccountProvider, deviceHome string) (string, domain.AgentAccountLimits, error) {
-	var empty domain.AgentAccountLimits
-	acc, err := s.find(ctx, id)
-	cli := s.providers[provider]
-	if err != nil || cli == nil || acc.Provider != provider || s.beingRemoved(id) {
-		return "", empty, ports.ErrAgentAccountUnknown
-	}
-	home := acc.Home
-	if acc.Device() {
-		home = deviceHome
-	}
-	if !filepath.IsAbs(home) {
-		return "", empty, ports.ErrAgentAccountUnknown
-	}
-	who, err := cli.Identity(ctx, home)
-	if err != nil || !who.SignedIn || (acc.Email != "" && !strings.EqualFold(acc.Email, who.Email)) {
-		return "", empty, ports.ErrAgentAccountUnknown
-	}
-	limits, err := cli.Limits(ctx, home)
-	return home, limits, err
-}
