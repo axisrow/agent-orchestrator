@@ -227,6 +227,20 @@ func TestStandaloneReviewCLI(t *testing.T) {
 	srv := httptest.NewServer(httpd.NewRouterWithControl(config.Config{}, slog.Default(), nil, httpd.APIDeps{Reviews: svc}, httpd.ControlDeps{}))
 	defer srv.Close()
 	writeRunFileFor(t, cfg, srv)
+	checkQueueConfig := func(want bool) {
+		t.Helper()
+		res, err := srv.Client().Get(srv.URL + "/api/v1/reviews/standalone")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var queue struct {
+			Configured *bool `json:"isolatedLaunchConfigured"`
+		}
+		if err := json.NewDecoder(res.Body).Decode(&queue); err != nil || queue.Configured == nil || *queue.Configured != want {
+			t.Fatalf("expected isolatedLaunchConfigured=%t, status=%d, err=%v", want, res.StatusCode, err)
+		}
+	}
 	call := func(args ...string) []domain.StandaloneReview {
 		t.Helper()
 		stdout, stderr, err := executeCLI(t, aliveDeps(), append([]string{"review", "standalone", "--json"}, args...)...)
@@ -309,6 +323,7 @@ func TestStandaloneReviewCLI(t *testing.T) {
 		}
 		return pane
 	}
+	checkQueueConfig(false)
 	if _, _, err := executeCLI(t, aliveDeps(), "review", "pr", url, "--mode", "standalone"); ExitCode(err) != 1 || !strings.Contains(err.Error(), "AO_STANDALONE_REVIEW_SANDBOX=bwrap") {
 		t.Fatalf("missing isolation did not block admission: %v", err)
 	}
@@ -316,6 +331,7 @@ func TestStandaloneReviewCLI(t *testing.T) {
 		t.Fatal("checked the harness or queued a job without isolation")
 	}
 	t.Setenv(agentlaunch.StandaloneSandboxEnv, "bwrap")
+	checkQueueConfig(runtime.GOOS == "linux" && runtime.GOARCH == "amd64")
 	if _, stderr, err := executeCLI(t, aliveDeps(), "review", "pr", url, "--mode", "standalone"); err != nil {
 		t.Fatalf("request failed %s %v", stderr, err)
 	}

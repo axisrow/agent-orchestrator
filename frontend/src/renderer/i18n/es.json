@@ -2953,6 +2953,7 @@
 	"shell.goHome": "Ir al inicio",
 	"shell.openOverview": "Abrir resumen",
 	"overview.standalone": "Revisiones independientes de PR",
+	"overview.reviewHostRequired": "Las revisiones independientes requieren AO en Debian Linux amd64 con bubblewrap activado. En Mac, selecciona un host HTTPS conectado.",
 	"overview.reviewUrl": "URL del PR en GitHub",
 	"overview.requestReview": "Revisar y comentar",
 	"overview.reviewResult": "Veredicto de AO {{verdict}} · GitHub {{publication}}",

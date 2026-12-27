@@ -2915,6 +2915,7 @@
 	"shell.goHome": "홈으로 이동",
 	"shell.openOverview": "개요 열기",
 	"overview.standalone": "독립 PR 리뷰",
+	"overview.reviewHostRequired": "독립 리뷰에는 bubblewrap이 활성화된 Debian Linux amd64의 AO가 필요합니다. Mac에서는 연결된 HTTPS 호스트를 선택하세요.",
 	"overview.reviewUrl": "GitHub PR URL",
 	"overview.requestReview": "검토 후 댓글 작성",
 	"overview.reviewResult": "AO 판정 {{verdict}} · GitHub {{publication}}",

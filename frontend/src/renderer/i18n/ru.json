@@ -2130,6 +2130,7 @@
 	"shell.goHome": "На главную",
 	"shell.openOverview": "Открыть обзор",
 	"overview.standalone": "Независимые ревью PR",
+	"overview.reviewHostRequired": "Для отдельного ревью нужен AO с включённым bubblewrap на Debian Linux amd64. На Mac выберите подключённый хост с HTTPS.",
 	"overview.reviewUrl": "Ссылка на PR в GitHub",
 	"overview.requestReview": "Проверить и оставить комментарий",
 	"overview.reviewResult": "Вердикт AO {{verdict}} · GitHub {{publication}}",

@@ -1953,6 +1953,7 @@
 	"shell.goHome": "Go to home",
 	"shell.openOverview": "Open overview",
 	"overview.standalone": "Standalone PR reviews",
+	"overview.reviewHostRequired": "Standalone reviews need AO on Debian Linux amd64 with bubblewrap enabled. On Mac, select a connected HTTPS host.",
 	"overview.reviewUrl": "GitHub pull request URL",
 	"overview.requestReview": "Review and comment",
 	"overview.reviewResult": "AO verdict {{verdict}} · GitHub {{publication}}",

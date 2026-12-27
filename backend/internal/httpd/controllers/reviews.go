@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apispec"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/envelope"
@@ -561,7 +562,8 @@ func (c *ReviewsController) submitStandalone(w http.ResponseWriter, r *http.Requ
 
 // StandaloneReviewsResponse contains the requested job or the saved queue.
 type StandaloneReviewsResponse struct {
-	Jobs []domain.StandaloneReview `json:"jobs"`
+	Jobs                     []domain.StandaloneReview `json:"jobs"`
+	IsolatedLaunchConfigured bool                      `json:"isolatedLaunchConfigured" description:"Supported host and sandbox setting. The daemon verifies isolation before queuing and again at launch."`
 }
 
 func (c *ReviewsController) standalone(w http.ResponseWriter, r *http.Request) {
@@ -573,7 +575,7 @@ func (c *ReviewsController) standalone(w http.ResponseWriter, r *http.Request) {
 		apispec.NotImplemented(w, r, r.Method, "/api/v1/reviews/standalone")
 		return
 	}
-	var out StandaloneReviewsResponse
+	out := StandaloneReviewsResponse{IsolatedLaunchConfigured: agentlaunch.StandaloneSandboxConfigured()}
 	var err error
 	if r.Method == http.MethodPost {
 		var in StandaloneReviewInput

@@ -70,6 +70,37 @@ func TestMobileLANRejectsReassignedAddressWithSamePassword(t *testing.T) {
 	}
 }
 
+func TestStandaloneRemoteReviewQueueDoesNotAcceptReviewerSubmissions(t *testing.T) {
+	const path = "/api/v1/reviews/standalone"
+	m := NewMobileLAN(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !requestscope.IsLAN(r.Context()) {
+			t.Error("missing remote request scope")
+		}
+		w.WriteHeader(http.StatusOK)
+	}), "review-host", 0, nil, nil)
+	m.SetPasswordHash(mobilebridge.HashPassword("test-only"))
+	for _, tc := range []struct {
+		method, path, host, password string
+		want                         int
+	}{
+		{"GET", path, "review-host", "test-only", http.StatusOK},
+		{"POST", path, "review-host", "test-only", http.StatusOK},
+		{"POST", path, "wrong-host", "test-only", http.StatusMisdirectedRequest},
+		{"POST", path, "review-host", "wrong", http.StatusUnauthorized},
+		{"POST", path + "/submit", "review-host", "test-only", http.StatusNotFound},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		req.Host = "127.0.0.1"
+		req.Header.Set("X-AO-Expected-Host-ID", tc.host)
+		req.Header.Set("Authorization", "Bearer "+tc.password)
+		rec := httptest.NewRecorder()
+		m.handler.ServeHTTP(rec, req)
+		if rec.Code != tc.want {
+			t.Errorf("%s %s got %d, want %d", tc.method, tc.path, rec.Code, tc.want)
+		}
+	}
+}
+
 func TestLANManagerAuthGatesSharedHandler(t *testing.T) {
 	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "ok")

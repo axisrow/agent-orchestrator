@@ -7193,6 +7193,8 @@ export interface components {
             prUrl: string;
         };
         StandaloneReviewsResponse: {
+            /** @description Supported host and sandbox setting. The daemon verifies isolation before queuing and again at launch. */
+            isolatedLaunchConfigured: boolean;
             jobs: components["schemas"]["StandaloneReview"][];
         };
         StandaloneSubmitInput: {

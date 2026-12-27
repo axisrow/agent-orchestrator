@@ -64,6 +64,19 @@ configuration before queuing and again at launch. A missing or unsupported
 setting or an unavailable sandbox blocks the request. There is no unconfined
 retry. Reviewing a worker session does not require this setting.
 
+On macOS, open **Overview → Standalone PR reviews** and select an already
+connected, trusted HTTPS host before entering the URL. Both the desktop
+and host need a version of AO that reports the isolation setting. The host
+must meet the Linux requirements above and have its own existing Claude
+Code and GitHub access. The desktop sends the PR URL using the paired AO
+connection. The selected host owns the queue, reviewer and publication.
+For CLI use, run the same command on that host.
+
+AO has no supported local sandbox for the full Claude Code process on
+macOS. Without a compatible host, standalone launch stays blocked.
+Disconnecting never moves a request to another host. Reconnect to the
+same host to check an in-flight review before resubmitting.
+
 The isolated reviewer has a fresh home and private PID and network
 namespaces. Its two local connections carry the current run's submit and
 TLS to the fixed model destination. Only the daemon publishes. The reviewer

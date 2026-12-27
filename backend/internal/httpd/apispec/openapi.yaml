@@ -19910,12 +19910,17 @@ components:
       type: object
     StandaloneReviewsResponse:
       properties:
+        isolatedLaunchConfigured:
+          description: Supported host and sandbox setting. The daemon verifies isolation
+            before queuing and again at launch.
+          type: boolean
         jobs:
           items:
             $ref: '#/components/schemas/StandaloneReview'
           type: array
       required:
       - jobs
+      - isolatedLaunchConfigured
       type: object
     StandaloneSubmitInput:
       properties:
