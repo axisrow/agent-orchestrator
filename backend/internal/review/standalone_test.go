@@ -275,3 +275,20 @@ func TestStandaloneReviewerAttemptIsolation(t *testing.T) {
 		t.Fatal("worker reviewer was disturbed")
 	}
 }
+
+func TestReviewBotStandaloneRequiresSandbox(t *testing.T) {
+	t.Setenv(agentlaunch.StandaloneSandboxEnv, "")
+	job := domain.StandaloneReview{BotScope: "fixture", LaunchID: uuid.NewString()}
+	job.Run.Harness = domain.ReviewerClaudeCode
+	dir := t.TempDir()
+	engine := New(Deps{Launcher: NewLauncher(fakeReviewerResolver{}, &fakeRuntime{}, dir)})
+	_, err := engine.RunStandalone(t.Context(), dir, job, "diff", nil, nil)
+	if !errors.Is(err, ErrInvalid) {
+		t.Fatal(err)
+	}
+	ordinary, _ := reviewTexts(LaunchSpec{RunID: "fixture", Standalone: &StandaloneTarget{}})
+	prompt, _ := reviewTexts(LaunchSpec{RunID: "fixture", Standalone: &StandaloneTarget{Bot: true}})
+	if strings.Contains(ordinary, `"coverage"`) || !strings.Contains(prompt, `"coverage":"complete"`) || !strings.Contains(prompt, "ao review submit --run fixture") || strings.Contains(prompt, "--session") {
+		t.Fatal("scoped evidence submission required for AO Mate only")
+	}
+}

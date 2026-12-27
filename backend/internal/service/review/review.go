@@ -111,9 +111,10 @@ type Reducer interface {
 
 // Service is the API-facing review service. It delegates to the core engine.
 type Service struct {
-	standalone *standaloneQueue
-	engine     *reviewcore.Engine
-	store      Store
+	independent *botBinding
+	standalone  *standaloneQueue
+	engine      *reviewcore.Engine
+	store       Store
 	// publishMu serializes provider publication attempts so concurrent or
 	// repeated identical submissions observe each other's outcome instead of
 	// creating duplicate reviews.

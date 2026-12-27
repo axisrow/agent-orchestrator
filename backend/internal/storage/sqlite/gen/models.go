@@ -679,6 +679,11 @@ type Review struct {
 	IsArchived             bool
 }
 
+type ReviewBotState struct {
+	Scope   string
+	Payload string
+}
+
 type ReviewRun struct {
 	ID                string
 	ReviewID          string

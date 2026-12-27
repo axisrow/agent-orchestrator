@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
@@ -277,7 +278,8 @@ func WithTurnEndDiagnostics(resolve func(domain.AgentHarness) (ports.TranscriptT
 // Manager reduces runtime, activity, spawn, and termination observations into durable session facts.
 // It also owns agent nudges caused by PR observations, including merge-conflict, CI-failure, and review-feedback prompts.
 type Manager struct {
-	store sessionStore
+	independentBot atomic.Pointer[reviewBotActor]
+	store          sessionStore
 	// reconcileMu serializes ReconcileSessionOutputType calls so an older scan
 	// can never persist over a newer one. It is separate from mu, so a slow
 	// artifact walk never blocks lifecycle mutations.

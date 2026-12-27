@@ -114,12 +114,10 @@ func TestStandaloneReviewGitHubAccess(t *testing.T) {
 	}
 }
 
-// Exercise Cobra, the daemon router, SQLite, the native launcher, reviewer
-// submit and the GitHub REST adapter without a session manager or live token.
-func TestStandaloneReviewCLI(t *testing.T) {
-	cfg := setReviewEnv(t)
-	t.Setenv(agentlaunch.StandaloneSandboxEnv, "")
-	home, dir := t.TempDir(), t.TempDir()
+// Both entry points use the same real native registry with a synthetic terminal.
+func standaloneCLIEngine(t *testing.T, cfg testConfig, dir string) (*reviewcore.Engine, *standaloneTerminal) {
+	t.Helper()
+	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
@@ -134,6 +132,36 @@ func TestStandaloneReviewCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", home)
+	registry, err := reviewer.NewResolver()
+	if err != nil {
+		t.Fatal(err)
+	}
+	terminal := &standaloneTerminal{launched: make(chan ports.RuntimeConfig, 4), destroyed: make(chan string, 8)}
+	engine := reviewcore.New(reviewcore.Deps{
+		Launcher: reviewcore.NewLauncher(registry, terminal, dir, reviewcore.WithAgentAuth(terminal), reviewcore.WithRunFilePath(cfg.runFile)),
+		CheckStandaloneSandbox: func(ctx context.Context, mode string) error {
+			if mode == "bwrap" {
+				return nil // The terminal is simulated on all platforms.
+			}
+			return agentlaunch.CheckStandaloneSandbox(ctx, mode)
+		},
+		ProviderEntries: func(context.Context) []agentcreds.GatewayEntry {
+			return []agentcreds.GatewayEntry{
+				{Scope: agentcreds.GatewayScopeProject, ProjectID: "other", BaseURL: "https://other.invalid"},
+				{Scope: agentcreds.GatewayScopeApp, BaseURL: agentlaunch.StandaloneGateway, Token: "model-fixture"},
+			}
+		},
+	})
+	return engine, terminal
+}
+
+// Exercise Cobra, the daemon router, SQLite, the native launcher, reviewer
+// submit and the GitHub REST adapter without a session manager or live token.
+func TestStandaloneReviewCLI(t *testing.T) {
+	cfg := setReviewEnv(t)
+	t.Setenv(agentlaunch.StandaloneSandboxEnv, "")
+	dir := t.TempDir()
+	engine, terminal := standaloneCLIEngine(t, cfg, dir)
 	t.Setenv("AO_GITHUB_TOKEN", "daemon-publish-fixture")
 	const url = "https://github.com/o/r/pull/42"
 	var head atomic.Value
@@ -203,26 +231,6 @@ func TestStandaloneReviewCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	registry, err := reviewer.NewResolver()
-	if err != nil {
-		t.Fatal(err)
-	}
-	terminal := &standaloneTerminal{launched: make(chan ports.RuntimeConfig, 4), destroyed: make(chan string, 8)}
-	engine := reviewcore.New(reviewcore.Deps{
-		Launcher: reviewcore.NewLauncher(registry, terminal, dir, reviewcore.WithAgentAuth(terminal), reviewcore.WithRunFilePath(cfg.runFile)),
-		CheckStandaloneSandbox: func(ctx context.Context, mode string) error {
-			if mode == "bwrap" {
-				return nil // The terminal is simulated on all platforms.
-			}
-			return agentlaunch.CheckStandaloneSandbox(ctx, mode)
-		},
-		ProviderEntries: func(context.Context) []agentcreds.GatewayEntry {
-			return []agentcreds.GatewayEntry{
-				{Scope: agentcreds.GatewayScopeProject, ProjectID: "other", BaseURL: "https://other.invalid"},
-				{Scope: agentcreds.GatewayScopeApp, BaseURL: agentlaunch.StandaloneGateway, Token: "model-fixture"},
-			}
-		},
-	})
 	svc := reviewsvc.New(engine, store, reviewsvc.WithReviewPublisher(provider), reviewsvc.WithStandalone(t.Context(), store, provider, dir, 1))
 	srv := httptest.NewServer(httpd.NewRouterWithControl(config.Config{}, slog.Default(), nil, httpd.APIDeps{Reviews: svc}, httpd.ControlDeps{}))
 	defer srv.Close()
@@ -428,11 +436,14 @@ func TestStandaloneReviewerPermissionHook(t *testing.T) {
 	t.Setenv("AO_RUNTIME_LAUNCH_ID", "launch-1")
 	t.Setenv("AO_REVIEW_WORKER_SESSION_ID", "")
 	const command = "printf '%s' 'Looks good' | ao review submit --run run-1 --verdict approved --body -"
+	const evidence = `printf '%s' '{"coverage":"complete","body":"summary"}' | ao review submit --run run-1 --verdict changes_requested --body - --comment-path 'src/Имя файла.go' --comment-line 1 --comment-body '{"severity":"high","evidence":"return x","body":"guard x"}'`
 	finding := func(path string) string {
 		return strings.Replace(command, "approved", "changes_requested", 1) + " --comment-path " + path + " --comment-line 1 --comment-body 'fix'"
 	}
 	for _, tc := range []struct{ command, want string }{
 		{command, "allow"},
+		{evidence, "allow"},
+		{strings.Replace(evidence, "run-1", "run-2", 1), "deny"},
 		{finding("file.go"), "allow"},
 		{finding("'file.go'"), "allow"},
 		{finding("'src/Пример с пробелами/文件.go'"), "allow"},

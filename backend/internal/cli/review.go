@@ -1171,6 +1171,7 @@ func newStandaloneReviewCommand(ctx *commandContext) *cobra.Command {
 			return ctx.standaloneReview(cmd, args, asJSON)
 		},
 	}
+	cmd.Flags().String("bot", "", "Command for this opt-in repository (review, full review, pause, resume, cancel, reconcile, retry delivery)")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Output jobs as JSON")
 	return cmd
 }
@@ -1181,8 +1182,13 @@ func (ctx *commandContext) standaloneReview(cmd *cobra.Command, args []string, a
 	}
 	var res struct {
 		Jobs []domain.StandaloneReview `json:"jobs"`
+		Bot  *domain.ReviewBotStatus   `json:"bot,omitempty"`
 	}
 	const path = "reviews/standalone"
+	action, _ := cmd.Flags().GetString("bot")
+	if action != "" && len(args) == 0 {
+		return usageError{errors.New("--bot requires a PR URL")}
+	}
 	var err error
 	if len(args) == 0 {
 		err = ctx.getJSON(cmd.Context(), path, &res)
@@ -1190,7 +1196,11 @@ func (ctx *commandContext) standaloneReview(cmd *cobra.Command, args []string, a
 		if _, _, _, _, parseErr := cliParsePRURL(args[0]); parseErr != nil {
 			return usageError{parseErr}
 		}
-		err = ctx.postJSON(cmd.Context(), path, map[string]string{"prUrl": args[0]}, &res)
+		payload := map[string]string{"prUrl": args[0]}
+		if action != "" {
+			payload["botCommand"] = action
+		}
+		err = ctx.postJSON(cmd.Context(), path, payload, &res)
 	}
 	if err != nil {
 		return err
@@ -1200,6 +1210,9 @@ func (ctx *commandContext) standaloneReview(cmd *cobra.Command, args []string, a
 		return writeJSON(out, res)
 	}
 	var display strings.Builder
+	if b := res.Bot; b != nil {
+		_, _ = fmt.Fprintf(&display, "AO Mate  %s  enabled=%t  automatic=%t  publish=%t  paused=%v\n", b.Repository, b.Enabled, b.Automatic, b.Publish, b.Paused)
+	}
 	if len(res.Jobs) == 0 {
 		_, _ = fmt.Fprintln(&display, "No standalone reviews.")
 	}

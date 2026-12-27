@@ -112,3 +112,81 @@ it("shows sign-in guidance when the daemon rejects a request", async () => {
 	fireEvent.click(screen.getByRole("button", { name: "Review and comment" }));
 	expect((await screen.findByRole("alert")).textContent).toContain("gh auth login");
 });
+
+it("sends @aomate full review only for the opted-in PR and shows shadow mode", async () => {
+	const prUrl = "https://github.com/axisrow/agent-orchestrator/pull/42";
+	api.GET.mockResolvedValue({
+		data: {
+			isolatedLaunchConfigured: true,
+			bot: { enabled: true, repository: "axisrow/agent-orchestrator", automatic: false, publish: false },
+			jobs: [],
+		},
+	});
+	api.POST.mockResolvedValue({ data: {} });
+	render(
+		<QueryClientProvider client={new QueryClient()}>
+			<StandaloneReviews />
+		</QueryClientProvider>,
+	);
+	fireEvent.click(screen.getByText("Standalone PR reviews"));
+	await screen.findByText(/Local results only/);
+	expect(screen.getByText(/AO Mate · axisrow/)).toBeTruthy();
+	expect(screen.queryByText("@aomate full review")).toBeNull();
+	fireEvent.change(screen.getByRole("textbox"), { target: { value: prUrl } });
+	expect(screen.queryByText("@ao review")).toBeNull();
+	for (const command of ["review", "pause", "resume"]) expect(screen.getByText(`@aomate ${command}`)).toBeTruthy();
+	fireEvent.click(screen.getByText("@aomate full review"));
+	await waitFor(() =>
+		expect(api.POST).toHaveBeenLastCalledWith("/api/v1/reviews/standalone", {
+			redirect: "error",
+			body: { prUrl, botCommand: "full review" },
+		}),
+	);
+});
+
+it("shows the pause status and resumes the exact saved PR", async () => {
+	const prUrl = "https://github.com/axisrow/agent-orchestrator/pull/43";
+	api.GET.mockResolvedValue({
+		data: {
+			isolatedLaunchConfigured: true,
+			bot: { enabled: true, repository: "axisrow/agent-orchestrator", automatic: true, publish: false, paused: [prUrl] },
+			jobs: [],
+		},
+	});
+	api.POST.mockResolvedValue({ data: {} });
+	render(
+		<QueryClientProvider client={new QueryClient()}>
+			<StandaloneReviews />
+		</QueryClientProvider>,
+	);
+	fireEvent.click(screen.getByText("Standalone PR reviews"));
+	expect(await screen.findByText(`Paused · ${prUrl}`)).toBeTruthy();
+	fireEvent.click(screen.getByRole("button", { name: "@aomate resume" }));
+	await waitFor(() =>
+		expect(api.POST).toHaveBeenLastCalledWith("/api/v1/reviews/standalone", {
+			redirect: "error",
+			body: { prUrl, botCommand: "resume" },
+		}),
+	);
+});
+
+it.each(["missing", "disabled", "publishing", "unconfined"])(
+	"does not submit a cached AO Mate request when the selected host becomes %s",
+	async (state) => {
+		const repository = "axisrow/agent-orchestrator";
+		const bot = { enabled: true, repository, automatic: false, publish: false };
+		api.GET.mockResolvedValueOnce({ data: { isolatedLaunchConfigured: true, bot, jobs: [] } })
+			.mockResolvedValue({ data: {
+				isolatedLaunchConfigured: state !== "unconfined",
+				bot: state === "missing" ? undefined : { ...bot, enabled: state !== "disabled", publish: state === "publishing" },
+				jobs: [],
+			} });
+		render(<QueryClientProvider client={new QueryClient()}><StandaloneReviews /></QueryClientProvider>);
+		fireEvent.click(screen.getByText("Standalone PR reviews"));
+		await screen.findByText(/Local results only/);
+		fireEvent.change(screen.getByRole("textbox"), { target: { value: `https://github.com/${repository}/pull/42` } });
+		fireEvent.click(screen.getByRole("button", { name: "@aomate review" }));
+		expect(await screen.findByRole("alert")).toHaveTextContent(state === "unconfined" ? "Debian" : "Review settings changed");
+		expect(api.POST).not.toHaveBeenCalled();
+	},
+);

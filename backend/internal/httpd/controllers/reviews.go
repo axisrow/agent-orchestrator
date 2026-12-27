@@ -529,7 +529,8 @@ func writeReviewError(w http.ResponseWriter, r *http.Request, err error) {
 
 // StandaloneReviewInput accepts a PR URL, never a worker or claimed identity.
 type StandaloneReviewInput struct {
-	PRURL string `json:"prUrl"`
+	BotCommand string `json:"botCommand,omitempty" enum:"review,full review,pause,resume,cancel,reconcile,retry delivery"`
+	PRURL      string `json:"prUrl"`
 }
 
 // StandaloneSubmitInput binds a single result to an active reviewer launch.
@@ -566,6 +567,7 @@ func (c *ReviewsController) submitStandalone(w http.ResponseWriter, r *http.Requ
 
 // StandaloneReviewsResponse contains the requested job or the saved queue.
 type StandaloneReviewsResponse struct {
+	Bot                      *domain.ReviewBotStatus   `json:"bot,omitempty"`
 	Jobs                     []domain.StandaloneReview `json:"jobs"`
 	IsolatedLaunchConfigured bool                      `json:"isolatedLaunchConfigured" description:"Supported host and sandbox setting. The daemon verifies isolation before queuing and again at launch."`
 }
@@ -588,10 +590,29 @@ func (c *ReviewsController) standalone(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var job domain.StandaloneReview
-		job, err = svc.RequestStandalone(r.Context(), in.PRURL)
-		out.Jobs = []domain.StandaloneReview{job}
+		if in.BotCommand != "" {
+			b, ok := c.Svc.(interface {
+				BotCommand(context.Context, string, string) (domain.StandaloneReview, error)
+			})
+			if !ok {
+				err = reviewsvc.ErrInvalid
+			} else {
+				job, err = b.BotCommand(r.Context(), in.PRURL, in.BotCommand)
+			}
+		} else {
+			job, err = svc.RequestStandalone(r.Context(), in.PRURL)
+		}
+		out.Jobs = []domain.StandaloneReview{}
+		if job.Run.ID != "" {
+			out.Jobs = append(out.Jobs, job)
+		}
 	} else {
 		out.Jobs, err = svc.ListStandalone(r.Context())
+	}
+	if b, ok := c.Svc.(interface {
+		BotStatus(context.Context) (*domain.ReviewBotStatus, error)
+	}); ok && err == nil {
+		out.Bot, err = b.BotStatus(r.Context())
 	}
 	if err != nil {
 		writeReviewError(w, r, err)

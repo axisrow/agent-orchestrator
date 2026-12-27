@@ -24,6 +24,7 @@ import (
 type StandaloneTarget struct {
 	BaseSHA string
 	Diff    string
+	Bot     bool
 }
 
 func (spec LaunchSpec) handleID() string {
@@ -154,6 +155,9 @@ func (e *Engine) RunStandalone(ctx context.Context, dir string, job domain.Stand
 		return LaunchResult{}, err
 	}
 	mode := domain.ReviewerInterfaceTUI
+	if job.BotScope != "" && (run.Harness != domain.ReviewerClaudeCode || run.SessionID != "" || run.AutoInjectReview) {
+		return LaunchResult{}, fmt.Errorf("%w: AO Mate requires an independent Claude Code reviewer", ErrInvalid)
+	}
 	config, err := e.standalonePreflight(ctx, run.Harness, workspace)
 	if err != nil {
 		return LaunchResult{}, err
@@ -164,7 +168,7 @@ func (e *Engine) RunStandalone(ctx context.Context, dir string, job domain.Stand
 		RunID: run.ID, BatchID: run.ID, LaunchID: job.LaunchID, Harness: run.Harness,
 		WorkspacePath: workspace, InterfaceMode: mode, AgentConfig: config,
 		PRURL: run.PRURL, TargetSHA: run.TargetSHA,
-		Standalone: &StandaloneTarget{BaseSHA: job.BaseSHA, Diff: patch},
+		Standalone: &StandaloneTarget{BaseSHA: job.BaseSHA, Diff: patch, Bot: job.BotScope != ""},
 	})
 	if err != nil {
 		// A short-lived child may exit before tmux returns a handle.

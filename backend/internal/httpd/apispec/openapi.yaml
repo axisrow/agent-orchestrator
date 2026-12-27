@@ -18420,6 +18420,26 @@ components:
         turnId:
           type: string
       type: object
+    ReviewBotStatus:
+      properties:
+        automatic:
+          type: boolean
+        enabled:
+          type: boolean
+        paused:
+          items:
+            type: string
+          type: array
+        publish:
+          type: boolean
+        repository:
+          type: string
+      required:
+      - enabled
+      - repository
+      - automatic
+      - publish
+      type: object
     ReviewRun:
       properties:
         autoInjectReview:
@@ -19894,6 +19914,14 @@ components:
       properties:
         baseSha:
           type: string
+        botCoverage:
+          type: string
+        botMode:
+          type: string
+        botModel:
+          type: string
+        botScope:
+          type: string
         githubCommentId:
           type: string
         githubCommentUrl:
@@ -19914,6 +19942,16 @@ components:
       type: object
     StandaloneReviewInput:
       properties:
+        botCommand:
+          enum:
+          - review
+          - full review
+          - pause
+          - resume
+          - cancel
+          - reconcile
+          - retry delivery
+          type: string
         prUrl:
           type: string
       required:
@@ -19921,6 +19959,8 @@ components:
       type: object
     StandaloneReviewsResponse:
       properties:
+        bot:
+          $ref: '#/components/schemas/ReviewBotStatus'
         isolatedLaunchConfigured:
           description: Supported host and sandbox setting. The daemon verifies isolation
             before queuing and again at launch.

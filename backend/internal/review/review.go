@@ -148,6 +148,8 @@ type Engine struct {
 	clock      func() time.Time
 	newID      func() string
 
+	independentPrefix string
+
 	chatRecoveryDone <-chan struct{}
 
 	// providerEntries supplies the stored gateway entries (see Deps.ProviderEntries).
@@ -159,6 +161,12 @@ type Engine struct {
 	// lockWorker). Distinct workers never contend.
 	triggerMu    sync.Mutex
 	triggerLocks map[domain.SessionID]*sync.Mutex
+}
+
+// SetIndependentAutomaticRepository is called during daemon composition,
+// before auto-review starts. Manual session triggers remain available.
+func (e *Engine) SetIndependentAutomaticRepository(repo string) {
+	e.independentPrefix = "https://github.com/" + strings.ToLower(repo) + "/pull/"
 }
 
 const autoReviewFailedRetryLimit = 3
@@ -576,6 +584,9 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	var restarted []domain.ReviewRun
 	batchID := ""
 	for _, reviewState := range reviews {
+		if source == domain.ReviewTriggerAuto && e.independentPrefix != "" && strings.HasPrefix(strings.ToLower(reviewState.PRURL), e.independentPrefix) {
+			continue
+		}
 		// A PR that is already up to date has nothing due — unless the caller asked
 		// for a different reviewer than the one that produced that verdict. Picking
 		// another agent is precisely a request for a second opinion on this commit,

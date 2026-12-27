@@ -6594,6 +6594,13 @@ export interface components {
             state?: "queued" | "running" | "completed" | "recovered" | "interrupted" | "failed";
             turnId?: string;
         };
+        ReviewBotStatus: {
+            automatic: boolean;
+            enabled: boolean;
+            paused?: string[];
+            publish: boolean;
+            repository: string;
+        };
         ReviewRun: {
             autoInjectReview: boolean;
             batchId: string;
@@ -7187,6 +7194,10 @@ export interface components {
         };
         StandaloneReview: {
             baseSha: string;
+            botCoverage?: string;
+            botMode?: string;
+            botModel?: string;
+            botScope?: string;
             githubCommentId?: string;
             githubCommentUrl?: string;
             phase: string;
@@ -7195,9 +7206,12 @@ export interface components {
             run: components["schemas"]["ReviewRun"];
         };
         StandaloneReviewInput: {
+            /** @enum {string} */
+            botCommand?: "review" | "full review" | "pause" | "resume" | "cancel" | "reconcile" | "retry delivery";
             prUrl: string;
         };
         StandaloneReviewsResponse: {
+            bot?: components["schemas"]["ReviewBotStatus"];
             /** @description Supported host and sandbox setting. The daemon verifies isolation before queuing and again at launch. */
             isolatedLaunchConfigured: boolean;
             jobs: components["schemas"]["StandaloneReview"][];

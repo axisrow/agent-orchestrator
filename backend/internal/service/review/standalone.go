@@ -17,6 +17,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
+	bot "github.com/aoagents/agent-orchestrator/backend/pkg/reviewbot"
 )
 
 type standaloneStore interface {
@@ -24,8 +25,15 @@ type standaloneStore interface {
 	ListStandaloneReviews(context.Context) ([]domain.StandaloneReview, error)
 }
 
+type standaloneRunner interface {
+	PreflightStandalone(context.Context, string) error
+	RunStandalone(context.Context, string, domain.StandaloneReview, string, func(string) error, <-chan struct{}) (reviewcore.LaunchResult, error)
+	StopStandalone(context.Context, string, string, *reviewcore.LaunchResult) error
+}
+
 type standaloneQueue struct {
 	ctx    context.Context
+	runner standaloneRunner
 	store  standaloneStore
 	source ports.SCMReviewSource
 	dir    string
@@ -39,12 +47,13 @@ type standaloneQueue struct {
 type standaloneAttempt struct {
 	job       domain.StandaloneReview
 	submitted chan struct{}
+	save      func(context.Context, domain.StandaloneReview) error
 }
 
 // WithStandalone connects the independent queue to the daemon lifetime and capacity.
 func WithStandalone(ctx context.Context, store standaloneStore, source ports.SCMReviewSource, dir string, capacity int) Option {
 	return func(s *Service) {
-		s.standalone = &standaloneQueue{ctx: ctx, store: store, source: source, dir: dir, slots: make(chan struct{}, max(1, capacity)), active: make(map[string]*standaloneAttempt)}
+		s.standalone = &standaloneQueue{ctx: ctx, runner: s.engine, store: store, source: source, dir: dir, slots: make(chan struct{}, max(1, capacity)), active: make(map[string]*standaloneAttempt)}
 		// The daemon holds the data-directory lock. A saved attempt predates
 		// this process and cannot submit to it or be reused for a retry.
 		jobs, err := store.ListStandaloneReviews(ctx)
@@ -97,13 +106,16 @@ func (q *standaloneQueue) target(ctx context.Context, ref ports.SCMPRRef) (ports
 func (s *Service) ListStandalone(ctx context.Context) ([]domain.StandaloneReview, error) {
 	q := s.standalone
 	if q == nil {
+		if s.independent != nil && s.independent.store != nil {
+			return s.independent.store.ListStandaloneReviews(ctx)
+		}
 		return nil, fmt.Errorf("%w: standalone review unavailable", ErrInvalid)
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	jobs, err := q.store.ListStandaloneReviews(ctx)
 	for i, j := range jobs {
-		if q.active[j.Run.ID] == nil && (j.Phase == "running" || j.Phase == "queued" || j.Phase == "publishing") {
+		if j.BotScope == "" && q.active[j.Run.ID] == nil && (j.Phase == "running" || j.Phase == "queued" || j.Phase == "publishing") {
 			jobs[i].Phase = "interrupted"
 			jobs[i].Problem = "Submit the PR URL again to resume or reconcile this run."
 		}
@@ -119,6 +131,9 @@ func (s *Service) RequestStandalone(ctx context.Context, raw string) (domain.Sta
 	ref, err := standaloneRef(raw)
 	if err != nil {
 		return job, err
+	}
+	if s.independent != nil && strings.HasPrefix(ref.URL, "https://github.com/"+bot.PilotRepository+"/pull/") {
+		return s.BotCommand(ctx, raw, bot.Review)
 	}
 	q := s.standalone
 	if q == nil || s.engine == nil || s.publisher == nil {
@@ -139,7 +154,7 @@ func (s *Service) RequestStandalone(ctx context.Context, raw string) (domain.Sta
 		return old.Run.PRURL == ref.URL && old.Run.TargetSHA == pr.HeadSHA && old.BaseSHA == pr.BaseSHA &&
 			(old.Run.Verdict != domain.VerdictNone || old.Phase == "running" || old.Phase == "queued")
 	}) {
-		if err := s.engine.PreflightStandalone(ctx, q.dir); err != nil {
+		if err := q.runner.PreflightStandalone(ctx, q.dir); err != nil {
 			return job, err
 		}
 	}
@@ -151,6 +166,12 @@ func (s *Service) RequestStandalone(ctx context.Context, raw string) (domain.Sta
 	}
 	for _, old := range jobs {
 		if old.Run.PRURL != ref.URL {
+			continue
+		}
+		if old.BotScope != "" {
+			if old.Run.TargetSHA == pr.HeadSHA && old.BaseSHA == pr.BaseSHA {
+				return old, nil
+			}
 			continue
 		}
 		if old.Run.TargetSHA == pr.HeadSHA && old.BaseSHA == pr.BaseSHA {
@@ -259,7 +280,7 @@ func (s *Service) SubmitStandalone(ctx context.Context, launchID string, result 
 		job.Routing = "blocked: no verified original session and acknowledged delivery route. Verify the original AO or cloud thread and send these findings there manually."
 	}
 	job.Phase = "publishing"
-	if err := q.store.SaveStandaloneReview(ctx, job); err != nil {
+	if err := attempt.save(ctx, job); err != nil {
 		return domain.ReviewRun{}, err
 	}
 	attempt.job = job
@@ -274,21 +295,21 @@ func (s *Service) stopStandalone(job *domain.StandaloneReview, launch *reviewcor
 	if launch == nil && job.HandleID != "" {
 		launch = &reviewcore.LaunchResult{HandleID: job.HandleID}
 	}
-	if err := s.engine.StopStandalone(ctx, s.standalone.dir, job.LaunchID, launch); err != nil {
+	if err := s.standalone.runner.StopStandalone(ctx, s.standalone.dir, job.LaunchID, launch); err != nil {
 		return fmt.Errorf("clean up standalone reviewer: %w", err)
 	}
 	job.LaunchID, job.HandleID = "", ""
 	return nil
 }
 
-func (s *Service) awaitStandalone(ctx context.Context, job *domain.StandaloneReview, patch string) error {
+func (s *Service) awaitStandalone(ctx context.Context, job *domain.StandaloneReview, patch string, save func(context.Context, domain.StandaloneReview) error) error {
 	q := s.standalone
 	job.LaunchID = uuid.NewString()
-	if err := q.store.SaveStandaloneReview(ctx, *job); err != nil {
+	if err := save(ctx, *job); err != nil {
 		job.LaunchID = ""
 		return err
 	}
-	attempt := &standaloneAttempt{job: *job, submitted: make(chan struct{})}
+	attempt := &standaloneAttempt{job: *job, submitted: make(chan struct{}), save: save}
 	q.mu.Lock()
 	q.active[job.Run.ID] = attempt
 	q.mu.Unlock()
@@ -298,9 +319,9 @@ func (s *Service) awaitStandalone(ctx context.Context, job *domain.StandaloneRev
 		q.mu.Lock()
 		defer q.mu.Unlock()
 		attempt.job.HandleID = handle
-		return q.store.SaveStandaloneReview(ctx, attempt.job)
+		return save(ctx, attempt.job)
 	}
-	launch, err := s.engine.RunStandalone(ctx, q.dir, *job, patch, started, attempt.submitted)
+	launch, err := q.runner.RunStandalone(ctx, q.dir, *job, patch, started, attempt.submitted)
 	q.mu.Lock()
 	attempt.submitted = nil
 	*job = attempt.job
@@ -336,7 +357,7 @@ func (s *Service) executeStandalone(ctx context.Context, ref ports.SCMPRRef, j *
 		if strings.TrimSpace(patch) == "" {
 			return fmt.Errorf("empty review diff")
 		}
-		if err := s.awaitStandalone(ctx, j, patch); err != nil {
+		if err := s.awaitStandalone(ctx, j, patch, q.store.SaveStandaloneReview); err != nil {
 			return err
 		}
 	}
