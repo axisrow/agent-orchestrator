@@ -89,12 +89,17 @@ type state struct {
 
 var (
 	// ErrFull indicates that admission must wait for queue capacity.
-	ErrFull     = errors.New("review bot: waiting for queue capacity")
+	ErrFull = errors.New("review bot: waiting for queue capacity")
+	// ErrDisabled reports an absent or invalid repository opt-in.
 	ErrDisabled = errors.New("review bot: repository disabled")
+	// ErrConflict protects a revision already reserved by another standalone run.
 	ErrConflict = errors.New("review bot: revision belongs to an existing independent review")
-	ErrOwner    = errors.New("review bot: no verified original executor")
-	ErrQuota    = errors.New("review bot: no eligible subscription with verified quota")
-	ErrRunner   = errors.New("review bot: native reviewer unavailable")
+	// ErrOwner prevents delivery without a verified original executor.
+	ErrOwner = errors.New("review bot: no verified original executor")
+	// ErrQuota defers review when no eligible subscription has verified capacity.
+	ErrQuota = errors.New("review bot: no eligible subscription with verified quota")
+	// ErrRunner reports that the requested reviewer could not complete the run.
+	ErrRunner = errors.New("review bot: native reviewer unavailable")
 )
 
 // New validates the policy and binds the scheduler to its storage and gateway.

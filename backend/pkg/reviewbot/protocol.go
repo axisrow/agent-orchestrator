@@ -16,22 +16,31 @@ const PilotRepository = "axisrow/agent-orchestrator"
 const (
 	// Mention is the sole accepted prefix for PR comment commands.
 	Mention = "@aomate"
-	Review  = "review"
-	Full    = "full review"
-	Pause   = "pause"
-	Resume  = "resume"
+	// Review checks the current PR, using verified incremental context when available.
+	Review = "review"
+	// Full requests a full comparison even when incremental history exists.
+	Full = "full review"
+	// Pause suspends automatic admission for one pull request.
+	Pause = "pause"
+	// Resume restores automatic admission subject to the repository policy.
+	Resume = "resume"
 )
 
 var (
 	// ErrDenied reports an operation outside the trusted scope or policy.
-	ErrDenied      = errors.New("review bot: access denied")
-	ErrStale       = errors.New("review bot: revision or policy changed")
-	ErrIncomplete  = errors.New("review bot: incomplete diff or required context")
+	ErrDenied = errors.New("review bot: access denied")
+	// ErrStale indicates that the PR revision or its eligibility changed.
+	ErrStale = errors.New("review bot: revision or policy changed")
+	// ErrIncomplete rejects snapshots with missing context or incomplete patches.
+	ErrIncomplete = errors.New("review bot: incomplete diff or required context")
+	// ErrUnavailable reports an unavailable provider or an uncertain response.
 	ErrUnavailable = errors.New("review bot: provider unavailable")
-	ErrRate        = errors.New("review bot: provider rate limited")
-	ErrRejected    = errors.New("review bot: publication rejected")
-	actor          = regexp.MustCompile("^[a-z0-9][a-z0-9-]{0,80}$")
-	sha            = regexp.MustCompile("^[0-9a-f]{40}$")
+	// ErrRate indicates that the gateway must defer work due to rate limits.
+	ErrRate = errors.New("review bot: provider rate limited")
+	// ErrRejected reports a provider refusal to publish a review.
+	ErrRejected = errors.New("review bot: publication rejected")
+	actor       = regexp.MustCompile("^[a-z0-9][a-z0-9-]{0,80}$")
+	sha         = regexp.MustCompile("^[0-9a-f]{40}$")
 )
 
 // Command accepts one complete supported command and ignores other comments.
