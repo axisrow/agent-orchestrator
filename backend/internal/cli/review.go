@@ -155,6 +155,7 @@ type reviewTriggerOptions struct {
 // review.agentLauncher.runtimeEnv). Reviewers review; they never start reviews.
 const envReviewSessionID = "AO_REVIEW_SESSION_ID"
 const envStandaloneReviewRunID = envfilter.StandaloneRunID
+const standaloneSubmitPath = "reviews/standalone/submit"
 
 func inReviewerPane() bool {
 	return strings.TrimSpace(os.Getenv(envReviewSessionID)) != "" || os.Getenv(envStandaloneReviewRunID) != ""
@@ -224,8 +225,8 @@ func newReviewPRCommand(ctx *commandContext) *cobra.Command {
 		Short: "Review a PR independently (--mode standalone) or in a worker session",
 		Long: `Review a pull request through one entry point that branches by ownership.
 
-Use --mode standalone with a full GitHub PR URL to review and publish without
-creating or claiming a worker. See ao review standalone for the queue.
+Use --mode standalone with a full GitHub PR URL to post one PR conversation
+comment without creating or claiming a worker. See ao review standalone for the queue.
 
 Otherwise the PR repository is compared against the project's canonical repo (see
 ` + "`ao project set-config --canonical-repo-url`" + `), and its author and repository
@@ -692,7 +693,7 @@ func (c *commandContext) submitReview(cmd *cobra.Command, args []string, opts re
 	}
 	path := "sessions/" + url.PathEscape(session) + "/reviews/submit"
 	if standalone != "" {
-		path = "reviews/standalone/submit"
+		path = standaloneSubmitPath
 	}
 	var res reviewRunResponse
 	if err := c.postReviewJSON(cmd.Context(), path, submitReviewRequest{LaunchID: launchID, RunID: runID, Verdict: verdict, Body: body, Comments: findings}, &res); err != nil {
@@ -1136,7 +1137,7 @@ func newStandaloneReviewCommand(ctx *commandContext) *cobra.Command {
 	var asJSON bool
 	cmd := &cobra.Command{
 		Use:   "standalone [github-pr-url]",
-		Short: "Request an independent PR review or list saved jobs (no worker or claim)",
+		Short: "Review and comment on a PR or list saved jobs (no worker or claim)",
 		Args:  atMostOneArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return ctx.standaloneReview(cmd, args, asJSON)
@@ -1189,7 +1190,13 @@ func (ctx *commandContext) standaloneReview(cmd *cobra.Command, args []string, a
 	}
 	for _, job := range res.Jobs {
 		r := job.Run
-		_, _ = fmt.Fprintf(&display, "%s  %s  %s\nhead %s  base %s\nAO verdict %s  publication %s  GitHub %s %s\nrouting %s\n", r.PRURL, r.ID, job.Phase, r.TargetSHA, job.BaseSHA, r.Verdict, r.PublishState, r.GithubReviewState, r.GithubReviewID, job.Routing)
+		_, _ = fmt.Fprintf(&display, "%s  %s  %s\nhead %s  base %s\nAO verdict %s  publication %s\n", r.PRURL, r.ID, job.Phase, r.TargetSHA, job.BaseSHA, r.Verdict, r.PublishState)
+		if job.GithubCommentURL != "" {
+			_, _ = fmt.Fprintln(&display, "GitHub comment", job.GithubCommentURL)
+		} else if r.GithubReviewID != "" {
+			_, _ = fmt.Fprintln(&display, "GitHub review", r.GithubReviewState, r.GithubReviewID)
+		}
+		_, _ = fmt.Fprintln(&display, "routing", job.Routing)
 		for _, line := range []string{job.Problem, r.PublishError, r.Body} {
 			if line != "" {
 				_, _ = fmt.Fprintln(&display, domain.SanitizeControlChars(line))

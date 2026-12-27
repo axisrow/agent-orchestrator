@@ -7193,6 +7193,8 @@ export interface components {
             botMode?: string;
             botModel?: string;
             botScope?: string;
+            githubCommentId?: string;
+            githubCommentUrl?: string;
             phase: string;
             problem?: string;
             routing: string;

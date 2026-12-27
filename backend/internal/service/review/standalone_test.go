@@ -22,6 +22,7 @@ type standaloneFixture struct {
 	started      chan reviewcore.LaunchSpec
 	proceed      chan struct{}
 	calls, posts atomic.Int32
+	unconfirmed  atomic.Bool
 }
 
 func (f *standaloneFixture) ReviewTarget(_ context.Context, ref ports.SCMPRRef) (ports.SCMPRObservation, error) {
@@ -56,10 +57,13 @@ func (f *standaloneFixture) Spawn(ctx context.Context, spec reviewcore.LaunchSpe
 }
 func (f *standaloneFixture) PublishReview(context.Context, ports.SCMReviewPublishRequest) (ports.SCMReviewPublishResult, error) {
 	f.posts.Add(1)
-	return ports.SCMReviewPublishResult{State: "APPROVED", ReviewID: "42"}, nil
+	return ports.SCMReviewPublishResult{CommentID: "42"}, nil
 }
-func (f *standaloneFixture) FindPublishedReview(context.Context, ports.SCMPRRef, ports.SCMReviewPublicationLookup) (ports.SCMReviewPublicationMatch, bool, error) {
-	return ports.SCMReviewPublicationMatch{State: "COMMENTED", ReviewID: "43"}, true, nil
+func (f *standaloneFixture) FindPublishedReview(_ context.Context, _ ports.SCMPRRef, lookup ports.SCMReviewPublicationLookup) (ports.SCMReviewPublicationMatch, bool, error) {
+	if f.unconfirmed.Load() || !lookup.OwnCommentOnly || !strings.Contains(lookup.Body, lookup.BodyMarker) {
+		return ports.SCMReviewPublicationMatch{}, false, nil
+	}
+	return ports.SCMReviewPublicationMatch{Comment: true, ReviewID: "43"}, true, nil
 }
 
 func TestStandaloneAdmissionAndRecovery(t *testing.T) {
@@ -157,19 +161,27 @@ func TestStandaloneAdmissionAndRecovery(t *testing.T) {
 	interrupted := jobs[1]
 	interrupted.Phase = "publishing"
 	interrupted.Run.PublishState = domain.ReviewPublishPublishing
-	interrupted.Run.GithubReviewID = ""
-	interrupted.Run.GithubReviewState = ""
+	interrupted.GithubCommentID = ""
+	interrupted.GithubCommentURL = ""
 	if err := st.SaveStandaloneReview(ctx, interrupted); err != nil {
 		t.Fatal(err)
 	}
 	if wait()[1].Phase != "interrupted" {
 		t.Fatal("orphan appears active")
 	}
+	f.unconfirmed.Store(true)
+	if _, err := svc.RequestStandalone(ctx, url); err != nil {
+		t.Fatal(err)
+	}
+	if j := wait()[1]; j.Run.PublishState != domain.ReviewPublishUncertain || j.Phase != "blocked" || j.GithubCommentID != "" || !strings.Contains(j.Problem, "without reposting") || f.posts.Load() != 2 {
+		t.Fatalf("ambiguous response must not trigger a new comment: %+v", j)
+	}
+	f.unconfirmed.Store(false)
 	if _, err := svc.RequestStandalone(ctx, url); err != nil {
 		t.Fatal(err)
 	}
 	reconciled := wait()[1]
-	if reconciled.Run.GithubReviewID != "43" || reconciled.Run.GithubReviewState != "COMMENTED" || f.posts.Load() != 2 || f.calls.Load() != 3 {
+	if reconciled.GithubCommentID != "43" || reconciled.GithubCommentURL != url+"#issuecomment-43" || reconciled.Run.GithubReviewState != "" || f.posts.Load() != 2 || f.calls.Load() != 3 {
 		t.Fatalf("replayed instead of reconciling %+v", reconciled)
 	}
 }

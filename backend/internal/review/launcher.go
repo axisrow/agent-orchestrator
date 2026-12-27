@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -268,6 +269,15 @@ func (l *agentLauncher) Preflight(ctx context.Context, harness domain.ReviewerHa
 		return fmt.Errorf("reviewer binary %q not found: %w", bin, err)
 	}
 	authStatus, authKnown, err := l.agentAuthStatus(ctx, harness)
+	// Report only the native probe outcome. In particular, configured
+	// credentials are not evidence of a successful provider round-trip.
+	outcome := "unknown"
+	if err != nil {
+		outcome = "error"
+	} else if authKnown && (authStatus.HasCredential() || authStatus == ports.AgentAuthStatusUnauthorized) {
+		outcome = string(authStatus)
+	}
+	slog.InfoContext(ctx, "reviewer auth probe", "outcome", outcome)
 	if err != nil {
 		return err
 	}
@@ -617,6 +627,10 @@ func (l *agentLauncher) launchReviewerTerminalWithMode(ctx context.Context, spec
 		env["AO_REVIEW_TASK_FILE"] = inv.TaskPromptFile
 	}
 	argv := cmd.Argv
+	confined := spec.Standalone != nil && spec.Standalone.Confined
+	if confined && strings.TrimSpace(spec.LaunchID) == "" {
+		return LaunchResult{}, errors.New("standalone sandbox requires a launch id")
+	}
 	if strings.TrimSpace(spec.LaunchID) != "" {
 		executable, resolveErr := l.executable()
 		if resolveErr != nil {
@@ -624,6 +638,9 @@ func (l *agentLauncher) launchReviewerTerminalWithMode(ctx context.Context, spec
 		}
 		env[sessionmanager.EnvSupervisedProcess] = "1"
 		supervisorArgv := []string{executable, "agent-process", "supervise", "--session", handleID}
+		if confined {
+			supervisorArgv = append(supervisorArgv, "--standalone-sandbox")
+		}
 		if reviewID := strings.TrimSpace(spec.ReviewSessionID); reviewID != "" {
 			supervisorArgv = append(supervisorArgv, "--activity-review", reviewID)
 		}
@@ -631,10 +648,11 @@ func (l *agentLauncher) launchReviewerTerminalWithMode(ctx context.Context, spec
 		argv = append(supervisorArgv, argv...)
 	}
 	handle, err := l.runtime.Create(ctx, ports.RuntimeConfig{
-		SessionID:     domain.SessionID(handleID),
-		WorkspacePath: workingDirectory,
-		Argv:          argv,
-		Env:           env,
+		SessionID:               domain.SessionID(handleID),
+		WorkspacePath:           workingDirectory,
+		ExitOnCommandCompletion: confined,
+		Argv:                    argv,
+		Env:                     env,
 	})
 	if err != nil {
 		return LaunchResult{}, fmt.Errorf("reviewer runtime: %w", agentlaunch.RedactError(err, spec.ProjectEnv))

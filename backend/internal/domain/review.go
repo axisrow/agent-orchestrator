@@ -249,9 +249,12 @@ type StandaloneReview struct {
 	BotScope    string    `json:"botScope,omitempty"`
 	Run         ReviewRun `json:"run"`
 	BaseSHA     string    `json:"baseSha"`
-	Phase       string    `json:"phase"`
-	Routing     string    `json:"routing"`
-	Problem     string    `json:"problem,omitempty"`
+	// Conversation comments have their own identity and no GitHub review state.
+	GithubCommentID  string `json:"githubCommentId,omitempty"`
+	GithubCommentURL string `json:"githubCommentUrl,omitempty"`
+	Phase            string `json:"phase"`
+	Routing          string `json:"routing"`
+	Problem          string `json:"problem,omitempty"`
 }
 
 // ReviewBotStatus exposes policy without any account, receipt or key paths.

@@ -11,6 +11,27 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
+func TestStandaloneCommentLookupRequiresPublisherAndExactBody(t *testing.T) {
+	f := newFakeGH(t)
+	const marker = "<!-- ao-review-run:run-9 -->"
+	const body = "APPROVED\n\n" + marker
+	f.on(http.MethodGet, "/user", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"login":"publisher","type":"User"}`)
+	})
+	f.on(http.MethodGet, "/repos/octo/hello/issues/42/comments", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintf(w, `[{"id":1,"body":%[1]q,"user":{"login":"other"}},
+			{"id":2,"body":%[2]q,"user":{"login":"publisher"}},
+			{"id":3,"body":%[1]q},
+			{"id":4,"body":%[3]q,"user":{"login":"publisher"}}]`, body, marker, "quoted "+body)
+	})
+	p := newProviderForTest(t, f)
+	ref := ports.SCMPRRef{Number: 42, Repo: ports.SCMRepo{Owner: "octo", Name: "hello"}}
+	lookup := ports.SCMReviewPublicationLookup{BodyMarker: marker, Body: body, OwnCommentOnly: true}
+	if match, found, err := p.FindPublishedReview(t.Context(), ref, lookup); err != nil || found {
+		t.Fatalf("mismatched author or body: %+v, %v", match, err)
+	}
+}
+
 func TestPublishReviewPostsVerdictReviewWithInlineComments(t *testing.T) {
 	f := newFakeGH(t)
 	f.on(http.MethodGet, "/repos/octo/hello/pulls/42/files", func(w http.ResponseWriter, req *http.Request) {

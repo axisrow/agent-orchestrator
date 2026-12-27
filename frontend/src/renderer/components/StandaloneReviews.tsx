@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { apiClient, apiErrorMessage } from "../lib/api-client";
+import { ProductExternalLink } from "./ProductExternalLink";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 
@@ -116,7 +117,7 @@ function ReviewQueue() {
 					{apiErrorMessage(problem)}
 				</p>
 			)}
-			{jobs.data?.jobs?.map(({ run, phase, baseSha, routing, problem, botMode, botModel, botCoverage, botScope }) => (
+			{jobs.data?.jobs?.map(({ run, phase, baseSha, routing, problem, githubCommentId, githubCommentUrl, botMode, botModel, botCoverage, botScope }) => (
 				<article key={run.id} className="space-y-1 break-words rounded-md border border-border p-3 text-xs">
 					<p className="font-medium">
 						{run.prUrl} · {phase}
@@ -135,14 +136,12 @@ function ReviewQueue() {
 					<p className="font-mono text-muted-foreground">
 						{baseSha} → {run.targetSha} · {run.id}
 					</p>
-					<p>
-						{t("overview.reviewResult", {
-							verdict: run.verdict || "—",
-							publication: run.publishState,
-							state: run.githubReviewState || "—",
-						})}{" "}
-						{run.githubReviewId}
-					</p>
+					<p>{t("overview.reviewResult", { verdict: run.verdict || "—", publication: run.publishState })}</p>
+					{githubCommentUrl && githubCommentId ? (
+						<ProductExternalLink href={githubCommentUrl} className="text-foreground underline underline-offset-2">
+							{t("overview.reviewComment", { id: githubCommentId })}
+						</ProductExternalLink>
+					) : run.githubReviewId && <p>{run.githubReviewState} {run.githubReviewId}</p>}
 					{(problem || run.publishError) && (
 						<p className="text-error">
 							{problem} {run.publishError}

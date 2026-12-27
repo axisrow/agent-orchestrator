@@ -19911,6 +19911,10 @@ components:
           type: string
         botScope:
           type: string
+        githubCommentId:
+          type: string
+        githubCommentUrl:
+          type: string
         phase:
           type: string
         problem:

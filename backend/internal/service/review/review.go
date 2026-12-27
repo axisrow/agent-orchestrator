@@ -1394,8 +1394,8 @@ func (s *Service) publishOne(ctx context.Context, workerID domain.SessionID, run
 	return publishVerdict(ctx, s.publisher, ref, run, s.recordPublishState)
 }
 
-// publishVerdict shares the provider write and self-review fallback between
-// session and standalone runs. The caller durably records intent first.
+// publishVerdict submits a session review with the self-review fallback.
+// The caller durably records intent first.
 func publishVerdict(ctx context.Context, publisher ports.SCMReviewPublisher, ref ports.SCMPRRef, run *domain.ReviewRun, record func(context.Context, *domain.ReviewRun, domain.ReviewRunPublishState, string, domain.GithubReviewState, string)) bool {
 	comments := make([]ports.SCMReviewComment, 0, len(run.Findings))
 	for _, finding := range run.Findings {
@@ -1518,10 +1518,14 @@ func reviewPublishMarker(run *domain.ReviewRun) string {
 func renderFindingsAsText(findings []domain.ReviewFinding) string {
 	var b strings.Builder
 	b.WriteString("**Inline findings (the provider rejected inline anchors; kept as text):**")
-	for _, finding := range findings {
-		fmt.Fprintf(&b, "\n- `%s:%d` — %s", finding.Path, finding.Line, finding.Body)
-	}
+	writeFindings(&b, findings)
 	return b.String()
+}
+
+func writeFindings(b *strings.Builder, findings []domain.ReviewFinding) {
+	for _, finding := range findings {
+		fmt.Fprintf(b, "\n- `%s:%d` — %s", finding.Path, finding.Line, finding.Body)
+	}
 }
 
 // findPublishedReview asks the provider whether this run's publication already
