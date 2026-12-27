@@ -20,10 +20,29 @@ func (v *fakeQuotaVerifier) VerifyQuota(context.Context, domain.SessionRecord) p
 	return v.state
 }
 
-// quotaManager wires the verifier and the production answer to "may a nudge
+// quotaOptions wires the verifier and the production answer to "may a nudge
 // reach this harness at a waiting_input prompt".
+func quotaOptions(verifier ports.QuotaVerifier) []Option {
+	return []Option{WithQuotaVerifier(verifier), WithUrgentNudgeGate(func(domain.AgentHarness) bool { return true })}
+}
+
 func quotaManager(verifier ports.QuotaVerifier) (*Manager, *fakeStore, *fakeMessenger) {
-	return newManager(WithQuotaVerifier(verifier), WithUrgentNudgeGate(func(domain.AgentHarness) bool { return true }))
+	st := newFakeStore()
+	msg := &fakeMessenger{}
+	return New(st, msg, quotaOptions(verifier)...), st, msg
+}
+
+// restartManager builds a new manager over the same stored facts, as after a
+// daemon restart. The store loads a session's failure record from its durable
+// hook-fact blob (turnFailureFromFacts), not from the projection that wrote it,
+// so the record is put back the same way here.
+func restartManager(t *testing.T, st *fakeStore, verifier ports.QuotaVerifier, id domain.SessionID) (*Manager, *fakeMessenger) {
+	t.Helper()
+	rec := st.sessions[id]
+	rec.Metadata.TurnFailure = storedQuotaFailure(t, st, id)
+	st.sessions[id] = rec
+	msg := &fakeMessenger{}
+	return New(st, msg, quotaOptions(verifier)...), msg
 }
 
 // quotaStopped seeds a session whose turn a provider refused (429/1308) and
@@ -49,14 +68,14 @@ func quotaStopped(t *testing.T, m *Manager, st *fakeStore, id domain.SessionID, 
 	}
 }
 
+// storedQuotaFailure reads the session's failure record out of the stored
+// hook-fact blob: the only place it survives a restart.
 func storedQuotaFailure(t *testing.T, st *fakeStore, id domain.SessionID) *domain.TurnFailure {
 	t.Helper()
 	stored, ok, err := st.GetSession(ctx, id)
 	if err != nil || !ok {
 		t.Fatalf("GetSession: ok=%v err=%v", ok, err)
 	}
-	// The store reloads the record from the durable hook-fact blob
-	// (turnFailureFromFacts): read it the same way a daemon restart would.
 	var facts subagentActivityFacts
 	if err := json.Unmarshal([]byte(stored.Metadata.ClaudeActivityFacts), &facts); err != nil {
 		t.Fatalf("hook-fact blob: %v", err)
@@ -110,14 +129,101 @@ func TestQuotaReconcileVerifiedResetResumesSameSessionOnce(t *testing.T) {
 		t.Fatalf("durable decision = %+v, want one resumed decision at the first eligible tick", got)
 	}
 
-	// Daemon restart: a new manager over the same stored facts.
-	restarted, _, msg2 := quotaManager(verifier)
+	// Daemon restart: a new manager over the same stored facts, with
+	// everything a resume needs still true for mer-1.
+	restarted, msg2 := restartManager(t, st, verifier, "mer-1")
 	restarted.clock = func() time.Time { return reset.Add(5 * time.Minute) }
 	if err := restarted.ReconcileQuotaInterruption(ctx, "mer-1"); err != nil {
 		t.Fatal(err)
 	}
 	if len(msg2.msgs) != 0 {
 		t.Fatalf("a restart resent the resume %d time(s)", len(msg2.msgs))
+	}
+	// Control: that manager does resume a turn with no stored decision, so
+	// its silence above is the decision, not inactivity.
+	quotaStopped(t, restarted, st, "mer-2", base, reset)
+	st.prs["mer-2"] = []domain.PullRequest{{URL: prURL + "2", LastSeenAt: reset}}
+	if err := restarted.ReconcileQuotaInterruption(ctx, "mer-2"); err != nil {
+		t.Fatal(err)
+	}
+	if len(msg2.msgs) != 1 || msg2.ids[0] != "mer-2" {
+		t.Fatalf("restarted manager sent %v for %v, want one resume of the undecided mer-2", msg2.msgs, msg2.ids)
+	}
+}
+
+// A decision that did not land sends nothing: "durable before sent" holds
+// when the session changes under the tick. The next tick, over the changed
+// session, makes the one decision and sends once.
+func TestQuotaReconcileLostWriteRaceSendsNothing(t *testing.T) {
+	base := time.Now().UTC().Truncate(time.Second)
+	failedAt := base.Add(time.Second)
+	reset := failedAt.Add(time.Hour)
+	verifier := &fakeQuotaVerifier{state: ports.QuotaStateAvailable}
+	st := newFakeStore()
+	conflicted := &activityRevisionConflictStore{fakeStore: st}
+	msg := &fakeMessenger{}
+	m := New(conflicted, msg, quotaOptions(verifier)...)
+	quotaStopped(t, m, st, "mer-1", base, reset)
+	st.prs["mer-1"] = []domain.PullRequest{{URL: "https://github.com/o/r/pull/7", LastSeenAt: failedAt.Add(time.Minute)}}
+	m.clock = func() time.Time { return reset.Add(time.Minute) }
+
+	conflicted.conflictNext = true
+	if err := m.ReconcileQuotaInterruption(ctx, "mer-1"); err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.msgs) != 0 {
+		t.Fatalf("a decision that lost its write race sent %d message(s): %v", len(msg.msgs), msg.msgs)
+	}
+	if got := storedQuotaFailure(t, st, "mer-1"); got == nil || got.Reconcile != nil {
+		t.Fatalf("a lost write race left a decision: %+v", got)
+	}
+	if err := m.ReconcileQuotaInterruption(ctx, "mer-1"); err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.msgs) != 1 {
+		t.Fatalf("sends after the retrying tick = %d, want exactly one", len(msg.msgs))
+	}
+}
+
+// Without a quota verifier only the resume waits: SCM facts still retire or
+// block the interrupted turn, and nothing is sent.
+func TestQuotaReconcileWithoutVerifierStillReadsSCM(t *testing.T) {
+	base := time.Now().UTC().Truncate(time.Second)
+	failedAt := base.Add(time.Second)
+	reset := failedAt.Add(time.Hour)
+	prURL := "https://github.com/o/r/pull/7"
+	mergedAt := failedAt.Add(30 * time.Minute)
+	for _, tc := range []struct {
+		name        string
+		prs         []domain.PullRequest
+		wantOutcome string
+	}{
+		{"merged externally", []domain.PullRequest{{URL: prURL, Merged: true, MergedAtProvider: mergedAt, LastSeenAt: mergedAt}}, domain.TurnReconcileMergedExternally},
+		{"closed unmerged", []domain.PullRequest{{URL: prURL, Closed: true, LastSeenAt: mergedAt}}, domain.TurnReconcilePRClosedUnmerged},
+		{"still actionable", []domain.PullRequest{{URL: prURL, LastSeenAt: mergedAt}}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, st, msg := newManager(WithUrgentNudgeGate(func(domain.AgentHarness) bool { return true }))
+			quotaStopped(t, m, st, "mer-1", base, reset)
+			st.prs["mer-1"] = tc.prs
+			m.clock = func() time.Time { return mergedAt.Add(time.Hour) }
+			if err := m.ReconcileQuotaInterruption(ctx, "mer-1"); err != nil {
+				t.Fatal(err)
+			}
+			if len(msg.msgs) != 0 {
+				t.Fatalf("without a verifier the turn was resumed %d time(s)", len(msg.msgs))
+			}
+			got := storedQuotaFailure(t, st, "mer-1")
+			if tc.wantOutcome == "" {
+				if got == nil || got.Reconcile != nil {
+					t.Fatalf("still-actionable work got a decision without a verifier: %+v", got)
+				}
+				return
+			}
+			if got == nil || got.Reconcile == nil || got.Reconcile.Outcome != tc.wantOutcome {
+				t.Fatalf("durable decision = %+v, want %s", got, tc.wantOutcome)
+			}
+		})
 	}
 }
 
@@ -172,11 +278,11 @@ func TestQuotaReconcileExternalMergeRetiresStaleWork(t *testing.T) {
 	prURL := "https://github.com/o/r/pull/7"
 	mergedAt := failedAt.Add(30 * time.Minute)
 	for _, tc := range []struct {
-		name       string
-		prs        []domain.PullRequest
-		listErr    error
-		wantReason string
-		wantSends  int
+		name        string
+		prs         []domain.PullRequest
+		listErr     error
+		wantOutcome string
+		wantSends   int
 	}{
 		{"merged externally", []domain.PullRequest{{URL: prURL, Merged: true, MergeCommitSHA: "merge-1", MergedAtProvider: mergedAt, LastSeenAt: mergedAt}},
 			nil, domain.TurnReconcileMergedExternally, 0},
@@ -204,16 +310,16 @@ func TestQuotaReconcileExternalMergeRetiresStaleWork(t *testing.T) {
 				t.Fatalf("sends = %v, want %d", msg.msgs, tc.wantSends)
 			}
 			got := storedQuotaFailure(t, st, "mer-1")
-			if tc.wantReason == "" {
+			if tc.wantOutcome == "" {
 				if got == nil || got.Reconcile != nil {
 					t.Fatalf("unknown SCM state produced a decision: %+v", got)
 				}
 				return
 			}
-			if got == nil || got.Reconcile == nil || got.Reconcile.Outcome != tc.wantReason {
-				t.Fatalf("durable decision = %+v, want %s", got, tc.wantReason)
+			if got == nil || got.Reconcile == nil || got.Reconcile.Outcome != tc.wantOutcome {
+				t.Fatalf("durable decision = %+v, want %s", got, tc.wantOutcome)
 			}
-			if tc.wantReason != domain.TurnReconcileMergedExternally {
+			if tc.wantOutcome != domain.TurnReconcileMergedExternally {
 				return
 			}
 			if verifier.calls != 0 || got.Reconcile.PRURL != prURL || got.Reconcile.MergeCommitSHA != "merge-1" {
@@ -224,7 +330,7 @@ func TestQuotaReconcileExternalMergeRetiresStaleWork(t *testing.T) {
 				t.Fatal("an external merge terminated or archived the session; data must stay intact")
 			}
 			// The retired turn stays retired across a restart.
-			restarted, _, msg2 := quotaManager(verifier)
+			restarted, msg2 := restartManager(t, st, verifier, "mer-1")
 			restarted.clock = func() time.Time { return now.Add(time.Hour) }
 			if err := restarted.ReconcileQuotaInterruption(ctx, "mer-1"); err != nil {
 				t.Fatal(err)

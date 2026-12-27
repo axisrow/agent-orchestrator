@@ -314,7 +314,8 @@ type Manager struct {
 	// sessions rows created before session_output_type/artifact_dir existed.
 	dataDir string
 	// quota proves a provider's quota is back before an interrupted turn is
-	// resumed (fork issue #678). Nil keeps every such turn waiting.
+	// resumed (fork issue #678). Nil keeps every such turn unresumed; the
+	// outcomes SCM facts decide still are.
 	quota       ports.QuotaVerifier
 	promptTrace func(prompttrace.Event)
 

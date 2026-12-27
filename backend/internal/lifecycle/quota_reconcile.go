@@ -10,7 +10,8 @@ import (
 )
 
 // WithQuotaVerifier supplies the proof a quota-interrupted turn waits for
-// before it is resumed (fork issue #678). Without it no turn is resumed.
+// before it is resumed (fork issue #678). Without it no turn is resumed; the
+// outcomes SCM facts decide still are.
 func WithQuotaVerifier(verifier ports.QuotaVerifier) Option {
 	return func(m *Manager) {
 		if verifier != nil {
@@ -39,9 +40,10 @@ const quotaResumeMessage = "Your previous turn was interrupted by a provider rat
 //
 // Everything else — an unreadable or stale SCM state, an unverified quota, a
 // turn the user already moved past or stopped — keeps waiting and records
-// nothing. The worktree, logs and session are never removed.
+// nothing. A quota verifier is needed for the resume alone. The worktree,
+// logs and session are never removed.
 func (m *Manager) ReconcileQuotaInterruption(ctx context.Context, id domain.SessionID) error {
-	if m.guard == nil || m.quota == nil {
+	if m.guard == nil {
 		return nil
 	}
 	rec, found, err := m.store.GetSession(ctx, id)
@@ -71,44 +73,55 @@ func (m *Manager) ReconcileQuotaInterruption(ctx context.Context, id domain.Sess
 		case pr.Merged:
 			merged = pr
 		case pr.Closed:
-			return m.recordTurnReconcile(ctx, rec, &domain.TurnReconcile{
+			_, err := m.recordTurnReconcile(ctx, rec, &domain.TurnReconcile{
 				Outcome: domain.TurnReconcilePRClosedUnmerged, Reason: "pull request closed without a merge", PRURL: pr.URL,
 			})
+			return err
 		default:
 			open = true
 		}
 	}
 	if merged != nil {
+		decision := &domain.TurnReconcile{Outcome: domain.TurnReconcileMergedExternally, PRURL: merged.URL, MergeCommitSHA: merged.MergeCommitSHA}
 		if open {
-			return m.recordTurnReconcile(ctx, rec, &domain.TurnReconcile{
-				Outcome: domain.TurnReconcileBlocked, Reason: "another pull request is still open", PRURL: merged.URL,
-			})
+			decision = &domain.TurnReconcile{Outcome: domain.TurnReconcileBlocked, Reason: "another pull request is still open", PRURL: merged.URL}
 		}
-		return m.recordTurnReconcile(ctx, rec, &domain.TurnReconcile{
-			Outcome: domain.TurnReconcileMergedExternally, PRURL: merged.URL, MergeCommitSHA: merged.MergeCommitSHA,
-		})
+		_, err := m.recordTurnReconcile(ctx, rec, decision)
+		return err
 	}
 	if failure.ResetAt != nil && m.clock().Before(*failure.ResetAt) {
 		return nil
 	}
-	if m.quota.VerifyQuota(ctx, rec) != ports.QuotaStateAvailable {
+	if m.quota == nil || m.quota.VerifyQuota(ctx, rec) != ports.QuotaStateAvailable {
 		return nil
 	}
-	// The decision is durable before anything is sent: a restart mid-send may
-	// leave a turn stopped for the user to resume, never resumed twice.
-	if err := m.recordTurnReconcile(ctx, rec, &domain.TurnReconcile{Outcome: domain.TurnReconcileResumed}); err != nil {
+	// The decision is durable before anything is sent: a session that changed
+	// under this tick takes none, and a restart mid-send may leave a turn
+	// stopped for the user to resume, never resumed twice.
+	recorded, err := m.recordTurnReconcile(ctx, rec, &domain.TurnReconcile{Outcome: domain.TurnReconcileResumed})
+	if err != nil || !recorded {
 		return err
 	}
 	outcome, err := m.guard.NudgeUrgent(ctx, id, quotaResumeMessage, m.urgentNudgeWaitingInputSafe)
 	if err != nil {
 		return err
 	}
-	if outcome != sessionguard.Sent {
-		return m.recordTurnReconcile(ctx, rec, &domain.TurnReconcile{
-			Outcome: domain.TurnReconcileBlocked, Reason: "resume refused by the session guard",
-		})
+	if outcome == sessionguard.Sent {
+		return nil
 	}
-	return nil
+	// The guard wrote nothing, so the record must not claim it did.
+	current, found, err := m.store.GetSession(ctx, id)
+	if err != nil || !found {
+		return err
+	}
+	decided := current.Metadata.TurnFailure
+	if !decided.SameTurn(failure) || decided.Reconcile == nil || decided.Reconcile.Outcome != domain.TurnReconcileResumed {
+		return nil
+	}
+	_, err = m.recordTurnReconcile(ctx, current, &domain.TurnReconcile{
+		Outcome: domain.TurnReconcileBlocked, Reason: "resume refused by the session guard",
+	})
+	return err
 }
 
 // quotaInterrupted reports whether the session still sits at the pause a
@@ -124,21 +137,29 @@ func quotaInterrupted(rec domain.SessionRecord, failure *domain.TurnFailure) boo
 	return !rec.Activity.LastActivityAt.After(failure.At)
 }
 
-// recordTurnReconcile writes one decision onto the failure's record and its
-// durable hook-fact blob. Only a harness with that blob can keep a decision,
+// recordTurnReconcile writes one decision onto the failure record of the
+// session as loaded and into its durable hook-fact blob, under that record's
+// revision: a session changed since the load takes no decision. It reports
+// whether the write landed. Only a harness with that blob can keep a decision,
 // so only there may one be made.
-func (m *Manager) recordTurnReconcile(ctx context.Context, rec domain.SessionRecord, decision *domain.TurnReconcile) error {
+func (m *Manager) recordTurnReconcile(ctx context.Context, rec domain.SessionRecord, decision *domain.TurnReconcile) (bool, error) {
+	failure := rec.Metadata.TurnFailure
+	if failure == nil {
+		return false, nil
+	}
 	switch rec.Harness {
 	case domain.HarnessClaudeCode, domain.HarnessCodex:
 	default:
-		return nil
+		return false, nil
 	}
 	decision.At = m.clock()
-	rec.Metadata.TurnFailure.Reconcile = decision
+	recorded := *failure
+	recorded.Reconcile = decision
+	rec.Metadata.TurnFailure = &recorded
 	keepTurnFailureFacts(rec.Harness, &rec.Metadata)
 	applied, err := m.store.UpdateSessionFromActivitySignal(ctx, rec, rec.Revision)
 	if err == nil && !applied {
 		slog.Default().Debug("lifecycle: quota reconcile lost a session write race", "session", rec.ID)
 	}
-	return err
+	return applied, err
 }
