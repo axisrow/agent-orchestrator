@@ -136,15 +136,16 @@ func (e *Engine) SetIndependentAutomaticRepository(repo string) {
 
 // Engine is the core code-review engine.
 type Engine struct {
+	harnessUse HarnessUseGate
+	store      Store
+	sessions   Sessions
+	prs        PRs
+	projects   Projects
+	launcher   Launcher
+	clock      func() time.Time
+	newID      func() string
+
 	independentPrefix string
-	harnessUse        HarnessUseGate
-	store             Store
-	sessions          Sessions
-	prs               PRs
-	projects          Projects
-	launcher          Launcher
-	clock             func() time.Time
-	newID             func() string
 
 	chatRecoveryDone <-chan struct{}
 
