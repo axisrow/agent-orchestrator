@@ -253,6 +253,7 @@ var shippedMigrations = map[int64]string{
 	9015:              "9015_app_settings_scm_proxy_url.sql",
 	9019:              "9019_session_provision_attempts.sql",
 	20261226231746995: "20261226231746995_standalone_reviews.sql",
+	20261226234550679: "20261226234550679_review_bot_state.sql",
 }
 
 // burnedVersion reports version numbers that must never be (re)used: they

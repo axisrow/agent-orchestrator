@@ -6593,6 +6593,13 @@ export interface components {
             state?: "queued" | "running" | "completed" | "recovered" | "interrupted" | "failed";
             turnId?: string;
         };
+        ReviewBotStatus: {
+            automatic: boolean;
+            enabled: boolean;
+            paused?: string[];
+            publish: boolean;
+            repository: string;
+        };
         ReviewRun: {
             autoInjectReview: boolean;
             batchId: string;
@@ -7182,15 +7189,22 @@ export interface components {
         };
         StandaloneReview: {
             baseSha: string;
+            botCoverage?: string;
+            botMode?: string;
+            botModel?: string;
+            botScope?: string;
             phase: string;
             problem?: string;
             routing: string;
             run: components["schemas"]["ReviewRun"];
         };
         StandaloneReviewInput: {
+            /** @enum {string} */
+            botCommand?: "review" | "full review" | "pause" | "resume" | "cancel" | "reconcile" | "retry delivery";
             prUrl: string;
         };
         StandaloneReviewsResponse: {
+            bot?: components["schemas"]["ReviewBotStatus"];
             jobs: components["schemas"]["StandaloneReview"][];
         };
         StandaloneSubmitInput: {

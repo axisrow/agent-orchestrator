@@ -335,6 +335,12 @@ func (m *Manager) ApplyPRObservation(ctx context.Context, id domain.SessionID, o
 		if pr, ok, err := m.store.GetPR(ctx, o.URL); err == nil && ok {
 			prAuthor = pr.Author
 		}
+		// This identity is delivered exclusively through its verified-origin route.
+		for i, c := range comments {
+			if m.nativeBotReview(o.URL, c.Author, c.IsBot) {
+				comments[i].AutoInjectReview = false
+			}
+		}
 		o.Comments = prCommentObservations(withoutPRAuthorReplies(comments, prAuthor))
 
 		if hasUnresolvedComments(o.Comments) {
@@ -367,7 +373,7 @@ func (m *Manager) ApplyPRObservation(ctx context.Context, id domain.SessionID, o
 
 		if o.Review == domain.ReviewChangesRequest {
 			for _, review := range reviews {
-				if review.State != domain.ReviewChangesRequest || !review.AutoInjectReview {
+				if review.State != domain.ReviewChangesRequest || !review.AutoInjectReview || m.nativeBotReview(o.URL, review.Author, review.IsBot) {
 					continue
 				}
 				msg := formatReviewChangesRequestedMessage(review)
@@ -1283,4 +1289,14 @@ func reactionKeyTargetsPR(key, prURL string) bool {
 	}
 	rest := parts[1]
 	return rest == prURL || strings.HasPrefix(rest, prURL+":")
+}
+
+type reviewBotActor struct{ prefix, login string }
+
+func (m *Manager) SetIndependentReviewBot(repo, login string) {
+	m.independentBot.Store(&reviewBotActor{"https://github.com/" + strings.ToLower(repo) + "/pull/", strings.TrimSuffix(normalizeCommentAuthor(login), "[bot]")})
+}
+func (m *Manager) nativeBotReview(url, login string, isBot bool) bool {
+	a := m.independentBot.Load()
+	return a != nil && isBot && a.login != "" && strings.HasPrefix(strings.ToLower(url), a.prefix) && strings.TrimSuffix(normalizeCommentAuthor(login), "[bot]") == a.login
 }

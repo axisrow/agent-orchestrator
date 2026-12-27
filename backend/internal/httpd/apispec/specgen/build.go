@@ -553,6 +553,7 @@ var schemaNames = map[string]string{ //nolint:gosec // Public OpenAPI type names
 	// domain review entities
 	"DomainStandaloneReview":               "StandaloneReview",
 	"ControllersStandaloneSubmitInput":     "StandaloneSubmitInput",
+	"DomainReviewBotStatus":                "ReviewBotStatus",
 	"ControllersStandaloneReviewInput":     "StandaloneReviewInput",
 	"ControllersStandaloneReviewsResponse": "StandaloneReviewsResponse",
 	"DomainReviewRun":                      "ReviewRun",

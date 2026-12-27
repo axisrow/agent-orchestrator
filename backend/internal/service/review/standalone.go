@@ -17,6 +17,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
+	bot "github.com/aoagents/agent-orchestrator/backend/pkg/reviewbot"
 )
 
 type standaloneStore interface {
@@ -97,13 +98,16 @@ func (q *standaloneQueue) target(ctx context.Context, ref ports.SCMPRRef) (ports
 func (s *Service) ListStandalone(ctx context.Context) ([]domain.StandaloneReview, error) {
 	q := s.standalone
 	if q == nil {
+		if s.independent != nil && s.independent.store != nil {
+			return s.independent.store.ListStandaloneReviews(ctx)
+		}
 		return nil, fmt.Errorf("%w: standalone review unavailable", ErrInvalid)
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	jobs, err := q.store.ListStandaloneReviews(ctx)
 	for i, j := range jobs {
-		if q.active[j.Run.ID] == nil && (j.Phase == "running" || j.Phase == "queued" || j.Phase == "publishing") {
+		if j.BotScope == "" && q.active[j.Run.ID] == nil && (j.Phase == "running" || j.Phase == "queued" || j.Phase == "publishing") {
 			jobs[i].Phase = "interrupted"
 			jobs[i].Problem = "Submit the PR URL again to resume or reconcile this run."
 		}
@@ -119,6 +123,9 @@ func (s *Service) RequestStandalone(ctx context.Context, raw string) (domain.Sta
 	ref, err := standaloneRef(raw)
 	if err != nil {
 		return job, err
+	}
+	if s.independent != nil && strings.HasPrefix(ref.URL, "https://github.com/"+bot.PilotRepository+"/pull/") {
+		return s.BotCommand(ctx, raw, bot.Review)
 	}
 	q := s.standalone
 	if q == nil || s.engine == nil || s.publisher == nil {
@@ -136,6 +143,12 @@ func (s *Service) RequestStandalone(ctx context.Context, raw string) (domain.Sta
 	}
 	for _, old := range jobs {
 		if old.Run.PRURL != ref.URL {
+			continue
+		}
+		if old.BotScope != "" {
+			if old.Run.TargetSHA == pr.HeadSHA && old.BaseSHA == pr.BaseSHA {
+				return old, nil
+			}
 			continue
 		}
 		if old.Run.TargetSHA == pr.HeadSHA && old.BaseSHA == pr.BaseSHA {

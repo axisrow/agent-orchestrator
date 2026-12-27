@@ -241,11 +241,24 @@ type ReviewerHandle struct {
 type StandaloneReview struct {
 	// LaunchID and HandleID fence submissions and cleanup to one attempt.
 	// The store persists them privately, outside the public queue.
-	HandleID string    `json:"-"`
-	LaunchID string    `json:"-"`
-	Run      ReviewRun `json:"run"`
-	BaseSHA  string    `json:"baseSha"`
-	Phase    string    `json:"phase"`
-	Routing  string    `json:"routing"`
-	Problem  string    `json:"problem,omitempty"`
+	HandleID    string    `json:"-"`
+	LaunchID    string    `json:"-"`
+	BotMode     string    `json:"botMode,omitempty"`
+	BotModel    string    `json:"botModel,omitempty"`
+	BotCoverage string    `json:"botCoverage,omitempty"`
+	BotScope    string    `json:"botScope,omitempty"`
+	Run         ReviewRun `json:"run"`
+	BaseSHA     string    `json:"baseSha"`
+	Phase       string    `json:"phase"`
+	Routing     string    `json:"routing"`
+	Problem     string    `json:"problem,omitempty"`
+}
+
+// ReviewBotStatus exposes policy without any account, receipt or key paths.
+type ReviewBotStatus struct {
+	Enabled    bool     `json:"enabled"`
+	Repository string   `json:"repository"`
+	Automatic  bool     `json:"automatic"`
+	Publish    bool     `json:"publish"`
+	Paused     []string `json:"paused,omitempty"`
 }

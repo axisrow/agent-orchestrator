@@ -128,16 +128,23 @@ type Deps struct {
 	NewID func() string
 }
 
+// SetIndependentAutomaticRepository is called during daemon composition,
+// before auto-review starts. Manual session triggers remain available.
+func (e *Engine) SetIndependentAutomaticRepository(repo string) {
+	e.independentPrefix = "https://github.com/" + strings.ToLower(repo) + "/pull/"
+}
+
 // Engine is the core code-review engine.
 type Engine struct {
-	harnessUse HarnessUseGate
-	store      Store
-	sessions   Sessions
-	prs        PRs
-	projects   Projects
-	launcher   Launcher
-	clock      func() time.Time
-	newID      func() string
+	independentPrefix string
+	harnessUse        HarnessUseGate
+	store             Store
+	sessions          Sessions
+	prs               PRs
+	projects          Projects
+	launcher          Launcher
+	clock             func() time.Time
+	newID             func() string
 
 	chatRecoveryDone <-chan struct{}
 
@@ -544,6 +551,9 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	var restarted []domain.ReviewRun
 	batchID := ""
 	for _, reviewState := range reviews {
+		if source == domain.ReviewTriggerAuto && e.independentPrefix != "" && strings.HasPrefix(strings.ToLower(reviewState.PRURL), e.independentPrefix) {
+			continue
+		}
 		// A PR that is already up to date has nothing due — unless the caller asked
 		// for a different reviewer than the one that produced that verdict. Picking
 		// another agent is precisely a request for a second opinion on this commit,

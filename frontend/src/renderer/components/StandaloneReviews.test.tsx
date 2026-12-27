@@ -8,12 +8,41 @@ vi.mock("../lib/api-client", () => ({ apiClient: api, apiErrorMessage: String })
 
 it("submits only the PR URL and separates internal approval from a GitHub comment", async () => {
 	const prUrl = "https://github.com/o/r/pull/42";
-	api.GET.mockResolvedValue({ data: { jobs: [
-		{ phase: "complete", baseSha: "base1", run: { id: "run1", prUrl, targetSha: "head1", verdict: "approved", publishState: "published", githubReviewState: "COMMENTED" } },
-		{ phase: "complete", baseSha: "base2", routing: "blocked: verify original thread", run: { id: "run2", targetSha: "head2", verdict: "changes_requested", findings: [{ path: "a.go", line: 4, body: "handle error" }] } },
-	] } });
+	api.GET.mockResolvedValue({
+		data: {
+			jobs: [
+				{
+					phase: "complete",
+					baseSha: "base1",
+					run: {
+						id: "run1",
+						prUrl,
+						targetSha: "head1",
+						verdict: "approved",
+						publishState: "published",
+						githubReviewState: "COMMENTED",
+					},
+				},
+				{
+					phase: "complete",
+					baseSha: "base2",
+					routing: "blocked: verify original thread",
+					run: {
+						id: "run2",
+						targetSha: "head2",
+						verdict: "changes_requested",
+						findings: [{ path: "a.go", line: 4, body: "handle error" }],
+					},
+				},
+			],
+		},
+	});
 	api.POST.mockResolvedValue({ data: {} });
-	render(<QueryClientProvider client={new QueryClient()}><StandaloneReviews /></QueryClientProvider>);
+	render(
+		<QueryClientProvider client={new QueryClient()}>
+			<StandaloneReviews />
+		</QueryClientProvider>,
+	);
 	fireEvent.click(screen.getByText("Standalone PR reviews"));
 	expect(await screen.findByText(/approved.*GitHub published.*COMMENTED/)).toBeTruthy();
 	expect(screen.getByText(/base1.*head1.*run1/)).toBeTruthy();
@@ -23,4 +52,33 @@ it("submits only the PR URL and separates internal approval from a GitHub commen
 	fireEvent.click(screen.getByRole("button", { name: "Review and publish" }));
 	await waitFor(() => expect(api.POST).toHaveBeenCalledWith("/api/v1/reviews/standalone", { body: { prUrl } }));
 	expect(api.POST).toHaveBeenCalledTimes(1);
+});
+
+it("sends @aomate full review only for the opted-in PR and shows shadow mode", async () => {
+	const prUrl = "https://github.com/axisrow/agent-orchestrator/pull/42";
+	api.GET.mockResolvedValue({
+		data: {
+			bot: { enabled: true, repository: "axisrow/agent-orchestrator", automatic: false, publish: false },
+			jobs: [],
+		},
+	});
+	api.POST.mockResolvedValue({ data: {} });
+	render(
+		<QueryClientProvider client={new QueryClient()}>
+			<StandaloneReviews />
+		</QueryClientProvider>,
+	);
+	fireEvent.click(screen.getByText("Standalone PR reviews"));
+	await screen.findByText(/Local results only/);
+	expect(screen.getByText(/AO Mate · axisrow/)).toBeTruthy();
+	expect(screen.queryByText("@aomate full review")).toBeNull();
+	fireEvent.change(screen.getByRole("textbox"), { target: { value: prUrl } });
+	expect(screen.queryByText("@ao review")).toBeNull();
+	for (const command of ["review", "pause", "resume"]) expect(screen.getByText(`@aomate ${command}`)).toBeTruthy();
+	fireEvent.click(screen.getByText("@aomate full review"));
+	await waitFor(() =>
+		expect(api.POST).toHaveBeenLastCalledWith("/api/v1/reviews/standalone", {
+			body: { prUrl, botCommand: "full review" },
+		}),
+	);
 });
