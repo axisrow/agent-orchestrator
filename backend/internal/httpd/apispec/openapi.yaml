@@ -16026,8 +16026,19 @@ components:
       type: object
     DomainTurnReconcile:
       properties:
+        acceptedAt:
+          format: date-time
+          type:
+          - "null"
+          - string
         at:
           format: date-time
+          type: string
+        attempts:
+          type: integer
+        deliveryID:
+          type: string
+        headSHA:
           type: string
         mergeCommitSHA:
           type: string
@@ -16037,6 +16048,11 @@ components:
           type: string
         reason:
           type: string
+        reviewRetiredAt:
+          format: date-time
+          type:
+          - "null"
+          - string
       required:
       - at
       - outcome
