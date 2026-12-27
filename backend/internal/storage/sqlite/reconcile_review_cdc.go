@@ -104,8 +104,12 @@ func reconcileReviewRunCDC(db *sql.DB) error {
 		if err != nil {
 			return fmt.Errorf("schema repair: widen change_log event_type CHECK: %w", err)
 		}
-		if n, err := r.RowsAffected(); err != nil || n != 1 {
-			return fmt.Errorf("schema repair: change_log CHECK update affected %d rows: %v", n, err)
+		n, err := r.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("schema repair: count change_log CHECK update rows: %w", err)
+		}
+		if n != 1 {
+			return fmt.Errorf("schema repair: change_log CHECK update affected %d rows, want 1", n)
 		}
 		if _, err := tx.Exec(fmt.Sprintf("PRAGMA schema_version = %d", cookie+1)); err != nil {
 			return fmt.Errorf("schema repair: advance schema cookie: %w", err)
@@ -114,8 +118,11 @@ func reconcileReviewRunCDC(db *sql.DB) error {
 			return fmt.Errorf("schema repair: reparse change_log event_type CHECK: %w", err)
 		}
 		var actual string
-		if err := tx.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'change_log'`).Scan(&actual); err != nil || actual != newSchema {
-			return fmt.Errorf("schema repair: verify widened change_log CHECK: %v", err)
+		if err := tx.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'change_log'`).Scan(&actual); err != nil {
+			return fmt.Errorf("schema repair: inspect widened change_log CHECK: %w", err)
+		}
+		if actual != newSchema {
+			return fmt.Errorf("schema repair: widened change_log CHECK did not match expected schema")
 		}
 	}
 	for _, name := range missing {

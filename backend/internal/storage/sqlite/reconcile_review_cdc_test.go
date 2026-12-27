@@ -46,7 +46,8 @@ func TestReconcileReviewRunCDC(t *testing.T) {
 			const ddlQuery = `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'change_log'`
 			const unrelatedSQL = `SELECT group_concat(sql, char(10)) FROM (SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND ((type='trigger' AND name NOT IN ('review_run_cdc_insert','review_run_cdc_update')) OR (type='index' AND tbl_name='change_log')) ORDER BY type,name)`
 			const ledgerSQL = `SELECT group_concat(id || ':' || version_id || ':' || is_applied || ':' || tstamp, '|') FROM (SELECT * FROM goose_db_version ORDER BY id)`
-			if queryInt(`SELECT COUNT(*) FROM goose_db_version WHERE version_id=103 AND is_applied=1`) != 1 || queryInt(`SELECT COUNT(*) FROM goose_db_version WHERE version_id=20261226175458961 AND is_applied=1`) != 1 {
+			const appliedVersionSQL = `SELECT COUNT(*) FROM goose_db_version WHERE version_id=? AND is_applied=1`
+			if queryInt(appliedVersionSQL, migrationVersion(t, "review_run_cdc.sql")) != 1 || queryInt(appliedVersionSQL, migrationVersion(t, "review_run_started_at.sql")) != 1 {
 				t.Fatal("fixture must retain the applied 0103 and pickup migration ledger rows")
 			}
 			exec(`INSERT INTO projects (id,path,repo_origin_url,display_name,registered_at,config,kind) VALUES ('fixture','/fixture','https://example.test/fixture.git','Fixture','2026-01-01T00:00:00Z','{}','single_repo')`)
