@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -103,6 +105,41 @@ func TestStandaloneSandboxProgressDoesNotRelayArbitraryText(t *testing.T) {
 			t.Errorf("progress = %q, want %q", got, want)
 		}
 	}
+}
+
+type standaloneProbeRuntime struct {
+	fakeRuntime
+	probes int
+}
+
+func (r *standaloneProbeRuntime) HasSupervisedProcessRecord(context.Context, ports.RuntimeHandle) (bool, error) {
+	r.probes++
+	if r.probes == 1 {
+		return false, ports.ErrRuntimeProbeInconclusive
+	}
+	return false, errors.Join(ports.ErrRuntimeUnavailable, errors.New("private socket details"))
+}
+
+func TestStandaloneReviewerPrivateServerExit(t *testing.T) {
+	t.Setenv(agentlaunch.StandaloneSandboxEnv, "")
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	rt := &standaloneProbeRuntime{}
+	resolver := fakeReviewerResolver{reviewer: &fakeReviewerForPreflight{Argv: []string{binary}}, ok: true}
+	engine := New(Deps{Launcher: NewLauncher(resolver, rt, dir)})
+	job := domain.StandaloneReview{Run: domain.ReviewRun{ID: uuid.NewString(), Harness: domain.ReviewerClaudeCode}, LaunchID: uuid.NewString()}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		_, err := engine.RunStandalone(ctx, dir, job, "diff", func(string) error { return nil }, nil)
+		if rt.probes != 2 || err == nil || !strings.Contains(err.Error(), "exited before submitting") ||
+			strings.Contains(err.Error(), "private socket details") {
+			t.Fatalf("probes=%d, error=%v", rt.probes, err)
+		}
+	})
 }
 
 func TestStandaloneReviewerUsesNativePreflightAndGate(t *testing.T) {

@@ -214,12 +214,14 @@ func (e *Engine) RunStandalone(ctx context.Context, dir string, job domain.Stand
 		case <-poll.C:
 			alive, probeErr := e.launcher.Alive(ctx, launch.HandleID, job.LaunchID)
 			snapshot := progress()
-			if probeErr != nil {
-				snapshot += " terminal_probe=unknown"
-			}
-			if probeErr == nil && !alive {
+			// The private tmux server disappears with its only pane. Its
+			// confirmed absence is conclusive, unlike a transient probe error.
+			if !alive && (probeErr == nil || errors.Is(probeErr, ports.ErrRuntimeUnavailable)) {
 				log.WarnContext(ctx, "standalone reviewer exited before submit", "progress", snapshot)
 				return launch, fmt.Errorf("reviewer exited before submitting a verdict (runtime=%s %s)", runtime, snapshot)
+			}
+			if probeErr != nil {
+				snapshot += " terminal_probe=unknown"
 			}
 			if snapshot != last {
 				log.InfoContext(ctx, "standalone reviewer waiting for submit", "progress", snapshot)
