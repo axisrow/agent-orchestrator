@@ -92,6 +92,16 @@ var reviewerDisallowedTools = []string{
 	"Bash(gh pr merge:*)",
 }
 
+// The sandbox starts with an empty profile. Claude Code 2.1.310 can wait for
+// interactive auto-mode consent there, even with hasSeenAutoDefaultNudge.
+// Keep the existing PreToolUse and PermissionRequest hooks in control.
+func reviewerPermissions(inv ports.ReviewInvocation) ports.PermissionMode {
+	if inv.Standalone && inv.Config.Env["CLAUDE_CONFIG_DIR"] == filepath.Join(inv.WorkspacePath, "trust") {
+		return ports.PermissionModeDefault
+	}
+	return ports.PermissionModeAuto
+}
+
 // ReviewCommand builds a claude-code invocation that reviews the worker's
 // checkout for the PR. Production launches provide the standing instructions
 // through an AO-owned prompt file so only the short task-file reference is
@@ -105,6 +115,7 @@ func (r *Reviewer) ReviewCommand(ctx context.Context, inv ports.ReviewInvocation
 		denied = append(slices.Clone(denied), "Bash(gh:*)", "Bash(git:*)")
 	}
 	agentSessionID := workeragent.SessionUUID(inv.ReviewerID)
+	permissions := reviewerPermissions(inv)
 	argv, err := r.agent.GetLaunchCommand(ctx, ports.LaunchConfig{
 		Config: inv.Config,
 		// Pin the same deterministic reviewer-native id we persist. Hooks can
@@ -119,12 +130,16 @@ func (r *Reviewer) ReviewCommand(ctx context.Context, inv ports.ReviewInvocation
 		// Launch off bypassPermissions so the allow/deny lists are enforced.
 		// Set an explicit non-bypass mode instead of deferring to the user's
 		// Claude defaultMode, which may itself be bypassPermissions.
-		Permissions:     ports.PermissionModeAuto,
+		Permissions:     permissions,
 		AllowedTools:    allowed,
 		DisallowedTools: denied,
 	})
 	if err != nil {
 		return ports.ReviewCommandSpec{}, err
+	}
+	if permissions == ports.PermissionModeDefault && len(argv) > 0 {
+		// AO's default omits the flag, which lets Claude select auto again.
+		argv = slices.Insert(argv, 1, "--permission-mode", "default")
 	}
 	return ports.ReviewCommandSpec{Argv: argv, AgentSessionID: agentSessionID}, nil
 }
@@ -168,7 +183,7 @@ func (r *Reviewer) PreLaunch(ctx context.Context, inv ports.ReviewInvocation) er
 		SessionID:     workeragent.SessionUUID(inv.ReviewerID),
 		WorkspacePath: inv.WorkspacePath,
 		// The mode ReviewCommand launches with.
-		Permissions: ports.PermissionModeAuto,
+		Permissions: reviewerPermissions(inv),
 	})
 }
 

@@ -1,13 +1,34 @@
 package cli
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
 )
+
+func TestStandaloneSandboxSupervisorProgress(t *testing.T) {
+	path := filepath.Join(t.TempDir(), agentlaunch.StandaloneProgressFile)
+	m := standaloneMonitor{path: path}
+	m.record("started", 0)
+	m.record("dial", 0)
+	m.record("connected", 0)
+	m.record("dial", 0)
+	m.record("exited", 17)
+	b, err := os.ReadFile(path)
+	var p agentlaunch.StandaloneProgress
+	if err != nil || json.Unmarshal(b, &p) != nil || p.Stage != "exited" || p.ExitCode != 17 ||
+		p.RelayDials != 2 || p.RelayConnected != 1 {
+		t.Fatal("lost supervisor exit or TCP connection counters")
+	}
+}
 
 func TestStandaloneSandboxOnlyForwardsScopedSubmit(t *testing.T) {
 	const path = "/api/v1/reviews/standalone/submit"

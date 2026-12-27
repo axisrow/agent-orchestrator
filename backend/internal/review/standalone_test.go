@@ -37,6 +37,7 @@ func TestStandaloneSandboxFailsClosed(t *testing.T) {
 
 func TestStandaloneSandboxUsesOnlyPairedNativeCredentials(t *testing.T) {
 	dir := t.TempDir()
+	t.Setenv("CLAUDE_CODE_EFFORT_LEVEL", "")
 	t.Setenv("CLAUDE_CONFIG_DIR", dir)
 	t.Setenv("ANTHROPIC_BASE_URL", agentlaunch.StandaloneGateway)
 	t.Setenv("ANTHROPIC_AUTH_TOKEN", "ambient-fixture")
@@ -64,6 +65,43 @@ func TestStandaloneSandboxUsesOnlyPairedNativeCredentials(t *testing.T) {
 	if err != nil || len(env) != 4 || env["ANTHROPIC_AUTH_TOKEN"] != "app-fixture" || env["ANTHROPIC_MODEL"] != "test-model" ||
 		env["CLAUDE_CONFIG_DIR"] != filepath.Join(dir, "trust") || env["ANTHROPIC_BASE_URL"] != agentlaunch.StandaloneGateway {
 		t.Fatal("wrong credential scope")
+	}
+}
+
+func TestStandaloneSandboxEffort(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", dir)
+	t.Setenv("ANTHROPIC_BASE_URL", agentlaunch.StandaloneGateway)
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "native-fixture")
+	t.Setenv("CLAUDE_CODE_EFFORT_LEVEL", "max")
+	env, err := confinedClaudeEnv(t.Context(), nil, dir)
+	if err != nil || env["CLAUDE_CODE_EFFORT_LEVEL"] != "max" {
+		t.Fatal("explicit native effort was dropped")
+	}
+	t.Setenv("CLAUDE_CODE_EFFORT_LEVEL", "invalid-fixture")
+	_, err = confinedClaudeEnv(t.Context(), nil, dir)
+	if !errors.Is(err, ErrInvalid) || strings.Contains(err.Error(), "fixture") {
+		t.Fatal("unexpected native effort must fail closed without echoing the value")
+	}
+}
+
+func TestStandaloneSandboxProgressDoesNotRelayArbitraryText(t *testing.T) {
+	dir := t.TempDir()
+	if got := sandboxProgress(dir); got != "sandbox=unobserved" {
+		t.Fatalf("missing progress = %q", got)
+	}
+	for input, want := range map[string]string{
+		`{"Stage":"started","RelayDials":2,"RelayConnected":1}`: "sandbox=started relay_dials=2 relay_connected=1",
+		`{"Stage":"exited","ExitCode":17,"Stderr":"private"}`:   "sandbox=exited exit_code=17 relay_dials=0 relay_connected=0",
+		`{"Stage":"private"}`:                        "sandbox=unobserved",
+		`{"Stage":"started","RelayDials":"private"}`: "sandbox=unobserved",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, agentlaunch.StandaloneProgressFile), []byte(input), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := sandboxProgress(dir); got != want {
+			t.Errorf("progress = %q, want %q", got, want)
+		}
 	}
 }
 

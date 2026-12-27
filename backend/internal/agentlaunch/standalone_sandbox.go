@@ -10,10 +10,19 @@ import (
 
 // Standalone review isolation supports one existing Claude Code gateway.
 const (
-	StandaloneSandboxEnv = "AO_STANDALONE_REVIEW_SANDBOX"
-	Bubblewrap           = "/usr/bin/bwrap"
-	StandaloneGateway    = "https://api.z.ai/api/anthropic"
+	StandaloneSandboxEnv   = "AO_STANDALONE_REVIEW_SANDBOX"
+	Bubblewrap             = "/usr/bin/bwrap"
+	StandaloneGateway      = "https://api.z.ai/api/anthropic"
+	StandaloneProgressFile = "supervisor.json"
 )
+
+// StandaloneProgress is a best-effort snapshot in the private launch root,
+// outside the reviewer's mounts. It contains no terminal or network payload.
+type StandaloneProgress struct {
+	Stage                      string
+	ExitCode                   int
+	RelayDials, RelayConnected uint64
+}
 
 // StandaloneSandboxArgs is shared by the admission probe and the final exec.
 // Require all namespaces, including a private network. Never use --try for

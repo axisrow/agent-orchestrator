@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -268,6 +269,15 @@ func (l *agentLauncher) Preflight(ctx context.Context, harness domain.ReviewerHa
 		return fmt.Errorf("reviewer binary %q not found: %w", bin, err)
 	}
 	authStatus, authKnown, err := l.agentAuthStatus(ctx, harness)
+	// Report only the native probe outcome. In particular, configured
+	// credentials are not evidence of a successful provider round-trip.
+	outcome := "unknown"
+	if err != nil {
+		outcome = "error"
+	} else if authKnown && (authStatus.HasCredential() || authStatus == ports.AgentAuthStatusUnauthorized) {
+		outcome = string(authStatus)
+	}
+	slog.InfoContext(ctx, "reviewer auth probe", "outcome", outcome)
 	if err != nil {
 		return err
 	}

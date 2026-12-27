@@ -84,13 +84,15 @@ func newAgentProcessSuperviseCommand(ctx *commandContext) *cobra.Command {
 
 func (c *commandContext) runSupervisedProcess(ctx context.Context, sessionID, reviewID, launchID string, argv []string, confined bool) {
 	var child *exec.Cmd
+	var monitor standaloneMonitor
 	if confined {
 		ctx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		var err error
-		child, err = c.confineReviewer(ctx, launchID, argv)
+		child, err = c.confineReviewer(ctx, launchID, argv, &monitor)
 		if err != nil {
-			_, _ = fmt.Fprintf(c.deps.Err, "ao: standalone sandbox: %v\n", err)
+			monitor.record("setup_failed", 0)
+			_, _ = fmt.Fprintln(c.deps.Err, "ao: standalone sandbox setup failed")
 			return
 		}
 	} else {
@@ -106,10 +108,16 @@ func (c *commandContext) runSupervisedProcess(ctx context.Context, sessionID, re
 	child.Stderr = c.deps.Err
 
 	if err := child.Start(); err != nil {
-		_, _ = fmt.Fprintf(c.deps.Err, "ao: start managed agent: %v\n", err)
+		if confined {
+			monitor.record("start_failed", 0)
+			_, _ = fmt.Fprintln(c.deps.Err, "ao: standalone sandbox start failed")
+		} else {
+			_, _ = fmt.Fprintf(c.deps.Err, "ao: start managed agent: %v\n", err)
+		}
 		c.reportSupervisedExit(sessionID, reviewID, launchID)
 		return
 	}
+	monitor.record("started", 0)
 
 	// The child shares the terminal foreground process group and therefore
 	// receives Ctrl-C directly. Consume the supervisor's copy so it remains
@@ -118,6 +126,9 @@ func (c *commandContext) runSupervisedProcess(ctx context.Context, sessionID, re
 	signal.Notify(interrupts, os.Interrupt)
 	_ = child.Wait()
 	signal.Stop(interrupts)
+	if confined {
+		monitor.record("exited", child.ProcessState.ExitCode())
+	}
 
 	c.reportSupervisedExit(sessionID, reviewID, launchID)
 }

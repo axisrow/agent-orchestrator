@@ -172,6 +172,37 @@ func TestPreLaunchInstallsSelectedReviewerHooksAndTrustsWorkspace(t *testing.T) 
 	}
 }
 
+func TestStandaloneSandboxExplicitPermissionMode(t *testing.T) {
+	dir := t.TempDir()
+	bin := "claude"
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
+	if err := os.WriteFile(filepath.Join(dir, bin), []byte("stub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	inv := ports.ReviewInvocation{ReviewerID: "isolated", Standalone: true, WorkspacePath: dir}
+	for _, mode := range []string{"auto", "default"} {
+		if mode == "default" {
+			inv.Config.Env = map[string]string{"CLAUDE_CONFIG_DIR": filepath.Join(dir, "trust")}
+		}
+		spec, err := New().ReviewCommand(t.Context(), inv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := flagValue(spec.Argv, "--permission-mode"); got != mode {
+			t.Errorf("permission mode = %q, want explicit %q", got, mode)
+		}
+		denied := strings.Split(flagValue(spec.Argv, "--disallowedTools"), ",")
+		if flagValue(spec.Argv, "--allowedTools") != "Read(./prompts/**)" ||
+			!contains(denied, "Bash(gh:*)") || !contains(denied, "Bash(git:*)") ||
+			(mode == "default" && strings.Contains(flagValue(spec.Argv, "--settings"), "auto")) {
+			t.Errorf("unexpected standalone tool or settings policy with %s", mode)
+		}
+	}
+}
+
 func TestStandaloneSandboxPreLaunchUsesFreshTrust(t *testing.T) {
 	dir, host := t.TempDir(), t.TempDir()
 	t.Setenv("CLAUDE_CONFIG_DIR", host)

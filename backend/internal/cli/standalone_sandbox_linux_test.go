@@ -71,17 +71,20 @@ func TestStandaloneSandboxLinux(t *testing.T) {
 		t.Fatal("host control cannot read its own memfd")
 	}
 	t.Setenv("AO_GITHUB_TOKEN", "excluded-fixture")
+	t.Setenv("CLAUDE_CODE_EFFORT_LEVEL", "max")
 	t.Setenv("ANTHROPIC_BASE_URL", agentlaunch.StandaloneGateway)
 	t.Setenv("ANTHROPIC_AUTH_TOKEN", "native-fixture")
 	t.Setenv("AO_RUNTIME_LAUNCH_ID", filepath.Base(dir))
 	t.Setenv(envStandaloneReviewRunID, run)
 	c := &commandContext{deps: aliveDeps().withDefaults()}
+	var monitor standaloneMonitor
 	cmd, err := c.confineReviewer(t.Context(), filepath.Base(dir), []string{
 		"/usr/bin/bash", "-c", sandboxProbe, "probe", memfd, strconv.Itoa(serverPort(t, srv.URL)), cfg.runFile,
-	})
+	}, &monitor)
 	if err != nil {
 		t.Fatal(err)
 	}
+	monitor.record("started", 0)
 	if strings.Contains(strings.Join(cmd.Args, " "), "fixture") {
 		t.Fatal("credential on command line")
 	}
@@ -98,7 +101,8 @@ func TestStandaloneSandboxLinux(t *testing.T) {
 // binaries scrub all AO_* and ANTHROPIC_* inputs before any test can run.
 const sandboxProbe = `set -eu
 [[ -z ${AO_GITHUB_TOKEN-} && -n "$ANTHROPIC_AUTH_TOKEN" ]]
-[[ "$HOME" == /home/reviewer && ! -e credential && ! -e "$3" ]]
+[[ "${CLAUDE_CODE_EFFORT_LEVEL-}" == max && "${CLAUDE_CODE_ALWAYS_ENABLE_EFFORT-}" == 1 ]]
+[[ "$HOME" == /home/reviewer && ! -e credential && ! -e supervisor.json && ! -e "$3" ]]
 [[ ! -r "$1" || "$(<"$1")" != canary ]]
 [[ -r prompts/task.md && ! -w prompts/task.md && ! -w /usr/bin/ao ]]
 if (exec 5<>"/dev/tcp/127.0.0.1/$2") 2>/dev/null; then exit 1; fi

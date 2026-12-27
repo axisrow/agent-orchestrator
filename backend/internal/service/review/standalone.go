@@ -263,6 +263,7 @@ func (s *Service) SubmitStandalone(ctx context.Context, launchID string, result 
 		return domain.ReviewRun{}, err
 	}
 	attempt.job = job
+	slog.InfoContext(ctx, "standalone review submit accepted", "run", run.ID)
 	close(attempt.submitted)
 	return *run, nil
 }

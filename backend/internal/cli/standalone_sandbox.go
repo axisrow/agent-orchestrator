@@ -11,9 +11,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/hookutil"
 	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/process"
 	"github.com/aoagents/agent-orchestrator/backend/internal/runfile"
@@ -55,9 +57,35 @@ func checkModelAddress(_, addr string, _ syscall.RawConn) error {
 	return nil
 }
 
+// The supervisor and relay share one bounded snapshot. Never parse, persist
+// or send the PTY stream to diagnose a stalled launch.
+type standaloneMonitor struct {
+	mu       sync.Mutex
+	path     string
+	progress agentlaunch.StandaloneProgress
+}
+
+func (m *standaloneMonitor) record(event string, code int) {
+	if m.path == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	switch event {
+	case "dial":
+		m.progress.RelayDials++
+	case "connected":
+		m.progress.RelayConnected++
+	default:
+		m.progress.Stage, m.progress.ExitCode = event, code
+	}
+	data, _ := json.Marshal(m.progress)
+	_ = hookutil.AtomicWriteFile(m.path, data, 0o600)
+}
+
 // Relay end-to-end TLS to one fixed model destination. There is no CONNECT
 // or hostname input from the agent and no TLS termination in AO.
-func serveStandaloneModel(ctx context.Context, ln net.Listener) {
+func serveStandaloneModel(ctx context.Context, ln net.Listener, monitor *standaloneMonitor) {
 	slots := make(chan struct{}, 16)
 	for {
 		conn, err := ln.Accept()
@@ -74,11 +102,13 @@ func serveStandaloneModel(ctx context.Context, ln net.Listener) {
 			defer func() { <-slots }()
 			defer func() { _ = conn.Close() }()
 			dialer := net.Dialer{Timeout: 10 * time.Second, Control: checkModelAddress}
+			monitor.record("dial", 0)
 			upstream, err := dialer.DialContext(ctx, "tcp", "api.z.ai:443")
 			if err != nil {
 				return
 			}
 			defer func() { _ = upstream.Close() }()
+			monitor.record("connected", 0)
 			stop := context.AfterFunc(ctx, func() { _ = upstream.Close() })
 			defer stop()
 			go func() {
@@ -99,13 +129,14 @@ env -i /usr/bin/systemd-socket-activate -l 127.0.0.1:18921 /usr/lib/systemd/syst
 env -i /usr/bin/systemd-socket-activate -l 127.0.0.1:18443 /usr/lib/systemd/systemd-socket-proxyd /run/ao/model.sock &
 exec /usr/bin/claude "$@"`
 
-func (c *commandContext) confineReviewer(ctx context.Context, launchID string, argv []string) (*exec.Cmd, error) {
+func (c *commandContext) confineReviewer(ctx context.Context, launchID string, argv []string, monitor *standaloneMonitor) (*exec.Cmd, error) {
 	runID := os.Getenv(envStandaloneReviewRunID)
 	dir, err := os.Getwd()
 	if err != nil || runID == "" || launchID == "" || os.Getenv("AO_RUNTIME_LAUNCH_ID") != launchID ||
 		filepath.Base(dir) != launchID || os.Getenv("ANTHROPIC_BASE_URL") != agentlaunch.StandaloneGateway || os.Getenv("ANTHROPIC_AUTH_TOKEN") == "" {
 		return nil, errors.New("missing standalone review identity or model configuration")
 	}
+	monitor.path = filepath.Join(dir, agentlaunch.StandaloneProgressFile)
 	native, err := exec.LookPath(argv[0])
 	if err != nil {
 		return nil, err
@@ -138,7 +169,7 @@ func (c *commandContext) confineReviewer(ctx context.Context, launchID string, a
 	}
 	context.AfterFunc(ctx, func() { _ = server.Close() })
 	go func() { _ = server.Serve(submit) }()
-	go serveStandaloneModel(ctx, model)
+	go serveStandaloneModel(ctx, model, monitor)
 
 	args := append(agentlaunch.StandaloneSandboxArgs(),
 		"--ro-bind", native, "/usr/bin/claude", "--ro-bind", ao, "/usr/bin/ao",
@@ -160,6 +191,10 @@ func (c *commandContext) confineReviewer(ctx context.Context, launchID string, a
 		"ANTHROPIC_BASE_URL=https://api.z.ai:18443/api/anthropic",
 		"ANTHROPIC_AUTH_TOKEN=" + os.Getenv("ANTHROPIC_AUTH_TOKEN"),
 		"ANTHROPIC_MODEL=" + os.Getenv("ANTHROPIC_MODEL"),
+	}
+	if level := os.Getenv("CLAUDE_CODE_EFFORT_LEVEL"); level != "" {
+		// Match the native Claude adapter's pass-through for gateway model IDs.
+		cmd.Env = append(cmd.Env, "CLAUDE_CODE_EFFORT_LEVEL="+level, "CLAUDE_CODE_ALWAYS_ENABLE_EFFORT=1")
 	}
 	return cmd, nil
 }

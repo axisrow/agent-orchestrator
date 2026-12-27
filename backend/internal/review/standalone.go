@@ -2,8 +2,10 @@ package review
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -67,6 +69,8 @@ func (e *Engine) standalonePreflight(ctx context.Context, harness domain.Reviewe
 		return config, &ports.ReviewerAuthRequiredError{Guidance: "Please sign in to Claude Code in AO, then resubmit the PR URL."}
 	case errors.Is(err, exec.ErrNotFound):
 		return config, fmt.Errorf("%w: install Claude Code on the machine running AO, then resubmit the PR URL", ports.ErrAgentBinaryNotFound)
+	case err != nil && sandbox != "":
+		return config, errors.New("isolated reviewer preflight failed. Check Claude Code availability and sign-in in AO")
 	case err != nil:
 		return config, fmt.Errorf("reviewer preflight: %w", err)
 	}
@@ -102,12 +106,40 @@ func confinedClaudeEnv(ctx context.Context, env map[string]string, workspace str
 	if strings.TrimSuffix(env["ANTHROPIC_BASE_URL"], "/") != agentlaunch.StandaloneGateway || strings.TrimSpace(env["ANTHROPIC_AUTH_TOKEN"]) == "" {
 		return nil, &ports.ReviewerAuthRequiredError{Guidance: "Sandboxed Claude Code requires the existing Z.AI Coding Plan sign-in in AO. Check the app gateway, then resubmit the PR URL."}
 	}
-	return map[string]string{
+	confined := map[string]string{
 		"ANTHROPIC_BASE_URL":   agentlaunch.StandaloneGateway,
 		"ANTHROPIC_AUTH_TOKEN": env["ANTHROPIC_AUTH_TOKEN"],
 		"ANTHROPIC_MODEL":      env["ANTHROPIC_MODEL"],
 		"CLAUDE_CONFIG_DIR":    filepath.Join(workspace, "trust"),
-	}, nil
+	}
+	// This launch has no project or --effort override. Preserve the explicit
+	// native setting across both PTY and private tmux launches.
+	switch level := os.Getenv("CLAUDE_CODE_EFFORT_LEVEL"); level {
+	case "":
+	case "low", "medium", "high", "xhigh", "max":
+		confined["CLAUDE_CODE_EFFORT_LEVEL"] = level
+	default:
+		return nil, fmt.Errorf("%w: invalid CLAUDE_CODE_EFFORT_LEVEL for standalone review", ErrInvalid)
+	}
+	return confined, nil
+}
+
+// Render only known states and counters. A missing snapshot is different
+// from a running sandbox with no model connections.
+func sandboxProgress(workspace string) string {
+	var p agentlaunch.StandaloneProgress
+	data, err := os.ReadFile(filepath.Join(workspace, agentlaunch.StandaloneProgressFile))
+	if err != nil || json.Unmarshal(data, &p) != nil {
+		return "sandbox=unobserved"
+	}
+	switch p.Stage {
+	case "setup_failed", "start_failed", "started":
+	case "exited":
+		p.Stage += fmt.Sprintf(" exit_code=%d", p.ExitCode)
+	default:
+		return "sandbox=unobserved"
+	}
+	return fmt.Sprintf("sandbox=%s relay_dials=%d relay_connected=%d", p.Stage, p.RelayDials, p.RelayConnected)
 }
 
 // RunStandalone uses the normal reviewer gate, credentials, hooks, sandbox and
@@ -132,6 +164,8 @@ func (e *Engine) RunStandalone(ctx context.Context, dir string, job domain.Stand
 	if err != nil {
 		return LaunchResult{}, err
 	}
+	log := slog.With("run", run.ID)
+	log.InfoContext(ctx, "standalone reviewer spawning", "confined", sandbox != "", "effort_configured", config.Env["CLAUDE_CODE_EFFORT_LEVEL"] != "")
 	launch, err := e.launcher.Spawn(ctx, LaunchSpec{
 		RunID: run.ID, BatchID: run.ID, LaunchID: job.LaunchID, Harness: run.Harness,
 		WorkspacePath: workspace, InterfaceMode: mode, AgentConfig: config,
@@ -139,10 +173,30 @@ func (e *Engine) RunStandalone(ctx context.Context, dir string, job domain.Stand
 		Standalone: &StandaloneTarget{BaseSHA: job.BaseSHA, Diff: patch, Confined: sandbox != ""},
 	})
 	if err != nil {
+		if sandbox != "" {
+			// A short-lived child may exit before tmux returns a handle.
+			snapshot := sandboxProgress(workspace)
+			log.WarnContext(ctx, "standalone reviewer spawn failed", "progress", snapshot)
+			return launch, fmt.Errorf("could not start the isolated reviewer (%s). Check Claude Code and the terminal runtime on the AO host", snapshot)
+		}
+		log.WarnContext(ctx, "standalone reviewer spawn failed")
 		return launch, agentlaunch.RedactError(err, config.Env)
 	}
+	runtime := "tmux"
+	if strings.HasPrefix(launch.HandleID, runtimeHandlePrefix) {
+		runtime = "pty"
+	}
+	log = log.With("runtime", runtime)
+	log.InfoContext(ctx, "standalone reviewer terminal created")
 	if err := started(launch.HandleID); err != nil {
 		return launch, err
+	}
+	last := ""
+	progress := func() string {
+		if sandbox == "" {
+			return "sandbox=off"
+		}
+		return sandboxProgress(workspace)
 	}
 	// No worker lifecycle owns this pane. Hold the capacity slot until
 	// submit, confirmed process exit, timeout or daemon shutdown.
@@ -151,13 +205,25 @@ func (e *Engine) RunStandalone(ctx context.Context, dir string, job domain.Stand
 	for {
 		select {
 		case <-submitted:
+			log.InfoContext(ctx, "standalone reviewer submitted", "progress", progress())
 			return launch, nil
 		case <-ctx.Done():
-			return launch, ctx.Err()
+			snapshot := progress()
+			log.WarnContext(ctx, "standalone reviewer stopped", "reason", ctx.Err(), "progress", snapshot)
+			return launch, fmt.Errorf("waiting for reviewer submit (runtime=%s %s): %w", runtime, snapshot, ctx.Err())
 		case <-poll.C:
 			alive, probeErr := e.launcher.Alive(ctx, launch.HandleID, job.LaunchID)
+			snapshot := progress()
+			if probeErr != nil {
+				snapshot += " terminal_probe=unknown"
+			}
 			if probeErr == nil && !alive {
-				return launch, errors.New("reviewer exited before submitting a verdict")
+				log.WarnContext(ctx, "standalone reviewer exited before submit", "progress", snapshot)
+				return launch, fmt.Errorf("reviewer exited before submitting a verdict (runtime=%s %s)", runtime, snapshot)
+			}
+			if snapshot != last {
+				log.InfoContext(ctx, "standalone reviewer waiting for submit", "progress", snapshot)
+				last = snapshot
 			}
 		}
 	}

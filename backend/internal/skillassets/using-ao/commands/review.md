@@ -71,6 +71,21 @@ TLS to the fixed model destination. Only the daemon publishes. The reviewer
 and its descendants can see the native model credential. Use a trusted
 Claude Code installation and a host approved for this provider.
 
+The isolated launch sets Claude Code's permission mode to `default` so the
+fresh profile can use AO's permission hooks without interactive auto-mode
+consent. To request native reasoning effort, set `CLAUDE_CODE_EFFORT_LEVEL`
+on the daemon (`low`, `medium`, `high`, `xhigh` or `max`). If unset, Claude
+chooses the level. Provider support varies by model.
+
+For a stalled review, check the daemon's reviewer auth probe, terminal
+creation, sandbox progress and submit acceptance. `configured` indicates
+local credentials. `relay_dials` counts outbound TCP attempts and
+`relay_connected` counts successful connections. Neither verifies an API
+response or the effort applied by the provider. A missing supervisor
+snapshot is reported as `sandbox=unobserved`. After an exit or timeout,
+`ao review standalone --json` includes the last available progress in the
+job's problem description.
+
 If sign-in is required, reconnect GitHub on the machine running AO
 (`gh auth login`) or sign in to Claude Code in AO as directed, then resubmit
 the URL. If GitHub denied the comment, check the account's permission to comment.
