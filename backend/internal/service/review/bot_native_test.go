@@ -43,7 +43,7 @@ func newMateFixture(t *testing.T) *mateFixture {
 		target: bot.Target{Number: 42, RepoID: 3, HeadRepoID: 3, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40), HeadRef: "work", BaseRef: "main", DefaultBranch: "main", Open: true}}
 }
 
-func (f *mateFixture) boot(t *testing.T, ctx context.Context, synthetic bool) *botservice.Service {
+func (f *mateFixture) boot(ctx context.Context, t *testing.T, synthetic bool) *botservice.Service {
 	t.Helper()
 	f.service = New(reviewcore.New(reviewcore.Deps{Launcher: f}), f.store, WithStandalone(ctx, f.store, nil, t.TempDir(), 1))
 	if synthetic {
@@ -186,7 +186,7 @@ func (f *mateFixture) SendSemantic(_ context.Context, id domain.SessionID, body,
 	return nil
 }
 
-func (f *mateFixture) runUntil(t *testing.T, b *botservice.Service, ctx context.Context, stop context.CancelFunc, phase string) {
+func (f *mateFixture) runUntil(ctx context.Context, t *testing.T, b *botservice.Service, stop context.CancelFunc, phase string) {
 	t.Helper()
 	done := make(chan struct{})
 	go func() { defer close(done); b.Run(ctx) }()
@@ -227,7 +227,7 @@ func TestReviewBotNativeScopedSubmitRestart(t *testing.T) {
 			ctx, stop := context.WithTimeout(t.Context(), 15*time.Second)
 			defer stop()
 			f.stopAfterSubmit = stop
-			b := f.boot(t, ctx, true)
+			b := f.boot(ctx, t, true)
 			job, err := f.service.RequestStandalone(ctx, f.scope.URL(42))
 			if err != nil {
 				t.Fatal(err)
@@ -250,18 +250,18 @@ func TestReviewBotNativeScopedSubmitRestart(t *testing.T) {
 			if tc.phase == "superseded" {
 				f.title = "new scope at the same head and base"
 			}
-			b = f.boot(t, ctx2, true)
+			b = f.boot(ctx2, t, true)
 			if _, err := f.service.SubmitStandalone(ctx2, interrupted[0].LaunchID, SubmittedReview{RunID: job.Run.ID, Verdict: domain.VerdictApproved, Body: "old"}); err == nil {
 				t.Fatal("stale launch accepted after restart")
 			}
-			f.runUntil(t, b, ctx2, stop2, tc.phase)
+			f.runUntil(ctx2, t, b, stop2, tc.phase)
 			if tc.phase == "superseded" {
 				if f.cleanups.Load() != 1 || f.posts.Load() != 0 || f.launches.Load() != 1 || f.messages.Load() != 0 || f.resolves.Load() != 0 {
 					t.Fatal("used a verdict from changed evidence")
 				}
 				return
 			}
-			f.boot(t, t.Context(), true)
+			f.boot(t.Context(), t, true)
 			again, err = f.service.BotCommand(t.Context(), f.scope.URL(42), bot.Review)
 			if err != nil || again.Run.ID != job.Run.ID || again.Phase != tc.phase || again.Run.Verdict != tc.verdict || again.Run.GithubReviewID != "70" || again.HandleID != "" || again.LaunchID != "" {
 				t.Fatal("replay", again, err)
@@ -276,7 +276,7 @@ func TestReviewBotNativeScopedSubmitRestart(t *testing.T) {
 func TestReviewBotNativeNoAuthNoLaunch(t *testing.T) {
 	f := newMateFixture(t)
 	f.authErr = ports.ErrChatAuthRequired
-	f.boot(t, t.Context(), false)
+	f.boot(t.Context(), t, false)
 	for _, sandbox := range []string{"", "unknown", "bwrap"} {
 		t.Setenv(agentlaunch.StandaloneSandboxEnv, sandbox)
 		_, err := f.service.RequestStandalone(t.Context(), f.scope.URL(42))
@@ -294,13 +294,13 @@ func TestReviewBotNativeAuthLostAfterAdmission(t *testing.T) {
 	f := newMateFixture(t)
 	ctx, stop := context.WithCancel(t.Context())
 	defer stop()
-	b := f.boot(t, ctx, true)
+	b := f.boot(ctx, t, true)
 	if _, err := f.service.RequestStandalone(ctx, f.scope.URL(42)); err != nil {
 		t.Fatal(err)
 	}
 	f.authErr = ports.ErrChatAuthRequired
 	f.service.standalone.runner = f.service.engine
-	f.runUntil(t, b, ctx, stop, "blocked")
+	f.runUntil(ctx, t, b, stop, "blocked")
 	jobs, err := f.store.ListStandaloneReviews(t.Context())
 	if err != nil || len(jobs) != 1 || !strings.Contains(jobs[0].Problem, "sign in") || f.launches.Load() != 0 || f.posts.Load() != 0 || f.resolves.Load() != 0 {
 		t.Fatal(jobs, err)
