@@ -12481,6 +12481,8 @@ components:
           type: string
         id:
           type: string
+        installation:
+          type: string
         label:
           type: string
         lastUsedAt:
@@ -12490,9 +12492,15 @@ components:
           type:
           - "null"
           - string
+        module:
+          $ref: '#/components/schemas/HarnessModule'
+        readiness:
+          type: string
         usageCount:
           description: Number of retained sessions currently attributed to this agent.
           type: integer
+        version:
+          type: string
       required:
       - id
       - label
@@ -12603,6 +12611,8 @@ components:
           - installed
           - not_installed
           - unknown
+          type: string
+        version:
           type: string
       required:
       - state
@@ -12771,6 +12781,8 @@ components:
           type:
           - "null"
           - string
+        module:
+          $ref: '#/components/schemas/HarnessModule'
         usageCount:
           type: integer
       required:
@@ -15709,6 +15721,7 @@ components:
           - agy
           - pi
           - omp
+          - grok
           - fake
           type: string
         approvalMode:
@@ -16285,6 +16298,34 @@ components:
           maxItems: 20000
           type: array
       type: object
+    HarnessModule:
+      properties:
+        adapterVersion:
+          type: string
+        compatibleMajors:
+          items:
+            type: integer
+          type: array
+        operations:
+          items:
+            type: string
+          type: array
+        platforms:
+          items:
+            type: string
+          type: array
+        schemaVersion:
+          type: integer
+        source:
+          type: string
+      required:
+      - schemaVersion
+      - adapterVersion
+      - platforms
+      - source
+      - compatibleMajors
+      - operations
+      type: object
     IdentityResponse:
       properties:
         apiVersion:
@@ -16453,6 +16494,7 @@ components:
           - pi
           - agy
           - omp
+          - grok
           - cloudflared
           type: string
         updatedAt:
@@ -19839,6 +19881,7 @@ components:
           - agy
           - pi
           - omp
+          - grok
           type: string
         issueId:
           type: string
@@ -20039,11 +20082,12 @@ components:
     StartAgentInstallRequest:
       properties:
         expectedVersion:
-          description: For updates, the available version explicitly approved by the
-            user. The update must reach it. It is installed only when it lies between
-            the installed version and the latest release AO found; otherwise that
-            latest release is installed. A version at or below the installed one,
-            or one sent with another operation, is rejected with INVALID_UPDATE_VERSION.
+          description: For pin, the exact approved managed Grok version. For updates,
+            the available version explicitly approved by the user. The update must
+            reach it. It is installed only when it lies between the installed version
+            and the latest release AO found; otherwise that latest release is installed.
+            A version at or below the installed one, or one sent with another operation,
+            is rejected with INVALID_UPDATE_VERSION.
           type: string
         method:
           description: Server-issued installation method id. Omit to use the recommended
@@ -20056,6 +20100,8 @@ components:
           - install
           - reinstall
           - update
+          - pin
+          - uninstall
           type: string
       type: object
     StartAwakeRequest:

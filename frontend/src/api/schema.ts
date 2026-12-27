@@ -4308,14 +4308,18 @@ export interface components {
              */
             authStatus?: "authorized" | "unauthorized" | "unknown" | "configured";
             id: string;
+            installation?: string;
             label: string;
             /**
              * Format: date-time
              * @description Creation time of the newest retained session currently attributed to this agent.
              */
             lastUsedAt?: null | string;
+            module?: components["schemas"]["HarnessModule"];
+            readiness?: string;
             /** @description Number of retained sessions currently attributed to this agent. */
             usageCount?: number;
+            version?: string;
         };
         AgentInstallJobsResponse: {
             jobs: components["schemas"]["InstallJob"][];
@@ -4359,6 +4363,7 @@ export interface components {
             reasonCode: string;
             /** @enum {string} */
             state: "installed" | "not_installed" | "unknown";
+            version?: string;
         };
         AgentInstallerCatalogResponse: {
             agents: components["schemas"]["AgentInstallPlan"][];
@@ -4422,6 +4427,7 @@ export interface components {
             label: string;
             /** Format: date-time */
             lastUsedAt?: null | string;
+            module?: components["schemas"]["HarnessModule"];
             usageCount: number;
         };
         AgentSwitch: {
@@ -5520,7 +5526,7 @@ export interface components {
         };
         DelegateTaskRequest: {
             /** @enum {string} */
-            agent?: "claude-code" | "codex" | "opencode-v2" | "agy" | "pi" | "omp" | "fake";
+            agent?: "claude-code" | "codex" | "opencode-v2" | "agy" | "pi" | "omp" | "grok" | "fake";
             /** @enum {string} */
             approvalMode?: "default" | "accept-edits" | "auto" | "bypass-permissions";
             attachments?: components["schemas"]["AttachmentInput"][];
@@ -5752,6 +5758,14 @@ export interface components {
         HarnessDefault: {
             disabledModels?: string[];
         };
+        HarnessModule: {
+            adapterVersion: string;
+            compatibleMajors: number[];
+            operations: string[];
+            platforms: string[];
+            schemaVersion: number;
+            source: string;
+        };
         IdentityResponse: {
             apiVersion: number;
             hostId: string;
@@ -5819,7 +5833,7 @@ export interface components {
              * @description Fixed install target this job ran (or is running) for.
              * @enum {string}
              */
-            target: "tmux" | "gh" | "claude" | "claude-code" | "codex" | "opencode" | "opencode-v2" | "pi" | "agy" | "omp" | "cloudflared";
+            target: "tmux" | "gh" | "claude" | "claude-code" | "codex" | "opencode" | "opencode-v2" | "pi" | "agy" | "omp" | "grok" | "cloudflared";
             /** Format: date-time */
             updatedAt?: null | string;
             /** @description While waiting_for_idle, the sessions the update still waits for and why. */
@@ -7163,7 +7177,7 @@ export interface components {
             displayName?: string;
             effort?: string;
             /** @enum {string} */
-            harness?: "claude-code" | "codex" | "opencode-v2" | "agy" | "pi" | "omp";
+            harness?: "claude-code" | "codex" | "opencode-v2" | "agy" | "pi" | "omp" | "grok";
             issueId?: string;
             /** @enum {string} */
             kind?: "worker" | "orchestrator";
@@ -7241,7 +7255,7 @@ export interface components {
             terminalInput?: string;
         };
         StartAgentInstallRequest: {
-            /** @description For updates, the available version explicitly approved by the user. The update must reach it. It is installed only when it lies between the installed version and the latest release AO found; otherwise that latest release is installed. A version at or below the installed one, or one sent with another operation, is rejected with INVALID_UPDATE_VERSION. */
+            /** @description For pin, the exact approved managed Grok version. For updates, the available version explicitly approved by the user. The update must reach it. It is installed only when it lies between the installed version and the latest release AO found; otherwise that latest release is installed. A version at or below the installed one, or one sent with another operation, is rejected with INVALID_UPDATE_VERSION. */
             expectedVersion?: string;
             /** @description Server-issued installation method id. Omit to use the recommended viable method for an install or reinstall, and the method that owns the installed copy for an update. */
             method?: string;
@@ -7249,7 +7263,7 @@ export interface components {
              * @description Requested operation. Defaults to install for older clients.
              * @enum {string}
              */
-            operation?: "install" | "reinstall" | "update";
+            operation?: "install" | "reinstall" | "update" | "pin" | "uninstall";
         };
         StartAwakeRequest: {
             boundId: string;

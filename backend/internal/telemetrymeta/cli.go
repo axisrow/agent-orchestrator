@@ -83,6 +83,7 @@ var legacyActorlessSystemCLICommands = map[string]struct{}{
 var legacyActorlessUserCLICommands = map[string]struct{}{
 	"ao agent":                  {},
 	"ao agent ls":               {},
+	"ao agent install":          {},
 	"ao automation":             {},
 	"ao automation create":      {},
 	"ao automation delete":      {},

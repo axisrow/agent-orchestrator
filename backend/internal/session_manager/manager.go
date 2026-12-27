@@ -7634,6 +7634,9 @@ func (m *Manager) waitForPromptReadiness(ctx context.Context, agent ports.Agent,
 	callerDeadline, hasCallerDeadline := ctx.Deadline()
 	if hints.InitialDelay > 0 {
 		if hasCallerDeadline && time.Until(callerDeadline)-promptDeliveryDeadlineReserve <= hints.InitialDelay {
+			if len(hints.BlockingPatterns) > 0 {
+				return context.DeadlineExceeded
+			}
 			m.logger.Warn("prompt readiness skipped to preserve caller deadline for fallback delivery",
 				"sessionID", cfg.SessionID,
 				"kind", string(cfg.Kind),
@@ -7659,6 +7662,9 @@ func (m *Manager) waitForPromptReadiness(ctx context.Context, agent ports.Agent,
 
 	waitTimeout, hasReadinessBudget := promptReadinessWaitTimeout(hints.Timeout, callerDeadline, hasCallerDeadline)
 	if !hasReadinessBudget {
+		if len(hints.BlockingPatterns) > 0 {
+			return context.DeadlineExceeded
+		}
 		m.logger.Warn("prompt readiness skipped to preserve caller deadline for fallback delivery",
 			"sessionID", cfg.SessionID,
 			"kind", string(cfg.Kind),
@@ -7674,6 +7680,9 @@ func (m *Manager) waitForPromptReadiness(ctx context.Context, agent ports.Agent,
 
 	for {
 		output, err := m.runtime.GetOutput(ctx, handle, lines)
+		if err == nil && len(hints.BlockingPatterns) > 0 && promptOutputContainsWrapped(output, hints.BlockingPatterns) {
+			return fmt.Errorf("agent requires explicit folder trust before prompt delivery")
+		}
 		if err == nil && promptOutputContains(output, hints.Patterns) {
 			return nil
 		}
@@ -7681,6 +7690,9 @@ func (m *Manager) waitForPromptReadiness(ctx context.Context, agent ports.Agent,
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-deadline.C:
+			if len(hints.BlockingPatterns) > 0 {
+				return fmt.Errorf("agent did not confirm prompt readiness")
+			}
 			// Prompt readiness is best-effort: a missing terminal marker must not
 			// block spawn forever or be treated as confirmed readiness. Fall back
 			// to delivering the prompt and make the degraded path observable.
@@ -7713,6 +7725,31 @@ func promptReadinessWaitTimeout(configured time.Duration, callerDeadline time.Ti
 // output ring, so a styled prompt such as Kimi's "│ >" arrives with a colour
 // code inside it and never matched until the readiness wait timed out.
 var promptOutputEscape = regexp.MustCompile(`\x1b(?:\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|\][^\x07]*(?:\x07|\x1b\\))`)
+
+// Adapted from OrchestratorInc/agent-orchestrator 3fe8abb (Apache-2.0).
+// promptOutputContainsWrapped matches blocking patterns even when a narrow
+// pane wraps a dialog heading across lines, possibly between box-drawing
+// borders: escapes are stripped, borders become spaces, and every whitespace
+// run (including line breaks) collapses to one space on both sides.
+func promptOutputContainsWrapped(output string, patterns []string) bool {
+	screen := foldPromptText(promptOutputEscape.ReplaceAllString(output, ""))
+	for _, pattern := range patterns {
+		if folded := foldPromptText(pattern); folded != "" && strings.Contains(screen, folded) {
+			return true
+		}
+	}
+	return false
+}
+
+func foldPromptText(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if r >= 0x2500 && r <= 0x257f { // Box Drawing block: dialog borders.
+			return ' '
+		}
+		return r
+	}, s)
+	return strings.Join(strings.Fields(s), " ")
+}
 
 func promptOutputContains(output string, patterns []string) bool {
 	plain := promptOutputEscape.ReplaceAllString(output, "")
