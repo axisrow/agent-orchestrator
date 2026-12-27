@@ -181,7 +181,7 @@ func (m *Manager) exactOpenWork(ctx context.Context, rec domain.SessionRecord, o
 	}
 	obs, err := m.quotaHead(ctx, rec)
 	if err != nil || obs.HeadSHA == "" {
-		return false, nil
+		return false, nil //nolint:nilerr // an unreadable workspace is unknown, not a decision: the tick waits and reads again
 	}
 	for _, pr := range open {
 		if pr.HeadSHA == "" {
@@ -216,7 +216,7 @@ func (m *Manager) retireMergedInterruption(ctx context.Context, rec domain.Sessi
 	default:
 		obs, err := m.quotaHead(ctx, rec)
 		if err != nil || obs.HeadSHA == "" {
-			return nil
+			return nil //nolint:nilerr // an unreadable workspace is unknown, not a decision: the tick waits and reads again
 		}
 		if obs.HeadSHA != merged.HeadSHA {
 			decision = &domain.TurnReconcile{

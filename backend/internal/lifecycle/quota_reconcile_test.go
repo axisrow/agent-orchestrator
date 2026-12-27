@@ -375,6 +375,31 @@ func TestQuotaReconcileExternalMergeRetiresStaleWork(t *testing.T) {
 	}
 }
 
+// A merge whose exact head cannot be read is unknown state, not a decision
+// and not a failed tick: nothing is recorded, and the next tick that can read
+// the workspace decides.
+func TestQuotaReconcileUnreadableWorkspaceIsNotADecision(t *testing.T) {
+	d, st, m, failedAt := quotaFixture(t)
+	st.prs["mer-1"] = []domain.PullRequest{{
+		URL: quotaPR, Merged: true, MergeCommitSHA: "merge-1", HeadSHA: "head-1",
+		MergedAtProvider: failedAt.Add(time.Hour), LastSeenAt: failedAt.Add(time.Hour),
+	}}
+	d.headErr = errors.New("workspace router: selected workspace does not support observation")
+	if err := m.ReconcileQuotaInterruption(ctx, "mer-1"); err != nil {
+		t.Fatalf("an unreadable workspace failed the tick: %v", err)
+	}
+	if got := storedQuotaFailure(t, st, "mer-1"); got == nil || got.Reconcile != nil || len(d.resumer.sends) != 0 {
+		t.Fatalf("an unreadable workspace produced a decision: %+v sends=%v", got, d.resumer.sends)
+	}
+	d.headErr = nil
+	if err := m.ReconcileQuotaInterruption(ctx, "mer-1"); err != nil {
+		t.Fatal(err)
+	}
+	if got := storedDecision(t, st, "mer-1"); got.Outcome != domain.TurnReconcileMergedExternally || len(d.retired) != 1 {
+		t.Fatalf("once readable = %+v retired=%v, want the merged receipt with its review retired", got, d.retired)
+	}
+}
+
 // A review retirement that fails is retried on a later tick and only then
 // recorded.
 func TestQuotaReconcileReviewRetirementRetriesUntilItHappens(t *testing.T) {
