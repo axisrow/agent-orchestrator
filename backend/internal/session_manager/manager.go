@@ -5447,7 +5447,7 @@ func (m *Manager) SendWithOptions(ctx context.Context, id domain.SessionID, mess
 func (m *Manager) SendSemantic(ctx context.Context, id domain.SessionID, message, clientMessageID string) error {
 	rec, ok, err := m.store.GetSession(ctx, id)
 	if err != nil {
-		return err
+		return errors.Join(ports.ErrSemanticNotSent, err)
 	}
 	if !ok {
 		return ErrNotFound

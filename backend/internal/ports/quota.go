@@ -2,6 +2,7 @@ package ports
 
 import (
 	"context"
+	"errors"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
@@ -28,11 +29,15 @@ type QuotaVerifier interface {
 	VerifyQuota(ctx context.Context, rec domain.SessionRecord) QuotaState
 }
 
+// ErrSemanticNotSent is a positive proof that the dispatcher failed before
+// any message write. A timeout, generic error or missing ACK is NOT proof.
+var ErrSemanticNotSent = errors.New("semantic message was never dispatched")
+
 // SemanticMessenger delivers an internal message and returns only after the
 // target session's agent accepted that exact message. A repeat with the same
-// clientMessageID is a no-op once accepted, and a surface that would queue the
-// text is refused instead of written (ErrPromptHeldQueued), so a caller
-// recovering a delivery it cannot see the end of never appends a second copy.
+// clientMessageID is a no-op once acceptance is durably observed. An error
+// after dispatch (including missing ACK) is uncertain: callers must not
+// replay it. Only ErrSemanticNotSent proves a bounded retry is safe.
 type SemanticMessenger interface {
 	SendSemantic(ctx context.Context, id domain.SessionID, message, clientMessageID string) error
 }

@@ -81,6 +81,22 @@ func (s *quotaStack) open() {
 	}
 	msg := &captureMessenger{}
 	s.store = store
+	// Synthetic managed identities are explicit, not the current default.
+	accounts, err := store.ListAgentAccounts(ctx)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	if len(accounts) == 0 {
+		for _, a := range []domain.AgentAccount{
+			{ID: "quota-fixture-a", Provider: domain.AgentAccountProviderClaude, Home: "/synthetic/account-a", CreatedAt: time.Now()},
+			{ID: "quota-fixture-b", Provider: domain.AgentAccountProviderClaude, Home: "/synthetic/account-b", CreatedAt: time.Now()},
+			{ID: "quota-fixture-codex", Provider: domain.AgentAccountProviderCodex, Home: "/synthetic/account-codex", CreatedAt: time.Now()},
+		} {
+			if err := store.CreateAgentAccount(ctx, a); err != nil {
+				s.t.Fatal(err)
+			}
+		}
+	}
 	s.lcm = lifecycle.New(store, msg,
 		lifecycle.WithQuotaVerifier(lifecycle.NewSiblingQuotaEvidence(store, time.Now)),
 		lifecycle.WithQuotaHeadSource(func(context.Context, domain.SessionRecord) (ports.WorkspaceObservation, error) {
@@ -111,6 +127,10 @@ func (s *quotaStack) poll() {
 // worker spawns a session the observer will list: a terminal transcript path
 // and a gateway identity, as a launched Claude Code session has.
 func (s *quotaStack) worker(branch string) domain.SessionRecord {
+	return s.workerForAccount(branch, "quota-fixture-a")
+}
+
+func (s *quotaStack) workerForAccount(branch, account string) domain.SessionRecord {
 	ctx := context.Background()
 	sess, _, _, err := s.mgr.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Branch: branch, Prompt: "do it"})
 	if err != nil {
@@ -122,6 +142,12 @@ func (s *quotaStack) worker(branch string) domain.SessionRecord {
 	}
 	rec.Metadata.NativeTranscriptPath = "/native/" + string(sess.ID) + ".jsonl"
 	rec.Metadata.ProviderBaseURL = "https://gw.example"
+	rec.Metadata.ProviderModel = "synthetic-model"
+	if account != "" {
+		if err := s.store.BindSessionAgentAccount(ctx, rec.ID, domain.AgentAccountProviderClaude, account, rec.CreatedAt.Add(-time.Hour)); err != nil {
+			s.t.Fatal(err)
+		}
+	}
 	if err := s.store.UpdateSession(ctx, rec); err != nil {
 		s.t.Fatal(err)
 	}
@@ -191,7 +217,7 @@ func newQuotaStack(t *testing.T, head string) *quotaStack {
 func TestQuotaReconcileResumesOnceAcrossRealStoreRestart(t *testing.T) {
 	s := newQuotaStack(t, "head-1")
 	worker := s.worker("quota-w")
-	failedAt := time.Now().UTC().Truncate(time.Millisecond)
+	failedAt := time.Now().UTC().Truncate(time.Millisecond).Add(-2 * time.Second)
 	s.hook(worker, domain.ActivityWaitingInput, failedAt, "stop-failure", &domain.TurnFailure{
 		At: failedAt, Source: domain.TurnFailureSourceHook, Class: "api_error", Code: 429,
 		Reason: domain.TurnRefusalUsageLimit, ProviderCode: 1308, ResetAt: &failedAt,
@@ -209,8 +235,8 @@ func TestQuotaReconcileResumesOnceAcrossRealStoreRestart(t *testing.T) {
 	if len(s.res.sends) != 1 {
 		t.Fatalf("sends after two ticks = %v, want exactly one", s.res.sends)
 	}
-	if got := s.receipt(worker.ID); got == nil || got.Outcome != domain.TurnReconcileResumed || got.AcceptedAt == nil {
-		t.Fatalf("receipt = %+v, want an accepted resume", got)
+	if got := s.receipt(worker.ID); got == nil || got.Outcome != domain.TurnReconcileBlocked || got.AcceptedAt != nil {
+		t.Fatalf("receipt = %+v, want an unconfirmed dispatch", got)
 	}
 
 	// Daemon restart.
@@ -223,7 +249,7 @@ func TestQuotaReconcileResumesOnceAcrossRealStoreRestart(t *testing.T) {
 	if len(s.res.sends) != 1 {
 		t.Fatalf("a restart resent the resume: %v", s.res.sends)
 	}
-	if got := s.receipt(worker.ID); got == nil || got.AcceptedAt == nil {
+	if got := s.receipt(worker.ID); got == nil || got.AcceptedAt != nil {
 		t.Fatalf("receipt did not survive the restart: %+v", got)
 	}
 	if rec, _, _ := s.store.GetSession(context.Background(), worker.ID); rec.IsTerminated || s.ws.destroyed != 0 {
@@ -251,7 +277,7 @@ func TestQuotaReconcileSCMOutcomesOnRealStore(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newQuotaStack(t, tc.head)
 			worker := s.worker("quota-w")
-			failedAt := time.Now().UTC().Truncate(time.Millisecond)
+			failedAt := time.Now().UTC().Truncate(time.Millisecond).Add(-2 * time.Second)
 			s.hook(worker, domain.ActivityWaitingInput, failedAt, "stop-failure", &domain.TurnFailure{
 				At: failedAt, Source: domain.TurnFailureSourceHook, Class: "api_error", Code: 429,
 				Reason: domain.TurnRefusalUsageLimit, ProviderCode: 1308, ResetAt: &failedAt,
@@ -313,7 +339,7 @@ func TestQuotaReconcileUserActionsWinOnRealStore(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newQuotaStack(t, "head-1")
 			worker := s.worker("quota-w")
-			failedAt := time.Now().UTC().Truncate(time.Millisecond)
+			failedAt := time.Now().UTC().Truncate(time.Millisecond).Add(-2 * time.Second)
 			s.hook(worker, domain.ActivityWaitingInput, failedAt, "stop-failure", &domain.TurnFailure{
 				At: failedAt, Source: domain.TurnFailureSourceHook, Class: "api_error", Code: 429,
 				Reason: domain.TurnRefusalUsageLimit, ProviderCode: 1308, ResetAt: &failedAt,

@@ -146,7 +146,7 @@ func quotaFixture(t *testing.T) (*quotaDeps, *fakeStore, *Manager, time.Time) {
 	}
 	m, st := quotaManager(d)
 	quotaStopped(t, m, st, "mer-1", base, failedAt.Add(2*time.Hour))
-	st.prs["mer-1"] = []domain.PullRequest{{URL: quotaPR, HeadSHA: "head-1", LastSeenAt: failedAt.Add(time.Hour)}}
+	st.prs["mer-1"] = []domain.PullRequest{{URL: quotaPR, HeadSHA: "head-1", LastSeenAt: d.now.Add(-time.Second)}}
 	return d, st, m, failedAt
 }
 
@@ -178,16 +178,16 @@ func TestQuotaReconcileVerifiedResetResumesSameSessionOnce(t *testing.T) {
 	if len(d.resumer.sends) != 0 {
 		t.Fatalf("a stale SCM observation resumed the turn %d time(s)", len(d.resumer.sends))
 	}
-	st.prs["mer-1"][0].LastSeenAt = failedAt.Add(time.Hour)
+	st.prs["mer-1"][0].LastSeenAt = d.now.Add(-time.Second)
 	tick(m, failedAt.Add(3*time.Hour))
 	tick(m, failedAt.Add(4*time.Hour))
 	if len(d.resumer.sends) != 1 {
 		t.Fatalf("sends = %v, want exactly one", d.resumer.sends)
 	}
 	want := "quota-resume:mer-1:" + strconv.FormatInt(failedAt.UnixNano(), 10)
-	if got := storedDecision(t, st, "mer-1"); d.resumer.sends[0] != want || got.Outcome != domain.TurnReconcileResumed ||
-		got.DeliveryID != want || got.AcceptedAt == nil || !got.AcceptedAt.Equal(failedAt.Add(3*time.Hour)) || got.Attempts != 1 {
-		t.Fatalf("resume = %v, receipt %+v, want one accepted delivery of %s", d.resumer.sends, got, want)
+	if got := storedDecision(t, st, "mer-1"); d.resumer.sends[0] != want || got.Outcome != domain.TurnReconcileBlocked ||
+		got.DeliveryID != want || got.AcceptedAt != nil || got.Attempts != 1 {
+		t.Fatalf("resume = %v, receipt %+v, want one unconfirmed delivery of %s", d.resumer.sends, got, want)
 	}
 
 	// Daemon restart: a new manager over the same stored facts, with
@@ -199,7 +199,7 @@ func TestQuotaReconcileVerifiedResetResumesSameSessionOnce(t *testing.T) {
 	}
 	// Control: that manager does resume a turn with no stored decision.
 	quotaStopped(t, restarted, st, "mer-2", failedAt.Add(-time.Second), failedAt.Add(2*time.Hour))
-	st.prs["mer-2"] = []domain.PullRequest{{URL: quotaPR + "2", HeadSHA: "head-1", LastSeenAt: failedAt.Add(time.Hour)}}
+	st.prs["mer-2"] = []domain.PullRequest{{URL: quotaPR + "2", HeadSHA: "head-1", LastSeenAt: d.now.Add(-time.Second)}}
 	if err := restarted.ReconcileQuotaInterruption(ctx, "mer-2"); err != nil {
 		t.Fatal(err)
 	}
@@ -213,34 +213,43 @@ func TestQuotaReconcileVerifiedResetResumesSameSessionOnce(t *testing.T) {
 // later recovers once under the same delivery id (which the delivery itself
 // refuses to repeat), and the attempt bound ends it.
 func TestQuotaReconcileCrashBetweenRecordAndSendRecoversOnce(t *testing.T) {
-	d, st, m, failedAt := quotaFixture(t)
-	d.resumer.fail = map[int]error{1: errors.New("daemon stopped mid-delivery")}
-	if err := m.ReconcileQuotaInterruption(ctx, "mer-1"); err == nil {
-		t.Fatal("a failed delivery reported success")
+	d, st, m, _ := quotaFixture(t)
+	d.resumer.fail = map[int]error{1: ports.ErrSemanticNotSent, 2: ports.ErrSemanticNotSent}
+	if err := m.ReconcileQuotaInterruption(ctx, "mer-1"); err != nil {
+		t.Fatal(err)
 	}
-	if got := storedDecision(t, st, "mer-1"); got.Outcome != domain.TurnReconcileResumed || got.AcceptedAt != nil || got.Attempts != 1 {
-		t.Fatalf("unaccepted resume not on disk: %+v", got)
+	if got := storedDecision(t, st, "mer-1"); got.Outcome != domain.TurnReconcilePending || got.AcceptedAt != nil || got.Attempts != 1 || !got.Retryable {
+		t.Fatalf("pre-send receipt = %+v", got)
 	}
 	if err := m.ReconcileQuotaInterruption(ctx, "mer-1"); err != nil || len(d.resumer.sends) != 1 {
-		t.Fatalf("the same manager resent an uncertain delivery: err=%v sends=%v", err, d.resumer.sends)
+		t.Fatalf("same manager resent: %v %v", err, d.resumer.sends)
 	}
-
-	d.resumer.fail = map[int]error{2: errors.New("daemon stopped again")}
 	restarted := restartQuotaManager(t, st, d, "mer-1")
-	if err := restarted.ReconcileQuotaInterruption(ctx, "mer-1"); err == nil || len(d.resumer.sends) != 2 || d.resumer.sends[0] != d.resumer.sends[1] {
-		t.Fatalf("recovery = %v (err %v), want exactly one more delivery under the same id", d.resumer.sends, err)
-	}
-	if err := restarted.ReconcileQuotaInterruption(ctx, "mer-1"); err != nil || len(d.resumer.sends) != 2 {
-		t.Fatalf("recovery repeated in the same manager: err=%v sends=%v", err, d.resumer.sends)
+	if err := restarted.ReconcileQuotaInterruption(ctx, "mer-1"); err != nil || len(d.resumer.sends) != 2 || d.resumer.sends[0] != d.resumer.sends[1] {
+		t.Fatalf("proved pre-send recovery = %v err=%v", d.resumer.sends, err)
 	}
 	again := restartQuotaManager(t, st, d, "mer-1")
 	if err := again.ReconcileQuotaInterruption(ctx, "mer-1"); err != nil || len(d.resumer.sends) != 2 {
-		t.Fatalf("sends past the attempt bound: err=%v sends=%v", err, d.resumer.sends)
+		t.Fatalf("retry bound exceeded: %v %v", err, d.resumer.sends)
 	}
-	if got := storedDecision(t, st, "mer-1"); got.Outcome != domain.TurnReconcileBlocked || got.Attempts != 2 {
-		t.Fatalf("decision after the bound = %+v, want blocked with two attempts", got)
+	if got := storedDecision(t, st, "mer-1"); got.Outcome != domain.TurnReconcileBlocked || got.Attempts != 2 || got.Retryable {
+		t.Fatalf("decision after the bound = %+v", got)
 	}
-	_ = failedAt
+}
+
+func TestQuotaReconcileUncertainDeliveryNeverReplays(t *testing.T) {
+	d, st, m, _ := quotaFixture(t)
+	d.resumer.fail = map[int]error{1: errors.New("possibly delivered without ACK")}
+	if err := m.ReconcileQuotaInterruption(ctx, "mer-1"); err != nil {
+		t.Fatal(err)
+	}
+	got := storedDecision(t, st, "mer-1")
+	if got.Outcome != domain.TurnReconcileBlocked || got.AcceptedAt != nil || got.Retryable {
+		t.Fatalf("uncertain receipt = %+v", got)
+	}
+	if err := restartQuotaManager(t, st, d, "mer-1").ReconcileQuotaInterruption(ctx, "mer-1"); err != nil || len(d.resumer.sends) != 1 {
+		t.Fatalf("uncertain resume replayed: %v %v", err, d.resumer.sends)
+	}
 }
 
 // Text the surface would only queue is a terminal delivery outcome: it is
@@ -291,7 +300,7 @@ func TestQuotaReconcileResumeNeedsExactHead(t *testing.T) {
 			got := storedQuotaFailure(t, st, "mer-1")
 			switch {
 			case tc.wantSends == 1:
-				if got.Reconcile == nil || got.Reconcile.Outcome != domain.TurnReconcileResumed {
+				if got.Reconcile == nil || got.Reconcile.Outcome != domain.TurnReconcileBlocked {
 					t.Fatalf("an exact head did not resume: %+v", got)
 				}
 			case tc.wantOutcome == "":
@@ -314,7 +323,7 @@ func TestQuotaReconcileResumeNeedsExactHead(t *testing.T) {
 // never claim completion; a merge at any head but the session's own leaves
 // work behind and is blocked too.
 func TestQuotaReconcileExternalMergeRetiresStaleWork(t *testing.T) {
-	merged := domain.PullRequest{URL: quotaPR, Merged: true, MergeCommitSHA: "merge-1", HeadSHA: "head-1", MergedAtProvider: time.Now().UTC().Add(30 * time.Minute), LastSeenAt: time.Now().UTC().Add(30 * time.Minute)}
+	merged := domain.PullRequest{URL: quotaPR, Merged: true, MergeCommitSHA: "merge-1", HeadSHA: "head-1", MergedAtProvider: time.Now().UTC().Add(30 * time.Minute), LastSeenAt: time.Now().UTC().Add(3 * time.Hour)}
 	for _, tc := range []struct {
 		name        string
 		prs         []domain.PullRequest
@@ -329,11 +338,16 @@ func TestQuotaReconcileExternalMergeRetiresStaleWork(t *testing.T) {
 		{"merged at another head: work left behind", []domain.PullRequest{merged}, nil, ports.WorkspaceObservation{HeadSHA: "head-2"}, domain.TurnReconcileBlocked, 0},
 		{"workspace unreadable", []domain.PullRequest{merged}, nil, ports.WorkspaceObservation{}, "", 0},
 		{"SCM unreadable", nil, context.DeadlineExceeded, ports.WorkspaceObservation{HeadSHA: "head-1"}, "", 0},
-		{"SCM observation stale", []domain.PullRequest{{URL: quotaPR, Merged: true, HeadSHA: "head-1", MergedAtProvider: merged.MergedAtProvider, LastSeenAt: merged.MergedAtProvider.Add(-time.Hour)}}, nil, ports.WorkspaceObservation{HeadSHA: "head-1"}, "", 0},
+		{"SCM observation stale", []domain.PullRequest{{URL: quotaPR, Merged: true, HeadSHA: "head-1", MergeCommitSHA: "merge-1", MergedAtProvider: merged.MergedAtProvider, LastSeenAt: merged.MergedAtProvider.Add(-time.Hour)}}, nil, ports.WorkspaceObservation{HeadSHA: "head-1"}, "", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d, st, m, _ := quotaFixture(t)
 			st.prs["mer-1"], st.listPRsErr, d.head = tc.prs, tc.listErr, tc.head
+			for i := range st.prs["mer-1"] {
+				if tc.name != "SCM observation stale" {
+					st.prs["mer-1"][i].LastSeenAt = d.now
+				}
+			}
 			if err := m.ReconcileQuotaInterruption(ctx, "mer-1"); err != nil {
 				t.Fatal(err)
 			}
@@ -382,7 +396,7 @@ func TestQuotaReconcileUnreadableWorkspaceIsNotADecision(t *testing.T) {
 	d, st, m, failedAt := quotaFixture(t)
 	st.prs["mer-1"] = []domain.PullRequest{{
 		URL: quotaPR, Merged: true, MergeCommitSHA: "merge-1", HeadSHA: "head-1",
-		MergedAtProvider: failedAt.Add(time.Hour), LastSeenAt: failedAt.Add(time.Hour),
+		MergedAtProvider: failedAt.Add(time.Hour), LastSeenAt: d.now.Add(-time.Second),
 	}}
 	d.headErr = errors.New("workspace router: selected workspace does not support observation")
 	if err := m.ReconcileQuotaInterruption(ctx, "mer-1"); err != nil {
@@ -424,7 +438,7 @@ func TestQuotaReconcileReviewRetirementRetriesUntilItHappens(t *testing.T) {
 // Without a quota verifier or an accepted-delivery channel only the resume
 // waits: SCM facts still retire or block the interrupted turn.
 func TestQuotaReconcileWithoutVerifierStillReadsSCM(t *testing.T) {
-	merged := domain.PullRequest{URL: quotaPR, Merged: true, HeadSHA: "head-1", MergedAtProvider: time.Now().UTC().Add(30 * time.Minute), LastSeenAt: time.Now().UTC().Add(30 * time.Minute)}
+	merged := domain.PullRequest{URL: quotaPR, Merged: true, HeadSHA: "head-1", MergeCommitSHA: "merge-1", MergedAtProvider: time.Now().UTC().Add(30 * time.Minute), LastSeenAt: time.Now().UTC().Add(3 * time.Hour)}
 	for _, tc := range []struct {
 		name        string
 		prs         []domain.PullRequest
@@ -439,6 +453,9 @@ func TestQuotaReconcileWithoutVerifierStillReadsSCM(t *testing.T) {
 			d.verifier = nil
 			m.quota = nil
 			st.prs["mer-1"] = tc.prs
+			for i := range st.prs["mer-1"] {
+				st.prs["mer-1"][i].LastSeenAt = d.now
+			}
 			if err := m.ReconcileQuotaInterruption(ctx, "mer-1"); err != nil {
 				t.Fatal(err)
 			}
@@ -501,7 +518,7 @@ func TestQuotaReconcileLostWriteRaceSendsNothing(t *testing.T) {
 	conflicted := &activityRevisionConflictStore{fakeStore: st}
 	m := newQuotaManager(conflicted, d)
 	quotaStopped(t, m, st, "mer-1", failedAt.Add(-time.Second), failedAt.Add(2*time.Hour))
-	st.prs["mer-1"] = []domain.PullRequest{{URL: quotaPR, HeadSHA: "head-1", LastSeenAt: failedAt.Add(time.Hour)}}
+	st.prs["mer-1"] = []domain.PullRequest{{URL: quotaPR, HeadSHA: "head-1", LastSeenAt: d.now.Add(-time.Second)}}
 
 	conflicted.conflictNext = true
 	if err := m.ReconcileQuotaInterruption(ctx, "mer-1"); err != nil || len(d.resumer.sends) != 0 {

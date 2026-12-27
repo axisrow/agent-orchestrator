@@ -186,6 +186,15 @@ type pendingLaunch struct {
 // Option customizes a Manager.
 type Option func(*Manager)
 
+// WithClock supplies an injectable clock for deterministic lifecycle decisions.
+func WithClock(now func() time.Time) Option {
+	return func(m *Manager) {
+		if now != nil {
+			m.clock = now
+		}
+	}
+}
+
 // WithNotificationSink wires lifecycle notification intents to a write-side producer.
 func WithNotificationSink(sink notificationSink) Option {
 	return func(m *Manager) { m.notifications = sink }
@@ -325,7 +334,7 @@ type Manager struct {
 	staleReviewRetirer func(context.Context, domain.SessionID) error
 	// quotaTried holds the sessions this manager already sent a resume to. A
 	// delivery it cannot see the end of is left to a later manager.
-	quotaTried  map[domain.SessionID]bool
+	quotaTried  map[domain.SessionID]string
 	promptTrace func(prompttrace.Event)
 
 	mu        sync.Mutex
@@ -1107,6 +1116,9 @@ retryProjection:
 	// persists it even when the activity state itself is unchanged.
 	if s.Valid {
 		if m.foldTurnFailure(ctx, &checkpoint, rec, s, now) {
+			metadataChanged = true
+		}
+		if m.foldQuotaEvidence(ctx, &checkpoint, rec, s) {
 			metadataChanged = true
 		}
 		if keepTurnFailureFacts(rec.Harness, &checkpoint) {

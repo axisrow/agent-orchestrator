@@ -77,8 +77,11 @@ type TurnFailure struct {
 
 // Turn-reconcile outcomes (fork issue #678).
 const (
-	// TurnReconcileResumed: quota was verified back and the same session was
-	// asked to continue the interrupted turn once.
+	// TurnReconcilePending is the durable intent before any dispatch. It does
+	// not prove either that the prompt was sent or that the agent accepted it.
+	TurnReconcilePending = "pending"
+	// TurnReconcileResumed is recorded only after the agent accepted the exact
+	// correlated continuation.
 	TurnReconcileResumed = "resumed"
 	// TurnReconcileMergedExternally: the session's PR merged elsewhere while it
 	// was interrupted; the stale resume is retired.
@@ -95,7 +98,7 @@ const (
 // quota-interrupted turn. It never carries provider text.
 type TurnReconcile struct {
 	At time.Time `json:"at"`
-	// Outcome is one of TurnReconcileResumed, TurnReconcileMergedExternally,
+	// Outcome is one of TurnReconcilePending, TurnReconcileResumed, TurnReconcileMergedExternally,
 	// TurnReconcilePRClosedUnmerged, or TurnReconcileBlocked.
 	Outcome string `json:"outcome"`
 	Reason  string `json:"reason,omitempty"`
@@ -108,12 +111,13 @@ type TurnReconcile struct {
 	// was retired. Nil while it still is not.
 	ReviewRetiredAt *time.Time `json:"reviewRetiredAt,omitempty"`
 	// DeliveryID names the one resume message. AcceptedAt is when its session
-	// accepted it; nil means decided but not accepted. Attempts counts
-	// deliveries of it, so a crash between the record and the send is
-	// recovered a bounded number of times and never replayed blind.
+	// accepted it; nil means not accepted. Attempts counts dispatch intents,
+	// not proof of delivery. Retryable is set only by a proven pre-send
+	// failure; an unacknowledged or crashed dispatch must never be replayed.
 	DeliveryID string     `json:"deliveryID,omitempty"`
 	AcceptedAt *time.Time `json:"acceptedAt,omitempty"`
 	Attempts   int        `json:"attempts,omitempty"`
+	Retryable  bool       `json:"retryable,omitempty"`
 }
 
 // TurnRefusal is the structured cause of a refused turn: the provider's own

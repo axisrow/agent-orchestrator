@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"slices"
 	"strconv"
+	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
@@ -57,9 +58,11 @@ func (m *Manager) SetStaleReviewRetirer(retire func(context.Context, domain.Sess
 	m.staleReviewRetirer = retire
 }
 
-// quotaResumeMaxAttempts bounds deliveries of one resume: the first, and one
-// recovery by a manager that starts after a crash left it unaccepted.
+// At most one extra attempt is allowed after a positively proven pre-send
+// failure. An uncertain dispatch is never replayed.
 const quotaResumeMaxAttempts = 2
+
+const quotaSCMFresh = 10 * time.Minute
 
 // quotaResumeMessage is what continues an interrupted turn. It names no task:
 // the session's own context holds it. Side effects that may already have
@@ -95,32 +98,59 @@ func (m *Manager) ReconcileQuotaInterruption(ctx context.Context, id domain.Sess
 	if !quotaInterrupted(rec, failure) {
 		return nil
 	}
-	if failure.Reconcile != nil {
-		return m.settleQuotaInterruption(ctx, rec, failure)
+	decision := failure.Reconcile
+	if decision != nil && decision.Outcome == domain.TurnReconcileMergedExternally {
+		if decision.ReviewRetiredAt == nil {
+			return m.retireQuotaReview(ctx, id, failure)
+		}
+		return nil
+	}
+	if decision != nil && decision.Outcome == domain.TurnReconcilePRClosedUnmerged {
+		return nil
+	}
+	// Older builds recorded "resumed" before ACK; normalize that and a
+	// crash-left intent to a truthful uncertain receipt. Never resend merely
+	// because the daemon restarted or the same id wasn't observed.
+	if decision != nil && decision.DeliveryID != "" && decision.AcceptedAt == nil && !decision.Retryable && (decision.Outcome == domain.TurnReconcilePending || decision.Outcome == domain.TurnReconcileResumed) && m.quotaTried[id] != decision.DeliveryID {
+		if err := m.blockQuotaResume(ctx, id, failure, "resume dispatch is uncertain; no automatic replay"); err != nil {
+			return err
+		}
+		rec, found, err = m.store.GetSession(ctx, id)
+		if err != nil || !found || !quotaInterrupted(rec, rec.Metadata.TurnFailure) {
+			return err
+		}
+		failure, decision = rec.Metadata.TurnFailure, rec.Metadata.TurnFailure.Reconcile
 	}
 	prs, err := m.store.ListPRsBySession(ctx, id)
 	if err != nil {
 		slog.Default().Debug("lifecycle: quota reconcile skipped, SCM state unknown", "session", id, "err", err)
 		return nil
 	}
+	now := m.clock()
 	var merged *domain.PullRequest
 	var open []domain.PullRequest
 	for i := range prs {
 		pr := &prs[i]
 		if pr.Merged && !pr.MergedAtProvider.IsZero() && !pr.MergedAtProvider.After(failure.At) {
-			continue
+			continue // a prior task's merge cannot complete this episode
 		}
-		if !pr.LastSeenAt.After(failure.At) {
+		if !pr.LastSeenAt.After(failure.At) || pr.LastSeenAt.After(now.Add(domain.TurnFailureFreshWindow)) || now.Sub(pr.LastSeenAt) > quotaSCMFresh {
 			return nil
 		}
 		switch {
-		case pr.Closed:
-			_, err := m.recordTurnReconcile(ctx, rec, &domain.TurnReconcile{
-				Outcome: domain.TurnReconcilePRClosedUnmerged, Reason: "pull request closed without a merge", PRURL: pr.URL, HeadSHA: pr.HeadSHA,
-			})
-			return err
 		case pr.Merged:
+			if pr.MergedAtProvider.IsZero() || pr.MergeCommitSHA == "" {
+				return nil // no verified merge time or commit
+			}
+			if merged != nil {
+				return nil // multiple new merges cannot identify the interrupted work
+			}
 			merged = pr
+		case pr.Closed:
+			_, err := m.recordTurnReconcile(ctx, rec, preserveQuotaDelivery(decision, &domain.TurnReconcile{
+				Outcome: domain.TurnReconcilePRClosedUnmerged, Reason: "pull request closed without a merge", PRURL: pr.URL, HeadSHA: pr.HeadSHA,
+			}))
+			return err
 		default:
 			open = append(open, *pr)
 		}
@@ -134,41 +164,43 @@ func (m *Manager) ReconcileQuotaInterruption(ctx context.Context, id domain.Sess
 			return err
 		}
 	}
-	if failure.ResetAt != nil && m.clock().Before(*failure.ResetAt) {
+	// A prior decision is bounded to this episode. The only possible replay
+	// is an explicitly proven pre-send failure, after ALL the same guards.
+	if decision != nil {
+		if !decision.Retryable || decision.AcceptedAt != nil || decision.DeliveryID == "" || m.quotaTried[id] == decision.DeliveryID {
+			return nil
+		}
+		if decision.Attempts >= quotaResumeMaxAttempts {
+			return m.blockQuotaResume(ctx, id, failure, "resume pre-send retry bound exhausted")
+		}
+	}
+	if failure.ResetAt != nil && now.Before(*failure.ResetAt) {
 		return nil
+	}
+	// Codex TUI has no verified correlated semantic-acceptance signal yet.
+	// Do not confuse a pane write or native prompt held on screen with ACK.
+	if rec.Harness == domain.HarnessCodex && domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeTUI {
+		_, err := m.recordTurnReconcile(ctx, rec, &domain.TurnReconcile{Outcome: domain.TurnReconcileBlocked, Reason: "native Codex continuation acceptance is not verified"})
+		return err
 	}
 	if m.quotaResumer == nil || m.quota == nil || m.quota.VerifyQuota(ctx, rec) != ports.QuotaStateAvailable {
 		return nil
 	}
-	return m.deliverQuotaResume(ctx, rec, failure, &domain.TurnReconcile{
-		Outcome:    domain.TurnReconcileResumed,
-		DeliveryID: "quota-resume:" + string(id) + ":" + strconv.FormatInt(failure.At.UnixNano(), 10),
-	})
+	if decision == nil {
+		decision = &domain.TurnReconcile{DeliveryID: "quota-resume:" + string(id) + ":" + strconv.FormatInt(failure.At.UnixNano(), 10)}
+	}
+	next := *decision
+	next.Outcome, next.Retryable, next.Reason = domain.TurnReconcilePending, false, ""
+	return m.deliverQuotaResume(ctx, rec, failure, &next)
 }
 
-// settleQuotaInterruption finishes what an earlier tick decided for this turn.
-// A resume a crash left unaccepted is delivered once more, by a manager that
-// has not tried it, up to the attempt bound; the delivery itself refuses a
-// second copy, so this is a recovery and not a replay. A merged turn whose
-// review is still pending has it retired again.
-func (m *Manager) settleQuotaInterruption(ctx context.Context, rec domain.SessionRecord, failure *domain.TurnFailure) error {
-	decision := failure.Reconcile
-	switch decision.Outcome {
-	case domain.TurnReconcileResumed:
-		if decision.AcceptedAt != nil || decision.DeliveryID == "" || m.quotaResumer == nil || m.quotaTried[rec.ID] {
-			return nil
-		}
-		if decision.Attempts >= quotaResumeMaxAttempts {
-			return m.blockQuotaResume(ctx, rec.ID, failure, "resume was never accepted by the session")
-		}
-		next := *decision
-		return m.deliverQuotaResume(ctx, rec, failure, &next)
-	case domain.TurnReconcileMergedExternally:
-		if decision.ReviewRetiredAt == nil {
-			return m.retireQuotaReview(ctx, rec.ID, failure)
-		}
+// A later SCM fact may supersede uncertain dispatch, but never erase its
+// durable id/attempt evidence (not even after an external merge).
+func preserveQuotaDelivery(previous, next *domain.TurnReconcile) *domain.TurnReconcile {
+	if previous != nil {
+		next.DeliveryID, next.Attempts, next.AcceptedAt = previous.DeliveryID, previous.Attempts, previous.AcceptedAt
 	}
-	return nil
+	return next
 }
 
 // exactOpenWork reports whether every open pull request is still the session's
@@ -191,9 +223,9 @@ func (m *Manager) exactOpenWork(ctx context.Context, rec domain.SessionRecord, o
 		if own {
 			continue
 		}
-		_, err := m.recordTurnReconcile(ctx, rec, &domain.TurnReconcile{
+		_, err := m.recordTurnReconcile(ctx, rec, preserveQuotaDelivery(rec.Metadata.TurnFailure.Reconcile, &domain.TurnReconcile{
 			Outcome: domain.TurnReconcileBlocked, Reason: "pull request head is not the session's work", PRURL: pr.URL, HeadSHA: pr.HeadSHA,
-		})
+		}))
 		return false, err
 	}
 	return true, nil
@@ -225,6 +257,7 @@ func (m *Manager) retireMergedInterruption(ctx context.Context, rec domain.Sessi
 			}
 		}
 	}
+	decision = preserveQuotaDelivery(rec.Metadata.TurnFailure.Reconcile, decision)
 	recorded, err := m.recordTurnReconcile(ctx, rec, decision)
 	if err != nil || !recorded || decision.Outcome != domain.TurnReconcileMergedExternally {
 		return err
@@ -232,15 +265,14 @@ func (m *Manager) retireMergedInterruption(ctx context.Context, rec domain.Sessi
 	return m.retireQuotaReview(ctx, rec.ID, rec.Metadata.TurnFailure)
 }
 
-// deliverQuotaResume records a delivery attempt before making it, so what was
-// sent is on disk whichever way the daemon ends. An attempt that fails leaves
-// the record unaccepted: this manager sends no more, and a later one may
-// recover it once. Text the surface would only queue is terminal.
+// deliverQuotaResume persists the intent before any possibly irreversible
+// dispatch. Only a correlated native ACK or a trusted accepted Chat delivery
+// may turn it into Resumed; errors after dispatch are uncertain.
 func (m *Manager) deliverQuotaResume(ctx context.Context, rec domain.SessionRecord, failure *domain.TurnFailure, decision *domain.TurnReconcile) error {
 	if m.quotaTried == nil {
-		m.quotaTried = map[domain.SessionID]bool{}
+		m.quotaTried = map[domain.SessionID]string{}
 	}
-	m.quotaTried[rec.ID] = true
+	m.quotaTried[rec.ID] = decision.DeliveryID
 	decision.Attempts++
 	recorded, err := m.recordTurnReconcile(ctx, rec, decision)
 	if err != nil || !recorded {
@@ -249,21 +281,31 @@ func (m *Manager) deliverQuotaResume(ctx context.Context, rec domain.SessionReco
 	err = m.quotaResumer.SendSemantic(ctx, rec.ID, quotaResumeMessage, decision.DeliveryID)
 	switch {
 	case errors.Is(err, ports.ErrPromptHeldQueued):
-		return m.blockQuotaResume(ctx, rec.ID, failure, "resume text would queue behind input already held in the session")
+		return m.blockQuotaResume(ctx, rec.ID, failure, "resume text may be held in the message queue; no automatic replay")
+	case errors.Is(err, ports.ErrSemanticNotSent):
+		return m.amendQuotaReconcile(ctx, rec.ID, failure, func(d *domain.TurnReconcile) {
+			if d.AcceptedAt == nil {
+				d.Retryable = d.Attempts < quotaResumeMaxAttempts
+				if d.Retryable {
+					d.Reason = "dispatch proved not sent; bounded recovery requires fresh guards"
+				} else {
+					d.Outcome, d.Reason = domain.TurnReconcileBlocked, "resume pre-send retry bound exhausted"
+				}
+			}
+		})
 	case err != nil:
-		return err
+		return m.blockQuotaResume(ctx, rec.ID, failure, "resume dispatch is uncertain; no automatic replay")
 	}
-	return m.acceptQuotaResume(ctx, rec.ID, failure)
-}
-
-func (m *Manager) acceptQuotaResume(ctx context.Context, id domain.SessionID, turn *domain.TurnFailure) error {
-	at := m.clock()
-	return m.amendQuotaReconcile(ctx, id, turn, func(d *domain.TurnReconcile) { d.AcceptedAt = &at })
+	// Transport success alone is not native acceptance. Only a correlated
+	// activity ACK may mark the episode resumed; no ACK means uncertain.
+	return m.blockQuotaResume(ctx, rec.ID, failure, "resume dispatch has no correlated acceptance; no automatic replay")
 }
 
 func (m *Manager) blockQuotaResume(ctx context.Context, id domain.SessionID, turn *domain.TurnFailure, reason string) error {
 	return m.amendQuotaReconcile(ctx, id, turn, func(d *domain.TurnReconcile) {
-		*d = domain.TurnReconcile{Outcome: domain.TurnReconcileBlocked, Reason: reason, DeliveryID: d.DeliveryID, Attempts: d.Attempts}
+		if d.AcceptedAt == nil {
+			d.Outcome, d.Reason, d.Retryable = domain.TurnReconcileBlocked, reason, false
+		}
 	})
 }
 
@@ -330,6 +372,11 @@ func (m *Manager) recordTurnReconcile(ctx context.Context, rec domain.SessionRec
 	recorded := *failure
 	recorded.Reconcile = decision
 	rec.Metadata.TurnFailure = &recorded
+	if decision.Outcome == domain.TurnReconcileMergedExternally && decision.ReviewRetiredAt != nil && rec.Activity.State == domain.ActivityWaitingInput {
+		rec.Activity.State = domain.ActivityIdle
+		rec.Activity.LastActivityAt = decision.At
+		rec.UpdatedAt = decision.At
+	}
 	keepTurnFailureFacts(rec.Harness, &rec.Metadata)
 	applied, err := m.store.UpdateSessionFromActivitySignal(ctx, rec, rec.Revision)
 	if err == nil && !applied {

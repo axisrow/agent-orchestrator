@@ -2,6 +2,7 @@ package lifecycle
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -12,61 +13,66 @@ import (
 
 type quotaLister struct {
 	sessions []domain.SessionRecord
+	accounts map[domain.SessionID]string
 	err      error
 }
 
 func (l quotaLister) ListAllSessions(context.Context) ([]domain.SessionRecord, error) {
 	return l.sessions, l.err
 }
+func (l quotaLister) GetSessionQuotaAccount(_ context.Context, id domain.SessionID, _ domain.AgentAccountProvider, _ time.Time) (string, bool, error) {
+	account, bound := l.accounts[id]
+	return account, bound, nil
+}
 
-// The verifier answers Available only for a sibling on the same gateway with
-// a served request after this session's reset. Everything else is Unknown,
-// which never resumes a turn.
 func TestSiblingQuotaEvidenceFailsClosed(t *testing.T) {
 	now := time.Now().UTC()
-	base := now.Add(-3 * time.Hour)
-	reset := now.Add(-time.Hour)
-	stopped := domain.SessionRecord{ID: "a", Activity: domain.Activity{State: domain.ActivityWaitingInput, LastActivityAt: base}}
-	stopped.Metadata.ProviderBaseURL = "https://gw.example"
-	stopped.Metadata.TurnFailure = &domain.TurnFailure{At: base, Reason: domain.TurnRefusalUsageLimit, ResetAt: &reset}
-	sibling := func(state domain.ActivityState, at time.Time, refusal string) domain.SessionRecord {
-		s := domain.SessionRecord{ID: "b", Activity: domain.Activity{State: state, LastActivityAt: at}}
-		s.Metadata.ProviderBaseURL = "https://gw.example"
-		if refusal != "" {
-			s.Metadata.TurnFailure = &domain.TurnFailure{At: at, Reason: refusal}
-		}
-		return s
+	base, reset := now.Add(-3*time.Hour), now.Add(-time.Hour)
+	observation := func(id domain.SessionID, account string, served bool, at time.Time, state domain.ActivityState) domain.SessionRecord {
+		rec := domain.SessionRecord{ID: id, ProjectID: "project", Harness: domain.HarnessClaudeCode, Activity: domain.Activity{State: state, LastActivityAt: at}}
+		rec.Metadata.RuntimeLaunchID = "launch-" + string(id)
+		rec.Metadata.ProviderBaseURL = "https://gw.example"
+		rec.Metadata.ProviderModel = "model"
+		encoded, _ := json.Marshal(subagentActivityFacts{LaunchID: rec.Metadata.RuntimeLaunchID, QuotaObservation: &quotaObservation{AccountID: account, LaunchID: rec.Metadata.RuntimeLaunchID, At: at, Served: served}})
+		rec.Metadata.ClaudeActivityFacts = string(encoded)
+		return rec
 	}
+	stopped := observation("a", "account-a", false, base, domain.ActivityWaitingInput)
+	stopped.Metadata.TurnFailure = &domain.TurnFailure{At: base, Reason: domain.TurnRefusalUsageLimit, ResetAt: &reset}
+	good := observation("b", "account-a", true, now.Add(-time.Minute), domain.ActivityIdle)
 	for _, tc := range []struct {
-		name     string
-		self     domain.SessionRecord
-		siblings []domain.SessionRecord
-		listErr  error
-		want     ports.QuotaState
+		name    string
+		sibling domain.SessionRecord
+		bound   string
+		listErr error
+		want    ports.QuotaState
 	}{
-		{"sibling turn in progress after the reset", stopped, []domain.SessionRecord{sibling(domain.ActivityActive, now.Add(-time.Minute), "")}, nil, ports.QuotaStateAvailable},
-		{"sibling ended a clean turn after the reset", stopped, []domain.SessionRecord{sibling(domain.ActivityIdle, reset.Add(time.Minute), "")}, nil, ports.QuotaStateAvailable},
-		{"sibling itself quota-stopped", stopped, []domain.SessionRecord{sibling(domain.ActivityWaitingInput, now, domain.TurnRefusalUsageLimit)}, nil, ports.QuotaStateUnknown},
-		{"sibling served before the reset", stopped, []domain.SessionRecord{sibling(domain.ActivityIdle, reset.Add(-time.Minute), "")}, nil, ports.QuotaStateUnknown},
-		{"sibling signal no longer fresh", stopped, []domain.SessionRecord{sibling(domain.ActivityActive, now.Add(-time.Hour), "")}, nil, ports.QuotaStateUnknown},
-		{"sibling on another gateway", stopped, []domain.SessionRecord{sibling(domain.ActivityActive, now, "")}, nil, ports.QuotaStateUnknown},
-		{"the stopped session alone", stopped, []domain.SessionRecord{stopped}, nil, ports.QuotaStateUnknown},
-		{"no sibling", stopped, nil, nil, ports.QuotaStateUnknown},
-		{"store unreadable", stopped, nil, errors.New("database is locked"), ports.QuotaStateUnknown},
+		{"same explicit account successful fresh stop", good, "account-a", nil, ports.QuotaStateAvailable},
+		{"prompt only", observation("b", "account-a", false, now.Add(-time.Minute), domain.ActivityActive), "account-a", nil, ports.QuotaStateUnknown},
+		{"old successful stop", observation("b", "account-a", true, now.Add(-20*time.Minute), domain.ActivityIdle), "account-a", nil, ports.QuotaStateUnknown},
+		{"before reset", observation("b", "account-a", true, reset.Add(-time.Minute), domain.ActivityIdle), "account-a", nil, ports.QuotaStateUnknown},
+		{"same gateway different account", observation("b", "account-b", true, now.Add(-time.Minute), domain.ActivityIdle), "account-b", nil, ports.QuotaStateUnknown},
+		{"binding changed", good, "account-b", nil, ports.QuotaStateUnknown},
+		{"unbound no default fallback", good, "", nil, ports.QuotaStateUnknown},
+		{"store unreadable", good, "account-a", errors.New("database locked"), ports.QuotaStateUnknown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.name == "sibling on another gateway" {
-				tc.siblings[0].Metadata.ProviderBaseURL = "https://other.example"
+			accounts := map[domain.SessionID]string{"a": "account-a"}
+			if tc.bound != "" {
+				accounts["b"] = tc.bound
 			}
-			verifier := NewSiblingQuotaEvidence(quotaLister{sessions: tc.siblings, err: tc.listErr}, func() time.Time { return now })
-			if got := verifier.VerifyQuota(ctx, tc.self); got != tc.want {
-				t.Fatalf("VerifyQuota = %s, want %s", got, tc.want)
+			v := NewSiblingQuotaEvidence(quotaLister{sessions: []domain.SessionRecord{tc.sibling}, accounts: accounts, err: tc.listErr}, func() time.Time { return now })
+			if got := v.VerifyQuota(ctx, stopped); got != tc.want {
+				t.Fatalf("VerifyQuota=%s want %s", got, tc.want)
 			}
 		})
 	}
-	noIdentity := stopped
-	noIdentity.Metadata.ProviderBaseURL = ""
-	if got := NewSiblingQuotaEvidence(quotaLister{sessions: []domain.SessionRecord{sibling(domain.ActivityActive, now, "")}}, time.Now).VerifyQuota(ctx, noIdentity); got != ports.QuotaStateUnknown {
-		t.Fatalf("a session without a gateway identity = %s, want unknown", got)
+	for _, mutate := range []func(*domain.SessionRecord){func(s *domain.SessionRecord) { s.Metadata.ProviderBaseURL = "" }, func(s *domain.SessionRecord) { s.Metadata.RuntimeLaunchID = "new-launch" }, func(s *domain.SessionRecord) { s.Metadata.ClaudeActivityFacts = "" }} {
+		noIdentity := stopped
+		mutate(&noIdentity)
+		v := NewSiblingQuotaEvidence(quotaLister{sessions: []domain.SessionRecord{good}, accounts: map[domain.SessionID]string{"a": "account-a", "b": "account-a"}}, func() time.Time { return now })
+		if got := v.VerifyQuota(ctx, noIdentity); got != ports.QuotaStateUnknown {
+			t.Fatalf("unverified launch=%s", got)
+		}
 	}
 }

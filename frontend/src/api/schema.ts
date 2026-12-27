@@ -5659,6 +5659,7 @@ export interface components {
             outcome: string;
             prURL?: string;
             reason?: string;
+            retryable?: boolean;
             /** Format: date-time */
             reviewRetiredAt?: null | string;
         };
