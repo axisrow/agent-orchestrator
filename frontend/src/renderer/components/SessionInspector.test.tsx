@@ -711,6 +711,47 @@ describe("SessionInspector PR section", () => {
     ).toBeInTheDocument();
   });
 
+  it("marks a GitHub draft ready only on click and sends the displayed head", async () => {
+    const url = "https://github.com/acme/repo/pull/8";
+    const headSha = "a".repeat(40);
+    const summary = prSummary(8, "draft", {
+      url, headSha,
+      mergeability: { state: "blocked", reasons: ["draft"], prUrl: url, conflictFiles: [] },
+    });
+    const respond = commonGetsResponder();
+    getMock.mockImplementation(async (path: string) => path === "/api/v1/sessions/{sessionId}/pr"
+      ? { data: { prs: [summary], linkedPrs: [] } }
+      : respond(path));
+    postMock.mockImplementation(async () => ({ response: { status: 204 } }));
+    renderWithQuery(
+      <SessionInspector session={session([pr(8, "draft", { url, mergeability: "blocked" })])} />,
+      undefined,
+      (client) => seedPRSummaries(client, [summary]),
+    );
+    const button = await screen.findByRole("button", { name: "Ready for review" });
+    expect(postCallsFor("/api/v1/prs/{id}/ready")).toHaveLength(0);
+    fireEvent.click(button);
+    await waitFor(() => expect(postMock).toHaveBeenCalledWith("/api/v1/prs/{id}/ready", {
+      params: { path: { id: "8" } },
+      body: { prUrl: url, expectedHeadSha: headSha },
+    }));
+    expect(postCallsFor("/api/v1/prs/{id}/merge")).toHaveLength(0);
+  });
+
+  it("does not offer Ready for review on GitLab, open, or unpinned cards", () => {
+    const summaries = [
+      prSummary(8, "draft", { provider: "gitlab", url: "https://gitlab.com/acme/repo/-/merge_requests/8", headSha: "a".repeat(40) }),
+      prSummary(9, "open", { headSha: "b".repeat(40) }),
+      prSummary(10, "draft", { headSha: "" }),
+    ];
+    renderWithQuery(
+      <SessionInspector session={session(summaries.map(({ number, state, url }) => pr(number, state, { url })))} />,
+      undefined,
+      (client) => seedPRSummaries(client, summaries),
+    );
+    expect(screen.queryByRole("button", { name: "Ready for review" })).not.toBeInTheDocument();
+  });
+
   // Issue #503: a draft reads as "Merge blocked · draft" to the provider
   // whatever else is true, and the card used to stop there — an approved,
   // green draft was indistinguishable from one nobody had looked at.

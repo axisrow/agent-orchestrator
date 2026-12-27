@@ -1230,6 +1230,8 @@
 	"pr.ci.passing": "Успешно",
 	"pr.ci.pending": "Ожидание",
 	"pr.openedVia": "через AO",
+	"pr.ready.action": "Готово к ревью",
+	"pr.ready.failed": "Не удалось перевести PR в статус готовности к ревью.",
 	"pr.merge.action": "Слить",
 	"pr.merge.request": "Запросить слияние",
 	"pr.merge.requested": "Слияние запрошено",

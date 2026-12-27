@@ -11,6 +11,7 @@ import (
 // and PR identity resolution.
 type ActionManager interface {
 	GetIdentity(ctx context.Context, prID string) (Identity, error)
+	MarkReady(ctx context.Context, request ReadyRequest) error
 	Merge(ctx context.Context, request MergeRequest) (MergeResult, error)
 	ResolveComments(ctx context.Context, prID string, commentIDs []string) (ResolveResult, error)
 	// Retarget points one open pull request stacked on a merged branch at the
@@ -26,6 +27,13 @@ type Identity struct {
 	Number  int
 	URL     string
 	HeadSHA string
+}
+
+// ReadyRequest pins an explicit ready-for-review action to the displayed head.
+type ReadyRequest struct {
+	PRID            string
+	PRURL           string
+	ExpectedHeadSHA string
 }
 
 // MergeRequest identifies the tracked PR and pins the mutation to the exact

@@ -198,6 +198,11 @@ type SCMBaseBranchPRLister interface {
 	FindOpenPRsByBaseBranch(ctx context.Context, repo SCMRepo, base string) ([]SCMPRRef, error)
 }
 
+// SCMReadyMarker marks a draft ready for review after checking the displayed head.
+type SCMReadyMarker interface {
+	MarkPullRequestReadyForReview(ctx context.Context, pr SCMPRRef, expectedHead string) error
+}
+
 // SCMReviewSource supplies a read-only snapshot for a checkout-free review.
 type SCMReviewSource interface {
 	ReviewTarget(context.Context, SCMPRRef) (SCMPRObservation, error)
