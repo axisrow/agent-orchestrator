@@ -128,6 +128,21 @@ func (s *Service) RequestStandalone(ctx context.Context, raw string) (domain.Sta
 	if err != nil {
 		return job, err
 	}
+	// A saved verdict or a live launch needs no new model credentials.
+	// Run the native readiness probe outside the submission lock, then
+	// re-read the queue under the lock before reserving this revision.
+	snapshot, err := s.ListStandalone(ctx)
+	if err != nil {
+		return job, err
+	}
+	if !slices.ContainsFunc(snapshot, func(old domain.StandaloneReview) bool {
+		return old.Run.PRURL == ref.URL && old.Run.TargetSHA == pr.HeadSHA && old.BaseSHA == pr.BaseSHA &&
+			(old.Run.Verdict != domain.VerdictNone || old.Phase == "running" || old.Phase == "queued")
+	}) {
+		if err := s.engine.PreflightStandalone(ctx, q.dir); err != nil {
+			return job, err
+		}
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	jobs, err := q.store.ListStandaloneReviews(ctx)
@@ -323,44 +338,67 @@ func (s *Service) executeStandalone(ctx context.Context, ref ports.SCMPRRef, j *
 	if err := q.verify(ctx, ref, j); err != nil {
 		return err
 	}
-	j.Phase = "complete"
+	body := standaloneComment(j)
 	if run.PublishState == domain.ReviewPublishPublishing || run.PublishState == domain.ReviewPublishUncertain {
-		return s.reconcileStandalone(ctx, ref, run)
+		return s.reconcileStandalone(ctx, ref, j, body)
 	}
 	j.Phase = "publishing"
+	run.PublishError = ""
 	run.PublishState = domain.ReviewPublishPublishing
 	run.PublishAttempts++
 	if err := q.store.SaveStandaloneReview(ctx, *j); err != nil {
 		return err
 	}
-	unknown := publishVerdict(ctx, s.publisher, ref, run, func(_ context.Context, r *domain.ReviewRun, state domain.ReviewRunPublishState, id string, provider domain.GithubReviewState, reason string) {
-		r.PublishState, r.GithubReviewID, r.GithubReviewState, r.PublishError = state, id, provider, reason
+	result, err := s.publisher.PublishReview(ctx, ports.SCMReviewPublishRequest{
+		PR: ref, Body: body, ConversationComment: true,
 	})
-	j.Phase = "complete"
-	if unknown {
-		return s.reconcileStandalone(ctx, ref, run)
+	if publishOutcomeUnknown(err) || (err == nil && result.CommentID == "") {
+		return s.reconcileStandalone(ctx, ref, j, body)
 	}
+	if err != nil {
+		j.Phase = "blocked"
+		run.PublishState, run.PublishError = domain.ReviewPublishFailed, err.Error()
+		return nil
+	}
+	recordStandaloneComment(j, result.CommentID)
 	return nil
 }
 
-func (s *Service) reconcileStandalone(ctx context.Context, ref ports.SCMPRRef, run *domain.ReviewRun) error {
-	run.PublishState = domain.ReviewPublishUncertain
+func standaloneComment(job *domain.StandaloneReview) string {
+	run := &job.Run
+	var b strings.Builder
+	fmt.Fprintf(&b, "### AO Review — %s\n\nHead `%s` · Base `%s`\n\n%s", strings.ToUpper(string(run.Verdict)), run.TargetSHA, job.BaseSHA, run.Body)
+	if len(run.Findings) > 0 {
+		b.WriteString("\n\n**Findings**")
+		writeFindings(&b, run.Findings)
+	}
+	fmt.Fprintf(&b, "\n\n%s", reviewPublishMarker(run))
+	return b.String()
+}
+
+func recordStandaloneComment(job *domain.StandaloneReview, id string) {
+	job.Phase = "complete"
+	job.Run.PublishState, job.Run.PublishError = domain.ReviewPublishPublished, ""
+	job.GithubCommentID = id
+	// Link only to the verified PR, never to a URL from the review body.
+	job.GithubCommentURL = job.Run.PRURL + "#issuecomment-" + id
+}
+
+func (s *Service) reconcileStandalone(ctx context.Context, ref ports.SCMPRRef, job *domain.StandaloneReview, body string) error {
+	job.Run.PublishState = domain.ReviewPublishUncertain
 	finder, ok := s.publisher.(ports.SCMReviewPublicationFinder)
 	if !ok {
 		return fmt.Errorf("publication lookup unavailable; check the PR before retrying")
 	}
-	result, found, err := finder.FindPublishedReview(ctx, ref, ports.SCMReviewPublicationLookup{BodyMarker: reviewPublishMarker(run)})
+	result, found, err := finder.FindPublishedReview(ctx, ref, ports.SCMReviewPublicationLookup{
+		BodyMarker: reviewPublishMarker(&job.Run), Body: body, OwnCommentOnly: true,
+	})
 	if err != nil {
 		return err
 	}
-	if !found || result.Comment {
-		return fmt.Errorf("publication unconfirmed; inspect the PR and resubmit the URL to reconcile without reposting")
+	if !found || !result.Comment || result.ReviewID == "" {
+		return fmt.Errorf("PR comment unconfirmed; inspect the PR and resubmit the URL to check again without reposting")
 	}
-	run.PublishState = domain.ReviewPublishPublished
-	run.GithubReviewID = result.ReviewID
-	run.PublishError = ""
-	if state := domain.GithubReviewState(result.State); state.Valid() {
-		run.GithubReviewState = state
-	}
+	recordStandaloneComment(job, result.ReviewID)
 	return nil
 }

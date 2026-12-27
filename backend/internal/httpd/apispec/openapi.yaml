@@ -19883,6 +19883,10 @@ components:
       properties:
         baseSha:
           type: string
+        githubCommentId:
+          type: string
+        githubCommentUrl:
+          type: string
         phase:
           type: string
         problem:

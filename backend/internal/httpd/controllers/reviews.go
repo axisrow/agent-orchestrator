@@ -486,6 +486,10 @@ func findingsFromInput(comments []SubmitReviewComment) []domain.ReviewFinding {
 
 func writeReviewError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
+	case errors.Is(err, ports.ErrSCMAuthRequired):
+		envelope.WriteAPIError(w, r, http.StatusConflict, "conflict", "REVIEW_SCM_AUTH_REQUIRED", err.Error(), nil)
+	case errors.Is(err, ports.ErrSCMAccessDenied):
+		envelope.WriteAPIError(w, r, http.StatusForbidden, "forbidden", "REVIEW_SCM_ACCESS_DENIED", err.Error(), nil)
 	case errors.Is(err, reviewsvc.ErrInvalid):
 		envelope.WriteAPIError(w, r, http.StatusUnprocessableEntity, "unprocessable", "REVIEW_INVALID", err.Error(), nil)
 	case errors.Is(err, reviewsvc.ErrNotFound):

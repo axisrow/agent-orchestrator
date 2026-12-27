@@ -41,8 +41,11 @@ ao review standalone https://github.com/acme/widgets/pull/42
 ao review standalone --json
 ```
 
-With a full GitHub URL, this requests one independent review and GitHub
-publication. The equivalent command is `ao review pr <url> --mode standalone`.
+With a full GitHub URL, this requests one independent review. The AO daemon
+posts the verdict, summary, findings and both commit SHAs in one ordinary PR
+conversation comment, including on your own PRs. This does not submit a formal
+GitHub approval or change request. Use `ao review pr <url> --mode standalone`
+for the same behavior.
 Omit the URL to see saved jobs, or expand **Standalone PR reviews** in Overview.
 AO launches its regular read-only Claude Code reviewer with the existing
 sign-in or app-wide gateway settings. No project, worker, or additional key
@@ -52,11 +55,12 @@ patches, comparisons with 300 or more files, and diffs exceeding 256 KiB
 block review. Set `AO_STANDALONE_REVIEW_CAPACITY` on the daemon to limit
 concurrent jobs (default 2, maximum 32).
 
-Results describe the saved revisions. Resubmit the URL to check the current
-head and base, retry an interrupted run, or reconcile an uncertain publication.
-An uncertain write is never automatically repeated. Check GitHub for its
-run marker if the outcome remains unknown. GitHub may accept only a comment
-for self-review. Check the GitHub state separately from AO's verdict.
+If sign-in is required, reconnect GitHub on the machine running AO
+(`gh auth login`) or sign in to Claude Code in AO as directed, then resubmit
+the URL. If GitHub denied the comment, check the account's permission to comment.
+Resubmitting the same head and base reuses the saved verdict without a model
+call. When the outcome is uncertain, AO checks for its own matching comment
+without posting again. Check `ao review standalone` for the link or error.
 
 Approval ends the job. A claim alone cannot prove which session originally
 implemented the change. When routing is blocked, verify the original AO or

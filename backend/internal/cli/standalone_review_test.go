@@ -37,6 +37,7 @@ type standaloneTerminal struct {
 	launched   chan ports.RuntimeConfig
 	destroyed  chan string
 	authChecks atomic.Int32
+	signedOut  atomic.Bool
 }
 
 func (r *standaloneTerminal) AuthStatus(_ context.Context, h domain.ReviewerHarness) (ports.AgentAuthStatus, bool, error) {
@@ -44,6 +45,9 @@ func (r *standaloneTerminal) AuthStatus(_ context.Context, h domain.ReviewerHarn
 		return ports.AgentAuthStatusUnauthorized, true, nil
 	}
 	r.authChecks.Add(1)
+	if r.signedOut.Load() {
+		return ports.AgentAuthStatusUnauthorized, true, nil
+	}
 	return ports.AgentAuthStatusAuthorized, true, nil
 }
 func (r *standaloneTerminal) Create(_ context.Context, cfg ports.RuntimeConfig) (ports.RuntimeHandle, error) {
@@ -62,6 +66,51 @@ func (*standaloneTerminal) IsExactSupervisedProcessAlive(context.Context, ports.
 }
 func (*standaloneTerminal) HasSupervisedProcessRecord(context.Context, ports.RuntimeHandle) (bool, error) {
 	return true, nil
+}
+
+func TestStandaloneReviewGitHubAccess(t *testing.T) {
+	for _, tc := range []struct {
+		name, token string
+		status      int
+		want        string
+	}{
+		{"signed out", "", 0, "gh auth login"},
+		{"expired", "invalid-fixture", http.StatusUnauthorized, "gh auth login"},
+		{"forbidden", "limited-fixture", http.StatusForbidden, "access to this pull request"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := setReviewEnv(t)
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.status == 0 || r.Method != http.MethodGet || r.URL.Path != "/repos/o/r/pulls/42" {
+					t.Errorf("unexpected GitHub request %s %s", r.Method, r.URL)
+					http.NotFound(w, r)
+					return
+				}
+				http.Error(w, `{"message":"sensitive-fixture"}`, tc.status)
+			}))
+			defer api.Close()
+			provider, err := github.NewProvider(github.ProviderOptions{RESTBase: api.URL, Token: github.StaticTokenSource(tc.token), SkipTokenPreflight: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			store, err := sqlite.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			svc := reviewsvc.New(reviewcore.New(reviewcore.Deps{}), store, reviewsvc.WithReviewPublisher(provider), reviewsvc.WithStandalone(t.Context(), store, provider, t.TempDir(), 1))
+			srv := httptest.NewServer(httpd.NewRouterWithControl(config.Config{}, slog.Default(), nil, httpd.APIDeps{Reviews: svc}, httpd.ControlDeps{}))
+			defer srv.Close()
+			writeRunFileFor(t, cfg, srv)
+			_, stderr, err := executeCLI(t, aliveDeps(), "review", "pr", "https://github.com/o/r/pull/42", "--mode", "standalone")
+			if ExitCode(err) != 1 || !strings.Contains(err.Error(), tc.want) || strings.Contains(stderr+err.Error(), "-fixture") {
+				t.Fatalf("unexpected access error: %v %s", err, stderr)
+			}
+			if jobs, err := svc.ListStandalone(t.Context()); err != nil || len(jobs) != 0 {
+				t.Fatalf("rejected request created a job: %v, %v", jobs, err)
+			}
+		})
+	}
 }
 
 // Exercise Cobra, the daemon router, SQLite, the native launcher, reviewer
@@ -89,6 +138,7 @@ func TestStandaloneReviewCLI(t *testing.T) {
 	head.Store(strings.Repeat("a", 40))
 	base := strings.Repeat("b", 40)
 	var posts atomic.Int32
+	var denyPost atomic.Bool
 	var published atomic.Value
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer daemon-publish-fixture" {
@@ -102,30 +152,33 @@ func TestStandaloneReviewCLI(t *testing.T) {
 			fmt.Fprintf(w, `{"number":42,"state":"open","html_url":%q,"head":{"sha":%q},"base":{"repo":{"full_name":"O/R"},"sha":%q}}`, url, head.Load(), base)
 		case r.URL.Path == "/repos/o/r/compare/"+base+"..."+head.Load().(string):
 			fmt.Fprint(w, `{"files":[{"filename":"file.go","changes":1,"patch":"@@ -0,0 +1 @@\n+fixed"}]}`)
-		case r.URL.Path == "/repos/o/r/pulls/42/files":
-			fmt.Fprint(w, `[{"filename":"file.go"}]`)
-		case r.URL.Path == "/repos/o/r/pulls/42/reviews" && r.Method == http.MethodPost:
+		case r.URL.Path == "/user" && r.Method == http.MethodGet:
+			fmt.Fprint(w, `{"login":"owner","type":"User"}`)
+		case r.URL.Path == "/repos/o/r/issues/42/comments" && r.Method == http.MethodPost:
 			posts.Add(1)
-			var req struct {
-				Event, Body string
-				Commit      string `json:"commit_id"`
+			var req map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req) != 1 {
+				t.Errorf("expected a single conversation comment body: %v", err)
 			}
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Commit != head.Load() || !strings.Contains(req.Body, "ao-review-run:") {
-				t.Errorf("bad review %+v", req)
+			body := req["body"]
+			for _, part := range []string{"Review summary", "ao-review-run:", base, head.Load().(string)} {
+				if !strings.Contains(body, part) {
+					t.Errorf("missing %q in %s", part, body)
+				}
 			}
-			switch req.Event {
-			case "APPROVE":
-				http.Error(w, `{"message":"cannot approve your own pull request"}`, http.StatusUnprocessableEntity)
-			case "COMMENT":
-				fmt.Fprint(w, `{"id":11,"state":"COMMENTED"}`)
-			case "REQUEST_CHANGES":
-				published.Store(req.Body)
+			switch {
+			case denyPost.Swap(false):
+				http.Error(w, `{"message":"sensitive-fixture"}`, http.StatusForbidden)
+			case strings.Contains(body, "APPROVED"):
+				fmt.Fprintf(w, `{"id":%d}`, 10+posts.Load())
+			case strings.Contains(body, "CHANGES_REQUESTED") && strings.Contains(body, "file.go:1") && strings.Contains(body, "handle error"):
+				published.Store(body)
 				http.Error(w, "lost response", http.StatusBadGateway)
 			default:
-				t.Errorf("unexpected event %s", req.Event)
+				t.Errorf("missing verdict or findings: %s", body)
 			}
-		case r.URL.Path == "/repos/o/r/pulls/42/reviews" && r.Method == http.MethodGet:
-			fmt.Fprintf(w, `[{"id":12,"state":"CHANGES_REQUESTED","body":%q}]`, published.Load())
+		case r.URL.Path == "/repos/o/r/issues/42/comments" && r.Method == http.MethodGet:
+			fmt.Fprintf(w, `[{"id":10,"user":{"login":"other"},"body":%[1]q},{"id":12,"user":{"login":"owner"},"body":%[1]q,"html_url":"https://github.com/o/r/pull/42#issuecomment-12"}]`, published.Load())
 		default:
 			t.Errorf("unexpected provider call %s %s", r.Method, r.URL)
 			http.NotFound(w, r)
@@ -174,11 +227,11 @@ func TestStandaloneReviewCLI(t *testing.T) {
 		}
 		return res.Jobs
 	}
-	wait := func() []domain.StandaloneReview {
+	wait := func(phase string) []domain.StandaloneReview {
 		t.Helper()
 		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
 			jobs := call()
-			if jobs[0].Phase == "complete" {
+			if jobs[0].Phase == phase {
 				return jobs
 			}
 			if jobs[0].Phase == "blocked" {
@@ -249,14 +302,17 @@ func TestStandaloneReviewCLI(t *testing.T) {
 		t.Fatal("duplicate job")
 	}
 	first := submit(id, "approved")
-	approved := wait()[0]
+	approved := wait("complete")[0]
+	if approved.GithubCommentID != "11" || approved.GithubCommentURL != url+"#issuecomment-11" || approved.Run.PublishState != "published" {
+		t.Fatalf("missing approval comment %+v", approved)
+	}
 	if got := <-terminal.destroyed; got != "ptyhost-v1:"+string(first.SessionID) {
 		t.Fatalf("removed unrelated pane %q", got)
 	}
 	if _, err := os.Stat(first.WorkspacePath); !os.IsNotExist(err) {
 		t.Fatal("private workspace left behind")
 	}
-	if approved.Run.Verdict != "approved" || approved.Run.GithubReviewState != "COMMENTED" || approved.Run.SessionID != "" || approved.Routing != "not required" || approved.BaseSHA != base {
+	if approved.Run.Verdict != "approved" || approved.Run.GithubReviewState != "" || approved.Run.GithubReviewID != "" || approved.Run.SessionID != "" || approved.Routing != "not required" || approved.BaseSHA != base {
 		t.Fatalf("bad self review %+v", approved)
 	}
 	head.Store(strings.Repeat("c", 40))
@@ -268,17 +324,40 @@ func TestStandaloneReviewCLI(t *testing.T) {
 	if first.SessionID == next.SessionID || first.WorkspacePath == next.WorkspacePath {
 		t.Fatal("reused reviewer")
 	}
-	jobs := wait()
-	if len(jobs) != 2 || jobs[1].Phase != "superseded" || jobs[0].Run.GithubReviewID != "12" || !strings.Contains(jobs[0].Routing, "blocked") {
+	jobs := wait("complete")
+	if len(jobs) != 2 || jobs[1].Phase != "superseded" || jobs[0].Run.GithubReviewID != "" || jobs[0].GithubCommentID != "12" || !strings.Contains(jobs[0].Routing, "blocked") {
 		t.Fatalf("bad results %+v", jobs)
 	}
 	call(url)
 	stdout, _, err := executeCLI(t, aliveDeps(), "review", "standalone")
-	if err != nil || !strings.Contains(stdout, "file.go:1 handle error") || !strings.Contains(stdout, "GitHub COMMENTED") {
+	if err != nil || !strings.Contains(stdout, "file.go:1 handle error") || !strings.Contains(stdout, url+"#issuecomment-12") || !strings.Contains(stdout, url+"#issuecomment-11") {
 		t.Fatalf("bad display %s %v", stdout, err)
 	}
-	if sessions, err := store.ListAllSessions(t.Context()); err != nil || len(sessions) != 0 || terminal.authChecks.Load() != 2 || posts.Load() != 3 {
+	if sessions, err := store.ListAllSessions(t.Context()); err != nil || len(sessions) != 0 || posts.Load() != 2 {
 		t.Fatalf("sessions=%v calls=%d posts=%d err=%v", sessions, terminal.authChecks.Load(), posts.Load(), err)
+	}
+
+	head.Store(strings.Repeat("d", 40))
+	terminal.signedOut.Store(true)
+	_, _, err = executeCLI(t, aliveDeps(), "review", "pr", url, "--mode", "standalone")
+	if ExitCode(err) != 1 || !strings.Contains(err.Error(), "sign in to Claude Code") || len(call()) != 2 || len(terminal.launched) != 0 {
+		t.Fatalf("signed-out user must get sign-in guidance before queueing: %v", err)
+	}
+	terminal.signedOut.Store(false)
+	denyPost.Store(true)
+	third := call(url)[0].Run.ID
+	submit(third, "approved")
+	blocked := wait("blocked")[0]
+	if blocked.Run.Verdict != "approved" || blocked.Run.PublishState != "failed" || !strings.Contains(blocked.Run.PublishError, "cannot post the PR comment") || strings.Contains(blocked.Run.PublishError, "sensitive-fixture") {
+		t.Fatalf("lost verdict or unsafe publication error: %+v", blocked)
+	}
+	// Reposting a definitively rejected comment must not need a model login.
+	terminal.signedOut.Store(true)
+	checks := terminal.authChecks.Load()
+	call(url)
+	retried := wait("complete")[0]
+	if retried.Run.ID != third || retried.GithubCommentID != "14" || retried.Run.PublishError != "" || terminal.authChecks.Load() != checks || posts.Load() != 4 {
+		t.Fatalf("expected a publication-only retry: %+v", retried)
 	}
 }
 

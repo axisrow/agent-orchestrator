@@ -7182,6 +7182,8 @@ export interface components {
         };
         StandaloneReview: {
             baseSha: string;
+            githubCommentId?: string;
+            githubCommentUrl?: string;
             phase: string;
             problem?: string;
             routing: string;

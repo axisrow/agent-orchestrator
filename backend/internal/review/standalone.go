@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"time"
 
@@ -40,12 +41,36 @@ func standaloneWorkspace(dir, launchID string) (string, error) {
 	return filepath.Join(dir, "standalone-reviews", launchID), nil
 }
 
+// PreflightStandalone reports missing sign-in to the caller before queueing.
+// The actual launch checks again because credentials can change while queued.
+func (e *Engine) PreflightStandalone(ctx context.Context, dir string) error {
+	release, err := e.beginHarnessUse(domain.ReviewerClaudeCode)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return e.standalonePreflight(ctx, domain.ReviewerClaudeCode, filepath.Join(dir, "standalone-reviews"))
+}
+
+func (e *Engine) standalonePreflight(ctx context.Context, harness domain.ReviewerHarness, workspace string) error {
+	if e.launcher == nil {
+		return errors.New("reviewer launcher unavailable")
+	}
+	err := e.launcher.Preflight(ctx, harness, workspace, domain.ReviewerInterfaceTUI)
+	switch {
+	case errors.Is(err, ports.ErrChatAuthRequired):
+		return &ports.ReviewerAuthRequiredError{Guidance: "Please sign in to Claude Code in AO, then resubmit the PR URL."}
+	case errors.Is(err, exec.ErrNotFound):
+		return fmt.Errorf("%w: install Claude Code on the machine running AO, then resubmit the PR URL", ports.ErrAgentBinaryNotFound)
+	case err != nil:
+		return fmt.Errorf("reviewer preflight: %w", err)
+	}
+	return nil
+}
+
 // RunStandalone uses the normal reviewer gate, credentials, hooks, sandbox and
 // supervisor. Only the task and runtime identity are independent of a worker.
 func (e *Engine) RunStandalone(ctx context.Context, dir string, job domain.StandaloneReview, patch string, started func(string) error, submitted <-chan struct{}) (LaunchResult, error) {
-	if e.launcher == nil {
-		return LaunchResult{}, errors.New("reviewer launcher unavailable")
-	}
 	workspace, err := standaloneWorkspace(dir, job.LaunchID)
 	if err != nil {
 		return LaunchResult{}, err
@@ -60,11 +85,8 @@ func (e *Engine) RunStandalone(ctx context.Context, dir string, job domain.Stand
 		return LaunchResult{}, err
 	}
 	mode := domain.ReviewerInterfaceTUI
-	if err := e.launcher.Preflight(ctx, run.Harness, workspace, mode); err != nil {
-		if errors.Is(err, ports.ErrChatAuthRequired) {
-			return LaunchResult{}, fmt.Errorf("sign in to %s in AO and resubmit the PR URL: %w", run.Harness, err)
-		}
-		return LaunchResult{}, fmt.Errorf("reviewer preflight: %w", err)
+	if err := e.standalonePreflight(ctx, run.Harness, workspace); err != nil {
+		return LaunchResult{}, err
 	}
 	config := e.reviewerProviderConfig(ctx, domain.AgentConfig{}, "", "")
 	launch, err := e.launcher.Spawn(ctx, LaunchSpec{
