@@ -446,6 +446,7 @@ var schemaNames = map[string]string{ //nolint:gosec // Public OpenAPI type names
 	"AgentProbeResult":                                    "ProbeAgentResponse",
 	"AgentReadiness":                                      "AgentReadinessResponse",
 	"ControllersEnsureAgentReadinessRequest":              "EnsureAgentReadinessRequest",
+	"DomainHarnessModule":                                 "HarnessModule",
 	"DomainAgentReadinessSnapshot":                        "AgentReadinessSnapshot",
 	"DomainAgentInstallationObservation":                  "AgentInstallationObservation",
 	"DomainAgentAuthDiagnostic":                           "AgentAuthDiagnostic",
@@ -552,8 +553,13 @@ var schemaNames = map[string]string{ //nolint:gosec // Public OpenAPI type names
 	"ControllersSubmitQAInput":     "SubmitQAInput",
 	"ControllersQARunResponse":     "QARunResponse",
 	// domain review entities
-	"DomainReviewRun":     "ReviewRun",
-	"ReviewPRReviewState": "PRReviewState",
+	"DomainStandaloneReview":               "StandaloneReview",
+	"ControllersStandaloneSubmitInput":     "StandaloneSubmitInput",
+	"DomainReviewBotStatus":                "ReviewBotStatus",
+	"ControllersStandaloneReviewInput":     "StandaloneReviewInput",
+	"ControllersStandaloneReviewsResponse": "StandaloneReviewsResponse",
+	"DomainReviewRun":                      "ReviewRun",
+	"ReviewPRReviewState":                  "PRReviewState",
 	// domain QA entities
 	"DomainQARun":      "QARun",
 	"DomainQAScenario": "QAScenario",
@@ -2262,6 +2268,37 @@ func pushOperations() []operation {
 
 func reviewOperations() []operation {
 	return []operation{
+		{
+			method: http.MethodGet, path: "/api/v1/reviews/standalone", id: "listStandaloneReviews", tag: "reviews",
+			summary: "List independent PR review jobs",
+			resps: []respUnit{
+				{http.StatusOK, controllers.StandaloneReviewsResponse{}},
+				{http.StatusUnprocessableEntity, envelope.APIError{}},
+				{http.StatusNotImplemented, envelope.APIError{}},
+			},
+		},
+		{
+			method: http.MethodPost, path: "/api/v1/reviews/standalone", id: "requestStandaloneReview", tag: "reviews",
+			summary: "Request an independent PR review without a worker",
+			reqBody: controllers.StandaloneReviewInput{},
+			resps: []respUnit{
+				{http.StatusOK, controllers.StandaloneReviewsResponse{}},
+				{http.StatusBadRequest, envelope.APIError{}},
+				{http.StatusUnprocessableEntity, envelope.APIError{}},
+				{http.StatusNotImplemented, envelope.APIError{}},
+			},
+		},
+		{
+			method: http.MethodPost, path: "/api/v1/reviews/standalone/submit", id: "submitStandaloneReview", tag: "reviews",
+			summary: "Record the active independent reviewer's result",
+			reqBody: controllers.StandaloneSubmitInput{},
+			resps: []respUnit{
+				{http.StatusOK, controllers.ReviewRunResponse{}},
+				{http.StatusBadRequest, envelope.APIError{}},
+				{http.StatusUnprocessableEntity, envelope.APIError{}},
+				{http.StatusNotImplemented, envelope.APIError{}},
+			},
+		},
 		{
 			method: http.MethodGet, path: "/api/v1/sessions/{sessionId}/reviews", id: "listReviews", tag: "reviews",
 			summary:    "List a worker's code-review runs",

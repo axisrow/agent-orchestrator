@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -442,6 +444,7 @@ func startSession(ctx context.Context, cfg config.Config, runtime runtimeselect.
 		codexProxy = settings.CodexProxyURL
 	}
 	reviewEngine := reviewcore.New(reviewcore.Deps{
+		Logger: log,
 		// The manager's installer gate is bound after the installer is built.
 		HarnessUse: mgr,
 		Store:      store,
@@ -465,7 +468,12 @@ func startSession(ctx context.Context, cfg config.Config, runtime runtimeselect.
 		reviewsvc.WithCodexAccountOperationGate(codexOperationGate),
 	}
 	if scmProvider != nil {
+		capacity, err := strconv.Atoi(os.Getenv("AO_STANDALONE_REVIEW_CAPACITY"))
+		if err != nil || capacity < 1 {
+			capacity = 2
+		}
 		reviewOpts = append(reviewOpts,
+			reviewsvc.WithStandalone(ctx, store, scmProvider, cfg.DataDir, min(capacity, 32)),
 			reviewsvc.WithReviewRequester(scmProvider),
 			reviewsvc.WithReviewResolver(scmProvider),
 			reviewsvc.WithReviewPublisher(scmProvider),

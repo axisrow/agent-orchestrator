@@ -679,6 +679,11 @@ type Review struct {
 	IsArchived             bool
 }
 
+type ReviewBotState struct {
+	Scope   string
+	Payload string
+}
+
 type ReviewRun struct {
 	ID                string
 	ReviewID          string
@@ -697,6 +702,8 @@ type ReviewRun struct {
 	TriggerSource     domain.ReviewTriggerSource
 	GithubReviewState string
 	PublishAttempts   int64
+	StartedAt         sql.NullTime
+	PickupWaitSince   sql.NullTime
 	Findings          string
 	PublishState      string
 	PublishError      string
@@ -878,6 +885,14 @@ type ShellTerminal struct {
 	SessionID                 sql.NullString
 	Transient                 bool
 	PreviewCapabilityVerifier string
+}
+
+type StandaloneReview struct {
+	ID      string
+	PRURL   string
+	HeadSha string
+	BaseSha string
+	Payload string
 }
 
 type TelemetryEvent struct {

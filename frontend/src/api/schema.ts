@@ -2096,6 +2096,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/reviews/standalone": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List independent PR review jobs */
+        get: operations["listStandaloneReviews"];
+        put?: never;
+        /** Request an independent PR review without a worker */
+        post: operations["requestStandaloneReview"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/reviews/standalone/submit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Record the active independent reviewer's result */
+        post: operations["submitStandaloneReview"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/sessions": {
         parameters: {
             query?: never;
@@ -4290,14 +4325,18 @@ export interface components {
              */
             authStatus?: "authorized" | "unauthorized" | "unknown" | "configured";
             id: string;
+            installation?: string;
             label: string;
             /**
              * Format: date-time
              * @description Creation time of the newest retained session currently attributed to this agent.
              */
             lastUsedAt?: null | string;
+            module?: components["schemas"]["HarnessModule"];
+            readiness?: string;
             /** @description Number of retained sessions currently attributed to this agent. */
             usageCount?: number;
+            version?: string;
         };
         AgentInstallJobsResponse: {
             jobs: components["schemas"]["InstallJob"][];
@@ -4341,6 +4380,7 @@ export interface components {
             reasonCode: string;
             /** @enum {string} */
             state: "installed" | "not_installed" | "unknown";
+            version?: string;
         };
         AgentInstallerCatalogResponse: {
             agents: components["schemas"]["AgentInstallPlan"][];
@@ -4404,6 +4444,7 @@ export interface components {
             label: string;
             /** Format: date-time */
             lastUsedAt?: null | string;
+            module?: components["schemas"]["HarnessModule"];
             usageCount: number;
         };
         AgentSwitch: {
@@ -5502,7 +5543,7 @@ export interface components {
         };
         DelegateTaskRequest: {
             /** @enum {string} */
-            agent?: "claude-code" | "codex" | "opencode-v2" | "agy" | "pi" | "omp" | "fake";
+            agent?: "claude-code" | "codex" | "opencode-v2" | "agy" | "pi" | "omp" | "grok" | "fake";
             /** @enum {string} */
             approvalMode?: "default" | "accept-edits" | "auto" | "bypass-permissions";
             attachments?: components["schemas"]["AttachmentInput"][];
@@ -5734,6 +5775,14 @@ export interface components {
         HarnessDefault: {
             disabledModels?: string[];
         };
+        HarnessModule: {
+            adapterVersion: string;
+            compatibleMajors: number[];
+            operations: string[];
+            platforms: string[];
+            schemaVersion: number;
+            source: string;
+        };
         IdentityResponse: {
             apiVersion: number;
             hostId: string;
@@ -5801,7 +5850,7 @@ export interface components {
              * @description Fixed install target this job ran (or is running) for.
              * @enum {string}
              */
-            target: "tmux" | "gh" | "claude" | "claude-code" | "codex" | "opencode" | "opencode-v2" | "pi" | "agy" | "omp" | "cloudflared";
+            target: "tmux" | "gh" | "claude" | "claude-code" | "codex" | "opencode" | "opencode-v2" | "pi" | "agy" | "omp" | "grok" | "cloudflared";
             /** Format: date-time */
             updatedAt?: null | string;
             /** @description While waiting_for_idle, the sessions the update still waits for and why. */
@@ -6126,6 +6175,7 @@ export interface components {
             prNumber: number;
             prUrl: string;
             previousRun?: components["schemas"]["ReviewRun"];
+            stalled?: boolean;
             /** @enum {string} */
             status: "needs_review" | "running" | "up_to_date" | "changes_requested" | "ineligible";
             targetSha: string;
@@ -6579,6 +6629,13 @@ export interface components {
             state?: "queued" | "running" | "completed" | "recovered" | "interrupted" | "failed";
             turnId?: string;
         };
+        ReviewBotStatus: {
+            automatic: boolean;
+            enabled: boolean;
+            paused?: string[];
+            publish: boolean;
+            repository: string;
+        };
         ReviewRun: {
             autoInjectReview: boolean;
             batchId: string;
@@ -6598,6 +6655,8 @@ export interface components {
             publishState: string;
             reviewId: string;
             sessionId: string;
+            /** Format: date-time */
+            startedAt?: null | string;
             status: string;
             targetSha: string;
             /** @enum {string} */
@@ -7020,11 +7079,13 @@ export interface components {
             event?: string;
             /** @description AO process generation that produced the signal. */
             launchId?: string;
+            runId?: string;
             /**
              * @description Reviewer activity state reported by a hook. Used for reviewer-pane live status, not worker session state.
              * @enum {string}
              */
             state?: "active" | "idle" | "waiting_input" | "blocked" | "exited";
+            workerId?: string;
         };
         SetReviewActivityResponse: {
             ok: boolean;
@@ -7137,7 +7198,7 @@ export interface components {
             displayName?: string;
             effort?: string;
             /** @enum {string} */
-            harness?: "claude-code" | "codex" | "opencode-v2" | "agy" | "pi" | "omp";
+            harness?: "claude-code" | "codex" | "opencode-v2" | "agy" | "pi" | "omp" | "grok";
             issueId?: string;
             /** @enum {string} */
             kind?: "worker" | "orchestrator";
@@ -7166,6 +7227,37 @@ export interface components {
             paths: string[];
             sessionId: string;
         };
+        StandaloneReview: {
+            baseSha: string;
+            botCoverage?: string;
+            botMode?: string;
+            botModel?: string;
+            botScope?: string;
+            githubCommentId?: string;
+            githubCommentUrl?: string;
+            phase: string;
+            problem?: string;
+            routing: string;
+            run: components["schemas"]["ReviewRun"];
+        };
+        StandaloneReviewInput: {
+            /** @enum {string} */
+            botCommand?: "review" | "full review" | "pause" | "resume" | "cancel" | "reconcile" | "retry delivery";
+            prUrl: string;
+        };
+        StandaloneReviewsResponse: {
+            bot?: components["schemas"]["ReviewBotStatus"];
+            /** @description Supported host and sandbox setting. The daemon verifies isolation before queuing and again at launch. */
+            isolatedLaunchConfigured: boolean;
+            jobs: components["schemas"]["StandaloneReview"][];
+        };
+        StandaloneSubmitInput: {
+            body: string;
+            comments?: components["schemas"]["ControllersSubmitReviewComment"][];
+            launchId: string;
+            runId: string;
+            verdict: string;
+        };
         StartAgentAccountLoginRequest: {
             /** @enum {string} */
             provider: "claude" | "codex";
@@ -7184,7 +7276,7 @@ export interface components {
             terminalInput?: string;
         };
         StartAgentInstallRequest: {
-            /** @description For updates, the available version explicitly approved by the user. The update must reach it. It is installed only when it lies between the installed version and the latest release AO found; otherwise that latest release is installed. A version at or below the installed one, or one sent with another operation, is rejected with INVALID_UPDATE_VERSION. */
+            /** @description For pin, the exact approved managed Grok version. For updates, the available version explicitly approved by the user. The update must reach it. It is installed only when it lies between the installed version and the latest release AO found; otherwise that latest release is installed. A version at or below the installed one, or one sent with another operation, is rejected with INVALID_UPDATE_VERSION. */
             expectedVersion?: string;
             /** @description Server-issued installation method id. Omit to use the recommended viable method for an install or reinstall, and the method that owns the installed copy for an update. */
             method?: string;
@@ -7192,7 +7284,7 @@ export interface components {
              * @description Requested operation. Defaults to install for older clients.
              * @enum {string}
              */
-            operation?: "install" | "reinstall" | "update";
+            operation?: "install" | "reinstall" | "update" | "pin" | "uninstall";
         };
         StartAwakeRequest: {
             boundId: string;
@@ -7402,6 +7494,8 @@ export interface components {
              * @enum {string}
              */
             source?: "manual" | "agent";
+            /** @description For a confirmed manual rerun of one PR, require this stalled run to still be current. */
+            stalledRunId?: string;
         };
         TriggerReviewResponse: {
             /** @description True when this request turned the worker session's review auto-inject on. */
@@ -14733,6 +14827,146 @@ export interface operations {
             };
             /** @description Internal Server Error */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    listStandaloneReviews: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StandaloneReviewsResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    requestStandaloneReview: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StandaloneReviewInput"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StandaloneReviewsResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    submitStandaloneReview: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StandaloneSubmitInput"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReviewRunResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
