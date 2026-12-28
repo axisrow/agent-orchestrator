@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
@@ -85,13 +86,13 @@ func (s *Service) refuseLiveOwner(ctx context.Context, prURL string, ownerID dom
 }
 
 // admitSpawnIssue refuses an issue-only spawn whose issue a live session of
-// the project already holds, before anything is created. It is a read, not a
-// reservation: the stored issue id is the ownership fact, so two racing
-// spawns can still both pass, and durable per-issue reservations stay with
-// the PR claim path.
+// the project already holds, before anything is created. The caller holds the
+// per-issue admission lock, so the check and the seed row's issue id commit
+// atomically within the daemon: a racing spawn of the same issue always finds
+// the winner's row and is refused before it creates anything. Durable per-issue
+// reservations across daemon restarts stay with the session row.
 func (s *Service) admitSpawnIssue(ctx context.Context, cfg ports.SpawnConfig, project domain.ProjectRecord) error {
-	if cfg.IssueID == "" || cfg.Claim != nil || project.ID == "" || s.store == nil ||
-		cfg.Kind == domain.KindOrchestrator || project.Kind.WithDefault() == domain.ProjectKindScratch {
+	if _, ok := s.issueAdmissionLockKey(cfg, project); !ok {
 		return nil
 	}
 	raw := string(cfg.IssueID)
@@ -111,6 +112,40 @@ func (s *Service) admitSpawnIssue(ctx context.Context, cfg ports.SpawnConfig, pr
 		return spawnClaimRefusal("SPAWN_ISSUE_ALREADY_OWNED", "SPAWN_ISSUE_ROLE_CONFLICT", "issue", display, sess, true)
 	}
 	return nil
+}
+
+// issueAdmissionLockKey reports the per-issue lock key for an issue-only
+// worker spawn, or false when the spawn takes no issue admission lock: a
+// claim spawn is the PR admission's business, and orchestrators, scratch
+// projects and standalone sessions have their own guards.
+func (s *Service) issueAdmissionLockKey(cfg ports.SpawnConfig, project domain.ProjectRecord) (string, bool) {
+	if cfg.IssueID == "" || cfg.Claim != nil || project.ID == "" || s.store == nil ||
+		cfg.Kind == domain.KindOrchestrator || project.Kind.WithDefault() == domain.ProjectKindScratch {
+		return "", false
+	}
+	key := s.issueKey(string(cfg.IssueID), project, cfg.TrackerProvider)
+	if key == "" {
+		key = string(cfg.IssueID)
+	}
+	return "issue:" + key, true
+}
+
+// lockIssueAdmission serializes spawns of one issue, the way
+// lockOrchestratorProject serializes orchestrators of one project.
+func (s *Service) lockIssueAdmission(key string) func() {
+	s.issueLocksMu.Lock()
+	if s.issueLocks == nil {
+		s.issueLocks = make(map[string]*sync.Mutex)
+	}
+	mu := s.issueLocks[key]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		s.issueLocks[key] = mu
+	}
+	s.issueLocksMu.Unlock()
+
+	mu.Lock()
+	return mu.Unlock
 }
 
 // sameIssue matches a stored issue id against a spawn's issue. Each side is

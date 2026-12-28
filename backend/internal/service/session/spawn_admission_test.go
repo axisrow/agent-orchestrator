@@ -56,7 +56,7 @@ type seedRowCommander struct {
 }
 
 func (c *seedRowCommander) Spawn(ctx context.Context, cfg ports.SpawnConfig) (domain.SessionRecord, int, int, error) {
-	rec, err := c.store.CreateSession(ctx, domain.SessionRecord{ProjectID: cfg.ProjectID, Kind: cfg.Kind, Harness: cfg.Harness, CreatedAt: c.now, UpdatedAt: c.now})
+	rec, err := c.store.CreateSession(ctx, domain.SessionRecord{ProjectID: cfg.ProjectID, Kind: cfg.Kind, Harness: cfg.Harness, IssueID: cfg.IssueID, CreatedAt: c.now, UpdatedAt: c.now})
 	if err != nil {
 		return domain.SessionRecord{}, 0, 0, err
 	}
@@ -478,6 +478,88 @@ func TestSpawnIssueOnlyRefusesReviewOnlyHolder(t *testing.T) {
 	}
 	if cmd.spawnCalls != 0 || len(cmd.sent) != 0 {
 		t.Fatalf("spawns=%d sent=%v, want a silent refusal", cmd.spawnCalls, cmd.sent)
+	}
+}
+
+// Against the real store, concurrent issue-only spawns of one issue admit
+// exactly one: the per-issue admission lock makes the holder check and the
+// seed row's issue id atomic within the daemon, and every loser is refused
+// with the holder before it creates anything.
+func TestSpawnIssueOnlyAdmitsOneOfConcurrentSpawns(t *testing.T) {
+	st := sqlitetest.MustOpen(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := st.UpsertProject(ctx, domain.ProjectRecord{ID: "mer", Path: "/tmp/mer", RepoOriginURL: "https://github.com/acme/repo", RegisteredAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewWithDeps(Deps{Manager: &seedRowCommander{store: st, now: now}, Store: st})
+
+	const requests = 8
+	start := make(chan struct{})
+	errs := make(chan error, requests)
+	var wg sync.WaitGroup
+	for i := range requests {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			issue := "12"
+			if i%2 == 1 {
+				issue = "https://github.com/acme/repo/issues/12"
+			}
+			_, _, _, err := svc.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IssueID: domain.IssueID(issue)})
+			errs <- err
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+
+	sessions, err := st.ListSessions(ctx, "mer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sessions) != 1 {
+		t.Fatalf("sessions left = %d, want exactly the one that was admitted", len(sessions))
+	}
+	owner := string(sessions[0].ID)
+	admitted := 0
+	for err := range errs {
+		if err == nil {
+			admitted++
+			continue
+		}
+		if got := refusal(err); got == nil || got.Code != "SPAWN_ISSUE_ALREADY_OWNED" || got.Details["ownerSessionId"] != owner {
+			t.Fatalf("refusal = %+v, err = %v", got, err)
+		}
+	}
+	if admitted != 1 {
+		t.Fatalf("admitted %d of %d concurrent issue spawns, want 1", admitted, requests)
+	}
+}
+
+// A holder survives a daemon restart: a fresh service reading the same store
+// still refuses the duplicate without any in-memory admission state.
+func TestSpawnIssueOnlyHolderSurvivesRestart(t *testing.T) {
+	st := sqlitetest.MustOpen(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := st.UpsertProject(ctx, domain.ProjectRecord{ID: "mer", Path: "/tmp/mer", RepoOriginURL: "https://github.com/acme/repo", RegisteredAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	holder, err := st.CreateSession(ctx, domain.SessionRecord{ProjectID: "mer", Kind: domain.KindWorker, IssueID: "github:acme/repo#12", CreatedAt: now, UpdatedAt: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := NewWithDeps(Deps{Manager: &seedRowCommander{store: st, now: now}, Store: st})
+	_, _, _, err = svc.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IssueID: domain.IssueID("12")})
+	got := refusal(err)
+	if got == nil || got.Code != "SPAWN_ISSUE_ALREADY_OWNED" || got.Details["ownerSessionId"] != string(holder.ID) {
+		t.Fatalf("refusal = %+v, err = %v", got, err)
+	}
+	sessions, err := st.ListSessions(ctx, "mer")
+	if err != nil || len(sessions) != 1 {
+		t.Fatalf("sessions left = %d (err %v), want only the holder", len(sessions), err)
 	}
 }
 
