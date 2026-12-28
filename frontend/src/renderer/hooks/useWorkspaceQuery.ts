@@ -120,6 +120,7 @@ export function toWorkspaceSession(
 		status,
 		scmStatus,
 		kanbanColumn,
+		turnFailure: statusReadiness === "ready" ? session.turnFailure : undefined,
 		displayStatus: session.displayStatus || undefined,
 		statusReadiness,
 		provisionState: session.provisionState,
