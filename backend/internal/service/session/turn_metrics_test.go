@@ -1,0 +1,117 @@
+package session
+
+import (
+	"testing"
+	"time"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+)
+
+func metricsTurn(state domain.TurnState, startedAt, completedAt *time.Time, failureCode domain.ConversationFailureCode) domain.ConversationTurn {
+	return domain.ConversationTurn{
+		ID:          "turn-1",
+		State:       state,
+		FailureCode: failureCode,
+		StartedAt:   startedAt,
+		CompletedAt: completedAt,
+	}
+}
+
+func at(base time.Time, offset time.Duration) *time.Time {
+	t := base.Add(offset)
+	return &t
+}
+
+// The fixture ground truth: six turns covering every counted signal — states,
+// failure codes with an unclassified bucket, three timed turns, one terminal
+// turn with missing timestamps, and one running turn silent past the threshold.
+func TestReduceTurnMetricsCountsFixtureGroundTruth(t *testing.T) {
+	base := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	now := base.Add(40 * time.Minute)
+	turns := []domain.ConversationTurn{
+		metricsTurn(domain.TurnStateCompleted, at(base, time.Minute), at(base, 6*time.Minute), ""),
+		metricsTurn(domain.TurnStateFailed, at(base, 7*time.Minute), at(base, 8*time.Minute), domain.ConversationFailureProviderKeyMissing),
+		metricsTurn(domain.TurnStateFailed, at(base, 9*time.Minute), at(base, 10*time.Minute), ""),
+		metricsTurn(domain.TurnStateRunning, at(base, 20*time.Minute), nil, ""),
+		metricsTurn(domain.TurnStateQueued, nil, nil, ""),
+		metricsTurn(domain.TurnStateRecovered, nil, at(base, 15*time.Minute), ""),
+	}
+	m := ReduceTurnMetrics(turns, nil, now, 10*time.Minute)
+	if m.Turns != 6 || m.TurnsByState[domain.TurnStateCompleted] != 1 || m.TurnsByState[domain.TurnStateRunning] != 1 || m.TurnsByState[domain.TurnStateQueued] != 1 || m.TurnsByState[domain.TurnStateRecovered] != 1 {
+		t.Fatalf("state counts wrong: turns=%d byState=%v", m.Turns, m.TurnsByState)
+	}
+	if m.FailuresByCode[string(domain.ConversationFailureProviderKeyMissing)] != 1 || m.FailuresByCode["unclassified"] != 1 || len(m.FailuresByCode) != 2 {
+		t.Fatalf("FailuresByCode=%v, want one coded failure and one unclassified", m.FailuresByCode)
+	}
+	if m.TimedTurns != 3 || m.TotalWallMS != int64(7*time.Minute/time.Millisecond) {
+		t.Fatalf("timed=%d wallMS=%d, want three timed turns totalling 420000ms", m.TimedTurns, m.TotalWallMS)
+	}
+	if m.TurnsMissingTiming != 1 {
+		t.Fatalf("TurnsMissingTiming=%d, want the recovered turn's missing start to count as unknown", m.TurnsMissingTiming)
+	}
+	if m.StalledRunning != 1 || m.MaxRunningSilenceMS != int64(20*time.Minute/time.Millisecond) {
+		t.Fatalf("stalled=%d silenceMS=%d, want one stalled running turn silent 1200000ms", m.StalledRunning, m.MaxRunningSilenceMS)
+	}
+	if m.UsageEvents != 0 || len(m.UsageByMeasurement) != 0 {
+		t.Fatalf("usage=%d byMeasurement=%v, want no usage facts from turns alone", m.UsageEvents, m.UsageByMeasurement)
+	}
+}
+
+// Usage facts dedup across transcript replay, restart and resume by their
+// source event key, and a nil token counter stays an explicit missing
+// measurement instead of collapsing into a zero.
+func TestReduceTurnMetricsDedupsUsageAndKeepsUnknownExplicit(t *testing.T) {
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	input := int64(100)
+	cached := int64(20)
+	output := int64(30)
+	events := []domain.ModelUsageEvent{
+		{
+			MeasurementKind: domain.UsageMeasurementNativeReported,
+			Tokens:          domain.UsageTokenMetrics{InputTokens: &input, CachedInputTokens: &cached, OutputTokens: &output},
+			SourceEventKey:  "evt-1",
+		},
+		{
+			MeasurementKind: domain.UsageMeasurementNativeReported,
+			Tokens:          domain.UsageTokenMetrics{InputTokens: &input, CachedInputTokens: &cached, OutputTokens: &output},
+			SourceEventKey:  "evt-1",
+		},
+		{MeasurementKind: domain.UsageMeasurementUnknown},
+	}
+	m := ReduceTurnMetrics(nil, events, now, 0)
+	if m.UsageEvents != 2 || m.UsageDuplicates != 1 {
+		t.Fatalf("events=%d duplicates=%d, want the replayed evt-1 dropped once", m.UsageEvents, m.UsageDuplicates)
+	}
+	if m.UsageByMeasurement[domain.UsageMeasurementNativeReported] != 1 || m.UsageByMeasurement[domain.UsageMeasurementUnknown] != 1 {
+		t.Fatalf("byMeasurement=%v, want one native and one unknown", m.UsageByMeasurement)
+	}
+	if m.InputTokens != 100 || m.CachedInputTokens != 20 || m.OutputTokens != 30 {
+		t.Fatalf("tokens=(%d,%d,%d), want only the metered event summed", m.InputTokens, m.CachedInputTokens, m.OutputTokens)
+	}
+	if m.EventsMissingInputTokens != 1 || m.EventsMissingCachedTokens != 1 || m.EventsMissingOutputTokens != 1 {
+		t.Fatalf("missing=(%d,%d,%d), want the unknown event's nil counters reported per metric", m.EventsMissingInputTokens, m.EventsMissingCachedTokens, m.EventsMissingOutputTokens)
+	}
+}
+
+// A zero threshold falls back to the shipped default, so a caller without a
+// tuned policy still gets the same stall line as the live read.
+func TestReduceTurnMetricsDefaultsStallThreshold(t *testing.T) {
+	started := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	turns := []domain.ConversationTurn{metricsTurn(domain.TurnStateRunning, &started, nil, "")}
+	m := ReduceTurnMetrics(turns, nil, started.Add(11*time.Minute), 0)
+	if m.StalledRunning != 1 {
+		t.Fatalf("stalled=%d, want the default threshold to flag an 11m silent turn", m.StalledRunning)
+	}
+	m = ReduceTurnMetrics(turns, nil, started.Add(9*time.Minute), 0)
+	if m.StalledRunning != 0 {
+		t.Fatalf("stalled=%d, want a 9m silent turn inside the default threshold to stay live", m.StalledRunning)
+	}
+}
+
+// Empty input reduces to a ready-to-read zero summary, not nil maps.
+func TestReduceTurnMetricsEmptyInput(t *testing.T) {
+	m := ReduceTurnMetrics(nil, nil, time.Now(), time.Minute)
+	if m.Turns != 0 || m.UsageEvents != 0 || m.TurnsByState == nil || m.FailuresByCode == nil || m.UsageByMeasurement == nil {
+		t.Fatalf("metrics=%+v, want zero counts and non-nil maps", m)
+	}
+}

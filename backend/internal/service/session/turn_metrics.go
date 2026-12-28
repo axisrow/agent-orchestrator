@@ -1,0 +1,127 @@
+package session
+
+import (
+	"time"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+)
+
+// TurnMetrics is a read-time operational summary of one session's durable
+// turn signals and usage measurements (issue #676). It reduces facts that
+// already exist — conversation turns from the durable timeline and normalized
+// ModelUsageEvents from the usage collector — into counts a reader can trust
+// without opening the transcript. Nothing here is stored: the summary is
+// derived on every read, and unknown stays explicit rather than becoming a
+// guessed zero.
+type TurnMetrics struct {
+	Turns        int
+	TurnsByState map[domain.TurnState]int
+	// FailuresByCode groups failed turns by their durable failure code.
+	// A failure without a code lands under "unclassified" instead of being
+	// dropped; error message text is never kept here.
+	FailuresByCode map[string]int
+	// TimedTurns is how many turns carry both a start and a completion
+	// timestamp; TotalWallMS sums their durations. Terminal turns missing
+	// either timestamp count in TurnsMissingTiming — a measurement the record
+	// does not have, reported as unknown rather than inferred.
+	TimedTurns         int
+	TotalWallMS        int64
+	TurnsMissingTiming int
+	// StalledRunning counts turns still running whose durable start is at
+	// least stallAfter old, and MaxRunningSilenceMS reports the oldest
+	// running turn's silence. This is the durable-row lower bound only: it
+	// sees neither conversation writes nor native hook facts, so
+	// deriveTurnStall stays the live authority for the current turn, and a
+	// count here is a hint to look, never proof on its own.
+	StalledRunning      int
+	MaxRunningSilenceMS int64
+	// Usage accounting over ModelUsageEvents, deduplicated by SourceEventKey
+	// so transcript replay, daemon restart and resume do not double-count.
+	// Token sums include only metered metrics; a nil counter is a missing
+	// measurement and lands in the matching EventsMissing* count.
+	UsageEvents               int
+	UsageDuplicates           int
+	UsageByMeasurement        map[domain.UsageMeasurementKind]int
+	InputTokens               int64
+	CachedInputTokens         int64
+	OutputTokens              int64
+	EventsMissingInputTokens  int
+	EventsMissingCachedTokens int
+	EventsMissingOutputTokens int
+}
+
+// ReduceTurnMetrics turns the durable turn rows and usage events of one
+// session into its operational summary. Turns arrive in timeline order from
+// the existing conversation read; events in any order, deduplicated here.
+// A zero or negative stallAfter falls back to DefaultTurnStallAfter.
+func ReduceTurnMetrics(turns []domain.ConversationTurn, events []domain.ModelUsageEvent, now time.Time, stallAfter time.Duration) TurnMetrics {
+	if stallAfter <= 0 {
+		stallAfter = DefaultTurnStallAfter
+	}
+	m := TurnMetrics{
+		TurnsByState:       map[domain.TurnState]int{},
+		FailuresByCode:     map[string]int{},
+		UsageByMeasurement: map[domain.UsageMeasurementKind]int{},
+	}
+	for _, turn := range turns {
+		m.Turns++
+		m.TurnsByState[turn.State]++
+		if turn.State == domain.TurnStateFailed {
+			code := string(turn.FailureCode)
+			if code == "" {
+				code = "unclassified"
+			}
+			m.FailuresByCode[code]++
+		}
+		if turn.StartedAt != nil && turn.CompletedAt != nil {
+			m.TimedTurns++
+			m.TotalWallMS += turn.CompletedAt.Sub(*turn.StartedAt).Milliseconds()
+		} else if turn.State.Terminal() {
+			m.TurnsMissingTiming++
+		}
+		if turn.State == domain.TurnStateRunning && turn.StartedAt != nil {
+			silence := now.Sub(*turn.StartedAt)
+			if silence < 0 {
+				silence = 0
+			}
+			if silence >= stallAfter {
+				m.StalledRunning++
+			}
+			if ms := silence.Milliseconds(); ms > m.MaxRunningSilenceMS {
+				m.MaxRunningSilenceMS = ms
+			}
+		}
+	}
+	seen := map[string]bool{}
+	for _, event := range events {
+		if key := event.SourceEventKey; key != "" {
+			if seen[key] {
+				m.UsageDuplicates++
+				continue
+			}
+			seen[key] = true
+		}
+		m.UsageEvents++
+		kind := event.MeasurementKind
+		if kind == "" {
+			kind = domain.UsageMeasurementUnknown
+		}
+		m.UsageByMeasurement[kind]++
+		if event.Tokens.InputTokens != nil {
+			m.InputTokens += *event.Tokens.InputTokens
+		} else {
+			m.EventsMissingInputTokens++
+		}
+		if event.Tokens.CachedInputTokens != nil {
+			m.CachedInputTokens += *event.Tokens.CachedInputTokens
+		} else {
+			m.EventsMissingCachedTokens++
+		}
+		if event.Tokens.OutputTokens != nil {
+			m.OutputTokens += *event.Tokens.OutputTokens
+		} else {
+			m.EventsMissingOutputTokens++
+		}
+	}
+	return m
+}
