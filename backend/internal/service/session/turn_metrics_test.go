@@ -1,6 +1,7 @@
 package session
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -119,5 +120,60 @@ func TestReduceTurnMetricsEmptyInput(t *testing.T) {
 	m := ReduceTurnMetrics(nil, nil, time.Now(), time.Minute)
 	if m.Turns != 0 || m.UsageEvents != 0 || m.TurnsByState == nil || m.FailuresByCode == nil || m.UsageByMeasurement == nil {
 		t.Fatalf("metrics=%+v, want zero counts and non-nil maps", m)
+	}
+}
+
+// A metric absent from every counted event renders unknown, never a zero;
+// a zero one event actually measured prints as the real zero it is.
+func TestRenderTurnMetricsTokenFieldMissingEverywhere(t *testing.T) {
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	measuredZero := int64(0)
+	cached := int64(7)
+	output := int64(9)
+	allMissingInput := []domain.ModelUsageEvent{
+		{MeasurementKind: domain.UsageMeasurementNativeReported, SourceEventKey: "evt-1", CreatedAt: now},
+		{MeasurementKind: domain.UsageMeasurementNativeReported, SourceEventKey: "evt-2", CreatedAt: now},
+		{MeasurementKind: domain.UsageMeasurementNativeReported, SourceEventKey: "evt-3", CreatedAt: now},
+	}
+	report := RenderTurnMetrics(ReduceTurnMetrics(nil, allMissingInput, now, 0))
+	if !strings.Contains(report, "tokens: input unknown (3 missing), cached input unknown (3 missing), output unknown (3 missing)") {
+		t.Fatalf("report=%q, want every never-measured metric rendered unknown", report)
+	}
+
+	oneMeasured := []domain.ModelUsageEvent{
+		{
+			MeasurementKind: domain.UsageMeasurementNativeReported,
+			Tokens:          domain.UsageTokenMetrics{InputTokens: &measuredZero},
+			SourceEventKey:  "evt-1", CreatedAt: now,
+		},
+		{
+			MeasurementKind: domain.UsageMeasurementNativeReported,
+			Tokens:          domain.UsageTokenMetrics{CachedInputTokens: &cached, OutputTokens: &output},
+			SourceEventKey:  "evt-2", CreatedAt: now,
+		},
+	}
+	report = RenderTurnMetrics(ReduceTurnMetrics(nil, oneMeasured, now, 0))
+	if !strings.Contains(report, "tokens: input 0 (1 missing), cached input 7 (1 missing), output 9 (1 missing)") {
+		t.Fatalf("report=%q, want a measured zero as a real zero and partial sums with missing counts", report)
+	}
+	if strings.Contains(report, "input unknown") {
+		t.Fatalf("report=%q, want the measured zero not demoted to unknown", report)
+	}
+}
+
+// A session whose turns carry no timing renders wall as unknown, not 0s.
+func TestRenderTurnMetricsWallUnknownWithoutTimedTurns(t *testing.T) {
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	undated := now.Add(-time.Minute)
+	turns := []domain.ConversationTurn{
+		{ID: "turn-1", State: domain.TurnStateCompleted, CompletedAt: &undated},
+		{ID: "turn-2", State: domain.TurnStateQueued},
+	}
+	report := RenderTurnMetrics(ReduceTurnMetrics(turns, nil, now, 0))
+	if !strings.Contains(report, "wall: unknown across 0 timed turns, 1 terminal turns missing timestamps") {
+		t.Fatalf("report=%q, want wall unknown when no turn is timed", report)
+	}
+	if strings.Contains(report, "wall: 0s") {
+		t.Fatalf("report=%q, want no fabricated 0s wall", report)
 	}
 }

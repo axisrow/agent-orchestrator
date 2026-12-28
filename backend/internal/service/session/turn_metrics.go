@@ -163,11 +163,13 @@ func RenderTurnMetrics(m TurnMetrics) string {
 	if len(states) > 0 {
 		lines = append(lines, "states: "+strings.Join(states, ", "))
 	}
+	wall := fmt.Sprintf("wall: %s across %d timed turns",
+		time.Duration(m.TotalWallMS)*time.Millisecond, m.TimedTurns)
+	if m.TimedTurns == 0 {
+		wall = "wall: unknown across 0 timed turns"
+	}
 	lines = append(lines,
-		fmt.Sprintf(
-			"wall: %s across %d timed turns, %d terminal turns missing timestamps",
-			time.Duration(m.TotalWallMS)*time.Millisecond, m.TimedTurns, m.TurnsMissingTiming,
-		),
+		fmt.Sprintf("%s, %d terminal turns missing timestamps", wall, m.TurnsMissingTiming),
 		fmt.Sprintf(
 			"stalled running: %d, oldest silence %s",
 			m.StalledRunning, time.Duration(m.MaxRunningSilenceMS)*time.Millisecond,
@@ -204,12 +206,11 @@ func RenderTurnMetrics(m TurnMetrics) string {
 	sort.Strings(kinds)
 	lines = append(lines,
 		"measurement kinds: "+strings.Join(kinds, ", "),
-		fmt.Sprintf(
-			"tokens: input %d (%d events missing input), cached input %d (%d missing), output %d (%d missing)",
-			m.InputTokens, m.EventsMissingInputTokens,
-			m.CachedInputTokens, m.EventsMissingCachedTokens,
-			m.OutputTokens, m.EventsMissingOutputTokens,
-		),
+		"tokens: "+strings.Join([]string{
+			tokenSegment("input", m.InputTokens, m.EventsMissingInputTokens, m.UsageEvents),
+			tokenSegment("cached input", m.CachedInputTokens, m.EventsMissingCachedTokens, m.UsageEvents),
+			tokenSegment("output", m.OutputTokens, m.EventsMissingOutputTokens, m.UsageEvents),
+		}, ", "),
 	)
 	if m.UsageSpanStart.IsZero() {
 		lines = append(lines, fmt.Sprintf(
@@ -223,4 +224,14 @@ func RenderTurnMetrics(m TurnMetrics) string {
 		))
 	}
 	return strings.Join(lines, "\n")
+}
+
+// tokenSegment renders one token metric. A metric absent from every counted
+// event is unknown, never a zero; a zero some event actually measured prints
+// as the real zero it is, and a partial sum keeps its missing count beside it.
+func tokenSegment(name string, sum int64, missing, counted int) string {
+	if missing >= counted {
+		return fmt.Sprintf("%s unknown (%d missing)", name, missing)
+	}
+	return fmt.Sprintf("%s %d (%d missing)", name, sum, missing)
 }

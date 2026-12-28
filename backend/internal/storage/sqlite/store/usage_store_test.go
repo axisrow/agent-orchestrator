@@ -2231,7 +2231,7 @@ func TestTurnUsageReportInterfaceReadOnlyAcceptance(t *testing.T) {
 		"failures: none",
 		"usage events: 3 counted, 1 duplicates removed",
 		"measurement kinds: native_reported=2, unknown=1",
-		"tokens: input 100 (2 events missing input), cached input 55 (1 missing), output 30 (1 missing)",
+		"tokens: input 100 (2 missing), cached input 55 (1 missing), output 30 (1 missing)",
 		fmt.Sprintf("usage span: %s..%s (1 events missing timestamp)",
 			t1.UTC().Format(time.RFC3339), t2.UTC().Format(time.RFC3339)),
 	}, "\n")
@@ -2251,7 +2251,7 @@ func TestTurnUsageReportInterfaceReadOnlyAcceptance(t *testing.T) {
 	empty := session.RenderTurnMetrics(session.ReduceTurnMetrics(nil, nil, now, 0))
 	wantEmpty := strings.Join([]string{
 		"turns: 0",
-		"wall: 0s across 0 timed turns, 0 terminal turns missing timestamps",
+		"wall: unknown across 0 timed turns, 0 terminal turns missing timestamps",
 		"stalled running: 0, oldest silence 0s",
 		"failures: none",
 		"usage events: none observed",
