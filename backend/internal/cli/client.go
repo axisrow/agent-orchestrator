@@ -165,7 +165,8 @@ func (c *commandContext) doJSON(ctx context.Context, method, path string, body, 
 }
 
 func (c *commandContext) postLoopbackJSON(ctx context.Context, path string, body any) error {
-	return c.doJSONPath(ctx, http.MethodPost, path, body, nil)
+	// Telemetry stays on this machine even when the command runs with --host.
+	return (&commandContext{deps: c.deps}).doJSONPath(ctx, http.MethodPost, path, body, nil)
 }
 
 func (c *commandContext) doJSONPath(ctx context.Context, method, path string, body, out any) error {
@@ -188,6 +189,9 @@ func (c *commandContext) doJSONPathWithHeadersAndTimeout(
 	headers map[string]string,
 	timeout time.Duration,
 ) error {
+	if c.host != "" {
+		return c.doJSONOnHost(ctx, method, path, body, out, headers, timeout)
+	}
 	cfg, err := config.Load()
 	if err != nil {
 		return err
@@ -234,6 +238,10 @@ func (c *commandContext) doJSONPathWithHeadersAndTimeout(
 	if err != nil {
 		return daemonUnavailableError{message: fmt.Sprintf("call daemon: %v", err), cause: err}
 	}
+	return c.readResponse(resp, method, path, out)
+}
+
+func (c *commandContext) readResponse(resp *http.Response, method, path string, out any) error {
 	resp.Body = daemonResponseBody{ReadCloser: resp.Body}
 	defer func() { _ = resp.Body.Close() }()
 

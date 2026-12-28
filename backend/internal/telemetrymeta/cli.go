@@ -169,6 +169,7 @@ var legacyActorlessUserCLICommands = map[string]struct{}{
 	"ao remote-host status":  {},
 	"ao remote-host enable":  {},
 	"ao remote-host disable": {},
+	"ao hosts":               {},
 	"ao render":              {},
 	"ao review":              {},
 	"ao review cancel":       {},

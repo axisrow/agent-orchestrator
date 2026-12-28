@@ -34,6 +34,7 @@ Every product command resolves to a daemon HTTP route. Run `ao <command>
 | `ao version` / `ao --version` | Print build metadata.                                                                                                             |
 | `ao daemon`                   | Run the daemon in the foreground (normally supervised by the desktop app or an OS service manager).                               |
 | `ao remote-host status/enable/disable` | Inspect or toggle this machine's authenticated remote listener through the local daemon. |
+| `ao hosts`, `--host NAME`     | List the machines a read command can run on. `ao session ls|get`, `ao project ls|get` and `ao orchestrator ls` take `--host NAME` (a machine's name or ID) and read from that machine only; changing commands have no such flag. No directory source is wired yet, so no machine is known. |
 
 For a self-hosted machine, use the [host setup command](../self-hosted-remote.md)
 to install the daemon with its Claude Chat runtime and start the OS user

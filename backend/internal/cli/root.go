@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -114,6 +115,7 @@ type Deps struct {
 	DoctorGitLabHostRESTBase func(host string) string
 	// OpenAIRESTBase lets tests point the Codex API key check at httptest.
 	OpenAIRESTBase string
+	KnownHosts     func(refresh bool) ([]knownHost, error)
 	Now            func() time.Time
 	Sleep          func(time.Duration)
 }
@@ -137,6 +139,7 @@ func DefaultDeps() Deps {
 		DoctorGitLabRESTBase:     defaultDoctorGitLabRESTBase,
 		DoctorGitLabHostRESTBase: defaultDoctorGitLabHostRESTBase,
 		OpenAIRESTBase:           defaultOpenAIRESTBase,
+		KnownHosts:               noKnownHosts,
 		Now:                      time.Now,
 		Sleep:                    time.Sleep,
 	}
@@ -202,6 +205,9 @@ func (d Deps) withDefaults() Deps {
 	if d.OpenAIRESTBase == "" {
 		d.OpenAIRESTBase = def.OpenAIRESTBase
 	}
+	if d.KnownHosts == nil {
+		d.KnownHosts = def.KnownHosts
+	}
 	if d.Now == nil {
 		d.Now = def.Now
 	}
@@ -226,6 +232,9 @@ func NewRootCommand(deps Deps) *cobra.Command {
 		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
 			if shouldEmitCLIInvocation(cmd) {
 				ctx.emitCLIInvoked(cmd.Context(), cmd)
+			}
+			if cmd.Flags().Changed("host") && strings.TrimSpace(ctx.host) == "" {
+				return usageError{errors.New("--host is empty; pass a machine name or ID from `ao hosts`")}
 			}
 			return nil
 		},
@@ -278,12 +287,18 @@ func NewRootCommand(deps Deps) *cobra.Command {
 	root.AddCommand(newUserConfigCommand(ctx))
 	root.AddCommand(newPsCommand(ctx))
 	root.AddCommand(newQACommand(ctx))
+	root.AddCommand(newHostsCommand(ctx))
+	addHostFlag(root, ctx)
 
 	return root
 }
 
 type commandContext struct {
 	deps Deps
+	// host is --host: the machine this command's daemon calls go to.
+	host   string
+	hostMu sync.Mutex
+	hostID string
 }
 
 func shouldEmitCLIInvocation(cmd *cobra.Command) bool {
