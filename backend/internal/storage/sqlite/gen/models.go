@@ -213,6 +213,23 @@ type AwakeState struct {
 	Document string
 }
 
+type BatchIntakeItem struct {
+	ID                   domain.BatchIntakeItemID
+	BatchID              string
+	ProjectID            domain.ProjectID
+	SpawnClientRequestID string
+	Prompt               string
+	SessionID            *domain.SessionID
+	Status               domain.BatchIntakeStatus
+	AttemptCount         int64
+	ClaimedAt            sql.NullTime
+	LeaseExpiresAt       sql.NullTime
+	FinishedAt           sql.NullTime
+	ErrorMessage         sql.NullString
+	CreatedAt            time.Time
+	UpdatedAt            time.Time
+}
+
 type ChangeLog struct {
 	Seq       int64
 	ProjectID *domain.ProjectID
