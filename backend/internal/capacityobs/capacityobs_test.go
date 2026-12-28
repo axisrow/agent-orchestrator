@@ -183,15 +183,10 @@ func TestQuota(t *testing.T) {
 	}{
 		{name: "signed in without a limits reading is unknown", reading: quota(nil), coverage: CoverageMissing, state: StateUnknown, reasons: []string{ReasonNotRead}},
 		{name: "signed out", reading: failed(ports.ErrAgentAccountSignedOut), coverage: CoverageMissing, state: StateUnknown, reasons: []string{ReasonSignedOut}},
-		{name: "rate limited read", reading: problem(domain.AgentAccountProblemRateLimited), coverage: CoverageMissing, state: StateUnknown, reasons: []string{"rate_limited"}},
-		{name: "per-token account has no limits and no capacity claim", reading: failed(ports.ErrAgentAccountNoLimits), coverage: CoverageMissing, state: StateUnknown, reasons: []string{ReasonPerTokenAccount}},
-		{name: "limits of another login", reading: failed(ports.ErrAgentAccountLimitsUnverified), coverage: CoverageMissing, state: StateUnknown, reasons: []string{ReasonLoginMismatch}},
 		{name: "failed read", reading: failed(errors.New("claude could not fetch its usage limits")), coverage: CoverageMissing, state: StateUnknown, reasons: []string{ReasonReadFailed}},
 		{name: "no windows", reading: quota(&domain.AgentAccountLimits{FetchedAt: now}), fresh: FreshnessFresh, coverage: CoverageMissing, state: StateUnknown, reasons: []string{ReasonNoWindows}},
 		{name: "complete and within limits", reading: quota(&domain.AgentAccountLimits{FetchedAt: now, Windows: windows(40, 70)}), fresh: FreshnessFresh, coverage: CoverageComplete, state: StateAvailable, peak: ptr(70)},
 		{name: "quota limited", reading: quota(&domain.AgentAccountLimits{FetchedAt: now, Windows: windows(100, 70)}), fresh: FreshnessFresh, coverage: CoverageComplete, state: StateQuotaLimited, peak: ptr(100), reasons: []string{ReasonMeterExhausted}},
-		{name: "reached scope without a window", reading: quota(&domain.AgentAccountLimits{FetchedAt: now, Windows: windows(40, 70)[:1], ReachedScopes: []string{"opus"}}), fresh: FreshnessFresh, coverage: CoverageComplete, state: StateQuotaLimited, peak: ptr(100), reasons: []string{ReasonMeterExhausted}},
-		{name: "incomplete reading is partial", reading: quota(&domain.AgentAccountLimits{FetchedAt: now, Windows: windows(40, 70), Incomplete: true}), fresh: FreshnessFresh, coverage: CoveragePartial, state: StateUnknown, peak: ptr(70), reasons: []string{ReasonIncomplete}},
 		{name: "invalid window is partial", reading: quota(&domain.AgentAccountLimits{FetchedAt: now, Windows: append(windows(40, 0)[:1], domain.AgentAccountLimitWindow{ID: "seven_day", UsedPercent: 140})}), fresh: FreshnessFresh, coverage: CoveragePartial, state: StateUnknown, peak: ptr(40), reasons: []string{ReasonInvalidWindow, ReasonIncomplete}},
 		{name: "all windows invalid is missing", reading: quota(&domain.AgentAccountLimits{FetchedAt: now, Windows: []domain.AgentAccountLimitWindow{{ID: "a", UsedPercent: math.NaN()}}}), fresh: FreshnessFresh, coverage: CoverageMissing, state: StateUnknown, reasons: []string{ReasonInvalidWindow}},
 		{name: "stale", reading: quota(&domain.AgentAccountLimits{FetchedAt: now.Add(-time.Hour), Windows: windows(100, 70)}), fresh: FreshnessStale, coverage: CoverageComplete, state: StateUnknown, peak: ptr(100), reasons: []string{ReasonStale}},
@@ -235,42 +230,14 @@ func failed(err error) QuotaReading {
 	return r
 }
 
-func problem(kind domain.AgentAccountProblemKind) QuotaReading {
-	r := failed(errors.New("HTTP 429"))
-	r.Problem = kind
-	return r
-}
-
 // windows returns a five-hour and a weekly window; both reset in an hour.
 func windows(fiveHour, weekly float64) []domain.AgentAccountLimitWindow {
 	return []domain.AgentAccountLimitWindow{
-		{ID: "five_hour", Label: "Session (5h)", DurationMinutes: 300, UsedPercent: fiveHour, ResetsAt: ptrTime(now.Add(time.Hour))},
+		{ID: "five_hour", Label: "Session (5h)", UsedPercent: fiveHour, ResetsAt: ptrTime(now.Add(time.Hour))},
 		{ID: "seven_day", UsedPercent: weekly},
 	}
 }
 
 func equalPeak(got, want *float64) bool {
 	return got == nil && want == nil || got != nil && want != nil && *got == *want
-}
-
-func TestQuotaFromReadings(t *testing.T) {
-	readings := []domain.AgentLimitReading{
-		{AccountID: "a1", Provider: domain.AgentAccountProviderClaude, WindowID: "five_hour", Label: "Session (5h)", UsedPercent: 100, ResetsAt: ptrTime(now.Add(time.Hour)), ReadAt: now.Add(-3 * time.Minute)},
-		{AccountID: "a2", Provider: domain.AgentAccountProviderClaude, WindowID: "seven_day", UsedPercent: 100, ReadAt: now},
-		{AccountID: "a1", Provider: domain.AgentAccountProviderClaude, WindowID: "five_hour", Label: "Session (5h)", UsedPercent: 40, ResetsAt: ptrTime(now.Add(time.Hour)), ReadAt: now.Add(-2 * time.Minute)},
-		{AccountID: "a1", Provider: domain.AgentAccountProviderCodex, WindowID: "seven_day", UsedPercent: 100, ReadAt: now},
-		{AccountID: "a1", Provider: domain.AgentAccountProviderClaude, WindowID: "seven_day", UsedPercent: 70, ReadAt: now.Add(-time.Minute)},
-	}
-	older := QuotaFromReadings("a1", domain.AgentAccountProviderClaude, readings[:1], nil, policy, now)
-	if older.State != StateQuotaLimited || !slices.Equal(older.Reasons, []string{ReasonMeterExhausted}) {
-		t.Fatalf("single exhausted reading: %+v", older)
-	}
-	got := QuotaFromReadings("a1", domain.AgentAccountProviderClaude, readings, &older, policy, now)
-	if got.State != StateAvailable || got.Coverage != CoverageComplete || !got.Recovered || !equalPeak(got.PeakUsedPercent, ptr(70)) || got.ObservedAt == nil || !got.ObservedAt.Equal(now.Add(-time.Minute)) {
-		t.Fatalf("got %+v", got)
-	}
-	none := QuotaFromReadings("a9", domain.AgentAccountProviderClaude, readings, nil, policy, now)
-	if none.State != StateUnknown || none.Coverage != CoverageMissing || none.PeakUsedPercent != nil || !slices.Equal(none.Reasons, []string{ReasonNoWindows, ReasonNotTimestamped}) {
-		t.Fatalf("other account's readings leaked: %+v", none)
-	}
 }

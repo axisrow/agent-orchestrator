@@ -59,8 +59,6 @@ const (
 	ReasonNotRead           = "limits_not_read"
 	ReasonReadFailed        = "limits_read_failed"
 	ReasonSignedOut         = "signed_out"
-	ReasonPerTokenAccount   = "per_token_account"
-	ReasonLoginMismatch     = "login_mismatch"
 	ReasonNoWindows         = "no_windows"
 	ReasonInvalidWindow     = "invalid_window"
 	ReasonIncomplete        = "incomplete_reading"
@@ -245,9 +243,6 @@ type QuotaReading struct {
 	Limits *domain.AgentAccountLimits
 	// Err is why Limits is nil.
 	Err error
-	// Problem is how the account service classified a failed read (its
-	// limitsProblem); it names the reason when Err is no known sentinel.
-	Problem domain.AgentAccountProblemKind
 }
 
 // QuotaObservation is normalized read-only evidence about one account's
@@ -269,35 +264,10 @@ type QuotaObservation struct {
 func Quota(reading QuotaReading, prev *QuotaObservation, policy Policy, now time.Time) QuotaObservation {
 	out := QuotaObservation{AccountID: reading.AccountID, Provider: reading.Provider, State: StateUnknown, Coverage: CoverageMissing, Freshness: FreshnessUnknown}
 	if reading.Limits == nil {
-		out.Reasons = []string{quotaReadReason(reading)}
+		out.Reasons = []string{quotaReadReason(reading.Err)}
 		return out
 	}
 	return classifyQuota(out, *reading.Limits, prev, policy, now)
-}
-
-// QuotaFromReadings normalizes AO's own stored limit readings of one account:
-// the latest reading of each window, as of the newest of them.
-// ponytail: stored readings keep only valid windows, so one the provider omitted is invisible here.
-func QuotaFromReadings(accountID string, provider domain.AgentAccountProvider, readings []domain.AgentLimitReading, prev *QuotaObservation, policy Policy, now time.Time) QuotaObservation {
-	latest := map[string]domain.AgentLimitReading{}
-	for _, r := range readings {
-		if r.AccountID != accountID || r.Provider != provider {
-			continue
-		}
-		if old, ok := latest[r.WindowID]; !ok || r.ReadAt.After(old.ReadAt) {
-			latest[r.WindowID] = r
-		}
-	}
-	windows := make([]domain.AgentAccountLimitWindow, 0, len(latest))
-	var at time.Time
-	for _, r := range latest {
-		windows = append(windows, domain.AgentAccountLimitWindow{ID: r.WindowID, Label: r.Label, DurationMinutes: r.DurationMinutes, UsedPercent: r.UsedPercent, ResetsAt: r.ResetsAt})
-		if r.ReadAt.After(at) {
-			at = r.ReadAt
-		}
-	}
-	return classifyQuota(QuotaObservation{AccountID: accountID, Provider: provider, State: StateUnknown, Coverage: CoverageMissing, Freshness: FreshnessUnknown},
-		domain.AgentAccountLimits{Windows: windows, FetchedAt: at}, prev, policy, now)
 }
 
 func classifyQuota(out QuotaObservation, limits domain.AgentAccountLimits, prev *QuotaObservation, policy Policy, now time.Time) QuotaObservation {
@@ -318,13 +288,11 @@ func classifyQuota(out QuotaObservation, limits domain.AgentAccountLimits, prev 
 		valid++
 		peak = max(peak, w.UsedPercent)
 	}
-	for range limits.ReachedScopes {
-		valid, limited, peak = valid+1, true, 100
-	}
 	if valid == 0 && len(reasons) == 0 {
 		reasons = append(reasons, ReasonNoWindows)
 	}
-	complete := valid > 0 && !limits.Incomplete && len(reasons) == 0
+	// ponytail: limits that dropped a window look complete here; this AgentAccountLimits cannot say so.
+	complete := valid > 0 && len(reasons) == 0
 	switch {
 	case valid == 0:
 		out.Coverage = CoverageMissing
@@ -352,19 +320,12 @@ func classifyQuota(out QuotaObservation, limits domain.AgentAccountLimits, prev 
 	return out
 }
 
-func quotaReadReason(reading QuotaReading) string {
-	err := reading.Err
+func quotaReadReason(err error) string {
 	switch {
-	case reading.Problem != "":
-		return string(reading.Problem)
 	case err == nil:
 		return ReasonNotRead
 	case errors.Is(err, ports.ErrAgentAccountSignedOut):
 		return ReasonSignedOut
-	case errors.Is(err, ports.ErrAgentAccountNoLimits):
-		return ReasonPerTokenAccount
-	case errors.Is(err, ports.ErrAgentAccountChanged):
-		return ReasonLoginMismatch
 	}
 	return ReasonReadFailed
 }
