@@ -505,6 +505,9 @@ func (s *Service) spawn(ctx context.Context, cfg ports.SpawnConfig) (domain.Sess
 			return domain.Session{}, 0, 0, apierr.Invalid("HARNESS_REQUIRED", "harness is required for a standalone session", nil)
 		}
 	}
+	if err := s.admitSpawnIssue(ctx, cfg, project); err != nil {
+		return domain.Session{}, 0, 0, err
+	}
 	if cfg.Claim != nil {
 		admit, err := s.admitSpawnClaim(ctx, cfg, project)
 		if err != nil {

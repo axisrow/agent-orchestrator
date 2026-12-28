@@ -385,3 +385,116 @@ func TestTwoProfilesRouteByRoleAndIdentity(t *testing.T) {
 		t.Fatalf("launches: working=%d qa=%d, want 2 and 1", workingCmd.spawnCalls, qaCmd.spawnCalls)
 	}
 }
+
+// newIssueAdmissionService wires the admission service against a store whose
+// project "mer" tracks github.com/acme/repo and whose only non-admission
+// session is the given issue holder.
+func newIssueAdmissionService(t *testing.T, holder *domain.SessionRecord, scratch bool) (*Service, *fakeCommander) {
+	t.Helper()
+	st := newFakeStore()
+	project := domain.ProjectRecord{ID: "mer", RepoOriginURL: "https://github.com/acme/repo"}
+	if scratch {
+		project.Kind = domain.ProjectKindScratch
+	}
+	st.projects["mer"] = project
+	if holder != nil {
+		st.sessions[holder.ID] = *holder
+	}
+	cmd := &fakeCommander{}
+	return NewWithDeps(Deps{Manager: cmd, Store: st}), cmd
+}
+
+// An issue-only spawn is refused before anything is created while a live
+// session of the project holds the same canonical repo+issue, however either
+// side spells it. The refusal names the holder; nothing is spawned.
+func TestSpawnIssueOnlyRefusesDuplicateHolder(t *testing.T) {
+	holder := func(issueID string) *domain.SessionRecord {
+		return &domain.SessionRecord{ID: "mer-2", ProjectID: "mer", Kind: domain.KindWorker, IssueID: domain.IssueID(issueID), Activity: domain.Activity{State: domain.ActivityIdle}}
+	}
+	for _, tc := range []struct {
+		name       string
+		holderID   string
+		spawnIssue string
+	}{
+		{"bare number for a canonical holder", "github:acme/repo#12", "12"},
+		{"issue URL for a canonical holder", "github:acme/repo#12", "https://github.com/acme/repo/issues/12"},
+		{"owner/repo ref for a canonical holder", "github:acme/repo#12", "acme/repo#12"},
+		{"canonical ref for a legacy bare-number holder", "12", "https://github.com/acme/repo/issues/12"},
+		{"identical unparseable refs", "ISS-1", "ISS-1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, cmd := newIssueAdmissionService(t, holder(tc.holderID), false)
+			_, _, _, err := svc.Spawn(context.Background(), ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IssueID: domain.IssueID(tc.spawnIssue)})
+			got := refusal(err)
+			if got == nil || got.Code != "SPAWN_ISSUE_ALREADY_OWNED" || got.Details["ownerSessionId"] != "mer-2" || got.Details["issue"] == nil {
+				t.Fatalf("refusal = %+v, err = %v", got, err)
+			}
+			if cmd.spawnCalls != 0 {
+				t.Fatalf("spawned %d session(s) for an issue another session holds", cmd.spawnCalls)
+			}
+		})
+	}
+}
+
+// A holder that is not a live duplicate does not block: a terminated session,
+// another issue, the same number in another repository, a different
+// unparseable ref, orchestrator spawns and scratch projects all spawn.
+func TestSpawnIssueOnlyAdmitsWhenTheIssueIsFree(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		holder     *domain.SessionRecord
+		scratch    bool
+		kind       domain.SessionKind
+		spawnIssue string
+	}{
+		{"terminated holder", &domain.SessionRecord{ID: "mer-2", ProjectID: "mer", Kind: domain.KindWorker, IssueID: "github:acme/repo#12", IsTerminated: true}, false, domain.KindWorker, "12"},
+		{"another issue", &domain.SessionRecord{ID: "mer-2", ProjectID: "mer", Kind: domain.KindWorker, IssueID: "github:acme/repo#12"}, false, domain.KindWorker, "13"},
+		{"same number in another repository", &domain.SessionRecord{ID: "mer-2", ProjectID: "mer", Kind: domain.KindWorker, IssueID: "github:acme/repo#12"}, false, domain.KindWorker, "https://github.com/other/repo/issues/12"},
+		{"different unparseable ref", &domain.SessionRecord{ID: "mer-2", ProjectID: "mer", Kind: domain.KindWorker, IssueID: "ISS-1"}, false, domain.KindWorker, "ISS-2"},
+		{"orchestrator spawn", &domain.SessionRecord{ID: "mer-2", ProjectID: "mer", Kind: domain.KindWorker, IssueID: "github:acme/repo#12"}, false, domain.KindOrchestrator, "12"},
+		{"scratch project", &domain.SessionRecord{ID: "mer-2", ProjectID: "mer", Kind: domain.KindWorker, IssueID: "ISS-1"}, true, domain.KindWorker, "ISS-1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, cmd := newIssueAdmissionService(t, tc.holder, tc.scratch)
+			if _, _, _, err := svc.Spawn(context.Background(), ports.SpawnConfig{ProjectID: "mer", Kind: tc.kind, Harness: domain.HarnessCodex, IssueID: domain.IssueID(tc.spawnIssue)}); err != nil {
+				t.Fatalf("spawn: %v", err)
+			}
+			if cmd.spawnCalls != 1 {
+				t.Fatalf("spawns = %d, want the spawn admitted", cmd.spawnCalls)
+			}
+		})
+	}
+}
+
+// A review-only holder of an issue is a role conflict, never an implementation
+// owner: the spawn is refused without messaging or changing the holder.
+func TestSpawnIssueOnlyRefusesReviewOnlyHolder(t *testing.T) {
+	reviewer := &domain.SessionRecord{ID: "rev-1", ProjectID: "mer", Kind: domain.KindWorker, ReviewOnly: true, IssueID: "github:acme/repo#12", Activity: domain.Activity{State: domain.ActivityIdle}}
+	svc, cmd := newIssueAdmissionService(t, reviewer, false)
+	_, _, _, err := svc.Spawn(context.Background(), ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IssueID: domain.IssueID("12")})
+	got := refusal(err)
+	if got == nil || got.Code != "SPAWN_ISSUE_ROLE_CONFLICT" || got.Details["route"] != "role-conflict" || got.Details["ownerSessionId"] != "rev-1" {
+		t.Fatalf("refusal = %+v, err = %v", got, err)
+	}
+	if cmd.spawnCalls != 0 || len(cmd.sent) != 0 {
+		t.Fatalf("spawns=%d sent=%v, want a silent refusal", cmd.spawnCalls, cmd.sent)
+	}
+}
+
+// A spawn that also claims a PR is the PR admission's business: it may hold an
+// issue another session holds, because the PR claim is the reservation.
+func TestSpawnIssueAndClaimGoesThroughPRAdmission(t *testing.T) {
+	holder := &domain.SessionRecord{ID: "mer-2", ProjectID: "mer", Kind: domain.KindWorker, IssueID: "github:acme/repo#12", Activity: domain.Activity{State: domain.ActivityIdle}}
+	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", RepoOriginURL: "https://github.com/acme/repo"}
+	st.sessions["mer-2"] = *holder
+	cmd := &fakeCommander{}
+	svc := NewWithDeps(Deps{Manager: cmd, Store: st, SCM: openAdmissionPR(), PRClaimer: &fakePRClaimer{}})
+	claim := &ports.SpawnClaim{PR: "7", NoTakeover: true}
+	if _, _, _, err := svc.Spawn(context.Background(), ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IssueID: domain.IssueID("12"), Claim: claim}); err != nil {
+		t.Fatalf("spawn: %v", err)
+	}
+	if cmd.spawnCalls != 1 || claim.URL != admissionPR {
+		t.Fatalf("spawns=%d claim=%+v, want the spawn admitted with the PR claimed", cmd.spawnCalls, claim)
+	}
+}

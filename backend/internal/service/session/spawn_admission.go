@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
+	"github.com/aoagents/agent-orchestrator/backend/internal/observe/trackerintake"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
@@ -79,30 +81,102 @@ func (s *Service) refuseLiveOwner(ctx context.Context, prURL string, ownerID dom
 	if owner.IsTerminated {
 		return nil
 	}
-	return spawnClaimRefusal(prURL, owner, noTakeover)
+	return spawnClaimRefusal("SPAWN_PR_ALREADY_OWNED", "SPAWN_PR_ROLE_CONFLICT", "pr", prURL, owner, noTakeover)
 }
 
-// spawnClaimRefusal is the visible blocker for a PR a live session owns. An
-// implementation owner yields to an allowed takeover; a review-only holder
-// never does. The owner is neither messaged nor changed here: its PR review
-// feedback keeps arriving through the ordinary review delivery, and routing
-// more work to it stays the caller's decision.
-func spawnClaimRefusal(prURL string, owner domain.SessionRecord, noTakeover bool) error {
+// admitSpawnIssue refuses an issue-only spawn whose issue a live session of
+// the project already holds, before anything is created. It is a read, not a
+// reservation: the stored issue id is the ownership fact, so two racing
+// spawns can still both pass, and durable per-issue reservations stay with
+// the PR claim path.
+func (s *Service) admitSpawnIssue(ctx context.Context, cfg ports.SpawnConfig, project domain.ProjectRecord) error {
+	if cfg.IssueID == "" || cfg.Claim != nil || project.ID == "" || s.store == nil ||
+		cfg.Kind == domain.KindOrchestrator || project.Kind.WithDefault() == domain.ProjectKindScratch {
+		return nil
+	}
+	raw := string(cfg.IssueID)
+	key := s.issueKey(raw, project, cfg.TrackerProvider)
+	sessions, err := s.store.ListSessions(ctx, domain.ProjectID(project.ID))
+	if err != nil {
+		return fmt.Errorf("list sessions: %w", err)
+	}
+	for _, sess := range sessions {
+		if sess.IsTerminated || sess.IssueID == "" || !s.sameIssue(string(sess.IssueID), raw, key, project, cfg.TrackerProvider) {
+			continue
+		}
+		display := key
+		if display == "" {
+			display = raw
+		}
+		return spawnClaimRefusal("SPAWN_ISSUE_ALREADY_OWNED", "SPAWN_ISSUE_ROLE_CONFLICT", "issue", display, sess, true)
+	}
+	return nil
+}
+
+// sameIssue matches a stored issue id against a spawn's issue. Each side is
+// canonicalized through the tracker pipeline as the durable issue id, so a
+// bare number, an owner/repo#N ref, a URL and the canonical form of one issue
+// all match; an unparseable ref matches only itself.
+func (s *Service) sameIssue(stored, raw, key string, project domain.ProjectRecord, provider domain.TrackerProvider) bool {
+	if stored == raw {
+		return true
+	}
+	return key != "" && s.issueKey(stored, project, provider) == key
+}
+
+func (s *Service) issueKey(ref string, project domain.ProjectRecord, provider domain.TrackerProvider) string {
+	if id, ok := storedTrackerID(ref); ok {
+		return string(trackerintake.CanonicalIssueID(id))
+	}
+	id, ok := s.trackerIDForIssue(ports.SpawnConfig{IssueID: domain.IssueID(ref), TrackerProvider: provider}, project)
+	if !ok {
+		return ""
+	}
+	return string(trackerintake.CanonicalIssueID(id))
+}
+
+// storedTrackerID reads back the canonical form CanonicalIssueID persists in
+// sessions.issue_id ("provider:native" or "provider:native@host"). It runs
+// before the ref parser, which would otherwise read the provider prefix as an
+// owner in an owner/repo ref.
+func storedTrackerID(ref string) (domain.TrackerID, bool) {
+	provider, rest, ok := strings.Cut(ref, ":")
+	if !ok {
+		return domain.TrackerID{}, false
+	}
+	switch domain.TrackerProvider(provider) {
+	case domain.TrackerProviderGitHub, domain.TrackerProviderGitLab:
+	default:
+		return domain.TrackerID{}, false
+	}
+	native, host, _ := strings.Cut(rest, "@")
+	if native == "" {
+		return domain.TrackerID{}, false
+	}
+	return domain.TrackerID{Provider: domain.TrackerProvider(provider), Native: native, Host: host}, true
+}
+
+// spawnClaimRefusal is the visible blocker for work a live session owns (a PR
+// or, from admitSpawnIssue, an issue). An implementation owner yields to an
+// allowed takeover; a review-only holder never does. The owner is neither
+// messaged nor changed here: its review feedback keeps arriving through the
+// ordinary delivery, and routing more work to it stays the caller's decision.
+func spawnClaimRefusal(alreadyOwned, roleConflict, detailKey, resource string, owner domain.SessionRecord, noTakeover bool) error {
 	if !owner.ReviewOnly && !noTakeover {
 		return nil
 	}
 	details := map[string]any{
-		"pr":              prURL,
+		detailKey:         resource,
 		"ownerSessionId":  string(owner.ID),
 		"ownerReviewOnly": owner.ReviewOnly,
 		"ownerActivity":   string(owner.Activity.State),
 	}
-	held := fmt.Sprintf("PR %s is held by active session %s (%s); nothing was spawned. ", prURL, owner.ID, owner.Activity.State)
+	held := fmt.Sprintf("%s is held by active session %s (%s); nothing was spawned. ", resource, owner.ID, owner.Activity.State)
 	if owner.ReviewOnly {
 		details["route"] = "role-conflict"
-		return apierr.Conflict("SPAWN_PR_ROLE_CONFLICT", held+"That session is review-only and cannot implement changes. This spawn did not raise its permissions, start another worker or take the PR over; assign an implementation owner explicitly.", details)
+		return apierr.Conflict(roleConflict, held+"That session is review-only and cannot implement changes. This spawn did not raise its permissions, start another worker or take the work over; assign an implementation owner explicitly.", details)
 	}
-	route, next := "deliver", fmt.Sprintf("Send the work there with `ao send --session %s`; AO already delivers its PR review feedback to it.", owner.ID)
+	route, next := "deliver", fmt.Sprintf("Send the work there with `ao send --session %s`; AO already delivers its review feedback to it.", owner.ID)
 	switch {
 	case owner.Activity.State == domain.ActivityActive:
 		route, next = "queue", "It is busy: queue the work instead of starting a second worker."
@@ -112,5 +186,5 @@ func spawnClaimRefusal(prURL string, owner domain.SessionRecord, noTakeover bool
 		route, next = "resume", fmt.Sprintf("Resume it with `ao session respawn %s` instead of starting a second executor.", owner.ID)
 	}
 	details["route"] = route
-	return apierr.Conflict("SPAWN_PR_ALREADY_OWNED", held+next, details)
+	return apierr.Conflict(alreadyOwned, held+next, details)
 }
