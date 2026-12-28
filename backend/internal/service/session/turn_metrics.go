@@ -38,7 +38,10 @@ type TurnMetrics struct {
 	// Usage accounting over ModelUsageEvents, deduplicated by SourceEventKey
 	// so transcript replay, daemon restart and resume do not double-count.
 	// Token sums include only metered metrics; a nil counter is a missing
-	// measurement and lands in the matching EventsMissing* count.
+	// measurement and lands in the matching EventsMissing* count. An event
+	// with no stored timestamp lands in EventsMissingTimestamp and stays out
+	// of the span, because placing it would fabricate a time; both span
+	// bounds stay zero while no timed event exists.
 	UsageEvents               int
 	UsageDuplicates           int
 	UsageByMeasurement        map[domain.UsageMeasurementKind]int
@@ -48,6 +51,9 @@ type TurnMetrics struct {
 	EventsMissingInputTokens  int
 	EventsMissingCachedTokens int
 	EventsMissingOutputTokens int
+	EventsMissingTimestamp    int
+	UsageSpanStart            time.Time
+	UsageSpanEnd              time.Time
 }
 
 // ReduceTurnMetrics turns the durable turn rows and usage events of one
@@ -121,6 +127,16 @@ func ReduceTurnMetrics(turns []domain.ConversationTurn, events []domain.ModelUsa
 			m.OutputTokens += *event.Tokens.OutputTokens
 		} else {
 			m.EventsMissingOutputTokens++
+		}
+		if event.CreatedAt.IsZero() {
+			m.EventsMissingTimestamp++
+			continue
+		}
+		if m.UsageSpanStart.IsZero() || event.CreatedAt.Before(m.UsageSpanStart) {
+			m.UsageSpanStart = event.CreatedAt
+		}
+		if event.CreatedAt.After(m.UsageSpanEnd) {
+			m.UsageSpanEnd = event.CreatedAt
 		}
 	}
 	return m

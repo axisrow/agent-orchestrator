@@ -364,6 +364,29 @@ SELECT
 FROM model_usage_events event
 WHERE event.binding_id = ? AND event.source_event_key = ?;
 
+-- name: ListUsageEventsForSession :many
+-- Read-only session-level usage report input. A resume or restart binds a new
+-- binding to the same session and can repeat a source event key across
+-- bindings, so callers deduplicate by source_event_key above this read;
+-- nothing here aggregates or writes.
+SELECT
+    event.id,
+    event.binding_id,
+    event.provider_id,
+    event.billing_provider_id,
+    event.model_id,
+    event.usage_measurement_kind,
+    event.input_tokens,
+    event.cached_input_tokens,
+    event.uncached_input_tokens,
+    event.output_tokens,
+    event.source_event_key,
+    event.created_at
+FROM model_usage_events event
+JOIN usage_bindings binding ON binding.id = event.binding_id
+WHERE binding.session_id = sqlc.arg(session_id)
+ORDER BY event.id;
+
 -- name: InsertModelUsageEvent :one
 INSERT INTO model_usage_events (
     binding_id, usage_source_id, provider_id, billing_provider_id,

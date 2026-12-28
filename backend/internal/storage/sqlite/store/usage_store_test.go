@@ -2,10 +2,12 @@ package store_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/cdc"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	session "github.com/aoagents/agent-orchestrator/backend/internal/service/session"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
 )
@@ -2004,5 +2007,152 @@ WHERE source_event_key = 'provider-promotion'`).Scan(
 	mustNoError(t, err, "check promoted attribution")
 	if open {
 		t.Fatal("observed replacement remains open for attribution repair")
+	}
+}
+
+func usageTestInt64(v int64) *int64 { return &v }
+
+// usageTestDBFingerprint hashes the main database file and reads the raw
+// connection's data_version, which only changes when some connection commits
+// a write. Together they prove the report read leaves no trace.
+func usageTestDBFingerprint(t *testing.T, dataDir string, raw *sql.DB) (string, int64) {
+	t.Helper()
+	blob, err := os.ReadFile(filepath.Join(dataDir, "ao.db"))
+	mustNoError(t, err, "read database file")
+	var version int64
+	if err := raw.QueryRow(`PRAGMA data_version`).Scan(&version); err != nil {
+		t.Fatalf("read data_version: %v", err)
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(blob)), version
+}
+
+// The session usage report: two bindings from a resume, one replayed source
+// event key across them, nil counters and an undated event kept unknown. The
+// store read returns the durable rows in insertion order and provably writes
+// nothing; the reducer deduplicates and reports the missing measurements.
+func TestListUsageEventsForSessionFeedsTurnMetricsReadOnly(t *testing.T) {
+	s, dataDir := newUsageTestStore(t)
+	ctx := context.Background()
+	now := time.Unix(1700000000, 0).UTC()
+	sess := seedUsageSession(t, s, domain.HarnessCodex)
+	t1 := now.Add(-2 * time.Minute)
+	t2 := now.Add(-time.Minute)
+
+	bindingA := mustUpsertUsageBinding(t, s, sess, now, domain.UsageBindingRecord{
+		NativeRootID: "root-a", InitialModelID: "gpt-5", State: domain.UsageBindingActive,
+	})
+	sourceA := mustInsertUsageSource(t, s, now, domain.UsageSourceRecord{
+		BindingID: bindingA.ID, Kind: domain.UsageSourceCodexRollout,
+		NativeSessionID: "child-a", ArtifactPath: "/tmp/codex/a.jsonl",
+		FileIdentity: "dev:ino", State: domain.UsageSourcePending,
+	})
+	bindingB := mustUpsertUsageBinding(t, s, sess, now, domain.UsageBindingRecord{
+		NativeRootID: "root-b", InitialModelID: "gpt-5", State: domain.UsageBindingActive,
+	})
+	sourceB := mustInsertUsageSource(t, s, now, domain.UsageSourceRecord{
+		BindingID: bindingB.ID, Kind: domain.UsageSourceCodexRollout,
+		NativeSessionID: "child-b", ArtifactPath: "/tmp/codex/b.jsonl",
+		FileIdentity: "dev:ino2", State: domain.UsageSourcePending,
+	})
+
+	first := usageEvent("evt-1", canonicalUsageTokens(100, 50, 50, 20))
+	first.CreatedAt = t1
+	partial := usageEvent("evt-2", domain.UsageTokenMetrics{
+		CachedInputTokens: usageTestInt64(5), OutputTokens: usageTestInt64(10),
+	})
+	partial.CreatedAt = t2
+	replayed := usageEvent("evt-1", canonicalUsageTokens(100, 50, 50, 20))
+	replayed.CreatedAt = t1
+	undated := usageEvent("evt-3", domain.UsageTokenMetrics{})
+	undated.MeasurementKind = domain.UsageMeasurementUnknown
+	mustNoError(t, s.ApplyUsageChunk(ctx, sourceA.ID, 0, sourceA.UpdatedAt, domain.SourceCursorState{
+		ByteOffset: 10, State: domain.UsageSourceActive, UpdatedAt: now,
+	}, []domain.ModelUsageEvent{first, partial}))
+	mustNoError(t, s.ApplyUsageChunk(ctx, sourceB.ID, 0, sourceB.UpdatedAt, domain.SourceCursorState{
+		ByteOffset: 10, State: domain.UsageSourceActive, UpdatedAt: now,
+	}, []domain.ModelUsageEvent{replayed, undated}))
+
+	raw, err := sql.Open("sqlite", "file:"+filepath.Join(dataDir, "ao.db"))
+	mustNoError(t, err, "open raw sqlite")
+	t.Cleanup(func() { _ = raw.Close() })
+
+	events, err := s.ListUsageEventsForSession(ctx, sess.ID)
+	mustNoError(t, err, "list usage events for session")
+	if len(events) != 4 {
+		t.Fatalf("events=%d, want the four durable rows including the cross-binding replay", len(events))
+	}
+	keys := make([]string, 0, len(events))
+	for _, event := range events {
+		keys = append(keys, event.SourceEventKey)
+	}
+	if !reflect.DeepEqual(keys, []string{"evt-1", "evt-2", "evt-1", "evt-3"}) {
+		t.Fatalf("rows=%v, want insertion order across both bindings", keys)
+	}
+	replayRows, err := raw.QueryContext(ctx, `
+SELECT binding_id FROM model_usage_events WHERE source_event_key = 'evt-1' ORDER BY id`)
+	if err != nil {
+		t.Fatalf("read replay bindings: %v", err)
+	}
+	defer func() { _ = replayRows.Close() }()
+	var replayBindings []int64
+	for replayRows.Next() {
+		var id int64
+		if err := replayRows.Scan(&id); err != nil {
+			t.Fatalf("scan replay binding: %v", err)
+		}
+		replayBindings = append(replayBindings, id)
+	}
+	mustNoError(t, replayRows.Err(), "iterate replay bindings")
+	if !reflect.DeepEqual(replayBindings, []int64{bindingA.ID, bindingB.ID}) {
+		t.Fatalf("replay bindings=%v, want the same key once per binding", replayBindings)
+	}
+	if !events[0].CreatedAt.Equal(t1) || !events[1].CreatedAt.Equal(t2) {
+		t.Fatalf("createdAt=(%v,%v), want the stored timestamps round-tripped", events[0].CreatedAt, events[1].CreatedAt)
+	}
+	if !events[2].CreatedAt.Equal(t1) || events[2].Tokens.InputTokens == nil {
+		t.Fatalf("replayed row ts=%v input=%v, want the replayed row's own facts round-tripped", events[2].CreatedAt, events[2].Tokens.InputTokens)
+	}
+	if !events[3].CreatedAt.IsZero() {
+		t.Fatalf("undated row ts=%v, want a NULL created_at back as the zero time", events[3].CreatedAt)
+	}
+
+	before, versionBefore := usageTestDBFingerprint(t, dataDir, raw)
+	repeat, err := s.ListUsageEventsForSession(ctx, sess.ID)
+	mustNoError(t, err, "repeat list usage events for session")
+	after, versionAfter := usageTestDBFingerprint(t, dataDir, raw)
+	if !reflect.DeepEqual(events, repeat) || before != after || versionBefore != versionAfter {
+		t.Fatalf("read not stable or not read-only: equal=%v db=%s->%s dataVersion=%d->%d",
+			reflect.DeepEqual(events, repeat), before[:12], after[:12], versionBefore, versionAfter)
+	}
+
+	turnStart := now.Add(-30 * time.Minute)
+	completedAt := turnStart.Add(2 * time.Minute)
+	runningStart := now.Add(-20 * time.Minute)
+	turns := []domain.ConversationTurn{
+		{ID: "turn-1", State: domain.TurnStateCompleted, StartedAt: &turnStart, CompletedAt: &completedAt},
+		{ID: "turn-2", State: domain.TurnStateRunning, StartedAt: &runningStart},
+	}
+	metrics := session.ReduceTurnMetrics(turns, events, now, 0)
+	if metrics.Turns != 2 || metrics.TimedTurns != 1 || metrics.TotalWallMS != 120000 ||
+		metrics.StalledRunning != 1 || metrics.MaxRunningSilenceMS != 1200000 {
+		t.Fatalf("turn metrics=%+v, want one timed turn and one stalled run", metrics)
+	}
+	if metrics.UsageEvents != 3 || metrics.UsageDuplicates != 1 {
+		t.Fatalf("usage=%d duplicates=%d, want the cross-binding replay deduplicated once", metrics.UsageEvents, metrics.UsageDuplicates)
+	}
+	if metrics.InputTokens != 100 || metrics.CachedInputTokens != 55 || metrics.OutputTokens != 30 {
+		t.Fatalf("tokens=(%d,%d,%d), want only metered counters summed", metrics.InputTokens, metrics.CachedInputTokens, metrics.OutputTokens)
+	}
+	if metrics.EventsMissingInputTokens != 2 || metrics.EventsMissingCachedTokens != 1 ||
+		metrics.EventsMissingOutputTokens != 1 || metrics.EventsMissingTimestamp != 1 {
+		t.Fatalf("missing=(input %d, cached %d, output %d, ts %d), want nil counters and the undated event explicit",
+			metrics.EventsMissingInputTokens, metrics.EventsMissingCachedTokens, metrics.EventsMissingOutputTokens, metrics.EventsMissingTimestamp)
+	}
+	if !metrics.UsageSpanStart.Equal(t1) || !metrics.UsageSpanEnd.Equal(t2) {
+		t.Fatalf("span=(%v,%v), want the timed events only", metrics.UsageSpanStart, metrics.UsageSpanEnd)
+	}
+	if metrics.UsageByMeasurement[domain.UsageMeasurementNativeReported] != 2 ||
+		metrics.UsageByMeasurement[domain.UsageMeasurementUnknown] != 1 {
+		t.Fatalf("byMeasurement=%v, want two native and one unknown", metrics.UsageByMeasurement)
 	}
 }

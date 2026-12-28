@@ -62,6 +62,7 @@ func TestReduceTurnMetricsCountsFixtureGroundTruth(t *testing.T) {
 // measurement instead of collapsing into a zero.
 func TestReduceTurnMetricsDedupsUsageAndKeepsUnknownExplicit(t *testing.T) {
 	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	at := now.Add(-5 * time.Minute)
 	input := int64(100)
 	cached := int64(20)
 	output := int64(30)
@@ -70,11 +71,13 @@ func TestReduceTurnMetricsDedupsUsageAndKeepsUnknownExplicit(t *testing.T) {
 			MeasurementKind: domain.UsageMeasurementNativeReported,
 			Tokens:          domain.UsageTokenMetrics{InputTokens: &input, CachedInputTokens: &cached, OutputTokens: &output},
 			SourceEventKey:  "evt-1",
+			CreatedAt:       at,
 		},
 		{
 			MeasurementKind: domain.UsageMeasurementNativeReported,
 			Tokens:          domain.UsageTokenMetrics{InputTokens: &input, CachedInputTokens: &cached, OutputTokens: &output},
 			SourceEventKey:  "evt-1",
+			CreatedAt:       at,
 		},
 		{MeasurementKind: domain.UsageMeasurementUnknown},
 	}
@@ -90,6 +93,9 @@ func TestReduceTurnMetricsDedupsUsageAndKeepsUnknownExplicit(t *testing.T) {
 	}
 	if m.EventsMissingInputTokens != 1 || m.EventsMissingCachedTokens != 1 || m.EventsMissingOutputTokens != 1 {
 		t.Fatalf("missing=(%d,%d,%d), want the unknown event's nil counters reported per metric", m.EventsMissingInputTokens, m.EventsMissingCachedTokens, m.EventsMissingOutputTokens)
+	}
+	if m.EventsMissingTimestamp != 1 || !m.UsageSpanStart.Equal(at) || !m.UsageSpanEnd.Equal(at) {
+		t.Fatalf("missingTs=%d span=(%v,%v), want the undated event excluded and the timed one as the span", m.EventsMissingTimestamp, m.UsageSpanStart, m.UsageSpanEnd)
 	}
 }
 

@@ -990,6 +990,81 @@ func (q *Queries) ListUsageDiscoveryBindings(ctx context.Context, arg ListUsageD
 	return items, nil
 }
 
+const listUsageEventsForSession = `-- name: ListUsageEventsForSession :many
+SELECT
+    event.id,
+    event.binding_id,
+    event.provider_id,
+    event.billing_provider_id,
+    event.model_id,
+    event.usage_measurement_kind,
+    event.input_tokens,
+    event.cached_input_tokens,
+    event.uncached_input_tokens,
+    event.output_tokens,
+    event.source_event_key,
+    event.created_at
+FROM model_usage_events event
+JOIN usage_bindings binding ON binding.id = event.binding_id
+WHERE binding.session_id = ?1
+ORDER BY event.id
+`
+
+type ListUsageEventsForSessionRow struct {
+	ID                   int64
+	BindingID            int64
+	ProviderID           string
+	BillingProviderID    sql.NullString
+	ModelID              string
+	UsageMeasurementKind string
+	InputTokens          sql.NullInt64
+	CachedInputTokens    sql.NullInt64
+	UncachedInputTokens  sql.NullInt64
+	OutputTokens         sql.NullInt64
+	SourceEventKey       string
+	CreatedAt            sql.NullTime
+}
+
+// Read-only session-level usage report input. A resume or restart binds a new
+// binding to the same session and can repeat a source event key across
+// bindings, so callers deduplicate by source_event_key above this read;
+// nothing here aggregates or writes.
+func (q *Queries) ListUsageEventsForSession(ctx context.Context, sessionID domain.SessionID) ([]ListUsageEventsForSessionRow, error) {
+	rows, err := q.db.QueryContext(ctx, listUsageEventsForSession, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListUsageEventsForSessionRow{}
+	for rows.Next() {
+		var i ListUsageEventsForSessionRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.BindingID,
+			&i.ProviderID,
+			&i.BillingProviderID,
+			&i.ModelID,
+			&i.UsageMeasurementKind,
+			&i.InputTokens,
+			&i.CachedInputTokens,
+			&i.UncachedInputTokens,
+			&i.OutputTokens,
+			&i.SourceEventKey,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listUsageSourcesForBinding = `-- name: ListUsageSourcesForBinding :many
 SELECT id, binding_id, kind, native_session_id, subagent_id, artifact_path, file_identity, generation, byte_offset, parser_state_json, state, failure_count, anomaly_count, next_retry_at, last_error_code, updated_at
 FROM usage_sources
