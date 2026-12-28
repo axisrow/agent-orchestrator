@@ -57,19 +57,20 @@ type ReportOutputResponse struct {
 // ReportResponse is one persisted worker claim. Delivery fields surface the
 // outbox state for the fork's developer-mode board indicator.
 type ReportResponse struct {
-	ID               string                 `json:"id"`
-	SessionID        string                 `json:"sessionId"`
-	ProjectID        string                 `json:"projectId"`
-	State            string                 `json:"state,omitempty"`
-	Note             string                 `json:"note,omitempty"`
-	Message          string                 `json:"message,omitempty"`
-	Outputs          []ReportOutputResponse `json:"outputs,omitempty"`
-	CreatedAt        time.Time              `json:"createdAt"`
-	RepeatCount      int64                  `json:"repeatCount"`
-	DeliveryState    string                 `json:"deliveryState,omitempty"`
-	DeliveryAttempts int64                  `json:"deliveryAttempts,omitempty"`
-	AvailableAt      *time.Time             `json:"availableAt,omitempty"`
-	LastError        string                 `json:"lastError,omitempty"`
+	RecipientSessionID string                 `json:"recipientSessionId,omitempty"`
+	ID                 string                 `json:"id"`
+	SessionID          string                 `json:"sessionId"`
+	ProjectID          string                 `json:"projectId"`
+	State              string                 `json:"state,omitempty"`
+	Note               string                 `json:"note,omitempty"`
+	Message            string                 `json:"message,omitempty"`
+	Outputs            []ReportOutputResponse `json:"outputs,omitempty"`
+	CreatedAt          time.Time              `json:"createdAt"`
+	RepeatCount        int64                  `json:"repeatCount"`
+	DeliveryState      string                 `json:"deliveryState,omitempty"`
+	DeliveryAttempts   int64                  `json:"deliveryAttempts,omitempty"`
+	AvailableAt        *time.Time             `json:"availableAt,omitempty"`
+	LastError          string                 `json:"lastError,omitempty"`
 }
 
 // StuckDeliveryGroupResponse is one (project, cause-class) group of stuck

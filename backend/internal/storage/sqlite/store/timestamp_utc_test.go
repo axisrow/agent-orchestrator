@@ -223,7 +223,7 @@ func TestReportClaimAndAcknowledgeNamelessZoneRoundTrips(t *testing.T) {
 		t.Fatalf("create report: %v", err)
 	}
 	claimAt := namelessZone(now.Add(2 * domain.ReportSettlementWindow))
-	claimed, err := s.ClaimPendingReportBatch(ctx, sess.ProjectID, "token-zone", claimAt)
+	claimed, err := s.ClaimPendingReportBatch(ctx, sess.ProjectID, "", "token-zone", claimAt)
 	if err != nil {
 		t.Fatalf("claim reports: %v", err)
 	}
