@@ -1,6 +1,9 @@
 package session
 
 import (
+	"fmt"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
@@ -140,4 +143,84 @@ func ReduceTurnMetrics(turns []domain.ConversationTurn, events []domain.ModelUsa
 		}
 	}
 	return m
+}
+
+// RenderTurnMetrics formats the summary as a local report consumer prints it.
+// The contract a reader depends on: unknown stays unknown and never renders as
+// a zero — a session with no observed usage events reports unknown tokens, and
+// every missing measurement keeps its own count beside any partial sum. The
+// output is deterministic: counts print in sorted key order.
+func RenderTurnMetrics(m TurnMetrics) string {
+	lines := make([]string, 0, 8)
+	states := make([]string, 0, len(m.TurnsByState))
+	for state, count := range m.TurnsByState {
+		if count > 0 {
+			states = append(states, fmt.Sprintf("%s=%d", state, count))
+		}
+	}
+	sort.Strings(states)
+	lines = append(lines, fmt.Sprintf("turns: %d", m.Turns))
+	if len(states) > 0 {
+		lines = append(lines, "states: "+strings.Join(states, ", "))
+	}
+	lines = append(lines,
+		fmt.Sprintf(
+			"wall: %s across %d timed turns, %d terminal turns missing timestamps",
+			time.Duration(m.TotalWallMS)*time.Millisecond, m.TimedTurns, m.TurnsMissingTiming,
+		),
+		fmt.Sprintf(
+			"stalled running: %d, oldest silence %s",
+			m.StalledRunning, time.Duration(m.MaxRunningSilenceMS)*time.Millisecond,
+		),
+	)
+	codes := make([]string, 0, len(m.FailuresByCode))
+	for code, count := range m.FailuresByCode {
+		codes = append(codes, fmt.Sprintf("%s=%d", code, count))
+	}
+	sort.Strings(codes)
+	if len(codes) == 0 {
+		lines = append(lines, "failures: none")
+	} else {
+		lines = append(lines, "failures: "+strings.Join(codes, ", "))
+	}
+	if m.UsageEvents == 0 {
+		lines = append(lines,
+			"usage events: none observed",
+			"tokens: unknown",
+			"usage span: unknown",
+		)
+		return strings.Join(lines, "\n")
+	}
+	lines = append(lines, fmt.Sprintf(
+		"usage events: %d counted, %d duplicates removed",
+		m.UsageEvents, m.UsageDuplicates,
+	))
+	kinds := make([]string, 0, len(m.UsageByMeasurement))
+	for kind, count := range m.UsageByMeasurement {
+		if count > 0 {
+			kinds = append(kinds, fmt.Sprintf("%s=%d", kind, count))
+		}
+	}
+	sort.Strings(kinds)
+	lines = append(lines,
+		"measurement kinds: "+strings.Join(kinds, ", "),
+		fmt.Sprintf(
+			"tokens: input %d (%d events missing input), cached input %d (%d missing), output %d (%d missing)",
+			m.InputTokens, m.EventsMissingInputTokens,
+			m.CachedInputTokens, m.EventsMissingCachedTokens,
+			m.OutputTokens, m.EventsMissingOutputTokens,
+		),
+	)
+	if m.UsageSpanStart.IsZero() {
+		lines = append(lines, fmt.Sprintf(
+			"usage span: unknown (%d events missing timestamp)", m.EventsMissingTimestamp,
+		))
+	} else {
+		lines = append(lines, fmt.Sprintf(
+			"usage span: %s..%s (%d events missing timestamp)",
+			m.UsageSpanStart.UTC().Format(time.RFC3339), m.UsageSpanEnd.UTC().Format(time.RFC3339),
+			m.EventsMissingTimestamp,
+		))
+	}
+	return strings.Join(lines, "\n")
 }

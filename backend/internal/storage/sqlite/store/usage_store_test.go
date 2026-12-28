@@ -2156,3 +2156,109 @@ SELECT binding_id FROM model_usage_events WHERE source_event_key = 'evt-1' ORDER
 		t.Fatalf("byMeasurement=%v, want two native and one unknown", metrics.UsageByMeasurement)
 	}
 }
+
+// Local acceptance for the usage report interface (fork #676): the exact chain
+// a report consumer runs — synthetic store, read-only session query, reducer,
+// renderer — over one fixture, with the rendered output asserted line for
+// line. Unknown stays unknown (never a zero), the replayed event is
+// deduplicated, the span bounds are the timed events' own timestamps, the
+// running turn flags at exactly the default threshold, and the invocation is
+// proven to write nothing.
+func TestTurnUsageReportInterfaceReadOnlyAcceptance(t *testing.T) {
+	s, dataDir := newUsageTestStore(t)
+	ctx := context.Background()
+	now := time.Unix(1700000000, 0).UTC()
+	sess := seedUsageSession(t, s, domain.HarnessCodex)
+	t1 := now.Add(-2 * time.Minute)
+	t2 := now.Add(-time.Minute)
+
+	bindingA := mustUpsertUsageBinding(t, s, sess, now, domain.UsageBindingRecord{
+		NativeRootID: "root-a", InitialModelID: "gpt-5", State: domain.UsageBindingActive,
+	})
+	sourceA := mustInsertUsageSource(t, s, now, domain.UsageSourceRecord{
+		BindingID: bindingA.ID, Kind: domain.UsageSourceCodexRollout,
+		NativeSessionID: "child-a", ArtifactPath: "/tmp/codex/a.jsonl",
+		FileIdentity: "dev:ino", State: domain.UsageSourcePending,
+	})
+	bindingB := mustUpsertUsageBinding(t, s, sess, now, domain.UsageBindingRecord{
+		NativeRootID: "root-b", InitialModelID: "gpt-5", State: domain.UsageBindingActive,
+	})
+	sourceB := mustInsertUsageSource(t, s, now, domain.UsageSourceRecord{
+		BindingID: bindingB.ID, Kind: domain.UsageSourceCodexRollout,
+		NativeSessionID: "child-b", ArtifactPath: "/tmp/codex/b.jsonl",
+		FileIdentity: "dev:ino2", State: domain.UsageSourcePending,
+	})
+
+	first := usageEvent("evt-1", canonicalUsageTokens(100, 50, 50, 20))
+	first.CreatedAt = t1
+	partial := usageEvent("evt-2", domain.UsageTokenMetrics{
+		CachedInputTokens: usageTestInt64(5), OutputTokens: usageTestInt64(10),
+	})
+	partial.CreatedAt = t2
+	replayed := usageEvent("evt-1", canonicalUsageTokens(100, 50, 50, 20))
+	replayed.CreatedAt = t1
+	undated := usageEvent("evt-3", domain.UsageTokenMetrics{})
+	undated.MeasurementKind = domain.UsageMeasurementUnknown
+	mustNoError(t, s.ApplyUsageChunk(ctx, sourceA.ID, 0, sourceA.UpdatedAt, domain.SourceCursorState{
+		ByteOffset: 10, State: domain.UsageSourceActive, UpdatedAt: now,
+	}, []domain.ModelUsageEvent{first, partial}))
+	mustNoError(t, s.ApplyUsageChunk(ctx, sourceB.ID, 0, sourceB.UpdatedAt, domain.SourceCursorState{
+		ByteOffset: 10, State: domain.UsageSourceActive, UpdatedAt: now,
+	}, []domain.ModelUsageEvent{replayed, undated}))
+
+	raw, err := sql.Open("sqlite", "file:"+filepath.Join(dataDir, "ao.db"))
+	mustNoError(t, err, "open raw sqlite")
+	t.Cleanup(func() { _ = raw.Close() })
+	before, versionBefore := usageTestDBFingerprint(t, dataDir, raw)
+
+	events, err := s.ListUsageEventsForSession(ctx, sess.ID)
+	mustNoError(t, err, "list usage events for session")
+	turnStart := now.Add(-32 * time.Minute)
+	completedAt := turnStart.Add(2 * time.Minute)
+	runningStart := now.Add(-10 * time.Minute)
+	turns := []domain.ConversationTurn{
+		{ID: "turn-1", State: domain.TurnStateCompleted, StartedAt: &turnStart, CompletedAt: &completedAt},
+		{ID: "turn-2", State: domain.TurnStateRunning, StartedAt: &runningStart},
+	}
+	report := session.RenderTurnMetrics(session.ReduceTurnMetrics(turns, events, now, 0))
+	t.Log("rendered report:\n" + report)
+
+	want := strings.Join([]string{
+		"turns: 2",
+		"states: completed=1, running=1",
+		"wall: 2m0s across 1 timed turns, 0 terminal turns missing timestamps",
+		"stalled running: 1, oldest silence 10m0s",
+		"failures: none",
+		"usage events: 3 counted, 1 duplicates removed",
+		"measurement kinds: native_reported=2, unknown=1",
+		"tokens: input 100 (2 events missing input), cached input 55 (1 missing), output 30 (1 missing)",
+		fmt.Sprintf("usage span: %s..%s (1 events missing timestamp)",
+			t1.UTC().Format(time.RFC3339), t2.UTC().Format(time.RFC3339)),
+	}, "\n")
+	if report != want {
+		t.Fatalf("report mismatch:\n got:\n%s\nwant:\n%s", report, want)
+	}
+	if strings.Contains(report, "input 0") {
+		t.Fatal("report renders a zero where the store said unknown")
+	}
+
+	after, versionAfter := usageTestDBFingerprint(t, dataDir, raw)
+	if before != after || versionBefore != versionAfter {
+		t.Fatalf("report invocation wrote state: db=%s->%s dataVersion=%d->%d",
+			before[:12], after[:12], versionBefore, versionAfter)
+	}
+
+	empty := session.RenderTurnMetrics(session.ReduceTurnMetrics(nil, nil, now, 0))
+	wantEmpty := strings.Join([]string{
+		"turns: 0",
+		"wall: 0s across 0 timed turns, 0 terminal turns missing timestamps",
+		"stalled running: 0, oldest silence 0s",
+		"failures: none",
+		"usage events: none observed",
+		"tokens: unknown",
+		"usage span: unknown",
+	}, "\n")
+	if empty != wantEmpty {
+		t.Fatalf("empty report mismatch:\n got:\n%s\nwant:\n%s", empty, wantEmpty)
+	}
+}
