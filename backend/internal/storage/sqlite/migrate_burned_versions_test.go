@@ -256,6 +256,7 @@ var shippedMigrations = map[int64]string{
 	20261226231746995: "20261226231746995_standalone_reviews.sql",
 	20261226234550679: "20261226234550679_review_bot_state.sql",
 	20261228110000000: "20261228110000000_batch_intake.sql",
+	20261229000000000: "20261229000000000_batch_intake_plan_facts.sql",
 }
 
 // burnedVersion reports version numbers that must never be (re)used: they

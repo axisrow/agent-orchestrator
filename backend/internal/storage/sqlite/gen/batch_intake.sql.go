@@ -168,6 +168,46 @@ func (q *Queries) GetBatchIntakeItemByClientRequest(ctx context.Context, spawnCl
 	return i, err
 }
 
+const getBatchIntakePlanFactsByItem = `-- name: GetBatchIntakePlanFactsByItem :one
+SELECT repository, revision, harness, provider, account, allowed_hosts,
+    needs, spawn_issue, worktree, heavy, unknown_outcome
+FROM batch_intake_plan_facts
+WHERE item_id = ?
+`
+
+type GetBatchIntakePlanFactsByItemRow struct {
+	Repository     string
+	Revision       string
+	Harness        string
+	Provider       string
+	Account        string
+	AllowedHosts   string
+	Needs          string
+	SpawnIssue     string
+	Worktree       string
+	Heavy          int64
+	UnknownOutcome int64
+}
+
+func (q *Queries) GetBatchIntakePlanFactsByItem(ctx context.Context, itemID string) (GetBatchIntakePlanFactsByItemRow, error) {
+	row := q.db.QueryRowContext(ctx, getBatchIntakePlanFactsByItem, itemID)
+	var i GetBatchIntakePlanFactsByItemRow
+	err := row.Scan(
+		&i.Repository,
+		&i.Revision,
+		&i.Harness,
+		&i.Provider,
+		&i.Account,
+		&i.AllowedHosts,
+		&i.Needs,
+		&i.SpawnIssue,
+		&i.Worktree,
+		&i.Heavy,
+		&i.UnknownOutcome,
+	)
+	return i, err
+}
+
 const getNextClaimableBatchIntakeItem = `-- name: GetNextClaimableBatchIntakeItem :one
 SELECT i.id, i.batch_id, i.project_id, i.spawn_client_request_id, i.prompt,
     i.session_id, i.status, i.attempt_count, i.claimed_at, i.lease_expires_at,
@@ -258,6 +298,50 @@ func (q *Queries) InsertBatchIntakeItem(ctx context.Context, arg InsertBatchInta
 	return result.RowsAffected()
 }
 
+const insertBatchIntakePlanFacts = `-- name: InsertBatchIntakePlanFacts :execrows
+INSERT INTO batch_intake_plan_facts (
+    item_id, repository, revision, harness, provider, account,
+    allowed_hosts, needs, spawn_issue, worktree, heavy, unknown_outcome
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT (item_id) DO NOTHING
+`
+
+type InsertBatchIntakePlanFactsParams struct {
+	ItemID         string
+	Repository     string
+	Revision       string
+	Harness        string
+	Provider       string
+	Account        string
+	AllowedHosts   string
+	Needs          string
+	SpawnIssue     string
+	Worktree       string
+	Heavy          int64
+	UnknownOutcome int64
+}
+
+func (q *Queries) InsertBatchIntakePlanFacts(ctx context.Context, arg InsertBatchIntakePlanFactsParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, insertBatchIntakePlanFacts,
+		arg.ItemID,
+		arg.Repository,
+		arg.Revision,
+		arg.Harness,
+		arg.Provider,
+		arg.Account,
+		arg.AllowedHosts,
+		arg.Needs,
+		arg.SpawnIssue,
+		arg.Worktree,
+		arg.Heavy,
+		arg.UnknownOutcome,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const listBatchIntakeItems = `-- name: ListBatchIntakeItems :many
 SELECT id, batch_id, project_id, spawn_client_request_id, prompt, session_id,
     status, attempt_count, claimed_at, lease_expires_at, finished_at,
@@ -291,6 +375,51 @@ func (q *Queries) ListBatchIntakeItems(ctx context.Context, batchID string) ([]B
 			&i.ErrorMessage,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listBatchIntakePlanFactsByBatch = `-- name: ListBatchIntakePlanFactsByBatch :many
+SELECT f.item_id, f.repository, f.revision, f.harness, f.provider, f.account,
+    f.allowed_hosts, f.needs, f.spawn_issue, f.worktree, f.heavy,
+    f.unknown_outcome
+FROM batch_intake_plan_facts f
+JOIN batch_intake_items i ON i.id = f.item_id
+WHERE i.batch_id = ?
+`
+
+func (q *Queries) ListBatchIntakePlanFactsByBatch(ctx context.Context, batchID string) ([]BatchIntakePlanFact, error) {
+	rows, err := q.db.QueryContext(ctx, listBatchIntakePlanFactsByBatch, batchID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []BatchIntakePlanFact{}
+	for rows.Next() {
+		var i BatchIntakePlanFact
+		if err := rows.Scan(
+			&i.ItemID,
+			&i.Repository,
+			&i.Revision,
+			&i.Harness,
+			&i.Provider,
+			&i.Account,
+			&i.AllowedHosts,
+			&i.Needs,
+			&i.SpawnIssue,
+			&i.Worktree,
+			&i.Heavy,
+			&i.UnknownOutcome,
 		); err != nil {
 			return nil, err
 		}

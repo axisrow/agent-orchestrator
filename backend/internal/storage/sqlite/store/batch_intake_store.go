@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -11,9 +12,10 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/gen"
 )
 
-// EnqueueBatchIntake atomically persists one submitted batch plan. Items whose
-// client request id already exists are not duplicated; the returned slice maps
-// one-to-one onto the input and holds the durable rows in both cases.
+// EnqueueBatchIntake atomically persists one submitted batch plan together
+// with the owner-approved plan facts of each item. Items whose client request
+// id already exists are not duplicated; the returned slice maps one-to-one
+// onto the input and holds the durable rows in both cases.
 func (s *Store) EnqueueBatchIntake(ctx context.Context, items []domain.BatchIntakeItem) ([]domain.BatchIntakeItem, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
@@ -26,6 +28,11 @@ func (s *Store) EnqueueBatchIntake(ctx context.Context, items []domain.BatchInta
 				return err
 			}
 			if rows > 0 {
+				if item.Plan != nil {
+					if _, err := q.InsertBatchIntakePlanFacts(ctx, batchIntakePlanFactsToInsert(item.ID, *item.Plan)); err != nil {
+						return err
+					}
+				}
 				out = append(out, item)
 				continue
 			}
@@ -33,7 +40,15 @@ func (s *Store) EnqueueBatchIntake(ctx context.Context, items []domain.BatchInta
 			if err != nil {
 				return err
 			}
-			out = append(out, batchIntakeItemFromGen(row))
+			existing := batchIntakeItemFromGen(row)
+			if item.Plan != nil {
+				if _, err := q.InsertBatchIntakePlanFacts(ctx, batchIntakePlanFactsToInsert(existing.ID, *item.Plan)); err != nil {
+					return err
+				}
+				facts := *item.Plan
+				existing.Plan = &facts
+			}
+			out = append(out, existing)
 		}
 		return nil
 	})
@@ -43,7 +58,8 @@ func (s *Store) EnqueueBatchIntake(ctx context.Context, items []domain.BatchInta
 	return out, nil
 }
 
-// GetBatchIntakeItem returns one durable batch item by id.
+// GetBatchIntakeItem returns one durable batch item by id, with its approved
+// plan facts when the authorized submission persisted them.
 func (s *Store) GetBatchIntakeItem(ctx context.Context, id domain.BatchIntakeItemID) (domain.BatchIntakeItem, bool, error) {
 	row, err := s.qr.GetBatchIntakeItem(ctx, id)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -52,7 +68,13 @@ func (s *Store) GetBatchIntakeItem(ctx context.Context, id domain.BatchIntakeIte
 	if err != nil {
 		return domain.BatchIntakeItem{}, false, fmt.Errorf("get batch intake item %s: %w", id, err)
 	}
-	return batchIntakeItemFromGen(row), true, nil
+	item := batchIntakeItemFromGen(row)
+	if facts, err := s.planFacts(ctx, id); err != nil {
+		return domain.BatchIntakeItem{}, false, err
+	} else {
+		item.Plan = facts
+	}
+	return item, true, nil
 }
 
 // GetBatchIntakeItemByClientRequest resolves the durable item behind one
@@ -65,20 +87,93 @@ func (s *Store) GetBatchIntakeItemByClientRequest(ctx context.Context, clientReq
 	if err != nil {
 		return domain.BatchIntakeItem{}, false, fmt.Errorf("get batch intake item by client request %s: %w", clientRequestID, err)
 	}
-	return batchIntakeItemFromGen(row), true, nil
+	item := batchIntakeItemFromGen(row)
+	if facts, err := s.planFacts(ctx, item.ID); err != nil {
+		return domain.BatchIntakeItem{}, false, err
+	} else {
+		item.Plan = facts
+	}
+	return item, true, nil
 }
 
-// ListBatchIntakeItems returns one batch's items in stable enqueue order.
+// ListBatchIntakeItems returns one batch's items in stable enqueue order,
+// each with its approved plan facts when persisted.
 func (s *Store) ListBatchIntakeItems(ctx context.Context, batchID string) ([]domain.BatchIntakeItem, error) {
 	rows, err := s.qr.ListBatchIntakeItems(ctx, batchID)
 	if err != nil {
 		return nil, fmt.Errorf("list batch intake items %s: %w", batchID, err)
 	}
+	plans, err := s.qr.ListBatchIntakePlanFactsByBatch(ctx, batchID)
+	if err != nil {
+		return nil, fmt.Errorf("list batch intake plan facts %s: %w", batchID, err)
+	}
+	byItem := make(map[domain.BatchIntakeItemID]*domain.BatchIntakePlanFacts, len(plans))
+	for _, row := range plans {
+		facts := batchIntakePlanFactsFromGen(gen.GetBatchIntakePlanFactsByItemRow{
+			Repository:     row.Repository,
+			Revision:       row.Revision,
+			Harness:        row.Harness,
+			Provider:       row.Provider,
+			Account:        row.Account,
+			AllowedHosts:   row.AllowedHosts,
+			Needs:          row.Needs,
+			SpawnIssue:     row.SpawnIssue,
+			Worktree:       row.Worktree,
+			Heavy:          row.Heavy,
+			UnknownOutcome: row.UnknownOutcome,
+		})
+		if facts != nil {
+			byItem[domain.BatchIntakeItemID(row.ItemID)] = facts
+		}
+	}
 	items := make([]domain.BatchIntakeItem, 0, len(rows))
 	for _, row := range rows {
-		items = append(items, batchIntakeItemFromGen(row))
+		item := batchIntakeItemFromGen(row)
+		if facts := byItem[item.ID]; facts != nil {
+			item.Plan = facts
+		}
+		items = append(items, item)
 	}
 	return items, nil
+}
+
+// planFacts reads the approved plan facts of one row; a row without facts
+// (legacy or forged submission) reports nil and stays fail-closed.
+func (s *Store) planFacts(ctx context.Context, id domain.BatchIntakeItemID) (*domain.BatchIntakePlanFacts, error) {
+	row, err := s.qr.GetBatchIntakePlanFactsByItem(ctx, string(id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get batch intake plan facts %s: %w", id, err)
+	}
+	return batchIntakePlanFactsFromGen(row), nil
+}
+
+// batchIntakePlanFactsFromGen decodes one persisted plan-facts row; a
+// malformed JSON payload decodes to nil so the row stays fail-closed held.
+func batchIntakePlanFactsFromGen(row gen.GetBatchIntakePlanFactsByItemRow) *domain.BatchIntakePlanFacts {
+	var allowed []string
+	var needs []domain.TaskDependency
+	if err := json.Unmarshal([]byte(row.AllowedHosts), &allowed); err != nil {
+		return nil
+	}
+	if err := json.Unmarshal([]byte(row.Needs), &needs); err != nil {
+		return nil
+	}
+	return &domain.BatchIntakePlanFacts{
+		Repository:     row.Repository,
+		Revision:       row.Revision,
+		Harness:        row.Harness,
+		Provider:       row.Provider,
+		Account:        row.Account,
+		AllowedHosts:   allowed,
+		Needs:          needs,
+		SpawnIssue:     row.SpawnIssue,
+		Worktree:       row.Worktree,
+		Heavy:          row.Heavy != 0,
+		UnknownOutcome: row.UnknownOutcome != 0,
+	}
 }
 
 // ClaimNextBatchIntakeItem leases the oldest eligible item: pending, or
@@ -229,5 +324,37 @@ func batchIntakeItemFromGen(row gen.BatchIntakeItem) domain.BatchIntakeItem {
 		ErrorMessage:         row.ErrorMessage.String,
 		CreatedAt:            row.CreatedAt,
 		UpdatedAt:            row.UpdatedAt,
+	}
+}
+
+func batchIntakePlanFactsToInsert(id domain.BatchIntakeItemID, facts domain.BatchIntakePlanFacts) gen.InsertBatchIntakePlanFactsParams {
+	allowed, err := json.Marshal(facts.AllowedHosts)
+	if err != nil {
+		allowed = []byte("[]")
+	}
+	needs, err := json.Marshal(facts.Needs)
+	if err != nil {
+		needs = []byte("[]")
+	}
+	heavy, unknown := int64(0), int64(0)
+	if facts.Heavy {
+		heavy = 1
+	}
+	if facts.UnknownOutcome {
+		unknown = 1
+	}
+	return gen.InsertBatchIntakePlanFactsParams{
+		ItemID:         string(id),
+		Repository:     facts.Repository,
+		Revision:       facts.Revision,
+		Harness:        facts.Harness,
+		Provider:       facts.Provider,
+		Account:        facts.Account,
+		AllowedHosts:   string(allowed),
+		Needs:          string(needs),
+		SpawnIssue:     facts.SpawnIssue,
+		Worktree:       facts.Worktree,
+		Heavy:          heavy,
+		UnknownOutcome: unknown,
 	}
 }

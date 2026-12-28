@@ -46,6 +46,20 @@ WHERE p.archived_at IS NULL
 ORDER BY i.created_at, i.id
 LIMIT 1;
 
+-- name: GetBatchIntakePlanFactsByItem :one
+SELECT repository, revision, harness, provider, account, allowed_hosts,
+    needs, spawn_issue, worktree, heavy, unknown_outcome
+FROM batch_intake_plan_facts
+WHERE item_id = ?;
+
+-- name: ListBatchIntakePlanFactsByBatch :many
+SELECT f.item_id, f.repository, f.revision, f.harness, f.provider, f.account,
+    f.allowed_hosts, f.needs, f.spawn_issue, f.worktree, f.heavy,
+    f.unknown_outcome
+FROM batch_intake_plan_facts f
+JOIN batch_intake_items i ON i.id = f.item_id
+WHERE i.batch_id = ?;
+
 -- name: ClaimBatchIntakeItem :execrows
 UPDATE batch_intake_items
 SET status = 'claimed', attempt_count = attempt_count + 1,
@@ -77,6 +91,13 @@ UPDATE batch_intake_items
 SET status = 'pending', claimed_at = NULL, lease_expires_at = NULL,
     error_message = ?, updated_at = ?
 WHERE status = 'claimed' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?;
+
+-- name: InsertBatchIntakePlanFacts :execrows
+INSERT INTO batch_intake_plan_facts (
+    item_id, repository, revision, harness, provider, account,
+    allowed_hosts, needs, spawn_issue, worktree, heavy, unknown_outcome
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT (item_id) DO NOTHING;
 
 -- name: RollupBatchIntakeItems :many
 SELECT status, COUNT(*) AS item_count
