@@ -230,6 +230,21 @@ type BatchIntakeItem struct {
 	UpdatedAt            time.Time
 }
 
+type BatchIntakePlanFact struct {
+	ItemID         string
+	Repository     string
+	Revision       string
+	Harness        string
+	Provider       string
+	Account        string
+	AllowedHosts   string
+	Needs          string
+	SpawnIssue     string
+	Worktree       string
+	Heavy          int64
+	UnknownOutcome int64
+}
+
 type ChangeLog struct {
 	Seq       int64
 	ProjectID *domain.ProjectID

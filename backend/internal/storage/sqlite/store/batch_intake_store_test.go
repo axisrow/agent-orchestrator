@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"reflect"
 	"strconv"
 	"testing"
 	"time"
@@ -417,4 +418,204 @@ func TestBatchIntakeReleasedAttemptCannotSettleAndRetryIsANewAttempt(t *testing.
 	if err != nil || !ok || failed.Status != domain.BatchIntakeFailed || failed.ErrorMessage != "dispatch refused" || failed.AttemptCount != 2 {
 		t.Fatalf("failed row = %#v ok=%v err=%v", failed, ok, err)
 	}
+}
+
+// Plan facts are written only together with the enqueue that created the row:
+// reads return them, a row submitted without facts reads nil, a replay never
+// replaces persisted facts, and everything survives a store reopen.
+func TestBatchIntakePlanFactsPersistAndSurviveReopen(t *testing.T) {
+	dir := t.TempDir()
+	store, err := sqlitetest.Open(dir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	seedProject(t, store, "batched")
+	ctx := context.Background()
+
+	plan := batchIntakePlan("batch-facts", 2)
+	facts := domain.BatchIntakePlanFacts{
+		Repository:     "acme/widgets",
+		Revision:       "0123456789abcdef",
+		Harness:        "claude-code",
+		Provider:       "anthropic",
+		Account:        "team-a",
+		AllowedHosts:   []string{"local", "remote-b"},
+		Needs:          []domain.TaskDependency{{TaskID: "build", Requires: domain.CriterionPRMerged}},
+		SpawnIssue:     "https://github.com/acme/widgets/issues/7",
+		Worktree:       "/ws/widgets-7",
+		Heavy:          true,
+		UnknownOutcome: true,
+	}
+	plan[0].Plan = &facts
+	if _, err := store.EnqueueBatchIntake(ctx, plan); err != nil {
+		t.Fatalf("EnqueueBatchIntake: %v", err)
+	}
+	legacy, ok, err := store.GetBatchIntakeItem(ctx, plan[1].ID)
+	if err != nil || !ok || legacy.Plan != nil {
+		t.Fatalf("row submitted without facts = %#v ok=%v err=%v, want nil plan", legacy, ok, err)
+	}
+
+	replay := batchIntakePlan("batch-facts", 2)
+	replay[0].Plan = &domain.BatchIntakePlanFacts{Repository: "acme/forged"}
+	if _, err := store.EnqueueBatchIntake(ctx, replay); err != nil {
+		t.Fatalf("replay EnqueueBatchIntake: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	reopened, err := sqlite.OpenPreMigrated(dir)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	items, err := reopened.ListBatchIntakeItems(ctx, "batch-facts")
+	if err != nil || len(items) != 2 {
+		t.Fatalf("after reopen: n=%d err=%v", len(items), err)
+	}
+	if !reflect.DeepEqual(items[0].Plan, &facts) {
+		t.Fatalf("plan facts after replay and reopen = %#v, want the submitted facts", items[0].Plan)
+	}
+	if items[1].Plan != nil {
+		t.Fatalf("row submitted without facts gained a plan: %#v", items[1].Plan)
+	}
+	byRequest, ok, err := reopened.GetBatchIntakeItemByClientRequest(ctx, plan[0].SpawnClientRequestID)
+	if err != nil || !ok || !reflect.DeepEqual(byRequest.Plan, &facts) {
+		t.Fatalf("by client request = %#v ok=%v err=%v", byRequest, ok, err)
+	}
+}
+
+// Plan facts outlive the lease lifecycle of their row: a stale attempt
+// settles nothing, the current attempt completes the row with its facts
+// intact, and the settled row keeps them across a store reopen.
+func TestBatchIntakePlanFactsSurviveStaleAttemptAndSettle(t *testing.T) {
+	dir := t.TempDir()
+	store, err := sqlitetest.Open(dir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	seedProject(t, store, "batched")
+	ctx := context.Background()
+	at := batchIntakeNow.Add(3 * time.Minute)
+	facts := domain.BatchIntakePlanFacts{
+		Repository:   "acme/widgets",
+		Revision:     "0123456789abcdef",
+		AllowedHosts: []string{"local"},
+		Needs:        []domain.TaskDependency{{TaskID: "build", Requires: domain.CriterionPRMerged}},
+		Heavy:        true,
+	}
+	plan := batchIntakePlan("batch-settle", 1)
+	plan[0].Plan = &facts
+	if _, err := store.EnqueueBatchIntake(ctx, plan); err != nil {
+		t.Fatalf("EnqueueBatchIntake: %v", err)
+	}
+	stale, ok, err := store.ClaimNextBatchIntakeItem(ctx, batchIntakeNow, batchIntakeNow.Add(time.Second))
+	if err != nil || !ok || stale.AttemptCount != 1 {
+		t.Fatalf("first claim: ok=%v attempt=%d err=%v", ok, stale.AttemptCount, err)
+	}
+	current, ok, err := store.ClaimNextBatchIntakeItem(ctx, batchIntakeNow.Add(2*time.Second), batchIntakeNow.Add(time.Hour))
+	if err != nil || !ok || current.ID != stale.ID || current.AttemptCount != 2 {
+		t.Fatalf("reclaim: ok=%v id=%s attempt=%d err=%v", ok, current.ID, current.AttemptCount, err)
+	}
+	session := seedBatchSession(t, store, "batched")
+	if applied, err := store.CompleteBatchIntakeItem(ctx, stale.ID, stale.AttemptCount, session.ID, at); err != nil || applied {
+		t.Fatalf("stale attempt settled the row: applied=%v err=%v", applied, err)
+	}
+	if applied, err := store.FailBatchIntakeItem(ctx, stale.ID, stale.AttemptCount, "late failure", at); err != nil || applied {
+		t.Fatalf("stale attempt failed the row: applied=%v err=%v", applied, err)
+	}
+	if applied, err := store.CompleteBatchIntakeItem(ctx, current.ID, current.AttemptCount, session.ID, at); err != nil || !applied {
+		t.Fatalf("current attempt must settle the row: applied=%v err=%v", applied, err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	reopened, err := sqlite.OpenPreMigrated(dir)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	settled, ok, err := reopened.GetBatchIntakeItem(ctx, current.ID)
+	if err != nil || !ok || settled.Status != domain.BatchIntakeDone || settled.SessionID == nil || *settled.SessionID != session.ID || settled.AttemptCount != 2 {
+		t.Fatalf("settled row = %#v ok=%v err=%v", settled, ok, err)
+	}
+	if !reflect.DeepEqual(settled.Plan, &facts) {
+		t.Fatalf("plan facts after settle and reopen = %#v, want the submitted facts", settled.Plan)
+	}
+	items, err := reopened.ListBatchIntakeItems(ctx, "batch-settle")
+	if err != nil || len(items) != 1 || !reflect.DeepEqual(items[0].Plan, &facts) {
+		t.Fatalf("list after reopen = %#v err=%v", items, err)
+	}
+	rollup, err := reopened.BatchIntakeRollup(ctx, "batch-settle")
+	if err != nil || rollup != (domain.BatchIntakeRollup{Done: 1}) {
+		t.Fatalf("rollup = %+v err=%v", rollup, err)
+	}
+}
+
+// A replay resolves to the row's stored plan facts and writes nothing: it
+// cannot add facts to a row submitted without them, cannot replace the facts
+// of a row that has them, and never echoes the request's own plan. A new row
+// in the same call is stored as submitted.
+func TestBatchIntakeReplayReturnsStoredPlanFactsWithoutBackfill(t *testing.T) {
+	dir := t.TempDir()
+	store, err := sqlitetest.Open(dir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	seedProject(t, store, "batched")
+	ctx := context.Background()
+	facts := domain.BatchIntakePlanFacts{
+		Repository:   "acme/widgets",
+		Revision:     "0123456789abcdef",
+		AllowedHosts: []string{"local"},
+		Needs:        []domain.TaskDependency{{TaskID: "build", Requires: domain.CriterionPRMerged}},
+		Heavy:        true,
+	}
+	first := batchIntakePlan("batch-replay", 2)
+	first[0].Plan = &facts
+	if _, err := store.EnqueueBatchIntake(ctx, first); err != nil {
+		t.Fatalf("EnqueueBatchIntake: %v", err)
+	}
+
+	replay := batchIntakePlan("batch-replay", 3)
+	replay[0].Plan = &domain.BatchIntakePlanFacts{Repository: "acme/forged"}
+	replay[1].Plan = &domain.BatchIntakePlanFacts{Repository: "acme/late-backfill"}
+	replay[2].Plan = &domain.BatchIntakePlanFacts{Repository: "acme/new-row"}
+	returned, err := store.EnqueueBatchIntake(ctx, replay)
+	if err != nil {
+		t.Fatalf("replay EnqueueBatchIntake: %v", err)
+	}
+	assertStored := func(store *sqlite.Store, returned []domain.BatchIntakeItem) {
+		t.Helper()
+		want := []*domain.BatchIntakePlanFacts{&facts, nil, replay[2].Plan}
+		items, err := store.ListBatchIntakeItems(ctx, "batch-replay")
+		if err != nil || len(items) != 3 || len(returned) != 3 {
+			t.Fatalf("rows=%d returned=%d err=%v", len(items), len(returned), err)
+		}
+		for i, item := range items {
+			if !reflect.DeepEqual(item.Plan, want[i]) {
+				t.Fatalf("stored row %d plan = %#v, want %#v", i, item.Plan, want[i])
+			}
+			if returned[i].ID != item.ID || !reflect.DeepEqual(returned[i].Plan, want[i]) {
+				t.Fatalf("replay returned row %d as id=%s plan=%#v, want stored id=%s plan=%#v", i, returned[i].ID, returned[i].Plan, item.ID, want[i])
+			}
+		}
+	}
+	assertStored(store, returned)
+	if err := store.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	reopened, err := sqlite.OpenPreMigrated(dir)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	assertStored(reopened, returned)
+	again, err := reopened.EnqueueBatchIntake(ctx, replay)
+	if err != nil {
+		t.Fatalf("second replay EnqueueBatchIntake: %v", err)
+	}
+	assertStored(reopened, again)
 }
