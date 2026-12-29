@@ -1,8 +1,10 @@
 import type { ProjectSource } from "@aoagents/product-ui";
 import { useNavigate } from "@tanstack/react-router";
 import { useTranslation } from "react-i18next";
-import { AlertTriangle, Cloud, Folder, Folders, FolderOpen, GitFork, Star } from "lucide-react";
-import { useMemo, useState, type CSSProperties, type ReactNode } from "react";
+import { AlertTriangle, Cloud, Folder, Folders, FolderOpen, GitFork, Server, Star } from "lucide-react";
+import { useMemo, useState, type ComponentProps, type CSSProperties, type ReactNode } from "react";
+import { RemoteHostDialogContent } from "./RemoteHostDialogContent";
+import { Dialog, DialogTrigger } from "./ui/dialog";
 import { useCloudGate } from "../hooks/useCloudGate";
 import { useSystemRequirementsGate } from "../hooks/useSystemRequirementsGate";
 import { useWorkspaceQuery } from "../hooks/useWorkspaceQuery";
@@ -26,9 +28,8 @@ import { Badge } from "./ui/badge";
  * - One centered column (`max-w-[640px]`); no upward translate hack.
  * - "Star us" is a quiet text link with dashed underline on hover — NOT a
  *   TopbarButton / accent pill / bordered card.
- * - Primary actions are always a grid row. The fourth cell is Clone to the
- *   cloud, shown when Developer Mode and Cloud are both enabled. Never add a
- *   fifth row. Connect Mobile is settings-only.
+ * - The empty grid reserves cell four for remote setup. Keep optional cloud
+ *   cloning below it on Get started and in its original cell on Jump back.
  * - Recent rows use shared {@link NavRowHighlight} (same as sidebar), not a
  *   flat `hover:bg-interactive-hover` wash.
  * - One heading ({@link HOME_SECTION_TITLE_CLASS}) above the grid: Get started
@@ -106,25 +107,17 @@ function ProjectRow({ project, onClick, emptyTimeLabel }: { project: WorkspaceSu
 	);
 }
 
-function HomeActionCard({
-	disabled,
-	icon,
-	label,
-	onClick,
-}: {
-	disabled?: boolean;
+function HomeActionCard({ icon, label, ...props }: ComponentProps<"button"> & {
 	icon: ReactNode;
 	label: string;
-	onClick?: () => void;
 }) {
 	return (
 		<button
+			{...props}
 			className={cn(
 				HOME_BUTTON_CLASS,
 				"disabled:pointer-events-none disabled:opacity-50",
 			)}
-			disabled={disabled}
-			onClick={onClick}
 			type="button"
 		>
 			<span className={HOME_ICON_SLOT_CLASS} aria-hidden="true">
@@ -230,7 +223,14 @@ export function HomePage() {
 								label={t("createProject.addWorkspace")}
 								onClick={() => requestSource("workspace")}
 							/>
-							{developerMode && cloudEnabled ? (
+							{projects.length === 0 ? (
+								<Dialog>
+									<DialogTrigger asChild>
+										<HomeActionCard icon={<Server strokeWidth={1.8} />} label={t("home.connectRemote")} />
+									</DialogTrigger>
+									<RemoteHostDialogContent />
+								</Dialog>
+							) : developerMode && cloudEnabled ? (
 								<HomeActionCard
 									icon={<Cloud strokeWidth={1.8} />}
 									label={t("createProject.cloudTitle")}
@@ -238,6 +238,13 @@ export function HomePage() {
 								/>
 							) : null}
 						</div>
+
+						{projects.length === 0 && developerMode && cloudEnabled && (
+							<button type="button" className="inline-flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground" onClick={() => requestSource("cloud")}>
+								<Cloud aria-hidden="true" className="size-4" />
+								{t("createProject.cloudTitle")}
+							</button>
+						)}
 
 						{/* Same section as the grid so the gap matches the grid's gap-3. */}
 						{recentProjects.length > 0 && (
