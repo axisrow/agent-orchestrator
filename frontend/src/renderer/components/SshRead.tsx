@@ -71,17 +71,18 @@ function SshTerminal({ target, session }: { target: SshTarget; session: string }
 	const { t } = useTranslation();
 	const bridge = window.ao?.sshTerminal;
 	if (!bridge) return <p className="p-6" role="alert">{t("home.sshTerminalUnavailable")}</p>;
-	return <SshAttachment target={target} session={session} bridge={bridge} refused={t("home.sshTerminalUnavailable")} />;
+	return <SshAttachment target={target} session={session} bridge={bridge} refused={t("home.sshTerminalUnavailable")}
+		unreachable={t("home.sshTerminalUnreachable")} />;
 }
 
-function SshAttachment({ target, session, bridge, refused }: {
-	target: SshTarget; session: string; bridge: SshTerminalBridge; refused: string;
+function SshAttachment({ target, session, bridge, refused, unreachable }: {
+	target: SshTarget; session: string; bridge: SshTerminalBridge; refused: string; unreachable: string;
 }) {
 	const { t } = useTranslation();
 	const theme = useResolvedTheme();
 	const createMux = useCallback(() => createTerminalMux(
-		"ssh", sshTerminalSocket(bridge, target, session, refused) as unknown as typeof WebSocket,
-	), [bridge, target, session, refused]);
+		"ssh", sshTerminalSocket(bridge, target, session, refused, unreachable) as unknown as typeof WebSocket,
+	), [bridge, target, session, refused, unreachable]);
 	const { attach, state, error } = useTerminalSession(undefined, {
 		daemonReady: true, readOnly: true, shellTerminalHandleId: session, createMux,
 		// SSH, the host and its daemon all answer before the pane opens.

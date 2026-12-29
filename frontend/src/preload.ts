@@ -195,9 +195,9 @@ const api = {
 		close: (id: number) => {
 			ipcRenderer.send("local-ssh:terminal:close", id);
 		},
-		onFrame: (id: number, listener: (frame: string | null) => void) => {
+		onFrame: (id: number, listener: (frame: string | null, sshFailed?: boolean) => void) => {
 			const channel = `local-ssh:terminal:${id}`;
-			const wrapped = (_event: Electron.IpcRendererEvent, frame: string | null) => listener(frame);
+			const wrapped = (_event: Electron.IpcRendererEvent, frame: string | null, sshFailed?: boolean) => listener(frame, sshFailed);
 			ipcRenderer.on(channel, wrapped);
 			return () => {
 				ipcRenderer.off(channel, wrapped);

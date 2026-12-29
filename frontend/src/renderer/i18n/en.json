@@ -273,6 +273,7 @@
 	"home.sshTerminal": "Open terminal",
 	"home.sshTerminalHint": "Read-only view of this session's terminal. Typing is disabled.",
 	"home.sshTerminalUnavailable": "The host did not provide this terminal. Check that its SSH account allows ao remote-host terminal.",
+	"home.sshTerminalUnreachable": "SSH could not reach this host. Check the port, user, trusted host key and SSH agent.",
 	"home.sshTerminalBack": "Back",
 	"home.localDocker": "Local Docker · Read only",
 	"home.dockerApi": "API v{{version}}",

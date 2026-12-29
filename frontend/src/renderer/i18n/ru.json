@@ -348,6 +348,7 @@
 	"home.sshTerminal": "Открыть терминал",
 	"home.sshTerminalHint": "Терминал сессии только для просмотра. Ввод отключён.",
 	"home.sshTerminalUnavailable": "Хост не предоставил этот терминал. Проверьте, что его SSH-аккаунт разрешает ao remote-host terminal.",
+	"home.sshTerminalUnreachable": "Не удалось подключиться к хосту по SSH. Проверьте порт, пользователя, доверенный ключ хоста и SSH-агент.",
 	"home.sshTerminalBack": "Назад",
 	"home.localDocker": "Локальный Docker · Только чтение",
 	"home.dockerApi": "API v{{version}}",

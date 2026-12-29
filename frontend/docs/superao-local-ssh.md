@@ -23,5 +23,6 @@ Choose **Open terminal** next to a session of the verified list. Desktop opens a
 - Only the agent’s existing terminal of an active session opens. A missing, terminated or foreign session is reported in the pane and nothing is attached.
 - The daemon sees Desktop as another viewer of that terminal, exactly as its own app window: the terminal is sized to the viewer while it is the only one and counts as shown on screen. Keep the pane closed when the session must not be observed.
 - A dropped SSH connection reconnects with backoff while the pane is open. One terminal is shown at a time; opening another closes the first.
+- Before the pane opens, Desktop reports why nothing arrived: a failed SSH connection (port, user, host key or agent) is named separately from a host whose account gave no terminal.
 
 The first valid response over the trusted SSH channel pins the AO host ID for that user and endpoint for the Desktop process. A replacement installation at the same endpoint is rejected even after disconnect. Before restarting Desktop after a mismatch, verify the expected installation independently. Unreachable hosts, rejected authentication and invalid responses never fall back to a local project or another host.

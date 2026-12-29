@@ -1,10 +1,14 @@
 import { PassThrough } from "node:stream";
+import type { ChildProcess } from "node:child_process";
 import type { IpcMain, WebContents } from "electron";
 import { expect, it, vi } from "vitest";
-import { createSshBridge, createSshReader, createSshTerminal, isLocalTarget, registerSshRead, terminalInvocation } from "./ssh-read";
+import {
+	createSshBridge, createSshReader, createSshTerminal, isLocalTarget, registerSshRead, terminalInvocation, terminalProcess,
+} from "./ssh-read";
 
 const target = { host: "127.0.0.1", port: 24817, user: "fixture" };
 const data = { hostId: "h_01234567-1234-1234-1234-123456789abc", apiVersion: 1, projects: [{ id: "p", name: "demo" }], sessions: [] };
+const settled = () => new Promise<void>(resolve => { setImmediate(resolve); });
 
 it.each([null, { ...target, host: "other" }, { ...target, port: -1 }, { ...target, port: 65536 },
 	{ ...target, port: 1.2 }, { ...target, user: "-o" }, { ...target, user: "a b" }, { ...target, command: "other" },
@@ -38,7 +42,15 @@ function fakeSsh() {
 	const stdin = new PassThrough();
 	const input: string[] = [];
 	stdin.on("data", chunk => { input.push(String(chunk)); });
-	return { process: { stdin, stdout: new PassThrough(), kill: vi.fn() }, input };
+	const exits: ((code: number | null) => void)[] = [];
+	return {
+		input,
+		exit: (code: number | null) => { exits.forEach(callback => callback(code)); },
+		process: {
+			stdin, stdout: new PassThrough(), kill: vi.fn(),
+			onExit: (callback: (code: number | null) => void) => { exits.push(callback); },
+		},
+	};
 }
 
 function fakeShell() {
@@ -56,13 +68,19 @@ function fakeShell() {
 	};
 }
 
+// Every frame the bridge reports: the line, or null when the stream ended.
+type Delivered = [frame: string | null, sshFailed?: boolean];
+// A frame carries its flag only when the stream ended.
+const reports = (delivered: Delivered[]) =>
+	delivered.map(([frame, sshFailed]) => (sshFailed === undefined ? [frame] : [frame, sshFailed]));
+
 it("runs the fixed relay command, carries stdout frames and keeps one bridge at a time", async () => {
 	const first = fakeSsh(), second = fakeSsh();
 	const launch = vi.fn().mockReturnValueOnce(first.process).mockReturnValueOnce(second.process);
-	const delivered: (string | null)[] = [];
+	const delivered: Delivered[] = [];
 	const terminal = createSshTerminal(launch);
 	const call = terminalInvocation(target, "s1", data.hostId);
-	const id = terminal.connect(call, frame => delivered.push(frame));
+	const id = terminal.connect(call, (frame, sshFailed) => delivered.push([frame, sshFailed]));
 
 	expect(launch).toHaveBeenLastCalledWith(call);
 	expect(call.args.at(-1)).toBe("ao remote-host terminal");
@@ -72,40 +90,81 @@ it("runs the fixed relay command, carries stdout frames and keeps one bridge at 
 	expect(first.process.kill).not.toHaveBeenCalled();
 
 	first.process.stdout.write('{"ch":"system","type":"ready"}\n{"ch":"terminal","id":"s1","type":"data","data":"aGk="}\n');
-	await new Promise(resolve => setImmediate(resolve));
-	expect(delivered).toEqual(['{"ch":"system","type":"ready"}', '{"ch":"terminal","id":"s1","type":"data","data":"aGk="}']);
+	await settled();
+	expect(reports(delivered)).toEqual([['{"ch":"system","type":"ready"}'], ['{"ch":"terminal","id":"s1","type":"data","data":"aGk="}']]);
+	// Frames toward the host keep the relay's own cap.
 	terminal.send(id, '{"ch":"system","type":"ping"}', true);
 	terminal.send(id, '{"ch":"system","type":"ping"}', false);
 	terminal.send(id + 1, '{"ch":"system","type":"ping"}', true);
 	terminal.send(id, "x".repeat(64 * 1024 + 1), true);
-	await new Promise(resolve => setImmediate(resolve));
+	await settled();
 	expect(first.input.slice(1)).toEqual(['{"ch":"system","type":"ping"}\n']);
 
-	const next = terminal.connect(call, frame => delivered.push(frame));
+	const next = terminal.connect(call, (frame, sshFailed) => delivered.push([frame, sshFailed]));
 	expect(next).toBe(id + 1);
 	expect(first.process.kill).toHaveBeenCalledTimes(1);
-	expect(delivered.filter(frame => frame === null)).toEqual([]);
+	first.exit(255);
 	first.process.stdout.end();
-	await new Promise(resolve => setImmediate(resolve));
-	expect(delivered.filter(frame => frame === null)).toEqual([]);
+	await settled();
+	// A bridge this app replaced reports nothing.
+	expect(delivered.filter(([frame]) => frame === null)).toEqual([]);
 
 	terminal.close(next, false);
 	expect(second.process.kill).not.toHaveBeenCalled();
 	terminal.close(next, true);
 	terminal.close(next, true);
 	expect(second.process.kill).toHaveBeenCalledTimes(1);
+	second.exit(0);
 	second.process.stdout.end();
-	await new Promise(resolve => setImmediate(resolve));
-	expect(delivered.filter(frame => frame === null)).toEqual([]);
+	await settled();
+	expect(delivered.filter(([frame]) => frame === null)).toEqual([]);
 });
 
-it("reports the end of the relay's output after its last frame", async () => {
+it("carries the daemon's merged output frames and ends on anything larger", async () => {
 	const ssh = fakeSsh();
-	const delivered: (string | null)[] = [];
-	createSshTerminal(() => ssh.process).connect(terminalInvocation(target, "s1", "h"), frame => delivered.push(frame));
-	ssh.process.stdout.end('{"ch":"system","type":"ready"}\n');
-	await new Promise(resolve => setImmediate(resolve));
-	expect(delivered).toEqual(['{"ch":"system","type":"ready"}', null]);
+	const delivered: Delivered[] = [];
+	createSshTerminal(() => ssh.process).connect(terminalInvocation(target, "s1", "h"), (frame, sshFailed) => delivered.push([frame, sshFailed]));
+	// The daemon merges PTY output into frames of up to 256 KiB before base64.
+	const merged = `{"ch":"terminal","id":"s1","type":"data","data":"${"a".repeat(400_000)}"}`;
+	ssh.process.stdout.write('{"ch":"system","type":"ready"}\n' + merged + "\n");
+	await settled();
+	expect(reports(delivered)).toEqual([['{"ch":"system","type":"ready"}'], [merged]]);
+	// Beyond any frame the daemon sends, the stream ends instead of losing output.
+	ssh.process.stdout.write(`${"x".repeat(512 * 1024 + 1)}\nlate\n`);
+	await settled();
+	expect(reports(delivered).slice(2)).toEqual([[null]]);
+	expect(ssh.process.kill).toHaveBeenCalledTimes(1);
+});
+
+it("tells a failed SSH connection from a host that gave no terminal", async () => {
+	for (const [code, sshFailed] of [[255, true], [1, false], [0, false]] as const) {
+		const ssh = fakeSsh();
+		const delivered: Delivered[] = [];
+		createSshTerminal(() => ssh.process).connect(terminalInvocation(target, "s1", "h"), (frame, failed) => delivered.push([frame, failed]));
+		ssh.process.stdout.end('{"ch":"system","type":"ready"}\n');
+		// Lines arrive first; the exit status only reports the end of the stream.
+		await settled();
+		expect(reports(delivered)).toEqual([['{"ch":"system","type":"ready"}']]);
+		ssh.exit(code);
+		await settled();
+		expect(reports(delivered).slice(1)).toEqual([[null, sshFailed]]);
+	}
+});
+
+it("reports a process that could not start as a failed SSH connection", () => {
+	const handlers = new Map<string, (...args: unknown[]) => void>();
+	const child = {
+		stdin: new PassThrough(), stdout: new PassThrough(), kill: vi.fn(),
+		on: (event: string, callback: (...args: unknown[]) => void) => { handlers.set(event, callback); },
+	};
+	const process = terminalProcess(child as unknown as ChildProcess);
+	const exits: (number | null)[] = [];
+	process.onExit(code => exits.push(code));
+	handlers.get("error")!(new Error("spawn /usr/bin/ssh ENOENT"));
+	handlers.get("exit")!(0, null);
+	process.kill();
+	expect(exits).toEqual([255]);
+	expect(child.kill).toHaveBeenCalledTimes(1);
 });
 
 it("opens a terminal only for a verified host, a session id and the shell frame", async () => {
@@ -120,7 +179,7 @@ it("opens a terminal only for a verified host, a session id and the shell frame"
 	const open = (...args: unknown[]) => shell.handlers.get("local-ssh:terminal")!(...args);
 
 	expect(createSshBridge().pin(target)).toBeNull();
-	for (const session of ["", "s1\n", "a b", "--help", "x".repeat(200), 7, undefined]) {
+	for (const session of ["", "s1\n", "a b", "--help", "x".repeat(129), 7, undefined]) {
 		expect(await open(shell.event(), target, session)).toBeNull();
 	}
 	expect(await open(shell.event(), { ...target, command: "other" }, "s1")).toBeNull();
@@ -133,14 +192,17 @@ it("opens a terminal only for a verified host, a session id and the shell frame"
 	const id = await open(shell.event(), target, "s1") as number;
 	const ssh = opened[0]!;
 	expect(id).toBe(1);
+	// The host relay bounds the id the same way.
+	expect(await open(shell.event(), target, "x".repeat(129))).toBeNull();
+	expect(opened).toHaveLength(1);
 	expect(ssh.input).toEqual([`{"session":"s1","expectHost":"${data.hostId}"}\n`]);
 	ssh.process.stdout.write('{"ch":"system","type":"ready"}\n');
-	await new Promise(resolve => setImmediate(resolve));
-	expect(shell.sender.send).toHaveBeenCalledWith("local-ssh:terminal:1", '{"ch":"system","type":"ready"}');
+	await settled();
+	expect(shell.sender.send).toHaveBeenCalledWith("local-ssh:terminal:1", '{"ch":"system","type":"ready"}', undefined);
 
 	shell.listeners.get("local-ssh:terminal:send")!(shell.event(), id, '{"ch":"terminal","type":"resize","id":"s1","cols":80,"rows":24}');
 	shell.listeners.get("local-ssh:terminal:send")!(shell.event({}, {}), id, "not from the shell");
-	await new Promise(resolve => setImmediate(resolve));
+	await settled();
 	expect(ssh.input.slice(1)).toEqual(['{"ch":"terminal","type":"resize","id":"s1","cols":80,"rows":24}\n']);
 
 	shell.listeners.get("local-ssh:terminal:close")!(shell.event(), id);

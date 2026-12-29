@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -9,8 +9,12 @@ import { verifiedSnapshot } from "./verified-snapshot";
 
 const execute = promisify(execFile);
 const terminalCommand = "ao remote-host terminal";
-// One line is one terminal frame. The relay on the host keeps the same cap.
-const frameLimit = 64 * 1024;
+// Frames toward the host keep the cap its relay enforces. The daemon merges
+// PTY output into frames of up to 256 KiB before base64, so a frame from the
+// host is several times larger.
+const sendLimit = 64 * 1024;
+const outputLimit = 512 * 1024;
+const sessionLimit = 128;
 const sessionId = /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/;
 
 export function isLocalTarget(value: unknown): value is SshTarget {
@@ -51,7 +55,12 @@ async function readViaSsh(target: SshTarget) {
 	return stdout;
 }
 
-type TerminalProcess = { stdin: NodeJS.WritableStream | null; stdout: NodeJS.ReadableStream | null; kill(): void };
+type TerminalProcess = {
+	stdin: NodeJS.WritableStream | null;
+	stdout: NodeJS.ReadableStream | null;
+	kill(): void;
+	onExit(callback: (code: number | null) => void): void;
+};
 
 // The only variable input is the request line: the daemon's identity stays
 // pinned in this process and the session comes from its verified snapshot.
@@ -66,11 +75,33 @@ export function terminalInvocation(target: SshTarget, session: string, expectHos
 
 type TerminalCall = ReturnType<typeof terminalInvocation>;
 
+// A process that could not start failed the way ssh reports it.
+export function terminalProcess(child: Pick<ChildProcess, "stdin" | "stdout" | "kill" | "on">): TerminalProcess {
+	return {
+		stdin: child.stdin,
+		stdout: child.stdout,
+		kill: () => {
+			child.kill();
+		},
+		onExit: (callback) => {
+			// A process reports its end once.
+			let reported = false;
+			const report = (code: number | null) => {
+				if (reported) return;
+				reported = true;
+				callback(code);
+			};
+			child.on("error", () => report(255));
+			child.on("exit", report);
+		},
+	};
+}
+
 // StrictHostKeyChecking=yes refuses an unknown or changed key without a prompt.
 function openTerminal(call: TerminalCall): TerminalProcess {
 	const child = spawn("/usr/bin/ssh", call.args, call.options);
 	child.stdin?.on("error", () => undefined);
-	return child;
+	return terminalProcess(child);
 }
 
 export function createSshBridge(run = readViaSsh) {
@@ -109,7 +140,7 @@ export function createSshTerminal(launch = openTerminal) {
 		child.kill();
 	};
 	return {
-		connect(call: TerminalCall, deliver: (frame: string | null) => void): number {
+		connect(call: TerminalCall, deliver: (frame: string | null, sshFailed?: boolean) => void): number {
 			const child = launch(call);
 			const id = ++next;
 			if (live) stop(live.child);
@@ -117,23 +148,45 @@ export function createSshTerminal(launch = openTerminal) {
 			if (!child.stdin || !child.stdout) {
 				live = null;
 				stop(child);
-				deliver(null);
+				deliver(null, true);
 				return id;
 			}
-			child.stdin.write(call.request);
-			// Every line is delivered before the end of output reports the close.
-			createInterface({ input: child.stdout }).on("line", (line) => {
-				if (live?.child === child && line.length <= frameLimit) deliver(line);
-			}).on("close", () => {
-				if (live?.child === child) {
-					live = null;
-					deliver(null);
-				}
+			// Every line is delivered before the end of the stream is reported,
+			// and ssh's own exit status tells a failed connection from a relay
+			// the host refused to run.
+			let ended = false;
+			let code: number | null | undefined;
+			let reported = false;
+			const finish = () => {
+				if (reported || !ended || code === undefined || live?.child !== child) return;
+				reported = true;
+				live = null;
+				deliver(null, code === 255);
+			};
+			child.onExit((exitCode) => {
+				code = exitCode;
+				finish();
 			});
+			createInterface({ input: child.stdout }).on("line", (line) => {
+				if (live?.child !== child) return;
+				if (line.length > outputLimit) {
+					// Not a frame the daemon sends. End the stream rather than
+					// lose output without a word.
+					live = null;
+					stop(child);
+					deliver(null);
+					return;
+				}
+				deliver(line);
+			}).on("close", () => {
+				ended = true;
+				finish();
+			});
+			child.stdin.write(call.request);
 			return id;
 		},
 		send: (id: number, frame: string, fromShell: boolean) => {
-			if (fromShell && live?.id === id && frame.length <= frameLimit) live.child.stdin?.write(`${frame}\n`);
+			if (fromShell && live?.id === id && frame.length <= sendLimit) live.child.stdin?.write(`${frame}\n`);
 		},
 		close: (id: number, fromShell: boolean) => {
 			if (!fromShell || live?.id !== id) return;
@@ -157,12 +210,14 @@ export function registerSshRead(
 		return read(target);
 	});
 	ipc.handle("local-ssh:terminal", (event, target: unknown, session, ...extra) => {
-		if (extra.length || !fromShell(event) || typeof session !== "string" || !sessionId.test(session) || !isLocalTarget(target)) return null;
+		// The host relay bounds the session id the same way.
+		if (extra.length || !fromShell(event) || typeof session !== "string" || session.length > sessionLimit
+			|| !sessionId.test(session) || !isLocalTarget(target)) return null;
 		const expectHost = pin(target);
 		if (!expectHost) return null;
 		let id = 0;
-		id = terminal.connect(terminalInvocation(target, session, expectHost), (frame) => {
-			if (!event.sender.isDestroyed()) event.sender.send(`local-ssh:terminal:${id}`, frame);
+		id = terminal.connect(terminalInvocation(target, session, expectHost), (frame, sshFailed) => {
+			if (!event.sender.isDestroyed()) event.sender.send(`local-ssh:terminal:${id}`, frame, sshFailed);
 		});
 		return id;
 	});

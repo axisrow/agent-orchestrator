@@ -28,6 +28,6 @@ export interface SshTerminalBridge {
 	open(target: SshTarget, sessionId: string): Promise<number | null>;
 	send(id: number, frame: string): void;
 	close(id: number): void;
-	/** A null frame means the SSH channel ended. */
-	onFrame(id: number, listener: (frame: string | null) => void): () => void;
+	/** A null frame means the SSH channel ended; sshFailed is set when ssh itself reported the failure. */
+	onFrame(id: number, listener: (frame: string | null, sshFailed?: boolean) => void): () => void;
 }

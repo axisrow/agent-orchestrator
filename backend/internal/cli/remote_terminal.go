@@ -97,7 +97,8 @@ func (c *commandContext) dialTerminalMux(ctx context.Context) (muxConn, error) {
 	}
 	client := *c.deps.HTTPClient
 	client.Timeout = 0
-	conn, _, err := websocket.Dial(ctx, fmt.Sprintf("ws://%s:%d/mux", config.LoopbackHost, port), &websocket.DialOptions{HTTPClient: &client})
+	address := fmt.Sprintf("ws://%s:%d/mux", config.LoopbackHost, port)
+	conn, _, err := websocket.Dial(ctx, address, &websocket.DialOptions{HTTPClient: &client}) //nolint:bodyclose // the library closes the handshake body itself
 	if err != nil {
 		return nil, err
 	}
@@ -114,9 +115,12 @@ func (w websocketMuxConn) Read(ctx context.Context) (muxFrame, error) {
 	}
 	var frame muxFrame
 	if kind != websocket.MessageText {
-		return frame, errTerminalFrame
+		return muxFrame{}, errTerminalFrame
 	}
-	return frame, json.Unmarshal(data, &frame)
+	if err := json.Unmarshal(data, &frame); err != nil {
+		return muxFrame{}, err
+	}
+	return frame, nil
 }
 
 func (w websocketMuxConn) Write(ctx context.Context, frame muxFrame) error {
@@ -182,7 +186,7 @@ func relayTerminal(ctx context.Context, in io.Reader, out *bufio.Writer, request
 	if err == nil {
 		var conn muxConn
 		if conn, err = dial(ctx); err == nil {
-			defer conn.Close()
+			defer func() { _ = conn.Close() }()
 			ctx, cancel := context.WithCancel(ctx)
 			defer cancel()
 			go func() {
@@ -229,11 +233,12 @@ func writeTerminalFrames(ctx context.Context, out *bufio.Writer, conn muxConn, s
 	for {
 		frame, err := conn.Read(ctx)
 		if err != nil {
-			// The caller hung up, or the daemon closed a healthy stream.
-			if ctx.Err() != nil || websocket.CloseStatus(err) != -1 {
-				return nil
+			// Anything but the caller hanging up or the daemon closing a healthy
+			// stream is a failure the caller must hear about.
+			if ctx.Err() == nil && websocket.CloseStatus(err) == -1 {
+				return fmt.Errorf("%w: %w", errTerminalUnavailable, err)
 			}
-			return fmt.Errorf("%w: %w", errTerminalUnavailable, err)
+			break
 		}
 		switch frame.Ch {
 		case "terminal":
@@ -252,6 +257,7 @@ func writeTerminalFrames(ctx context.Context, out *bufio.Writer, conn muxConn, s
 			return nil
 		}
 	}
+	return nil
 }
 
 func sendTerminalFrames(ctx context.Context, in io.Reader, conn muxConn, session, handle string) error {

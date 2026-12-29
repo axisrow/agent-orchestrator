@@ -13,7 +13,13 @@ export class SshTerminalSocket {
 	private id: number | null = null;
 	private off: (() => void) | null = null;
 
-	constructor(bridge: SshTerminalBridge, target: SshTarget, sessionId: string, private refused: string) {
+	constructor(
+		bridge: SshTerminalBridge,
+		target: SshTarget,
+		sessionId: string,
+		private refused: string,
+		private unreachable: string,
+	) {
 		this.bridge = bridge;
 		bridge.open(target, sessionId).then(
 			(id) => {
@@ -24,11 +30,11 @@ export class SshTerminalSocket {
 				}
 				if (id === null) return this.refuse();
 				this.id = id;
-				this.off = bridge.onFrame(id, (frame) => {
+				this.off = bridge.onFrame(id, (frame, sshFailed) => {
 					if (this.readyState === 0) {
 						// The host answered without a terminal: the account may not
 						// run the relay. That is a refusal, not a line that dropped.
-						if (frame === null) return this.refuse();
+						if (frame === null) return this.refuse(sshFailed === true);
 						// The first frame means SSH, the host and the daemon all answered.
 						this.readyState = 1;
 						this.emit("open");
@@ -63,14 +69,14 @@ export class SshTerminalSocket {
 
 	// A bridge the main process or the host refused is reported as an error,
 	// never as a plain drop, which the attachment would retry forever.
-	private refuse() {
+	private refuse(sshFailed = false) {
 		// Detach the bridge first: the "open" below releases the queued open
 		// frame, which a host that refused must never receive.
 		const id = this.id;
 		this.id = null;
 		this.readyState = 1;
 		this.emit("open");
-		this.emit("message", JSON.stringify({ ch: "terminal", type: "error", error: this.refused }));
+		this.emit("message", JSON.stringify({ ch: "terminal", type: "error", error: sshFailed ? this.unreachable : this.refused }));
 		this.close();
 		if (id !== null) this.bridge.close(id);
 	}
@@ -81,10 +87,16 @@ export class SshTerminalSocket {
 }
 
 // createTerminalMux builds its transport with new, so bind the target here.
-export function sshTerminalSocket(bridge: SshTerminalBridge, target: SshTarget, sessionId: string, refused: string) {
+export function sshTerminalSocket(
+	bridge: SshTerminalBridge,
+	target: SshTarget,
+	sessionId: string,
+	refused: string,
+	unreachable: string,
+) {
 	return class extends SshTerminalSocket {
 		constructor() {
-			super(bridge, target, sessionId, refused);
+			super(bridge, target, sessionId, refused, unreachable);
 		}
 	};
 }

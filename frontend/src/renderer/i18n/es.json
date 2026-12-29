@@ -311,6 +311,7 @@
 	"home.sshTerminal": "Abrir terminal",
 	"home.sshTerminalHint": "Vista de solo lectura del terminal de esta sesión. La escritura está desactivada.",
 	"home.sshTerminalUnavailable": "El host no proporcionó este terminal. Comprueba que su cuenta SSH permita ao remote-host terminal.",
+	"home.sshTerminalUnreachable": "SSH no pudo conectar con este host. Comprueba el puerto, el usuario, la clave de confianza del host y el agente SSH.",
 	"home.sshTerminalBack": "Atrás",
 	"home.localDocker": "Docker local · Solo lectura",
 	"home.dockerApi": "API v{{version}}",

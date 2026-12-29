@@ -8,7 +8,7 @@ const target: SshTarget = { host: "127.0.0.1", port: 24817, user: "fixture" };
 const settle = () => new Promise<void>((resolve) => { setTimeout(resolve, 0); });
 
 function fakeBridge(id: number | null) {
-	const receive = new Map<number, (frame: string | null) => void>();
+	const receive = new Map<number, (frame: string | null, sshFailed?: boolean) => void>();
 	const sent: string[] = [];
 	const bridge: SshTerminalBridge = {
 		open: vi.fn(async () => id),
@@ -20,7 +20,9 @@ function fakeBridge(id: number | null) {
 }
 
 function overSsh(bridge: SshTerminalBridge) {
-	return createTerminalMux("ssh", sshTerminalSocket(bridge, target, "s1", "refused") as unknown as typeof WebSocket);
+	return createTerminalMux(
+		"ssh", sshTerminalSocket(bridge, target, "s1", "refused", "unreachable") as unknown as typeof WebSocket,
+	);
 }
 
 it("carries the daemon's frames over one bridge and closes it when the channel ends", async () => {
@@ -49,7 +51,11 @@ it("carries the daemon's frames over one bridge and closes it when the channel e
 	mux.dispose();
 });
 
-it.each([false, true])("reports a refusal once instead of a drop the attachment would retry (answered: %s)", async (answered) => {
+it.each([
+	{ name: "a bridge refused by the main process", answered: false, sshFailed: false, error: "refused" },
+	{ name: "a host that closed before its first frame", answered: true, sshFailed: false, error: "refused" },
+	{ name: "a failed SSH connection", answered: true, sshFailed: true, error: "unreachable" },
+])("reports $name once instead of a drop the attachment would retry", async ({ answered, sshFailed, error }) => {
 	const { bridge, sent, receive } = fakeBridge(answered ? 7 : null);
 	const mux = overSsh(bridge);
 	const errors: string[] = [];
@@ -58,9 +64,8 @@ it.each([false, true])("reports a refusal once instead of a drop the attachment 
 	mux.onConnectionChange((state) => { states.push(state); });
 	mux.open("s1", 80, 24);
 	await settle();
-	// A host whose output ends before its first frame refused the relay.
-	if (answered) receive.get(7)!(null);
-	expect(errors).toEqual(["refused"]);
+	if (answered) receive.get(7)!(null, sshFailed);
+	expect(errors).toEqual([error]);
 	expect(states).toEqual(["open", "closed"]);
 	expect(sent).toEqual([]);
 	// A bridge that was opened is released with the pane.
@@ -77,7 +82,7 @@ it("releases a bridge that answers after the pane already closed", async () => {
 		close,
 		onFrame: vi.fn(),
 	};
-	const socket = new (sshTerminalSocket(bridge, target, "s1", "refused"))();
+	const socket = new (sshTerminalSocket(bridge, target, "s1", "refused", "unreachable"))();
 	socket.close();
 	answer(9);
 	await settle();

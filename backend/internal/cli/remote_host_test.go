@@ -347,9 +347,9 @@ func TestRemoteTerminalHandle(t *testing.T) {
 			}
 			// A live session is probed again before the caller may connect.
 			wantProbes := 1
-			if tc.wantErr == nil || (tc.wantErr == errTerminalHost && tc.reads > 0) {
+			if tc.wantErr == nil || (errors.Is(tc.wantErr, errTerminalHost) && tc.reads > 0) {
 				wantProbes = 2
-			} else if tc.wantErr == errTerminalRequest {
+			} else if errors.Is(tc.wantErr, errTerminalRequest) {
 				wantProbes = 0
 			}
 			if *probes != wantProbes {
@@ -554,7 +554,7 @@ func TestRemoteTerminalRelay(t *testing.T) {
 			var out bytes.Buffer
 			err := relayTerminal(t.Context(), in, bufio.NewWriter(&out), tc.request, read, func(context.Context) (muxConn, error) {
 				dialed = true
-				if tc.wantErr == errTerminalUnavailable {
+				if errors.Is(tc.wantErr, errTerminalUnavailable) {
 					return nil, errors.New("dial tcp 127.0.0.1:4317: private detail")
 				}
 				return conn, nil
