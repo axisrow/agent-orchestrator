@@ -2262,3 +2262,94 @@ func TestTurnUsageReportInterfaceReadOnlyAcceptance(t *testing.T) {
 		t.Fatalf("empty report mismatch:\n got:\n%s\nwant:\n%s", empty, wantEmpty)
 	}
 }
+
+// The session turn read scoping: only the session's own durable turns, oldest
+// first, rolled-back work excluded, timestamps round-tripped into the reducer.
+// The read provably writes nothing.
+func TestListTurnsForSessionScopesAndFeedsReducerReadOnly(t *testing.T) {
+	s, dataDir := newUsageTestStore(t)
+	ctx := context.Background()
+	now := time.Unix(1700000000, 0).UTC()
+	seedProject(t, s, "usage")
+	rec := sampleRecord("usage")
+	rec.Mode = domain.SessionModeChat
+	sess, err := s.CreateSession(ctx, rec)
+	mustNoError(t, err, "create report session")
+	otherRec := sampleRecord("usage")
+	otherRec.Mode = domain.SessionModeChat
+	other, err := s.CreateSession(ctx, otherRec)
+	mustNoError(t, err, "create other session")
+	conversation, err := s.CreateConversation(ctx, "conv-1", domain.ConversationScopeSession, "usage", sess.ID, now)
+	mustNoError(t, err, "create conversation")
+	otherConversation, err := s.CreateConversation(ctx, "conv-2", domain.ConversationScopeSession, "usage", other.ID, now)
+	mustNoError(t, err, "create other conversation")
+	mustNoError(t, s.ClaimChatControllerGeneration(ctx, sess.ID, "gen-1"), "claim controller generation")
+	mustNoError(t, s.ClaimChatControllerGeneration(ctx, other.ID, "gen-2"), "claim other controller generation")
+
+	appendTurn := func(conv string, session domain.SessionID, id, generation string, at time.Time) {
+		t.Helper()
+		created, err := s.AppendUserMessage(ctx, conv, session, generation, domain.ConversationMessage{
+			ID: id + "-msg", Text: "prompt " + id, Origin: domain.MessageOriginHuman,
+		}, id, at)
+		if err != nil || !created {
+			t.Fatalf("append %s: created=%v err=%v", id, created, err)
+		}
+	}
+	completedStart := now.Add(-30 * time.Minute)
+	completedEnd := now.Add(-28 * time.Minute)
+	appendTurn(conversation.ID, sess.ID, "turn-1", "gen-1", completedStart.Add(-time.Minute))
+	mustNoError(t, s.BindTurnToProvider(ctx, "turn-1", "provider-turn-1", completedStart), "bind turn-1")
+	mustNoError(t, s.SettleTurn(ctx, conversation.ID, "provider-turn-1", domain.TurnStateCompleted, "", completedEnd), "settle turn-1")
+	runningStart := now.Add(-20 * time.Minute)
+	appendTurn(conversation.ID, sess.ID, "turn-2", "gen-1", runningStart)
+	mustNoError(t, s.BindTurnToProvider(ctx, "turn-2", "provider-turn-2", runningStart), "bind turn-2")
+	appendTurn(conversation.ID, sess.ID, "turn-3", "gen-1", now.Add(-5*time.Minute))
+	appendTurn(conversation.ID, sess.ID, "turn-4", "gen-1", now.Add(-4*time.Minute))
+	mustNoError(t, s.BindTurnToProvider(ctx, "turn-4", "provider-turn-4", now.Add(-4*time.Minute)), "bind turn-4")
+	mustNoError(t, s.SettleTurn(ctx, conversation.ID, "provider-turn-4", domain.TurnStateCompleted, "", now.Add(-3*time.Minute)), "settle turn-4")
+	if rolled, err := s.RollbackTurns(ctx, conversation.ID, "turn-4", now); err != nil || rolled == 0 {
+		t.Fatalf("rollback turn-4: rolled=%d err=%v", rolled, err)
+	}
+	appendTurn(otherConversation.ID, other.ID, "turn-other", "gen-2", now.Add(-time.Minute))
+	mustNoError(t, s.BindTurnToProvider(ctx, "turn-other", "provider-turn-other", now), "bind other turn")
+
+	raw, err := sql.Open("sqlite", "file:"+filepath.Join(dataDir, "ao.db"))
+	mustNoError(t, err, "open raw sqlite")
+	t.Cleanup(func() { _ = raw.Close() })
+	before, versionBefore := usageTestDBFingerprint(t, dataDir, raw)
+
+	turns, err := s.ListTurnsForSession(ctx, sess.ID)
+	mustNoError(t, err, "list turns for session")
+	ids := make([]string, 0, len(turns))
+	for _, turn := range turns {
+		ids = append(ids, turn.ID)
+	}
+	if !reflect.DeepEqual(ids, []string{"turn-1", "turn-2", "turn-3"}) {
+		t.Fatalf("ids=%v, want own turns oldest first without the rolled-back one", ids)
+	}
+	if turns[0].State != domain.TurnStateCompleted || turns[1].State != domain.TurnStateRunning || turns[2].State != domain.TurnStateQueued {
+		t.Fatalf("states=%v, want the durable states round-tripped", ids)
+	}
+	if !turns[0].StartedAt.Equal(completedStart) || !turns[0].CompletedAt.Equal(completedEnd) {
+		t.Fatalf("turn-1 timing=(%v,%v), want start and completion round-tripped", turns[0].StartedAt, turns[0].CompletedAt)
+	}
+
+	repeat, err := s.ListTurnsForSession(ctx, sess.ID)
+	mustNoError(t, err, "repeat list turns for session")
+	after, versionAfter := usageTestDBFingerprint(t, dataDir, raw)
+	if !reflect.DeepEqual(turns, repeat) || before != after || versionBefore != versionAfter {
+		t.Fatalf("read not stable or not read-only: equal=%v db=%s->%s dataVersion=%d->%d",
+			reflect.DeepEqual(turns, repeat), before[:12], after[:12], versionBefore, versionAfter)
+	}
+
+	metrics := session.ReduceTurnMetrics(turns, nil, now, 0)
+	if metrics.Turns != 3 || metrics.TurnsByState[domain.TurnStateCompleted] != 1 ||
+		metrics.TurnsByState[domain.TurnStateRunning] != 1 || metrics.TurnsByState[domain.TurnStateQueued] != 1 {
+		t.Fatalf("metrics=%+v, want one turn per state", metrics)
+	}
+	if metrics.TimedTurns != 1 || metrics.TotalWallMS != int64(2*time.Minute/time.Millisecond) ||
+		metrics.TurnsMissingTiming != 0 || metrics.StalledRunning != 1 ||
+		metrics.MaxRunningSilenceMS != int64(20*time.Minute/time.Millisecond) {
+		t.Fatalf("timing metrics=%+v, want one timed turn, one stalled run, no missing timing", metrics)
+	}
+}

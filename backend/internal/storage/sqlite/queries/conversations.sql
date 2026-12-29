@@ -905,6 +905,16 @@ ORDER BY conversation_turns.requested_at, conversation_turns.rowid;
 
 -- The latest non-discarded turn uses the same active lineage and ordering as
 -- SelectConversationTurns, independently of where late timeline items occur.
+-- name: ListTurnsForSession :many
+-- Read-only session-level report input: every durable turn this session
+-- handled, across its conversations and branches, oldest first. Rolled-back
+-- turns stay out: the agent does not remember that work, and the report must
+-- not resurrect it.
+SELECT conversation_turns.* FROM conversation_turns
+WHERE conversation_turns.handled_by_session_id = sqlc.arg(session_id)
+  AND conversation_turns.rolled_back_at IS NULL
+ORDER BY conversation_turns.id;
+
 -- name: SelectLatestConversationTurn :one
 WITH RECURSIVE active_path(branch_id, max_sequence) AS (
     SELECT conversations.active_branch_id, CAST(NULL AS INTEGER)

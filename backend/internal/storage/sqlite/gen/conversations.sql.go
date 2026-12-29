@@ -1394,6 +1394,62 @@ func (q *Queries) ListInterruptedSessions(ctx context.Context, jsonEach interfac
 	return items, nil
 }
 
+const listTurnsForSession = `-- name: ListTurnsForSession :many
+SELECT conversation_turns.id, conversation_turns.conversation_id, conversation_turns.handled_by_session_id, conversation_turns.provider_turn_id, conversation_turns.controller_generation, conversation_turns.state, conversation_turns.error_message, conversation_turns.requested_at, conversation_turns.started_at, conversation_turns.completed_at, conversation_turns.diff_json, conversation_turns.rolled_back_at, conversation_turns.plan_json, conversation_turns.branch_id, conversation_turns.promotion_started_at, conversation_turns.promoted_to_turn_id, conversation_turns.retry_of_turn_id, conversation_turns.handled_by_review_id, conversation_turns.failure_code FROM conversation_turns
+WHERE conversation_turns.handled_by_session_id = ?1
+  AND conversation_turns.rolled_back_at IS NULL
+ORDER BY conversation_turns.id
+`
+
+// The latest non-discarded turn uses the same active lineage and ordering as
+// SelectConversationTurns, independently of where late timeline items occur.
+// Read-only session-level report input: every durable turn this session
+// handled, across its conversations and branches, oldest first. Rolled-back
+// turns stay out: the agent does not remember that work, and the report must
+// not resurrect it.
+func (q *Queries) ListTurnsForSession(ctx context.Context, sessionID domain.SessionID) ([]ConversationTurn, error) {
+	rows, err := q.db.QueryContext(ctx, listTurnsForSession, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ConversationTurn{}
+	for rows.Next() {
+		var i ConversationTurn
+		if err := rows.Scan(
+			&i.ID,
+			&i.ConversationID,
+			&i.HandledBySessionID,
+			&i.ProviderTurnID,
+			&i.ControllerGeneration,
+			&i.State,
+			&i.ErrorMessage,
+			&i.RequestedAt,
+			&i.StartedAt,
+			&i.CompletedAt,
+			&i.DiffJson,
+			&i.RolledBackAt,
+			&i.PlanJson,
+			&i.BranchID,
+			&i.PromotionStartedAt,
+			&i.PromotedToTurnID,
+			&i.RetryOfTurnID,
+			&i.HandledByReviewID,
+			&i.FailureCode,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listVisibleRunningTurnsForConversation = `-- name: ListVisibleRunningTurnsForConversation :many
 WITH RECURSIVE active_path(branch_id, max_sequence) AS (
     SELECT conversations.active_branch_id, CAST(NULL AS INTEGER)
@@ -3811,8 +3867,6 @@ ORDER BY conversation_turns.requested_at DESC, conversation_turns.rowid DESC
 LIMIT 1
 `
 
-// The latest non-discarded turn uses the same active lineage and ordering as
-// SelectConversationTurns, independently of where late timeline items occur.
 func (q *Queries) SelectLatestConversationTurn(ctx context.Context, conversationID string) (ConversationTurn, error) {
 	row := q.db.QueryRowContext(ctx, selectLatestConversationTurn, conversationID)
 	var i ConversationTurn
