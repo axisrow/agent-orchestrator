@@ -1,11 +1,11 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import type { DockerSnapshot, DockerTarget } from "../../shared/docker-snapshot";
+import type { HostSnapshot, DockerTarget } from "../../shared/host-snapshot";
 import { Button } from "./ui/button";
 
 export function DockerHostRead({ target }: { target: DockerTarget }) {
 	const { t } = useTranslation();
-	const [state, setState] = useState<"idle" | "loading" | "error" | DockerSnapshot>("idle");
+	const [state, setState] = useState<"idle" | "loading" | "error" | HostSnapshot>("idle");
 	async function read() {
 		setState("loading");
 		try {

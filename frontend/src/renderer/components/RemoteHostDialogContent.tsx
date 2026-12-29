@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import type { DockerTarget } from "../../shared/docker-snapshot";
+import type { DockerTarget } from "../../shared/host-snapshot";
 import { DockerHostRead } from "./DockerHostRead";
+import { SshForm } from "./SshRead";
 import { useTranslation } from "react-i18next";
 import { useCloudSession } from "../lib/cloud-session";
 import { useUiStore } from "../stores/ui-store";
@@ -19,8 +20,9 @@ function RemoteHostSetup() {
 		void window.ao?.localDocker?.target().then(setTarget).catch(() => setTarget(null));
 	}, []);
 	return <>
+		{window.ao?.readSshHost && <SshForm />}
 		{target && <DockerHostRead target={target} />}
-		<CloudHostSetup localAvailable={!!target} />
+		<CloudHostSetup localAvailable={!!target || !!window.ao?.readSshHost} />
 	</>;
 }
 
@@ -36,7 +38,7 @@ function CloudHostSetup({ localAvailable }: { localAvailable: boolean }) {
 	if (status !== "authenticated" || !session?.user.id) {
 		return localAvailable ? null : <p role="status">{t("home.remoteAccount")}</p>;
 	}
-	if (!developerMode) return <p role="status">{t("home.remoteDeveloper")}</p>;
+	if (!developerMode) return localAvailable ? null : <p role="status">{t("home.remoteDeveloper")}</p>;
 	return <RemoteHostsSettings titleHidden />;
 }
 

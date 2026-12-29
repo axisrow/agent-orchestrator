@@ -196,6 +196,7 @@ import {
 import { buildLinuxAppMenuTemplate, buildMacAppMenuTemplate, buildWindowsAppMenuTemplate } from "./main/menu";
 import { ancestorRepositorySetupWarning, resolveCheckedOutBranch, scanImportFolder } from "./main/import-folder-scan";
 import { parseOpenFolderPathArg } from "./main/open-folder-arg";
+import { registerSshRead } from "./main/ssh-read";
 import { registerDockerSnapshot } from "./main/docker-snapshot";
 import { registerRemotesIpc, remotesFilePath } from "./main/remotes-main";
 import { createLocalHostIdentity } from "./main/remote-request";
@@ -2841,6 +2842,7 @@ const remoteRegistry = new RemoteRegistry((entry) => {
 	return startRemoteProxy(entry, devUrl ? new URL(devUrl).origin : RENDERER_ORIGIN);
 });
 registerDockerSnapshot(ipcMain, getShellWebContents);
+registerSshRead(ipcMain, getShellWebContents);
 registerRemotesIpc(ipcMain, {
 	file: remotesFilePath(),
 	registry: remoteRegistry,

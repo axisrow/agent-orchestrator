@@ -65,3 +65,27 @@ it.each([
 	expect(remotes.connect).not.toHaveBeenCalled();
 	expect(useUiStore.getState().remoteHosts).toBe(false);
 });
+
+vi.mock("@tanstack/react-router", async (original) => ({
+	...await original<typeof import("@tanstack/react-router")>(),
+	useNavigate: () => vi.fn(),
+}));
+
+it("requires explicit SSH submission and reports failure without loading account hosts", async () => {
+	const previous = window.ao;
+	const readSshHost = vi.fn(async () => null);
+	try {
+		window.ao = { ...previous!, readSshHost };
+		openSetup(false);
+		expect(screen.getByLabelText("Host")).toHaveValue("127.0.0.1");
+		expect(readSshHost).not.toHaveBeenCalled();
+		fireEvent.change(screen.getByLabelText("Port"), { target: { value: "24817" } });
+		fireEvent.change(screen.getByLabelText("User"), { target: { value: "fixture" } });
+		fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+		expect(await screen.findByRole("alert")).toHaveTextContent("SSH");
+		expect(readSshHost).toHaveBeenCalledWith({ host: "127.0.0.1", port: 24817, user: "fixture" });
+		expect(remotes.list).not.toHaveBeenCalled();
+	} finally {
+		window.ao = previous;
+	}
+});

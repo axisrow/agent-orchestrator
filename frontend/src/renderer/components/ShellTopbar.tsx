@@ -190,7 +190,7 @@ export function ShellTopbar({
 					<div className="inline-flex min-w-0 items-center gap-1.5" data-testid="board-topbar-label">
 						<span className={cn(topbarProjectLabelClass, "inline-flex items-center gap-1.5")}>
 							<LayoutDashboard aria-hidden="true" className="size-icon-md" />
-							{t("shell.board")}
+							{location.pathname.startsWith("/ssh/") ? t("home.sshRead") : t("shell.board")}
 							{hostId ? <span className="truncate text-muted-foreground">· {labelForHost(hostId) ?? hostId}</span> : null}
 						</span>
 					</div>

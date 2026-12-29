@@ -3,7 +3,7 @@ export interface DockerTarget {
 	hostId: string;
 }
 
-export interface DockerSnapshot {
+export interface HostSnapshot {
 	hostId: string;
 	apiVersion: 1;
 	projects: { id: string; name: string }[];
@@ -12,5 +12,13 @@ export interface DockerSnapshot {
 
 export interface LocalDocker {
 	target(): Promise<DockerTarget | null>;
-	read(): Promise<DockerSnapshot | null>;
+	read(): Promise<HostSnapshot | null>;
 }
+
+export interface SshTarget {
+	host: string;
+	port: number;
+	user: string;
+}
+
+export type ReadSshHost = (target: SshTarget) => Promise<HostSnapshot | null>;

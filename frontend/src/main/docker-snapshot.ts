@@ -1,9 +1,10 @@
+import { verifiedSnapshot } from "./verified-snapshot";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { promisify } from "node:util";
 import type { IpcMain, WebContents } from "electron";
-import type { DockerSnapshot, DockerTarget } from "../shared/docker-snapshot";
+import type { HostSnapshot, DockerTarget } from "../shared/host-snapshot";
 
 const execute = promisify(execFile);
 const inspect = "{{.Id}} {{.State.Running}} {{.State.StartedAt}} {{.Config.User}} {{.HostConfig.NetworkMode}} {{.HostConfig.Privileged}} {{len .Mounts}}";
@@ -26,14 +27,7 @@ async function docker(args: string[]): Promise<string> {
 	return stdout.trim();
 }
 
-function field(value: unknown): string {
-	if (typeof value !== "string" || !value.trim() || value.length > 512 || /[\p{Cc}\p{Cf}]/u.test(value)) {
-		throw new Error("Invalid AO field");
-	}
-	return value;
-}
-
-export async function readDockerSnapshot(target: DockerTarget, run = docker): Promise<DockerSnapshot> {
+export async function readDockerSnapshot(target: DockerTarget, run = docker): Promise<HostSnapshot> {
 	const { hostId, containerId } = target;
 	const endpoint = await run(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]);
 	if (endpoint !== "unix:///var/run/docker.sock" && endpoint !== `unix://${homedir()}/.docker/run/docker.sock`) {
@@ -46,14 +40,8 @@ export async function readDockerSnapshot(target: DockerTarget, run = docker): Pr
 	if (id !== containerId || running !== "true" || !started || !/^[1-9]\d*(?::[1-9]\d*)?$/.test(user)
 		|| network !== "none" || privileged !== "false" || mounts !== "0") throw new Error("Unsupported container");
 	const raw = await run([...local, "exec", containerId, "ao", "remote-host", "snapshot", "--expect-host", hostId]);
-	const data = JSON.parse(raw) as DockerSnapshot;
-	if (data.hostId !== hostId || data.apiVersion !== 1 || !Array.isArray(data.projects) || !Array.isArray(data.sessions)
-		|| before !== await check()) throw new Error("Unverified AO installation");
-	return {
-		hostId, apiVersion: 1,
-		projects: data.projects.map(p => ({ id: field(p.id), name: field(p.name) })),
-		sessions: data.sessions.map(s => ({ id: field(s.id), projectId: field(s.projectId) })),
-	};
+	if (before !== await check()) throw new Error("Container changed");
+	return verifiedSnapshot(raw, hostId);
 }
 
 export function registerDockerSnapshot(ipc: IpcMain, shell: () => WebContents | null) {
