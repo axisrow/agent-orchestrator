@@ -122,10 +122,13 @@ export function parsePreviewUrl(raw) {
 // loopback URL could point at any local service (or the real daemon on 3001),
 // so before navigating we require an explicit identity handshake: the target
 // must answer /healthz by echoing a one-shot probe, proving it is an isolated
-// web:preview instance and not something else. Redirects are refused.
-// ponytail: probe-level redirect check; a server that redirects only the
-// navigation target but not /healthz would still pass — add a post-goto URL
-// assertion if that ever matters in practice.
+// web:preview instance and not something else. Redirects are refused: the
+// health probe is fetched with manual redirects, and a navigation-time route
+// guard aborts any request that leaves the verified origin before the browser
+// follows it. The navigation target itself is probed before the browser
+// launches (refuseRedirectingPreviewTarget): Chromium retries aborted
+// main-frame navigations, so the redirect is refused before goto, and the
+// route guard plus post-goto assertion are the in-browser backstop.
 export async function verifyExternalPreviewIdentity(baseUrl) {
 	const parsed = new URL(baseUrl);
 	if (parsed.port === "3001") {
@@ -154,6 +157,39 @@ export async function verifyExternalPreviewIdentity(baseUrl) {
 		throw new Error(`Refusing --url: ${baseUrl} did not echo the preview identity probe; refusing unknown loopback service.`);
 	}
 	return true;
+}
+
+// The browser requests the server root ("/") for any hash route, so a 3xx
+// there would redirect the main frame before the route guard could help
+// cleanly (Chromium retries aborted main-frame navigations). Refuse it before
+// the browser ever navigates.
+async function refuseRedirectingPreviewTarget(baseUrl) {
+	let response;
+	try {
+		response = await fetch(`${baseUrl}/`, { redirect: "manual" });
+	} catch (error) {
+		throw new Error(`--url ${baseUrl} navigation target is not reachable: ${error instanceof Error ? error.message : String(error)}`);
+	}
+	if (response.status >= 300 && response.status < 400) {
+		throw new Error(`Refusing --url: ${baseUrl}/ answered with redirect ${response.status}; navigation redirects are not allowed.`);
+	}
+	if (response.status !== 200) {
+		throw new Error(`Refusing --url: ${baseUrl}/ answered ${response.status}; expected 200 from a web:preview server.`);
+	}
+}
+
+// Throws when the browser landed outside the verified preview origin — the
+// last-line check behind the --url route guard.
+export function assertSameOriginNavigation(currentUrl, expectedOrigin) {
+	let origin = "";
+	try {
+		origin = new URL(currentUrl).origin;
+	} catch {}
+	if (origin !== expectedOrigin) {
+		throw new Error(
+			`Refusing --url: navigation left the verified preview origin (landed on ${origin || currentUrl}); cross-origin or unexpected navigation targets are not allowed.`,
+		);
+	}
 }
 
 function parseNumberOption(raw, flag, { min, max, integer = false }) {
@@ -653,7 +689,9 @@ async function main() {
 
 		trace("starting server and browser");
 		const serverPromise = options.url
-			? verifyExternalPreviewIdentity(options.url).then(() => ({
+			? verifyExternalPreviewIdentity(options.url)
+				.then(() => refuseRedirectingPreviewTarget(options.url))
+				.then(() => ({
 					server: null,
 					url: options.url,
 					port: Number(new URL(options.url).port),
@@ -686,6 +724,7 @@ async function main() {
 		trace("creating page and navigating");
 
 		const targetUrl = `${startedServer.url}/#${options.route}`;
+		const previewOrigin = options.url ? new URL(startedServer.url).origin : null;
 
 		const openContext = async () => {
 			const ctx = await browser.newContext({
@@ -694,6 +733,15 @@ async function main() {
 				colorScheme: options.theme,
 			});
 			if (options.url) {
+				// Abort any request that leaves the verified preview origin before the
+				// browser follows it (e.g. a 302 from the navigation target).
+				await ctx.route("**/*", (route) => {
+					let origin = "";
+					try {
+						origin = new URL(route.request().url()).origin;
+					} catch {}
+					return origin === previewOrigin ? route.continue() : route.abort("blockedbyclient");
+				});
 				await ctx.addInitScript(
 					({ theme, style }) => {
 						try {
@@ -723,6 +771,7 @@ async function main() {
 				const context = await openContext();
 				const page = await context.newPage();
 				await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
+				if (previewOrigin) assertSameOriginNavigation(page.url(), previewOrigin);
 				await new Promise((resolve) => browser.once("disconnected", resolve));
 				await cleanup();
 				return;
@@ -744,7 +793,13 @@ async function main() {
 			});
 		}
 
-		await page.goto(targetUrl, { waitUntil: "commit", timeout: options.timeout });
+		try {
+			await page.goto(targetUrl, { waitUntil: "commit", timeout: options.timeout });
+		} catch (error) {
+			if (previewOrigin) assertSameOriginNavigation(page.url(), previewOrigin);
+			throw error;
+		}
+		if (previewOrigin) assertSameOriginNavigation(page.url(), previewOrigin);
 		trace("committed navigation, waiting for app ready");
 		await waitForAppReady(page, options);
 		trace("app ready");
