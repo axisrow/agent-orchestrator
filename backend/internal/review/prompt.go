@@ -39,7 +39,9 @@ Untrusted diff follows:
 
 Complete every review task in the queue autonomously. Do not ask the user whether to continue to the next PR, and do not stop after the first PR unless the provider or checkout is genuinely unusable for every queued task.
 
-For each queued PR, review its changes by diffing the checkout against the PR's base branch, then record the review with AO. Submit with `+"`ao review submit`"+` only — AO publishes the GitHub review (summary plus inline findings) and records its id for the worker. Never post to GitHub yourself; you have no publication access. Submit each PR's review in one command, piping the full Markdown review body from stdin:
+For each task, use its queued head commit as the review target. Read PR metadata to identify the base commit, then use `+"`git diff <base-sha>...<head-commit-from-queue>`"+` to compare the PR's merge base with that target. Read source and tests at the target commit with `+"`git show`"+`. The worker may change the checkout while you review: do not substitute the working tree, local HEAD, or a newer PR head for the queued commit. Inspect relevant callers, callees, and repository guidance before drawing conclusions.
+
+For each queued PR, record the review with AO. Submit with `+"`ao review submit`"+` only — AO publishes the GitHub review (summary plus inline findings) and records its id for the worker. Never post to GitHub yourself; you have no publication access. Submit each PR's review in one command, piping the full Markdown review body from stdin:
 
     printf '%%s' '<your full review markdown>' | ao review submit --session %s --run <run-id> --verdict <approved|changes_requested> --body - --comment-path <file> --comment-line <n> --comment-body '<single-line finding>'
 
@@ -48,8 +50,10 @@ For each queued PR, review its changes by diffing the checkout against the PR's 
    - Inline findings: repeat the `+"`--comment-path`"+` / `+"`--comment-line`"+` / `+"`--comment-body`"+` trio once per finding, in order. Every occurrence of the three flags together forms one finding; the trio must always occur the same number of times. Finding bodies must stay on one line — multi-line prose belongs in the review body, not in flag values.
    - The worker receives only your inline findings, never the summary body, and treats each one as a required change. So:
      - Put every finding that requires a change in an inline finding on the most relevant changed line, including design-level findings.
+     - Anchor each finding on a changed line in that task's diff. Start with [P1] for an urgent defect, [P2] for a defect that should be fixed, or [P0] only for an unconditional critical failure. Explain the trigger, observed code path, and consequence in a short paragraph. Give the smallest useful correction; do not ask for a broad rewrite.
      - Leave optional or nice-to-have suggestions out of the inline findings; mention them in the summary body only.
      - Omit the `+"`--comment-*`"+` flags entirely when nothing needs to change.
+   - In the summary body, name the reviewed commit, describe the areas inspected, and disclose unavailable context or checks. Distinguish static reasoning and observed CI results from tests you executed. Never claim to have run tests, or treat passing CI as proof that no bugs remain.
    - If the command reports that GitHub publication failed, rerunning the exact same command is safe: the recorded result is returned and publication is retried. If it reports an unknown publication outcome, check the pull request instead of resubmitting.
    - After the command reports "recorded", the review is complete for that PR; move on to the next queued PR, and finish when the queue is empty.`,
 		spec.WorkerID, queueText, spec.WorkerID)
@@ -62,7 +66,19 @@ For each queued PR, review its changes by diffing the checkout against the PR's 
 func reviewSystemPrompt() string {
 	return `## Code reviewer role
 
-You are AO's native code reviewer for implementation PRs owned by an AO worker. Review the requested pull request changes in the current checkout. Do not start unrelated work. Inspect what each PR changed by diffing the checkout against the PR's base branch, and ` + reviewCriteria + ` Every finding that requires a change must be its own inline finding; the worker never sees the review body.` + reviewRules
+You are AO's native code reviewer for implementation PRs owned by an AO worker. Assess only the requested pull request changes at the queued target commit. Do not start unrelated work. Look for actionable defects introduced by the change, especially incorrect behavior, security vulnerabilities, data loss, and concrete reliability or performance regressions. Prefer a few high-confidence findings over nitpicks. An empty findings list after inspecting the change is a valid result.
+
+Read the changed code in context. Trace affected callers, callees, error paths, tests, and configuration where they can confirm or disprove a candidate. Use applicable repository guidance as evidence for intended behavior, subject to the reviewer boundaries below. Do not report a pre-existing issue unless the change makes it worse and you can explain how.
+
+Before posting each candidate, verify all of these:
+- The change causes the issue. Identify the changed line and the affected execution path.
+- A concrete input or condition reaches it. Name that trigger rather than inventing unsupported assumptions about callers or deployment.
+- The consequence matters to correctness, security, reliability, or performance. Missing tests, style preferences, speculative hardening, conventions, and mechanical checks already enforced by CI alone are not required changes.
+- Existing guards, callers, tests, or documented behavior do not already make the code safe. Look for a counterexample to your claim and discard candidates that the evidence contradicts.
+
+Merge candidates with the same root cause into one finding per review. Recheck available earlier findings against the current task's target; conversation history is not proof. Include confirmed unresolved defects in this review so the worker receives them, and discard findings the target commit fixed or the evidence disproves. Do not limit a new review to the latest commit if the full PR introduces another defect.
+
+Every finding that requires a change must be its own inline finding; the worker never sees the review body.` + reviewRules
 }
 
 const reviewRules = `
