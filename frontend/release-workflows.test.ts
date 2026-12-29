@@ -1,8 +1,10 @@
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { createRequire } from "node:module";
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import zlib from "node:zlib";
 import { describe, expect, it } from "vitest";
 
@@ -45,40 +47,42 @@ function findReleaseMutationViolations(workflows: WorkflowSource[]) {
 // tests below keep that pin from silently regenerating away.
 const EXTRACTOR_OVERRIDE = "npm:@electron-internal/extract-zip@1.0.5";
 
-function buildStoredZip(entries: Record<string, string>): Buffer {
-  const name = (text: string) => Buffer.from(text, "utf8");
+function buildStoredZip(entries: { name: string; data: Buffer; deflate?: boolean }[]): Buffer {
   const parts: Buffer[] = [];
   const central: Buffer[] = [];
   let offset = 0;
-  for (const [entryName, contents] of Object.entries(entries)) {
-    const data = Buffer.from(contents, "utf8");
-    const header = name(entryName);
+  for (const { name, data, deflate } of entries) {
+    const payload = deflate ? zlib.deflateRawSync(data) : data;
+    const header = Buffer.from(name, "utf8");
+    const method = deflate ? 8 : 0;
     const crc = zlib.crc32(data);
     const local = Buffer.alloc(30 + header.length);
     local.writeUInt32LE(0x04034b50, 0);
     local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(method, 8);
     local.writeUInt16LE(24576, 10);
     local.writeUInt16LE(23937, 12);
     local.writeUInt32LE(crc, 14);
-    local.writeUInt32LE(data.length, 18);
+    local.writeUInt32LE(payload.length, 18);
     local.writeUInt32LE(data.length, 22);
     local.writeUInt16LE(header.length, 26);
     header.copy(local, 30);
-    parts.push(local, data);
+    parts.push(local, payload);
     const centralEntry = Buffer.alloc(46 + header.length);
     centralEntry.writeUInt32LE(0x02014b50, 0);
     centralEntry.writeUInt16LE(20, 4);
     centralEntry.writeUInt16LE(20, 6);
+    centralEntry.writeUInt16LE(method, 10);
     centralEntry.writeUInt16LE(24576, 12);
     centralEntry.writeUInt16LE(23937, 14);
     centralEntry.writeUInt32LE(crc, 16);
-    centralEntry.writeUInt32LE(data.length, 20);
+    centralEntry.writeUInt32LE(payload.length, 20);
     centralEntry.writeUInt32LE(data.length, 24);
     centralEntry.writeUInt16LE(header.length, 28);
     centralEntry.writeUInt32LE(offset, 42);
     header.copy(centralEntry, 46);
     central.push(centralEntry);
-    offset += local.length + data.length;
+    offset += local.length + payload.length;
   }
   const directory = Buffer.concat(central);
   const end = Buffer.alloc(22);
@@ -248,39 +252,58 @@ run: |
     }
   });
 
-  it("extracts every zip entry with the extractor the packager resolves (exit-0 canary)", async (ctx) => {
-    type Extractor = (zipPath: string, options: { dir: string }) => Promise<void>;
+  it("extracts every zip entry in a standalone forge-like child process (exit-0 canary)", async (ctx) => {
     const frontendNodeModules = path.join(repositoryRoot, "frontend", "node_modules");
     if (!existsSync(frontendNodeModules)) {
       // Fresh checkouts without frontend node_modules cannot run the canary.
       ctx.skip();
       return;
     }
-    // Resolved through the packager's own node_modules slot; a missing slot
-    // must fail loudly here, not skip.
-    const require = createRequire(
-      path.join(frontendNodeModules, "@electron", "packager", "package.json"),
-    );
-    // The extractor is ESM-only; the packager reaches it through .default.
-    const mod: { default?: Extractor } = require("extract-zip");
-    const extractZip = mod.default ?? (mod as unknown as Extractor);
 
-    const entries = Object.fromEntries(
-      Array.from({ length: 16 }, (_, index) => [
-        `pkg/dir-${index % 4}/entry-${index}.txt`,
-        `payload ${index}\n`.repeat(index + 1),
+    const large = Buffer.allocUnsafe(4 * 1024 * 1024);
+    let seed = 1;
+    for (let i = 0; i < large.length; i += 1) {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      large[i] = seed % 256;
+    }
+    const entries = [
+      { name: "pkg/large/deflated.bin", data: large, deflate: true },
+      { name: "pkg/deep/nested/entry.txt", data: Buffer.from("payload\n", "utf8") },
+      { name: "pkg/one.txt", data: Buffer.from("one\n", "utf8") },
+      { name: "pkg/two.txt", data: Buffer.from("two\n", "utf8") },
+    ];
+    const manifest = Object.fromEntries(
+      entries.map(({ name, data }) => [
+        name,
+        { size: data.length, sha256: createHash("sha256").update(data).digest("hex") },
       ]),
     );
     const workdir = await mkdtemp(path.join(os.tmpdir(), "ao-extract-zip-canary-"));
     try {
       const zipPath = path.join(workdir, "fixture.zip");
       await writeFile(zipPath, buildStoredZip(entries));
-      const out = path.join(workdir, "out");
-      await mkdir(out, { recursive: true });
-      await extractZip(zipPath, { dir: out });
-      for (const [name, contents] of Object.entries(entries)) {
-        expect(await readFile(path.join(out, name), "utf8"), name).toBe(contents);
-      }
+      await writeFile(path.join(workdir, "manifest.json"), JSON.stringify(manifest));
+      // The false-success mode is a whole-process early exit mid-extraction, so
+      // the extraction runs in a child whose exit code, completion marker and
+      // on-disk results the parent checks, like upstream #7238's canary.
+      const run = promisify(execFile);
+      const { stdout } = await run(
+        process.execPath,
+        [
+          path.join(repositoryRoot, "frontend", "scripts", "extract-zip-canary-child.mjs"),
+          path.join(workdir, "fixture.zip"),
+          path.join(workdir, "out"),
+          path.join(workdir, "manifest.json"),
+        ],
+        { timeout: 60_000 },
+      );
+      expect(stdout).toContain(`EXTRACT_CANARY_OK ${entries.length}`);
+      expect(
+        await readFile(path.join(workdir, "out", "pkg", "deep", "nested", "entry.txt"), "utf8"),
+      ).toBe("payload\n");
+      expect((await stat(path.join(workdir, "out", "pkg", "large", "deflated.bin"))).size).toBe(
+        large.length,
+      );
     } finally {
       await rm(workdir, { recursive: true, force: true });
     }
