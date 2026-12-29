@@ -84,3 +84,35 @@ func TestInterfaceTransitionsAllowSameModeOnlyForAnAccountMove(t *testing.T) {
 		t.Fatalf("active = %+v", active)
 	}
 }
+
+// A default points at future launches, not evidence that an unbound runtime
+// ever used it. Mid-generation moves and deleted accounts fail closed.
+func TestSessionQuotaAccountRequiresHistoricalExplicitBinding(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	p := domain.AgentAccountProviderClaude
+	t0 := time.Date(2026, 10, 14, 9, 0, 0, 0, time.UTC)
+	session := seedUsageSession(t, s, domain.HarnessClaudeCode)
+	for _, id := range []string{"quota-a", "quota-b"} {
+		mustNoError(t, s.CreateAgentAccount(ctx, domain.AgentAccount{ID: id, Provider: p, Home: "/synthetic/" + id, CreatedAt: t0}))
+	}
+	mustNoError(t, s.SetAgentAccountDefault(ctx, p, "quota-a"))
+	check := func(at time.Time, want string) {
+		t.Helper()
+		got, ok, err := s.GetSessionQuotaAccount(ctx, session.ID, p, at)
+		mustNoError(t, err)
+		if got != want || ok != (want != "") {
+			t.Fatalf("quota binding=%q ok=%v want %q", got, ok, want)
+		}
+	}
+	check(t0.Add(time.Hour), "")
+	mustNoError(t, s.BindSessionAgentAccount(ctx, session.ID, p, "quota-a", t0))
+	check(t0.Add(time.Hour), "quota-a")
+	mustNoError(t, s.SetAgentAccountDefault(ctx, p, "quota-b"))
+	check(t0.Add(time.Hour), "quota-a")
+	mustNoError(t, s.BindSessionAgentAccount(ctx, session.ID, p, "quota-b", t0.Add(2*time.Hour)))
+	check(t0.Add(time.Hour), "")
+	check(t0.Add(3*time.Hour), "quota-b")
+	mustNoError(t, s.DeleteAgentAccount(ctx, "quota-b"))
+	check(t0.Add(3*time.Hour), "")
+}

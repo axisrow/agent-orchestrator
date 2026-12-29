@@ -88,6 +88,9 @@ func startLifecycle(ctx context.Context, dataDir string, store *sqlite.Store, ru
 		// (fork issue #498) reads the same turn journal the failed-turn
 		// observer polls.
 		lifecycle.WithTurnEndDiagnostics(turnEndDiagnostics(agents)),
+		// A quota-interrupted turn resumes on evidence the daemon already
+		// holds (fork issue #678).
+		lifecycle.WithQuotaVerifier(lifecycle.NewSiblingQuotaEvidence(store, time.Now)),
 		lifecycle.WithDataDir(dataDir),
 	)
 	lcm := lifecycle.New(store, messenger, append(options, extra...)...)
@@ -323,6 +326,21 @@ func (m sessionLifecycleMessenger) Send(ctx context.Context, id domain.SessionID
 	return m.sessionLifecycle.Send(ctx, id, message, nil)
 }
 
+// quotaHeadSource reads a session's workspace through its own adapter. Local
+// git only: nothing is fetched, so a session interrupted offline is still
+// checked against the commit it is at.
+func quotaHeadSource(ws ports.WorkspaceObserver) lifecycle.QuotaHeadSource {
+	return func(ctx context.Context, rec domain.SessionRecord) (ports.WorkspaceObservation, error) {
+		return ws.ObserveWorkspace(ctx, ports.WorkspaceInfo{
+			Path:      rec.Metadata.WorkspacePath,
+			Branch:    rec.Metadata.Branch,
+			SessionID: rec.ID,
+			ProjectID: rec.ProjectID,
+			RepoPath:  rec.Metadata.WorkspaceRepoPath,
+		})
+	}
+}
+
 // telemetryEmitsSpawned reports whether the ao.session.spawned carrier event can
 // reach a sink under this config: product telemetry on and the event not on the
 // kill switch. When it cannot, session wiring leaves the GitHub identity resolver
@@ -483,6 +501,12 @@ func startSession(ctx context.Context, cfg config.Config, runtime runtimeselect.
 	reviewSvc := reviewsvc.New(reviewEngine, store, reviewOpts...)
 	mgr.SetReviewerTerminator(reviewSvc)
 	lcm.SetReviewerTeardown(reviewSvc) // #5948: lifecycle terminal writes also tear down the reviewer pane
+	lcm.SetQuotaHeadSource(quotaHeadSource(ws))
+	lcm.SetSemanticResumer(mgr)
+	lcm.SetStaleReviewRetirer(func(ctx context.Context, id domain.SessionID) error {
+		_, err := reviewSvc.Cancel(ctx, id)
+		return err
+	})
 	return sessionSvc, reviewSvc, mgr, nil
 }
 

@@ -16080,6 +16080,8 @@ components:
           type: integer
         reason:
           type: string
+        reconcile:
+          $ref: '#/components/schemas/DomainTurnReconcile'
         resetAt:
           format: date-time
           type:
@@ -16093,6 +16095,41 @@ components:
       - at
       - source
       - status
+      type: object
+    DomainTurnReconcile:
+      properties:
+        acceptedAt:
+          format: date-time
+          type:
+          - "null"
+          - string
+        at:
+          format: date-time
+          type: string
+        attempts:
+          type: integer
+        deliveryID:
+          type: string
+        headSHA:
+          type: string
+        mergeCommitSHA:
+          type: string
+        outcome:
+          type: string
+        prURL:
+          type: string
+        reason:
+          type: string
+        retryable:
+          type: boolean
+        reviewRetiredAt:
+          format: date-time
+          type:
+          - "null"
+          - string
+      required:
+      - at
+      - outcome
       type: object
     EndpointsResponse:
       properties:
