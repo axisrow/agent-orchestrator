@@ -68,11 +68,11 @@ func (s *Store) GetBatchIntakeItem(ctx context.Context, id domain.BatchIntakeIte
 		return domain.BatchIntakeItem{}, false, fmt.Errorf("get batch intake item %s: %w", id, err)
 	}
 	item := batchIntakeItemFromGen(row)
-	if facts, err := batchIntakeStoredPlanFacts(ctx, s.qr, id); err != nil {
+	facts, err := batchIntakeStoredPlanFacts(ctx, s.qr, id)
+	if err != nil {
 		return domain.BatchIntakeItem{}, false, err
-	} else {
-		item.Plan = facts
 	}
+	item.Plan = facts
 	return item, true, nil
 }
 
@@ -87,11 +87,11 @@ func (s *Store) GetBatchIntakeItemByClientRequest(ctx context.Context, clientReq
 		return domain.BatchIntakeItem{}, false, fmt.Errorf("get batch intake item by client request %s: %w", clientRequestID, err)
 	}
 	item := batchIntakeItemFromGen(row)
-	if facts, err := batchIntakeStoredPlanFacts(ctx, s.qr, item.ID); err != nil {
+	facts, err := batchIntakeStoredPlanFacts(ctx, s.qr, item.ID)
+	if err != nil {
 		return domain.BatchIntakeItem{}, false, err
-	} else {
-		item.Plan = facts
 	}
+	item.Plan = facts
 	return item, true, nil
 }
 
