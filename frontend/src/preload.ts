@@ -1,4 +1,4 @@
-import type { LocalDocker, ReadSshHost } from "./shared/host-snapshot";
+import type { LocalDocker, ReadSshHost, SshTarget, SshTerminalBridge } from "./shared/host-snapshot";
 import { contextBridge, ipcRenderer, webUtils } from "electron";
 import { linksExternalFromArgv, rightPanelExpandedFromArgv, terminalReadOnlyFromArgv } from "./shared/launch-env";
 import { APP_SHORTCUT_CHANNEL, CLOSE_SHELL_TERMINAL_SHORTCUT_CHANNEL, KEYBOARD_SHORTCUTS_HELP_CHANNEL, NEXT_SESSION_SHORTCUT_CHANNEL, NEXT_TAB_SHORTCUT_CHANNEL, NEW_SESSION_SHORTCUT_CHANNEL, NEW_SHELL_TERMINAL_SHORTCUT_CHANNEL, OPEN_SETTINGS_SHORTCUT_CHANNEL, PREVIOUS_SESSION_SHORTCUT_CHANNEL, PREVIOUS_TAB_SHORTCUT_CHANNEL, SET_CLOSE_SHELL_TERMINAL_SHORTCUT_ENABLED_CHANNEL, SET_TERMINAL_FOCUSED_CHANNEL, TERMINAL_FONT_SIZE_SHORTCUT_CHANNEL, type AppShortcutEvent, type KeybindingOverrides } from "./shared/shortcuts";
@@ -186,6 +186,24 @@ function isRendererQueuePurgeRequest(value: unknown): value is RendererTelemetry
 
 const api = {
 	readSshHost: ((target) => ipcRenderer.invoke("local-ssh:read", target)) as ReadSshHost,
+	sshTerminal: {
+		open: (target: SshTarget, sessionId: string) =>
+			ipcRenderer.invoke("local-ssh:terminal", target, sessionId) as Promise<number | null>,
+		send: (id: number, frame: string) => {
+			ipcRenderer.send("local-ssh:terminal:send", id, frame);
+		},
+		close: (id: number) => {
+			ipcRenderer.send("local-ssh:terminal:close", id);
+		},
+		onFrame: (id: number, listener: (frame: string | null) => void) => {
+			const channel = `local-ssh:terminal:${id}`;
+			const wrapped = (_event: Electron.IpcRendererEvent, frame: string | null) => listener(frame);
+			ipcRenderer.on(channel, wrapped);
+			return () => {
+				ipcRenderer.off(channel, wrapped);
+			};
+		},
+	} as SshTerminalBridge,
 	localDocker: {
 		target: () => ipcRenderer.invoke("local-docker:target"),
 		read: () => ipcRenderer.invoke("local-docker:read"),
@@ -788,4 +806,8 @@ const api = {
 
 contextBridge.exposeInMainWorld("ao", api);
 
-export type AoBridge = Omit<typeof api, "localDocker" | "readSshHost"> & { localDocker?: LocalDocker; readSshHost?: ReadSshHost };
+export type AoBridge = Omit<typeof api, "localDocker" | "readSshHost" | "sshTerminal"> & {
+	localDocker?: LocalDocker;
+	readSshHost?: ReadSshHost;
+	sshTerminal?: SshTerminalBridge;
+};

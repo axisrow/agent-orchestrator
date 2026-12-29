@@ -1,0 +1,86 @@
+// @vitest-environment node
+import { expect, it, vi } from "vitest";
+import type { SshTerminalBridge, SshTarget } from "../../shared/host-snapshot";
+import { sshTerminalSocket } from "./ssh-terminal-socket";
+import { createTerminalMux, type MuxConnectionState } from "./terminal-mux";
+
+const target: SshTarget = { host: "127.0.0.1", port: 24817, user: "fixture" };
+const settle = () => new Promise<void>((resolve) => { setTimeout(resolve, 0); });
+
+function fakeBridge(id: number | null) {
+	const receive = new Map<number, (frame: string | null) => void>();
+	const sent: string[] = [];
+	const bridge: SshTerminalBridge = {
+		open: vi.fn(async () => id),
+		send: (_id, frame) => { sent.push(frame); },
+		close: vi.fn(),
+		onFrame: (handle, listener) => { receive.set(handle, listener); return () => { receive.delete(handle); }; },
+	};
+	return { bridge, sent, receive };
+}
+
+function overSsh(bridge: SshTerminalBridge) {
+	return createTerminalMux("ssh", sshTerminalSocket(bridge, target, "s1", "refused") as unknown as typeof WebSocket);
+}
+
+it("carries the daemon's frames over one bridge and closes it when the channel ends", async () => {
+	const { bridge, sent, receive } = fakeBridge(7);
+	const mux = overSsh(bridge);
+	const output: string[] = [];
+	const states: MuxConnectionState[] = [];
+	mux.onData("s1", (bytes) => { output.push(new TextDecoder().decode(bytes)); });
+	mux.onConnectionChange((state) => { states.push(state); });
+	mux.resize("s1", 100, 30);
+	await settle();
+	// Nothing reaches SSH until the host has answered.
+	expect(sent).toEqual([]);
+	expect(states).toEqual([]);
+	receive.get(7)!('{"ch":"system","type":"ready"}');
+	expect(states).toEqual(["open"]);
+	receive.get(7)!('{"ch":"terminal","id":"s1","type":"opened"}');
+	receive.get(7)!('{"ch":"terminal","id":"s1","type":"data","data":"aGk="}');
+	expect(output).toEqual(["hi"]);
+	expect(sent).toEqual([JSON.stringify({ ch: "terminal", type: "resize", id: "s1", cols: 100, rows: 30 })]);
+	receive.get(7)!(null);
+	expect(states).toEqual(["open", "closed"]);
+	expect(bridge.close).toHaveBeenCalledWith(7);
+	mux.sendInput("s1", "later");
+	expect(sent).toHaveLength(1);
+	mux.dispose();
+});
+
+it.each([false, true])("reports a refusal once instead of a drop the attachment would retry (answered: %s)", async (answered) => {
+	const { bridge, sent, receive } = fakeBridge(answered ? 7 : null);
+	const mux = overSsh(bridge);
+	const errors: string[] = [];
+	const states: MuxConnectionState[] = [];
+	mux.onError("s1", (message) => { errors.push(message); });
+	mux.onConnectionChange((state) => { states.push(state); });
+	mux.open("s1", 80, 24);
+	await settle();
+	// A host whose output ends before its first frame refused the relay.
+	if (answered) receive.get(7)!(null);
+	expect(errors).toEqual(["refused"]);
+	expect(states).toEqual(["open", "closed"]);
+	expect(sent).toEqual([]);
+	// A bridge that was opened is released with the pane.
+	if (answered) expect(bridge.close).toHaveBeenCalledWith(7);
+	else expect(bridge.close).not.toHaveBeenCalled();
+});
+
+it("releases a bridge that answers after the pane already closed", async () => {
+	let answer: (id: number | null) => void = () => undefined;
+	const close = vi.fn();
+	const bridge: SshTerminalBridge = {
+		open: () => new Promise<number | null>((resolve) => { answer = resolve; }),
+		send: vi.fn(),
+		close,
+		onFrame: vi.fn(),
+	};
+	const socket = new (sshTerminalSocket(bridge, target, "s1", "refused"))();
+	socket.close();
+	answer(9);
+	await settle();
+	expect(close).toHaveBeenCalledWith(9);
+	expect(bridge.onFrame).not.toHaveBeenCalled();
+});
