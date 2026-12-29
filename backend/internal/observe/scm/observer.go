@@ -988,7 +988,7 @@ func (o *Observer) applyObservation(parentCtx, writeCtx, lifecycleCtx context.Co
 	}
 	finalPR, finalChecks, finalReviews, finalThreads, finalComments := domainFromObservation(subj.session.ID, subj.session, prepared, local, opts, now)
 	pr, checks, reviews, threads, comments := finalPR, finalChecks, finalReviews, finalThreads, finalComments
-	if o.lifecycle != nil {
+	if o.lifecycle != nil && subj.session.ID != "" {
 		pendingOpts := opts
 		if prepared.Changed.Metadata {
 			pendingOpts.preserveLocalMetadataHash = true
@@ -2359,8 +2359,8 @@ func (o *Observer) selectRefreshCandidates(ctx context.Context, subjects map[str
 			o.awaitsCIResend(ctx, s.known) || o.hasActivePRSubscriptionNeedingGracePoll(ctx, s.known, o.Cache.LastPRFetchAt[key])
 		repoCursor := o.Cache.LastSyncCursor[prKey(s.repo, 0)]
 		hasCursor := !repoCursor.IsZero()
-		g := guards[prKey(s.repo, 0)]
-		if g.err == nil && !g.result.NotModified {
+		g, repoGuarded := guards[prKey(s.repo, 0)]
+		if repoGuarded && g.err == nil && !g.result.NotModified {
 			// Incremental discovery: on polls after the first (hasCursor), only
 			// refresh MRs that appeared in the updated set. On the first poll
 			// (no cursor), refresh all tracked MRs
