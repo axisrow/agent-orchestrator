@@ -2129,8 +2129,8 @@ SELECT binding_id FROM model_usage_events WHERE source_event_key = 'evt-1' ORDER
 	completedAt := turnStart.Add(2 * time.Minute)
 	runningStart := now.Add(-20 * time.Minute)
 	turns := []domain.ConversationTurn{
-		{ID: "turn-1", State: domain.TurnStateCompleted, StartedAt: &turnStart, CompletedAt: &completedAt},
-		{ID: "turn-2", State: domain.TurnStateRunning, StartedAt: &runningStart},
+		{ID: "c9bf9e57-6c1b-4c31-b33d-2b51f2e0a511", State: domain.TurnStateCompleted, StartedAt: &turnStart, CompletedAt: &completedAt},
+		{ID: "9e107d9f-1b3c-4a7e-8b2f-6c5d4e3a2109", State: domain.TurnStateRunning, StartedAt: &runningStart},
 	}
 	metrics := session.ReduceTurnMetrics(turns, events, now, 0)
 	if metrics.Turns != 2 || metrics.TimedTurns != 1 || metrics.TotalWallMS != 120000 ||
@@ -2217,8 +2217,8 @@ func TestTurnUsageReportInterfaceReadOnlyAcceptance(t *testing.T) {
 	completedAt := turnStart.Add(2 * time.Minute)
 	runningStart := now.Add(-10 * time.Minute)
 	turns := []domain.ConversationTurn{
-		{ID: "turn-1", State: domain.TurnStateCompleted, StartedAt: &turnStart, CompletedAt: &completedAt},
-		{ID: "turn-2", State: domain.TurnStateRunning, StartedAt: &runningStart},
+		{ID: "c9bf9e57-6c1b-4c31-b33d-2b51f2e0a511", State: domain.TurnStateCompleted, StartedAt: &turnStart, CompletedAt: &completedAt},
+		{ID: "9e107d9f-1b3c-4a7e-8b2f-6c5d4e3a2109", State: domain.TurnStateRunning, StartedAt: &runningStart},
 	}
 	report := session.RenderTurnMetrics(session.ReduceTurnMetrics(turns, events, now, 0))
 	t.Log("rendered report:\n" + report)
@@ -2297,17 +2297,17 @@ func TestListTurnsForSessionScopesAndFeedsReducerReadOnly(t *testing.T) {
 	}
 	completedStart := now.Add(-30 * time.Minute)
 	completedEnd := now.Add(-28 * time.Minute)
-	appendTurn(conversation.ID, sess.ID, "turn-1", "gen-1", completedStart.Add(-time.Minute))
-	mustNoError(t, s.BindTurnToProvider(ctx, "turn-1", "provider-turn-1", completedStart), "bind turn-1")
+	appendTurn(conversation.ID, sess.ID, "c9bf9e57-6c1b-4c31-b33d-2b51f2e0a511", "gen-1", completedStart.Add(-time.Minute))
+	mustNoError(t, s.BindTurnToProvider(ctx, "c9bf9e57-6c1b-4c31-b33d-2b51f2e0a511", "provider-turn-1", completedStart), "bind turn-1")
 	mustNoError(t, s.SettleTurn(ctx, conversation.ID, "provider-turn-1", domain.TurnStateCompleted, "", completedEnd), "settle turn-1")
 	runningStart := now.Add(-20 * time.Minute)
-	appendTurn(conversation.ID, sess.ID, "turn-2", "gen-1", runningStart)
-	mustNoError(t, s.BindTurnToProvider(ctx, "turn-2", "provider-turn-2", runningStart), "bind turn-2")
-	appendTurn(conversation.ID, sess.ID, "turn-3", "gen-1", now.Add(-5*time.Minute))
-	appendTurn(conversation.ID, sess.ID, "turn-4", "gen-1", now.Add(-4*time.Minute))
-	mustNoError(t, s.BindTurnToProvider(ctx, "turn-4", "provider-turn-4", now.Add(-4*time.Minute)), "bind turn-4")
+	appendTurn(conversation.ID, sess.ID, "9e107d9f-1b3c-4a7e-8b2f-6c5d4e3a2109", "gen-1", runningStart)
+	mustNoError(t, s.BindTurnToProvider(ctx, "9e107d9f-1b3c-4a7e-8b2f-6c5d4e3a2109", "provider-turn-2", runningStart), "bind turn-2")
+	appendTurn(conversation.ID, sess.ID, "1f0a2b3c-4d5e-4f60-8a70-9b8c7d6e5040", "gen-1", now.Add(-5*time.Minute))
+	appendTurn(conversation.ID, sess.ID, "4d4d4d4d-0000-4000-8000-000000000004", "gen-1", now.Add(-4*time.Minute))
+	mustNoError(t, s.BindTurnToProvider(ctx, "4d4d4d4d-0000-4000-8000-000000000004", "provider-turn-4", now.Add(-4*time.Minute)), "bind turn-4")
 	mustNoError(t, s.SettleTurn(ctx, conversation.ID, "provider-turn-4", domain.TurnStateCompleted, "", now.Add(-3*time.Minute)), "settle turn-4")
-	if rolled, err := s.RollbackTurns(ctx, conversation.ID, "turn-4", now); err != nil || rolled == 0 {
+	if rolled, err := s.RollbackTurns(ctx, conversation.ID, "4d4d4d4d-0000-4000-8000-000000000004", now); err != nil || rolled == 0 {
 		t.Fatalf("rollback turn-4: rolled=%d err=%v", rolled, err)
 	}
 	appendTurn(otherConversation.ID, other.ID, "turn-other", "gen-2", now.Add(-time.Minute))
@@ -2324,7 +2324,7 @@ func TestListTurnsForSessionScopesAndFeedsReducerReadOnly(t *testing.T) {
 	for _, turn := range turns {
 		ids = append(ids, turn.ID)
 	}
-	if !reflect.DeepEqual(ids, []string{"turn-1", "turn-2", "turn-3"}) {
+	if !reflect.DeepEqual(ids, []string{"c9bf9e57-6c1b-4c31-b33d-2b51f2e0a511", "9e107d9f-1b3c-4a7e-8b2f-6c5d4e3a2109", "1f0a2b3c-4d5e-4f60-8a70-9b8c7d6e5040"}) {
 		t.Fatalf("ids=%v, want own turns oldest first without the rolled-back one", ids)
 	}
 	if turns[0].State != domain.TurnStateCompleted || turns[1].State != domain.TurnStateRunning || turns[2].State != domain.TurnStateQueued {

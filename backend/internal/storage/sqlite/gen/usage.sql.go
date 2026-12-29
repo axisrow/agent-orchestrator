@@ -992,8 +992,6 @@ func (q *Queries) ListUsageDiscoveryBindings(ctx context.Context, arg ListUsageD
 
 const listUsageEventsForSession = `-- name: ListUsageEventsForSession :many
 SELECT
-    event.id,
-    event.binding_id,
     event.provider_id,
     event.billing_provider_id,
     event.model_id,
@@ -1011,8 +1009,6 @@ ORDER BY event.id
 `
 
 type ListUsageEventsForSessionRow struct {
-	ID                   int64
-	BindingID            int64
 	ProviderID           string
 	BillingProviderID    sql.NullString
 	ModelID              string
@@ -1039,8 +1035,6 @@ func (q *Queries) ListUsageEventsForSession(ctx context.Context, sessionID domai
 	for rows.Next() {
 		var i ListUsageEventsForSessionRow
 		if err := rows.Scan(
-			&i.ID,
-			&i.BindingID,
 			&i.ProviderID,
 			&i.BillingProviderID,
 			&i.ModelID,

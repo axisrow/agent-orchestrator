@@ -1398,11 +1398,9 @@ const listTurnsForSession = `-- name: ListTurnsForSession :many
 SELECT conversation_turns.id, conversation_turns.conversation_id, conversation_turns.handled_by_session_id, conversation_turns.provider_turn_id, conversation_turns.controller_generation, conversation_turns.state, conversation_turns.error_message, conversation_turns.requested_at, conversation_turns.started_at, conversation_turns.completed_at, conversation_turns.diff_json, conversation_turns.rolled_back_at, conversation_turns.plan_json, conversation_turns.branch_id, conversation_turns.promotion_started_at, conversation_turns.promoted_to_turn_id, conversation_turns.retry_of_turn_id, conversation_turns.handled_by_review_id, conversation_turns.failure_code FROM conversation_turns
 WHERE conversation_turns.handled_by_session_id = ?1
   AND conversation_turns.rolled_back_at IS NULL
-ORDER BY conversation_turns.id
+ORDER BY conversation_turns.requested_at, conversation_turns.rowid
 `
 
-// The latest non-discarded turn uses the same active lineage and ordering as
-// SelectConversationTurns, independently of where late timeline items occur.
 // Read-only session-level report input: every durable turn this session
 // handled, across its conversations and branches, oldest first. Rolled-back
 // turns stay out: the agent does not remember that work, and the report must
@@ -3867,6 +3865,8 @@ ORDER BY conversation_turns.requested_at DESC, conversation_turns.rowid DESC
 LIMIT 1
 `
 
+// The latest non-discarded turn uses the same active lineage and ordering as
+// SelectConversationTurns, independently of where late timeline items occur.
 func (q *Queries) SelectLatestConversationTurn(ctx context.Context, conversationID string) (ConversationTurn, error) {
 	row := q.db.QueryRowContext(ctx, selectLatestConversationTurn, conversationID)
 	var i ConversationTurn

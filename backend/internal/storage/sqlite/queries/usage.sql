@@ -370,8 +370,6 @@ WHERE event.binding_id = ? AND event.source_event_key = ?;
 -- bindings, so callers deduplicate by source_event_key above this read;
 -- nothing here aggregates or writes.
 SELECT
-    event.id,
-    event.binding_id,
     event.provider_id,
     event.billing_provider_id,
     event.model_id,
