@@ -542,3 +542,34 @@ func TestHostsFileFailsClosed(t *testing.T) {
 		t.Fatalf("valid file: hosts = %+v, err = %v", got, err)
 	}
 }
+
+func TestHostFlagPinsAddresslessMachineBeforeRefresh(t *testing.T) {
+	d, a, b, c := threeHosts(t)
+	first := a.entry("build")
+	first.URL = ""
+	d.stale = []knownHost{first}
+	d.fresh = []knownHost{b.entry("build")}
+
+	_, _, err := executeCLI(t, hostDeps(d), "session", "get", "s-1", "--host", "build", "--json")
+	if err == nil || d.reads != 2 {
+		t.Fatalf("err = %v, directory reads = %d; want rejection after one refresh", err, d.reads)
+	}
+	assertNoContact(t, a, b, c)
+}
+
+func TestHostFlagRejectsDuplicateMachineIDs(t *testing.T) {
+	for _, selector := range []string{"h_a", "box"} {
+		t.Run(selector, func(t *testing.T) {
+			d, a, b, c := threeHosts(t)
+			duplicate := b.entry("other")
+			duplicate.HostID = a.id
+			d.fresh = []knownHost{a.entry("box"), duplicate, c.entry("mac")}
+
+			_, _, err := executeCLI(t, hostDeps(d), "session", "get", "s-1", "--host", selector, "--json")
+			if err == nil || !strings.Contains(err.Error(), "duplicate host ID") {
+				t.Fatalf("err = %v, want duplicate host ID error", err)
+			}
+			assertNoContact(t, a, b, c)
+		})
+	}
+}
