@@ -187,6 +187,7 @@ const api = {
 	// Launch flags the main process forwarded through webPreferences.additionalArguments
 	// because a sandboxed preload cannot read process.env (see shared/launch-env).
 	launch: {
+		...(process.argv.includes("--superao") ? { superAO: true, firstRun: process.argv.includes("--superao-first-run") } : {}),
 		rightPanelExpanded: rightPanelExpandedFromArgv(process.argv),
 		linksExternal: linksExternalFromArgv(process.argv),
 		terminalReadOnly: terminalReadOnlyFromArgv(process.argv),
