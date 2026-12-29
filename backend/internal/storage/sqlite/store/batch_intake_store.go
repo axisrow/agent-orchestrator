@@ -120,16 +120,18 @@ func (s *Store) ClaimNextBatchIntakeItem(ctx context.Context, now, leaseExpiresA
 	return claimed, found, nil
 }
 
-// CompleteBatchIntakeItem records a confirmed successful dispatch result with
-// its session.
-func (s *Store) CompleteBatchIntakeItem(ctx context.Context, id domain.BatchIntakeItemID, sessionID domain.SessionID, now time.Time) (bool, error) {
+// CompleteBatchIntakeItem records one item's successful dispatch with its
+// session. attempt is the AttemptCount the claim returned: only the claim
+// that still holds the row may settle it; any other attempt changes nothing.
+func (s *Store) CompleteBatchIntakeItem(ctx context.Context, id domain.BatchIntakeItemID, attempt int64, sessionID domain.SessionID, now time.Time) (bool, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	rows, err := s.qw.CompleteBatchIntakeItem(ctx, gen.CompleteBatchIntakeItemParams{
-		SessionID:  &sessionID,
-		FinishedAt: timePtrToNullTime(&now),
-		UpdatedAt:  now,
-		ID:         id,
+		SessionID:    &sessionID,
+		FinishedAt:   timePtrToNullTime(&now),
+		UpdatedAt:    now,
+		ID:           id,
+		AttemptCount: attempt,
 	})
 	if err != nil {
 		return false, fmt.Errorf("complete batch intake item %s: %w", id, err)
@@ -137,8 +139,9 @@ func (s *Store) CompleteBatchIntakeItem(ctx context.Context, id domain.BatchInta
 	return rows > 0, nil
 }
 
-// FailBatchIntakeItem terminally records one item's dispatch failure.
-func (s *Store) FailBatchIntakeItem(ctx context.Context, id domain.BatchIntakeItemID, message string, now time.Time) (bool, error) {
+// FailBatchIntakeItem terminally records the dispatch failure of the claim
+// attempt that holds the row; any other attempt changes nothing.
+func (s *Store) FailBatchIntakeItem(ctx context.Context, id domain.BatchIntakeItemID, attempt int64, message string, now time.Time) (bool, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	rows, err := s.qw.FailBatchIntakeItem(ctx, gen.FailBatchIntakeItemParams{
@@ -146,6 +149,7 @@ func (s *Store) FailBatchIntakeItem(ctx context.Context, id domain.BatchIntakeIt
 		ErrorMessage: nullableString(message),
 		UpdatedAt:    now,
 		ID:           id,
+		AttemptCount: attempt,
 	})
 	if err != nil {
 		return false, fmt.Errorf("fail batch intake item %s: %w", id, err)

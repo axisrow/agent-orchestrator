@@ -64,13 +64,13 @@ WHERE id = ?
 UPDATE batch_intake_items
 SET status = 'done', session_id = ?, finished_at = ?, claimed_at = NULL,
     lease_expires_at = NULL, error_message = NULL, updated_at = ?
-WHERE id = ? AND status = 'claimed';
+WHERE id = ? AND status = 'claimed' AND attempt_count = ?;
 
 -- name: FailBatchIntakeItem :execrows
 UPDATE batch_intake_items
 SET status = 'failed', finished_at = ?, claimed_at = NULL,
     lease_expires_at = NULL, error_message = ?, updated_at = ?
-WHERE id = ? AND status IN ('pending', 'claimed');
+WHERE id = ? AND status = 'claimed' AND attempt_count = ?;
 
 -- name: ReleaseExpiredBatchIntakeItemLeases :execrows
 UPDATE batch_intake_items

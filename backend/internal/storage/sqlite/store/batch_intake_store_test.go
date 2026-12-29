@@ -142,11 +142,11 @@ func runDeterministicBatchIntakeMock(t *testing.T, store *sqlite.Store, outcomes
 			t.Fatalf("no deterministic outcome planned for %s", item.ID)
 		}
 		if outcome.fail {
-			if applied, err := store.FailBatchIntakeItem(ctx, item.ID, outcome.message, now); err != nil || !applied {
+			if applied, err := store.FailBatchIntakeItem(ctx, item.ID, item.AttemptCount, outcome.message, now); err != nil || !applied {
 				t.Fatalf("FailBatchIntakeItem %s: applied=%v err=%v", item.ID, applied, err)
 			}
 		} else {
-			if applied, err := store.CompleteBatchIntakeItem(ctx, item.ID, outcome.sessionID, now); err != nil || !applied {
+			if applied, err := store.CompleteBatchIntakeItem(ctx, item.ID, item.AttemptCount, outcome.sessionID, now); err != nil || !applied {
 				t.Fatalf("CompleteBatchIntakeItem %s: applied=%v err=%v", item.ID, applied, err)
 			}
 		}
@@ -258,11 +258,163 @@ func TestBatchIntakeSurvivesStoreReopen(t *testing.T) {
 		t.Fatalf("after reopen: %#v ok=%v err=%v", item, ok, err)
 	}
 	session := seedBatchSession(t, reopened, "batched")
-	if applied, err := reopened.CompleteBatchIntakeItem(ctx, item.ID, session.ID, batchIntakeNow.Add(time.Minute)); err != nil || !applied {
+	if applied, err := reopened.CompleteBatchIntakeItem(ctx, item.ID, item.AttemptCount, session.ID, batchIntakeNow.Add(time.Minute)); err != nil || !applied {
 		t.Fatalf("complete after reopen: applied=%v err=%v", applied, err)
 	}
 	after, ok, err := reopened.GetBatchIntakeItem(ctx, item.ID)
 	if err != nil || !ok || after.Status != domain.BatchIntakeDone || after.SessionID == nil || *after.SessionID != session.ID {
 		t.Fatalf("resolved item = %#v ok=%v err=%v", after, ok, err)
+	}
+}
+
+// A lease that expired and was claimed again belongs to the new attempt
+// only: the old attempt can neither complete nor fail the row, before or
+// after a store reopen, and the current attempt settles it exactly once.
+func TestBatchIntakeStaleAttemptCannotSettleAReclaimedItem(t *testing.T) {
+	ctx := context.Background()
+	at := batchIntakeNow.Add(3 * time.Minute)
+	for _, tc := range []struct {
+		name   string
+		want   domain.BatchIntakeStatus
+		settle func(store *sqlite.Store, item domain.BatchIntakeItem, session domain.SessionRecord) (bool, error)
+		check  func(t *testing.T, row domain.BatchIntakeItem, session domain.SessionRecord)
+	}{
+		{
+			name: "complete",
+			want: domain.BatchIntakeDone,
+			settle: func(store *sqlite.Store, item domain.BatchIntakeItem, session domain.SessionRecord) (bool, error) {
+				return store.CompleteBatchIntakeItem(ctx, item.ID, item.AttemptCount, session.ID, at)
+			},
+			check: func(t *testing.T, row domain.BatchIntakeItem, session domain.SessionRecord) {
+				if row.SessionID == nil || *row.SessionID != session.ID {
+					t.Fatalf("done row lost its session: %#v", row)
+				}
+			},
+		},
+		{
+			name: "fail",
+			want: domain.BatchIntakeFailed,
+			settle: func(store *sqlite.Store, item domain.BatchIntakeItem, session domain.SessionRecord) (bool, error) {
+				return store.FailBatchIntakeItem(ctx, item.ID, item.AttemptCount, "dispatch refused", at)
+			},
+			check: func(t *testing.T, row domain.BatchIntakeItem, session domain.SessionRecord) {
+				if row.ErrorMessage != "dispatch refused" || row.SessionID != nil {
+					t.Fatalf("failed row = %#v", row)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			store, err := sqlitetest.Open(dir)
+			if err != nil {
+				t.Fatalf("open store: %v", err)
+			}
+			seedProject(t, store, "batched")
+			if _, err := store.EnqueueBatchIntake(ctx, batchIntakePlan("reclaimed", 1)); err != nil {
+				t.Fatalf("EnqueueBatchIntake: %v", err)
+			}
+			stale, ok, err := store.ClaimNextBatchIntakeItem(ctx, batchIntakeNow, batchIntakeNow.Add(time.Second))
+			if err != nil || !ok || stale.AttemptCount != 1 {
+				t.Fatalf("first claim: ok=%v attempt=%d err=%v", ok, stale.AttemptCount, err)
+			}
+			current, ok, err := store.ClaimNextBatchIntakeItem(ctx, batchIntakeNow.Add(2*time.Second), batchIntakeNow.Add(time.Hour))
+			if err != nil || !ok || current.ID != stale.ID || current.AttemptCount != 2 {
+				t.Fatalf("reclaim: ok=%v id=%s attempt=%d err=%v", ok, current.ID, current.AttemptCount, err)
+			}
+			reopen := func(store *sqlite.Store) *sqlite.Store {
+				t.Helper()
+				if err := store.Close(); err != nil {
+					t.Fatalf("close store: %v", err)
+				}
+				reopened, err := sqlite.OpenPreMigrated(dir)
+				if err != nil {
+					t.Fatalf("reopen store: %v", err)
+				}
+				return reopened
+			}
+
+			assertHeldByCurrentAttempt := func(store *sqlite.Store) domain.SessionRecord {
+				t.Helper()
+				session := seedBatchSession(t, store, "batched")
+				for _, attempt := range []int64{stale.AttemptCount, 0} {
+					if applied, err := store.CompleteBatchIntakeItem(ctx, stale.ID, attempt, session.ID, at); err != nil || applied {
+						t.Fatalf("complete by attempt %d while attempt %d holds the row: applied=%v err=%v", attempt, current.AttemptCount, applied, err)
+					}
+					if applied, err := store.FailBatchIntakeItem(ctx, stale.ID, attempt, "late failure", at); err != nil || applied {
+						t.Fatalf("fail by attempt %d while attempt %d holds the row: applied=%v err=%v", attempt, current.AttemptCount, applied, err)
+					}
+				}
+				row, ok, err := store.GetBatchIntakeItem(ctx, stale.ID)
+				if err != nil || !ok || row.Status != domain.BatchIntakeClaimed || row.AttemptCount != current.AttemptCount || row.FinishedAt != nil || row.ErrorMessage != "" || row.SessionID != nil {
+					t.Fatalf("row changed by another attempt: %#v ok=%v err=%v", row, ok, err)
+				}
+				return session
+			}
+			assertHeldByCurrentAttempt(store)
+			store = reopen(store)
+			session := assertHeldByCurrentAttempt(store)
+
+			if applied, err := tc.settle(store, current, session); err != nil || !applied {
+				t.Fatalf("current attempt must settle the row: applied=%v err=%v", applied, err)
+			}
+			if applied, err := tc.settle(store, current, session); err != nil || applied {
+				t.Fatalf("settled row settled twice: applied=%v err=%v", applied, err)
+			}
+			store = reopen(store)
+			row, ok, err := store.GetBatchIntakeItem(ctx, stale.ID)
+			if err != nil || !ok || row.Status != tc.want || row.AttemptCount != current.AttemptCount {
+				t.Fatalf("settled row after reopen = %#v ok=%v err=%v, want %s", row, ok, err, tc.want)
+			}
+			tc.check(t, row, session)
+			if applied, err := tc.settle(store, stale, session); err != nil || applied {
+				t.Fatalf("stale attempt settled a settled row: applied=%v err=%v", applied, err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+		})
+	}
+}
+
+// Once an expired lease is released the released attempt has lost the row:
+// it settles nothing, a pending row cannot be failed without a claim, and
+// the retry is a new claim that fails with its own attempt.
+func TestBatchIntakeReleasedAttemptCannotSettleAndRetryIsANewAttempt(t *testing.T) {
+	store := newTestStore(t)
+	seedProject(t, store, "batched")
+	ctx := context.Background()
+	at := batchIntakeNow.Add(3 * time.Minute)
+	if _, err := store.EnqueueBatchIntake(ctx, batchIntakePlan("released", 1)); err != nil {
+		t.Fatalf("EnqueueBatchIntake: %v", err)
+	}
+	released, ok, err := store.ClaimNextBatchIntakeItem(ctx, batchIntakeNow, batchIntakeNow.Add(time.Second))
+	if err != nil || !ok || released.AttemptCount != 1 {
+		t.Fatalf("first claim: ok=%v attempt=%d err=%v", ok, released.AttemptCount, err)
+	}
+	if n, err := store.ReleaseExpiredBatchIntakeItemLeases(ctx, "lease expired", at); err != nil || n != 1 {
+		t.Fatalf("release: n=%d err=%v", n, err)
+	}
+	session := seedBatchSession(t, store, "batched")
+	if applied, err := store.CompleteBatchIntakeItem(ctx, released.ID, released.AttemptCount, session.ID, at); err != nil || applied {
+		t.Fatalf("released attempt completed a pending row: applied=%v err=%v", applied, err)
+	}
+	for _, attempt := range []int64{released.AttemptCount, 0} {
+		if applied, err := store.FailBatchIntakeItem(ctx, released.ID, attempt, "late failure", at); err != nil || applied {
+			t.Fatalf("attempt %d failed a pending row: applied=%v err=%v", attempt, applied, err)
+		}
+	}
+	pending, ok, err := store.GetBatchIntakeItem(ctx, released.ID)
+	if err != nil || !ok || pending.Status != domain.BatchIntakePending || pending.FinishedAt != nil || pending.ErrorMessage != "lease expired" {
+		t.Fatalf("pending row = %#v ok=%v err=%v", pending, ok, err)
+	}
+	retry, ok, err := store.ClaimNextBatchIntakeItem(ctx, at, batchIntakeNow.Add(time.Hour))
+	if err != nil || !ok || retry.ID != released.ID || retry.AttemptCount != 2 {
+		t.Fatalf("retry claim: ok=%v id=%s attempt=%d err=%v", ok, retry.ID, retry.AttemptCount, err)
+	}
+	if applied, err := store.FailBatchIntakeItem(ctx, retry.ID, retry.AttemptCount, "dispatch refused", at); err != nil || !applied {
+		t.Fatalf("current attempt must fail the row: applied=%v err=%v", applied, err)
+	}
+	failed, ok, err := store.GetBatchIntakeItem(ctx, retry.ID)
+	if err != nil || !ok || failed.Status != domain.BatchIntakeFailed || failed.ErrorMessage != "dispatch refused" || failed.AttemptCount != 2 {
+		t.Fatalf("failed row = %#v ok=%v err=%v", failed, ok, err)
 	}
 }

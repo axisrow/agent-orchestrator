@@ -54,14 +54,15 @@ const completeBatchIntakeItem = `-- name: CompleteBatchIntakeItem :execrows
 UPDATE batch_intake_items
 SET status = 'done', session_id = ?, finished_at = ?, claimed_at = NULL,
     lease_expires_at = NULL, error_message = NULL, updated_at = ?
-WHERE id = ? AND status = 'claimed'
+WHERE id = ? AND status = 'claimed' AND attempt_count = ?
 `
 
 type CompleteBatchIntakeItemParams struct {
-	SessionID  *domain.SessionID
-	FinishedAt sql.NullTime
-	UpdatedAt  time.Time
-	ID         domain.BatchIntakeItemID
+	SessionID    *domain.SessionID
+	FinishedAt   sql.NullTime
+	UpdatedAt    time.Time
+	ID           domain.BatchIntakeItemID
+	AttemptCount int64
 }
 
 func (q *Queries) CompleteBatchIntakeItem(ctx context.Context, arg CompleteBatchIntakeItemParams) (int64, error) {
@@ -70,6 +71,7 @@ func (q *Queries) CompleteBatchIntakeItem(ctx context.Context, arg CompleteBatch
 		arg.FinishedAt,
 		arg.UpdatedAt,
 		arg.ID,
+		arg.AttemptCount,
 	)
 	if err != nil {
 		return 0, err
@@ -81,7 +83,7 @@ const failBatchIntakeItem = `-- name: FailBatchIntakeItem :execrows
 UPDATE batch_intake_items
 SET status = 'failed', finished_at = ?, claimed_at = NULL,
     lease_expires_at = NULL, error_message = ?, updated_at = ?
-WHERE id = ? AND status IN ('pending', 'claimed')
+WHERE id = ? AND status = 'claimed' AND attempt_count = ?
 `
 
 type FailBatchIntakeItemParams struct {
@@ -89,6 +91,7 @@ type FailBatchIntakeItemParams struct {
 	ErrorMessage sql.NullString
 	UpdatedAt    time.Time
 	ID           domain.BatchIntakeItemID
+	AttemptCount int64
 }
 
 func (q *Queries) FailBatchIntakeItem(ctx context.Context, arg FailBatchIntakeItemParams) (int64, error) {
@@ -97,6 +100,7 @@ func (q *Queries) FailBatchIntakeItem(ctx context.Context, arg FailBatchIntakeIt
 		arg.ErrorMessage,
 		arg.UpdatedAt,
 		arg.ID,
+		arg.AttemptCount,
 	)
 	if err != nil {
 		return 0, err
