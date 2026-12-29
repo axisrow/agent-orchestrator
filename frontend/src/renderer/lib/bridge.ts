@@ -4,7 +4,6 @@ import { coerceUiSettings, DEFAULT_UI_SETTINGS } from "../../shared/ui-locale";
 export const aoBridge: AoBridge =
 	window.ao ??
 	({
-		localDocker: undefined,
 		launch: {
 			rightPanelExpanded: false,
 			linksExternal: true,

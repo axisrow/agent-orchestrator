@@ -188,7 +188,7 @@ const api = {
 	localDocker: {
 		target: () => ipcRenderer.invoke("local-docker:target"),
 		read: () => ipcRenderer.invoke("local-docker:read"),
-	} as LocalDocker | undefined,
+	} as LocalDocker,
 	// Launch flags the main process forwarded through webPreferences.additionalArguments
 	// because a sandboxed preload cannot read process.env (see shared/launch-env).
 	launch: {
@@ -787,4 +787,4 @@ const api = {
 
 contextBridge.exposeInMainWorld("ao", api);
 
-export type AoBridge = typeof api;
+export type AoBridge = Omit<typeof api, "localDocker"> & { localDocker?: LocalDocker };
