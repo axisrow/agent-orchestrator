@@ -188,6 +188,12 @@ npm run package        # Package for current platform
 npm run make           # Create distributables when platform packaging deps are installed
 ```
 
+For SuperAO Desktop, run `VITE_AO_HIDE_CONNECT_MOBILE=1 npm run package` from
+`frontend/` to omit the **Connect mobile** shortcut in both sidebar layouts.
+Use the same variable with `npm run dev` or `npm run make`. Vite reads it at
+build time. It defaults to unset, and only `1` hides the shortcut. Mobile
+connection remains available through Settings.
+
 On a fresh Linux machine, treat `npm run package` as the default local build
 path. `npm run make` also needs Linux packaging tools that are not provided by a
 minimal setup or by `nix develop` today:
