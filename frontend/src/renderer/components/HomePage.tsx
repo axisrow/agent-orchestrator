@@ -15,8 +15,10 @@ import { useShell } from "../lib/shell-context";
 import { cn } from "../lib/utils";
 import { useUiStore } from "../stores/ui-store";
 import { type WorkspaceSummary } from "../types/workspace";
+import { FirstRunOnboarding, shouldShowOnboarding } from "./onboarding/FirstRunOnboarding";
 import { CreateProjectFlow } from "./CreateProjectFlow";
 import { DaemonStartupLoader } from "./DaemonStartupLoader";
+import { MigrationSection } from "./MigrationSection";
 import { GitHubOnboardingNotice } from "./GitHubOnboardingNotice";
 import { NAV_ROW_HIGHLIGHT_HOST_CLASS, NavRowHighlight } from "./NavRowHighlight";
 import { Badge } from "./ui/badge";
@@ -146,6 +148,8 @@ export function HomePage() {
 	const workspaceQuery = useWorkspaceQuery();
 	const [sourceSignal, setSourceSignal] = useState<{ source: ProjectSource | "cloud"; nonce: number } | null>(null);
 	const projects = workspaceQuery.data ?? [];
+	const [onboarding, setOnboarding] = useState(shouldShowOnboarding);
+	const [showImport, setShowImport] = useState(false);
 	const recentProjects = useMemo(
 		() =>
 			sortProjectsByActivity(projects).slice(
@@ -164,7 +168,8 @@ export function HomePage() {
 			(!workspaceQuery.isSuccess && !workspaceQuery.isError) ||
 			requirementsBlocked);
 
-	if (showStartup) return <DaemonStartupLoader />;
+	const showOnboarding = onboarding && workspaceQuery.isSuccess && projects.length === 0 && isDaemonReady;
+	if (showStartup && !showOnboarding) return <DaemonStartupLoader />;
 
 	const requestSource = (source: ProjectSource | "cloud") => {
 		setSourceSignal({ source, nonce: Date.now() });
@@ -198,7 +203,18 @@ export function HomePage() {
 					style={{ WebkitAppRegion: "drag" } as CSSProperties}
 				/>
 			) : null}
+			{showOnboarding && (
+				<FirstRunOnboarding
+					onFinish={() => setOnboarding(false)}
+					onProject={() => requestSource("local")}
+				/>
+			)}
 			<div className="w-full max-w-[640px]">
+				{aoBridge.launch?.superAO && projects.length === 0 && (
+					<button type="button" className="mb-3 px-3 text-sm text-primary hover:underline" onClick={() => setOnboarding(true)}>
+						{t("superSetup.replay")}
+					</button>
+				)}
 				<div className="space-y-6">
 					<section className="space-y-3 px-3">
 						<div className="flex items-baseline justify-between gap-4">
@@ -254,7 +270,14 @@ export function HomePage() {
 						)}
 					</section>
 
-					<GitHubOnboardingNotice />
+					{!aoBridge.launch?.superAO ? <GitHubOnboardingNotice /> : !showOnboarding && (
+						<div className="space-y-3 px-3">
+							<button type="button" className="text-sm text-muted-foreground hover:underline" aria-expanded={showImport} onClick={() => setShowImport(!showImport)}>
+								{t("migration.title")}
+							</button>
+							{showImport && <MigrationSection />}
+						</div>
+					)}
 				</div>
 
 				<CreateProjectFlow
