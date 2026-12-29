@@ -125,7 +125,7 @@ func SpawnConfig(worker domain.SessionRecord, project domain.ProjectRecord, run 
 		AutoReviewOff: true,
 		// A QA pass is explicitly assigned acceptance work: it may run on a
 		// QA-only host, which refuses everything else.
-		TaskRole: domain.TaskRoleQA,
+		TaskRole:    domain.TaskRoleQA,
 		DisplayName: "QA " + shortSHA(run.TargetSHA),
 	}
 }

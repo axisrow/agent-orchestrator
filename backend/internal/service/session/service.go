@@ -228,8 +228,8 @@ type Service struct {
 	// explicitly serves. Together they gate every spawn before anything is
 	// created: a task addressed to another host, or implementation work on a
 	// QA-only host, is refused — never re-routed.
-	hostID              string
-	hostRole            domain.HostRole
+	hostID   string
+	hostRole domain.HostRole
 	// githubRepos lets ClaimPR accept a PR on the repository a github.com
 	// trusted origin or canonical repo resolves to after a rename or transfer.
 	githubRepos         ports.GitHubRepositoryResolver
