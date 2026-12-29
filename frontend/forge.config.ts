@@ -20,6 +20,7 @@ import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { BUNDLED_TMUX_VERSION } from "./scripts/tmux-version.mjs";
+import { qaPreviewRequested, QA_PREVIEW_NAME, QA_PREVIEW_BUNDLE_ID } from "./qa-preview-config";
 
 // Default GitHub release target (production). Releases land on Untrivial-ai
 // (the org the repo was transferred to in July 2026; AgentWrapper and aoagents
@@ -164,6 +165,10 @@ assertMacReleaseCredentials(
 	isForgePublishCommand(process.argv),
 );
 const macSecurity = macPackagerSecurity(process.env);
+const qaPreview = qaPreviewRequested(process.env);
+if (qaPreview && (isForgePublishCommand(process.argv) || macSecurity.osxSign || macSecurity.osxNotarize)) {
+	throw new Error("QA Preview is a local-only package; release signing and publishing are disabled.");
+}
 
 const config: ForgeConfig = {
 	packagerConfig: {
@@ -173,8 +178,8 @@ const config: ForgeConfig = {
 		// runtime dependency tree explicitly; AutoUnpackNativesPlugin then places
 		// the .node binary outside app.asar.
 		ignore: ignoreFromVitePackage,
-		appBundleId: "dev.agent-orchestrator.desktop",
-		name: PACKAGER_NAME,
+		appBundleId: qaPreview ? QA_PREVIEW_BUNDLE_ID : "dev.agent-orchestrator.desktop",
+		name: qaPreview ? QA_PREVIEW_NAME : PACKAGER_NAME,
 		executableName: EXECUTABLE_NAME,
 		// Match the Windows installer without changing the executable name.
 		win32metadata: {
@@ -182,8 +187,10 @@ const config: ForgeConfig = {
 			InternalName: WINDOWS_DISPLAY_NAME,
 			ProductName: WINDOWS_DISPLAY_NAME,
 		},
-		extendInfo: { LSHasLocalizedDisplayName: true, CFBundleDevelopmentRegion: "en" },
-		protocols: [AUTH_PROTOCOL],
+		extendInfo: qaPreview
+			? { LSHasLocalizedDisplayName: false, CFBundleDevelopmentRegion: "en", CFBundleURLTypes: [] }
+			: { LSHasLocalizedDisplayName: true, CFBundleDevelopmentRegion: "en" },
+		protocols: qaPreview ? [] : [AUTH_PROTOCOL],
 		appCategoryType: "public.app-category.developer-tools",
 		// App icon. electron-packager appends the per-platform extension
 		// (.icns on macOS, .ico on Windows); Linux menu icons come from the
@@ -193,7 +200,11 @@ const config: ForgeConfig = {
 		afterCopyExtraResources: [(buildPath, _version, platform, _arch, callback) => {
 			if (platform !== "darwin") return callback();
 			try {
-				labelMacBundle(buildPath);
+				if (qaPreview) {
+					setPlistDisplayName(path.join(buildPath, `${QA_PREVIEW_NAME}.app`, "Contents", "Info.plist"), QA_PREVIEW_NAME);
+				} else {
+					labelMacBundle(buildPath);
+				}
 				callback();
 			} catch (error) {
 				callback(error as Error);
@@ -223,7 +234,11 @@ const config: ForgeConfig = {
 		osxNotarize: macSecurity.osxNotarize,
 	},
 	hooks: {
+		preMake: async () => {
+			if (qaPreview) throw new Error("QA Preview cannot make or publish installers; use package.");
+		},
 		prePackage: async (_forgeConfig, platform, arch) => {
+			if (qaPreview && platform !== "darwin") throw new Error("QA Preview is macOS-only.");
 			assertMacReleaseCredentials(
 				process.env,
 				platform as NodeJS.Platform,
@@ -260,7 +275,7 @@ const config: ForgeConfig = {
 					const appBundle = readdirSync(outputPath).find((entry) => entry.endsWith(".app"));
 					if (!appBundle) throw new Error(`packaged macOS app bundle missing from ${outputPath}`);
 					const bundlePath = path.join(outputPath, appBundle);
-					const layout = spawnSync("bash", [path.resolve("scripts/verify-mac-app-layout.sh"), bundlePath], { stdio: "inherit" });
+					const layout = spawnSync("bash", [path.resolve("scripts/verify-mac-app-layout.sh"), bundlePath, ...(qaPreview ? ["--qa-preview"] : [])], { stdio: "inherit" });
 					if (layout.error) throw layout.error;
 					if (layout.status !== 0) throw new Error(`packaged macOS app layout verification failed at ${bundlePath}`);
 					resourcesPath = path.join(bundlePath, "Contents", "Resources");

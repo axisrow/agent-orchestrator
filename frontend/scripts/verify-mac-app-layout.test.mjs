@@ -62,8 +62,8 @@ async function fixture() {
 	return { app, archive, source, info, hash, helper };
 }
 
-function run(script, app, env = {}) {
-	return spawnSync("bash", [script, app], { encoding: "utf8", env: { ...process.env, ...env } });
+function run(script, app, env = {}, args = []) {
+	return spawnSync("bash", [script, app, ...args], { encoding: "utf8", env: { ...process.env, ...env } });
 }
 
 describe("macOS packaging gate wiring", () => {
@@ -71,7 +71,7 @@ describe("macOS packaging gate wiring", () => {
 		const forge = readFileSync(join(DIR, "..", "forge.config.ts"), "utf8");
 		const artifact = readFileSync(ARTIFACT, "utf8");
 		const hook = forge.slice(forge.indexOf("postPackage:"));
-		expect(hook).toContain('spawnSync("bash", [path.resolve("scripts/verify-mac-app-layout.sh"), bundlePath]');
+		expect(hook).toContain('spawnSync("bash", [path.resolve("scripts/verify-mac-app-layout.sh"), bundlePath, ...(qaPreview ? ["--qa-preview"] : [])]');
 		expect(hook.indexOf("macOS app layout verification failed")).toBeLessThan(hook.indexOf("spawnSync(binary"));
 		expect(artifact).toContain('run_check "Electron bundle layout"');
 		expect(artifact.indexOf('run_check "Electron bundle layout"')).toBeLessThan(
@@ -86,6 +86,18 @@ describe.skipIf(process.platform !== "darwin")("native macOS Electron package la
 	it("accepts a real ASAR header and all four correctly named executable helpers", async () => {
 		const { app } = await fixture();
 		expect(run(LAYOUT, app)).toMatchObject({ status: 0, stdout: expect.stringContaining("OK") });
+	});
+
+	it("requires an isolated bundle identity and empty URL protocols for a QA package", async () => {
+		const { app, info } = await fixture();
+		expect(run(LAYOUT, app, {}, ["--qa-preview"])).toMatchObject({ status: 1, stderr: expect.stringContaining("identifier is not isolated") });
+		const original = readFileSync(info, "utf8");
+		const setMetadata = (bundleId, protocols) => writeFileSync(info, original.replace(
+			"</dict></plist>", `<key>CFBundleIdentifier</key><string>${bundleId}</string><key>CFBundleURLTypes</key>${protocols}</dict></plist>`));
+		setMetadata("dev.agent-orchestrator.qa-preview", "<array><dict><key>CFBundleURLSchemes</key><array><string>ao-app</string></array></dict></array>");
+		expect(run(LAYOUT, app)).toMatchObject({ status: 1, stderr: expect.stringContaining("must not declare URL protocols") });
+		setMetadata("dev.agent-orchestrator.qa-preview", "<array/>");
+		expect(run(LAYOUT, app, {}, ["--qa-preview"])).toMatchObject({ status: 0 });
 	});
 
 	it.each(HELPERS)("rejects an absent helper%s", async (suffix) => {

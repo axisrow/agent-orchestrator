@@ -141,6 +141,30 @@ afterEach(() => {
 	verifyDmg.mockReset().mockImplementation(async () => undefined);
 });
 
+describe("opt-in local QA Preview package identity", () => {
+	it("keeps the normal bundle identity, ao-app protocol and non-preview main flag", async () => {
+		expect(config.packagerConfig?.appBundleId).toBe("dev.agent-orchestrator.desktop");
+		expect(config.packagerConfig?.protocols?.[0]?.schemes).toEqual(["ao-app"]);
+		vi.stubEnv("AO_QA_PREVIEW", "");
+		vi.resetModules();
+		const { default: vite } = await import("./vite.main.config");
+		expect(vite).toMatchObject({ define: { __AO_QA_PREVIEW__: "false" } });
+	});
+
+	it("uses a distinct bundle and no registered protocols, with a matching baked main-process flag", async () => {
+		vi.stubEnv("AO_QA_PREVIEW", "1");
+		vi.resetModules();
+		const { default: preview } = await import("./forge.config");
+		expect(preview.packagerConfig?.name).toBe("SuperAO QA Preview");
+		expect(preview.packagerConfig?.appBundleId).toBe("dev.agent-orchestrator.qa-preview");
+		expect(preview.packagerConfig?.protocols).toEqual([]);
+		expect(preview.packagerConfig?.extendInfo).toMatchObject({ CFBundleURLTypes: [] });
+		await expect(preview.hooks?.preMake?.({} as never)).rejects.toThrow("QA Preview cannot make or publish");
+		const { default: vite } = await import("./vite.main.config");
+		expect(vite).toMatchObject({ define: { __AO_QA_PREVIEW__: "true" } });
+	});
+});
+
 describe("macOS signing", () => {
 	const NODE_ENTITLEMENTS = [
 		"com.apple.security.cs.allow-jit",

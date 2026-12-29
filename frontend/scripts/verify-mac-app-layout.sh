@@ -11,8 +11,8 @@ fail() {
 	exit 1
 }
 
-if [[ $# -ne 1 ]]; then
-	echo "usage: verify-mac-app-layout.sh <path-to-.app>" >&2
+if [[ $# -lt 1 || $# -gt 2 || (${2:-} != "" && ${2:-} != "--qa-preview") ]]; then
+	echo "usage: verify-mac-app-layout.sh <path-to-.app> [--qa-preview]" >&2
 	exit 2
 fi
 
@@ -27,6 +27,17 @@ read_string() {
 
 name="$(read_string CFBundleName "$plist")" || fail "missing CFBundleName in $plist"
 [[ -n "$name" && "$name" != */* && "$name" != . && "$name" != .. ]] || fail "invalid CFBundleName"
+
+# A QA package may coexist with a release installation only if its bundle ID
+# is distinct and the OS cannot register the real deep-link scheme on discovery.
+qa_id="dev.agent-orchestrator.qa-preview"
+bundle_id="$(read_string CFBundleIdentifier "$plist" 2>/dev/null || true)"
+if [[ ${2:-} == "--qa-preview" || "$bundle_id" == "$qa_id" ]]; then
+	[[ "$bundle_id" == "$qa_id" ]] || fail "QA Preview bundle identifier is not isolated"
+	types="$(plutil -extract CFBundleURLTypes json -expect array -o - "$plist")" \
+		|| fail "QA Preview must explicitly declare an empty CFBundleURLTypes array"
+	[[ "$types" == "[]" ]] || fail "QA Preview must not declare URL protocols"
+fi
 
 # Electron 44 ships these four helper applications. Use the internal bundle
 # name, not the enclosing .app filename or the localized Finder display name.
