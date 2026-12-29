@@ -207,11 +207,7 @@ func (c *commandContext) checkHostIdentity(ctx context.Context, client *http.Cli
 func (c *commandContext) pinHost(ctx context.Context, refresh bool) (knownHost, error) {
 	c.hostMu.Lock()
 	defer c.hostMu.Unlock()
-	host, err := c.resolveHost(ctx, refresh)
-	if err == nil {
-		c.hostID = host.HostID
-	}
-	return host, err
+	return c.resolveHost(ctx, refresh)
 }
 
 // resolveHost finds --host among the known machines by ID or name, reading
@@ -231,15 +227,35 @@ func (c *commandContext) resolveHost(ctx context.Context, refresh bool) (knownHo
 			named = append(named, host)
 		}
 	}
-	switch {
-	case len(named) > 1:
+	if len(named) > 1 {
 		return knownHost{}, fmt.Errorf("%d machines are named %q; pass its ID from `ao hosts`", len(named), c.host)
-	case len(named) == 1 && named[0].URL != "":
-		return named[0], nil
-	case !refresh:
+	}
+	if len(named) == 1 {
+		match := named[0]
+		if match.HostID == "" {
+			return knownHost{}, fmt.Errorf("%s has no host ID", match.Label)
+		}
+		// A unique label can still refer to an ID with conflicting entries.
+		seen := false
+		for _, host := range hosts {
+			if host.HostID == match.HostID {
+				if seen {
+					return knownHost{}, fmt.Errorf("duplicate host ID %q in the directory", match.HostID)
+				}
+				seen = true
+			}
+		}
+		// Keep the identity even if the address is missing and the label moves.
+		c.hostID = match.HostID
+		if match.URL != "" {
+			return match, nil
+		}
+		if refresh {
+			return knownHost{}, fmt.Errorf("%s has no address yet; run `ao remote-host status` on it", match.Label)
+		}
+	}
+	if !refresh {
 		return c.resolveHost(ctx, true)
-	case len(named) == 1:
-		return knownHost{}, fmt.Errorf("%s has no address yet; run `ao remote-host status` on it", named[0].Label)
 	}
 	return knownHost{}, fmt.Errorf("no machine named %q; list them with `ao hosts`", c.host)
 }
