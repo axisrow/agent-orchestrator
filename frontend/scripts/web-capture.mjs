@@ -98,7 +98,7 @@ function splitFillArg(raw) {
 	throw new Error(`--fill expects selector=value, got "${raw}"`);
 }
 
-function parsePreviewUrl(raw) {
+export function parsePreviewUrl(raw) {
 	let parsed;
 	try {
 		parsed = new URL(raw);
@@ -116,6 +116,44 @@ function parsePreviewUrl(raw) {
 		throw new Error(`--url must target loopback with an explicit port, got "${raw}".`);
 	}
 	return `http://${parsed.hostname}:${explicitPort}`;
+}
+
+// Boundary for reusing an already-running web:preview server via --url. A bare
+// loopback URL could point at any local service (or the real daemon on 3001),
+// so before navigating we require an explicit identity handshake: the target
+// must answer /healthz by echoing a one-shot probe, proving it is an isolated
+// web:preview instance and not something else. Redirects are refused.
+// ponytail: probe-level redirect check; a server that redirects only the
+// navigation target but not /healthz would still pass — add a post-goto URL
+// assertion if that ever matters in practice.
+export async function verifyExternalPreviewIdentity(baseUrl) {
+	const parsed = new URL(baseUrl);
+	if (parsed.port === "3001") {
+		throw new Error("Refusing --url on port 3001 (the installed app's default daemon). Point --url at a web:preview server instead.");
+	}
+	const probe = `web-preview-probe-${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
+	let response;
+	try {
+		response = await fetch(`${baseUrl}/healthz?previewProbe=${probe}`, { redirect: "manual" });
+	} catch (error) {
+		throw new Error(`--url ${baseUrl} is not reachable: ${error instanceof Error ? error.message : String(error)}`);
+	}
+	if (response.status >= 300 && response.status < 400) {
+		throw new Error(`Refusing --url: ${baseUrl}/healthz answered with redirect ${response.status}; redirects are not allowed.`);
+	}
+	if (response.status !== 200) {
+		throw new Error(`Refusing --url: ${baseUrl}/healthz answered ${response.status}; expected 200 from a web:preview server.`);
+	}
+	let body;
+	try {
+		body = await response.json();
+	} catch {
+		throw new Error(`Refusing --url: ${baseUrl}/healthz did not return JSON; not a web:preview server.`);
+	}
+	if (body?.service !== "agent-orchestrator-web-preview" || body?.probe !== probe) {
+		throw new Error(`Refusing --url: ${baseUrl} did not echo the preview identity probe; refusing unknown loopback service.`);
+	}
+	return true;
 }
 
 function parseNumberOption(raw, flag, { min, max, integer = false }) {
@@ -615,7 +653,12 @@ async function main() {
 
 		trace("starting server and browser");
 		const serverPromise = options.url
-			? Promise.resolve({ server: null, url: options.url, port: Number(new URL(options.url).port), mode: "external" })
+			? verifyExternalPreviewIdentity(options.url).then(() => ({
+					server: null,
+					url: options.url,
+					port: Number(new URL(options.url).port),
+					mode: "external",
+				}))
 			: startVitePreviewServer(options).then((res) => {
 					viteHandle = res;
 					trace(`vite ready at ${res.url}`);

@@ -476,7 +476,8 @@ function answerApiFixture(req, apiFixtures, { isDaemonSnapshot = false } = {}) {
 	}
 
 	if (pathname === "/healthz" || pathname === "/readyz") {
-		return { status: 200, body: { status: "ok", service: "agent-orchestrator-web-preview" } };
+		const probe = parsed.searchParams.get("previewProbe") ?? undefined;
+		return { status: 200, body: { status: "ok", service: "agent-orchestrator-web-preview", ...(probe ? { probe } : {}) } };
 	}
 
 	if (!isDaemonSnapshot) {
@@ -622,7 +623,8 @@ export function createPreviewVitePlugin({
 		},
 		configureServer(server) {
 			server.middlewares.use((req, res, next) => {
-				if (!req.url?.startsWith("/api/") && req.url !== "/healthz" && req.url !== "/readyz") {
+				const previewPathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+				if (!previewPathname.startsWith("/api/") && previewPathname !== "/healthz" && previewPathname !== "/readyz") {
 					return next();
 				}
 				const reply = answerApiFixture(req, apiFixtures, {
