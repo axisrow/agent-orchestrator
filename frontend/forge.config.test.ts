@@ -99,6 +99,17 @@ describe("native runtime resources", () => {
 	it("does not bundle tmux on Windows", () => {
 		expect(extraResourcesForPlatform("win32")).not.toContain("tmux");
 	});
+
+	it.skipIf(process.platform !== "darwin")("rejects a broken Electron bundle in postPackage before running any bundled command", async () => {
+		const contents = join(fixtureDir, "Preview.app", "Contents");
+		mkdirSync(contents, { recursive: true });
+		writeFileSync(join(contents, "Info.plist"), '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleName</key><string>Agent Orchestrator</string></dict></plist>');
+		await expect(config.hooks?.postPackage?.({} as never, {
+			platform: "darwin",
+			arch: "arm64",
+			outputPaths: [fixtureDir],
+		})).rejects.toThrow("packaged macOS app layout verification failed");
+	});
 });
 
 type MacSignOptions = {

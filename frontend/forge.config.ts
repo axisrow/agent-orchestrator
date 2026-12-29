@@ -259,7 +259,11 @@ const config: ForgeConfig = {
 				if (packageResult.platform === "darwin") {
 					const appBundle = readdirSync(outputPath).find((entry) => entry.endsWith(".app"));
 					if (!appBundle) throw new Error(`packaged macOS app bundle missing from ${outputPath}`);
-					resourcesPath = path.join(outputPath, appBundle, "Contents", "Resources");
+					const bundlePath = path.join(outputPath, appBundle);
+					const layout = spawnSync("bash", [path.resolve("scripts/verify-mac-app-layout.sh"), bundlePath], { stdio: "inherit" });
+					if (layout.error) throw layout.error;
+					if (layout.status !== 0) throw new Error(`packaged macOS app layout verification failed at ${bundlePath}`);
+					resourcesPath = path.join(bundlePath, "Contents", "Resources");
 					if (!existsSync(path.join(resourcesPath, "wake-helper", "ao-wake"))) throw new Error(`packaged macOS wake helper missing from ${resourcesPath}`);
 				}
 				const binary = path.join(resourcesPath, "tmux", "bin", "tmux");
