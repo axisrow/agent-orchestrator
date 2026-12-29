@@ -7318,6 +7318,9 @@ export interface components {
             /** @enum {string} */
             requestedOutput?: "artifact";
             reviewOnly?: boolean;
+            targetHostId?: string;
+            /** @enum {string} */
+            taskRole?: "implementation" | "qa";
             /** @enum {string} */
             trackerProvider?: "github" | "gitlab";
         };

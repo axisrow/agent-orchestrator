@@ -20243,6 +20243,14 @@ components:
           type: string
         reviewOnly:
           type: boolean
+        targetHostId:
+          maxLength: 128
+          type: string
+        taskRole:
+          enum:
+          - implementation
+          - qa
+          type: string
         trackerProvider:
           enum:
           - github

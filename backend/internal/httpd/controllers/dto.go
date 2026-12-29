@@ -608,6 +608,14 @@ type SpawnSessionRequest struct {
 	// to learn whether the start succeeded. Ignored for standalone and TUI
 	// sessions, which always start before the response.
 	Async bool `json:"async,omitempty"`
+	// TargetHostID is the host identity the client expects to reach (the
+	// stable h_... id from GET /api/v1/identity). A daemon answering with a
+	// different identity refuses the spawn before anything is created. Omitted
+	// keeps the previous behavior.
+	TargetHostID string `json:"targetHostId,omitempty" maxLength:"128"`
+	// TaskRole states the kind of work: implementation (default) or an
+	// explicitly assigned QA task. A QA-only host accepts qa tasks only.
+	TaskRole string `json:"taskRole,omitempty" enum:"implementation,qa"`
 }
 
 // AttachmentInput is one file attached to a spawn, delegate, stage, or send
