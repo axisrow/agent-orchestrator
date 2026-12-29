@@ -238,12 +238,12 @@ func (c *commandContext) doJSONPathWithHeadersAndTimeout(
 	if err != nil {
 		return daemonUnavailableError{message: fmt.Sprintf("call daemon: %v", err), cause: err}
 	}
+	defer func() { _ = resp.Body.Close() }()
 	return c.readResponse(resp, method, path, out)
 }
 
 func (c *commandContext) readResponse(resp *http.Response, method, path string, out any) error {
 	resp.Body = daemonResponseBody{ReadCloser: resp.Body}
-	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var e apiError

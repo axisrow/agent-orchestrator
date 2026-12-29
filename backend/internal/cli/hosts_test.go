@@ -244,7 +244,7 @@ func TestHostFlagChecksTheMachineBeforeEveryCall(t *testing.T) {
 func TestHostFlagMatchesOnlyThePinnedMachineAfterward(t *testing.T) {
 	b := newFakeHost(t, "h_b", "tok-b")
 	c := &commandContext{deps: hostDeps(&fakeDirectory{fresh: []knownHost{b.entry("h_a")}}), host: "build", hostID: "h_a"}
-	if host, err := c.resolveHost(context.Background(), false); err == nil {
+	if host, err := c.resolveHost(false); err == nil {
 		t.Fatalf("resolved %s by its label, want only the pinned h_a", host.HostID)
 	}
 }
