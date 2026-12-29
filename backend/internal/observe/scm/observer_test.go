@@ -4540,6 +4540,7 @@ func TestPoll_PreservesFactsOfDetachedPRs(t *testing.T) {
 		pr := domain.PullRequest{
 			URL: "https://github.com/o/r/pull/9", Number: 9, Provider: "github", Host: "github.com", Repo: "o/r",
 			SessionID: domain.SessionID(sessionID), SourceBranch: "feat", HeadSHA: "sha9", Merged: merged,
+			MetadataHash: "m9", CIHash: "c9",
 		}
 		store.prs[domain.SessionID(sessionID)] = []domain.PullRequest{pr}
 		return store
@@ -4610,6 +4611,15 @@ func TestPoll_PreservesFactsOfDetachedPRs(t *testing.T) {
 		}
 		if len(lc.observed) != 0 {
 			t.Fatalf("lifecycle must not fire for unassigned PR: %#v", lc.observed)
+		}
+		if store.writes[0].pr.MetadataHash == "" || store.writes[0].pr.CIHash == "" {
+			t.Fatalf("unassigned write must commit acknowledged hashes, got metadata=%q ci=%q", store.writes[0].pr.MetadataHash, store.writes[0].pr.CIHash)
+		}
+		if err := obs.Poll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if len(provider.fetchBatches) != 1 {
+			t.Fatalf("unassigned PR refetched within max age: %#v", provider.fetchBatches)
 		}
 	})
 

@@ -764,7 +764,7 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 		// changed hashes at their local values until lifecycle succeeds; if the
 		// daemon restarts after a lifecycle failure, the stale hashes force the
 		// same observation to be fetched and delivered again.
-		if o.lifecycle != nil {
+		if o.lifecycle != nil && subj.session.ID != "" {
 			pendingOpts := opts
 			if prepared.Changed.Metadata {
 				pendingOpts.preserveLocalMetadataHash = true
