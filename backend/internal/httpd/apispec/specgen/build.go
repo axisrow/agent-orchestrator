@@ -258,6 +258,13 @@ var schemaNames = map[string]string{ //nolint:gosec // Public OpenAPI type names
 	"ControllersSteerOrSendConversationResponse":           "SteerOrSendConversationResponse",
 	"ControllersPromoteQueuedTurnResponse":                 "PromoteQueuedTurnResponse",
 	"ControllersAutomationIDParam":                         "AutomationIDParam",
+	"ControllersBatchIDParam":                              "BatchIDParam",
+	"ControllersEnqueueBatchRequest":                       "EnqueueBatchRequest",
+	"ControllersEnqueueBatchItemRequest":                   "EnqueueBatchItemRequest",
+	"ControllersBatchIntakePlanFactsRequest":               "BatchIntakePlanFactsRequest",
+	"ControllersBatchIntakeNeedRequest":                    "BatchIntakeNeedRequest",
+	"ControllersBatchIntakeResponse":                       "BatchIntakeResponse",
+	"ControllersBatchIntakeItemResponse":                   "BatchIntakeItemResponse",
 	"ControllersListAutomationsQuery":                      "ListAutomationsQuery",
 	"ControllersListAutomationRunsQuery":                   "ListAutomationRunsQuery",
 	"ControllersCreateAutomationRequest":                   "CreateAutomationRequest",
@@ -731,6 +738,7 @@ func operations() []operation {
 	ops = append(ops, userConfigOperations()...)
 	ops = append(ops, sessionOperations()...)
 	ops = append(ops, automationOperations()...)
+	ops = append(ops, batchIntakeOperations()...)
 	ops = append(ops, prOperations()...)
 	ops = append(ops, reviewOperations()...)
 	ops = append(ops, qaOperations()...)
@@ -769,6 +777,20 @@ func automationOperations() []operation {
 		{method: http.MethodPatch, path: "/api/v1/automations/{automationId}", id: "updateAutomation", tag: "automations", summary: "Update a recurring automation", pathParams: id, reqBody: controllers.UpdateAutomationRequest{}, resps: append([]respUnit{{http.StatusOK, controllers.AutomationEnvelope{}}}, commonErrors...)},
 		{method: http.MethodDelete, path: "/api/v1/automations/{automationId}", id: "deleteAutomation", tag: "automations", summary: "Delete an automation and its run history", pathParams: id, resps: append([]respUnit{{http.StatusNoContent, nil}}, commonErrors...)},
 		{method: http.MethodGet, path: "/api/v1/automations/{automationId}/runs", id: "listAutomationRuns", tag: "automations", summary: "List durable automation run history", pathParams: []any{controllers.AutomationIDParam{}, controllers.ListAutomationRunsQuery{}}, resps: append([]respUnit{{http.StatusOK, controllers.ListAutomationRunsResponse{}}}, commonErrors...)},
+	}
+}
+
+func batchIntakeOperations() []operation {
+	batchID := []any{controllers.BatchIDParam{}}
+	commonErrors := []respUnit{
+		{http.StatusBadRequest, envelope.APIError{}},
+		{http.StatusNotFound, envelope.APIError{}},
+		{http.StatusInternalServerError, envelope.APIError{}},
+		{http.StatusNotImplemented, envelope.APIError{}},
+	}
+	return []operation{
+		{method: http.MethodPost, path: "/api/v1/batches", id: "enqueueBatch", tag: "batches", summary: "Accept a durable batch spawn plan", reqBody: controllers.EnqueueBatchRequest{}, resps: append([]respUnit{{http.StatusAccepted, controllers.BatchIntakeResponse{}}}, commonErrors...)},
+		{method: http.MethodGet, path: "/api/v1/batches/{batchId}", id: "getBatch", tag: "batches", summary: "Read one batch's durable rows and derived counts", pathParams: batchID, resps: append([]respUnit{{http.StatusOK, controllers.BatchIntakeResponse{}}}, commonErrors...)},
 	}
 }
 

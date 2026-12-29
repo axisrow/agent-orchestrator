@@ -1099,6 +1099,7 @@ func Run() error {
 		qasvc.WithLauncher(qasvc.SessionLauncher{Sessions: sessionSvc, Store: store}),
 		qasvc.WithSHAChecker(qasvc.WorkspaceSHAChecker{Commits: sessionSvc}))
 	qasvc.NewCoordinator(store, qaMode, qaSvc, log).Start(ctx)
+	batchIntakeSvc := startBatchIntake(ctx, store, sessionSvc, log)
 	srv, err := httpd.NewWithDeps(cfg, log, termMgr, httpd.APIDeps{
 		Awake:              awakeSvc,
 		Projects:           projectSvc,
@@ -1116,6 +1117,7 @@ func Run() error {
 		Sessions:           sessionSvc,
 		PushWatch:          pushDetector,
 		Automations:        automationSvc,
+		BatchIntake:        batchIntakeSvc,
 		DesktopWorkspaces:  sessionSvc,
 		PRs:                prActions,
 		Reviews:            reviewSvc,

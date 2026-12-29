@@ -434,6 +434,53 @@ func (q *Queries) ListBatchIntakePlanFactsByBatch(ctx context.Context, batchID s
 	return items, nil
 }
 
+const releaseAllBatchIntakeItemLeases = `-- name: ReleaseAllBatchIntakeItemLeases :execrows
+UPDATE batch_intake_items
+SET status = 'pending', claimed_at = NULL, lease_expires_at = NULL,
+    error_message = ?, updated_at = ?
+WHERE status = 'claimed'
+`
+
+type ReleaseAllBatchIntakeItemLeasesParams struct {
+	ErrorMessage sql.NullString
+	UpdatedAt    time.Time
+}
+
+func (q *Queries) ReleaseAllBatchIntakeItemLeases(ctx context.Context, arg ReleaseAllBatchIntakeItemLeasesParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, releaseAllBatchIntakeItemLeases, arg.ErrorMessage, arg.UpdatedAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const releaseBatchIntakeItem = `-- name: ReleaseBatchIntakeItem :execrows
+UPDATE batch_intake_items
+SET status = 'pending', claimed_at = NULL, lease_expires_at = NULL,
+    error_message = ?, updated_at = ?
+WHERE id = ? AND status = 'claimed' AND attempt_count = ?
+`
+
+type ReleaseBatchIntakeItemParams struct {
+	ErrorMessage sql.NullString
+	UpdatedAt    time.Time
+	ID           domain.BatchIntakeItemID
+	AttemptCount int64
+}
+
+func (q *Queries) ReleaseBatchIntakeItem(ctx context.Context, arg ReleaseBatchIntakeItemParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, releaseBatchIntakeItem,
+		arg.ErrorMessage,
+		arg.UpdatedAt,
+		arg.ID,
+		arg.AttemptCount,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const releaseExpiredBatchIntakeItemLeases = `-- name: ReleaseExpiredBatchIntakeItemLeases :execrows
 UPDATE batch_intake_items
 SET status = 'pending', claimed_at = NULL, lease_expires_at = NULL,

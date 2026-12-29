@@ -267,6 +267,39 @@ func (s *Store) ReleaseExpiredBatchIntakeItemLeases(ctx context.Context, message
 	return rows, nil
 }
 
+// ReleaseBatchIntakeItem returns one claim to pending behind its attempt
+// count, so a stale dispatcher cannot release someone else's lease.
+func (s *Store) ReleaseBatchIntakeItem(ctx context.Context, id domain.BatchIntakeItemID, attempt int64, message string, now time.Time) (bool, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	rows, err := s.qw.ReleaseBatchIntakeItem(ctx, gen.ReleaseBatchIntakeItemParams{
+		ErrorMessage: nullableString(message),
+		UpdatedAt:    now,
+		ID:           id,
+		AttemptCount: attempt,
+	})
+	if err != nil {
+		return false, fmt.Errorf("release batch intake item %s: %w", id, err)
+	}
+	return rows > 0, nil
+}
+
+// ReleaseAllBatchIntakeItemLeases returns every claim to pending. The single
+// claimant is this daemon's drain goroutine, so only a daemon restart
+// orphans claims; re-dispatch stays idempotent through the client request id.
+func (s *Store) ReleaseAllBatchIntakeItemLeases(ctx context.Context, message string, now time.Time) (int64, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	rows, err := s.qw.ReleaseAllBatchIntakeItemLeases(ctx, gen.ReleaseAllBatchIntakeItemLeasesParams{
+		ErrorMessage: nullableString(message),
+		UpdatedAt:    now,
+	})
+	if err != nil {
+		return 0, fmt.Errorf("release all batch intake leases: %w", err)
+	}
+	return rows, nil
+}
+
 // BatchIntakeRollup counts one batch's items per durable status at read time.
 func (s *Store) BatchIntakeRollup(ctx context.Context, batchID string) (domain.BatchIntakeRollup, error) {
 	rows, err := s.qr.RollupBatchIntakeItems(ctx, batchID)
