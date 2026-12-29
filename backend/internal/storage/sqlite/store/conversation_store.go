@@ -1097,6 +1097,22 @@ func (s *Store) ConversationForSession(
 	return conversationToDomain(row), nil
 }
 
+// ListTurnsForSession reads every durable turn the session handled, across
+// its conversations and branches, oldest first, rolled-back turns excluded.
+// Read-only report input: nothing here aggregates or writes; the same
+// turnToDomain mapping the conversation timeline uses keeps one row shape.
+func (s *Store) ListTurnsForSession(ctx context.Context, session domain.SessionID) ([]domain.ConversationTurn, error) {
+	rows, err := s.qr.ListTurnsForSession(ctx, session)
+	if err != nil {
+		return nil, fmt.Errorf("list turns for session %s: %w", session, err)
+	}
+	out := make([]domain.ConversationTurn, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, turnToDomain(row))
+	}
+	return out, nil
+}
+
 // ListInterruptedSessions reports which of the given sessions had their latest
 // Chat turn interrupted by the person. Sessions without a Chat conversation are
 // absent from the result.

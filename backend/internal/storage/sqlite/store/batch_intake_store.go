@@ -207,6 +207,11 @@ func (s *Store) ClaimNextBatchIntakeItem(ctx context.Context, now, leaseExpiresA
 			return err
 		}
 		claimed, found = batchIntakeItemFromGen(row), true
+		facts, err := batchIntakeStoredPlanFacts(ctx, q, candidate.ID)
+		if err != nil {
+			return err
+		}
+		claimed.Plan = facts
 		return nil
 	})
 	if err != nil {
@@ -265,6 +270,71 @@ func (s *Store) ReleaseExpiredBatchIntakeItemLeases(ctx context.Context, message
 		return 0, fmt.Errorf("release expired batch intake leases: %w", err)
 	}
 	return rows, nil
+}
+
+// ReleaseBatchIntakeItem returns one claim to pending behind its attempt
+// count, so a stale dispatcher cannot release someone else's lease.
+func (s *Store) ReleaseBatchIntakeItem(ctx context.Context, id domain.BatchIntakeItemID, attempt int64, message string, now time.Time) (bool, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	rows, err := s.qw.ReleaseBatchIntakeItem(ctx, gen.ReleaseBatchIntakeItemParams{
+		ErrorMessage: nullableString(message),
+		UpdatedAt:    now,
+		ID:           id,
+		AttemptCount: attempt,
+	})
+	if err != nil {
+		return false, fmt.Errorf("release batch intake item %s: %w", id, err)
+	}
+	return rows > 0, nil
+}
+
+// ReleaseUnstartedBatchIntakeItemLeases returns claims that never produced a
+// session to pending. Claims with a linked session belong to the running slot
+// and are resolved by observing the session's durable terminal fact.
+func (s *Store) ReleaseUnstartedBatchIntakeItemLeases(ctx context.Context, message string, now time.Time) (int64, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	rows, err := s.qw.ReleaseUnstartedBatchIntakeItemLeases(ctx, gen.ReleaseUnstartedBatchIntakeItemLeasesParams{
+		ErrorMessage: nullableString(message),
+		UpdatedAt:    now,
+	})
+	if err != nil {
+		return 0, fmt.Errorf("release unstarted batch intake leases: %w", err)
+	}
+	return rows, nil
+}
+
+// MarkBatchIntakeItemStarted links the spawned session to the claim behind its
+// attempt count. The item stays claimed: claimed means started and running,
+// never a terminal outcome.
+func (s *Store) MarkBatchIntakeItemStarted(ctx context.Context, id domain.BatchIntakeItemID, attempt int64, sessionID domain.SessionID, now time.Time) (bool, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	rows, err := s.qw.MarkBatchIntakeItemStarted(ctx, gen.MarkBatchIntakeItemStartedParams{
+		SessionID:    &sessionID,
+		UpdatedAt:    now,
+		ID:           id,
+		AttemptCount: attempt,
+	})
+	if err != nil {
+		return false, fmt.Errorf("mark batch intake item %s started: %w", id, err)
+	}
+	return rows > 0, nil
+}
+
+// ListClaimedBatchIntakeItemsWithSession returns the claims that hold a
+// running session — the durable picture of the occupied dispatch slot.
+func (s *Store) ListClaimedBatchIntakeItemsWithSession(ctx context.Context) ([]domain.BatchIntakeItem, error) {
+	rows, err := s.qr.ListClaimedBatchIntakeItemsWithSession(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list claimed batch intake items with session: %w", err)
+	}
+	items := make([]domain.BatchIntakeItem, 0, len(rows))
+	for _, row := range rows {
+		items = append(items, batchIntakeItemFromGen(row))
+	}
+	return items, nil
 }
 
 // BatchIntakeRollup counts one batch's items per durable status at read time.

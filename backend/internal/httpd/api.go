@@ -36,6 +36,7 @@ type APIDeps struct {
 	Sessions          controllers.SessionService
 	ArtifactVersions  controllers.ArtifactVersionService
 	Automations       controllers.AutomationService
+	BatchIntake       controllers.BatchIntakeService
 	DesktopWorkspaces controllers.DesktopWorkspaceService
 	Activity          controllers.ActivityRecorder
 	PRRefresh         controllers.PRRefresher
@@ -157,6 +158,7 @@ type API struct {
 	userConfig    *controllers.UserConfigController
 	sessions      *controllers.SessionsController
 	automations   *controllers.AutomationsController
+	batchIntake   *controllers.BatchIntakeController
 	desktop       *controllers.DesktopWorkspaceController
 	usage         *controllers.UsageController
 	prs           *controllers.PRsController
@@ -227,6 +229,7 @@ func newAPIWithLogger(cfg config.Config, deps APIDeps, log *slog.Logger) *API {
 			ScmProxy:                 deps.ScmProxy,
 		},
 		automations:   &controllers.AutomationsController{Svc: deps.Automations},
+		batchIntake:   &controllers.BatchIntakeController{Svc: deps.BatchIntake},
 		desktop:       &controllers.DesktopWorkspaceController{Svc: deps.DesktopWorkspaces},
 		usage:         &controllers.UsageController{Log: loggerOrDefault(log), Memory: deps.SessionMemory, Steps: deps.SessionSteps, Pressure: memoryPressure(deps.SessionMemory)},
 		prs:           &controllers.PRsController{Svc: deps.PRs},
@@ -347,6 +350,7 @@ func (a *API) Register(root chi.Router) {
 			a.userConfig.Register(r)
 			a.sessions.Register(r)
 			a.automations.Register(r)
+			a.batchIntake.Register(r)
 			a.desktop.Register(r)
 			a.usage.Register(r)
 			a.prs.Register(r)

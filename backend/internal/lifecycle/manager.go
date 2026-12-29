@@ -187,6 +187,15 @@ type pendingLaunch struct {
 // Option customizes a Manager.
 type Option func(*Manager)
 
+// WithClock supplies an injectable clock for deterministic lifecycle decisions.
+func WithClock(now func() time.Time) Option {
+	return func(m *Manager) {
+		if now != nil {
+			m.clock = now
+		}
+	}
+}
+
 // WithNotificationSink wires lifecycle notification intents to a write-side producer.
 func WithNotificationSink(sink notificationSink) Option {
 	return func(m *Manager) { m.notifications = sink }
@@ -314,7 +323,20 @@ type Manager struct {
 	orchestratorNotices  orchestratorNotifier
 	// dataDir backs ReconcileSessionOutputType's artifact-dir fallback for
 	// sessions rows created before session_output_type/artifact_dir existed.
-	dataDir     string
+	dataDir string
+	// quota proves a provider's quota is back before an interrupted turn is
+	// resumed (fork issue #678). Nil keeps every such turn unresumed; the
+	// outcomes SCM facts decide still are.
+	quota ports.QuotaVerifier
+	// quotaHead, quotaResumer and staleReviewRetirer carry the same reconcile:
+	// the session's exact workspace head, the delivery a session must accept,
+	// and the end of a review its merged PR made obsolete.
+	quotaHead          QuotaHeadSource
+	quotaResumer       ports.SemanticMessenger
+	staleReviewRetirer func(context.Context, domain.SessionID) error
+	// quotaTried holds the sessions this manager already sent a resume to. A
+	// delivery it cannot see the end of is left to a later manager.
+	quotaTried  map[domain.SessionID]string
 	promptTrace func(prompttrace.Event)
 
 	mu        sync.Mutex
@@ -1128,6 +1150,9 @@ retryProjection:
 	// persists it even when the activity state itself is unchanged.
 	if s.Valid {
 		if m.foldTurnFailure(ctx, &checkpoint, rec, s, now) {
+			metadataChanged = true
+		}
+		if m.foldQuotaEvidence(ctx, &checkpoint, rec, s) {
 			metadataChanged = true
 		}
 		if keepTurnFailureFacts(rec.Harness, &checkpoint) {

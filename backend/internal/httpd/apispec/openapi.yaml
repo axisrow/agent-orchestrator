@@ -2287,6 +2287,94 @@ paths:
       summary: Manage desktop Stay Awake
       tags:
       - settings
+  /api/v1/batches:
+    post:
+      operationId: enqueueBatch
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EnqueueBatchRequest'
+        required: true
+      responses:
+        "202":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchIntakeResponse'
+          description: Accepted
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Accept a durable batch spawn plan
+      tags:
+      - batches
+  /api/v1/batches/{batchId}:
+    get:
+      operationId: getBatch
+      parameters:
+      - description: Batch identifier.
+        in: path
+        name: batchId
+        required: true
+        schema:
+          description: Batch identifier.
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchIntakeResponse'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Read one batch's durable rows and derived counts
+      tags:
+      - batches
   /api/v1/browser/commands:
     post:
       operationId: executeBrowserCommand
@@ -13657,6 +13745,111 @@ components:
       - paused
       - networkOutcome
       type: object
+    BatchIntakeItemResponse:
+      properties:
+        attemptCount:
+          format: int64
+          type: integer
+        batchId:
+          type: string
+        createdAt:
+          format: date-time
+          type: string
+        errorMessage:
+          type: string
+        finishedAt:
+          format: date-time
+          type:
+          - "null"
+          - string
+        id:
+          type: string
+        sessionId:
+          type: string
+        spawnClientRequestId:
+          type: string
+        status:
+          enum:
+          - pending
+          - claimed
+          - done
+          - failed
+          type: string
+      required:
+      - id
+      - batchId
+      - spawnClientRequestId
+      - status
+      - attemptCount
+      - createdAt
+      type: object
+    BatchIntakeNeedRequest:
+      properties:
+        requires:
+          type: string
+        taskId:
+          type: string
+      required:
+      - taskId
+      - requires
+      type: object
+    BatchIntakePlanFactsRequest:
+      properties:
+        account:
+          type: string
+        allowedHosts:
+          items:
+            type: string
+          type: array
+        harness:
+          type: string
+        heavy:
+          type: boolean
+        needs:
+          items:
+            $ref: '#/components/schemas/BatchIntakeNeedRequest'
+          type: array
+        provider:
+          type: string
+        repository:
+          type: string
+        revision:
+          type: string
+        spawnIssue:
+          type: string
+        unknownOutcome:
+          type: boolean
+        worktree:
+          type: string
+      type: object
+    BatchIntakeResponse:
+      properties:
+        batchId:
+          type: string
+        claimed:
+          format: int64
+          type: integer
+        done:
+          format: int64
+          type: integer
+        failed:
+          format: int64
+          type: integer
+        items:
+          items:
+            $ref: '#/components/schemas/BatchIntakeItemResponse'
+          type: array
+        pending:
+          format: int64
+          type: integer
+      required:
+      - batchId
+      - pending
+      - claimed
+      - done
+      - failed
+      - items
+      type: object
     BrowserCommandRequest:
       properties:
         action:
@@ -16080,6 +16273,8 @@ components:
           type: integer
         reason:
           type: string
+        reconcile:
+          $ref: '#/components/schemas/DomainTurnReconcile'
         resetAt:
           format: date-time
           type:
@@ -16094,6 +16289,41 @@ components:
       - source
       - status
       type: object
+    DomainTurnReconcile:
+      properties:
+        acceptedAt:
+          format: date-time
+          type:
+          - "null"
+          - string
+        at:
+          format: date-time
+          type: string
+        attempts:
+          type: integer
+        deliveryID:
+          type: string
+        headSHA:
+          type: string
+        mergeCommitSHA:
+          type: string
+        outcome:
+          type: string
+        prURL:
+          type: string
+        reason:
+          type: string
+        retryable:
+          type: boolean
+        reviewRetiredAt:
+          format: date-time
+          type:
+          - "null"
+          - string
+      required:
+      - at
+      - outcome
+      type: object
     EndpointsResponse:
       properties:
         endpoints:
@@ -16102,6 +16332,35 @@ components:
           type: array
       required:
       - endpoints
+      type: object
+    EnqueueBatchItemRequest:
+      properties:
+        id:
+          type: string
+        plan:
+          $ref: '#/components/schemas/BatchIntakePlanFactsRequest'
+        prompt:
+          maxLength: 16384
+          type: string
+        spawnClientRequestId:
+          type: string
+      required:
+      - spawnClientRequestId
+      - prompt
+      type: object
+    EnqueueBatchRequest:
+      properties:
+        batchId:
+          type: string
+        items:
+          items:
+            $ref: '#/components/schemas/EnqueueBatchItemRequest'
+          type: array
+        projectId:
+          type: string
+      required:
+      - projectId
+      - items
       type: object
     EnsureAgentReadinessRequest:
       properties:

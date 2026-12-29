@@ -944,6 +944,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/batches": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Accept a durable batch spawn plan */
+        post: operations["enqueueBatch"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/batches/{batchId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read one batch's durable rows and derived counts */
+        get: operations["getBatch"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/browser/commands": {
         parameters: {
             query?: never;
@@ -4745,6 +4779,50 @@ export interface components {
             /** Format: date-time */
             startedAt?: null | string;
         };
+        BatchIntakeItemResponse: {
+            /** Format: int64 */
+            attemptCount: number;
+            batchId: string;
+            /** Format: date-time */
+            createdAt: string;
+            errorMessage?: string;
+            /** Format: date-time */
+            finishedAt?: null | string;
+            id: string;
+            sessionId?: string;
+            spawnClientRequestId: string;
+            /** @enum {string} */
+            status: "pending" | "claimed" | "done" | "failed";
+        };
+        BatchIntakeNeedRequest: {
+            requires: string;
+            taskId: string;
+        };
+        BatchIntakePlanFactsRequest: {
+            account?: string;
+            allowedHosts?: string[];
+            harness?: string;
+            heavy?: boolean;
+            needs?: components["schemas"]["BatchIntakeNeedRequest"][];
+            provider?: string;
+            repository?: string;
+            revision?: string;
+            spawnIssue?: string;
+            unknownOutcome?: boolean;
+            worktree?: string;
+        };
+        BatchIntakeResponse: {
+            batchId: string;
+            /** Format: int64 */
+            claimed: number;
+            /** Format: int64 */
+            done: number;
+            /** Format: int64 */
+            failed: number;
+            items: components["schemas"]["BatchIntakeItemResponse"][];
+            /** Format: int64 */
+            pending: number;
+        };
         BrowserCommandRequest: {
             action: string;
             args?: {
@@ -5664,13 +5742,41 @@ export interface components {
             code?: number;
             providerCode?: number;
             reason?: string;
+            reconcile?: components["schemas"]["DomainTurnReconcile"];
             /** Format: date-time */
             resetAt?: null | string;
             source: string;
             status: string;
         };
+        DomainTurnReconcile: {
+            /** Format: date-time */
+            acceptedAt?: null | string;
+            /** Format: date-time */
+            at: string;
+            attempts?: number;
+            deliveryID?: string;
+            headSHA?: string;
+            mergeCommitSHA?: string;
+            outcome: string;
+            prURL?: string;
+            reason?: string;
+            retryable?: boolean;
+            /** Format: date-time */
+            reviewRetiredAt?: null | string;
+        };
         EndpointsResponse: {
             endpoints: components["schemas"]["MobileEndpoint"][];
+        };
+        EnqueueBatchItemRequest: {
+            id?: string;
+            plan?: components["schemas"]["BatchIntakePlanFactsRequest"];
+            prompt: string;
+            spawnClientRequestId: string;
+        };
+        EnqueueBatchRequest: {
+            batchId?: string;
+            items: components["schemas"]["EnqueueBatchItemRequest"][];
+            projectId: string;
         };
         EnsureAgentReadinessRequest: {
             agentIds?: string[];
@@ -10696,6 +10802,125 @@ export interface operations {
             };
             /** @description Bad Request */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    enqueueBatch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EnqueueBatchRequest"];
+            };
+        };
+        responses: {
+            /** @description Accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BatchIntakeResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    getBatch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Batch identifier. */
+                batchId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BatchIntakeResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

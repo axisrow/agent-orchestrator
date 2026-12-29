@@ -2219,6 +2219,71 @@ type ListAutomationsResponse struct {
 	NextCursor  string               `json:"nextCursor,omitempty"`
 }
 
+// BatchIDParam identifies one durable batch plan.
+type BatchIDParam struct {
+	BatchID string `path:"batchId" description:"Batch identifier."`
+}
+
+// BatchIntakeNeedRequest is one task dependency carried by a plan item.
+type BatchIntakeNeedRequest struct {
+	TaskID   string `json:"taskId"`
+	Requires string `json:"requires"`
+}
+
+// BatchIntakePlanFactsRequest mirrors the owner-approved plan scope persisted
+// with one intake item.
+type BatchIntakePlanFactsRequest struct {
+	Repository     string                   `json:"repository,omitempty"`
+	Revision       string                   `json:"revision,omitempty"`
+	Harness        string                   `json:"harness,omitempty"`
+	Provider       string                   `json:"provider,omitempty"`
+	Account        string                   `json:"account,omitempty"`
+	AllowedHosts   []string                 `json:"allowedHosts,omitempty"`
+	Needs          []BatchIntakeNeedRequest `json:"needs,omitempty"`
+	SpawnIssue     string                   `json:"spawnIssue,omitempty"`
+	Worktree       string                   `json:"worktree,omitempty"`
+	Heavy          bool                     `json:"heavy,omitempty"`
+	UnknownOutcome bool                     `json:"unknownOutcome,omitempty"`
+}
+
+// EnqueueBatchItemRequest is one item of a submitted batch spawn plan.
+type EnqueueBatchItemRequest struct {
+	ID                   string                       `json:"id,omitempty"`
+	SpawnClientRequestID string                       `json:"spawnClientRequestId"`
+	Prompt               string                       `json:"prompt" maxLength:"16384"`
+	Plan                 *BatchIntakePlanFactsRequest `json:"plan,omitempty"`
+}
+
+// EnqueueBatchRequest is the body accepted when submitting a batch spawn plan.
+type EnqueueBatchRequest struct {
+	BatchID   string                    `json:"batchId,omitempty"`
+	ProjectID string                    `json:"projectId"`
+	Items     []EnqueueBatchItemRequest `json:"items"`
+}
+
+// BatchIntakeItemResponse is one durable row of an accepted batch.
+type BatchIntakeItemResponse struct {
+	ID                   string     `json:"id"`
+	BatchID              string     `json:"batchId"`
+	SpawnClientRequestID string     `json:"spawnClientRequestId"`
+	Status               string     `json:"status" enum:"pending,claimed,done,failed"`
+	SessionID            string     `json:"sessionId,omitempty"`
+	AttemptCount         int64      `json:"attemptCount"`
+	ErrorMessage         string     `json:"errorMessage,omitempty"`
+	CreatedAt            time.Time  `json:"createdAt"`
+	FinishedAt           *time.Time `json:"finishedAt,omitempty"`
+}
+
+// BatchIntakeResponse is one batch's durable rows plus its read-time rollup.
+type BatchIntakeResponse struct {
+	BatchID string                    `json:"batchId"`
+	Pending int64                     `json:"pending"`
+	Claimed int64                     `json:"claimed"`
+	Done    int64                     `json:"done"`
+	Failed  int64                     `json:"failed"`
+	Items   []BatchIntakeItemResponse `json:"items"`
+}
+
 // AutomationRunResponse is the API representation of one scheduled occurrence.
 type AutomationRunResponse struct {
 	ID             string     `json:"id"`

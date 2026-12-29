@@ -70,6 +70,7 @@ allowed one.
 | RESTART-1 | Five claims, three completions and one failure, then the store is closed and reopened | The rollup is 145 pending, 1 claimed, 3 done, 1 failed. All 150 rows keep their facts, and the claimed row keeps its lease | `store.Close`, `sqlite.OpenPreMigrated` | `TestBatchSurvivesReconnectAndStaleAttemptCannotComplete` |
 | FALSE-1 | The reopened row's lease expires and it is claimed again. The attempt from before the reopen reports afterwards | Neither a completion nor a failure from the stale attempt applies, with its own number or with zero. The current attempt completes the row once. Final rollup: 145 pending, 4 done, 1 failed | `store.ClaimNextBatchIntakeItem`, `store.CompleteBatchIntakeItem`, `store.FailBatchIntakeItem` | `TestBatchSurvivesReconnectAndStaleAttemptCannotComplete` |
 | OBS-1 | Each fake host is read fresh, two minutes late, from the future, not at all, at its slot cap and again below it | A fresh reading classifies CPU, memory and sessions, yet the host reports unknown while disk and IO have no producer. A stale or future reading keeps its values but claims no state. An unread host has no values. A host at its cap is saturated, and the next lower reading recovers | `capacityobs.Host` | `TestStaleReadingHoldsOnlyItsOwnHost` |
+| MVP-1 | Fork issue #689 S4 MVP, one local fake host: submit a 6-task plan, gate it, claim, start on the synthetic adapter, settle, restart, reconcile | The gate holds the four dependents before any completion. After a reopen the duplicate submission adds no row, fact or launch; the live lease is not handed out twice; the expired pre-start lease is retried as attempt 2 and its stale attempts settle nothing. Each resumed claim settles exactly once and the rest drains in stored order. Final rollup 6 done, one launch and one final state per task, M2 carries attempt 2 | store intake, `domain.StartUnlessHeld` | `TestLocalHostLifecycleResumesWithoutDuplicateOwnership` |
 
 Already executed on the base by the merged store tests and not repeated here:
 a live lease is not handed out twice and an expired lease returns to pending
@@ -77,7 +78,9 @@ a live lease is not handed out twice and an expired lease returns to pending
 `TestBatchIntakeLeaseExpiryReleasesWithoutDuplicateDispatch`).
 
 `domain.StartUnlessHeld` has no production caller on the base, so HOLD-1 to
-HOLD-4 and DEP-1 check the gate itself, not a queue.
+HOLD-4 and DEP-1 check the gate itself, not a queue. MVP-1 adds a test-local
+drain loop over the store and the gate on one fake host; a production queue,
+receipt gate or dispatch still does not exist and is not wired.
 
 ## BLOCKED until S4: absent from the base
 

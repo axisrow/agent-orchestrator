@@ -673,9 +673,13 @@ func Run() error {
 		return errors.New("wire report delivery: session manager lacks semantic send support")
 	}
 	var reportCoordinator *reportsvc.Coordinator
-	reportSvc := reportsvc.New(reportsvc.Deps{Store: store, Artifacts: chatSvc, OnCreated: func(domain.ReportRecord) {
+	batchIntakeSvc := startBatchIntake(ctx, store, sessionSvc, log)
+	reportSvc := reportsvc.New(reportsvc.Deps{Store: store, Artifacts: chatSvc, OnCreated: func(rec domain.ReportRecord) {
 		if reportCoordinator != nil {
 			reportCoordinator.Wake()
+		}
+		if rec.State == domain.ReportDone {
+			batchIntakeSvc.Kick()
 		}
 	}})
 	reportCoordinator = reportsvc.NewCoordinator(reportsvc.CoordinatorDeps{
@@ -1116,6 +1120,7 @@ func Run() error {
 		Sessions:           sessionSvc,
 		PushWatch:          pushDetector,
 		Automations:        automationSvc,
+		BatchIntake:        batchIntakeSvc,
 		DesktopWorkspaces:  sessionSvc,
 		PRs:                prActions,
 		Reviews:            reviewSvc,
