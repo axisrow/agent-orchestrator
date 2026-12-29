@@ -27,10 +27,12 @@ const (
 	maxItemErrorByte = 512
 )
 
-// SessionStore is the durable fact surface the drain observes: a session's
-// terminal outcome comes from the session store, never from the spawn ack.
+// SessionStore is the durable fact surface the drain observes: a task's
+// successful outcome is its linked session's persisted done report, never the
+// spawn ack and never a bare terminated flag.
 type SessionStore interface {
 	GetSession(context.Context, domain.SessionID) (domain.SessionRecord, bool, error)
+	ListReportsBySession(context.Context, domain.SessionID) ([]domain.ReportRecord, error)
 }
 
 // Store is the durable intake surface the service needs. It is deliberately
@@ -189,28 +191,39 @@ func (s *Service) drainPass(ctx context.Context) {
 			return
 		}
 		if len(running) > 0 {
-			// The single slot is held by one task's claim. Its outcome is a
-			// durable session fact: terminated completes the item and frees
-			// the slot; live means started but not finished; a missing session
-			// is an unknown outcome — never done, released for a safe re-dispatch.
+			// The single slot is held by one task's claim. Its success is the
+			// linked session's persisted done report; a session that is merely
+			// live, idle, or terminated keeps the slot held. A missing session
+			// is an unknown outcome — never done, released for a safe
+			// re-dispatch under the same client request id.
 			item := running[0]
-			session, ok, err := s.store.GetSession(ctx, *item.SessionID)
+			reports, err := s.store.ListReportsBySession(ctx, *item.SessionID)
 			if err != nil {
-				s.warn("batch intake session read failed", "item", string(item.ID), "err", err)
+				s.warn("batch intake report read failed", "item", string(item.ID), "err", err)
 				return
 			}
-			if ok && !session.IsTerminated {
-				return
+			done := false
+			for _, report := range reports {
+				if report.State == domain.ReportDone {
+					done = true
+					break
+				}
 			}
-			if ok {
+			if done {
 				if _, err := s.store.CompleteBatchIntakeItem(ctx, item.ID, item.AttemptCount, *item.SessionID, now); err != nil {
 					s.warn("batch intake complete failed", "item", string(item.ID), "err", err)
 					return
 				}
 				continue
 			}
-			_, _ = s.store.ReleaseBatchIntakeItem(ctx, item.ID, item.AttemptCount,
-				"linked session missing; re-dispatch will replay the client request id", now)
+			if _, ok, err := s.store.GetSession(ctx, *item.SessionID); err != nil {
+				s.warn("batch intake session read failed", "item", string(item.ID), "err", err)
+				return
+			} else if !ok {
+				_, _ = s.store.ReleaseBatchIntakeItem(ctx, item.ID, item.AttemptCount,
+					"linked session missing; re-dispatch will replay the client request id", now)
+				return
+			}
 			return
 		}
 		item, ok, err := s.store.ClaimNextBatchIntakeItem(ctx, now, now.Add(spawnLease))
@@ -221,7 +234,7 @@ func (s *Service) drainPass(ctx context.Context) {
 		if !ok {
 			return
 		}
-		if !s.dependenciesConfirmed(ctx, item) {
+		if !s.dependenciesConfirmed(item) {
 			_, _ = s.store.ReleaseBatchIntakeItem(ctx, item.ID, item.AttemptCount,
 				"waiting on unconfirmed dependency", now)
 			return
@@ -233,22 +246,18 @@ func (s *Service) drainPass(ctx context.Context) {
 }
 
 // dependenciesConfirmed applies the existing #512 dependency gate to the
-// item's stored plan facts: a dependency confirms when its task reached the
-// durable terminal done. What the gate does not know is never confirmed.
-func (s *Service) dependenciesConfirmed(ctx context.Context, item domain.BatchIntakeItem) bool {
+// item's stored plan facts. A pr_merged criterion must confirm from a durable
+// merged PR fact; that fact is addressable only by PR url/number in the
+// current store, not by a plan task id, so the gate explicitly holds the item
+// instead of trusting a terminal done. Lifting this hold is a declared
+// follow-up.
+func (s *Service) dependenciesConfirmed(item domain.BatchIntakeItem) bool {
 	var deps []domain.TaskDependency
 	if item.Plan != nil {
 		deps = item.Plan.Needs
 	}
-	_, started := domain.StartUnlessHeld(deps, func(taskID string, criterion domain.TaskCriterion) bool {
-		if criterion != domain.CriterionPRMerged {
-			return false
-		}
-		dep, ok, err := s.store.GetBatchIntakeItem(ctx, domain.BatchIntakeItemID(taskID))
-		if err != nil || !ok {
-			return false
-		}
-		return dep.Status == domain.BatchIntakeDone
+	_, started := domain.StartUnlessHeld(deps, func(string, domain.TaskCriterion) bool {
+		return false
 	}, func() {})
 	return started
 }

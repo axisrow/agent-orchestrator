@@ -673,9 +673,13 @@ func Run() error {
 		return errors.New("wire report delivery: session manager lacks semantic send support")
 	}
 	var reportCoordinator *reportsvc.Coordinator
-	reportSvc := reportsvc.New(reportsvc.Deps{Store: store, Artifacts: chatSvc, OnCreated: func(domain.ReportRecord) {
+	batchIntakeSvc := startBatchIntake(ctx, store, sessionSvc, log)
+	reportSvc := reportsvc.New(reportsvc.Deps{Store: store, Artifacts: chatSvc, OnCreated: func(rec domain.ReportRecord) {
 		if reportCoordinator != nil {
 			reportCoordinator.Wake()
+		}
+		if rec.State == domain.ReportDone {
+			batchIntakeSvc.Kick()
 		}
 	}})
 	reportCoordinator = reportsvc.NewCoordinator(reportsvc.CoordinatorDeps{
@@ -1099,7 +1103,6 @@ func Run() error {
 		qasvc.WithLauncher(qasvc.SessionLauncher{Sessions: sessionSvc, Store: store}),
 		qasvc.WithSHAChecker(qasvc.WorkspaceSHAChecker{Commits: sessionSvc}))
 	qasvc.NewCoordinator(store, qaMode, qaSvc, log).Start(ctx)
-	batchIntakeSvc := startBatchIntake(ctx, store, sessionSvc, log)
 	srv, err := httpd.NewWithDeps(cfg, log, termMgr, httpd.APIDeps{
 		Awake:              awakeSvc,
 		Projects:           projectSvc,

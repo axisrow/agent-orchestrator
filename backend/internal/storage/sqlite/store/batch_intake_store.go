@@ -207,6 +207,11 @@ func (s *Store) ClaimNextBatchIntakeItem(ctx context.Context, now, leaseExpiresA
 			return err
 		}
 		claimed, found = batchIntakeItemFromGen(row), true
+		facts, err := batchIntakeStoredPlanFacts(ctx, q, candidate.ID)
+		if err != nil {
+			return err
+		}
+		claimed.Plan = facts
 		return nil
 	})
 	if err != nil {
