@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -229,10 +230,10 @@ run: |
 
   it("keeps every locked extract-zip on the Electron-internal extractor", async () => {
     const manifest = JSON.parse(
-      await readFile(path.join(repositoryRoot, "package.json"), "utf8"),
+      await readFile(path.join(repositoryRoot, "frontend", "package.json"), "utf8"),
     ) as { overrides: Record<string, string> };
     const lock = JSON.parse(
-      await readFile(path.join(repositoryRoot, "package-lock.json"), "utf8"),
+      await readFile(path.join(repositoryRoot, "frontend", "package-lock.json"), "utf8"),
     ) as { packages: Record<string, { version?: string; resolved?: string }> };
 
     expect(manifest.overrides["extract-zip"]).toBe(EXTRACTOR_OVERRIDE);
@@ -249,19 +250,20 @@ run: |
 
   it("extracts every zip entry with the extractor the packager resolves (exit-0 canary)", async (ctx) => {
     type Extractor = (zipPath: string, options: { dir: string }) => Promise<void>;
-    const require = createRequire(
-      path.join(repositoryRoot, "node_modules", "@electron", "packager", "package.json"),
-    );
-    let extractZip: Extractor;
-    try {
-      // The extractor is ESM-only; the packager reaches it through .default.
-      const mod: { default?: Extractor } = require("extract-zip");
-      extractZip = mod.default ?? (mod as unknown as Extractor);
-    } catch {
+    const frontendNodeModules = path.join(repositoryRoot, "frontend", "node_modules");
+    if (!existsSync(frontendNodeModules)) {
       // Fresh checkouts without frontend node_modules cannot run the canary.
       ctx.skip();
       return;
     }
+    // Resolved through the packager's own node_modules slot; a missing slot
+    // must fail loudly here, not skip.
+    const require = createRequire(
+      path.join(frontendNodeModules, "@electron", "packager", "package.json"),
+    );
+    // The extractor is ESM-only; the packager reaches it through .default.
+    const mod: { default?: Extractor } = require("extract-zip");
+    const extractZip = mod.default ?? (mod as unknown as Extractor);
 
     const entries = Object.fromEntries(
       Array.from({ length: 16 }, (_, index) => [
