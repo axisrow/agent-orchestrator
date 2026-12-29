@@ -86,15 +86,19 @@ describe("shell index route", () => {
 		expect(screen.getByRole("button", { name: "Clone a repo" })).toBeInTheDocument();
 		expect(screen.getByRole("button", { name: "Open a local folder" })).toBeInTheDocument();
 		expect(screen.getByRole("button", { name: "Open a workspace" })).toBeInTheDocument();
+		expect(screen.getByRole("button", { name: "Connect to a remote host" })).toBeEnabled();
 		expect(screen.queryByRole("button", { name: "Clone to the cloud" })).not.toBeInTheDocument();
 		expect(routeMocks.navigate).not.toHaveBeenCalled();
 	});
 
-	it("opens the clone flow from the empty home page", () => {
+	it.each([
+		["Clone a repo", "clone"],
+		["Open a local folder", "local"],
+		["Open a workspace", "workspace"],
+	])("preserves the %s action", (name, source) => {
 		render(<HomePage />);
-
-		fireEvent.click(screen.getByRole("button", { name: "Clone a repo" }));
-		expect(routeMocks.createProjectFlowProps?.sourceSignal?.source).toBe("clone");
+		fireEvent.click(screen.getByRole("button", { name }));
+		expect(routeMocks.createProjectFlowProps?.sourceSignal?.source).toBe(source);
 	});
 
 	it("shows cloud project creation when Developer Mode and Cloud are enabled", () => {
@@ -102,6 +106,7 @@ describe("shell index route", () => {
 		routeMocks.cloudEnabled = true;
 		render(<HomePage />);
 
+		expect(screen.getByRole("button", { name: "Connect to a remote host" })).toBeEnabled();
 		fireEvent.click(screen.getByRole("button", { name: "Clone to the cloud" }));
 		expect(routeMocks.createProjectFlowProps?.sourceSignal?.source).toBe("cloud");
 	});
@@ -123,6 +128,7 @@ describe("shell index route", () => {
 
 		expect(screen.getByText("Jump back right in")).toBeInTheDocument();
 		expect(screen.getByRole("button", { name: "Clone to the cloud" })).toBeInTheDocument();
+		expect(screen.queryByRole("button", { name: "Connect to a remote host" })).not.toBeInTheDocument();
 		expect(screen.queryByRole("button", { name: "Connect mobile" })).not.toBeInTheDocument();
 		expect(routeMocks.navigate).not.toHaveBeenCalled();
 	});
