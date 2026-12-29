@@ -63,6 +63,7 @@ const (
 	ReasonInvalidWindow     = "invalid_window"
 	ReasonIncomplete        = "incomplete_reading"
 	ReasonMeterExhausted    = "meter_exhausted"
+	ReasonResetUnconfirmed  = "reset_unconfirmed"
 )
 
 // Units of a Signal's value.
@@ -282,7 +283,12 @@ func classifyQuota(out QuotaObservation, limits domain.AgentAccountLimits, prev 
 			reasons = append(reasons, ReasonInvalidWindow)
 			continue
 		}
-		if w.UsedPercent >= 100 && (w.ResetsAt == nil || w.ResetsAt.After(now)) {
+		if w.UsedPercent >= 100 {
+			// A reset that passed after this reading proves nothing: nothing has been read in the new window.
+			if w.ResetsAt != nil && !w.ResetsAt.After(now) && limits.FetchedAt.Before(*w.ResetsAt) {
+				reasons = append(reasons, ReasonResetUnconfirmed)
+				continue
+			}
 			limited = true
 		}
 		valid++

@@ -191,7 +191,13 @@ func TestQuota(t *testing.T) {
 		{name: "all windows invalid is missing", reading: quota(&domain.AgentAccountLimits{FetchedAt: now, Windows: []domain.AgentAccountLimitWindow{{ID: "a", UsedPercent: math.NaN()}}}), fresh: FreshnessFresh, coverage: CoverageMissing, state: StateUnknown, reasons: []string{ReasonInvalidWindow}},
 		{name: "stale", reading: quota(&domain.AgentAccountLimits{FetchedAt: now.Add(-time.Hour), Windows: windows(100, 70)}), fresh: FreshnessStale, coverage: CoverageComplete, state: StateUnknown, peak: ptr(100), reasons: []string{ReasonStale}},
 		{name: "not timestamped", reading: quota(&domain.AgentAccountLimits{Windows: windows(40, 70)}), fresh: FreshnessUnknown, coverage: CoverageComplete, state: StateUnknown, peak: ptr(70), reasons: []string{ReasonNotTimestamped}},
-		{name: "a full window whose reset passed no longer limits", reading: quota(&domain.AgentAccountLimits{FetchedAt: now, Windows: []domain.AgentAccountLimitWindow{{ID: "five_hour", UsedPercent: 100, ResetsAt: ptrTime(now.Add(-time.Minute))}}}), fresh: FreshnessFresh, coverage: CoverageComplete, state: StateAvailable, peak: ptr(100)},
+		{name: "old full expired", reading: oldFullExpired(time.Hour), fresh: FreshnessStale, coverage: CoverageMissing, state: StateUnknown, reasons: []string{ReasonResetUnconfirmed, ReasonStale}},
+		{name: "fresh full stays limited until its reset", reading: quota(&domain.AgentAccountLimits{FetchedAt: now.Add(-4 * time.Minute), Windows: windows(100, 70)}), fresh: FreshnessFresh, coverage: CoverageComplete, state: StateQuotaLimited, peak: ptr(100), reasons: []string{ReasonMeterExhausted}},
+		{name: "full read before a reset that has passed is unknown, not recovered", reading: oldFullExpired(2 * time.Minute), prev: &limited, fresh: FreshnessFresh, coverage: CoverageMissing, state: StateUnknown, reasons: []string{ReasonResetUnconfirmed}},
+		{name: "full read after its reset is still limited", reading: oldFullExpired(0), fresh: FreshnessFresh, coverage: CoverageComplete, state: StateQuotaLimited, peak: ptr(100), reasons: []string{ReasonMeterExhausted}},
+		{name: "fresh non-exhausted read after the reset recovers", reading: quota(&domain.AgentAccountLimits{FetchedAt: now, Windows: windows(40, 70)}), prev: &limited, fresh: FreshnessFresh, coverage: CoverageComplete, state: StateAvailable, peak: ptr(70)},
+		{name: "fresh non-exhausted reading is evidence after its window reset", reading: quota(&domain.AgentAccountLimits{FetchedAt: now.Add(-2 * time.Minute), Windows: []domain.AgentAccountLimitWindow{{ID: "five_hour", UsedPercent: 40, ResetsAt: ptrTime(now.Add(-time.Minute))}}}), fresh: FreshnessFresh, coverage: CoverageComplete, state: StateAvailable, peak: ptr(40)},
+		{name: "timestamp in the future", reading: quota(&domain.AgentAccountLimits{FetchedAt: now.Add(time.Minute), Windows: windows(40, 70)}), fresh: FreshnessUnknown, coverage: CoverageComplete, state: StateUnknown, peak: ptr(70), reasons: []string{ReasonClockSkew}},
 		{name: "a full window with no reset time still limits", reading: quota(&domain.AgentAccountLimits{FetchedAt: now, Windows: []domain.AgentAccountLimitWindow{{ID: "a", UsedPercent: 100}}}), fresh: FreshnessFresh, coverage: CoverageComplete, state: StateQuotaLimited, peak: ptr(100), reasons: []string{ReasonMeterExhausted}},
 		{name: "recovered", reading: quota(&domain.AgentAccountLimits{FetchedAt: now, Windows: windows(40, 70)}), prev: &limited, fresh: FreshnessFresh, coverage: CoverageComplete, state: StateAvailable, peak: ptr(70)},
 	}
@@ -228,6 +234,11 @@ func failed(err error) QuotaReading {
 	r := quota(nil)
 	r.Err = err
 	return r
+}
+
+// oldFullExpired is a full five-hour window read age ago, one minute before its reset.
+func oldFullExpired(age time.Duration) QuotaReading {
+	return quota(&domain.AgentAccountLimits{FetchedAt: now.Add(-age), Windows: []domain.AgentAccountLimitWindow{{ID: "five_hour", UsedPercent: 100, ResetsAt: ptrTime(now.Add(-time.Minute))}}})
 }
 
 // windows returns a five-hour and a weekly window; both reset in an hour.
