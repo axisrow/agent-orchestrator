@@ -14,8 +14,9 @@ import (
 
 // EnqueueBatchIntake atomically persists one submitted batch plan together
 // with the owner-approved plan facts of each item. Items whose client request
-// id already exists are not duplicated; the returned slice maps one-to-one
-// onto the input and holds the durable rows in both cases.
+// id already exists are not duplicated and gain no facts: the returned slice
+// maps one-to-one onto the input and holds the durable rows in both cases,
+// each with its stored plan facts or nil.
 func (s *Store) EnqueueBatchIntake(ctx context.Context, items []domain.BatchIntakeItem) ([]domain.BatchIntakeItem, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
@@ -41,13 +42,11 @@ func (s *Store) EnqueueBatchIntake(ctx context.Context, items []domain.BatchInta
 				return err
 			}
 			existing := batchIntakeItemFromGen(row)
-			if item.Plan != nil {
-				if _, err := q.InsertBatchIntakePlanFacts(ctx, batchIntakePlanFactsToInsert(existing.ID, *item.Plan)); err != nil {
-					return err
-				}
-				facts := *item.Plan
-				existing.Plan = &facts
+			facts, err := batchIntakeStoredPlanFacts(ctx, q, existing.ID)
+			if err != nil {
+				return err
 			}
+			existing.Plan = facts
 			out = append(out, existing)
 		}
 		return nil
@@ -69,7 +68,7 @@ func (s *Store) GetBatchIntakeItem(ctx context.Context, id domain.BatchIntakeIte
 		return domain.BatchIntakeItem{}, false, fmt.Errorf("get batch intake item %s: %w", id, err)
 	}
 	item := batchIntakeItemFromGen(row)
-	if facts, err := s.planFacts(ctx, id); err != nil {
+	if facts, err := batchIntakeStoredPlanFacts(ctx, s.qr, id); err != nil {
 		return domain.BatchIntakeItem{}, false, err
 	} else {
 		item.Plan = facts
@@ -88,7 +87,7 @@ func (s *Store) GetBatchIntakeItemByClientRequest(ctx context.Context, clientReq
 		return domain.BatchIntakeItem{}, false, fmt.Errorf("get batch intake item by client request %s: %w", clientRequestID, err)
 	}
 	item := batchIntakeItemFromGen(row)
-	if facts, err := s.planFacts(ctx, item.ID); err != nil {
+	if facts, err := batchIntakeStoredPlanFacts(ctx, s.qr, item.ID); err != nil {
 		return domain.BatchIntakeItem{}, false, err
 	} else {
 		item.Plan = facts
@@ -137,10 +136,11 @@ func (s *Store) ListBatchIntakeItems(ctx context.Context, batchID string) ([]dom
 	return items, nil
 }
 
-// planFacts reads the approved plan facts of one row; a row without facts
-// (legacy or forged submission) reports nil and stays fail-closed.
-func (s *Store) planFacts(ctx context.Context, id domain.BatchIntakeItemID) (*domain.BatchIntakePlanFacts, error) {
-	row, err := s.qr.GetBatchIntakePlanFactsByItem(ctx, string(id))
+// batchIntakeStoredPlanFacts reads the approved plan facts one row was
+// submitted with; a row submitted without them reports nil and stays
+// fail-closed.
+func batchIntakeStoredPlanFacts(ctx context.Context, q *gen.Queries, id domain.BatchIntakeItemID) (*domain.BatchIntakePlanFacts, error) {
+	row, err := q.GetBatchIntakePlanFactsByItem(ctx, string(id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
