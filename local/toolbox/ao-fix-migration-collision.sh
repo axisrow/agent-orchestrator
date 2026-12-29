@@ -128,7 +128,8 @@ review_bot_state:20261226234550679
 session_provision_attempts:9019
 app_settings_codex_proxy_url:20261214104948241
 qa_run:20261222155917961
-qa_run_session:20261223060330647"
+qa_run_session:20261223060330647
+batch_intake:20261228110000000"
 
 is_fork_suffix() {
   printf '%s\n' "$FORK_SUFFIXES" | grep -qx "$1"

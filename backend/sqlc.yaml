@@ -163,6 +163,23 @@ sql:
             go_type:
               import: "github.com/aoagents/agent-orchestrator/backend/internal/domain"
               type: "AutomationRunStatus"
+          - column: "batch_intake_items.id"
+            go_type:
+              import: "github.com/aoagents/agent-orchestrator/backend/internal/domain"
+              type: "BatchIntakeItemID"
+          - column: "batch_intake_items.project_id"
+            go_type:
+              import: "github.com/aoagents/agent-orchestrator/backend/internal/domain"
+              type: "ProjectID"
+          - column: "batch_intake_items.session_id"
+            go_type:
+              import: "github.com/aoagents/agent-orchestrator/backend/internal/domain"
+              type: "SessionID"
+              pointer: true
+          - column: "batch_intake_items.status"
+            go_type:
+              import: "github.com/aoagents/agent-orchestrator/backend/internal/domain"
+              type: "BatchIntakeStatus"
           - column: "usage_bindings.session_id"
             go_type:
               import: "github.com/aoagents/agent-orchestrator/backend/internal/domain"
