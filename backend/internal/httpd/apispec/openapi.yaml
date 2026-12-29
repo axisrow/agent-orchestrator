@@ -16340,6 +16340,7 @@ components:
         plan:
           $ref: '#/components/schemas/BatchIntakePlanFactsRequest'
         prompt:
+          maxLength: 16384
           type: string
         spawnClientRequestId:
           type: string

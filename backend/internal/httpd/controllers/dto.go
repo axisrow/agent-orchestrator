@@ -2250,7 +2250,7 @@ type BatchIntakePlanFactsRequest struct {
 type EnqueueBatchItemRequest struct {
 	ID                   string                       `json:"id,omitempty"`
 	SpawnClientRequestID string                       `json:"spawnClientRequestId"`
-	Prompt               string                       `json:"prompt"`
+	Prompt               string                       `json:"prompt" maxLength:"16384"`
 	Plan                 *BatchIntakePlanFactsRequest `json:"plan,omitempty"`
 }
 

@@ -3,14 +3,20 @@ package batchintake_test
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
+
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
+	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/controllers"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	batchintake "github.com/aoagents/agent-orchestrator/backend/internal/service/batchintake"
 	reportsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/report"
@@ -37,8 +43,8 @@ func (f *fakeSpawner) Spawn(ctx context.Context, cfg ports.SpawnConfig) (domain.
 	current := f.inFlight.Add(1)
 	defer f.inFlight.Add(-1)
 	for {
-		max := f.maxInFlt.Load()
-		if current <= max || f.maxInFlt.CompareAndSwap(max, current) {
+		peak := f.maxInFlt.Load()
+		if current <= peak || f.maxInFlt.CompareAndSwap(peak, current) {
 			break
 		}
 	}
@@ -576,5 +582,95 @@ func TestBatchIntakeLinkFailureFailsClosed(t *testing.T) {
 	spawned = spawner.spawns()
 	if len(spawned) != 3 || spawned[2].ClientRequestID != "batch-1:item-2" {
 		t.Fatalf("post-recovery order broken: %#v", spawned)
+	}
+}
+
+// postBatch is the synthetic HTTP entry used by the intake acceptance tests:
+// the real service over the real temporary store, with the drain goroutine
+// already stopped so no dispatch state can interfere with the ack.
+func postBatch(t *testing.T, svc *batchintake.Service, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	router := chi.NewRouter()
+	(&controllers.BatchIntakeController{Svc: svc}).Register(router)
+	res := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/batches", strings.NewReader(body))
+	router.ServeHTTP(res, req)
+	return res
+}
+
+// A mixed re-submission — one client request id from an existing batch plus a
+// brand new item under a different batch id — must be rejected atomically
+// before any new row persists, and the ack must never advertise work its rows
+// do not belong to. Whole-batch replay and coherent same-batch appends stay
+// exact.
+func TestBatchIntakeRejectsMixedCrossBatchReplayAtomically(t *testing.T) {
+	base := sqlitetest.MustOpen(t)
+	seed := func(id string) {
+		t.Helper()
+		if err := base.UpsertProject(context.Background(), domain.ProjectRecord{
+			ID: id, Path: "/tmp/" + id, RegisteredAt: time.Now().UTC().Truncate(time.Second),
+		}); err != nil {
+			t.Fatalf("seed project %s: %v", id, err)
+		}
+	}
+	seed("batched")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	svc := batchintake.New(ctx, batchintake.Deps{
+		Store: base, Spawner: &fakeSpawner{store: base},
+		NewID: func() string { return "c-generated" },
+	})
+	router := chi.NewRouter()
+	(&controllers.BatchIntakeController{Svc: svc}).Register(router)
+	get := func(batchID string) *httptest.ResponseRecorder {
+		res := httptest.NewRecorder()
+		router.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/batches/"+batchID, nil))
+		return res
+	}
+
+	res := postBatch(t, svc, `{"batchId":"batch-a","projectId":"batched","items":[{"id":"a","spawnClientRequestId":"req-a","prompt":"Task a"}]}`)
+	if res.Code != http.StatusAccepted || !strings.Contains(res.Body.String(), `"batchId":"batch-a"`) || !strings.Contains(res.Body.String(), `"pending":1`) {
+		t.Fatalf("first accept = %d body=%s", res.Code, res.Body.String())
+	}
+
+	res = postBatch(t, svc, `{"batchId":"batch-a","projectId":"batched","items":[{"id":"a","spawnClientRequestId":"req-a","prompt":"Task a"}]}`)
+	if res.Code != http.StatusAccepted || !strings.Contains(res.Body.String(), `"pending":1`) {
+		t.Fatalf("whole-batch replay = %d body=%s", res.Code, res.Body.String())
+	}
+	if get("batch-a").Code != http.StatusOK || !strings.Contains(get("batch-a").Body.String(), `"pending":1`) {
+		t.Fatalf("status read after replay is wrong: %s", get("batch-a").Body.String())
+	}
+
+	res = postBatch(t, svc, `{"batchId":"batch-b","projectId":"batched","items":[{"id":"a","spawnClientRequestId":"req-a","prompt":"Task a"},{"id":"b","spawnClientRequestId":"req-b","prompt":"Task b"}]}`)
+	if res.Code != http.StatusConflict {
+		t.Fatalf("mixed cross-batch replay must be rejected atomically, got %d body=%s", res.Code, res.Body.String())
+	}
+	if rows := get("batch-a"); !strings.Contains(rows.Body.String(), `"pending":1`) || strings.Contains(rows.Body.String(), `"batchId":"batch-b"`) {
+		t.Fatalf("partial write after rejection: %s", rows.Body.String())
+	}
+	if get("batch-b").Code != http.StatusNotFound {
+		t.Fatalf("batch-b must not exist after rejection: %d", get("batch-b").Code)
+	}
+	if _, ok, _ := base.GetBatchIntakeItemByClientRequest(ctx, "req-b"); ok {
+		t.Fatalf("new item req-b persisted despite the rejection")
+	}
+
+	res = postBatch(t, svc, `{"projectId":"batched","items":[{"id":"c","spawnClientRequestId":"req-c","prompt":"Task c"}]}`)
+	if res.Code != http.StatusAccepted || !strings.Contains(res.Body.String(), `"batchId":"batch-c-generated"`) {
+		t.Fatalf("generated id accept = %d body=%s", res.Code, res.Body.String())
+	}
+
+	res = postBatch(t, svc, `{"projectId":"ghost","items":[{"id":"g","spawnClientRequestId":"req-g","prompt":"Task g"}]}`)
+	if res.Code != http.StatusNotFound || !strings.Contains(res.Body.String(), "PROJECT_NOT_FOUND") {
+		t.Fatalf("unknown project = %d body=%s, want 404 PROJECT_NOT_FOUND", res.Code, res.Body.String())
+	}
+	res = postBatch(t, svc, `{"batchId":"batch-a","projectId":"batched","items":[{"id":"a","spawnClientRequestId":"req-new-id","prompt":"Task a"}]}`)
+	if res.Code != http.StatusConflict || !strings.Contains(res.Body.String(), "batch_item_id_exists") || !strings.Contains(res.Body.String(), "item id a already exists in batch batch-a") {
+		t.Fatalf("colliding item id = %d body=%s, want 409 naming the offending item", res.Code, res.Body.String())
+	}
+	long := strings.Repeat("x", 16385)
+	res = postBatch(t, svc, `{"batchId":"batch-l","projectId":"batched","items":[{"id":"l","spawnClientRequestId":"req-l","prompt":"`+long+`"}]}`)
+	if res.Code != http.StatusBadRequest || !strings.Contains(res.Body.String(), "batch_item_invalid") {
+		t.Fatalf("oversized prompt = %d body=%s, want 400", res.Code, res.Body.String())
 	}
 }

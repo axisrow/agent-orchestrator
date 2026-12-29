@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"log/slog"
 	"time"
+	"unicode/utf8"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
@@ -25,6 +26,7 @@ import (
 const (
 	spawnLease       = 2 * time.Minute
 	maxItemErrorByte = 512
+	maxPromptRunes   = 16384
 )
 
 // SessionStore is the durable fact surface the drain observes: a task's
@@ -40,8 +42,10 @@ type SessionStore interface {
 // temporary database or a fake.
 type Store interface {
 	SessionStore
+	GetProject(context.Context, string) (domain.ProjectRecord, bool, error)
 	EnqueueBatchIntake(context.Context, []domain.BatchIntakeItem) ([]domain.BatchIntakeItem, error)
 	GetBatchIntakeItem(context.Context, domain.BatchIntakeItemID) (domain.BatchIntakeItem, bool, error)
+	GetBatchIntakeItemByClientRequest(context.Context, string) (domain.BatchIntakeItem, bool, error)
 	ClaimNextBatchIntakeItem(context.Context, time.Time, time.Time) (domain.BatchIntakeItem, bool, error)
 	MarkBatchIntakeItemStarted(context.Context, domain.BatchIntakeItemID, int64, domain.SessionID, time.Time) (bool, error)
 	CompleteBatchIntakeItem(context.Context, domain.BatchIntakeItemID, int64, domain.SessionID, time.Time) (bool, error)
@@ -96,38 +100,84 @@ func New(ctx context.Context, deps Deps) *Service {
 
 // Enqueue durably accepts a validated plan and returns the durable rows. A
 // re-submitted client request id resolves to the existing row instead of
-// creating a second item. Acceptance means queued, not dispatched, and never
-// a terminal outcome.
+// creating a second item; a plan mixing replays of one batch with new items
+// under another batch id is rejected atomically before anything persists, so
+// a successful ack always describes one coherent batch identity. Acceptance
+// means queued, not dispatched, and never a terminal outcome.
 func (s *Service) Enqueue(ctx context.Context, batchID string, items []domain.BatchIntakeItem) ([]domain.BatchIntakeItem, error) {
 	if len(items) == 0 {
 		return nil, apierr.Invalid("batch_plan_empty", "batch plan must carry at least one item", nil)
 	}
-	if batchID == "" {
-		batchID = "batch-" + s.newID()
+	project, ok, err := s.store.GetProject(ctx, string(items[0].ProjectID))
+	if err != nil {
+		return nil, apierr.Internal("BATCH_ENQUEUE_FAILED", "Failed to create batch")
+	}
+	if !ok || !project.ArchivedAt.IsZero() {
+		return nil, apierr.NotFound("PROJECT_NOT_FOUND", "Unknown project")
 	}
 	now := time.Now().UTC()
+	seenIDs := map[domain.BatchIntakeItemID]bool{}
+	seenRequests := map[string]bool{}
 	rows := make([]domain.BatchIntakeItem, 0, len(items))
+	existing := make([]domain.BatchIntakeItem, 0, len(items))
 	for i, item := range items {
 		if item.Prompt == "" {
 			return nil, apierr.Invalid("batch_item_invalid", fmt.Sprintf("item %d must carry a prompt", i+1), nil)
 		}
+		if utf8.RuneCountInString(item.Prompt) > maxPromptRunes {
+			return nil, apierr.Invalid("batch_item_invalid", fmt.Sprintf("item %d prompt exceeds %d characters", i+1, maxPromptRunes), nil)
+		}
 		if item.SpawnClientRequestID == "" {
 			return nil, apierr.Invalid("batch_item_invalid", fmt.Sprintf("item %d must carry a spawnClientRequestId", i+1), nil)
 		}
+		if item.ID != "" && seenIDs[item.ID] {
+			return nil, apierr.Conflict("batch_item_id_exists", fmt.Sprintf("item id %s repeats in the plan", item.ID), nil)
+		}
+		if item.ID != "" {
+			if row, exists, err := s.store.GetBatchIntakeItem(ctx, item.ID); err != nil {
+				return nil, apierr.Internal("BATCH_ENQUEUE_FAILED", "Failed to create batch")
+			} else if exists && row.SpawnClientRequestID != item.SpawnClientRequestID {
+				return nil, apierr.Conflict("batch_item_id_exists", fmt.Sprintf("item id %s already exists in batch %s", item.ID, row.BatchID), nil)
+			}
+			seenIDs[item.ID] = true
+		}
+		if seenRequests[item.SpawnClientRequestID] {
+			return nil, apierr.Conflict("batch_client_request_exists", fmt.Sprintf("client request id %s repeats in the plan", item.SpawnClientRequestID), nil)
+		}
+		seenRequests[item.SpawnClientRequestID] = true
+		if row, exists, err := s.store.GetBatchIntakeItemByClientRequest(ctx, item.SpawnClientRequestID); err != nil {
+			return nil, apierr.Internal("BATCH_ENQUEUE_FAILED", "Failed to create batch")
+		} else if exists {
+			existing = append(existing, row)
+		}
 		row := item
-		row.BatchID = batchID
-		row.ID = domain.BatchIntakeItemID(item.ID)
-		if row.ID == "" {
-			row.ID = domain.BatchIntakeItemID(fmt.Sprintf("%s-item-%d", batchID, i+1))
-		}
-		row.ProjectID = item.ProjectID
-		if row.ProjectID == "" {
-			return nil, apierr.Invalid("batch_item_invalid", fmt.Sprintf("item %d must carry a projectId", i+1), nil)
-		}
+		row.ID = item.ID
 		row.Status = domain.BatchIntakePending
 		row.CreatedAt = now
 		row.UpdatedAt = now
 		rows = append(rows, row)
+	}
+	if len(existing) > 0 {
+		batch := existing[0].BatchID
+		for _, row := range existing[1:] {
+			if row.BatchID != batch {
+				return nil, apierr.Conflict("batch_replay_cross_batch", "replayed client request ids span multiple batches", nil)
+			}
+		}
+		if batchID != "" && batchID != batch {
+			return nil, apierr.Conflict("batch_replay_batch_mismatch", fmt.Sprintf("replayed client request ids belong to batch %s", batch), nil)
+		}
+		batchID = batch
+	}
+	if batchID == "" {
+		batchID = "batch-" + s.newID()
+	}
+	for i := range rows {
+		rows[i].BatchID = batchID
+		rows[i].ProjectID = items[i].ProjectID
+		if rows[i].ID == "" {
+			rows[i].ID = domain.BatchIntakeItemID(fmt.Sprintf("%s-item-%d", batchID, i+1))
+		}
 	}
 	stored, err := s.store.EnqueueBatchIntake(ctx, rows)
 	if err != nil {
