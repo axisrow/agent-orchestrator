@@ -181,7 +181,7 @@ import { checkRender, measureRender } from "./main/render-check";
 import { keepDaemonAlive, shouldLinkOnAttach } from "./main/daemon-owner";
 import { planDaemonAutoRestart, daemonExitWasUngraceful } from "./main/daemon-auto-restart";
 import { readProcessStartMs } from "./main/process-start";
-import { readMigrationState, updateMigration, writeAppStateMarker, type MigrationState } from "./main/app-state";
+import { readFirstRunLaunchSync, readMigrationState, updateMigration, writeAppStateMarker, type MigrationState } from "./main/app-state";
 import { isAllowedAppExternalURL, openAllowedAppExternalURL } from "./main/external-open";
 import {
 	dockBounceType,
@@ -250,6 +250,15 @@ if (disableGpu === "1" || disableGpu === "true" || disableGpu === "yes" || disab
 	app.disableHardwareAcceleration();
 }
 
+// Opt-in Desktop variant. Resolve the profile before Chromium, the app
+// marker or the daemon can create any files. Keep dev and packaged separate.
+const superAO = process.env.AO_SUPERAO === "1";
+const superRoot = path.join(os.homedir(), ".ao", "superao", ...(app.isPackaged ? [] : ["dev"]));
+if (superAO) {
+	process.env.AO_DATA_DIR = process.env.AO_DATA_DIR?.trim() || path.join(superRoot, "data");
+	process.env.AO_RUN_FILE = process.env.AO_RUN_FILE?.trim() || path.join(superRoot, "running.json");
+}
+
 // Pin ALL Electron-owned state (Chromium cache, cookies, local/session storage,
 // crash dumps) under the canonical AO home at ~/.ao instead of Electron's macOS
 // default ~/Library/Application Support/<name>. Keeps the app's entire footprint
@@ -268,7 +277,7 @@ if (disableGpu === "1" || disableGpu === "true" || disableGpu === "yes" || disab
 // are deliberately NOT overridable — their profile is part of the install.
 app.setPath(
 	"userData",
-	app.isPackaged
+	superAO ? path.join(superRoot, "electron") : app.isPackaged
 		? path.join(os.homedir(), ".ao", "electron")
 		: (process.env.AO_DEV_ELECTRON_DIR ?? path.join(os.homedir(), ".ao", "dev", "electron")),
 );
@@ -277,6 +286,9 @@ app.setPath(
 // absolute value is shared by policy bootstrap and every daemon spawn.
 const desktopLaunchWorkingDirectory = process.cwd();
 const desktopDataDir = resolveDesktopDataDir(process.env, os.homedir(), desktopLaunchWorkingDirectory, app.isPackaged);
+const superLaunchArgs = superAO
+	? ["--superao", ...(readFirstRunLaunchSync(path.dirname(process.env.AO_RUN_FILE!), desktopDataDir) ? ["--superao-first-run"] : [])]
+	: [];
 let telemetryPolicyController: DesktopTelemetryController | null = null;
 let agentSwitchVisibilityController: AgentSwitchVisibilityController | null = null;
 const trustedShellWebContents = new Map<number, WebContents>();
@@ -819,7 +831,7 @@ async function createWindowInternal(): Promise<void> {
 		WebContentsView,
 		preload: preloadPath(),
 		platform: process.platform,
-		additionalArguments: [...rightPanelPreloadArgs(process.env), ...linksExternalPreloadArgs(process.env), ...terminalReadOnlyPreloadArgs(process.env)],
+		additionalArguments: [...superLaunchArgs, ...rightPanelPreloadArgs(process.env), ...linksExternalPreloadArgs(process.env), ...terminalReadOnlyPreloadArgs(process.env)],
 		hasLivePageBelow: () => browserViewHost?.hasVisiblePanel() ?? false,
 	});
 	windowComposition = composition;
@@ -3202,6 +3214,7 @@ ipcMain.on(TRAY_RENDERER_READY_CHANNEL, (event) => {
 // Cloud auth IPC — cloud:getSession, cloud:signIn, cloud:signOut.
 // Data dir resolves to ~/.ao (prod) or ~/.ao/dev (dev) matching daemon conventions.
 function cloudDataDir(): string {
+	if (superAO) return superRoot;
 	return isDev
 		? path.join(os.homedir(), ".ao", DEV_STATE_SUBDIR)
 		: path.join(os.homedir(), ".ao");
