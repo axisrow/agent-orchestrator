@@ -975,7 +975,7 @@ func (o *Observer) applyObservation(parentCtx, writeCtx, lifecycleCtx context.Co
 			}
 			relay = relay || open
 		}
-		if relay && o.lifecycle != nil {
+		if relay && subj.session.ID != "" && o.lifecycle != nil {
 			if err := o.lifecycle.ApplySCMObservation(lifecycleCtx, subj.session.ID, prepared); err != nil {
 				prURL := firstNonEmpty(local.URL, prepared.PR.URL)
 				o.markPendingLifecycle(prURL)
@@ -1006,7 +1006,7 @@ func (o *Observer) applyObservation(parentCtx, writeCtx, lifecycleCtx context.Co
 		sentryobs.CaptureBackground(writeCtx, err, "scm", "scm_persist", map[string]string{"reason": "db_write"})
 		return dispatchFailed
 	}
-	if o.lifecycle != nil {
+	if o.lifecycle != nil && subj.session.ID != "" {
 		reactionCtx := parentCtx
 		ackCtx := writeCtx
 		terminal := prepared.PR.Merged || prepared.PR.Closed
@@ -1589,6 +1589,7 @@ func (o *Observer) discoverSubjects(ctx context.Context) (map[string]*subject, [
 		}
 	}
 	o.addSubscribedPRSubjects(ctx, out, liveByID)
+	o.addDetachedPRSubjects(ctx, out)
 	return out, sessionRepos, nil
 }
 
@@ -1652,6 +1653,60 @@ func (o *Observer) addSubscribedPRSubjects(ctx context.Context, out map[string]*
 		}
 		out[key] = &subject{session: ownerRec, repo: prRepo, branch: pr.SourceBranch, known: pr, hasPR: true}
 		covered[prURL] = true
+		if pr.HTMLURL != "" {
+			covered[pr.HTMLURL] = true
+		}
+	}
+}
+
+type detachedPRSourceStore interface {
+	ListDetachedOpenPRs(ctx context.Context) ([]domain.PullRequest, error)
+}
+
+// addDetachedPRSubjects keeps refreshing open PRs whose owning session is
+// terminated or gone, so review and merge facts observed later still persist.
+func (o *Observer) addDetachedPRSubjects(ctx context.Context, out map[string]*subject) {
+	src, ok := o.store.(detachedPRSourceStore)
+	if !ok {
+		return
+	}
+	prs, err := src.ListDetachedOpenPRs(ctx)
+	if err != nil {
+		o.logger.Debug("scm observer: list detached PRs failed", "err", err)
+		return
+	}
+	covered := make(map[string]bool, len(out)*2)
+	for _, subj := range out {
+		if subj.known.URL != "" {
+			covered[subj.known.URL] = true
+		}
+		if subj.known.HTMLURL != "" {
+			covered[subj.known.HTMLURL] = true
+		}
+	}
+	for _, pr := range prs {
+		if covered[pr.URL] || (pr.HTMLURL != "" && covered[pr.HTMLURL]) {
+			continue
+		}
+		ownerRec := domain.SessionRecord{ID: pr.SessionID, IsTerminated: true}
+		if pr.SessionID != "" {
+			if loaded, ok, err := o.loadSession(ctx, pr.SessionID); err == nil && ok {
+				if !loaded.IsTerminated {
+					continue
+				}
+				ownerRec = loaded
+			}
+		}
+		prRepo, ok := repoForTrackedPR(pr, nil)
+		if !ok {
+			continue
+		}
+		key := keyForTrackedPR(pr, prRepo)
+		if _, exists := out[key]; exists {
+			continue
+		}
+		out[key] = &subject{session: ownerRec, repo: prRepo, branch: pr.SourceBranch, known: pr, hasPR: true}
+		covered[pr.URL] = true
 		if pr.HTMLURL != "" {
 			covered[pr.HTMLURL] = true
 		}

@@ -670,6 +670,20 @@ func (s *Store) ListPRsBySession(ctx context.Context, sessionID domain.SessionID
 	return out, nil
 }
 
+// ListDetachedOpenPRs returns the not-yet-merged PRs whose owning session is
+// terminated or gone, so the observer keeps their later review and merge facts.
+func (s *Store) ListDetachedOpenPRs(ctx context.Context) ([]domain.PullRequest, error) {
+	rows, err := s.qr.ListDetachedOpenPRs(ctx)
+	if err != nil {
+		return nil, errors.Errorf("list detached open prs: %w", err)
+	}
+	out := make([]domain.PullRequest, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, prRowFromGen(row.PR))
+	}
+	return out, nil
+}
+
 // ListChecks returns every recorded check run for a PR.
 func (s *Store) ListChecks(ctx context.Context, prURL string) ([]domain.PullRequestCheck, error) {
 	rows, err := s.qr.ListChecksByPR(ctx, prURL)

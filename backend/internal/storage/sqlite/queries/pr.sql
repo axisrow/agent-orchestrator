@@ -757,3 +757,11 @@ AND EXISTS (SELECT 1 FROM pr WHERE pr.url = sqlc.arg(pr_url)
 SELECT session_id, state_changed_at, updated_at
 FROM pr
 WHERE pr_state = ?;
+
+-- name: ListDetachedOpenPRs :many
+SELECT sqlc.embed(pr)
+FROM pr
+LEFT JOIN sessions AS s ON s.id = pr.session_id
+WHERE pr.pr_state NOT IN ('merged', 'closed')
+  AND (s.id IS NULL OR s.is_terminated = 1)
+ORDER BY pr.url;
