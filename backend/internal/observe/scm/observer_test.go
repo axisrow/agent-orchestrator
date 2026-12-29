@@ -104,6 +104,29 @@ func (s *fakeStore) ListPRsBySession(_ context.Context, id domain.SessionID) ([]
 	return append([]domain.PullRequest(nil), s.prs[id]...), nil
 }
 
+func (s *fakeStore) ListDetachedOpenPRs(_ context.Context) ([]domain.PullRequest, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []domain.PullRequest
+	for sid, prs := range s.prs {
+		for _, pr := range prs {
+			if pr.Merged || pr.Closed || pr.SessionID != sid {
+				continue
+			}
+			detached := true
+			for _, sess := range s.sessions {
+				if sess.ID == sid && !sess.IsTerminated {
+					detached = false
+				}
+			}
+			if detached {
+				out = append(out, pr)
+			}
+		}
+	}
+	return out, nil
+}
+
 func (s *fakeStore) ListChecks(_ context.Context, prURL string) ([]domain.PullRequestCheck, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -4496,6 +4519,7 @@ func TestLeftToTerminalReconciliation(t *testing.T) {
 		{name: "github listed under its subject key", s: subjectFor(testRepo), guards: changed(testRepo), listed: map[string]bool{keyForTrackedPR(knownPR(1), testRepo): true}, want: false},
 		{name: "github listing skipped on a 304", s: subjectFor(testRepo), guards: map[string]repoGuardState{prKey(testRepo, 0): {result: ports.SCMGuardResult{ETag: "v1", NotModified: true}}}, listed: map[string]bool{}, want: false},
 		{name: "github guard failed", s: subjectFor(testRepo), guards: map[string]repoGuardState{prKey(testRepo, 0): {err: errors.New("boom")}}, listed: map[string]bool{}, want: false},
+		{name: "github repo not guarded this poll", s: subjectFor(testRepo), guards: map[string]repoGuardState{}, listed: map[string]bool{}, want: false},
 		{name: "first poll", s: subjectFor(testRepo), guards: changed(testRepo), listed: nil, want: false},
 		{name: "gitlab unlisted after a listing", s: subjectFor(gitlab), guards: changed(gitlab), listed: map[string]bool{}, want: false},
 	} {
@@ -4505,4 +4529,99 @@ func TestLeftToTerminalReconciliation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPoll_PreservesFactsOfDetachedPRs(t *testing.T) {
+	seed := func(sessionID string, merged bool) *fakeStore {
+		store := &fakeStore{prs: map[domain.SessionID][]domain.PullRequest{}, checks: map[string][]domain.PullRequestCheck{}}
+		if sessionID != "" {
+			store.sessions = append(store.sessions, domain.SessionRecord{ID: domain.SessionID(sessionID), IsTerminated: true})
+		}
+		pr := domain.PullRequest{
+			URL: "https://github.com/o/r/pull/9", Number: 9, Provider: "github", Host: "github.com", Repo: "o/r",
+			SessionID: domain.SessionID(sessionID), SourceBranch: "feat", HeadSHA: "sha9", Merged: merged,
+		}
+		store.prs[domain.SessionID(sessionID)] = []domain.PullRequest{pr}
+		return store
+	}
+	mergedObs := func() ports.SCMObservation {
+		obs := testObs(9)
+		obs.PR.State = string(domain.PRStateMerged)
+		obs.PR.Merged = true
+		obs.Review = ports.SCMReviewObservation{Decision: string(domain.ReviewApproved)}
+		return obs
+	}
+	externalReviews := func() map[string]ports.SCMReviewObservation {
+		return map[string]ports.SCMReviewObservation{prKey(testRepo, 9): {
+			Decision: string(domain.ReviewApproved),
+			Reviews:  []ports.SCMReviewSummaryObservation{{ID: "rev-1", Author: "externalhuman", State: string(domain.ReviewApproved)}},
+		}}
+	}
+
+	t.Run("terminated session's open PR refreshes and keeps its session", func(t *testing.T) {
+		store := seed("p-1", false)
+		provider := &fakeProvider{observations: map[string]ports.SCMObservation{prKey(testRepo, 9): mergedObs()}, reviews: externalReviews()}
+		lc := &fakeLifecycle{}
+		obs := newTestObserver(store, provider, lc, time.Unix(1, 0).UTC())
+		if err := obs.Poll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if len(provider.fetchBatches) != 1 || len(provider.fetchBatches[0]) != 1 || provider.fetchBatches[0][0].Number != 9 {
+			t.Fatalf("detached open PR not refreshed: %#v", provider.fetchBatches)
+		}
+		if len(store.writes) == 0 {
+			t.Fatal("no observation persisted for detached PR")
+		}
+		if !store.writes[0].pr.Merged {
+			t.Fatalf("external merge not persisted: %+v", store.writes[0].pr)
+		}
+		if store.writes[0].pr.SessionID != "p-1" {
+			t.Fatalf("session association must not change, got %q", store.writes[0].pr.SessionID)
+		}
+		found := false
+		for _, w := range store.writes {
+			for _, r := range w.reviews {
+				if r.Author == "externalhuman" && r.State == domain.ReviewApproved {
+					found = true
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("external review not persisted: %#v", store.writes)
+		}
+	})
+
+	t.Run("unassigned PR persists facts without lifecycle", func(t *testing.T) {
+		store := seed("", false)
+		provider := &fakeProvider{observations: map[string]ports.SCMObservation{prKey(testRepo, 9): mergedObs()}, reviews: externalReviews()}
+		lc := &fakeLifecycle{}
+		obs := newTestObserver(store, provider, lc, time.Unix(1, 0).UTC())
+		if err := obs.Poll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if len(provider.fetchBatches) != 1 {
+			t.Fatalf("unassigned open PR not refreshed: %#v", provider.fetchBatches)
+		}
+		if len(store.writes) == 0 || !store.writes[0].pr.Merged {
+			t.Fatalf("external merge not persisted: %#v", store.writes)
+		}
+		if store.writes[0].pr.SessionID != "" {
+			t.Fatalf("unassigned PR must stay unassigned, got %q", store.writes[0].pr.SessionID)
+		}
+		if len(lc.observed) != 0 {
+			t.Fatalf("lifecycle must not fire for unassigned PR: %#v", lc.observed)
+		}
+	})
+
+	t.Run("terminal detached PR is not refetched", func(t *testing.T) {
+		store := seed("p-1", true)
+		provider := &fakeProvider{observations: map[string]ports.SCMObservation{prKey(testRepo, 9): mergedObs()}}
+		obs := newTestObserver(store, provider, &fakeLifecycle{}, time.Unix(1, 0).UTC())
+		if err := obs.Poll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if len(provider.fetchBatches) != 0 || len(store.writes) != 0 {
+			t.Fatalf("terminal detached PR must not be refetched: batches=%#v writes=%d", provider.fetchBatches, len(store.writes))
+		}
+	})
 }
