@@ -142,18 +142,20 @@ func TestDuplicateSubmissionsKeepOneRowPerTask(t *testing.T) {
 				t.Fatalf("replay %d returned row %d as %s with plan %+v, want %s with its stored facts", round, i, item.ID, item.Plan, plan[i].ID)
 			}
 		}
-		assertDurablePlan(t, store, plan)
+		byHost := map[string]int{}
+		for _, row := range assertDurablePlan(t, store, plan) {
+			if row.Plan == nil || len(row.Plan.AllowedHosts) != 1 {
+				t.Fatalf("replay %d: stored row %s needs exactly one allowed host, got plan %+v", round, row.ID, row.Plan)
+			}
+			byHost[row.Plan.AllowedHosts[0]]++
+		}
+		if want := map[string]int{"linux-1": 51, "mac-1": 51, "win-1": 48}; !maps.Equal(byHost, want) {
+			t.Fatalf("replay %d: stored host counts %v, want %v", round, byHost, want)
+		}
 	}
 	rollup, err := store.BatchIntakeRollup(ctx, intakeBatch)
 	if err != nil || rollup != (domain.BatchIntakeRollup{Pending: 150}) {
 		t.Fatalf("rollup = %+v err=%v", rollup, err)
-	}
-	byHost := map[string]int{}
-	for _, task := range synthTasks() {
-		byHost[hostOf(task.OS).ID]++
-	}
-	if want := map[string]int{"linux-1": 51, "mac-1": 51, "win-1": 48}; !maps.Equal(byHost, want) {
-		t.Fatalf("allowed host per task %v, want %v", byHost, want)
 	}
 }
 
