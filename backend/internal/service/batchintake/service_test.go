@@ -203,6 +203,33 @@ func mustSessionID(t *testing.T, svc *batchintake.Service, batchID, itemID strin
 	return nil
 }
 
+// waitForLinkedClaim waits until the single running claim durably holds its
+// linked session: claimed alone is an intermediate dispatch state between
+// claim and the durable link, not a settled slot, so tests must never assert
+// on it.
+func waitForLinkedClaim(t *testing.T, svc *batchintake.Service, batchID string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		items, err := svc.Status(context.Background(), batchID)
+		if err != nil {
+			t.Fatalf("Status: %v", err)
+		}
+		linked := 0
+		for _, item := range items {
+			if item.Status == domain.BatchIntakeClaimed && item.SessionID != nil {
+				linked++
+			}
+		}
+		if linked == 1 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	items, _ := svc.Status(context.Background(), batchID)
+	t.Fatalf("no durably linked running claim in time; items=%#v", items)
+}
+
 // The entry must acknowledge the plan from durable storage and drain it one
 // dispatch at a time: every item spawns exactly once under its own client
 // request id, and overlapping spawns never exceed one.
@@ -293,6 +320,7 @@ func TestBatchIntakeRestartRecoverDoesNotDuplicate(t *testing.T) {
 	restarted := batchintake.New(ctx, batchintake.Deps{Store: store, Spawner: spawner})
 	restarted.Recover(ctx)
 	waitForRollup(t, restarted, "batch-2", domain.BatchIntakeRollup{Claimed: 1})
+	waitForLinkedClaim(t, restarted, "batch-2")
 	if got := len(spawner.spawns()); got != 1 {
 		t.Fatalf("recover produced %d spawns, want exactly the one re-dispatch", got)
 	}
@@ -391,6 +419,7 @@ func TestBatchIntakeReportDrivenSlotAndRestart(t *testing.T) {
 		t.Fatalf("Enqueue: %v", err)
 	}
 	waitForRollup(t, svc, "batch-x", domain.BatchIntakeRollup{Claimed: 1, Pending: 1})
+	waitForLinkedClaim(t, svc, "batch-x")
 	if got := len(spawner.spawns()); got != 1 {
 		t.Fatalf("spawned %d tasks while the slot must hold one", got)
 	}
@@ -416,6 +445,7 @@ func TestBatchIntakeReportDrivenSlotAndRestart(t *testing.T) {
 
 	reportDone(t, reports, firstSession)
 	waitForRollup(t, svc, "batch-x", domain.BatchIntakeRollup{Done: 1, Claimed: 1})
+	waitForLinkedClaim(t, svc, "batch-x")
 	spawned := spawner.spawns()
 	if len(spawned) != 2 || spawned[1].ClientRequestID != "batch-x:item-2" {
 		t.Fatalf("done report did not start the next task exactly once: %#v", spawned)
@@ -460,6 +490,7 @@ func TestBatchIntakeDependencyHoldsWithoutPRFact(t *testing.T) {
 		t.Fatalf("Enqueue: %v", err)
 	}
 	waitForRollup(t, svc, "batch-h", domain.BatchIntakeRollup{Claimed: 1, Pending: 1})
+	waitForLinkedClaim(t, svc, "batch-h")
 
 	reportDone(t, reports, *mustSessionID(t, svc, "batch-h", "batch-h-item-1"))
 	waitForRollup(t, svc, "batch-h", domain.BatchIntakeRollup{Done: 1, Pending: 1})
@@ -468,4 +499,82 @@ func TestBatchIntakeDependencyHoldsWithoutPRFact(t *testing.T) {
 		t.Fatalf("held dependency started without a PR merge fact: %d spawns", got)
 	}
 	waitForRollup(t, svc, "batch-h", domain.BatchIntakeRollup{Done: 1, Pending: 1})
+}
+
+// flakyLinkStore injects one durable-link failure while keeping the real
+// temporary SQLite store underneath.
+type flakyLinkStore struct {
+	*sqlite.Store
+	failStart atomic.Int32
+}
+
+func (f *flakyLinkStore) MarkBatchIntakeItemStarted(ctx context.Context, id domain.BatchIntakeItemID, attempt int64, sessionID domain.SessionID, now time.Time) (bool, error) {
+	if f.failStart.CompareAndSwap(1, 0) {
+		return false, errors.New("injected durable link failure")
+	}
+	return f.Store.MarkBatchIntakeItemStarted(ctx, id, attempt, sessionID, now)
+}
+
+// A durable-link failure after a successful spawn must fail closed: the item
+// is released with the recorded reason, the pass stops, no next task starts,
+// and a later kick re-dispatches this item first — exactly once more, under
+// the same client request id.
+func TestBatchIntakeLinkFailureFailsClosed(t *testing.T) {
+	base := sqlitetest.MustOpen(t)
+	seed := func(id string) {
+		t.Helper()
+		if err := base.UpsertProject(context.Background(), domain.ProjectRecord{
+			ID: id, Path: "/tmp/" + id, RegisteredAt: time.Now().UTC().Truncate(time.Second),
+		}); err != nil {
+			t.Fatalf("seed project %s: %v", id, err)
+		}
+	}
+	seed("batched")
+	spawner := &fakeSpawner{store: base}
+	wrapped := &flakyLinkStore{Store: base}
+	wrapped.failStart.Store(1)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	svc := batchintake.New(ctx, batchintake.Deps{Store: wrapped, Spawner: spawner})
+	reports := newTestReportService(t, base, svc)
+
+	if _, err := svc.Enqueue(ctx, "batch-1", plan("batch-1", 2)); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	var items []domain.BatchIntakeItem
+	var err error
+	for {
+		items, err = svc.Status(ctx, "batch-1")
+		if err != nil {
+			t.Fatalf("Status: %v", err)
+		}
+		unsettled := items[0].ID == "batch-1-item-1" && items[0].Status == domain.BatchIntakePending && items[0].AttemptCount == 1 && items[0].ErrorMessage != ""
+		if unsettled && len(spawner.spawns()) == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("link failure was not fail-closed; items=%#v", items)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if items[1].Status != domain.BatchIntakePending {
+		t.Fatalf("next task started past an unsettled link: %#v", items[1])
+	}
+
+	svc.Kick()
+	waitForLinkedClaim(t, svc, "batch-1")
+	spawned := spawner.spawns()
+	if len(spawned) != 2 || spawned[1].ClientRequestID != "batch-1:item-1" {
+		t.Fatalf("re-dispatch must replay the unsettled item first: %#v", spawned)
+	}
+	reportDone(t, reports, *mustSessionID(t, svc, "batch-1", "batch-1-item-1"))
+	waitForRollup(t, svc, "batch-1", domain.BatchIntakeRollup{Done: 1, Claimed: 1})
+	waitForLinkedClaim(t, svc, "batch-1")
+	reportDone(t, reports, *mustSessionID(t, svc, "batch-1", "batch-1-item-2"))
+	drainToCompletion(t, svc, reports, "batch-1", domain.BatchIntakeRollup{Done: 2})
+	spawned = spawner.spawns()
+	if len(spawned) != 3 || spawned[2].ClientRequestID != "batch-1:item-2" {
+		t.Fatalf("post-recovery order broken: %#v", spawned)
+	}
 }

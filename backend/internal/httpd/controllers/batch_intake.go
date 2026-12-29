@@ -55,7 +55,11 @@ func (c *BatchIntakeController) enqueue(w http.ResponseWriter, r *http.Request) 
 		envelope.WriteError(w, r, err)
 		return
 	}
-	envelope.WriteJSON(w, http.StatusAccepted, batchIntakeResponse(req.BatchID, stored))
+	if len(stored) == 0 {
+		envelope.WriteAPIError(w, r, http.StatusInternalServerError, "internal", "BATCH_ACK_EMPTY", "Batch acceptance returned no durable rows", nil)
+		return
+	}
+	envelope.WriteJSON(w, http.StatusAccepted, batchIntakeResponse(stored[0].BatchID, stored))
 }
 
 func (c *BatchIntakeController) status(w http.ResponseWriter, r *http.Request) {

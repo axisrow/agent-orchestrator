@@ -283,8 +283,18 @@ func (s *Service) dispatch(ctx context.Context, item domain.BatchIntakeItem, now
 	}
 	session, _, _, spawnErr := s.spawner.Spawn(ctx, cfg)
 	if spawnErr == nil {
-		if _, err := s.store.MarkBatchIntakeItemStarted(ctx, item.ID, item.AttemptCount, session.ID, now); err != nil {
-			s.warn("batch intake start failed", "item", string(item.ID), "err", err)
+		linked, err := s.store.MarkBatchIntakeItemStarted(ctx, item.ID, item.AttemptCount, session.ID, now)
+		if err != nil || !linked {
+			// Fail closed: the durable link is the proof this item owns the
+			// slot. Without it the item is an unsettled ack claim — release it
+			// with the reason and stop the pass so no next task starts until a
+			// later kick re-dispatches this one first. The replay is
+			// duplicate-safe through the client request id, never an
+			// unproven second instance.
+			s.warn("batch intake start link failed", "item", string(item.ID), "err", err)
+			_, _ = s.store.ReleaseBatchIntakeItem(ctx, item.ID, item.AttemptCount,
+				"spawn ack not durably linked; re-dispatch will replay the client request id", now)
+			return false
 		}
 		return true
 	}
