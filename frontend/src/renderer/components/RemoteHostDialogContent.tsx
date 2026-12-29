@@ -1,3 +1,6 @@
+import { useEffect, useState } from "react";
+import type { DockerTarget } from "../../shared/docker-snapshot";
+import { DockerHostRead } from "./DockerHostRead";
 import { useTranslation } from "react-i18next";
 import { useCloudSession } from "../lib/cloud-session";
 import { useUiStore } from "../stores/ui-store";
@@ -11,6 +14,17 @@ import {
 // Mounted inside the dialog portal only after an explicit click. Do not start
 // another useRemoteHosts subscription here: it reconnects saved hosts.
 function RemoteHostSetup() {
+	const [target, setTarget] = useState<DockerTarget | null>(null);
+	useEffect(() => {
+		void window.ao?.localDocker?.target().then(setTarget).catch(() => setTarget(null));
+	}, []);
+	return <>
+		{target && <DockerHostRead target={target} />}
+		<CloudHostSetup localAvailable={!!target} />
+	</>;
+}
+
+function CloudHostSetup({ localAvailable }: { localAvailable: boolean }) {
 	const { t } = useTranslation();
 	const developerMode = useUiStore((state) => state.developerMode);
 	const { status, session } = useCloudSession();
@@ -20,7 +34,7 @@ function RemoteHostSetup() {
 	}
 	if (status === "loading") return <p role="status">{t("common.loading")}</p>;
 	if (status !== "authenticated" || !session?.user.id) {
-		return <p role="status">{t("home.remoteAccount")}</p>;
+		return localAvailable ? null : <p role="status">{t("home.remoteAccount")}</p>;
 	}
 	if (!developerMode) return <p role="status">{t("home.remoteDeveloper")}</p>;
 	return <RemoteHostsSettings titleHidden />;
