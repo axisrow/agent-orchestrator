@@ -73,6 +73,42 @@ it.each([
 	else expect(bridge.close).not.toHaveBeenCalled();
 });
 
+it("refuses a host whose first frame is not the relay's, such as a snapshot-only account", async () => {
+	// A forced command that allows only `ao remote-host snapshot` answers the
+	// terminal request with the snapshot and exit status 0.
+	const { bridge, sent, receive } = fakeBridge(7);
+	const mux = overSsh(bridge);
+	const errors: string[] = [];
+	const states: MuxConnectionState[] = [];
+	mux.onError("s1", (message) => { errors.push(message); });
+	mux.onConnectionChange((state) => { states.push(state); });
+	mux.open("s1", 80, 24);
+	await settle();
+	receive.get(7)!(JSON.stringify({
+		hostId: "h_01234567-1234-1234-1234-123456789abc", apiVersion: 1,
+		projects: [{ id: "p", name: "demo" }], sessions: [{ id: "s1", projectId: "p" }],
+	}));
+	expect(errors).toEqual(["refused"]);
+	expect(states).toEqual(["open", "closed"]);
+	expect(sent).toEqual([]);
+	expect(bridge.close).toHaveBeenCalledWith(7);
+	// The pane has let go of the bridge, so the exit that follows goes unheard.
+	expect(receive.has(7)).toBe(false);
+});
+
+it("shows a relay that failed before its stream as its own error", async () => {
+	const { bridge, sent, receive } = fakeBridge(7);
+	const mux = overSsh(bridge);
+	const errors: string[] = [];
+	mux.onError("s1", (message) => { errors.push(message); });
+	mux.open("s1", 80, 24);
+	await settle();
+	receive.get(7)!('{"ch":"terminal","id":"s1","type":"error","error":"session not found on this host"}');
+	expect(errors).toEqual(["session not found on this host"]);
+	expect(sent).toEqual([]);
+	expect(bridge.close).toHaveBeenCalledWith(7);
+});
+
 it("releases a bridge that answers after the pane already closed", async () => {
 	let answer: (id: number | null) => void = () => undefined;
 	const close = vi.fn();

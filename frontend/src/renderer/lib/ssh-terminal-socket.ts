@@ -2,6 +2,19 @@ import type { SshTarget, SshTerminalBridge } from "../../shared/host-snapshot";
 
 type Handler = (event: { data?: string }) => void;
 
+// What the relay's first frame says: true is its ready frame, a string is the
+// error of a relay that failed before its stream, "other" is not the relay.
+function opening(frame: string): true | string | "other" {
+	try {
+		const { ch, type, error } = JSON.parse(frame) as { ch?: unknown; type?: unknown; error?: unknown };
+		if (ch === "system" && type === "ready") return true;
+		if (ch === "terminal" && type === "error") return typeof error === "string" && error ? error : "terminal unavailable";
+	} catch {
+		// Not a frame the relay wrote.
+	}
+	return "other";
+}
+
 // The part of WebSocket that createTerminalMux uses, carried by the main
 // process's SSH bridge instead of a socket. The bridge speaks the daemon's own
 // mux frames, so parsing, dispatch and pings stay in createTerminalMux.
@@ -32,10 +45,15 @@ export class SshTerminalSocket {
 				this.id = id;
 				this.off = bridge.onFrame(id, (frame, sshFailed) => {
 					if (this.readyState === 0) {
-						// The host answered without a terminal: the account may not
-						// run the relay. That is a refusal, not a line that dropped.
+						// The relay answers with its ready frame, or with a terminal
+						// error when it failed before the stream. Any other first frame
+						// means it never ran: an account forced to `ao remote-host
+						// snapshot` answers with the snapshot and exit status 0.
 						if (frame === null) return this.refuse(sshFailed === true);
-						// The first frame means SSH, the host and the daemon all answered.
+						const first = opening(frame);
+						if (first === "other") return this.refuse();
+						if (typeof first === "string") return this.end(first);
+						// SSH, the host and the daemon all answered.
 						this.readyState = 1;
 						this.emit("open");
 					}
@@ -70,13 +88,17 @@ export class SshTerminalSocket {
 	// A bridge the main process or the host refused is reported as an error,
 	// never as a plain drop, which the attachment would retry forever.
 	private refuse(sshFailed = false) {
+		this.end(sshFailed ? this.unreachable : this.refused);
+	}
+
+	private end(message: string) {
 		// Detach the bridge first: the "open" below releases the queued open
-		// frame, which a host that refused must never receive.
+		// frame, which a host that gave no terminal must never receive.
 		const id = this.id;
 		this.id = null;
 		this.readyState = 1;
 		this.emit("open");
-		this.emit("message", JSON.stringify({ ch: "terminal", type: "error", error: sshFailed ? this.unreachable : this.refused }));
+		this.emit("message", JSON.stringify({ ch: "terminal", type: "error", error: message }));
 		this.close();
 		if (id !== null) this.bridge.close(id);
 	}
