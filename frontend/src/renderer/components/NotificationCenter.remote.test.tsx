@@ -21,7 +21,7 @@ const mocks = vi.hoisted(() => ({
 /**
  * Default fixtures are `needs_input`: an unresolved needs_input row holds the
  * pending-input exemption (fork issue #376) and never clears on the panel
- * opening, so the ack-routing tests build `stuck_delivery` rows — an ackable
+ * opening, so the ack-routing tests build `orphan_workers` rows — an ackable
  * decision class — while the restore-gating test keeps the needs_input
  * semantics it pins.
  */
@@ -52,7 +52,7 @@ let remoteSessionsReady = true;
 let remoteWorkspaceFailed = false;
 let remoteTerminatedA = false;
 let remoteErrorB = false;
-const ackable = (title: string) => notification(title, "stuck_delivery");
+const ackable = (title: string) => notification(title, "orphan_workers");
 const page = (item: NotificationDTO): NotificationsPage => ({
 	notifications: [item], unreadCount: 1, unresolvedCount: 1,
 });
