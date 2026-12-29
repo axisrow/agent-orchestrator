@@ -132,6 +132,10 @@ go test -v ./internal/cli/ # a specific package
 npm run lint
 ```
 
+On a CPU- or memory-constrained host, cap golangci-lint parallelism by setting
+`AO_GOLANGCI_CONCURRENCY=<n>`; with the variable unset the linter uses its
+default.
+
 ### Code generation
 
 Create new SQLite migrations from the repository root:
