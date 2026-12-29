@@ -697,6 +697,15 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 			continue
 		}
 		local := subj.known
+		if staleSameHeadSnapshot(local, obs) {
+			o.recordReadinessFailure(local.URL, now, errors.New("cannot confirm freshness of same-head PR snapshot"))
+			markRepoRefreshFailed(subj.repo)
+			// Keep the candidate pending. Exclude it from review-only refresh
+			// too, or that fallback could mark the cached PR fresh.
+			delete(observations, key)
+			delete(subjects, key)
+			continue
+		}
 		o.enrichFailureLogs(ctx, &obs, local)
 		observations[key] = obs
 	}
@@ -888,6 +897,20 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 		}
 	}
 	return nil
+}
+
+// Once an open head has a provider timestamp, an older or undated
+// snapshot cannot supersede it. Checks can change without moving the PR
+// timestamp, so break ties using the poll clock, including no-op refreshes.
+func staleSameHeadSnapshot(local domain.PullRequest, obs ports.SCMObservation) bool {
+	pr := obs.PR
+	if pr.Merged || pr.Closed || local.HeadSHA == "" || pr.HeadSHA != local.HeadSHA || local.UpdatedAtProvider.IsZero() {
+		return false
+	}
+	if !pr.UpdatedAtProvider.Equal(local.UpdatedAtProvider) {
+		return pr.UpdatedAtProvider.IsZero() || pr.UpdatedAtProvider.Before(local.UpdatedAtProvider)
+	}
+	return !obs.ObservedAt.After(local.ObservedAt) || !obs.ObservedAt.After(local.LastSeenAt)
 }
 
 // dispatchOrder returns observation keys in a deterministic order so lifecycle
