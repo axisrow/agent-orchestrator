@@ -434,20 +434,73 @@ func (q *Queries) ListBatchIntakePlanFactsByBatch(ctx context.Context, batchID s
 	return items, nil
 }
 
-const releaseAllBatchIntakeItemLeases = `-- name: ReleaseAllBatchIntakeItemLeases :execrows
-UPDATE batch_intake_items
-SET status = 'pending', claimed_at = NULL, lease_expires_at = NULL,
-    error_message = ?, updated_at = ?
-WHERE status = 'claimed'
+const listClaimedBatchIntakeItemsWithSession = `-- name: ListClaimedBatchIntakeItemsWithSession :many
+SELECT id, batch_id, project_id, spawn_client_request_id, prompt, session_id,
+    status, attempt_count, claimed_at, lease_expires_at, finished_at,
+    error_message, created_at, updated_at
+FROM batch_intake_items
+WHERE status = 'claimed' AND session_id IS NOT NULL
+ORDER BY created_at, id
 `
 
-type ReleaseAllBatchIntakeItemLeasesParams struct {
-	ErrorMessage sql.NullString
-	UpdatedAt    time.Time
+func (q *Queries) ListClaimedBatchIntakeItemsWithSession(ctx context.Context) ([]BatchIntakeItem, error) {
+	rows, err := q.db.QueryContext(ctx, listClaimedBatchIntakeItemsWithSession)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []BatchIntakeItem{}
+	for rows.Next() {
+		var i BatchIntakeItem
+		if err := rows.Scan(
+			&i.ID,
+			&i.BatchID,
+			&i.ProjectID,
+			&i.SpawnClientRequestID,
+			&i.Prompt,
+			&i.SessionID,
+			&i.Status,
+			&i.AttemptCount,
+			&i.ClaimedAt,
+			&i.LeaseExpiresAt,
+			&i.FinishedAt,
+			&i.ErrorMessage,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
-func (q *Queries) ReleaseAllBatchIntakeItemLeases(ctx context.Context, arg ReleaseAllBatchIntakeItemLeasesParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, releaseAllBatchIntakeItemLeases, arg.ErrorMessage, arg.UpdatedAt)
+const markBatchIntakeItemStarted = `-- name: MarkBatchIntakeItemStarted :execrows
+UPDATE batch_intake_items
+SET session_id = ?, updated_at = ?
+WHERE id = ? AND status = 'claimed' AND attempt_count = ?
+`
+
+type MarkBatchIntakeItemStartedParams struct {
+	SessionID    *domain.SessionID
+	UpdatedAt    time.Time
+	ID           domain.BatchIntakeItemID
+	AttemptCount int64
+}
+
+func (q *Queries) MarkBatchIntakeItemStarted(ctx context.Context, arg MarkBatchIntakeItemStartedParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, markBatchIntakeItemStarted,
+		arg.SessionID,
+		arg.UpdatedAt,
+		arg.ID,
+		arg.AttemptCount,
+	)
 	if err != nil {
 		return 0, err
 	}
@@ -496,6 +549,26 @@ type ReleaseExpiredBatchIntakeItemLeasesParams struct {
 
 func (q *Queries) ReleaseExpiredBatchIntakeItemLeases(ctx context.Context, arg ReleaseExpiredBatchIntakeItemLeasesParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, releaseExpiredBatchIntakeItemLeases, arg.ErrorMessage, arg.UpdatedAt, arg.LeaseExpiresAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const releaseUnstartedBatchIntakeItemLeases = `-- name: ReleaseUnstartedBatchIntakeItemLeases :execrows
+UPDATE batch_intake_items
+SET status = 'pending', claimed_at = NULL, lease_expires_at = NULL,
+    error_message = ?, updated_at = ?
+WHERE status = 'claimed' AND session_id IS NULL
+`
+
+type ReleaseUnstartedBatchIntakeItemLeasesParams struct {
+	ErrorMessage sql.NullString
+	UpdatedAt    time.Time
+}
+
+func (q *Queries) ReleaseUnstartedBatchIntakeItemLeases(ctx context.Context, arg ReleaseUnstartedBatchIntakeItemLeasesParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, releaseUnstartedBatchIntakeItemLeases, arg.ErrorMessage, arg.UpdatedAt)
 	if err != nil {
 		return 0, err
 	}

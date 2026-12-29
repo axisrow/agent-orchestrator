@@ -124,6 +124,65 @@ func waitForRollup(t *testing.T, svc *batchintake.Service, batchID string, want 
 	t.Fatalf("rollup did not reach %+v in time; got %+v items=%#v", want, rollupOf(items), items)
 }
 
+// terminateSession records the fixture's terminal outcome for one item's
+// linked session through the durable session store, then kicks the service.
+func terminateSession(t *testing.T, store *sqlite.Store, svc *batchintake.Service, batchID, itemID string) {
+	t.Helper()
+	ctx := context.Background()
+	items, err := svc.Status(ctx, batchID)
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	for _, item := range items {
+		if string(item.ID) != itemID || item.SessionID == nil {
+			continue
+		}
+		rec, ok, err := store.GetSession(ctx, *item.SessionID)
+		if err != nil || !ok {
+			t.Fatalf("linked session %s: ok=%v err=%v", *item.SessionID, ok, err)
+		}
+		rec.IsTerminated = true
+		if err := store.UpdateSession(ctx, rec); err != nil {
+			t.Fatalf("terminate session %s: %v", *item.SessionID, err)
+		}
+	}
+	svc.Kick()
+}
+
+// drainToCompletion records terminal outcomes for every running session and
+// kicks the service until the batch reaches the wanted derived counts.
+func drainToCompletion(t *testing.T, store *sqlite.Store, svc *batchintake.Service, batchID string, want domain.BatchIntakeRollup) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		items, err := svc.Status(context.Background(), batchID)
+		if err != nil {
+			t.Fatalf("Status: %v", err)
+		}
+		if rollupOf(items) == want {
+			return
+		}
+		for _, item := range items {
+			if item.Status == domain.BatchIntakeClaimed && item.SessionID != nil {
+				rec, ok, err := store.GetSession(context.Background(), *item.SessionID)
+				if err != nil || !ok {
+					t.Fatalf("linked session %s: ok=%v err=%v", *item.SessionID, ok, err)
+				}
+				if !rec.IsTerminated {
+					rec.IsTerminated = true
+					if err := store.UpdateSession(context.Background(), rec); err != nil {
+						t.Fatalf("terminate session %s: %v", *item.SessionID, err)
+					}
+				}
+			}
+		}
+		svc.Kick()
+		time.Sleep(20 * time.Millisecond)
+	}
+	items, _ := svc.Status(context.Background(), batchID)
+	t.Fatalf("batch did not reach %+v in time; got %+v items=%#v", want, rollupOf(items), items)
+}
+
 func rollupOf(items []domain.BatchIntakeItem) domain.BatchIntakeRollup {
 	var rollup domain.BatchIntakeRollup
 	for _, item := range items {
@@ -145,7 +204,7 @@ func rollupOf(items []domain.BatchIntakeItem) domain.BatchIntakeRollup {
 // dispatch at a time: every item spawns exactly once under its own client
 // request id, and overlapping spawns never exceed one.
 func TestBatchIntakeEntryDrainsQueueEndToEnd(t *testing.T) {
-	_, svc, spawner, _ := newTestService(t)
+	store, svc, spawner, _ := newTestService(t)
 	ctx := context.Background()
 
 	stored, err := svc.Enqueue(ctx, "batch-1", plan("batch-1", 3))
@@ -155,7 +214,7 @@ func TestBatchIntakeEntryDrainsQueueEndToEnd(t *testing.T) {
 	if len(stored) != 3 || stored[0].ID != "batch-1-item-1" || stored[0].Status != domain.BatchIntakePending {
 		t.Fatalf("ack rows = %#v", stored)
 	}
-	waitForRollup(t, svc, "batch-1", domain.BatchIntakeRollup{Done: 3})
+	drainToCompletion(t, store, svc, "batch-1", domain.BatchIntakeRollup{Done: 3})
 
 	spawned := spawner.spawns()
 	if len(spawned) != 3 {
@@ -177,14 +236,14 @@ func TestBatchIntakeEntryDrainsQueueEndToEnd(t *testing.T) {
 // A re-submitted plan must resolve to the existing durable rows instead of
 // creating a second queue entry: acceptance is idempotent by client request.
 func TestBatchIntakeReplayIsIdempotent(t *testing.T) {
-	_, svc, spawner, _ := newTestService(t)
+	store, svc, spawner, _ := newTestService(t)
 	ctx := context.Background()
 
 	first, err := svc.Enqueue(ctx, "batch-1", plan("batch-1", 3))
 	if err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
-	waitForRollup(t, svc, "batch-1", domain.BatchIntakeRollup{Done: 3})
+	drainToCompletion(t, store, svc, "batch-1", domain.BatchIntakeRollup{Done: 3})
 	replay, err := svc.Enqueue(ctx, "batch-1", plan("batch-1", 3))
 	if err != nil {
 		t.Fatalf("replay Enqueue: %v", err)
@@ -199,25 +258,25 @@ func TestBatchIntakeReplayIsIdempotent(t *testing.T) {
 	}
 }
 
-// A dispatch the daemon never recorded must not duplicate a worker: after a
-// restart the orphaned claim is released, re-claimed, and its re-spawn is
-// answered by the durable client request id.
+// An acknowledgement claim orphaned by a daemon restart — claimed with no
+// session yet — must be released, re-claimed, and re-dispatched under the same
+// client request id without ever reporting done or duplicating a worker.
 func TestBatchIntakeRestartRecoverDoesNotDuplicate(t *testing.T) {
 	store, svc, spawner, _ := newTestService(t)
 	ctx := context.Background()
-	if _, err := svc.Enqueue(ctx, "batch-1", plan("batch-1", 2)); err != nil {
+	if _, err := svc.Enqueue(ctx, "batch-1", plan("batch-1", 1)); err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
-	waitForRollup(t, svc, "batch-1", domain.BatchIntakeRollup{Done: 2})
+	drainToCompletion(t, store, svc, "batch-1", domain.BatchIntakeRollup{Done: 1})
 
-	orphan := plan("batch-1", 3)[2]
-	orphan.BatchID = "batch-1"
+	orphan := plan("batch-2", 1)[0]
+	orphan.BatchID = "batch-2"
 	now := time.Now().UTC()
 	orphan.CreatedAt, orphan.UpdatedAt = now, now
 	if _, err := store.EnqueueBatchIntake(ctx, []domain.BatchIntakeItem{orphan}); err != nil {
 		t.Fatalf("seed orphan row: %v", err)
 	}
-	item, ok, err := store.ClaimNextBatchIntakeItem(ctx, time.Now().UTC(), time.Now().UTC().Add(2*time.Minute))
+	item, ok, err := store.ClaimNextBatchIntakeItem(ctx, now, now.Add(2*time.Minute))
 	if err != nil || !ok || item.ID != orphan.ID {
 		t.Fatalf("seed orphan claim: ok=%v id=%s err=%v", ok, item.ID, err)
 	}
@@ -227,25 +286,26 @@ func TestBatchIntakeRestartRecoverDoesNotDuplicate(t *testing.T) {
 
 	restarted := batchintake.New(ctx, batchintake.Deps{Store: store, Spawner: spawner})
 	restarted.Recover(ctx)
-	waitForRollup(t, restarted, "batch-1", domain.BatchIntakeRollup{Done: 3})
+	waitForRollup(t, restarted, "batch-2", domain.BatchIntakeRollup{Claimed: 1})
+	if got := len(spawner.spawns()); got != 1 {
+		t.Fatalf("recover produced %d spawns, want exactly the one re-dispatch", got)
+	}
 
+	terminateSession(t, store, restarted, "batch-2", string(orphan.ID))
+	drainToCompletion(t, store, restarted, "batch-2", domain.BatchIntakeRollup{Done: 1})
 	got, _, err := store.GetBatchIntakeItem(ctx, item.ID)
 	if err != nil || got.Status != domain.BatchIntakeDone || got.SessionID == nil || got.AttemptCount < 2 {
 		t.Fatalf("recovered item = %#v err=%v", got, err)
 	}
-	seen := map[string]bool{}
-	for _, cfg := range spawner.spawns() {
-		if seen[cfg.ClientRequestID] {
-			t.Fatalf("duplicate spawn of %q after recover", cfg.ClientRequestID)
-		}
-		seen[cfg.ClientRequestID] = true
+	if got := len(spawner.spawns()); got != 1 {
+		t.Fatalf("duplicate spawn after recover: %d spawns of %q", got, orphan.SpawnClientRequestID)
 	}
 }
 
 // A transient refusal must release its item back to pending and stop the pass
 // instead of spinning; the next kick retries and completes it.
 func TestBatchIntakeTransientRefusalStopsPassAndRetries(t *testing.T) {
-	_, svc, spawner, _ := newTestService(t)
+	store, svc, spawner, _ := newTestService(t)
 	ctx := context.Background()
 	refusal := errors.New("worktree gate busy")
 	spawner.refuse = map[string]error{"batch-1:item-1": refusal}
@@ -253,26 +313,36 @@ func TestBatchIntakeTransientRefusalStopsPassAndRetries(t *testing.T) {
 	if _, err := svc.Enqueue(ctx, "batch-1", plan("batch-1", 2)); err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
-	waitForRollup(t, svc, "batch-1", domain.BatchIntakeRollup{Pending: 2})
-	items, err := svc.Status(ctx, "batch-1")
-	if err != nil {
-		t.Fatalf("Status: %v", err)
+	deadline := time.Now().Add(3 * time.Second)
+	var items []domain.BatchIntakeItem
+	var err error
+	for {
+		items, err = svc.Status(ctx, "batch-1")
+		if err != nil {
+			t.Fatalf("Status: %v", err)
+		}
+		if len(items) == 2 && items[0].ID == "batch-1-item-1" && items[0].ErrorMessage != "" && items[0].AttemptCount >= 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("refused item was never released with a recorded reason; items=%#v", items)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
-	if items[0].ID != "batch-1-item-1" || items[0].ErrorMessage == "" {
-		t.Fatalf("refused item = %#v, want released with a recorded reason", items[0])
+	if items[1].ID != "batch-1-item-2" || items[1].Status != domain.BatchIntakePending {
+		t.Fatalf("second item disturbed by the refusal: %#v", items[1])
 	}
 
 	spawner.mu.Lock()
 	spawner.refuse = nil
 	spawner.mu.Unlock()
-	svc.Kick()
-	waitForRollup(t, svc, "batch-1", domain.BatchIntakeRollup{Done: 2})
+	drainToCompletion(t, store, svc, "batch-1", domain.BatchIntakeRollup{Done: 2})
 }
 
 // A permanent refusal fails only its own item; unrelated items still complete
 // and the failed row carries the terminal reason.
 func TestBatchIntakePermanentRefusalFailsOnlyItsItem(t *testing.T) {
-	_, svc, spawner, _ := newTestService(t)
+	store, svc, spawner, _ := newTestService(t)
 	ctx := context.Background()
 	spawner.refuse = map[string]error{
 		"batch-1:item-2": apierr.Invalid("spawn_invalid", "unknown harness", nil),
@@ -281,7 +351,7 @@ func TestBatchIntakePermanentRefusalFailsOnlyItsItem(t *testing.T) {
 	if _, err := svc.Enqueue(ctx, "batch-1", plan("batch-1", 3)); err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
-	waitForRollup(t, svc, "batch-1", domain.BatchIntakeRollup{Done: 2, Failed: 1})
+	drainToCompletion(t, store, svc, "batch-1", domain.BatchIntakeRollup{Done: 2, Failed: 1})
 
 	items, err := svc.Status(ctx, "batch-1")
 	if err != nil {
@@ -293,5 +363,61 @@ func TestBatchIntakePermanentRefusalFailsOnlyItsItem(t *testing.T) {
 	}
 	if items[0].Status != domain.BatchIntakeDone || items[2].Status != domain.BatchIntakeDone {
 		t.Fatalf("unrelated items = %s/%s, want done/done", items[0].Status, items[2].Status)
+	}
+}
+
+// The host runs one task at a time and reports terminal outcomes only. Three
+// items — one dependent on the first — must wait for the single slot and for
+// the confirmed terminal outcome; re-submission and a restart never duplicate
+// a live dispatch, and done appears only after the linked session terminated.
+func TestBatchIntakeSlotDependencyReplayRestart(t *testing.T) {
+	store, svc, spawner, _ := newTestService(t)
+	ctx := context.Background()
+	items := plan("batch-x", 3)
+	items[1].Plan = &domain.BatchIntakePlanFacts{Needs: []domain.TaskDependency{
+		{TaskID: "batch-x-item-1", Requires: domain.CriterionPRMerged},
+	}}
+
+	stored, err := svc.Enqueue(ctx, "batch-x", items)
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	waitForRollup(t, svc, "batch-x", domain.BatchIntakeRollup{Claimed: 1, Pending: 2})
+	if got := len(spawner.spawns()); got != 1 {
+		t.Fatalf("spawned %d tasks while the slot must hold one; item-2 must wait for its dependency and item-3 for the slot", got)
+	}
+	if stored[0].Status == domain.BatchIntakeDone {
+		t.Fatalf("spawn ack reported as done before the linked session terminated")
+	}
+
+	replay, err := svc.Enqueue(ctx, "batch-x", items)
+	if err != nil {
+		t.Fatalf("replay Enqueue: %v", err)
+	}
+	if replay[0].ID != stored[0].ID || replay[2].ID != stored[2].ID {
+		t.Fatalf("replay resolved to different rows: %#v", replay)
+	}
+	if got := len(spawner.spawns()); got != 1 {
+		t.Fatalf("replay duplicated the live dispatch: %d spawns", got)
+	}
+
+	restarted := batchintake.New(ctx, batchintake.Deps{Store: store, Spawner: spawner})
+	restarted.Recover(ctx)
+	if got := len(spawner.spawns()); got != 1 {
+		t.Fatalf("restart duplicated the live dispatch: %d spawns", got)
+	}
+	waitForRollup(t, restarted, "batch-x", domain.BatchIntakeRollup{Claimed: 1, Pending: 2})
+
+	terminateSession(t, store, restarted, "batch-x", "batch-x-item-1")
+	waitForRollup(t, restarted, "batch-x", domain.BatchIntakeRollup{Done: 1, Claimed: 1, Pending: 1})
+	spawned := spawner.spawns()
+	if spawned[1].ClientRequestID != "batch-x:item-2" {
+		t.Fatalf("dependency unblocked in wrong order: %q ran second", spawned[1].ClientRequestID)
+	}
+
+	terminateSession(t, store, restarted, "batch-x", "batch-x-item-2")
+	drainToCompletion(t, store, restarted, "batch-x", domain.BatchIntakeRollup{Done: 3})
+	if got := len(spawner.spawns()); got != 3 {
+		t.Fatalf("total spawns = %d, want exactly 3", got)
 	}
 }

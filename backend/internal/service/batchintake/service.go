@@ -1,8 +1,11 @@
 // Package batchintake is the daemon-owned entry for durable batch spawn
 // intake: it accepts a validated plan, acknowledges it from the durable store,
-// and drains the queue one dispatch at a time through the existing session
-// spawn boundary. It owns no schedule of its own; every pass is driven by an
-// explicit Kick from the API entry or a Recover after daemon restart.
+// and drains the queue one task at a time through the existing session spawn
+// boundary. A claim that has produced a session occupies the single dispatch
+// slot until the session reports its durable terminal fact; done is only that
+// fact, never the spawn acknowledgement. It owns no schedule of its own; every
+// pass is driven by an explicit Kick from the API entry or a Recover after
+// daemon restart.
 package batchintake
 
 import (
@@ -24,17 +27,27 @@ const (
 	maxItemErrorByte = 512
 )
 
+// SessionStore is the durable fact surface the drain observes: a session's
+// terminal outcome comes from the session store, never from the spawn ack.
+type SessionStore interface {
+	GetSession(context.Context, domain.SessionID) (domain.SessionRecord, bool, error)
+}
+
 // Store is the durable intake surface the service needs. It is deliberately
 // narrower than the SQLite store so focused tests can back it with a cloned
 // temporary database or a fake.
 type Store interface {
+	SessionStore
 	EnqueueBatchIntake(context.Context, []domain.BatchIntakeItem) ([]domain.BatchIntakeItem, error)
+	GetBatchIntakeItem(context.Context, domain.BatchIntakeItemID) (domain.BatchIntakeItem, bool, error)
 	ClaimNextBatchIntakeItem(context.Context, time.Time, time.Time) (domain.BatchIntakeItem, bool, error)
+	MarkBatchIntakeItemStarted(context.Context, domain.BatchIntakeItemID, int64, domain.SessionID, time.Time) (bool, error)
 	CompleteBatchIntakeItem(context.Context, domain.BatchIntakeItemID, int64, domain.SessionID, time.Time) (bool, error)
 	FailBatchIntakeItem(context.Context, domain.BatchIntakeItemID, int64, string, time.Time) (bool, error)
 	ReleaseExpiredBatchIntakeItemLeases(context.Context, string, time.Time) (int64, error)
 	ReleaseBatchIntakeItem(context.Context, domain.BatchIntakeItemID, int64, string, time.Time) (bool, error)
-	ReleaseAllBatchIntakeItemLeases(context.Context, string, time.Time) (int64, error)
+	ReleaseUnstartedBatchIntakeItemLeases(context.Context, string, time.Time) (int64, error)
+	ListClaimedBatchIntakeItemsWithSession(context.Context) ([]domain.BatchIntakeItem, error)
 	ListBatchIntakeItems(context.Context, string) ([]domain.BatchIntakeItem, error)
 }
 
@@ -75,14 +88,14 @@ func New(ctx context.Context, deps Deps) *Service {
 		log:     deps.Logger,
 		kick:    make(chan struct{}, 1),
 	}
-
 	go s.loop(ctx)
 	return s
 }
 
 // Enqueue durably accepts a validated plan and returns the durable rows. A
 // re-submitted client request id resolves to the existing row instead of
-// creating a second item. Acceptance means queued, not dispatched.
+// creating a second item. Acceptance means queued, not dispatched, and never
+// a terminal outcome.
 func (s *Service) Enqueue(ctx context.Context, batchID string, items []domain.BatchIntakeItem) ([]domain.BatchIntakeItem, error) {
 	if len(items) == 0 {
 		return nil, apierr.Invalid("batch_plan_empty", "batch plan must carry at least one item", nil)
@@ -128,21 +141,22 @@ func (s *Service) Status(ctx context.Context, batchID string) ([]domain.BatchInt
 	return s.store.ListBatchIntakeItems(ctx, batchID)
 }
 
-// Recover returns claims orphaned by a daemon restart to pending and resumes
-// the queue. Re-dispatch is safe: each item spawns under its durable client
-// request id, so the session manager replays the already-created session
-// instead of launching a duplicate.
+// Recover returns claims that never produced a session to pending and resumes
+// the queue. A claim holding a session is left alone — its slot is still
+// observable through the session's durable record. Re-dispatch is safe either
+// way: each item spawns under its durable client request id, so the session
+// manager replays the already-created session instead of launching a duplicate.
 func (s *Service) Recover(ctx context.Context) {
-	if released, err := s.store.ReleaseAllBatchIntakeItemLeases(ctx, "Recovered orphaned batch claim after restart", time.Now().UTC()); err != nil {
+	if released, err := s.store.ReleaseUnstartedBatchIntakeItemLeases(ctx, "Recovered orphaned spawn ack after restart", time.Now().UTC()); err != nil {
 		s.warn("batch intake recovery failed", "err", err)
 	} else if released > 0 {
-		s.info("batch intake recovered orphaned claims", "released", released)
+		s.info("batch intake recovered orphaned spawn acks", "released", released)
 	}
 	s.Kick()
 }
 
 // Kick asks the drain goroutine to run one pass. It never blocks the caller
-// and never starts a second drain: the queue executes one dispatch at a time.
+// and never starts a second drain: the queue executes one task at a time.
 func (s *Service) Kick() {
 	select {
 	case s.kick <- struct{}{}:
@@ -161,12 +175,44 @@ func (s *Service) loop(ctx context.Context) {
 	}
 }
 
-// drainPass claims and dispatches until the queue is empty or one item asks
-// for a later pass. A transient refusal releases its item back to pending and
-// stops the pass instead of spinning.
+// drainPass runs while work can progress: it resolves the running slot's
+// outcome from durable session facts, and claims and dispatches the next item
+// only while the single dispatch slot is free. A blocked dependency holds the
+// pass — the dependent item and every later item wait for the confirmed
+// outcome.
 func (s *Service) drainPass(ctx context.Context) {
 	for ctx.Err() == nil {
 		now := time.Now().UTC()
+		running, err := s.store.ListClaimedBatchIntakeItemsWithSession(ctx)
+		if err != nil {
+			s.warn("batch intake slot read failed", "err", err)
+			return
+		}
+		if len(running) > 0 {
+			// The single slot is held by one task's claim. Its outcome is a
+			// durable session fact: terminated completes the item and frees
+			// the slot; live means started but not finished; a missing session
+			// is an unknown outcome — never done, released for a safe re-dispatch.
+			item := running[0]
+			session, ok, err := s.store.GetSession(ctx, *item.SessionID)
+			if err != nil {
+				s.warn("batch intake session read failed", "item", string(item.ID), "err", err)
+				return
+			}
+			if ok && !session.IsTerminated {
+				return
+			}
+			if ok {
+				if _, err := s.store.CompleteBatchIntakeItem(ctx, item.ID, item.AttemptCount, *item.SessionID, now); err != nil {
+					s.warn("batch intake complete failed", "item", string(item.ID), "err", err)
+					return
+				}
+				continue
+			}
+			_, _ = s.store.ReleaseBatchIntakeItem(ctx, item.ID, item.AttemptCount,
+				"linked session missing; re-dispatch will replay the client request id", now)
+			return
+		}
 		item, ok, err := s.store.ClaimNextBatchIntakeItem(ctx, now, now.Add(spawnLease))
 		if err != nil {
 			s.warn("batch intake claim failed", "err", err)
@@ -175,15 +221,41 @@ func (s *Service) drainPass(ctx context.Context) {
 		if !ok {
 			return
 		}
+		if !s.dependenciesConfirmed(ctx, item) {
+			_, _ = s.store.ReleaseBatchIntakeItem(ctx, item.ID, item.AttemptCount,
+				"waiting on unconfirmed dependency", now)
+			return
+		}
 		if !s.dispatch(ctx, item, now) {
 			return
 		}
 	}
 }
 
-// dispatch runs one item through the existing spawn boundary and records its
-// durable result. It reports false when the pass should stop (transient
-// refusal or daemon shutdown).
+// dependenciesConfirmed applies the existing #512 dependency gate to the
+// item's stored plan facts: a dependency confirms when its task reached the
+// durable terminal done. What the gate does not know is never confirmed.
+func (s *Service) dependenciesConfirmed(ctx context.Context, item domain.BatchIntakeItem) bool {
+	var deps []domain.TaskDependency
+	if item.Plan != nil {
+		deps = item.Plan.Needs
+	}
+	_, started := domain.StartUnlessHeld(deps, func(taskID string, criterion domain.TaskCriterion) bool {
+		if criterion != domain.CriterionPRMerged {
+			return false
+		}
+		dep, ok, err := s.store.GetBatchIntakeItem(ctx, domain.BatchIntakeItemID(taskID))
+		if err != nil || !ok {
+			return false
+		}
+		return dep.Status == domain.BatchIntakeDone
+	}, func() {})
+	return started
+}
+
+// dispatch runs one item through the existing spawn boundary and links the
+// spawned session to the claim. The item stays claimed — started, never done.
+// It reports false when the pass should stop (transient refusal or shutdown).
 func (s *Service) dispatch(ctx context.Context, item domain.BatchIntakeItem, now time.Time) bool {
 	if s.spawner == nil {
 		_, _ = s.store.FailBatchIntakeItem(ctx, item.ID, item.AttemptCount, "session spawner is unavailable", now)
@@ -202,8 +274,8 @@ func (s *Service) dispatch(ctx context.Context, item domain.BatchIntakeItem, now
 	}
 	session, _, _, spawnErr := s.spawner.Spawn(ctx, cfg)
 	if spawnErr == nil {
-		if _, err := s.store.CompleteBatchIntakeItem(ctx, item.ID, item.AttemptCount, session.ID, now); err != nil {
-			s.warn("batch intake complete failed", "item", string(item.ID), "err", err)
+		if _, err := s.store.MarkBatchIntakeItemStarted(ctx, item.ID, item.AttemptCount, session.ID, now); err != nil {
+			s.warn("batch intake start failed", "item", string(item.ID), "err", err)
 		}
 		return true
 	}
