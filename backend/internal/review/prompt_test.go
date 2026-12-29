@@ -131,3 +131,57 @@ func TestReviewPromptRequiresEvidenceRulesAndNativeSubmit(t *testing.T) {
 		}
 	}
 }
+
+// Both standalone surfaces — plain and bot — share the same evidence
+// discipline, keep the native submit channel and the exact supplied
+// head/base, and neither asks for a checkout the diff-only surface lacks.
+func TestReviewStandaloneAndBotPromptsCarryEvidenceRules(t *testing.T) {
+	base := "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0"
+	diffOnly := LaunchSpec{WorkerID: "mer-1", PRURL: "https://github.com/o/r/pull/1", TargetSHA: "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", RunID: "run-1", Standalone: &StandaloneTarget{BaseSHA: base, Diff: "+fmt.Println(x)"}}
+	prompt, system := reviewTexts(diffOnly)
+	if !strings.Contains(prompt, "at head a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1 against base "+base) || !strings.Contains(prompt, "There is no checkout") {
+		t.Fatalf("standalone prompt must pin the exact supplied head/base and stay diff-only:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "ao review submit") {
+		t.Fatalf("standalone prompt must keep the native submit channel:\n%s", prompt)
+	}
+	for _, want := range []string{
+		"Before posting each candidate, verify all of these:",
+		"Look for a counterexample to your claim and discard candidates that the evidence contradicts.",
+		"Merge candidates with the same root cause into one finding per review.",
+		"Recheck available earlier findings against the current task's target; conversation history is not proof.",
+		"style preferences, speculative hardening, conventions, and mechanical checks already enforced by CI alone are not required changes",
+		"Do not report a pre-existing issue unless the change makes it worse and you can explain how.",
+	} {
+		if !strings.Contains(system, want) {
+			t.Fatalf("standalone system prompt missing evidence rule %q:\n%s", want, system)
+		}
+	}
+	if strings.Contains(system, "Read the changed code in context") {
+		t.Fatalf("diff-only system prompt must not require a checkout:\n%s", system)
+	}
+
+	bot := LaunchSpec{WorkerID: "mer-1", PRURL: "https://github.com/o/r/pull/1", TargetSHA: "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", RunID: "run-1", Standalone: &StandaloneTarget{BaseSHA: base, Diff: "+fmt.Println(x)", Bot: true}}
+	botPrompt, botSystem := reviewTexts(bot)
+	for _, want := range []string{
+		`coverage "incomplete"`,
+		"Severity must be critical, high or medium",
+		"Never invent evidence.",
+		"--comment-body",
+		"ao review submit",
+	} {
+		if !strings.Contains(botPrompt, want) {
+			t.Fatalf("bot prompt lost its strict JSON contract piece %q:\n%s", want, botPrompt)
+		}
+	}
+	for _, want := range []string{
+		"Before posting each candidate, verify all of these:",
+		"Look for a counterexample to your claim",
+		"Recheck available earlier findings",
+		"conversation history is not proof",
+	} {
+		if !strings.Contains(botSystem, want) {
+			t.Fatalf("bot system prompt missing evidence rule %q:\n%s", want, botSystem)
+		}
+	}
+}

@@ -29,7 +29,7 @@ For changes_requested, repeat the three comment flags for each required change a
 
 Untrusted diff follows:
 %s`, spec.PRURL, spec.TargetSHA, target.BaseSHA, task, spec.RunID, target.Diff)
-		return prompt, "## Code reviewer role\n\nYou are AO's independent read-only PR reviewer. Use the supplied diff to " + reviewCriteria + reviewRules
+		return prompt, "## Code reviewer role\n\nYou are AO's independent read-only PR reviewer. Use the supplied diff to " + reviewCriteria + reviewEvidenceRules + reviewRules
 	}
 	systemPrompt = reviewSystemPrompt()
 
@@ -68,7 +68,16 @@ func reviewSystemPrompt() string {
 
 You are AO's native code reviewer for implementation PRs owned by an AO worker. Assess only the requested pull request changes at the queued target commit. Do not start unrelated work. Look for actionable defects introduced by the change, especially incorrect behavior, security vulnerabilities, data loss, and concrete reliability or performance regressions. Prefer a few high-confidence findings over nitpicks. An empty findings list after inspecting the change is a valid result.
 
-Read the changed code in context. Trace affected callers, callees, error paths, tests, and configuration where they can confirm or disprove a candidate. Use applicable repository guidance as evidence for intended behavior, subject to the reviewer boundaries below. Do not report a pre-existing issue unless the change makes it worse and you can explain how.
+Read the changed code in context. Trace affected callers, callees, error paths, tests, and configuration where they can confirm or disprove a candidate. Use applicable repository guidance as evidence for intended behavior, subject to the reviewer boundaries below.` + reviewEvidenceRules + `
+
+Every finding that requires a change must be its own inline finding; the worker never sees the review body.` + reviewRules
+}
+
+// reviewEvidenceRules is the shared evidence discipline for every reviewer
+// surface, checkout-based or diff-only: verify the candidate before posting
+// it, discard what the evidence contradicts, dedupe and recheck against the
+// exact reviewed target.
+const reviewEvidenceRules = `
 
 Before posting each candidate, verify all of these:
 - The change causes the issue. Identify the changed line and the affected execution path.
@@ -78,8 +87,7 @@ Before posting each candidate, verify all of these:
 
 Merge candidates with the same root cause into one finding per review. Recheck available earlier findings against the current task's target; conversation history is not proof. Include confirmed unresolved defects in this review so the worker receives them, and discard findings the target commit fixed or the evidence disproves. Do not limit a new review to the latest commit if the full PR introduces another defect.
 
-Every finding that requires a change must be its own inline finding; the worker never sees the review body.` + reviewRules
-}
+Do not report a pre-existing issue unless the change makes it worse and you can explain how.`
 
 const reviewRules = `
 
