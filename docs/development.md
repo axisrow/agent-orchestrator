@@ -133,8 +133,9 @@ npm run lint
 ```
 
 On a CPU- or memory-constrained host, cap golangci-lint parallelism by setting
-`AO_GOLANGCI_CONCURRENCY=<n>`; with the variable unset the linter uses its
-default.
+`AO_GOLANGCI_CONCURRENCY=<n>` (integer 1–64); with the variable unset the
+linter uses its default. An explicit invalid value fails the gate before any
+command runs, never as an unbounded run.
 
 ### Code generation
 
