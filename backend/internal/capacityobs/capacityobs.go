@@ -276,7 +276,7 @@ func classifyQuota(out QuotaObservation, limits domain.AgentAccountLimits, prev 
 		at := limits.FetchedAt
 		out.ObservedAt = &at
 	}
-	var reasons []string
+	reasons := make([]string, 0, len(limits.Windows))
 	peak, valid, limited := 0.0, 0, false
 	for _, w := range limits.Windows {
 		if math.IsNaN(w.UsedPercent) || w.UsedPercent < 0 || w.UsedPercent > 100 {
@@ -315,14 +315,18 @@ func classifyQuota(out QuotaObservation, limits domain.AgentAccountLimits, prev 
 	switch {
 	case out.Freshness != FreshnessFresh:
 		reasons = append(reasons, reason)
+		out.Reasons = reasons
 	case limited:
-		out.State, reasons = StateQuotaLimited, []string{ReasonMeterExhausted}
+		out.State, out.Reasons = StateQuotaLimited, []string{ReasonMeterExhausted}
 	case complete:
-		out.State, reasons = StateAvailable, nil
+		out.State, out.Reasons = StateAvailable, nil
 	case valid > 0:
 		reasons = append(reasons, ReasonIncomplete)
+		out.Reasons = reasons
+	default:
+		out.Reasons = reasons
 	}
-	out.Reasons, out.Recovered = reasons, prev != nil && prev.State == StateQuotaLimited && out.State == StateAvailable
+	out.Recovered = prev != nil && prev.State == StateQuotaLimited && out.State == StateAvailable
 	return out
 }
 

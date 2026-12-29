@@ -214,6 +214,9 @@ func TestQuota(t *testing.T) {
 			if got.AccountID != "a1" || got.Provider != domain.AgentAccountProviderClaude || got.Freshness != tt.fresh || got.Coverage != tt.coverage || got.State != tt.state || !slices.Equal(got.Reasons, tt.reasons) || !equalPeak(got.PeakUsedPercent, tt.peak) {
 				t.Fatalf("got freshness=%s coverage=%s state=%s peak=%v reasons=%v, want %s %s %s %v %v", got.Freshness, got.Coverage, got.State, got.PeakUsedPercent, got.Reasons, tt.fresh, tt.coverage, tt.state, tt.peak, tt.reasons)
 			}
+			if (got.Reasons == nil) != (tt.state == StateAvailable) {
+				t.Fatalf("reasons=%v with state %s: nil only when available", got.Reasons, got.State)
+			}
 			if want := tt.prev != nil && tt.state == StateAvailable; got.Recovered != want {
 				t.Fatalf("recovered=%v, want %v", got.Recovered, want)
 			}
