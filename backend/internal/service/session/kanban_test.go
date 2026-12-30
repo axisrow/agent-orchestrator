@@ -125,6 +125,9 @@ var (
 	parentActiveFacts  = `{"launchId":"launch-1","parentState":"active"}`
 	earlierLaunchFacts = `{"launchId":"launch-0","parentState":"idle"}`
 	brokenFacts        = `{"launchId":"launch-1","parentState":`
+	// Valid JSON, wrong-typed child entry: the lifecycle decode rejects it as
+	// damaged, so the Kanban fact must fall back the same way.
+	wrongChildFacts = `{"launchId":"launch-1","parentState":"idle","children":{"child-1":{"running":"yes"}}}`
 )
 
 func TestSessionListDerivesDisplayStatus(t *testing.T) {
@@ -235,6 +238,23 @@ func TestSessionListDerivesDisplayStatus(t *testing.T) {
 				Metadata: domain.SessionMetadata{
 					RuntimeLaunchID:     "launch-1",
 					ClaudeActivityFacts: brokenFacts,
+				},
+			},
+			pr: &domain.PRFacts{
+				URL: "pr1", HeadSHA: "head1",
+				CI: domain.CIFailing,
+			},
+			want: contract.DisplayFixingCI,
+		},
+		{
+			name: "a valid json blob with a wrong-typed child field is damaged",
+			record: domain.SessionRecord{
+				ID: "mer-1", ProjectID: "mer", Harness: domain.HarnessClaudeCode,
+				AutoInjectCI: true,
+				Activity:     domain.Activity{State: domain.ActivityActive},
+				Metadata: domain.SessionMetadata{
+					RuntimeLaunchID:     "launch-1",
+					ClaudeActivityFacts: wrongChildFacts,
 				},
 			},
 			pr: &domain.PRFacts{

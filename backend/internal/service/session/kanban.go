@@ -46,12 +46,21 @@ func toContractKanbanSessionFacts(rec domain.SessionRecord, interrupted, signalC
 
 // parentActivityFacts is the launch-scoped slice of the native hook-fact blob
 // (ClaudeActivityFacts / CodexActivityFacts) that records the parent turn's
-// own state. The displayed Activity merges the parent with its running
-// subagents, so without it an idle parent with live children is
+// own state. Children carries the lifecycle child entry's types, so a blob
+// whose children are schema-damaged fails this decode the same way the
+// lifecycle decode fails it: one damaged blob, one fallback to the displayed
+// activity. The displayed Activity merges the parent with its running
+// subagents, so without the parent state an idle parent with live children is
 // indistinguishable from a working one.
 type parentActivityFacts struct {
-	LaunchID    string               `json:"launchId"`
-	ParentState domain.ActivityState `json:"parentState"`
+	LaunchID    string                     `json:"launchId"`
+	ParentState domain.ActivityState       `json:"parentState"`
+	Children    map[string]parentChildFact `json:"children,omitempty"`
+}
+
+type parentChildFact struct {
+	Running bool  `json:"running"`
+	At      int64 `json:"at"`
 }
 
 // onlySubagentsActive reports that the session reads active only because its
