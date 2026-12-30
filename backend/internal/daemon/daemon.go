@@ -578,6 +578,10 @@ func Run() error {
 	}
 	createdPRs.Bind(sessionSvc)
 	sessionSvc.SetChatProviderPreserver(chatSvc.PreservesProviderOnRestart)
+	sessionSvc.SetBackgroundCIEnabled(func(ctx context.Context) bool {
+		snapshot, err := settingsSvc.Get(ctx)
+		return err == nil && snapshot.BackgroundCI
+	})
 	memoryReader := usagesvc.NewMemoryReader(usagesvc.MemoryReaderDeps{
 		Store: store, Runtime: runtimeAdapter, Reviewers: store, CacheTTL: 2 * time.Second,
 		ChatHostPID: func(id domain.SessionID) (int, bool) {

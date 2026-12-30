@@ -139,6 +139,9 @@ type SessionService interface {
 	ListPRListing(ctx context.Context, id domain.SessionID) (sessionsvc.PRListing, error)
 	PeekSessionPRs(ctx context.Context, id domain.SessionID) ([]sessionsvc.PeekedPRFacts, error)
 	ClaimPR(ctx context.Context, id domain.SessionID, ref string, opts sessionsvc.ClaimPROptions) (sessionsvc.ClaimPRResult, error)
+	CreatePRSubscription(ctx context.Context, id domain.SessionID, in sessionsvc.CreatePRSubscriptionInput) (sessionsvc.CreatePRSubscriptionResult, error)
+	ListPRSubscriptions(ctx context.Context, id domain.SessionID) ([]domain.PRSubscription, error)
+	CancelPRSubscription(ctx context.Context, id domain.SessionID, subscriptionID string) (domain.PRSubscription, error)
 	StageAttachments(ctx context.Context, id domain.SessionID, attachments []ports.SpawnAttachment) ([]string, error)
 	WorkspaceWatchPaths(ctx context.Context, id domain.SessionID) ([]string, error)
 	GetWorkspaceManifest(ctx context.Context, id domain.SessionID) (sessionsvc.WorkspaceManifest, error)
@@ -319,6 +322,9 @@ func (c *SessionsController) Register(r chi.Router) {
 	r.Get("/sessions/{sessionId}/pr", c.listPRs)
 	r.Post("/sessions/{sessionId}/pr/refresh", c.refreshPRs)
 	r.Post("/sessions/{sessionId}/pr/claim", c.claimPR)
+	r.Get("/sessions/{sessionId}/pr/subscriptions", c.listPRSubscriptions)
+	r.Post("/sessions/{sessionId}/pr/subscriptions", c.createPRSubscription)
+	r.Delete("/sessions/{sessionId}/pr/subscriptions/{subscriptionId}", c.cancelPRSubscription)
 	r.Patch("/sessions/{sessionId}", c.rename)
 	r.Patch("/sessions/{sessionId}/merge-policy", c.setMergePolicy)
 	r.Patch("/sessions/{sessionId}/auto-inject-review", c.setAutoInjectReviewPolicy)
@@ -1865,6 +1871,99 @@ func (c *SessionsController) claimPR(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	envelope.WriteJSON(w, http.StatusOK, ClaimPRResponse{OK: true, SessionID: sessionID(r), PRs: sessionPRFacts(res.PRs), BranchChanged: res.BranchChanged, TakenOverFrom: nonNilSessionIDs(res.TakenOverFrom)})
+}
+
+func (c *SessionsController) createPRSubscription(w http.ResponseWriter, r *http.Request) {
+	if c.Svc == nil {
+		apispec.NotImplemented(w, r, "POST", "/api/v1/sessions/{sessionId}/pr/subscriptions")
+		return
+	}
+	var in CreatePRSubscriptionRequest
+	if err := decodeJSON(r, &in); err != nil {
+		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_JSON", "Invalid JSON body", nil)
+		return
+	}
+	events := make([]domain.PRSubscriptionEvent, 0, len(in.Events))
+	for _, raw := range in.Events {
+		events = append(events, domain.PRSubscriptionEvent(raw))
+	}
+	res, err := c.Svc.CreatePRSubscription(r.Context(), sessionID(r), sessionsvc.CreatePRSubscriptionInput{
+		PR:      in.PR,
+		Events:  events,
+		Note:    in.Note,
+		HeadSHA: in.HeadSHA,
+	})
+	if err != nil {
+		envelope.WriteError(w, r, err)
+		return
+	}
+	envelope.WriteJSON(w, http.StatusCreated, CreatePRSubscriptionResponse{
+		Subscription: prSubscriptionDTO(res.Subscription),
+		CurrentState: PRSubscriptionCurrentState{
+			CI:      string(res.CurrentCI),
+			Review:  string(res.CurrentReview),
+			HeadSHA: res.CurrentHeadSHA,
+		},
+	})
+}
+
+func (c *SessionsController) listPRSubscriptions(w http.ResponseWriter, r *http.Request) {
+	if c.Svc == nil {
+		apispec.NotImplemented(w, r, "GET", "/api/v1/sessions/{sessionId}/pr/subscriptions")
+		return
+	}
+	subs, err := c.Svc.ListPRSubscriptions(r.Context(), sessionID(r))
+	if err != nil {
+		envelope.WriteError(w, r, err)
+		return
+	}
+	all, _ := strconv.ParseBool(r.URL.Query().Get("all"))
+	out := make([]PRSubscriptionDTO, 0, len(subs))
+	for _, sub := range subs {
+		if !all && sub.Status != domain.PRSubscriptionActive {
+			continue
+		}
+		out = append(out, prSubscriptionDTO(sub))
+	}
+	envelope.WriteJSON(w, http.StatusOK, ListPRSubscriptionsResponse{Subscriptions: out})
+}
+
+func (c *SessionsController) cancelPRSubscription(w http.ResponseWriter, r *http.Request) {
+	if c.Svc == nil {
+		apispec.NotImplemented(w, r, "DELETE", "/api/v1/sessions/{sessionId}/pr/subscriptions/{subscriptionId}")
+		return
+	}
+	sub, err := c.Svc.CancelPRSubscription(r.Context(), sessionID(r), chi.URLParam(r, "subscriptionId"))
+	if err != nil {
+		envelope.WriteError(w, r, err)
+		return
+	}
+	envelope.WriteJSON(w, http.StatusOK, CancelPRSubscriptionResponse{Subscription: prSubscriptionDTO(sub)})
+}
+
+func prSubscriptionDTO(sub domain.PRSubscription) PRSubscriptionDTO {
+	var closedAt *time.Time
+	if !sub.ClosedAt.IsZero() {
+		closedAt = &sub.ClosedAt
+	}
+	events := make([]string, 0, len(sub.Events))
+	for _, e := range sub.Events {
+		events = append(events, string(e))
+	}
+	return PRSubscriptionDTO{
+		ID:           sub.ID,
+		SessionID:    sub.SessionID,
+		PRURL:        sub.PRURL,
+		PRNumber:     sub.PRNumber,
+		Events:       events,
+		Note:         sub.Note,
+		HeadSHA:      sub.HeadSHA,
+		Status:       string(sub.Status),
+		FiredEvent:   string(sub.FiredEvent),
+		FiredSummary: sub.FiredSummary,
+		CreatedAt:    sub.CreatedAt,
+		ClosedAt:     closedAt,
+	}
 }
 
 func (c *SessionsController) rename(w http.ResponseWriter, r *http.Request) {

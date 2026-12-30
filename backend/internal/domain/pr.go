@@ -43,6 +43,11 @@ type PRFacts struct {
 	// reviewer re-reviews or dismisses: every review thread is resolved, or a
 	// turn completed after the changes request was submitted.
 	ChangesRequestedAddressed bool
+	// WatchingCI reports an active PR watch this session holds on the PR's
+	// exact head: while the head's checks are pending, the session is neither
+	// working nor idle, it is waiting for CI. Derived at read time from the
+	// subscription store; never persisted.
+	WatchingCI bool
 }
 
 // PullRequest is the app-level representation of one tracked pull request as

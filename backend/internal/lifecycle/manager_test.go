@@ -23,13 +23,15 @@ import (
 var ctx = context.Background()
 
 type fakeStore struct {
-	sessions   map[domain.SessionID]domain.SessionRecord
-	projects   map[string]domain.ProjectRecord
-	prs        map[domain.SessionID][]domain.PullRequest
-	reviews    map[string][]domain.PullRequestReview
-	comments   map[string][]domain.PullRequestComment
-	prPolicies map[string]bool
-	signatures map[string]string
+	sessions       map[domain.SessionID]domain.SessionRecord
+	getSessionErrs map[domain.SessionID]error
+	projects       map[string]domain.ProjectRecord
+	prs            map[domain.SessionID][]domain.PullRequest
+	reviews        map[string][]domain.PullRequestReview
+	comments       map[string][]domain.PullRequestComment
+	prPolicies     map[string]bool
+	signatures     map[string]string
+	subs           map[string]domain.PRSubscription
 
 	listPRsErr        error
 	listReviewsErr    error
@@ -41,17 +43,22 @@ type fakeStore struct {
 
 func newFakeStore() *fakeStore {
 	return &fakeStore{
-		sessions:   map[domain.SessionID]domain.SessionRecord{},
-		projects:   map[string]domain.ProjectRecord{},
-		prs:        map[domain.SessionID][]domain.PullRequest{},
-		reviews:    map[string][]domain.PullRequestReview{},
-		comments:   map[string][]domain.PullRequestComment{},
-		prPolicies: map[string]bool{},
-		signatures: map[string]string{},
+		sessions:       map[domain.SessionID]domain.SessionRecord{},
+		getSessionErrs: map[domain.SessionID]error{},
+		projects:       map[string]domain.ProjectRecord{},
+		prs:            map[domain.SessionID][]domain.PullRequest{},
+		reviews:        map[string][]domain.PullRequestReview{},
+		comments:       map[string][]domain.PullRequestComment{},
+		prPolicies:     map[string]bool{},
+		signatures:     map[string]string{},
+		subs:           map[string]domain.PRSubscription{},
 	}
 }
 
 func (f *fakeStore) GetSession(_ context.Context, id domain.SessionID) (domain.SessionRecord, bool, error) {
+	if err := f.getSessionErrs[id]; err != nil {
+		return domain.SessionRecord{}, false, err
+	}
 	r, ok := f.sessions[id]
 	return r, ok, nil
 }
