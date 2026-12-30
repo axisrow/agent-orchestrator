@@ -598,3 +598,129 @@ func TestSpawnIssueAndClaimGoesThroughPRAdmission(t *testing.T) {
 		t.Fatalf("spawns=%d claim=%+v, want the spawn admitted with the PR claimed", cmd.spawnCalls, claim)
 	}
 }
+
+// The durable issue marker belongs to development scopes only. A QA or
+// review-only spawn with an issue id keeps the issue in its prompt but writes
+// no issue_id on the session row, so a restart or a later spawn never reads
+// it as a development holder (the offline SQLite roundtrip repro).
+func TestSpawnNonDevelopmentScopesHoldNoIssueMarker(t *testing.T) {
+	st := sqlitetest.MustOpen(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := st.UpsertProject(ctx, domain.ProjectRecord{ID: "mer", Path: "/tmp/mer", RepoOriginURL: "https://github.com/acme/repo", RegisteredAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewWithDeps(Deps{Manager: &seedRowCommander{store: st, now: now}, Store: st})
+	marker := func(spawned domain.Session) string {
+		row, ok, err := st.GetSession(ctx, spawned.ID)
+		if err != nil || !ok {
+			t.Fatalf("session %s: %v %v", spawned.ID, ok, err)
+		}
+		return string(row.IssueID)
+	}
+	qa, _, _, err := svc.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IssueID: domain.IssueID("12"), TaskRole: domain.TaskRoleQA})
+	if err != nil {
+		t.Fatalf("QA spawn: %v", err)
+	}
+	if got := marker(qa); got != "" {
+		t.Fatalf("QA row holds issue %q, want no durable marker", got)
+	}
+	rev, _, _, err := svc.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IssueID: domain.IssueID("12"), ReviewOnly: true})
+	if err != nil {
+		t.Fatalf("review-only spawn: %v", err)
+	}
+	if got := marker(rev); got != "" {
+		t.Fatalf("review-only row holds issue %q, want no durable marker", got)
+	}
+	fresh := NewWithDeps(Deps{Manager: &seedRowCommander{store: st, now: now}, Store: st})
+	dev, _, _, err := fresh.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IssueID: domain.IssueID("12")})
+	if err != nil {
+		t.Fatalf("authorized development after a restart refused: %v", err)
+	}
+	if got := marker(dev); got != "12" {
+		t.Fatalf("development marker = %q, want the issue", got)
+	}
+	_, _, _, err = svc.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IssueID: domain.IssueID("12")})
+	if got := refusal(err); got == nil || got.Code != "SPAWN_ISSUE_ALREADY_OWNED" || got.Details["ownerSessionId"] != string(dev.ID) {
+		t.Fatalf("same-scope duplicate = %+v, err = %v, want the development holder", got, err)
+	}
+}
+
+// Concurrent QA and development spawns of one issue are independent scopes:
+// every QA task admits without taking the lock or a marker, exactly one
+// development task admits, and the rows end with a single durable marker.
+func TestSpawnIssueConcurrentIndependentScopes(t *testing.T) {
+	st := sqlitetest.MustOpen(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := st.UpsertProject(ctx, domain.ProjectRecord{ID: "mer", Path: "/tmp/mer", RepoOriginURL: "https://github.com/acme/repo", RegisteredAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewWithDeps(Deps{Manager: &seedRowCommander{store: st, now: now}, Store: st})
+
+	const perScope = 4
+	start := make(chan struct{})
+	results := make(chan struct {
+		qa  bool
+		err error
+	}, perScope*2)
+	var wg sync.WaitGroup
+	for i := range perScope * 2 {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			cfg := ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IssueID: domain.IssueID("12")}
+			if i >= perScope {
+				cfg.TaskRole = domain.TaskRoleQA
+			}
+			_, _, _, err := svc.Spawn(ctx, cfg)
+			results <- struct {
+				qa  bool
+				err error
+			}{i >= perScope, err}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+
+	qaAdmitted, devRefused := 0, 0
+	var owner domain.SessionID
+	for r := range results {
+		if r.err == nil {
+			if r.qa {
+				qaAdmitted++
+			}
+			continue
+		}
+		got := refusal(r.err)
+		if got == nil || got.Code != "SPAWN_ISSUE_ALREADY_OWNED" {
+			t.Fatalf("refusal = %+v, err = %v", got, r.err)
+		}
+		if r.qa {
+			t.Fatalf("QA task refused: %v", r.err)
+		}
+		devRefused++
+		owner = domain.SessionID(got.Details["ownerSessionId"].(string))
+	}
+	if qaAdmitted != perScope || devRefused != perScope-1 {
+		t.Fatalf("qaAdmitted=%d devRefused=%d, want %d and %d", qaAdmitted, devRefused, perScope, perScope-1)
+	}
+	sessions, err := st.ListSessions(ctx, "mer")
+	if err != nil || len(sessions) != perScope+1 {
+		t.Fatalf("sessions = %d (err %v), want one development holder and the QA tasks", len(sessions), err)
+	}
+	marked := 0
+	for _, sess := range sessions {
+		if sess.IssueID != "" {
+			marked++
+			if sess.ID != owner {
+				t.Fatalf("marker on %s, want the development winner %s", sess.ID, owner)
+			}
+		}
+	}
+	if marked != 1 {
+		t.Fatalf("%d rows carry an issue marker, want only the development winner", marked)
+	}
+}

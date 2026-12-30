@@ -121,6 +121,26 @@ func (s *Service) admitSpawnIssue(ctx context.Context, cfg ports.SpawnConfig, pr
 	return nil
 }
 
+// developmentSpawnScope reports whether a spawn is development work: the only
+// scope that takes the durable issue marker and can be a duplicate.
+func developmentSpawnScope(cfg ports.SpawnConfig) bool {
+	return cfg.Kind != domain.KindOrchestrator && !cfg.ReviewOnly && cfg.TaskRole.WithDefault() == domain.TaskRoleImplementation
+}
+
+// stripNonDevelopmentIssueMarker blanks a spawn's issue id for scopes that do
+// not take the durable issue marker. TaskRole travels with the task and is
+// not persisted, so a reviewer or QA row carrying issue_id would read as a
+// development holder after a restart and falsely refuse later authorized
+// development; those tasks keep the issue in their prompt and enrichment.
+// A claim spawn is the PR admission's business and keeps its marker.
+func stripNonDevelopmentIssueMarker(cfg ports.SpawnConfig) ports.SpawnConfig {
+	if cfg.IssueID == "" || cfg.Claim != nil || developmentSpawnScope(cfg) {
+		return cfg
+	}
+	cfg.IssueID = ""
+	return cfg
+}
+
 // issueAdmissionGuardsDevelopment reports whether a session counts as
 // development work on an issue for duplicate admission. ReviewOnly sessions
 // (reviewer and QA passes) and orchestrators carry intentionally independent
@@ -138,7 +158,7 @@ func issueAdmissionGuardsDevelopment(sess domain.SessionRecord) bool {
 func (s *Service) issueAdmissionLockKey(cfg ports.SpawnConfig, project domain.ProjectRecord) (string, bool) {
 	if cfg.IssueID == "" || cfg.Claim != nil || project.ID == "" || s.store == nil ||
 		cfg.Kind == domain.KindOrchestrator || project.Kind.WithDefault() == domain.ProjectKindScratch ||
-		cfg.ReviewOnly || cfg.TaskRole.WithDefault() == domain.TaskRoleQA {
+		!developmentSpawnScope(cfg) {
 		return "", false
 	}
 	key := s.issueKey(string(cfg.IssueID), project, cfg.TrackerProvider)
