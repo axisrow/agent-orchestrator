@@ -285,12 +285,15 @@ func UsesHostDefault(pin, projectID string, entries []agentcreds.GatewayEntry, e
 	if pin != "" || env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] != "" {
 		return false
 	}
-	if dir := env["CLAUDE_CONFIG_DIR"]; dir != "" {
+	if env["CLAUDE_CONFIG_DIR"] != "" || env["HOME"] != "" || env["USERPROFILE"] != "" {
 		// An explicit reference to the host's ordinary config directory is
 		// equivalent to leaving it unset. An alternate directory or selected
 		// account (which also sets the secure-storage directory) still wins.
 		home, err := os.UserHomeDir()
-		if err != nil || !filepath.IsAbs(home) || !filepath.IsAbs(dir) || filepath.Clean(dir) != filepath.Join(home, ".claude") {
+		if err != nil || !filepath.IsAbs(home) {
+			return false
+		}
+		if dir := env["CLAUDE_CONFIG_DIR"]; dir != "" && (!filepath.IsAbs(dir) || filepath.Clean(dir) != filepath.Join(home, ".claude")) {
 			return false
 		}
 		for _, key := range []string{"HOME", "USERPROFILE"} {

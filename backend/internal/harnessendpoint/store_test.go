@@ -467,6 +467,9 @@ func TestHostDefaultConfigDirPrecedence(t *testing.T) {
 		want      bool
 	}{
 		{"native default", "", nil, true},
+		{"explicit ordinary home", "", map[string]string{"HOME": home}, true},
+		{"alternate home", "", map[string]string{"HOME": filepath.Join(home, "other")}, false},
+		{"alternate user profile", "", map[string]string{"USERPROFILE": filepath.Join(home, "other")}, false},
 		{"explicit ordinary directory", "", map[string]string{"CLAUDE_CONFIG_DIR": ordinary, "HOME": home}, true},
 		{"alternate directory", "", map[string]string{"CLAUDE_CONFIG_DIR": filepath.Join(home, "account")}, false},
 		{"bound account even at ordinary directory", "", map[string]string{"CLAUDE_CONFIG_DIR": ordinary, "CLAUDE_SECURESTORAGE_CONFIG_DIR": ordinary}, false},
