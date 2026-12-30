@@ -309,6 +309,8 @@
 	"home.sshRead": "SSH · Somente leitura",
 	"home.sshDisconnect": "Desconectar",
 	"home.sshTerminal": "Abrir terminal",
+	"home.sshOpenClaude": "Abrir Claude Code",
+	"home.sshManual": "Claude Code · Entrada manual",
 	"home.sshTerminalHint": "Visualização somente leitura do terminal desta sessão. A digitação está desativada.",
 	"home.sshTerminalUnavailable": "O host não forneceu este terminal. Verifique se a conta SSH dele permite ao remote-host terminal.",
 	"home.sshTerminalUnreachable": "O SSH não conseguiu alcançar este host. Confira a porta, o usuário, a chave confiável do host e o agente SSH.",

@@ -1122,6 +1122,7 @@ func Run() error {
 		Orphans:            wiredSessMgr,
 		Installer:          systemInstall,
 		Sessions:           sessionSvc,
+		OpenManualClaude:   wiredSessMgr.OpenManualClaude,
 		PushWatch:          pushDetector,
 		Automations:        automationSvc,
 		BatchIntake:        batchIntakeSvc,

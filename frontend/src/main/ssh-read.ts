@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import type { IpcMain, IpcMainEvent, WebContents } from "electron";
-import type { SshTarget } from "../shared/host-snapshot";
+import type { HostSnapshot, ManualClaudeTarget, SshTarget } from "../shared/host-snapshot";
+import { terminalReadOnlyFromEnv } from "../shared/launch-env";
 import { verifiedSnapshot } from "./verified-snapshot";
 
 const execute = promisify(execFile);
@@ -64,12 +65,12 @@ type TerminalProcess = {
 
 // The only variable input is the request line: the daemon's identity stays
 // pinned in this process and the session comes from its verified snapshot.
-export function terminalInvocation(target: SshTarget, session: string, expectHost: string) {
+export function terminalInvocation(target: SshTarget, session: string, expectHost: string, manual?: ManualClaudeTarget) {
 	const { options, args } = sshInvocation(target, terminalCommand, true);
 	return {
 		args,
 		options: { env: options.env, shell: false, stdio: ["pipe", "pipe", "ignore"] as ["pipe", "pipe", "ignore"] },
-		request: `${JSON.stringify({ session, expectHost })}\n`,
+		request: `${JSON.stringify(manual ? { manual, expectHost } : { session, expectHost })}\n`,
 	};
 }
 
@@ -108,15 +109,21 @@ export function createSshBridge(run = readViaSsh) {
 	// The authenticated SSH channel establishes the first AO identity. Keep
 	// the pin across disconnects for this app process, never on disk.
 	const pins = new Map<string, string>();
+	let selected: { key: string; sessions: HostSnapshot["sessions"] } | undefined;
 	const pin = (target: unknown) => (isLocalTarget(target) ? pins.get(targetKey(target)) ?? null : null);
 	let busy = false;
 	const read = async (target: unknown) => {
 		if (busy || !isLocalTarget(target)) return null;
 		const key = targetKey(target);
+		selected = undefined;
 		busy = true;
 		try {
 			const data = verifiedSnapshot(await run(target), pins.get(key));
 			pins.set(key, data.hostId);
+			if (terminalReadOnlyFromEnv(process.env)) {
+				for (const session of data.sessions) delete session.manual;
+			}
+			selected = { key, sessions: structuredClone(data.sessions) };
 			return data;
 		} catch {
 			return null; // Do not expose stderr, agent details or arbitrary remote output.
@@ -124,7 +131,9 @@ export function createSshBridge(run = readViaSsh) {
 			busy = false;
 		}
 	};
-	return { read, pin };
+	const sessionFor = (target: SshTarget, worker: string) =>
+		selected?.key === targetKey(target) ? selected.sessions.find(s => s.id === worker) : undefined;
+	return { read, pin, sessionFor };
 }
 
 export function createSshReader(run = readViaSsh) {
@@ -186,7 +195,7 @@ export function createSshTerminal(launch = openTerminal) {
 			return id;
 		},
 		send: (id: number, frame: string, fromShell: boolean) => {
-			if (fromShell && live?.id === id && frame.length <= sendLimit) live.child.stdin?.write(`${frame}\n`);
+			if (fromShell && live?.id === id && frame.length <= sendLimit && !/[\r\n]/.test(frame)) live.child.stdin?.write(`${frame}\n`);
 		},
 		close: (id: number, fromShell: boolean) => {
 			if (!fromShell || live?.id !== id) return;
@@ -200,7 +209,7 @@ export function createSshTerminal(launch = openTerminal) {
 export function registerSshRead(
 	ipc: IpcMain,
 	shell: () => WebContents | null,
-	{ read, pin }: ReturnType<typeof createSshBridge> = createSshBridge(),
+	{ read, pin, sessionFor }: ReturnType<typeof createSshBridge> = createSshBridge(),
 	terminal = createSshTerminal(),
 ) {
 	const fromShell = (event: Pick<IpcMainEvent, "sender" | "senderFrame">) =>
@@ -209,14 +218,33 @@ export function registerSshRead(
 		if (extra.length || !fromShell(event)) return null;
 		return read(target);
 	});
-	ipc.handle("local-ssh:terminal", (event, target: unknown, session, ...extra) => {
+	ipc.handle("local-ssh:terminal", (event, target: unknown, session, mode, ...extra) => {
 		// The host relay bounds the session id the same way.
 		if (extra.length || !fromShell(event) || typeof session !== "string" || session.length > sessionLimit
 			|| !sessionId.test(session) || !isLocalTarget(target)) return null;
 		const expectHost = pin(target);
-		if (!expectHost) return null;
+		if (!expectHost || (mode !== undefined && mode !== "manual")) return null;
+		const selected = sessionFor(target, session);
+		if (!selected || (mode === "manual") !== !!selected.manual) return null;
+		const { manual } = selected;
 		let id = 0;
-		id = terminal.connect(terminalInvocation(target, session, expectHost), (frame, sshFailed) => {
+		const call = terminalInvocation(target, session, expectHost, manual);
+		// Consume the launch action once. Reconnects can only attach to the
+		// generation returned by this host, even if the SSH stream drops.
+		if (manual) manual.start = false;
+		let awaitingReady = !!manual;
+		id = terminal.connect(call, (frame, sshFailed) => {
+			if (awaitingReady && manual && frame) {
+				awaitingReady = false;
+				try {
+					const first = JSON.parse(frame);
+					if (first.ch === "system" && first.type === "ready" && typeof first.generation === "string"
+						&& /^manual-claude-[a-zA-Z0-9_-]{1,100}$/.test(first.generation)) {
+						manual.generation = first.generation;
+					} else if (first.ch !== "terminal" || first.type !== "error") frame = null;
+				} catch { frame = null; }
+				if (frame === null) terminal.close(id, true);
+			}
 			if (!event.sender.isDestroyed()) event.sender.send(`local-ssh:terminal:${id}`, frame, sshFailed);
 		});
 		return id;

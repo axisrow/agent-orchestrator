@@ -187,8 +187,8 @@ function isRendererQueuePurgeRequest(value: unknown): value is RendererTelemetry
 const api = {
 	readSshHost: ((target) => ipcRenderer.invoke("local-ssh:read", target)) as ReadSshHost,
 	sshTerminal: {
-		open: (target: SshTarget, sessionId: string) =>
-			ipcRenderer.invoke("local-ssh:terminal", target, sessionId) as Promise<number | null>,
+		open: (target: SshTarget, sessionId: string, mode?: "manual") =>
+			ipcRenderer.invoke("local-ssh:terminal", target, sessionId, mode) as Promise<number | null>,
 		send: (id: number, frame: string) => {
 			ipcRenderer.send("local-ssh:terminal:send", id, frame);
 		},
@@ -211,6 +211,7 @@ const api = {
 	// Launch flags the main process forwarded through webPreferences.additionalArguments
 	// because a sandboxed preload cannot read process.env (see shared/launch-env).
 	launch: {
+		...(process.argv.includes("--superao-qa-ssh-only") ? { qaSshOnly: true } : {}),
 		...(process.argv.includes("--superao") ? { superAO: true, firstRun: process.argv.includes("--superao-first-run") } : {}),
 		rightPanelExpanded: rightPanelExpandedFromArgv(process.argv),
 		linksExternal: linksExternalFromArgv(process.argv),

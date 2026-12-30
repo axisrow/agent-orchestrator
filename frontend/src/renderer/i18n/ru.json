@@ -346,6 +346,8 @@
 	"home.sshRead": "SSH · Только чтение",
 	"home.sshDisconnect": "Отключиться",
 	"home.sshTerminal": "Открыть терминал",
+	"home.sshOpenClaude": "Открыть Claude Code",
+	"home.sshManual": "Claude Code · Ручной ввод",
 	"home.sshTerminalHint": "Терминал сессии только для просмотра. Ввод отключён.",
 	"home.sshTerminalUnavailable": "Хост не предоставил этот терминал. Проверьте, что его SSH-аккаунт разрешает ao remote-host terminal.",
 	"home.sshTerminalUnreachable": "Не удалось подключиться к хосту по SSH. Проверьте порт, пользователя, доверенный ключ хоста и SSH-агент.",

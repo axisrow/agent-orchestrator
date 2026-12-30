@@ -355,6 +355,19 @@ func largestGrid(members map[*connState]*termMember) (cols, rows uint16) {
 // client disconnects, or ctx/the manager is cancelled. It owns the single writer
 // goroutine and the heartbeat.
 func (m *Manager) Serve(ctx context.Context, conn wsConn) {
+	m.serve(ctx, conn, ports.FencedRuntimeRef{})
+}
+
+// ServeBound exposes exactly one supervised generation under the worker's
+// public ID. Neither a runtime handle nor a subscription is accepted from SSH.
+func (m *Manager) ServeBound(ctx context.Context, conn wsConn, ref ports.FencedRuntimeRef) {
+	if ref.SessionID == "" || ref.Handle.ID == "" || ref.Generation == "" {
+		return
+	}
+	m.serve(ctx, conn, ref)
+}
+
+func (m *Manager) serve(ctx context.Context, conn wsConn, ref ports.FencedRuntimeRef) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -365,6 +378,7 @@ func (m *Manager) Serve(ctx context.Context, conn wsConn) {
 		cancel: cancel,
 		out:    newOutQueue(),
 		terms:  map[string]*attachment{},
+		bound:  ref,
 	}
 	defer c.cleanup()
 
@@ -390,6 +404,7 @@ type connState struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	out    *outQueue
+	bound  ports.FencedRuntimeRef
 
 	mu        sync.Mutex
 	terms     map[string]*attachment // terminal id -> this conn's own attach PTY
@@ -398,6 +413,12 @@ type connState struct {
 }
 
 func (c *connState) handle(msg clientMsg) {
+	if c.bound.Generation != "" && msg.Ch != chSystem {
+		if msg.Ch != chTerminal || msg.ID != string(c.bound.SessionID) {
+			return
+		}
+		msg.ID = c.bound.Handle.ID
+	}
 	switch msg.Ch {
 	case chTerminal:
 		c.handleTerminal(msg)
@@ -419,12 +440,21 @@ func (c *connState) handleTerminal(msg clientMsg) {
 		if err != nil {
 			return
 		}
-		release, ok := c.mgr.acquireSessionInput(msg.ID)
+		leaseID := msg.ID
+		if c.bound.Generation != "" {
+			leaseID = string(c.bound.SessionID)
+		}
+		release, ok := c.mgr.acquireSessionInput(leaseID)
 		if !ok {
 			c.enqueue(serverMsg{Ch: chTerminal, ID: msg.ID, Type: msgError, Error: "session input is disabled while an exclusive session operation is in progress", InputRefused: true})
 			return
 		}
 		if a := c.lookup(msg.ID); a != nil {
+			if !a.ownsGeneration(c.ctx) {
+				release()
+				c.enqueue(serverMsg{Ch: chTerminal, ID: msg.ID, Type: msgError, Error: "worker process unavailable"})
+				return
+			}
 			c.mgr.writeInput(msg.ID, a, raw, release)
 		} else {
 			release()
@@ -477,9 +507,13 @@ func (c *connState) openTerminal(id string, rows, cols uint16, role string) {
 			}
 			c.mu.Unlock()
 			c.mgr.leaveTerminal(id, c)
+			if c.bound.Generation != "" {
+				c.mgr.log.Warn("manual Claude Code terminal ended", "sessionID", c.bound.SessionID, "generation", c.bound.Generation)
+			}
 			c.enqueue(serverMsg{Ch: chTerminal, ID: id, Type: msgExited})
 		},
 		c.mgr.log)
+	a.bound = c.bound
 	if err := c.mgr.track(a); err != nil {
 		c.enqueue(serverMsg{Ch: chTerminal, ID: id, Type: msgError, Error: err.Error()})
 		return
@@ -624,6 +658,12 @@ func (q *outQueue) drain() []serverMsg {
 // frames never wait, because the CDC fan-out enqueues on one goroutine shared
 // by every connection.
 func (c *connState) enqueue(msg serverMsg) {
+	if c.bound.Generation != "" && msg.Ch == chTerminal {
+		if msg.ID != c.bound.Handle.ID {
+			return
+		}
+		msg.ID = string(c.bound.SessionID)
+	}
 	for msg.Type == msgData && c.out.full() {
 		select {
 		case <-c.out.room:

@@ -89,6 +89,12 @@ never relocates or retires another install. If the port is occupied, do not
 stop another service to make room. Local ad-hoc signing is not notarization
 or release acceptance.
 
+For SSH testing only, pass `--ssh-only` to the packaged QA Preview executable
+with the same isolated HOME, existing trusted known_hosts and QA SSH agent.
+This opens the SSH connection form without starting the local daemon or
+querying GitHub accounts. It leaves another Preview's port and profile alone.
+Use a distinct isolated HOME for each concurrent Preview.
+
 ## Artifact verification
 
 The conductor owns the authoritative verification and publication gates. For a

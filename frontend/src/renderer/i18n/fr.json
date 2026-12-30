@@ -309,6 +309,8 @@
 	"home.sshRead": "SSH · Lecture seule",
 	"home.sshDisconnect": "Déconnecter",
 	"home.sshTerminal": "Ouvrir le terminal",
+	"home.sshOpenClaude": "Ouvrir Claude Code",
+	"home.sshManual": "Claude Code · Saisie manuelle",
 	"home.sshTerminalHint": "Vue en lecture seule du terminal de cette session. La saisie est désactivée.",
 	"home.sshTerminalUnavailable": "L’hôte n’a pas fourni ce terminal. Vérifiez que son compte SSH autorise ao remote-host terminal.",
 	"home.sshTerminalUnreachable": "SSH n’a pas pu joindre cet hôte. Vérifiez le port, l’utilisateur, la clé d’hôte approuvée et l’agent SSH.",

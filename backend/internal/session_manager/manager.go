@@ -3633,6 +3633,9 @@ func (m *Manager) resumeAgentWithOperation(ctx context.Context, id domain.Sessio
 	if operation == "startup crash recovery" && !m.interruptedRecovery(rec) {
 		return RestoreResult{}, ErrAgentNotExited
 	}
+	if rec.IsManualClaude() && !explicitResume {
+		return RestoreResult{}, ports.ErrAgentAuthRequired
+	}
 	if rec.HibernatedAt != nil && m.persistentHostReconcileDone != nil {
 		select {
 		case <-m.persistentHostReconcileDone:
@@ -3905,6 +3908,7 @@ func (m *Manager) relaunchSessionWithPolicy(
 }
 
 func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, operation string, rec domain.SessionRecord, project domain.ProjectRecord, ws ports.WorkspaceInfo, restartHandle *ports.RuntimeHandle, forceFresh, requireNativeHistory bool, reservedGeneration string, historyPolicy domain.SessionInterfaceTransitionHistoryPolicy) (RestoreResult, error) {
+	manual := operation == manualClaudeOperation
 	// Relaunch dispatches from the currently committed persisted mode, never from
 	// a caller hint. The interface-transition coordinator changes that fact only
 	// after stopping the old controller, then reuses this ordinary restore path.
@@ -3945,10 +3949,18 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 	if err != nil {
 		return RestoreResult{}, relaunchFailed("browser capability", fmt.Errorf("%s %s: browser capability: %w", operation, rec.ID, err))
 	}
-	m.applyRoleProviderPin(ctx, env, project.ID, rec.Kind, project.Config)
+	savedPrompt := rec.Metadata.Prompt
+	if manual {
+		// Rotate capabilities against the original owner before clearing the
+		// launch copy. A manual start must never resume or replay a prior task.
+		rec.Metadata.Prompt = ""
+		rec.Metadata.AgentSessionID = ""
+	} else {
+		m.applyRoleProviderPin(ctx, env, project.ID, rec.Kind, project.Config)
+	}
 	m.augmentAgentRuntimeEnv(agent, env)
 	pinRuntimePermissionEnv(env, agentConfig.Permissions)
-	if validator, ok := agent.(ports.AgentLaunchAuthValidator); ok {
+	if validator, ok := agent.(ports.AgentLaunchAuthValidator); ok && !manual {
 		status, authErr := validator.ValidateLaunchAuth(ctx, ws.Path, env)
 		if authErr != nil {
 			m.logger.Debug("restore: launch authentication probe inconclusive; continuing",
@@ -4067,10 +4079,11 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 	}
 	defer releaseCodexAdmission()
 	runtimeCfg := ports.RuntimeConfig{
-		SessionID:     rec.ID,
-		WorkspacePath: ws.Path,
-		Argv:          argv,
-		Env:           env,
+		SessionID:               rec.ID,
+		WorkspacePath:           ws.Path,
+		Argv:                    argv,
+		Env:                     env,
+		ExitOnCommandCompletion: manual,
 	}
 	var handle ports.RuntimeHandle
 	if restartHandle == nil {
@@ -4088,9 +4101,9 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 	// A runtime accepting Restart only proves that its supervisor was created.
 	// Keep the previous launch (and stale/release references) until the exact
 	// resumed child is observable. A failed native resume remains recoverable.
-	if requireNativeHistory && !forceFresh {
+	if manual || (requireNativeHistory && !forceFresh) {
 		var startErr error
-		if rec.StaleBinary != nil {
+		if rec.StaleBinary != nil && !manual {
 			startErr = m.verifyRefreshedTerminal(ctx, handle, rec.ID, launchID)
 		} else {
 			alive, err := m.waitForTargetGeneration(ctx, handle, rec.ID, domain.AgentGenerationID(launchID))
@@ -4122,7 +4135,7 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 		RuntimeHandleID:           handle.ID,
 		RuntimeLaunchID:           launchID,
 		AgentSessionID:            rec.Metadata.AgentSessionID,
-		Prompt:                    rec.Metadata.Prompt,
+		Prompt:                    savedPrompt,
 		BrowserCapabilityVerifier: rec.Metadata.BrowserCapabilityVerifier,
 	}
 	metadata.ProviderBaseURL, metadata.ProviderModel = stampSessionProvider(ctx, ws.Path, env)
@@ -4151,7 +4164,7 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 			return RestoreResult{}, relaunchFailed("native initialization", fmt.Errorf("%s %s: native initialization: %w", operation, rec.ID, errors.Join(err, cleanupErr)))
 		}
 	}
-	if delivery == ports.PromptDeliveryAfterStart || initialization != nil {
+	if !manual && (delivery == ports.PromptDeliveryAfterStart || initialization != nil) {
 		if mode == RestoreModeNative {
 			afterStartPrompt = "" // restore native state without replaying a user turn
 		}
@@ -4397,6 +4410,10 @@ func (m *Manager) reconcileLive(ctx context.Context, rec domain.SessionRecord) e
 				return nil // adopt: the session survived the crash.
 			}
 		}
+	}
+	if rec.IsManualClaude() {
+		// The human must explicitly request a new manual process after exit.
+		return nil
 	}
 	// Legacy Scratch sessions were intentionally one-shot. Standalone sessions
 	// also use the plain-directory workspace adapter, but unlike Scratch they

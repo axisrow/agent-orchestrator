@@ -10,11 +10,14 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"strings"
 
 	"github.com/coder/websocket"
 	"github.com/spf13/cobra"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/config"
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
 
 const (
@@ -38,22 +41,31 @@ var (
 // remoteTerminalRequest is the first stdin line. The command takes no
 // arguments, so an SSH account can allow it by its exact command line.
 type remoteTerminalRequest struct {
-	Session    string `json:"session"`
-	ExpectHost string `json:"expectHost"`
+	Session    string              `json:"session"`
+	ExpectHost string              `json:"expectHost"`
+	Manual     *manualClaudeTarget `json:"manual,omitempty"`
+}
+
+// A manual request omits Session so a legacy read-only relay rejects it.
+type manualClaudeTarget struct {
+	Worker     string `json:"worker"`
+	Generation string `json:"generation"`
+	Start      bool   `json:"start"`
 }
 
 // muxFrame carries the daemon's terminal mux protocol. A frame rebuilt here
 // keeps only these fields.
 type muxFrame struct {
-	Ch    string `json:"ch"`
-	ID    string `json:"id,omitempty"`
-	Type  string `json:"type"`
-	Data  string `json:"data,omitempty"`
-	Cols  uint16 `json:"cols,omitempty"`
-	Rows  uint16 `json:"rows,omitempty"`
-	Force bool   `json:"force,omitempty"`
-	Role  string `json:"role,omitempty"`
-	Error string `json:"error,omitempty"`
+	Ch         string `json:"ch"`
+	ID         string `json:"id,omitempty"`
+	Type       string `json:"type"`
+	Data       string `json:"data,omitempty"`
+	Cols       uint16 `json:"cols,omitempty"`
+	Rows       uint16 `json:"rows,omitempty"`
+	Force      bool   `json:"force,omitempty"`
+	Role       string `json:"role,omitempty"`
+	Error      string `json:"error,omitempty"`
+	Generation string `json:"generation,omitempty"`
 }
 
 type muxConn interface {
@@ -66,10 +78,10 @@ type localRead func(context.Context, string, string, any, any, map[string]string
 
 func newRemoteTerminalCommand(c *commandContext) *cobra.Command {
 	return &cobra.Command{
-		Use: "terminal", Short: "Show one existing session's terminal without accepting input", Args: noArgs,
+		Use: "terminal", Short: "View a session terminal or open an explicitly enabled manual QA worker", Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			in := bufio.NewReaderSize(cmd.InOrStdin(), 4096)
-			line, err := in.ReadBytes('\n')
+			in := bufio.NewReaderSize(cmd.InOrStdin(), terminalLineLimit)
+			line, err := in.ReadSlice('\n')
 			var request remoteTerminalRequest
 			if err != nil || len(line) > terminalLineLimit || json.Unmarshal(bytes.TrimSpace(line), &request) != nil {
 				return usageError{errTerminalRequest}
@@ -79,12 +91,14 @@ func newRemoteTerminalCommand(c *commandContext) *cobra.Command {
 			client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 			local.deps.HTTPClient = &client
 			out := bufio.NewWriterSize(cmd.OutOrStdout(), 64<<10)
-			return relayTerminal(cmd.Context(), in, out, request, local.doJSONPathWithHeaders, local.dialTerminalMux)
+			return relayTerminal(cmd.Context(), in, out, request, local.doJSONPathWithHeaders, func(ctx context.Context) (muxConn, error) {
+				return local.dialTerminalMux(ctx, request)
+			})
 		},
 	}
 }
 
-func (c *commandContext) dialTerminalMux(ctx context.Context) (muxConn, error) {
+func (c *commandContext) dialTerminalMux(ctx context.Context, request remoteTerminalRequest) (muxConn, error) {
 	port, err := c.daemonPort()
 	if err != nil {
 		return nil, err
@@ -92,7 +106,18 @@ func (c *commandContext) dialTerminalMux(ctx context.Context) (muxConn, error) {
 	client := *c.deps.HTTPClient
 	client.Timeout = 0
 	address := fmt.Sprintf("ws://%s:%d/mux", config.LoopbackHost, port)
-	conn, _, err := websocket.Dial(ctx, address, &websocket.DialOptions{HTTPClient: &client}) //nolint:bodyclose // the library closes the handshake body itself
+	opts := &websocket.DialOptions{HTTPClient: &client, HTTPHeader: make(http.Header)}
+	if target := request.Manual; target != nil {
+		address = fmt.Sprintf("ws://%s:%d/internal/manual-claude/%s/mux", config.LoopbackHost, port, url.PathEscape(target.Worker))
+		action := "attach"
+		if target.Start {
+			action = "start"
+		}
+		opts.HTTPHeader.Set("X-AO-Manual-Claude", action)
+		opts.HTTPHeader.Set("X-AO-Terminal-Generation", target.Generation)
+		opts.HTTPHeader.Set("X-AO-Expected-Host-ID", request.ExpectHost)
+	}
+	conn, _, err := websocket.Dial(ctx, address, opts) //nolint:bodyclose // the library closes the handshake body itself
 	if err != nil {
 		return nil, err
 	}
@@ -139,6 +164,10 @@ func terminalHandle(ctx context.Context, request remoteTerminalRequest, read loc
 	if !validTerminalSession(request.Session) {
 		return "", errTerminalRequest
 	}
+	if target := request.Manual; target != nil && (request.ExpectHost == "" || target.Worker != request.Session ||
+		target.Worker != os.Getenv("AO_QA_CLAUDE_WORKER") || !validTerminalSession(target.Generation)) {
+		return "", errTerminalRequest
+	}
 	probe := func() (string, error) {
 		var identity localIdentity
 		if err := read(ctx, http.MethodGet, "/api/v1/identity", nil, &identity, nil); err != nil {
@@ -153,8 +182,18 @@ func terminalHandle(ctx context.Context, request remoteTerminalRequest, read loc
 	if err != nil {
 		return "", err
 	}
+	if request.Manual != nil {
+		// The scoped daemon mux checks the exact generation before launching
+		// or attaching. It accepts only the worker alias, never a caller handle.
+		return request.Session, nil
+	}
 	// The daemon wraps the session in the same { session } body `ao session get` reads.
-	var res sessionResponse
+	var res struct {
+		Session struct {
+			sessionDTO
+			Generation string `json:"terminalGeneration"`
+		} `json:"session"`
+	}
 	path := "/api/v1/sessions/" + url.PathEscape(request.Session)
 	if err := read(ctx, http.MethodGet, path, nil, &res, map[string]string{"X-AO-Expected-Host-ID": hostID}); err != nil {
 		return "", fmt.Errorf("%w: %w", errTerminalSession, err)
@@ -163,9 +202,10 @@ func terminalHandle(ctx context.Context, request remoteTerminalRequest, read loc
 	switch {
 	case session.ID != request.Session:
 		return "", errTerminalSession
-	case session.IsTerminated:
+	case session.IsTerminated || session.Activity.State == "exited":
 		return "", errTerminalTerminated
-	case session.TerminalHandleID == "":
+	case session.TerminalHandleID == "" || strings.HasPrefix(session.Generation, domain.ManualClaudeLaunchPrefix):
+		// Login screens must not leak to accounts granted only ordinary viewing.
 		return "", errTerminalMissing
 	}
 	if _, err := probe(); err != nil {
@@ -175,9 +215,14 @@ func terminalHandle(ctx context.Context, request remoteTerminalRequest, read loc
 }
 
 // relayTerminal streams one session's terminal as newline-delimited mux
-// frames. Every frame the daemon receives is rebuilt here, so input never
-// reaches the session and its runtime handle never leaves this host.
+// frames. Only the dedicated, daemon-bound manual mux can receive input.
 func relayTerminal(ctx context.Context, in io.Reader, out *bufio.Writer, request remoteTerminalRequest, read localRead, dial func(context.Context) (muxConn, error)) error {
+	if request.Manual != nil {
+		if request.Session != "" {
+			return errTerminalRequest
+		}
+		request.Session = request.Manual.Worker
+	}
 	handle, err := terminalHandle(ctx, request, read)
 	if err == nil {
 		var conn muxConn
@@ -187,9 +232,9 @@ func relayTerminal(ctx context.Context, in io.Reader, out *bufio.Writer, request
 			defer cancel()
 			go func() {
 				defer cancel()
-				_ = sendTerminalFrames(ctx, in, conn, request.Session, handle)
+				_ = sendTerminalFrames(ctx, in, conn, request.Session, handle, request.Manual != nil)
 			}()
-			return writeTerminalFrames(ctx, out, conn, request.Session, handle)
+			return writeTerminalFrames(ctx, out, conn, request.Session, handle, request.Manual != nil)
 		}
 	}
 	// The frame names the cause only; the returned error keeps the detail.
@@ -222,9 +267,11 @@ func writeTerminalFrame(out *bufio.Writer, frame muxFrame) error {
 	return out.Flush()
 }
 
-func writeTerminalFrames(ctx context.Context, out *bufio.Writer, conn muxConn, session, handle string) error {
-	if err := writeTerminalFrame(out, muxFrame{Ch: "system", Type: "ready"}); err != nil {
-		return err
+func writeTerminalFrames(ctx context.Context, out *bufio.Writer, conn muxConn, session, handle string, manual bool) error {
+	if !manual {
+		if err := writeTerminalFrame(out, muxFrame{Ch: "system", Type: "ready"}); err != nil {
+			return err
+		}
 	}
 	for {
 		frame, err := conn.Read(ctx)
@@ -256,12 +303,12 @@ func writeTerminalFrames(ctx context.Context, out *bufio.Writer, conn muxConn, s
 	return nil
 }
 
-func sendTerminalFrames(ctx context.Context, in io.Reader, conn muxConn, session, handle string) error {
+func sendTerminalFrames(ctx context.Context, in io.Reader, conn muxConn, session, handle string, manual bool) error {
 	scanner := bufio.NewScanner(in)
 	scanner.Buffer(make([]byte, 4096), terminalLineLimit)
 	opened := false
 	for scanner.Scan() {
-		frame, ok := relayClientFrame(scanner.Bytes(), session, handle, &opened)
+		frame, ok := relayClientFrame(scanner.Bytes(), session, handle, &opened, manual)
 		if !ok {
 			return errTerminalFrame
 		}
@@ -277,7 +324,7 @@ func sendTerminalFrames(ctx context.Context, in io.Reader, conn muxConn, session
 
 // relayClientFrame rebuilds one caller frame for the daemon. nil keeps the
 // stream open without sending anything; false means the frame was malformed.
-func relayClientFrame(line []byte, session, handle string, opened *bool) (*muxFrame, bool) {
+func relayClientFrame(line []byte, session, handle string, opened *bool, manual bool) (*muxFrame, bool) {
 	var frame muxFrame
 	if json.Unmarshal(line, &frame) != nil {
 		return nil, false
@@ -289,6 +336,11 @@ func relayClientFrame(line []byte, session, handle string, opened *bool) (*muxFr
 		return nil, true
 	}
 	switch frame.Type {
+	case "data":
+		if !manual || !*opened || frame.Data == "" {
+			return nil, true
+		}
+		return &muxFrame{Ch: "terminal", Type: "data", ID: handle, Data: frame.Data}, true
 	case "open":
 		if *opened {
 			return nil, true
@@ -301,7 +353,7 @@ func relayClientFrame(line []byte, session, handle string, opened *bool) (*muxFr
 	default:
 		return nil, true
 	}
-	frame.ID, frame.Data, frame.Role, frame.Error = handle, "", "", ""
+	frame.ID, frame.Data, frame.Role, frame.Error, frame.Generation = handle, "", "", "", ""
 	frame.Cols, frame.Rows = clampGrid(frame.Cols), clampGrid(frame.Rows)
 	return &frame, true
 }

@@ -38,7 +38,7 @@ function deferred<T>() {
 	return { promise, resolve };
 }
 
-function setup(qaPreview = false) {
+function setup(qaPreview = false, qaSshOnly = false) {
 	let marker: string | Error = JSON.stringify({ pid: 42, port: 3001 });
 	const read = vi.fn(async () => {
 		if (marker instanceof Error) throw marker;
@@ -70,6 +70,7 @@ function setup(qaPreview = false) {
 	const identifyPortHolder = vi.fn(portHolderPidToReplace);
 	const context = vm.createContext({
 		qaPreview,
+		qaSshOnly,
 		console, Date, setTimeout, clearTimeout, setInterval, clearInterval, Buffer, path,
 		openSync: vi.fn(() => 73), closeSync: vi.fn(),
 		process: { env, platform: "linux", resourcesPath: "/owned/lab", kill },
@@ -112,6 +113,16 @@ beforeEach(() => vi.useFakeTimers());
 afterEach(() => vi.useRealTimers());
 
 describe("main.ts daemon lifecycle wiring with controlled I/O", () => {
+	it("keeps local daemons untouched when the SSH-only QA window starts or restarts", async () => {
+		const h = setup(true, true);
+		await h.start();
+		await h.restart();
+		expect(h.inspect).not.toHaveBeenCalled();
+		expect(h.direct).not.toHaveBeenCalled();
+		expect(h.spawn).not.toHaveBeenCalled();
+		expect(h.kill).not.toHaveBeenCalled();
+	});
+
 	it("restarts a crashed child through the actual startup path", async () => {
 		const h = setup();
 		await h.start();

@@ -1,6 +1,7 @@
 package httpd
 
 import (
+	"context"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -13,6 +14,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/cdc"
 	"github.com/aoagents/agent-orchestrator/backend/internal/clienttz"
 	"github.com/aoagents/agent-orchestrator/backend/internal/config"
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apispec"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/controllers"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/envelope"
@@ -34,6 +36,7 @@ type APIDeps struct {
 	Projects          projectsvc.Manager
 	UserConfig        userconfigsvc.Manager
 	Sessions          controllers.SessionService
+	OpenManualClaude  func(context.Context, domain.SessionID, string, bool) (ports.FencedRuntimeRef, error)
 	ArtifactVersions  controllers.ArtifactVersionService
 	Automations       controllers.AutomationService
 	BatchIntake       controllers.BatchIntakeService
