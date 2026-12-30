@@ -490,11 +490,22 @@ export function useTerminalSession(session: WorkspaceSession | undefined, option
 				console.warn(`[terminal] write made no progress (${what}); rebuilding the terminal pane`);
 				return;
 			}
-			stallRetryTimer = setTimeout(() => {
-				stallRetryTimer = null;
-				if (replayWritesPreserved || !isCurrentAttachment(generation, handle, mux)) return;
-				rebuildStalledPane(what);
-			}, STALL_REBUILD_COOLDOWN_MS);
+			// Refused by the cooldown: the retry is one cooldown after the refusal,
+			// which always lands outside the window (it is measured from the last
+			// rebuild). Real progress cancels it, teardown clears it, and a hidden
+			// window defers it.
+			stallRetryTimer = setTimeout(() => retryStalledPaneRebuild(what), STALL_REBUILD_COOLDOWN_MS);
+		};
+		const retryStalledPaneRebuild = (what: string) => {
+			stallRetryTimer = null;
+			if (replayWritesPreserved || !isCurrentAttachment(generation, handle, mux)) return;
+			// A hidden window throttles parsing, so no progress can prove the pane
+			// healthy while it lasts: defer the retry instead of rebuilding blind.
+			if (document.hidden) {
+				stallRetryTimer = setTimeout(() => retryStalledPaneRebuild(what), REPLAY_WRITE_DEADLINE_MS);
+				return;
+			}
+			rebuildStalledPane(what);
 		};
 		const takeLiveBatch = (): Uint8Array | null => {
 			if (liveChunks.length === 0) return null;
@@ -546,6 +557,9 @@ export function useTerminalSession(session: WorkspaceSession | undefined, option
 			writeToTerminal(batch, () => {
 				liveWriteInFlight = false;
 				clearLiveWriteDeadline();
+				// A completed write is real progress: any stall-retry still pending
+				// from an earlier trip would rebuild a pane that is healthy again.
+				clearStallRetryTimer();
 				if (isCurrentAttachment(generation, handle, mux)) writeLiveBatch();
 			});
 		};
@@ -621,7 +635,12 @@ export function useTerminalSession(session: WorkspaceSession | undefined, option
 		};
 		const endReplayWrite = () => {
 			pendingReplayWrites = Math.max(0, pendingReplayWrites - 1);
-			if (pendingReplayWrites === 0) clearReplayWriteDeadline();
+			if (pendingReplayWrites === 0) {
+				clearReplayWriteDeadline();
+				// The replay settled: real progress, so a pending stall-retry from an
+				// earlier trip must not rebuild a pane that is healthy again.
+				clearStallRetryTimer();
+			}
 		};
 
 		// Only a newly created handle can have live initial output. Component
@@ -685,8 +704,11 @@ export function useTerminalSession(session: WorkspaceSession | undefined, option
 					if (replayWritesPreserved) return;
 					if (!isCurrentAttachment(generation, handle, mux)) return;
 					// A parsed batch is progress: the deadline restarts from here, so
-					// it only fires when parsing is genuinely stalled.
+					// it only fires when parsing is genuinely stalled, and a pending
+					// stall-retry from an earlier trip is cancelled — the pane is
+					// drawing again.
 					armReplayWriteDeadline();
+					clearStallRetryTimer();
 					if (replayBatchOffset >= current.length) {
 						const finished = replayBatchDone;
 						replayBatchBytes = null;

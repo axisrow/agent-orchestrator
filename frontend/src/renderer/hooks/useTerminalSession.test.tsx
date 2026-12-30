@@ -780,6 +780,63 @@ describe("useTerminalSession", () => {
 			expect(useTerminalResetStore.getState().stallNonces["handle-1"] ?? 0).toBe(noncesBefore + 2);
 		});
 
+		// A refused rebuild schedules a retry, but the stalled write's callback can
+		// still arrive in between. When it does, the pane is drawing again: the
+		// stale retry must be cancelled instead of rebuilding a healthy pane.
+		it("cancels a pending cooldown retry when a live write completes", () => {
+			const { terminal, muxes } = setup({ coverInitialReplay: false });
+			terminal.autoCompleteWrites = false;
+			const noncesBefore = useTerminalResetStore.getState().stallNonces["handle-1"] ?? 0;
+			act(() => muxes[0].emitOpened("handle-1"));
+			act(() => muxes[0].emitData("handle-1", "first"));
+			// The deadline trips once and rebuilds the pane.
+			act(() => void vi.advanceTimersByTime(REPLAY_WRITE_DEADLINE_MS));
+			expect(useTerminalResetStore.getState().stallNonces["handle-1"] ?? 0).toBe(noncesBefore + 1);
+			// The stale callback releases the live latch and the next chunk writes...
+			act(() => terminal.completeOneWrite());
+			act(() => muxes[0].emitData("handle-1", "second"));
+			act(() => void vi.advanceTimersByTime(REPLAY_WRITE_DEADLINE_MS));
+			// ...and its deadline trip lands inside the cooldown: refused, retry armed.
+			expect(useTerminalResetStore.getState().stallNonces["handle-1"] ?? 0).toBe(noncesBefore + 1);
+			// The write then completes before the retry fires. Real progress cancels
+			// the stale retry; without that the retry would rebuild the healthy pane.
+			act(() => terminal.completeOneWrite());
+			act(() => void vi.advanceTimersByTime(STALL_REBUILD_COOLDOWN_MS + 1_000));
+			expect(useTerminalResetStore.getState().stallNonces["handle-1"] ?? 0).toBe(noncesBefore + 1);
+		});
+
+		// Same refused-retry window, but the window goes hidden before the retry
+		// fires. Hidden parsing proves nothing about pane health, so the retry
+		// defers instead of rebuilding blind, and runs once the window is visible.
+		it("defers a cooldown retry while the window is hidden, and retries once visible", () => {
+			const { terminal, muxes } = setup({ coverInitialReplay: false });
+			terminal.autoCompleteWrites = false;
+			const noncesBefore = useTerminalResetStore.getState().stallNonces["handle-1"] ?? 0;
+			const hiddenSpy = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+			act(() => muxes[0].emitOpened("handle-1"));
+			act(() => muxes[0].emitData("handle-1", "first"));
+			// Hidden window: the deadline trip re-arms instead of rebuilding.
+			act(() => void vi.advanceTimersByTime(REPLAY_WRITE_DEADLINE_MS));
+			expect(useTerminalResetStore.getState().stallNonces["handle-1"] ?? 0).toBe(noncesBefore);
+			// Visible again: the next trip owns the rebuild.
+			hiddenSpy.mockReturnValue(false);
+			act(() => void vi.advanceTimersByTime(REPLAY_WRITE_DEADLINE_MS));
+			expect(useTerminalResetStore.getState().stallNonces["handle-1"] ?? 0).toBe(noncesBefore + 1);
+			// Second stall inside the cooldown: refused, retry armed.
+			act(() => terminal.completeOneWrite());
+			act(() => muxes[0].emitData("handle-1", "second"));
+			act(() => void vi.advanceTimersByTime(REPLAY_WRITE_DEADLINE_MS));
+			expect(useTerminalResetStore.getState().stallNonces["handle-1"] ?? 0).toBe(noncesBefore + 1);
+			// Hidden before the retry fires: deferred, not rebuilt.
+			hiddenSpy.mockReturnValue(true);
+			act(() => void vi.advanceTimersByTime(STALL_REBUILD_COOLDOWN_MS + 1_000));
+			expect(useTerminalResetStore.getState().stallNonces["handle-1"] ?? 0).toBe(noncesBefore + 1);
+			// Visible again: the deferred retry runs.
+			hiddenSpy.mockReturnValue(false);
+			act(() => void vi.advanceTimersByTime(REPLAY_WRITE_DEADLINE_MS));
+			expect(useTerminalResetStore.getState().stallNonces["handle-1"] ?? 0).toBe(noncesBefore + 2);
+		});
+
 		it("does not rebuild a pane this attachment detached from mid-replay", () => {
 			const { terminal, muxes, detach } = setup();
 			terminal.autoCompleteWrites = false;
