@@ -77,6 +77,8 @@ var forkLocalMigrations = []string{
 	"pr_summary_cdc",
 	"qa_run",
 	"qa_run_session",
+	"pr_passport",
+	"passport_head_usage",
 	"review_run_started_at",
 	"batch_intake",
 	"batch_intake_plan_facts",
