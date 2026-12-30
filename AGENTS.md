@@ -168,6 +168,7 @@ Commit `openapi.yaml` and `frontend/src/api/schema.ts` together with the Go chan
 ## PR hygiene
 
 - When creating or updating a PR, follow `.agents/skills/pr-description/SKILL.md` so the published description starts with verified category change counts.
+- Open a PR as a draft while work is still in progress. Complete the task's self-check with evidence first (functional tests, screenshots for UI changes, and explicit blockers). When the agreed scope is complete and useful for independent feedback, mark the PR ready for review yourself; do not wait for an independent approval just to mark it ready. Automatic review starts only after readiness; explicit manual review of a draft is still available for diagnosis. If substantive rework is needed, return it to draft. A green check that skipped its test jobs is not evidence that the code was tested; check which jobs actually ran. Do not bypass required permissions or merge gates.
 
 - Before creating or handing over a PR, run all CI validation jobs locally using the workflow commands, pinned runtimes, and CI environment (including complete suites, not only focused tests). Fix failures and rerun the affected full suites before sharing the PR. A local pass is not a guarantee: verify the remote checks too. If a job cannot run locally (for example, an unavailable native OS runner, Docker, or required credentials), explicitly report the exact gap and verify that job in CI; never label it locally passed. Do not execute publishing or production deployment as a validation step.
 
