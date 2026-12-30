@@ -8,6 +8,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/devimport"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/harnessendpoint"
 	"github.com/aoagents/agent-orchestrator/backend/internal/legacyimport"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	agentsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/agent"
@@ -161,6 +162,25 @@ type ProjectIDParam struct {
 // TaskPreparationTokenParam identifies an unclaimed speculative task workspace.
 type TaskPreparationTokenParam struct {
 	Token string `path:"token" description:"Opaque speculative task-worktree token."`
+}
+
+// EndpointHostHeader binds a settings write or an explicit discovery to this device.
+type EndpointHostHeader struct {
+	HostID string `header:"X-AO-Expected-Host-ID" required:"true"`
+}
+
+// AgentEndpointResponse exposes the selected host and a write-only-key profile.
+type AgentEndpointResponse struct {
+	HostID   string                 `json:"hostId"`
+	AgentID  string                 `json:"agentId"`
+	Endpoint harnessendpoint.Status `json:"endpoint"`
+}
+
+// AgentEndpointModelsResponse is an unsaved provider catalog.
+type AgentEndpointModelsResponse struct {
+	HostID  string   `json:"hostId"`
+	AgentID string   `json:"agentId"`
+	Models  []string `json:"models"`
 }
 
 // AgentIDParam is the {agent} path parameter for one-agent catalog probes.

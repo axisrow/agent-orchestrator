@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/harnessendpoint"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
 	sessionmanager "github.com/aoagents/agent-orchestrator/backend/internal/session_manager"
 	"github.com/aoagents/agent-orchestrator/backend/pkg/agentcreds"
@@ -125,7 +126,22 @@ func (s *Service) compareProviderStamp(ctx context.Context, rec domain.SessionRe
 	if s.providerEntries != nil {
 		entries = s.providerEntries(ctx)
 	}
-	if overlay := agentcreds.ProviderLaunchEnv(sessionmanager.RoleProviderPin(rec.Kind, project.Config), string(rec.ProjectID), entries); len(overlay) > 0 {
+	pin := sessionmanager.RoleProviderPin(rec.Kind, project.Config)
+	overlay := agentcreds.ProviderLaunchEnv(pin, string(rec.ProjectID), entries)
+	if s.endpoints != nil && harnessendpoint.UsesHostDefault(pin, string(rec.ProjectID), entries, env) {
+		profile, err := s.endpoints.Status(string(rec.Harness))
+		if err != nil {
+			return stamp, current, false, err
+		}
+		if profile.Configured {
+			model := rec.Metadata.Model
+			if model == "" || rec.IsManualClaude() {
+				model = profile.Model
+			}
+			overlay = map[string]string{"ANTHROPIC_BASE_URL": profile.BaseURL, "ANTHROPIC_MODEL": model}
+		}
+	}
+	if len(overlay) > 0 {
 		env = make(map[string]string, len(projectEnv)+len(overlay))
 		for key, value := range projectEnv {
 			env[key] = value

@@ -12,6 +12,7 @@ import { Input } from "./ui/input";
 import { Button } from "./ui/button";
 
 const XtermTerminal = lazy(() => import("./XtermTerminal").then((module) => ({ default: module.XtermTerminal })));
+const SshEndpointAccount = lazy(() => import("./settings/harness/CustomEndpointMethod").then(module => ({ default: module.SshEndpointAccount })));
 
 const destination = (hostId: string, project?: string) => ({
 	to: "/ssh/$sshHost" as const, params: { sshHost: hostId }, search: { project, session: undefined },
@@ -124,6 +125,7 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 	const [busy, setBusy] = useState(false);
 	// A route or deep link can only open a read-only viewer. Launch requires a click.
 	const [manualWorker, setManualWorker] = useState<string>();
+	const [settings, setSettings] = useState(false);
 	function leave() {
 		disconnectSsh();
 		void navigate({ to: "/", replace: true });
@@ -170,8 +172,12 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 					await readSsh(target);
 					setBusy(false);
 				}}>{busy ? t("common.loading") : t("settings.project.refresh")}</Button>
+				{snapshot.endpointAgent && <Button variant="outline" disabled={busy} aria-expanded={settings} onClick={() => setSettings(!settings)}>{t("settings.title")} · {t("settings.project.agents")}</Button>}
 				<Button variant="outline" onClick={leave}>{t("home.sshDisconnect")}</Button>
 			</div>
+			{settings && snapshot.endpointAgent && !busy && <LazyChunkBoundary>
+				<Suspense fallback={<p>{t("common.loading")}</p>}><SshEndpointAccount connection={current} /></Suspense>
+			</LazyChunkBoundary>}
 			<h2 className="font-medium">{t("command.group.projects")} ({snapshot.projects.length})</h2>
 			{snapshot.projects.map(p => <button key={p.id} className="block w-full break-all rounded-lg border p-3 text-left hover:bg-muted"
 				onClick={() => void navigate(destination(hostId, p.id))}>{p.name} · {p.id}</button>)}

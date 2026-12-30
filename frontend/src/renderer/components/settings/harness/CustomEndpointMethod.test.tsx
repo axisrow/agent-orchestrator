@@ -1,0 +1,79 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, expect, it, vi } from "vitest";
+import { requestEndpoint } from "../../../hooks/useAgentEndpoint";
+import { CustomEndpointMethod } from "./CustomEndpointMethod";
+
+const remote = { target: { host: "127.0.0.1", port: 12345, user: "fixture" }, hostId: "selected" };
+const endpoint = {
+	baseUrl: "https://provider.invalid", authStyle: "bearer", model: "second", models: ["first", "second"],
+	configured: true, hasApiKey: true, haiku: "first", sonnet: "first", opus: "first", subagent: "first",
+	maxContextTokens: 1000000, autoCompactWindow: 1000000, effort: "max",
+};
+
+function show() {
+	const call = vi.fn().mockResolvedValue({ endpoint });
+	vi.stubGlobal("ao", { sshEndpoint: call });
+	const client = new QueryClient();
+	render(<QueryClientProvider client={client}><CustomEndpointMethod remote={remote} /></QueryClientProvider>);
+	return { call, client, user: userEvent.setup() };
+}
+afterEach(() => vi.unstubAllGlobals());
+
+it("saves the entire selected profile once, never puts the key into the query cache, and requires re-entry on origin change", async () => {
+	const { call, user, client } = show();
+	const key = await screen.findByLabelText("API key");
+	expect(key).toHaveAttribute("type", "password");
+	expect(key).toHaveValue("");
+	await user.type(key, "synthetic-only");
+	await user.click(screen.getByRole("button", { name: "Save" }));
+	await waitFor(() => expect(key).toHaveValue(""));
+	expect(call).toHaveBeenCalledTimes(2);
+	const [target, hostId, { action, body }] = call.mock.calls[1];
+	expect(target).toEqual(remote.target);
+	expect(hostId).toBe(remote.hostId);
+	expect(action).toBe("save");
+	const { configured: _, hasApiKey: __, ...fields } = endpoint;
+	expect(body).toEqual({ ...fields, apiKey: "synthetic-only" });
+	expect(client.getMutationCache().getAll()).toHaveLength(0);
+	expect(client.getQueryCache().getAll()).toHaveLength(0);
+	await user.type(key, "new-marker");
+	fireEvent.change(screen.getByLabelText("Base URL"), { target: { value: "https://other.invalid" } });
+	expect(key).toHaveValue("");
+	expect(key).toBeRequired();
+	await user.click(screen.getByRole("button", { name: "Save" }));
+	expect(call).toHaveBeenCalledTimes(2);
+});
+
+it("previews a reordered catalog, keeps manual IDs, preserves the default and exposes errors", async () => {
+	const { user, call } = show();
+	const list = await screen.findByRole("button", { name: "Load models" });
+	call.mockResolvedValueOnce({ models: ["added", "first"] });
+	await user.click(list);
+	expect(await screen.findByDisplayValue("first, second, added")).toBeInTheDocument();
+	expect(screen.getByRole("button", { name: "Default model" })).toHaveTextContent("second");
+	for (const result of [{ models: [] }, { code: "AGENT_ENDPOINT_CATALOG_FORBIDDEN" }, { code: "AGENT_ENDPOINT_CATALOG_FAILED" }]) {
+		call.mockResolvedValueOnce(result);
+		await user.click(list);
+		expect(await screen.findByRole("alert")).toBeVisible();
+		expect(screen.getByDisplayValue("first, second, added")).toBeInTheDocument();
+	}
+	expect(call.mock.calls.slice(1).every(([, , request]) => request.action === "models" && request.body.model === "second")).toBe(true);
+});
+
+it("refuses a stale target without falling back to the local daemon", async () => {
+	const sshEndpoint = vi.fn();
+	vi.stubGlobal("ao", { sshEndpoint });
+	expect(await requestEndpoint(remote, { action: "clear" }, "other")).toBeNull();
+	expect(sshEndpoint).not.toHaveBeenCalled();
+});
+
+it("requires explicit confirmation to return to native settings", async () => {
+	const { user, call } = show();
+	await user.click(await screen.findByRole("button", { name: "Use native settings" }));
+	expect(call).toHaveBeenCalledTimes(1);
+	call.mockResolvedValueOnce({ endpoint: { ...endpoint, configured: false, models: [], baseUrl: "", model: "" } });
+	await user.click(screen.getAllByRole("button", { name: "Use native settings" })[1]);
+	expect(call).toHaveBeenLastCalledWith(remote.target, remote.hostId, { action: "clear" });
+});

@@ -198,6 +198,46 @@ it("takes the manual worker from the latest verified snapshot and consumes start
 	expect(await open(shell.event(), target, "s1", "manual")).toBeNull();
 });
 
+it("keeps a credential off argv and off unverified, superseded or read-only connections", async () => {
+	const profile = { baseUrl: "https://fixture.invalid", authStyle: "bearer", model: "fixture", models: ["fixture"] } as const;
+	const request = { action: "save" as const, body: { ...profile, models: [...profile.models], apiKey: "inert-marker" } };
+	const bridge = createSshBridge(async () => JSON.stringify({ ...data, endpointAgent: "claude-code" }));
+	const disallowed = vi.fn();
+	expect(bridge.endpoint(target, data.hostId, request, disallowed)).toBeNull();
+	await bridge.read(target);
+	expect(bridge.endpoint(target, "other", request, disallowed)).toBeNull();
+	expect(bridge.endpoint({ ...target, port: 2345 }, data.hostId, request, disallowed)).toBeNull();
+	expect(disallowed).not.toHaveBeenCalled();
+	for (const mode of ["wrong host", "wrong harness", "closed", "old snapshot", "ok"]) {
+		await bridge.read(target);
+		const ssh = fakeSsh();
+		const pending = bridge.endpoint(target, data.hostId, request, call => {
+			expect(call.args.at(-1)).toBe("ao remote-host endpoint");
+			expect(JSON.stringify(call).includes(request.body.apiKey)).toBe(false);
+			return ssh.process;
+		});
+		expect(ssh.input.join("").includes(request.body.apiKey)).toBe(false);
+		if (mode === "closed") bridge.disconnect();
+		if (mode === "old snapshot") await bridge.read(target);
+		const identity = { hostId: mode === "wrong host" ? "other" : data.hostId, agentId: mode === "wrong harness" ? "codex" : "claude-code" };
+		ssh.process.stdout.write(JSON.stringify({ ...identity, ready: true }) + "\n");
+		await settled();
+		if (mode === "ok") {
+			expect(ssh.input.length).toBe(2);
+			ssh.process.stdout.end(JSON.stringify({ ...identity, endpoint: { ...profile, configured: true } }) + "\n");
+			expect(await pending).toHaveProperty("endpoint.model", "fixture");
+		} else {
+			expect(await pending).toBeNull();
+			expect(ssh.input).toHaveLength(1);
+		}
+	}
+	vi.stubEnv("AO_TERMINAL_READ_ONLY", "1");
+	try {
+		expect((await bridge.read(target))?.endpointAgent).toBeUndefined();
+		expect(bridge.endpoint(target, data.hostId, request, disallowed)).toBeNull();
+	} finally { vi.unstubAllEnvs(); }
+});
+
 it("keeps a view-only Desktop from starting a manual worker", async () => {
 	vi.stubEnv("AO_TERMINAL_READ_ONLY", "1");
 	try {

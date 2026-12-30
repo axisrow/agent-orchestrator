@@ -1556,6 +1556,7 @@ describe("HarnessSettingsSection", () => {
 		const row = await findAgentRow("claude-code");
 		const login = await within(row).findByRole("button", { name: "Login" });
 		await userEvent.click(login);
+		await userEvent.click(await within(row).findByRole("button", { name: "Native Claude Code login" }));
 		expect(openExternal).toHaveBeenCalledWith("https://example.test/login");
 	});
 
@@ -1683,6 +1684,7 @@ describe("HarnessSettingsSection", () => {
 		const row = await findAgentRow("claude-code");
 		const login = await within(row).findByRole("button", { name: "Login" });
 		await user.click(login);
+		await userEvent.click(await within(row).findByRole("button", { name: "Native Claude Code login" }));
 		await within(row).findByTestId("inline-terminal-body");
 		expect(terminalStateCallback.value).toBeDefined();
 		expect(terminalFocusRequested.value).toBe(false);
@@ -1734,7 +1736,7 @@ describe("HarnessSettingsSection", () => {
 
 	// The task composer's "Log in" shortcut opens this page asking it to start
 	// the login, so the user lands in the same flow the row's button runs.
-	it("starts the focused harness login once when opened from a login shortcut", async () => {
+	it("opens Claude login options and starts native login only on explicit selection", async () => {
 		const calls = mockClaudeLogin();
 		Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: vi.fn() });
 		const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -1746,6 +1748,8 @@ describe("HarnessSettingsSection", () => {
 			</QueryClientProvider>,
 		);
 		const row = await findAgentRow("claude-code");
+		expect(calls.auth).toBe(0);
+		await userEvent.click(await within(row).findByRole("button", { name: "Native Claude Code login" }));
 		await within(row).findByTestId("inline-terminal-body");
 		expect(calls.auth).toBe(1);
 	});
@@ -1762,6 +1766,7 @@ describe("HarnessSettingsSection", () => {
 		client.setQueryData(otherAgent, { agentId: "codex", models: [] });
 		const row = await findAgentRow("claude-code");
 		await user.click(await within(row).findByRole("button", { name: "Login" }));
+		await userEvent.click(await within(row).findByRole("button", { name: "Native Claude Code login" }));
 		await within(row).findByTestId("inline-terminal-body");
 		expect(client.getQueryState(local)?.isInvalidated).toBe(false);
 
@@ -1804,6 +1809,7 @@ describe("HarnessSettingsSection", () => {
 		renderSection();
 		const row = await findAgentRow("claude-code");
 		await user.click(await within(row).findByRole("button", { name: "Login" }));
+		await userEvent.click(await within(row).findByRole("button", { name: "Native Claude Code login" }));
 		await within(row).findByTestId("inline-terminal-body");
 		return { row, close, probeCalls: () => probeCalls, exit: () => act(() => terminalStateCallback.value?.("exited")) };
 	}
@@ -1904,6 +1910,7 @@ describe("HarnessSettingsSection", () => {
 		renderSection();
 		const row = await findAgentRow("claude-code");
 		await userEvent.click(await within(row).findByRole("button", { name: "Login" }));
+		await userEvent.click(await within(row).findByRole("button", { name: "Native Claude Code login" }));
 		await userEvent.click(await within(row).findByRole("button", { name: "Complete login terminal" }));
 
 		await waitFor(() => expect(close).toHaveBeenCalledWith("/api/v1/shell-terminals/{handleId}", {
@@ -1948,6 +1955,7 @@ describe("HarnessSettingsSection", () => {
 		renderSection();
 		const row = await findAgentRow("claude-code");
 		await user.click(await within(row).findByRole("button", { name: "Login" }));
+		await userEvent.click(await within(row).findByRole("button", { name: "Native Claude Code login" }));
 		await user.click(await within(row).findByRole("button", { name: "Close settings" }));
 
 		await waitFor(() => expect(closeTerminal).toHaveBeenCalledWith("/api/v1/shell-terminals/{handleId}", {

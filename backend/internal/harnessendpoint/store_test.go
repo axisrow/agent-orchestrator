@@ -1,0 +1,222 @@
+package harnessendpoint
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/zalando/go-keyring"
+)
+
+const agent = "claude-code"
+const fixtureKey = "synthetic-" + "profile-fixture"
+
+func fixture() Input {
+	n := 1000000
+	return Input{Profile: Profile{BaseURL: "https://provider.invalid/api/anthropic", AuthStyle: AuthBearer, Model: "glm-5.4", Models: []string{"glm-5.3-flash", "glm-5.4"}, Haiku: "glm-5.3-flash", Sonnet: "glm-5.3-flash", Opus: "glm-5.3-flash", Subagent: "glm-5.3-flash", MaxContextTokens: &n, AutoCompactWindow: &n, Effort: "max"}, APIKey: fixtureKey}
+}
+
+func TestProfileCommitRestartAndRollback(t *testing.T) {
+	keyring.MockInit()
+	dir := t.TempDir()
+	s := ForDataDir(dir, "host-a")
+	ctx := t.Context()
+	got, err := s.Save(ctx, agent, fixture())
+	if err != nil || !got.Configured || !got.HasAPIKey || got.Model != "glm-5.4" {
+		t.Fatal("save failed", err)
+	}
+	before, err := os.ReadFile(s.path(agent))
+	public, _ := json.Marshal(got)
+	if err != nil || bytes.Contains(before, []byte(fixtureKey)) || bytes.Contains(public, []byte(fixtureKey)) || bytes.Contains(public, []byte("credentialId")) {
+		t.Fatal("credential persisted or returned")
+	}
+	if _, err := ForDataDir(dir, "host-b").Status(agent); !errors.Is(err, ErrUnavailable) {
+		t.Fatal("accepted foreign manifest")
+	}
+	if _, err := s.Save(ctx, "codex", fixture()); !errors.Is(err, ErrUnsupported) {
+		t.Fatal("accepted unsupported harness")
+	}
+	s = ForDataDir(dir, "host-a")
+	after, err := s.Status(agent)
+	if err != nil || !reflect.DeepEqual(got, after) {
+		t.Fatal("restart changed profile")
+	}
+	assertLaunch := func() {
+		t.Helper()
+		env, err := s.Env(ctx, agent, "", "")
+		if err != nil || env["ANTHROPIC_AUTH_TOKEN"] != fixtureKey || env["ANTHROPIC_API_KEY"] != "" || env["ANTHROPIC_MODEL"] != "glm-5.4" || env["ANTHROPIC_BASE_URL"] != got.BaseURL || env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] != "1000000" || env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] != "1000000" || env["CLAUDE_CODE_EFFORT_LEVEL"] != "max" {
+			t.Fatal("wrong effective endpoint")
+		}
+		for _, k := range []string{"ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"} {
+			if env[k] != "glm-5.3-flash" {
+				t.Fatal(k)
+			}
+		}
+		for _, k := range []string{"CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "ANTHROPIC_API_KEY", "ANTHROPIC_CUSTOM_HEADERS"} {
+			if val, ok := env[k]; !ok || val != "" {
+				t.Fatal(k)
+			}
+		}
+	}
+	assertLaunch()
+	if _, err := s.Env(ctx, agent, "unknown", ""); err == nil {
+		t.Fatal("unsupported launch model")
+	}
+	env, err := s.Env(ctx, agent, "glm-5.3-flash", "low")
+	if err != nil || env["ANTHROPIC_MODEL"] != "glm-5.3-flash" || env["CLAUDE_CODE_EFFORT_LEVEL"] != "low" {
+		t.Fatal("explicit selection did not win")
+	}
+	for _, change := range []string{"origin", "port", "style", "model", "tier", "effort", "compact", "context", "catalog", "secret", "http", "userinfo", "query", "alias", "suffix", "control", "vault", "verify", "publish"} {
+		t.Run(change, func(t *testing.T) {
+			s := ForDataDir(dir, "host-a")
+			next := fixture()
+			next.APIKey = "second-" + fixtureKey
+			next.Effort = "low"
+			n := -1
+			switch change {
+			case "origin":
+				next.BaseURL = "https://elsewhere.invalid"
+				next.APIKey = ""
+			case "port":
+				next.BaseURL = "https://provider.invalid:4433"
+				next.APIKey = ""
+			case "style":
+				next.AuthStyle = "auto"
+			case "model":
+				next.Model = "unlisted"
+			case "tier":
+				next.Sonnet = "unlisted"
+			case "effort":
+				next.Effort = "fast"
+			case "compact":
+				next.AutoCompactWindow = &n
+			case "context":
+				next.MaxContextTokens = &n
+			case "catalog":
+				next.Model = ""
+				next.Models = nil
+			case "secret":
+				next.Models = append(next.Models, next.APIKey)
+			case "http":
+				next.BaseURL = "http://provider.invalid"
+			case "userinfo":
+				next.BaseURL = "https://user:pass@provider.invalid"
+			case "query":
+				next.BaseURL += "?auth=oops"
+			case "alias":
+				next.Models = append(next.Models, "opus")
+			case "suffix":
+				n = 200000
+				next.MaxContextTokens = &n
+				next.AutoCompactWindow = nil
+				next.Models = append(next.Models, "custom[1m]")
+			case "control":
+				next.APIKey += "\n"
+			case "vault":
+				s.set = func(string, string, string) error { return errors.New(next.APIKey) }
+			case "verify":
+				s.get = func(string, string) (string, error) { return "", errors.New(next.APIKey) }
+			case "publish":
+				s.publish = func(string, []byte) error { return errors.New(next.APIKey) }
+			}
+			if _, err := s.Save(ctx, agent, next); err == nil || strings.Contains(err.Error(), next.APIKey) && next.APIKey != "" {
+				t.Fatal("invalid update accepted or key leaked")
+			}
+			data, err := os.ReadFile(s.path(agent))
+			if err != nil || !bytes.Equal(before, data) {
+				t.Fatal("failed update changed manifest")
+			}
+			assertLaunch()
+		})
+	}
+	next := fixture()
+	next.APIKey = ""
+	next.BaseURL = "https://PROVIDER.invalid:443/other"
+	next.AuthStyle = AuthAPIKey
+	next.MaxContextTokens = nil
+	next.AutoCompactWindow = nil
+	next.Effort = ""
+	next.Subagent = ""
+	if _, err := s.Save(ctx, agent, next); err != nil {
+		t.Fatal(err)
+	}
+	env, err = s.Env(ctx, agent, "", "")
+	if err != nil || env["ANTHROPIC_API_KEY"] != fixtureKey || env["ANTHROPIC_AUTH_TOKEN"] != "" || env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] != "" || env["CLAUDE_CODE_EFFORT_LEVEL"] != "" || env["CLAUDE_CODE_SUBAGENT_MODEL"] != "" {
+		t.Fatal("same-origin update leaked stale values")
+	}
+	if _, err := s.Delete(agent); err != nil {
+		t.Fatal(err)
+	}
+	if env, err := s.Env(ctx, agent, "", ""); err != nil || env != nil {
+		t.Fatal("native launch retained endpoint")
+	}
+}
+
+func TestModelDiscovery(t *testing.T) {
+	keyring.MockInit()
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   error
+	}{
+		{"ok", 200, `{"data":[{"id":"second"},{"id":"first"},{"id":"second"}]}`, nil},
+		{"empty", 200, `{"data":[]}`, nil}, {"malformed", 200, `{}`, ErrListingFailed},
+		{"echo", 200, `{"data":[{"id":"` + fixtureKey + `"}]}`, ErrListingFailed},
+		{"missing", 404, fixtureKey, ErrNoModelListing}, {"method", 405, fixtureKey, ErrNoModelListing},
+		{"denied", 401, fixtureKey, ErrKeyRejected}, {"forbidden", 403, fixtureKey, ErrListingForbidden},
+		{"redirect", 307, fixtureKey, ErrListingFailed}, {"unavailable", 503, fixtureKey, ErrListingFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1/models" || r.Method != "GET" || r.Header.Get("x-api-key") != fixtureKey || r.Header.Get("Authorization") != "" {
+					t.Error("wrong request or followed redirect")
+				}
+				if tc.status == 307 {
+					w.Header().Set("Location", "/other")
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+			s := ForDataDir(t.TempDir(), "one")
+			in := fixture()
+			in.BaseURL = server.URL
+			in.AuthStyle = AuthAPIKey
+			before, err := s.Save(t.Context(), agent, in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			in.APIKey = ""
+			ids, err := s.ListModels(t.Context(), agent, in)
+			if !errors.Is(err, tc.want) || err != nil && strings.Contains(err.Error(), fixtureKey) {
+				t.Fatal("incorrect catalog result")
+			}
+			if tc.name == "ok" && !slices.Equal(ids, []string{"second", "first"}) || tc.name == "empty" && (ids == nil || len(ids) != 0) {
+				t.Fatal("unexpected listing")
+			}
+			after, err := s.Status(agent)
+			if err != nil || !reflect.DeepEqual(before, after) {
+				t.Fatal("discovery silently changed the profile")
+			}
+			in.BaseURL = "https://elsewhere.invalid"
+			if _, err := s.ListModels(t.Context(), agent, in); err == nil {
+				t.Fatal("reused a saved key across origins")
+			}
+		})
+	}
+	s := ForDataDir(t.TempDir(), "two")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := s.ListModels(ctx, agent, fixture()); !errors.Is(err, ErrListingFailed) {
+		t.Fatal("interrupted discovery returned success")
+	}
+}

@@ -15,6 +15,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/envfilter"
+	"github.com/aoagents/agent-orchestrator/backend/internal/harnessendpoint"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	sessionmanager "github.com/aoagents/agent-orchestrator/backend/internal/session_manager"
 )
@@ -161,6 +162,7 @@ type reviewerRuntime interface {
 // runtime. The reviewer reuses the worker's worktree (a fresh session worktree
 // would branch off the default branch and so would not contain the PR changes).
 type agentLauncher struct {
+	endpoints  *harnessendpoint.Store
 	codexProxy agentlaunch.CodexProxy
 	reviewers  ports.ReviewerResolver
 	runtime    reviewerRuntime
@@ -185,6 +187,26 @@ type agentAuthResolver interface {
 
 // LauncherOption configures reviewer launcher behavior.
 type LauncherOption func(*agentLauncher)
+
+// WithEndpoints enables the host default for project reviewers only.
+func WithEndpoints(endpoints *harnessendpoint.Store) LauncherOption {
+	return func(l *agentLauncher) { l.endpoints = endpoints }
+}
+
+func (l *agentLauncher) applyEndpoint(ctx context.Context, spec LaunchSpec, env map[string]string) error {
+	// A direct pin deliberately sets the URL to the empty string.
+	if _, pinned := env["ANTHROPIC_BASE_URL"]; pinned || spec.Standalone != nil || spec.Harness != domain.ReviewerClaudeCode || !harnessendpoint.UsesHostDefault("", string(spec.ProjectID), nil, env) {
+		return nil
+	}
+	overlay, err := l.endpoints.Env(ctx, string(spec.Harness), spec.AgentConfig.Model, spec.AgentConfig.Effort)
+	if err != nil {
+		return err
+	}
+	for k, v := range overlay {
+		env[k] = v
+	}
+	return nil
+}
 
 // WithCodexProxy applies only to the reviewer running the Codex harness.
 func WithCodexProxy(proxy agentlaunch.CodexProxy) LauncherOption {
@@ -551,14 +573,18 @@ func (l *agentLauncher) startReviewerChat(ctx context.Context, spec LaunchSpec, 
 	if spec.DeferInitialMessage {
 		prompt = ""
 	}
-	start := ReviewerChatStart{BatchID: spec.BatchID, ReviewID: spec.ReviewSessionID, WorkerID: spec.WorkerID, ProjectID: spec.ProjectID, Harness: profile.ReviewChatHarness(), Model: spec.AgentConfig.Model, Effort: spec.AgentConfig.Effort, DataDir: l.dataDir, WorkspacePath: spec.WorkspacePath, Env: l.runtimeEnv(ctx, spec, nil, nil), Prompt: prompt, SystemPrompt: string(systemPrompt), ProviderConversationID: providerID}
+	env := l.runtimeEnv(ctx, spec, nil, nil)
+	if err := l.applyEndpoint(ctx, spec, env); err != nil {
+		return LaunchResult{}, err
+	}
+	start := ReviewerChatStart{BatchID: spec.BatchID, ReviewID: spec.ReviewSessionID, WorkerID: spec.WorkerID, ProjectID: spec.ProjectID, Harness: profile.ReviewChatHarness(), Model: spec.AgentConfig.Model, Effort: spec.AgentConfig.Effort, DataDir: l.dataDir, WorkspacePath: spec.WorkspacePath, Env: env, Prompt: prompt, SystemPrompt: string(systemPrompt), ProviderConversationID: providerID}
 	if restore {
 		providerID, err = l.chat.RestoreReviewChat(ctx, start)
 	} else {
 		providerID, err = l.chat.StartReviewChat(ctx, start)
 	}
 	if err != nil {
-		return LaunchResult{}, agentlaunch.RedactError(err, spec.ProjectEnv)
+		return LaunchResult{}, agentlaunch.RedactError(err, start.Env)
 	}
 	return LaunchResult{HandleID: reviewerChatHandlePrefix + spec.ReviewSessionID, LaunchID: strings.TrimSpace(spec.LaunchID), AgentSessionID: providerID}, nil
 }
@@ -602,6 +628,10 @@ func (l *agentLauncher) launchReviewerTerminalWithMode(ctx context.Context, spec
 			return LaunchResult{}, fmt.Errorf("reviewer command: %w", err)
 		}
 	}
+	env := l.runtimeEnv(ctx, spec, cmd.Argv, cmd.Env)
+	if err := l.applyEndpoint(ctx, spec, env); err != nil {
+		return LaunchResult{}, err
+	}
 	handleID := inv.ReviewerID
 	if spec.Standalone == nil {
 		// The reviewer handle is stable per worker, so a still-live pane from a
@@ -622,7 +652,6 @@ func (l *agentLauncher) launchReviewerTerminalWithMode(ctx context.Context, spec
 	if workingDirectory == "" {
 		workingDirectory = spec.WorkspacePath
 	}
-	env := l.runtimeEnv(ctx, spec, cmd.Argv, cmd.Env)
 	if inv.Standalone {
 		env["AO_REVIEW_TASK_FILE"] = inv.TaskPromptFile
 	}
@@ -655,7 +684,7 @@ func (l *agentLauncher) launchReviewerTerminalWithMode(ctx context.Context, spec
 		Env:                     env,
 	})
 	if err != nil {
-		return LaunchResult{}, fmt.Errorf("reviewer runtime: %w", agentlaunch.RedactError(err, spec.ProjectEnv))
+		return LaunchResult{}, fmt.Errorf("reviewer runtime: %w", agentlaunch.RedactError(err, env))
 	}
 	if cmd.InitialMessage != "" && !spec.DeferInitialMessage {
 		if err := l.waitForPromptReadiness(ctx, reviewer, handle); err != nil {

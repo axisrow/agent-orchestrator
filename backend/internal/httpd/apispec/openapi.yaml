@@ -72,6 +72,259 @@ paths:
       summary: Open the fixed native authentication flow for one agent
       tags:
       - agents
+  /api/v1/agents/{agent}/endpoint:
+    delete:
+      operationId: clearAgentEndpoint
+      parameters:
+      - description: Agent adapter identifier.
+        in: path
+        name: agent
+        required: true
+        schema:
+          description: Agent adapter identifier.
+          type: string
+      - in: header
+        name: X-AO-Expected-Host-ID
+        required: true
+        schema:
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentEndpointResponse'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+        "503":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Service Unavailable
+      summary: Return future launches to native settings
+      tags:
+      - agents
+    get:
+      operationId: getAgentEndpoint
+      parameters:
+      - description: Agent adapter identifier.
+        in: path
+        name: agent
+        required: true
+        schema:
+          description: Agent adapter identifier.
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentEndpointResponse'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+        "503":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Service Unavailable
+      summary: Read the non-secret profile of an installed harness
+      tags:
+      - agents
+    put:
+      operationId: setAgentEndpoint
+      parameters:
+      - description: Agent adapter identifier.
+        in: path
+        name: agent
+        required: true
+        schema:
+          description: Agent adapter identifier.
+          type: string
+      - in: header
+        name: X-AO-Expected-Host-ID
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetAgentEndpointRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentEndpointResponse'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+        "503":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Service Unavailable
+      summary: Save one complete endpoint profile on the selected host
+      tags:
+      - agents
+  /api/v1/agents/{agent}/endpoint/models:
+    post:
+      operationId: listAgentEndpointModels
+      parameters:
+      - description: Agent adapter identifier.
+        in: path
+        name: agent
+        required: true
+        schema:
+          description: Agent adapter identifier.
+          type: string
+      - in: header
+        name: X-AO-Expected-Host-ID
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetAgentEndpointRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentEndpointModelsResponse'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+        "503":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Service Unavailable
+      summary: Preview an endpoint catalog without saving changes
+      tags:
+      - agents
   /api/v1/agents/{agent}/install:
     get:
       operationId: getAgentInstallStatus
@@ -12665,6 +12918,96 @@ components:
         workerPromptOverride:
           type: string
       type: object
+    AgentEndpointModelsResponse:
+      properties:
+        agentId:
+          type: string
+        hostId:
+          type: string
+        models:
+          items:
+            type: string
+          type: array
+      required:
+      - hostId
+      - agentId
+      - models
+      type: object
+    AgentEndpointResponse:
+      properties:
+        agentId:
+          type: string
+        endpoint:
+          $ref: '#/components/schemas/AgentEndpointStatus'
+        hostId:
+          type: string
+      required:
+      - hostId
+      - agentId
+      - endpoint
+      type: object
+    AgentEndpointStatus:
+      properties:
+        authStyle:
+          enum:
+          - bearer
+          - api-key
+          type: string
+        authStyles:
+          items:
+            type: string
+          type: array
+        autoCompactWindow:
+          type:
+          - "null"
+          - integer
+        baseUrl:
+          type: string
+        configured:
+          type: boolean
+        defaultAuthStyle:
+          type: string
+        effort:
+          enum:
+          - low
+          - medium
+          - high
+          - xhigh
+          - max
+          type: string
+        haiku:
+          type: string
+        hasApiKey:
+          type: boolean
+        maxContextTokens:
+          type:
+          - "null"
+          - integer
+        model:
+          type: string
+        models:
+          items:
+            type: string
+          type: array
+        opus:
+          type: string
+        sonnet:
+          type: string
+        subagent:
+          type: string
+        supportsModel:
+          type: boolean
+      required:
+      - baseUrl
+      - authStyle
+      - model
+      - models
+      - configured
+      - hasApiKey
+      - authStyles
+      - defaultAuthStyle
+      - supportsModel
+      type: object
     AgentInfo:
       properties:
         authStatus:
@@ -20037,6 +20380,54 @@ components:
       - ok
       - sessionId
       - state
+      type: object
+    SetAgentEndpointRequest:
+      properties:
+        apiKey:
+          type: string
+          writeOnly: true
+        authStyle:
+          enum:
+          - bearer
+          - api-key
+          type: string
+        autoCompactWindow:
+          type:
+          - "null"
+          - integer
+        baseUrl:
+          type: string
+        effort:
+          enum:
+          - low
+          - medium
+          - high
+          - xhigh
+          - max
+          type: string
+        haiku:
+          type: string
+        maxContextTokens:
+          type:
+          - "null"
+          - integer
+        model:
+          type: string
+        models:
+          items:
+            type: string
+          type: array
+        opus:
+          type: string
+        sonnet:
+          type: string
+        subagent:
+          type: string
+      required:
+      - baseUrl
+      - authStyle
+      - model
+      - models
       type: object
     SetChatViewRequest:
       properties:
