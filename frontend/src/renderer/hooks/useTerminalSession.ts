@@ -106,6 +106,11 @@ export type UseTerminalSessionOptions = {
 	isVisible?: boolean;
 	/** Test seam: build the mux client. Defaults to a fresh socket against the current API base. */
 	createMux?: () => TerminalMux;
+	/**
+	 * Client budget between open and the pane opening. null disables it for a
+	 * transport whose readiness is driven by its server, not the local daemon.
+	 */
+	openTimeoutMs?: number | null;
 	/** Contextual terminal-close text for an intentionally short-lived pane. */
 	exitNotice?: string;
 	/**
@@ -991,7 +996,7 @@ export function useTerminalSession(session: WorkspaceSession | undefined, option
 		// only ever tore a healthy slow open down mid-attach and rebuilt the mux —
 		// the reconnect storm the 3s/30s band-aids chased. The mint-409 "waiting"
 		// poll and the CP-close bound already cover every cloud stall.
-		if (!sessionRef.current?.cloud) {
+		if (!sessionRef.current?.cloud && optionsRef.current.openTimeoutMs !== null) {
 			r.openTimer = setTimeout(() => {
 				if (!isCurrentAttachment(generation, handle, mux)) return;
 				r.openTimer = null;
@@ -1003,7 +1008,7 @@ export function useTerminalSession(session: WorkspaceSession | undefined, option
 				transition("reattaching");
 				teardownMux();
 				scheduleReattach();
-			}, OPEN_TIMEOUT_MS);
+			}, optionsRef.current.openTimeoutMs ?? OPEN_TIMEOUT_MS);
 		}
 	}, [
 		clearOpenTimer,

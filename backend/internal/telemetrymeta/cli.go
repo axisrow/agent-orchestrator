@@ -23,6 +23,7 @@ func IsRoutineInternalCLICommand(commandPath string) bool {
 var routineInternalCLICommands = []string{
 	"ao status",
 	"ao remote-host snapshot",
+	"ao remote-host terminal",
 	"ao session ls",
 	"ao session top",
 	"ao session audit",
