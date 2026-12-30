@@ -128,11 +128,6 @@ func developmentSpawnScope(cfg ports.SpawnConfig) bool {
 }
 
 // issueAdmissionGuardsDevelopment reports whether a session counts as
-// development work on an issue for duplicate admission. ReviewOnly sessions
-// (reviewer and QA passes) and orchestrators carry intentionally independent
-// scopes; ports.SpawnConfig.TaskRole travels with the task and is not
-// persisted, so the session row can only show review-only.
-// issueAdmissionGuardsDevelopment reports whether a session counts as
 // development work on an issue for duplicate admission. The spawn-time task
 // role is persisted on the row (sessions.task_role, spawn-fixed), so a QA
 // holder is recognizable after a restart; review-only and orchestrator rows

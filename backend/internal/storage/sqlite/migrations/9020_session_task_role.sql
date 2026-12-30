@@ -7,3 +7,4 @@
 ALTER TABLE sessions ADD COLUMN task_role TEXT NOT NULL DEFAULT '';
 
 -- +goose Down
+ALTER TABLE sessions DROP COLUMN task_role;
