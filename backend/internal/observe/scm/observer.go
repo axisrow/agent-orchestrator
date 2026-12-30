@@ -500,7 +500,7 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 		return err
 	}
 	sessionRepos = o.skipRenamedRepos(sessionRepos, now)
-	if len(sessionRepos) == 0 {
+	if len(sessionRepos) == 0 && len(subjects) == 0 {
 		return nil
 	}
 	proceed, err := o.checkCredentials(ctx)
@@ -764,7 +764,7 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 		// changed hashes at their local values until lifecycle succeeds; if the
 		// daemon restarts after a lifecycle failure, the stale hashes force the
 		// same observation to be fetched and delivered again.
-		if o.lifecycle != nil {
+		if o.lifecycle != nil && subj.session.ID != "" {
 			pendingOpts := opts
 			if prepared.Changed.Metadata {
 				pendingOpts.preserveLocalMetadataHash = true
@@ -781,7 +781,7 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 			o.logger.Error("scm observer: DB write failed", "session", subj.session.ID, "pr", pr.URL, "err", err)
 			return dispatchFailed
 		}
-		if o.lifecycle != nil {
+		if o.lifecycle != nil && subj.session.ID != "" {
 			// A merged or closed PR is not selected again after a failed
 			// reaction, so its one reaction (teardown, final notifications)
 			// runs unbounded. An open PR is retried on the next poll.
@@ -1049,7 +1049,48 @@ func (o *Observer) discoverSubjects(ctx context.Context) (map[string]*subject, [
 			out[key] = &subject{session: sess, repo: prRepo, branch: branch, known: pr, hasPR: true}
 		}
 	}
+	o.addDetachedPRSubjects(ctx, out)
 	return out, sessionRepos, nil
+}
+
+type detachedPRSourceStore interface {
+	ListDetachedOpenPRs(ctx context.Context) ([]domain.PullRequest, error)
+}
+
+// addDetachedPRSubjects keeps refreshing open PRs whose owning session is
+// terminated or gone, so review and merge facts observed later still persist.
+func (o *Observer) addDetachedPRSubjects(ctx context.Context, out map[string]*subject) {
+	src, ok := o.store.(detachedPRSourceStore)
+	if !ok {
+		return
+	}
+	prs, err := src.ListDetachedOpenPRs(ctx)
+	if err != nil {
+		o.logger.Debug("scm observer: list detached PRs failed", "err", err)
+		return
+	}
+	for _, pr := range prs {
+		covered := false
+		for _, subj := range out {
+			if subj.known.URL == pr.URL || (pr.HTMLURL != "" && subj.known.HTMLURL == pr.HTMLURL) {
+				covered = true
+				break
+			}
+		}
+		if covered {
+			continue
+		}
+		ownerRec := domain.SessionRecord{ID: pr.SessionID, IsTerminated: true}
+		prRepo, ok := repoForTrackedPR(pr, nil)
+		if !ok {
+			continue
+		}
+		key := keyForTrackedPR(pr, prRepo)
+		if _, exists := out[key]; exists {
+			continue
+		}
+		out[key] = &subject{session: ownerRec, repo: prRepo, branch: pr.SourceBranch, known: pr, hasPR: true}
+	}
 }
 
 // The stored origin remains usable when the checkout is temporarily unavailable.
@@ -1138,6 +1179,9 @@ func repoForTrackedPR(pr domain.PullRequest, repos []ports.SCMRepo) (ports.SCMRe
 				return repo, true
 			}
 		}
+		return ports.SCMRepo{}, false
+	}
+	if len(repos) == 0 {
 		return ports.SCMRepo{}, false
 	}
 	if len(repos) == 1 {
@@ -1719,8 +1763,8 @@ func (o *Observer) selectRefreshCandidates(ctx context.Context, subjects map[str
 			(forcedSessions[s.session.ID] && !s.known.Merged && !s.known.Closed)
 		repoCursor := o.Cache.LastSyncCursor[prKey(s.repo, 0)]
 		hasCursor := !repoCursor.IsZero()
-		g := guards[prKey(s.repo, 0)]
-		if g.err == nil && !g.result.NotModified {
+		g, repoGuarded := guards[prKey(s.repo, 0)]
+		if repoGuarded && g.err == nil && !g.result.NotModified {
 			// Incremental discovery: on polls after the first (hasCursor), only
 			// refresh MRs that appeared in the updated set. On the first poll
 			// (no cursor), refresh all tracked MRs
@@ -1817,8 +1861,8 @@ func leftToTerminalReconciliation(s *subject, guards map[string]repoGuardState, 
 	if listedPRs == nil || s.repo.Provider != "github" {
 		return false
 	}
-	g := guards[prKey(s.repo, 0)]
-	if g.err != nil || g.result.NotModified {
+	g, repoGuarded := guards[prKey(s.repo, 0)]
+	if !repoGuarded || g.err != nil || g.result.NotModified {
 		return false
 	}
 	// listedPRs carries the subject key for identity-matched listings and the
