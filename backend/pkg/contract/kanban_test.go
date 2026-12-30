@@ -843,6 +843,106 @@ func TestDeriveKanbanPresentationSinglePR(t *testing.T) {
 	}
 }
 
+func TestDeriveKanbanPresentationWaitingForCI(t *testing.T) {
+	tests := []struct {
+		name       string
+		session    contract.KanbanSessionFacts
+		pr         contract.KanbanPRFacts
+		wantColumn contract.KanbanColumn
+		want       contract.DisplayStatus
+	}{
+		{
+			name:       "an idle worker on a watched pending head waits for ci",
+			session:    contract.KanbanSessionFacts{SessionFacts: contract.SessionFacts{Activity: contract.ActivityIdle}},
+			pr:         contract.KanbanPRFacts{URL: "pr/1", Draft: true, CI: contract.CIPending, WatchingCI: true},
+			wantColumn: contract.KanbanValidating,
+			want:       contract.DisplayWaitingForCI,
+		},
+		{
+			name:       "an unwatched pending head keeps today's draft phrase",
+			session:    contract.KanbanSessionFacts{SessionFacts: contract.SessionFacts{Activity: contract.ActivityIdle}},
+			pr:         contract.KanbanPRFacts{URL: "pr/1", Draft: true, CI: contract.CIPending},
+			wantColumn: contract.KanbanValidating,
+			want:       contract.DisplayDraft,
+		},
+		{
+			name: "a working worker is not waiting",
+			session: contract.KanbanSessionFacts{
+				SessionFacts: contract.SessionFacts{Activity: contract.ActivityActive},
+			},
+			pr:         contract.KanbanPRFacts{URL: "pr/1", Draft: true, CI: contract.CIPending, WatchingCI: true},
+			wantColumn: contract.KanbanValidating,
+			want:       contract.DisplayDraft,
+		},
+		{
+			name: "an AO review pass asking for changes keeps its phrase",
+			session: contract.KanbanSessionFacts{
+				SessionFacts: contract.SessionFacts{Activity: contract.ActivityIdle},
+			},
+			pr: contract.KanbanPRFacts{
+				URL: "pr/1", Draft: true, CI: contract.CIPending, WatchingCI: true,
+				ReviewRun: contract.KanbanReviewRunFacts{Present: true, ChangesRequested: true},
+			},
+			wantColumn: contract.KanbanValidating,
+			want:       contract.DisplayNeedsReview,
+		},
+		{
+			name: "an unresolved changes request in review keeps its phrase",
+			session: contract.KanbanSessionFacts{
+				SessionFacts: contract.SessionFacts{Activity: contract.ActivityIdle},
+			},
+			pr: contract.KanbanPRFacts{
+				URL: "pr/1", CI: contract.CIPending, WatchingCI: true,
+				ExternalReview: contract.KanbanExternalReviewFacts{ChangesRequested: true},
+			},
+			wantColumn: contract.KanbanNeedsReview,
+			want:       contract.DisplayChangesRequested,
+		},
+		{
+			name:       "an idle in-review worker on a watched pending head waits for ci",
+			session:    contract.KanbanSessionFacts{SessionFacts: contract.SessionFacts{Activity: contract.ActivityIdle}},
+			pr:         contract.KanbanPRFacts{URL: "pr/1", CI: contract.CIPending, WatchingCI: true},
+			wantColumn: contract.KanbanNeedsReview,
+			want:       contract.DisplayWaitingForCI,
+		},
+		{
+			name:       "pending checks on a watched mergeable pr are not success",
+			session:    contract.KanbanSessionFacts{SessionFacts: contract.SessionFacts{Activity: contract.ActivityIdle}},
+			pr:         contract.KanbanPRFacts{URL: "pr/1", Mergeability: contract.MergeMergeable, CI: contract.CIPending, WatchingCI: true},
+			wantColumn: contract.KanbanReady,
+			want:       contract.DisplayWaitingForCI,
+		},
+		{
+			name:       "an unwatched mergeable pr still reads mergeable",
+			session:    contract.KanbanSessionFacts{SessionFacts: contract.SessionFacts{Activity: contract.ActivityIdle}},
+			pr:         contract.KanbanPRFacts{URL: "pr/1", Mergeability: contract.MergeMergeable, CI: contract.CIPending},
+			wantColumn: contract.KanbanReady,
+			want:       contract.DisplayMergeable,
+		},
+		{
+			name:       "merge conflicts keep their own column facts",
+			session:    contract.KanbanSessionFacts{SessionFacts: contract.SessionFacts{Activity: contract.ActivityIdle}},
+			pr:         contract.KanbanPRFacts{URL: "pr/1", Draft: true, CI: contract.CIPending, WatchingCI: true, Mergeability: contract.MergeConflicting},
+			wantColumn: contract.KanbanValidating,
+			want:       contract.DisplayDraft,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := contract.DeriveKanbanPresentation(
+				tc.session, []contract.KanbanPRFacts{tc.pr}, time.Unix(3600, 0), testGrace,
+			)
+			if got.Column != tc.wantColumn {
+				t.Fatalf("column = %q, want %q", got.Column, tc.wantColumn)
+			}
+			if got.DisplayStatus != tc.want {
+				t.Fatalf("display status = %q, want %q", got.DisplayStatus, tc.want)
+			}
+		})
+	}
+}
+
 func TestDeriveKanbanPresentationTerminatedArchives(t *testing.T) {
 	t.Parallel()
 	got := contract.DeriveKanbanPresentation(

@@ -106,6 +106,8 @@ type KanbanPRFacts struct {
 	Review       ReviewDecision
 	Mergeability Mergeability
 	UpdatedAt    time.Time
+	// WatchingCI reports an active session watch on this PR's exact head.
+	WatchingCI bool
 	// SettledAt is when the PR merged or closed: the time its current
 	// lifecycle state began. Zero while it is open, or when that time is
 	// unknown.
@@ -268,6 +270,10 @@ const (
 	DisplayCommented        DisplayStatus = "Commented"
 	DisplayChangesRequested DisplayStatus = "Changes requested"
 	DisplayNeedsHumanReview DisplayStatus = "Needs human review"
+	// DisplayWaitingForCI marks an idle worker whose watched exact-head check
+	// is still pending: neither working nor done. It never replaces the
+	// actionable review phrases.
+	DisplayWaitingForCI DisplayStatus = "Waiting for CI"
 	// Ready.
 	DisplayMergeable DisplayStatus = "Mergeable"
 	DisplayApproved  DisplayStatus = "Approved"
@@ -359,7 +365,7 @@ func displayStatusInColumn(
 	case KanbanNeedsReview:
 		return inReviewDisplayStatus(session, pr, now, noSignalGrace)
 	case KanbanReady:
-		return readyDisplayStatus(pr)
+		return readyDisplayStatus(session, pr)
 	default:
 		return buildingDisplayStatus(session, now, noSignalGrace)
 	}
@@ -416,6 +422,8 @@ func validatingDisplayStatus(session KanbanSessionFacts, pr KanbanPRFacts, now t
 		return DisplayReviewFailed
 	case pr.ReviewRun.Cancelled:
 		return DisplayReviewPending
+	case waitingOnWatchedCI(session, pr):
+		return DisplayWaitingForCI
 	case pr.Draft:
 		return DisplayDraft
 	default:
@@ -487,6 +495,8 @@ func inReviewDisplayStatus(session KanbanSessionFacts, pr KanbanPRFacts, now tim
 		return DisplayChangesRequested
 	case pr.ExternalReview.Comments:
 		return DisplayCommented
+	case waitingOnWatchedCI(session, pr):
+		return DisplayWaitingForCI
 	default:
 		return DisplayNeedsHumanReview
 	}
@@ -498,15 +508,30 @@ func changesRequestedOn(pr KanbanPRFacts) bool {
 	return pr.ReviewRun.ChangesRequested || pr.ExternalReview.ChangesRequested
 }
 
+// waitingOnWatchedCI reports an idle worker whose watched exact-head check is
+// still pending. The display functions order their cases so every phrase they
+// render -- fixing CI, addressing comments, a standing changes request, live
+// comments, a review pass -- keeps its place ahead of the wait; merge
+// conflicts need a fix, not a wait.
+func waitingOnWatchedCI(session KanbanSessionFacts, pr KanbanPRFacts) bool {
+	return session.Activity == ActivityIdle &&
+		pr.CI == CIPending && pr.WatchingCI &&
+		pr.Mergeability != MergeConflicting
+}
+
 // readyDisplayStatus reports how the PR landed, or what is left between an
 // approval and the merge button. Merged and closed come first: they are what
 // happened to the PR, and no merge-readiness reading can override them.
-func readyDisplayStatus(pr KanbanPRFacts) DisplayStatus {
+func readyDisplayStatus(session KanbanSessionFacts, pr KanbanPRFacts) DisplayStatus {
 	switch {
 	case pr.Merged:
 		return DisplayMerged
 	case pr.Closed:
 		return DisplayClosed
+	// Pending checks on a watched head are not success: the PR is not
+	// mergeable yet, it is waiting on them.
+	case waitingOnWatchedCI(session, pr):
+		return DisplayWaitingForCI
 	case pr.Mergeability == MergeMergeable:
 		return DisplayMergeable
 	case pr.CI == CIFailing:

@@ -313,6 +313,20 @@ sql:
             go_type: "bool"
           - column: "app_settings.version_refresh"
             go_type: "bool"
+          - column: "app_settings.background_ci"
+            go_type: "bool"
+          - column: "pr_subscriptions.session_id"
+            go_type:
+              import: "github.com/aoagents/agent-orchestrator/backend/internal/domain"
+              type: "SessionID"
+          - column: "pr_subscriptions.status"
+            go_type:
+              import: "github.com/aoagents/agent-orchestrator/backend/internal/domain"
+              type: "PRSubscriptionStatus"
+          - column: "pr_subscriptions.fired_event"
+            go_type:
+              import: "github.com/aoagents/agent-orchestrator/backend/internal/domain"
+              type: "PRSubscriptionEvent"
           - column: "sessions.provision_state"
             go_type:
               import: "github.com/aoagents/agent-orchestrator/backend/internal/domain"

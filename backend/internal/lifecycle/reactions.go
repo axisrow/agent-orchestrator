@@ -199,6 +199,13 @@ func (m *Manager) ApplyPRObservation(ctx context.Context, id domain.SessionID, o
 	// PR row before calling lifecycle, so the store already reflects this
 	// transition when sessionComplete reads it.
 	if o.Merged || o.Closed {
+		// A settled PR ends its watches silently: CI is moot for a merged or
+		// closed PR. This runs on every settled observation — the observer
+		// poll and the API merge's synthetic observation alike — so a watch
+		// cannot outlive the PR it watches.
+		if err := m.closePRSubscriptionsOnSettled(ctx, o.URL, prIdentity(o)); err != nil {
+			slog.Default().Warn("lifecycle: close PR watches on settled PR", "pr", o.URL, "err", err)
+		}
 		rec, ok, err := m.store.GetSession(ctx, id)
 		if err != nil || !ok {
 			return err
@@ -590,6 +597,11 @@ func (m *Manager) ApplySCMObservation(ctx context.Context, id domain.SessionID, 
 		return nil
 	}
 	if err := m.ApplyPRObservation(ctx, id, scmToPRObservation(o)); err != nil {
+		return err
+	}
+	// PR watches evaluate on the observer path, which is the only one carrying
+	// per-commit check attribution (CI and PR head SHAs).
+	if err := m.applyPRSubscriptions(ctx, o); err != nil {
 		return err
 	}
 	ready, err := m.scmObservationReadyToMerge(ctx, o)

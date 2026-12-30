@@ -1990,6 +1990,7 @@
 	"status.approved": "Aprobado",
 	"status.changes_requested": "Cambios solicitados",
 	"status.ci_failed": "CI falló",
+	"status.waiting_for_ci": "Esperando CI",
 	"status.commented": "Comentado",
 	"status.draft": "PR en borrador",
 	"status.exited": "Finalizado",

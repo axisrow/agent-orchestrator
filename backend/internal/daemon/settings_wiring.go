@@ -33,6 +33,7 @@ func (s settingsStore) GetAppSettings(ctx context.Context) (settingssvc.Snapshot
 		HarnessDefaults:    row.HarnessDefaults,
 		CloudOffering:      row.CloudOffering,
 		VersionRefresh:     row.VersionRefresh,
+		BackgroundCI:       row.BackgroundCI,
 		ScmProxyURL:        row.ScmProxyURL,
 		CodexProxyURL:      row.CodexProxyURL,
 		UpdatedAt:          row.UpdatedAt,
@@ -53,6 +54,10 @@ func (s settingsStore) SetCloudOffering(ctx context.Context, enabled bool, now t
 
 func (s settingsStore) SetVersionRefresh(ctx context.Context, enabled bool, now time.Time) error {
 	return s.store.SetVersionRefresh(ctx, enabled, now)
+}
+
+func (s settingsStore) SetBackgroundCI(ctx context.Context, enabled bool, now time.Time) error {
+	return s.store.SetBackgroundCI(ctx, enabled, now)
 }
 
 func (s settingsStore) SetScmProxyURL(ctx context.Context, url string, now time.Time) error {

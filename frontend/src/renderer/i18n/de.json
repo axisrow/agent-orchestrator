@@ -1963,6 +1963,7 @@
 	"status.approved": "Genehmigt",
 	"status.changes_requested": "Änderungen angefordert",
 	"status.ci_failed": "CI fehlgeschlagen",
+	"status.waiting_for_ci": "Warten auf CI",
 	"status.commented": "Kommentiert",
 	"status.draft": "Entwurfs-PR",
 	"status.exited": "Beendet",

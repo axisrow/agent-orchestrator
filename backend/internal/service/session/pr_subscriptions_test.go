@@ -1,0 +1,180 @@
+package session
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
+	"github.com/aoagents/agent-orchestrator/backend/pkg/contract"
+)
+
+func subscriptionService(st *fakeStore, backgroundCI bool) *Service {
+	svc := NewWithDeps(Deps{Store: st})
+	svc.SetBackgroundCIEnabled(func(context.Context) bool { return backgroundCI })
+	return svc
+}
+
+func subscriptionSession(id domain.SessionID) domain.SessionRecord {
+	return domain.SessionRecord{
+		ID: id, ProjectID: "proj",
+		Activity:      domain.Activity{State: domain.ActivityIdle, LastActivityAt: time.Now()},
+		FirstSignalAt: time.Now(),
+	}
+}
+
+func TestCreatePRSubscriptionRefusedWhileBackgroundCIOff(t *testing.T) {
+	st := newFakeStore()
+	st.sessions["w-1"] = subscriptionSession("w-1")
+	st.prs["w-1"] = []domain.PullRequest{{URL: "https://github.com/o/r/pull/1", SessionID: "w-1", Number: 1}}
+	svc := subscriptionService(st, false)
+
+	_, err := svc.CreatePRSubscription(context.Background(), "w-1", CreatePRSubscriptionInput{
+		Events: []domain.PRSubscriptionEvent{domain.PREventCIFinished},
+	})
+	var apiErr *apierr.Error
+	if !errors.As(err, &apiErr) || apiErr.Code != "BACKGROUND_CI_DISABLED" || apiErr.Kind != apierr.KindConflict {
+		t.Fatalf("err = %v, want BACKGROUND_CI_DISABLED conflict", err)
+	}
+	if len(st.subscriptions) != 0 {
+		t.Fatalf("disabled gate stored %d subscriptions", len(st.subscriptions))
+	}
+}
+
+func TestCreatePRSubscriptionResolvesOwnOpenPRAndExactHead(t *testing.T) {
+	st := newFakeStore()
+	st.sessions["w-1"] = subscriptionSession("w-1")
+	head := "a111111111111111111111111111111111111111"
+	st.prs["w-1"] = []domain.PullRequest{{
+		URL: "https://github.com/o/r/pull/1", SessionID: "w-1", Number: 1, HeadSHA: head,
+	}}
+	svc := subscriptionService(st, true)
+
+	res, err := svc.CreatePRSubscription(context.Background(), "w-1", CreatePRSubscriptionInput{
+		Events:  []domain.PRSubscriptionEvent{domain.PREventCIFinished, domain.PREventCIFinished},
+		Note:    "wake me",
+		HeadSHA: head,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Subscription.HeadSHA != head {
+		t.Fatalf("head = %q, want the watched commit", res.Subscription.HeadSHA)
+	}
+	if res.Subscription.Status != domain.PRSubscriptionActive {
+		t.Fatalf("status = %q, want active", res.Subscription.Status)
+	}
+	if len(res.Subscription.Events) != 1 || res.Subscription.Events[0] != domain.PREventCIFinished {
+		t.Fatalf("events = %v, want normalized to one ci_finished", res.Subscription.Events)
+	}
+	if res.CurrentHeadSHA != head || res.CurrentCI != "" {
+		t.Fatalf("current state = %q/%q, want head %q", res.CurrentCI, res.CurrentReview, head)
+	}
+}
+
+func TestCreatePRSubscriptionFallsBackToPRHead(t *testing.T) {
+	st := newFakeStore()
+	st.sessions["w-1"] = subscriptionSession("w-1")
+	head := "b222222222222222222222222222222222222222"
+	st.prs["w-1"] = []domain.PullRequest{{URL: "https://github.com/o/r/pull/1", SessionID: "w-1", Number: 1, HeadSHA: head}}
+	svc := subscriptionService(st, true)
+
+	res, err := svc.CreatePRSubscription(context.Background(), "w-1", CreatePRSubscriptionInput{
+		Events: []domain.PRSubscriptionEvent{domain.PREventCIPassed},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Subscription.HeadSHA != head {
+		t.Fatalf("head = %q, want the PR's current head %q", res.Subscription.HeadSHA, head)
+	}
+}
+
+func TestCreatePRSubscriptionRejectsBadInput(t *testing.T) {
+	st := newFakeStore()
+	st.sessions["w-1"] = subscriptionSession("w-1")
+	st.prs["w-1"] = []domain.PullRequest{{URL: "https://github.com/o/r/pull/1", SessionID: "w-1", Number: 1, HeadSHA: "b222222222222222222222222222222222222222"}}
+	svc := subscriptionService(st, true)
+
+	if _, err := svc.CreatePRSubscription(context.Background(), "w-1", CreatePRSubscriptionInput{}); err == nil {
+		t.Fatal("empty events accepted")
+	}
+	if _, err := svc.CreatePRSubscription(context.Background(), "w-1", CreatePRSubscriptionInput{
+		Events: []domain.PRSubscriptionEvent{"approved"},
+	}); err == nil {
+		t.Fatal("unknown event accepted")
+	}
+	if _, err := svc.CreatePRSubscription(context.Background(), "w-1", CreatePRSubscriptionInput{
+		Events:  []domain.PRSubscriptionEvent{domain.PREventCIFinished},
+		HeadSHA: "abc123",
+	}); err == nil {
+		t.Fatal("short head SHA accepted")
+	}
+}
+
+func TestCancelPRSubscriptionIsOwnerScoped(t *testing.T) {
+	st := newFakeStore()
+	st.sessions["w-1"] = subscriptionSession("w-1")
+	st.prs["w-1"] = []domain.PullRequest{{URL: "https://github.com/o/r/pull/1", SessionID: "w-1", Number: 1}}
+	svc := subscriptionService(st, true)
+
+	created, err := svc.CreatePRSubscription(context.Background(), "w-1", CreatePRSubscriptionInput{
+		Events: []domain.PRSubscriptionEvent{domain.PREventCIFinished},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := svc.CancelPRSubscription(context.Background(), "w-2", created.Subscription.ID); err == nil {
+		t.Fatal("another session canceled a foreign watch")
+	}
+
+	canceled, err := svc.CancelPRSubscription(context.Background(), "w-1", created.Subscription.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if canceled.Status != domain.PRSubscriptionCanceled || canceled.ClosedAt.IsZero() {
+		t.Fatalf("canceled watch = %s closed=%v, want canceled with a time", canceled.Status, !canceled.ClosedAt.IsZero())
+	}
+
+	again, err := svc.CancelPRSubscription(context.Background(), "w-1", created.Subscription.ID)
+	if err != nil || again.Status != domain.PRSubscriptionCanceled {
+		t.Fatalf("second cancel: %v %s", err, again.Status)
+	}
+}
+
+func TestMarkWatchedPRsSetsWatchingFact(t *testing.T) {
+	st := newFakeStore()
+	st.sessions["w-1"] = subscriptionSession("w-1")
+	head := "a111111111111111111111111111111111111111"
+	st.prs["w-1"] = []domain.PullRequest{{URL: "https://github.com/o/r/pull/1", SessionID: "w-1", Number: 1, HeadSHA: head}}
+	svc := subscriptionService(st, true)
+
+	if _, err := svc.CreatePRSubscription(context.Background(), "w-1", CreatePRSubscriptionInput{
+		Events: []domain.PRSubscriptionEvent{domain.PREventCIFinished},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	prs := []domain.PRFacts{
+		{URL: "https://github.com/o/r/pull/1", CI: domain.CIPending, Draft: true},
+		{URL: "https://github.com/o/r/pull/2", CI: domain.CIPending},
+	}
+	watched := svc.watchedPRURLsForSessions(context.Background(), []domain.SessionID{"w-1"})
+	markWatchedPRs(prs, watched["w-1"])
+	if !prs[0].WatchingCI {
+		t.Fatal("watched PR missing the waiting fact")
+	}
+	if prs[1].WatchingCI {
+		t.Fatal("unwatched PR got the waiting fact")
+	}
+
+	// The derivation reads the watched PR's facts directly: with two open PRs
+	// the aggregator would let the unwatched one speak for the session.
+	status := deriveStatus(subscriptionSession("w-1"), prs[:1], nil, time.Now(), false)
+	if status != domain.SessionStatus(contract.StatusWaitingCI) {
+		t.Fatalf("status = %q, want waiting_for_ci", status)
+	}
+}

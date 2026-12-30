@@ -1963,6 +1963,7 @@
 	"status.approved": "승인됨",
 	"status.changes_requested": "변경 요청됨",
 	"status.ci_failed": "CI 실패",
+	"status.waiting_for_ci": "CI 대기 중",
 	"status.commented": "댓글 남김",
 	"status.draft": "초안 PR",
 	"status.exited": "종료됨",

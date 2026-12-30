@@ -3,6 +3,7 @@ export const SESSION_STATUSES = [
 	"pr_open",
 	"draft",
 	"ci_failed",
+	"waiting_for_ci",
 	"review_pending",
 	"merge_blocked",
 	"changes_requested",

@@ -2622,6 +2622,7 @@
 	"status.approved": "Одобрено",
 	"status.changes_requested": "Запрошены изменения",
 	"status.ci_failed": "Ошибка CI",
+	"status.waiting_for_ci": "Ожидание CI",
 	"status.commented": "Добавлен комментарий",
 	"status.draft": "Черновик PR",
 	"status.exited": "Завершено",

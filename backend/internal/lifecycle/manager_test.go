@@ -30,6 +30,7 @@ type fakeStore struct {
 	comments   map[string][]domain.PullRequestComment
 	prPolicies map[string]bool
 	signatures map[string]string
+	subs       map[string]domain.PRSubscription
 
 	listPRsErr        error
 	listReviewsErr    error
@@ -48,6 +49,7 @@ func newFakeStore() *fakeStore {
 		comments:   map[string][]domain.PullRequestComment{},
 		prPolicies: map[string]bool{},
 		signatures: map[string]string{},
+		subs:       map[string]domain.PRSubscription{},
 	}
 }
 

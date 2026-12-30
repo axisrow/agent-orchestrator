@@ -2006,6 +2006,7 @@
 	"status.approved": "已批准",
 	"status.changes_requested": "请求修改",
 	"status.ci_failed": "CI 失败",
+	"status.waiting_for_ci": "等待 CI",
 	"status.commented": "已评论",
 	"status.draft": "草稿 PR",
 	"status.exited": "已退出",

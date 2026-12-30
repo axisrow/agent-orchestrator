@@ -2394,6 +2394,7 @@
 	"status.approved": "Approved",
 	"status.changes_requested": "Changes requested",
 	"status.ci_failed": "CI failed",
+	"status.waiting_for_ci": "Waiting for CI",
 	"status.commented": "Commented",
 	"status.draft": "Draft PR",
 	"status.exited": "Exited",

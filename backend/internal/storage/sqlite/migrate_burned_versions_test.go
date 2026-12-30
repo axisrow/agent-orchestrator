@@ -257,6 +257,7 @@ var shippedMigrations = map[int64]string{
 	9015:              "9015_app_settings_scm_proxy_url.sql",
 	9019:              "9019_session_provision_attempts.sql",
 	9020:              "9020_session_task_role.sql",
+	9021:              "9021_pr_subscriptions.sql",
 	20261226231746995: "20261226231746995_standalone_reviews.sql",
 	20261226234550679: "20261226234550679_review_bot_state.sql",
 	20261228110000000: "20261228110000000_batch_intake.sql",
