@@ -488,6 +488,31 @@ func TestRepoForTrackedPRMatchesLegacyRepoOnlyRows(t *testing.T) {
 	}
 }
 
+func TestRepoForTrackedPRWithoutReposOrIdentity(t *testing.T) {
+	bare := knownPR(1)
+	bare.Provider = ""
+	bare.Host = ""
+	bare.Repo = ""
+	if _, ok := repoForTrackedPR(bare, nil); ok {
+		t.Fatal("empty repos with missing PR identity must return false, not panic")
+	}
+	pr := knownPR(1)
+	pr.Provider = "github"
+	pr.Host = "github.com"
+	pr.Repo = "o/r"
+	repo, ok := repoForTrackedPR(pr, nil)
+	if !ok {
+		t.Fatal("full PR identity must resolve without candidate repos")
+	}
+	if repoFullName(repo) != "o/r" {
+		t.Fatalf("resolved repo = %q, want o/r", repoFullName(repo))
+	}
+	repo, ok = repoForTrackedPR(knownPR(1), []ports.SCMRepo{testRepo})
+	if !ok || repoFullName(repo) != "o/r" {
+		t.Fatalf("single-candidate path must keep resolving o/r, got ok=%v repo=%q", ok, repoFullName(repo))
+	}
+}
+
 func TestRepoForTrackedPRUsesPersistedRepoWhenCurrentScanDropsUpstream(t *testing.T) {
 	pr := knownPR(42)
 	pr.Provider = "github"

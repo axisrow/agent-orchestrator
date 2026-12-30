@@ -1181,6 +1181,9 @@ func repoForTrackedPR(pr domain.PullRequest, repos []ports.SCMRepo) (ports.SCMRe
 		}
 		return ports.SCMRepo{}, false
 	}
+	if len(repos) == 0 {
+		return ports.SCMRepo{}, false
+	}
 	if len(repos) == 1 {
 		return repos[0], true
 	}
