@@ -1636,6 +1636,7 @@
 	"session.refusal.unknown": "Ursache nicht erkannt",
 	"session.refusal.reset": "Zurücksetzung um {{time}}",
 	"session.notFound": "Sitzung nicht gefunden. Sie wurde möglicherweise bereinigt — wählen Sie eine andere in der Seitenleiste.",
+	"session.projectUnavailable": "Dieses Projekt ist archiviert oder nicht verfügbar. Die Sitzung kann nicht wiederhergestellt werden.",
 	"session.actionsMenu": "Sitzungsaktionen",
 	"switchAgent.action": "Agent wechseln",
 	"switchAgent.checkingStatus": "Wechselstatus wird geprüft…",

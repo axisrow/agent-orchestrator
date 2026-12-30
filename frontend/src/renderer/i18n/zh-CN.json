@@ -1620,6 +1620,7 @@
 	"session.refusal.unknown": "未识别原因",
 	"session.refusal.reset": "重置时间 {{time}}",
 	"session.notFound": "找不到会话。它可能已被清理——请从侧边栏选择另一个会话。",
+	"session.projectUnavailable": "此项目已归档或不可用，无法恢复会话。",
 	"session.actionsMenu": "会话操作",
 	"switchAgent.action": "切换代理",
 	"switchAgent.checkingStatus": "正在检查切换状态…",
