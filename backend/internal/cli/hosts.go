@@ -77,7 +77,7 @@ func fileKnownHosts(bool) ([]knownHost, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&file); err != nil {
-		return nil, fmt.Errorf("read %s: %w", path, err)
+		return nil, fmt.Errorf("read %s: not a valid host list: %s", path, listProblem(err))
 	}
 	if err := dec.Decode(new(any)); err != io.EOF {
 		return nil, fmt.Errorf("read %s: unexpected data after the host list", path)
@@ -88,13 +88,30 @@ func fileKnownHosts(bool) ([]knownHost, error) {
 		case host.HostID == "" || strings.TrimSpace(host.HostID) != host.HostID:
 			return nil, fmt.Errorf("%s: hosts[%d] needs a hostId without surrounding spaces", path, i)
 		case seen[host.HostID]:
-			return nil, fmt.Errorf("%s: hosts[%d] repeats hostId %q", path, i, host.HostID)
+			return nil, fmt.Errorf("%s: hosts[%d] repeats an earlier hostId", path, i)
 		case host.URL != "" && !addressAllowed(host.URL):
-			return nil, fmt.Errorf("%s: hosts[%d] needs an http address on 127.0.0.1 or localhost, the local end of a tunnel you already run; got %q", path, i, host.URL)
+			return nil, fmt.Errorf("%s: hosts[%d] needs an http address on 127.0.0.1 or localhost, the local end of a tunnel you already run", path, i)
 		}
 		seen[host.HostID] = true
 	}
 	return file.Hosts, nil
+}
+
+// listProblem names what is wrong with a host list without echoing its text.
+func listProblem(err error) string {
+	var syntax *json.SyntaxError
+	var wrongType *json.UnmarshalTypeError
+	switch {
+	case errors.As(err, &wrongType):
+		return "a field has the wrong type"
+	case errors.As(err, &syntax):
+		return "malformed JSON"
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return "empty or truncated"
+	case strings.Contains(err.Error(), "unknown field"):
+		return "an unknown field; an entry holds a hostId, a label and an address, nothing else"
+	}
+	return "it does not parse"
 }
 
 // addressAllowed accepts plain HTTP on loopback only: the local end of a
@@ -257,11 +274,11 @@ func (c *commandContext) callHost(ctx context.Context, host knownHost, method, p
 	req.Header.Set("X-AO-Expected-Host-ID", host.HostID)
 	resp, err := client.Do(req) // #nosec G704 -- the address is a loopback tunnel the user runs to this machine.
 	if err != nil {
-		return nil, daemonUnavailableError{message: fmt.Sprintf("reach %s: %v", host.name(), err), cause: err}
+		return nil, daemonUnavailableError{message: "cannot reach that machine: the address did not answer the read", cause: err}
 	}
 	if resp.StatusCode == 530 {
 		_ = resp.Body.Close()
-		return nil, daemonUnavailableError{message: host.name() + " is offline", cause: errNotDelivered}
+		return nil, daemonUnavailableError{message: "that machine is offline", cause: errNotDelivered}
 	}
 	return resp, nil
 }
@@ -273,13 +290,13 @@ func (c *commandContext) checkHostIdentity(ctx context.Context, client *http.Cli
 	case err == nil:
 		return nil
 	case errors.As(err, &unreachable) && unreachable.Offline:
-		return daemonUnavailableError{message: host.name() + " is offline", cause: errNotDelivered}
+		return daemonUnavailableError{message: "that machine is offline; nothing was sent", cause: errNotDelivered}
 	case unreachable != nil:
-		return daemonUnavailableError{message: fmt.Sprintf("reach %s: %v", host.name(), unreachable.Err), cause: errors.Join(errNotDelivered, unreachable.Err)}
+		return daemonUnavailableError{message: "cannot reach that machine: the address did not answer; nothing was sent", cause: errors.Join(errNotDelivered, unreachable.Err)}
 	case errors.Is(err, hostcall.ErrIncompatible):
-		return fmt.Errorf("%s runs an AO version this ao cannot talk to; update both to the same release", host.name())
+		return fmt.Errorf("that machine runs an AO version this ao cannot talk to; update both to the same release")
 	}
-	return fmt.Errorf("%s's address now reaches another machine; %w", host.name(), errNotDelivered)
+	return fmt.Errorf("that machine's address now reaches another machine; %w", errNotDelivered)
 }
 
 func (c *commandContext) pinHost(refresh bool) (knownHost, error) {
@@ -306,19 +323,19 @@ func (c *commandContext) resolveHost(refresh bool) (knownHost, error) {
 		}
 	}
 	if len(named) > 1 {
-		return knownHost{}, fmt.Errorf("%d machines are named %q; pass its ID from `ao hosts`", len(named), c.host)
+		return knownHost{}, fmt.Errorf("%d machines share that name; pass its ID from `ao hosts`", len(named))
 	}
 	if len(named) == 1 {
 		match := named[0]
 		if match.HostID == "" {
-			return knownHost{}, fmt.Errorf("%s has no host ID", match.name())
+			return knownHost{}, errors.New("that machine has no host ID; fix its entry in the host list")
 		}
 		// A unique label can still refer to an ID with conflicting entries.
 		seen := false
 		for _, host := range hosts {
 			if host.HostID == match.HostID {
 				if seen {
-					return knownHost{}, fmt.Errorf("duplicate host ID %q in the host list", match.HostID)
+					return knownHost{}, errors.New("that machine's hostId is listed twice; fix the host list")
 				}
 				seen = true
 			}
@@ -329,11 +346,11 @@ func (c *commandContext) resolveHost(refresh bool) (knownHost, error) {
 			return match, nil
 		}
 		if refresh {
-			return knownHost{}, fmt.Errorf("%s has no address yet; run `ao remote-host status` on it", match.name())
+			return knownHost{}, errors.New("that machine has no address yet; run `ao remote-host status` on it")
 		}
 	}
 	if !refresh {
 		return c.resolveHost(true)
 	}
-	return knownHost{}, fmt.Errorf("no machine named %q; list them with `ao hosts`", c.host)
+	return knownHost{}, errors.New("no machine has that name or ID; list them with `ao hosts`")
 }

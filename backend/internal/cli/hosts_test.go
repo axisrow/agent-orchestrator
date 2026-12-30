@@ -169,7 +169,7 @@ func TestHostFlagReadsFromTheNamedMachine(t *testing.T) {
 	d, a, b, c := threeHosts(t)
 
 	_, _, err := executeCLI(t, hostDeps(d), "session", "get", "s-1", "--host", "build", "--json")
-	if err == nil || !strings.Contains(err.Error(), `2 machines are named "build"; pass its ID`) {
+	if err == nil || !strings.Contains(err.Error(), `2 machines share that name; pass its ID`) {
 		t.Fatalf("err = %v, want the ambiguous-name error", err)
 	}
 	assertNoContact(t, a, b, c)
@@ -294,10 +294,10 @@ func TestHostFlagNamesOneMachine(t *testing.T) {
 		host  string
 		want  string
 	}{
-		{"two with the name", []knownHost{{HostID: "h_1", Label: "box", URL: "http://127.0.0.1:1"}, {HostID: "h_2", Label: "Box", URL: "http://127.0.0.1:2"}}, "box", `2 machines are named "box"; pass its ID`},
-		{"no such machine", []knownHost{{HostID: "h_1", Label: "box", URL: "http://127.0.0.1:1"}}, "desk", `no machine named "desk"`},
-		{"no address yet", []knownHost{{HostID: "h_1", Label: "box"}}, "box", "box has no address yet"},
-		{"machine offline", []knownHost{offline.entry("box")}, "box", "box is offline"},
+		{"two with the name", []knownHost{{HostID: "h_1", Label: "box", URL: "http://127.0.0.1:1"}, {HostID: "h_2", Label: "Box", URL: "http://127.0.0.1:2"}}, "box", `2 machines share that name; pass its ID`},
+		{"no such machine", []knownHost{{HostID: "h_1", Label: "box", URL: "http://127.0.0.1:1"}}, "desk", `no machine has that name or ID`},
+		{"no address yet", []knownHost{{HostID: "h_1", Label: "box"}}, "box", "that machine has no address yet"},
+		{"machine offline", []knownHost{offline.entry("box")}, "box", "that machine is offline"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, _, err := executeCLI(t, hostDeps(&fakeDirectory{fresh: tc.hosts}), "project", "ls", "--host", tc.host, "--json")
@@ -310,7 +310,7 @@ func TestHostFlagNamesOneMachine(t *testing.T) {
 		t.Fatalf("offline machine: %d identity probes, calls %+v; want one probe, no call and no retry", offline.probes.Load(), offline.apiCalls())
 	}
 	_, _, err := executeCLI(t, offlineDeps(), "project", "ls", "--host", "box", "--json")
-	if err == nil || !strings.Contains(err.Error(), `no machine named "box"`) {
+	if err == nil || !strings.Contains(err.Error(), `no machine has that name or ID`) {
 		t.Fatalf("with no host list: err = %v, want the unknown-machine error", err)
 	}
 }
@@ -322,10 +322,10 @@ func TestHostFlagNamesAnUnansweredAddress(t *testing.T) {
 		apiVer int32
 		want   string
 	}{
-		{"bad gateway", http.StatusBadGateway, 1, "reach box: daemon answered HTTP 502"},
-		{"service unavailable", http.StatusServiceUnavailable, 1, "reach box: daemon answered HTTP 503"},
-		{"tunnel reports it down", 530, 1, "box is offline"},
-		{"other API version", 0, 2, "box runs an AO version this ao cannot talk to"},
+		{"bad gateway", http.StatusBadGateway, 1, "cannot reach that machine: the address did not answer; nothing was sent"},
+		{"service unavailable", http.StatusServiceUnavailable, 1, "cannot reach that machine: the address did not answer; nothing was sent"},
+		{"tunnel reports it down", 530, 1, "that machine is offline"},
+		{"other API version", 0, 2, "that machine runs an AO version this ao cannot talk to"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newFakeHost(t, "h_1")
@@ -377,7 +377,7 @@ func TestHostFlagFailsClosedOnAStaleEntry(t *testing.T) {
 	a := newFakeHost(t, "h_a")
 	d := &fakeDirectory{fresh: []knownHost{{HostID: "h_b", Label: "box", URL: impostor.srv.URL}, a.entry("build")}}
 	_, _, err := executeCLI(t, hostDeps(d), "project", "ls", "--host", "box", "--json")
-	if err == nil || !strings.Contains(err.Error(), "box's address now reaches another machine") {
+	if err == nil || !strings.Contains(err.Error(), "that machine's address now reaches another machine") {
 		t.Fatalf("err = %v, want the other-machine error", err)
 	}
 	if n := len(impostor.apiCalls()); n != 0 {
@@ -545,11 +545,11 @@ func TestHostsFileFailsClosed(t *testing.T) {
 	}
 	for _, tc := range []struct{ name, body, want string }{
 		{"not JSON", `{`, "cli-hosts.json"},
-		{"a token", `{"hosts":[{"hostId":"h_a","token":"t"}]}`, "token"},
-		{"unknown field", `{"hosts":[{"hostId":"h_a","tokn":"x"}]}`, "tokn"},
+		{"a token", `{"hosts":[{"hostId":"h_a","token":"t"}]}`, "an unknown field"},
+		{"unknown field", `{"hosts":[{"hostId":"h_a","tokn":"x"}]}`, "an unknown field"},
 		{"data after the list", `{"hosts":[]} {}`, "after the host list"},
 		{"no host id", `{"hosts":[{"label":"build"}]}`, "needs a hostId"},
-		{"repeated host id", `{"hosts":[{"hostId":"h_a"},{"hostId":"h_a"}]}`, `repeats hostId "h_a"`},
+		{"repeated host id", `{"hosts":[{"hostId":"h_a"},{"hostId":"h_a"}]}`, "repeats an earlier hostId"},
 		{"plain HTTP beyond loopback", `{"hosts":[{"hostId":"h_a","url":"http://192.168.1.10:3001"}]}`, "the local end of a tunnel you already run"},
 		{"https", `{"hosts":[{"hostId":"h_a","url":"https://example.com"}]}`, "the local end of a tunnel you already run"},
 		{"credentials in the URL", `{"hosts":[{"hostId":"h_a","url":"http://user:pw@127.0.0.1:3001"}]}`, "the local end of a tunnel you already run"},
@@ -601,10 +601,79 @@ func TestHostFlagRejectsDuplicateMachineIDs(t *testing.T) {
 			d.fresh = []knownHost{a.entry("box"), duplicate, c.entry("mac")}
 
 			_, _, err := executeCLI(t, hostDeps(d), "session", "get", "s-1", "--host", selector, "--json")
-			if err == nil || !strings.Contains(err.Error(), "duplicate host ID") {
+			if err == nil || !strings.Contains(err.Error(), "hostId is listed twice") {
 				t.Fatalf("err = %v, want duplicate host ID error", err)
 			}
 			assertNoContact(t, a, b, c)
 		})
+	}
+}
+
+// Neither the host list nor --host is validated as display text, so no
+// diagnostic may echo either.
+func TestDiagnosticsDoNotEchoInput(t *testing.T) {
+	const sentinel = "Zz7-sentinel-not-for-output-9qX"
+	cfg := setConfigEnv(t)
+	for name, body := range map[string]string{
+		"rejected address": `{"hosts":[{"hostId":"h_a","url":"http://10.0.0.1:3001/` + sentinel + `"}]}`,
+		"unknown field":    `{"hosts":[{"hostId":"h_a","` + sentinel + `":"x"}]}`,
+		"repeated host id": `{"hosts":[{"hostId":"` + sentinel + `"},{"hostId":"` + sentinel + `"}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			writeHostsFile(t, cfg, body)
+			out, errOut, err := executeCLI(t, offlineDeps(), "hosts")
+			assertNoEcho(t, sentinel, err, out, errOut)
+		})
+	}
+
+	offline := newFakeHost(t, "h_1")
+	offline.probeStatus.Store(530)
+	incompatible := newFakeHost(t, "h_2")
+	incompatible.apiVer.Store(2)
+	impostor := newFakeHost(t, "h_other")
+	gone := httptest.NewServer(http.NotFoundHandler())
+	gone.Close()
+	drop := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-AO-Expected-Host-ID") == "" {
+			_, _ = fmt.Fprintf(w, `{"hostId":"h_5","apiVersion":1}`)
+			return
+		}
+		conn, _, _ := w.(http.Hijacker).Hijack()
+		_ = conn.Close()
+	}))
+	t.Cleanup(drop.Close)
+
+	for name, entry := range map[string]knownHost{
+		"offline":                offline.entry(sentinel),
+		"incompatible":           incompatible.entry(sentinel),
+		"another machine":        {HostID: "h_3", Label: sentinel, URL: impostor.srv.URL},
+		"address did not answer": {HostID: "h_4", Label: sentinel, URL: gone.URL + "/x?" + sentinel},
+		"read was dropped":       {HostID: "h_5", Label: sentinel, URL: drop.URL + "/x?" + sentinel},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, errOut, err := executeCLI(t, hostDeps(&fakeDirectory{fresh: []knownHost{entry}}), "project", "ls", "--host", sentinel, "--json")
+			assertNoEcho(t, sentinel, err, out, errOut)
+		})
+	}
+
+	twice := &fakeDirectory{fresh: []knownHost{{HostID: "h_1", Label: sentinel}, {HostID: "h_2", Label: sentinel}}}
+	out, errOut, err := executeCLI(t, hostDeps(twice), "project", "ls", "--host", sentinel, "--json")
+	assertNoEcho(t, sentinel, err, out, errOut)
+
+	_, a, b, c := threeHosts(t)
+	out, errOut, err = executeCLI(t, hostDeps(&fakeDirectory{fresh: []knownHost{a.entry("build"), b.entry("Build"), c.entry("mac")}}), "project", "ls", "--host", sentinel, "--json")
+	assertNoEcho(t, sentinel, err, out, errOut)
+	assertNoContact(t, a, b, c)
+}
+
+func assertNoEcho(t *testing.T, sentinel string, err error, outs ...string) {
+	t.Helper()
+	if err == nil {
+		t.Fatal("want an error")
+	}
+	for _, text := range append([]string{err.Error()}, outs...) {
+		if strings.Contains(text, sentinel) {
+			t.Fatal("a diagnostic echoes its input")
+		}
 	}
 }
