@@ -1,12 +1,61 @@
 package session
 
 import (
+	"context"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/pkg/contract"
 )
+
+// watchedPRURLsForSessions reads every active watch once and groups the
+// exact-head pairs by watching session, so a list read costs one statement
+// however many sessions it covers. A store failure leaves nothing watched: the
+// statuses then read exactly as they did before this feature existed.
+func (s *Service) watchedPRURLsForSessions(ctx context.Context, ids []domain.SessionID) map[domain.SessionID]map[string]bool {
+	subs, err := s.store.ListActivePRSubscriptions(ctx)
+	if err != nil {
+		return nil
+	}
+	wanted := make(map[domain.SessionID]bool, len(ids))
+	for _, id := range ids {
+		wanted[id] = true
+	}
+	out := make(map[domain.SessionID]map[string]bool, len(subs))
+	for _, sub := range subs {
+		if !wanted[sub.SessionID] {
+			continue
+		}
+		head := strings.ToLower(strings.TrimSpace(sub.HeadSHA))
+		if head == "" {
+			continue
+		}
+		if out[sub.SessionID] == nil {
+			out[sub.SessionID] = map[string]bool{}
+		}
+		out[sub.SessionID][watchKey(sub.PRURL, head)] = true
+	}
+	return out
+}
+
+func watchKey(prURL, head string) string {
+	return prURL + "\x00" + head
+}
+
+// markWatchedPRs decorates the PR facts with the session's active exact-head
+// watches, so the status derivations can tell a worker waiting on CI from one
+// that is idle. The fact is exact-head: a watch labels only the PR whose
+// current head is the commit the watch was created for. A stale watch (the PR
+// moved on) reads nothing here — the lifecycle path delivers the supersede
+// notice and closes it — and an unknown PR head can never match.
+func markWatchedPRs(prs []domain.PRFacts, watched map[string]bool) {
+	for i := range prs {
+		head := strings.ToLower(strings.TrimSpace(prs[i].HeadSHA))
+		prs[i].WatchingCI = head != "" && watched[watchKey(prs[i].URL, head)]
+	}
+}
 
 func deriveKanbanPresentation(
 	rec domain.SessionRecord,
@@ -124,6 +173,7 @@ func toContractKanbanPRFacts(prs []domain.PRFacts, runs []domain.CurrentHeadRevi
 			Review:       pr.Review,
 			Mergeability: pr.Mergeability,
 			UpdatedAt:    pr.UpdatedAt,
+			WatchingCI:   pr.WatchingCI,
 			SettledAt:    prSettledAt(pr),
 			ReviewRun:    byPR[pr.URL],
 			ExternalReview: contract.KanbanExternalReviewFacts{

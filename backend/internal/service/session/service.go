@@ -58,7 +58,15 @@ type Store interface {
 	ListInterruptedSessions(ctx context.Context, ids []domain.SessionID) (map[domain.SessionID]bool, error)
 	ListConversationLivenessForSessions(ctx context.Context, ids []domain.SessionID) (map[domain.SessionID]time.Time, error)
 	ListPRsBySession(ctx context.Context, sessionID domain.SessionID) ([]domain.PullRequest, error)
+	GetPR(ctx context.Context, prURL string) (domain.PullRequest, bool, error)
 	PROwner(ctx context.Context, prURL string) (domain.SessionID, bool, error)
+	CreatePRSubscription(ctx context.Context, sub domain.PRSubscription) (domain.PRSubscription, error)
+	GetPRSubscription(ctx context.Context, id string) (domain.PRSubscription, bool, error)
+	ListPRSubscriptionsBySession(ctx context.Context, sessionID domain.SessionID) ([]domain.PRSubscription, error)
+	ListActivePRSubscriptions(ctx context.Context) ([]domain.PRSubscription, error)
+	ListActivePRSubscriptionsBySession(ctx context.Context, sessionID domain.SessionID) ([]domain.PRSubscription, error)
+	ListActivePRSubscriptionsByPR(ctx context.Context, prURL string) ([]domain.PRSubscription, error)
+	ClosePRSubscription(ctx context.Context, id string, status domain.PRSubscriptionStatus, firedEvent domain.PRSubscriptionEvent, firedSummary string, at time.Time) (bool, error)
 	ListReportedPRURLs(ctx context.Context, id domain.SessionID) ([]string, error)
 	ListRepositoryRenames(ctx context.Context) ([]domain.RepositoryRename, error)
 	ListSessionWorktrees(ctx context.Context, id domain.SessionID) ([]domain.SessionWorktreeRecord, error)
@@ -232,9 +240,12 @@ type Service struct {
 	hostRole domain.HostRole
 	// githubRepos lets ClaimPR accept a PR on the repository a github.com
 	// trusted origin or canonical repo resolves to after a rename or transfer.
-	githubRepos         ports.GitHubRepositoryResolver
-	tracker             ports.Tracker
-	clock               func() time.Time
+	githubRepos ports.GitHubRepositoryResolver
+	tracker     ports.Tracker
+	clock       func() time.Time
+	// backgroundCI gates new PR watches: nil, or a false return, refuses to
+	// create one so a machine that never opted in keeps today's behavior.
+	backgroundCI        func(context.Context) bool
 	dataDir             string
 	telemetry           ports.EventSink
 	logger              *slog.Logger
@@ -1531,10 +1542,11 @@ func (s *Service) List(ctx context.Context, filter ListFilter) ([]domain.Session
 			return nil, fmt.Errorf("list workspace cleanup facts: %w", err)
 		}
 	}
+	watchedPRs := s.watchedPRURLsForSessions(ctx, ids)
 	out := make([]domain.Session, 0, len(filtered))
 	for _, rec := range filtered {
 		facts, found := cleanupBySession[rec.ID]
-		sess := s.toSessionWithFacts(ctx, rec, prsBySession[rec.ID], runsBySession[rec.ID], interrupted[rec.ID], currentWorkspaceCleanup(rec, facts, found))
+		sess := s.toSessionWithFacts(ctx, rec, prsBySession[rec.ID], runsBySession[rec.ID], interrupted[rec.ID], currentWorkspaceCleanup(rec, facts, found), watchedPRs[rec.ID])
 		stalled, silentForMs, inflight := deriveTurnStall(rec, conversationLife[rec.ID], s.now(), s.turnStallAfter)
 		applyTurnStall(&sess, stalled, silentForMs, inflight)
 		if agentSwitch, ok := activeBySession[rec.ID]; ok {
@@ -1634,7 +1646,8 @@ func (s *Service) Get(ctx context.Context, id domain.SessionID) (domain.Session,
 	return sess, nil
 }
 
-func (s *Service) toSessionWithFacts(ctx context.Context, rec domain.SessionRecord, prs []domain.PRFacts, runs []domain.CurrentHeadReviewRun, interrupted bool, cleanup domain.WorkspaceDisposition) domain.Session {
+func (s *Service) toSessionWithFacts(ctx context.Context, rec domain.SessionRecord, prs []domain.PRFacts, runs []domain.CurrentHeadReviewRun, interrupted bool, cleanup domain.WorkspaceDisposition, watchedPRs map[string]bool) domain.Session {
+	markWatchedPRs(prs, watchedPRs)
 	// A row created before artifact_dir existed carries it as '' (the
 	// migration's default) even though session_manager always prompts the
 	// agent to write into the deterministic dataDir/artifacts/<id> path.
@@ -2074,7 +2087,8 @@ func (s *Service) toSession(ctx context.Context, rec domain.SessionRecord) (doma
 	if err != nil {
 		return domain.Session{}, fmt.Errorf("conversation liveness %s: %w", rec.ID, err)
 	}
-	sess := s.toSessionWithFacts(ctx, rec, prs, runs, interrupted[rec.ID], cleanup)
+	watched := s.watchedPRURLsForSessions(ctx, []domain.SessionID{rec.ID})
+	sess := s.toSessionWithFacts(ctx, rec, prs, runs, interrupted[rec.ID], cleanup, watched[rec.ID])
 	stalled, silentForMs, inflight := deriveTurnStall(rec, conversationLife[rec.ID], s.now(), s.turnStallAfter)
 	applyTurnStall(&sess, stalled, silentForMs, inflight)
 	return sess, nil

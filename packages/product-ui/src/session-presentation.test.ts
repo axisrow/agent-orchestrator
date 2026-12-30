@@ -12,7 +12,7 @@ import {
 	isAgentActivityWorking,
 	isSessionIdle,
 } from "./session-presentation";
-import { DISPLAY_STATUSES } from "./session-models";
+import { DISPLAY_STATUSES, isDisplayStatus } from "./session-models";
 
 describe("session presentation", () => {
 	it.each([
@@ -104,6 +104,15 @@ describe("session presentation", () => {
 			expect(getDisplayStatusLabel(status)).toBe(status);
 			expect(getDisplayStatusLabel(status, (key) => `translated:${key}`)).toMatch(/^translated:displayStatus\./);
 		}
+	});
+
+	it("translates the daemon's Waiting for CI phrase instead of printing raw English", () => {
+		// The backend's new phrase must be a known display status: an unknown
+		// phrase falls back to raw English on every locale's board card.
+		expect(isDisplayStatus("Waiting for CI")).toBe(true);
+		expect(getDisplayStatusLabel("Waiting for CI", (key) => `translated:${key}`)).toBe(
+			"translated:displayStatus.waitingForCi",
+		);
 	});
 
 	it("shows an unrecognized display status as raw text instead of a translation key", () => {
