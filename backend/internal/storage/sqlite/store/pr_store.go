@@ -65,21 +65,38 @@ func (s *Store) TouchPRSeen(ctx context.Context, prURL string, at time.Time) err
 // MarkPRMerged records the authoritative success returned by the provider's
 // merge endpoint without replacing concurrently refreshed CI or review facts.
 // The pr_cdc_update trigger emits the corresponding pr_updated event.
-func (s *Store) MarkPRMerged(ctx context.Context, prURL, mergeCommitSHA string, mergedAt time.Time) error {
+func (s *Store) MarkPRMerged(ctx context.Context, prURL string, outcome ports.SCMPRObservation, mergedAt time.Time) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	rows, err := s.qr.MarkPRMerged(ctx, gen.MarkPRMergedParams{
-		MergeCommitSha: mergeCommitSHA,
-		StateChangedAt: timeToNullTime(mergedAt),
-		UpdatedAt:      mergedAt,
-		ObservedAt:     timeToNullTime(mergedAt),
-		URL:            prURL,
+	return s.inTx(ctx, "persist merge outcome", func(q *gen.Queries) error {
+		rows, err := q.MarkPRMerged(ctx, gen.MarkPRMergedParams{
+			HeadSha:          outcome.HeadSHA,
+			MergedAtProvider: timeToNullTime(outcome.MergedAtProvider),
+			MergeCommitSha:   outcome.MergeCommitSHA,
+			StateChangedAt:   timeToNullTime(mergedAt),
+			UpdatedAt:        mergedAt,
+			ObservedAt:       timeToNullTime(mergedAt),
+			URL:              prURL,
+		})
+		if err != nil {
+			return fmt.Errorf("mark pr merged %s: %w", prURL, err)
+		}
+		if rows != 1 {
+			return fmt.Errorf("mark pr merged %s: updated %d rows", prURL, rows)
+		}
+		return recordPassportHead(ctx, q, prURL, outcome.HeadSHA, true, outcome.MergedBy)
 	})
-	if err != nil {
-		return fmt.Errorf("mark pr merged %s: %w", prURL, err)
+}
+
+func recordPassportHead(ctx context.Context, q *gen.Queries, url, head string, merged bool, actor string) error {
+	if err := q.RecordPassportHead(ctx, gen.RecordPassportHeadParams{URL: url, ObservedHead: head}); err != nil {
+		return fmt.Errorf("record PR association: %w", err)
 	}
-	if rows != 1 {
-		return fmt.Errorf("mark pr merged %s: updated %d rows", prURL, rows)
+	actor = strings.TrimSpace(actor)
+	if merged && actor != "" && !strings.EqualFold(actor, "unknown") && head != "" {
+		if err := q.RecordPassportMerge(ctx, gen.RecordPassportMergeParams{PRURL: url, HeadSha: strings.ToLower(head), Actor: actor}); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -117,6 +134,13 @@ func (s *Store) ClaimPR(ctx context.Context, pr domain.PullRequest, checks []dom
 			outcome.OwnerTerminated = owner.IsTerminated
 			if owner.SessionID != pr.SessionID && !owner.IsTerminated && !allowActiveTakeover {
 				return ports.PRClaimedByActiveSessionError{Owner: owner.SessionID}
+			}
+		}
+		// Permission to take over a worker does not make its earlier
+		// fetch current. Reject before changing the owner or emitting CDC.
+		for _, existing := range candidates {
+			if (existing.PRState == domain.PRStateMerged && !pr.Merged) || olderPRObservation(existing, pr) {
+				return ports.ErrSCMHeadChanged
 			}
 		}
 		if err := q.ClaimPRForSession(ctx, gen.ClaimPRForSessionParams{
@@ -178,7 +202,27 @@ func writePRRows(ctx context.Context, q *gen.Queries, pr domain.PullRequest, che
 			return err
 		}
 	} else {
-		if err := upsertPRWithIdentity(ctx, q, pr, rejectReassignment); err != nil {
+		candidates, err := findPRIdentityCandidates(ctx, q, pr)
+		if err != nil {
+			return err
+		}
+		// Drop the entire stale snapshot, including review/check replacement.
+		// A rename still needs the merged row moved to its canonical URL.
+		for _, existing := range candidates {
+			if existing.PRState == domain.PRStateMerged && !pr.Merged {
+				if existing.URL == pr.URL {
+					return nil
+				}
+				continue
+			}
+			if olderPRObservation(existing, pr) {
+				return nil
+			}
+		}
+		if err := upsertPRWithIdentity(ctx, q, pr, candidates, rejectReassignment); err != nil {
+			return err
+		}
+		if err := recordPassportHead(ctx, q, pr.URL, pr.HeadSHA, pr.Merged, pr.MergedBy); err != nil {
 			return err
 		}
 	}
@@ -208,7 +252,13 @@ func writePRRows(ctx context.Context, q *gen.Queries, pr domain.PullRequest, che
 	}
 	if reviewMode == ports.ReviewWriteReplace || reviewMode == ports.ReviewWriteMerge {
 		for _, review := range reviews {
-			if err := q.UpsertPRReview(ctx, genReviewParams(pr.URL, review)); err != nil {
+			params := genReviewParams(pr.URL, review)
+			if params.ReviewID != "" {
+				if err := q.RecordPassportReview(ctx, gen.RecordPassportReviewParams{PRURL: pr.URL, ReviewID: params.ReviewID, TargetSha: params.TargetSha, Author: params.Author, State: params.State}); err != nil {
+					return err
+				}
+			}
+			if err := q.UpsertPRReview(ctx, params); err != nil {
 				return fmt.Errorf("review %q: %w", review.ID, err)
 			}
 		}
@@ -345,13 +395,23 @@ func resolveWeakPRAlias(ctx context.Context, q *gen.Queries, pr domain.PullReque
 	return pr, nil
 }
 
-func upsertPRWithIdentity(ctx context.Context, q *gen.Queries, pr domain.PullRequest, rejectReassignment bool) error {
+// Provider timestamps order snapshots even when a slow fetch finishes
+// later. For ties or missing provider times use the observation clock.
+// A confirmed merge wins over an open row regardless of delivery order.
+func olderPRObservation(existing gen.PR, incoming domain.PullRequest) bool {
+	if existing.HeadSha == "" || (incoming.Merged && existing.PRState != domain.PRStateMerged) {
+		return false
+	}
+	storedAt, incomingAt := timeFromNull(existing.UpdatedAtProvider), incoming.UpdatedAtProvider
+	if !storedAt.IsZero() && !incomingAt.IsZero() && !storedAt.Equal(incomingAt) {
+		return incomingAt.Before(storedAt)
+	}
+	return !incoming.ObservedAt.IsZero() && incoming.ObservedAt.Before(timeFromNull(existing.ObservedAt))
+}
+
+func upsertPRWithIdentity(ctx context.Context, q *gen.Queries, pr domain.PullRequest, candidates map[string]gen.PR, rejectReassignment bool) error {
 	if pr.ProviderID == "" && pr.URLAlias == "" {
 		return q.UpsertPR(ctx, genPRParams(pr))
-	}
-	candidates, err := findPRIdentityCandidates(ctx, q, pr)
-	if err != nil {
-		return err
 	}
 	for _, existing := range candidates {
 		if existing.HeadSha == pr.HeadSHA && existing.CIPendingSince.Valid &&
@@ -361,6 +421,15 @@ func upsertPRWithIdentity(ctx context.Context, q *gen.Queries, pr domain.PullReq
 		}
 		if rejectReassignment && existing.SessionID != pr.SessionID {
 			return fmt.Errorf("pr %s already belongs to session %s", existing.URL, existing.SessionID)
+		}
+		// A rename can insert a fresh canonical row, bypassing UpsertPR's
+		// conflict guard against a pre-merge poll arriving after the merge.
+		if existing.URL != pr.URL && existing.PRState == domain.PRStateMerged && !pr.Merged {
+			previous := prRowFromGen(existing)
+			pr.Merged, pr.Closed, pr.Draft = true, false, false
+			pr.HeadSHA, pr.MergeCommitSHA = previous.HeadSHA, previous.MergeCommitSHA
+			pr.MergedAtProvider, pr.StateChangedAt = previous.MergedAtProvider, previous.StateChangedAt
+			pr.UpdatedAt, pr.ObservedAt = previous.UpdatedAt, previous.ObservedAt
 		}
 		if existing.URL != pr.URL && existing.ProviderID != "" {
 			if err := q.ClearPRProviderIdentity(ctx, existing.URL); err != nil {
@@ -430,6 +499,24 @@ func findPRIdentityCandidates(ctx context.Context, q *gen.Queries, pr domain.Pul
 }
 
 func movePRAliasRows(ctx context.Context, q *gen.Queries, previousURL, canonicalURL string) error {
+	if err := q.DropLaterPassportHeads(ctx, gen.DropLaterPassportHeadsParams{CanonicalURL: canonicalURL, PreviousURL: previousURL}); err != nil {
+		return err
+	}
+	if err := q.MovePRAliasPassportHeads(ctx, gen.MovePRAliasPassportHeadsParams{CanonicalURL: canonicalURL, PreviousURL: previousURL}); err != nil {
+		return err
+	}
+	if err := q.MovePRAliasPassportReviews(ctx, gen.MovePRAliasPassportReviewsParams{CanonicalURL: canonicalURL, PreviousURL: previousURL}); err != nil {
+		return err
+	}
+	if err := q.DeletePRAliasPassportReviews(ctx, previousURL); err != nil {
+		return err
+	}
+	if err := q.MovePRAliasPassportMerges(ctx, gen.MovePRAliasPassportMergesParams{CanonicalURL: canonicalURL, PreviousURL: previousURL}); err != nil {
+		return err
+	}
+	if err := q.DeletePRAliasPassportMerges(ctx, previousURL); err != nil {
+		return err
+	}
 	if err := q.MovePRAliasChecks(ctx, gen.MovePRAliasChecksParams{CanonicalURL: canonicalURL, PreviousURL: previousURL}); err != nil {
 		return err
 	}
