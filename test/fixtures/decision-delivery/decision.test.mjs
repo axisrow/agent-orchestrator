@@ -164,15 +164,20 @@ test("explicit decline uses the input route and cannot acknowledge an accept", a
 	assert.equal(worker.current().state, "acknowledged");
 });
 
-test("a provider refusal expires the request without acknowledging it", async t => {
+test("a provider refusal expires the request without acknowledging it or releasing the queue", async t => {
 	const { worker, restart } = setup(t);
 	worker.ask(snapshot());
+	worker.queue({ text: "next", clientMessageId: "queued-1" });
 	POST.mock.mockImplementationOnce(async () => ({ error: { code: "CHAT_REQUEST_NOT_PENDING" } }));
 	assert.equal(await worker.decide(target, accept), "expired");
+	await worker.drain();
+	assert.equal(POST.mock.callCount(), 1);
 	const restored = restart();
 	await restored.observe(ack);
 	assert.equal(restored.current().state, "expired");
 	assert.equal(await restored.decide(target, accept), "refused");
+	assert.equal(restored.blocked(), true);
+	await restored.drain();
 	assert.equal(POST.mock.callCount(), 1);
 });
 

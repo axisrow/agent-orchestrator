@@ -15,7 +15,9 @@ export function openWorker(path, commands, notify, grant) {
 	const history = () => db.prepare("SELECT event FROM journal ORDER BY id").all().map(row => JSON.parse(row.event));
 	const current = () => history().findLast(event => event.target);
 	const append = event => insert.run(JSON.stringify({ ...event, at: new Date().toISOString() }));
-	const blocked = () => ["queued", "submitted"].includes(current()?.state);
+	// A provider refusal only expires this response, not the underlying blocker.
+	// Without authoritative resolution evidence, do not release queued messages.
+	const blocked = () => ["queued", "submitted", "expired"].includes(current()?.state);
 
 	function ask(snapshot) {
 		const item = pendingUserInput(snapshot) ?? pendingApproval(snapshot);
