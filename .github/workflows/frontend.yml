@@ -36,6 +36,8 @@ jobs:
           node-version: 24
       - name: Test helper build configuration
         run: node --test scripts/build-wake-helper.node-test.mjs
+      - name: Test packaging node allowlist guard
+        run: node --test scripts/check-package-node.node-test.mjs
       - name: Compile and test wake helper
         run: |
           node scripts/build-wake-helper.mjs --arch x64
