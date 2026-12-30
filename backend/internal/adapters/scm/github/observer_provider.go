@@ -585,7 +585,7 @@ mergeCommit{ oid }
 mergedBy{ login }
 commits(last:1){ nodes{ commit{ oid statusCheckRollup{ state contexts(first:CONTEXT_LIMIT){ nodes{
   __typename
-  ... on CheckRun { name status conclusion startedAt detailsUrl url databaseId }
+  ... on CheckRun { name status conclusion startedAt detailsUrl url databaseId checkSuite{ workflowRun{ event runNumber runAttempt workflow{ databaseId } } } }
   ... on StatusContext { context state targetUrl }
 } pageInfo{ hasNextPage endCursor } } } } } }
 `, "CONTEXT_LIMIT", strconv.Itoa(scmBatchCheckContextLimit))
@@ -632,7 +632,7 @@ func buildCheckContextsQuery(ref ports.SCMPRRef, cursor string) string {
 repo: repository(owner:%s,name:%s){ pullRequest(number:%d){
   commits(last:1){ nodes{ commit{ statusCheckRollup{ contexts(first:%d, after:%s){ nodes{
     __typename
-    ... on CheckRun { name status conclusion startedAt detailsUrl url databaseId }
+    ... on CheckRun { name status conclusion startedAt detailsUrl url databaseId checkSuite{ workflowRun{ event runNumber runAttempt workflow{ databaseId } } } }
     ... on StatusContext { context state targetUrl }
   } pageInfo{ hasNextPage endCursor } } } } } }
 } }
