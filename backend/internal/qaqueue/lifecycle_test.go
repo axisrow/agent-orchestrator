@@ -143,6 +143,26 @@ func TestLocalHostLifecycleResumesWithoutDuplicateOwnership(t *testing.T) {
 	// stays claimed durably — it is never re-issued — while independent
 	// tasks keep flowing around it.
 	session := newIntakeSession(t, store)
+	for _, id := range []domain.BatchIntakeItemID{"M3", "M4"} {
+		row, ok, err := store.GetBatchIntakeItem(ctx, id)
+		if err != nil || !ok || row.Status != domain.BatchIntakePending || gate(row) {
+			t.Fatalf("%s must remain pending and held before its prerequisite completes: ok=%v status=%s err=%v", id, ok, row.Status, err)
+		}
+	}
+	if applied, err := store.CompleteBatchIntakeItem(ctx, first.ID, first.AttemptCount, session, restartAt); err != nil || !applied {
+		t.Fatalf("settle M1: applied=%v err=%v", applied, err)
+	}
+	if applied, err := store.CompleteBatchIntakeItem(ctx, first.ID, first.AttemptCount, session, restartAt); err != nil || applied {
+		t.Fatalf("M1 settled twice: applied=%v err=%v", applied, err)
+	}
+	readyM3, ok, err := store.GetBatchIntakeItem(ctx, "M3")
+	if err != nil || !ok || readyM3.Status != domain.BatchIntakePending || !gate(readyM3) || !adapter.fits(readyM3) {
+		t.Fatalf("M3 must be eligible and compatible after M1: ok=%v status=%s err=%v", ok, readyM3.Status, err)
+	}
+	heldM4, ok, err := store.GetBatchIntakeItem(ctx, "M4")
+	if err != nil || !ok || heldM4.Status != domain.BatchIntakePending || gate(heldM4) {
+		t.Fatalf("M4 must remain pending and held by M2: ok=%v status=%s err=%v", ok, heldM4.Status, err)
+	}
 	flowed, ok, err := store.ClaimNextBatchIntakeItem(ctx, restartAt, restartAt.Add(time.Minute))
 	if err != nil || !ok || flowed.ID != "M3" || flowed.AttemptCount != 1 {
 		t.Fatalf("claim after restart must flow past the held M2: ok=%v id=%s attempt=%d err=%v", ok, flowed.ID, flowed.AttemptCount, err)
@@ -154,12 +174,6 @@ func TestLocalHostLifecycleResumesWithoutDuplicateOwnership(t *testing.T) {
 	heldM2, ok, err := store.GetBatchIntakeItem(ctx, "M2")
 	if err != nil || !ok || heldM2.Status != domain.BatchIntakeClaimed || heldM2.AttemptCount != 1 {
 		t.Fatalf("held M2 = %#v ok=%v err=%v, want the expired lease held durably", heldM2, ok, err)
-	}
-	if applied, err := store.CompleteBatchIntakeItem(ctx, first.ID, first.AttemptCount, session, restartAt); err != nil || !applied {
-		t.Fatalf("settle M1: applied=%v err=%v", applied, err)
-	}
-	if applied, err := store.CompleteBatchIntakeItem(ctx, first.ID, first.AttemptCount, session, restartAt); err != nil || applied {
-		t.Fatalf("M1 settled twice: applied=%v err=%v", applied, err)
 	}
 
 	// The one explicitly confirmed no-effect release returns M2 to pending
