@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -257,6 +258,7 @@ func TestCredentialStorageModes(t *testing.T) {
 	if manifest, err := os.ReadFile(host.path(agent)); err != nil || bytes.Contains(manifest, []byte(fixtureKey)) || bytes.Contains(manifest, []byte("credentialId")) {
 		t.Fatal("hostEnv manifest persisted a key reference")
 	}
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", fixtureKey)
 	env, err = host.Env(ctx, agent, "", "")
 	if err != nil {
 		t.Fatal(err)
@@ -351,6 +353,12 @@ func TestHostEnvLifecycleNeverTouchesVault(t *testing.T) {
 	if _, err := keyed.Save(ctx, agent, styleSwitch); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", fixtureKey)
+	if env, err := keyed.Env(ctx, agent, "", ""); !errors.Is(err, ErrHostCredentialMissing) || env != nil {
+		t.Fatal("launch without selected host credential must refuse")
+	}
+	t.Setenv("ANTHROPIC_API_KEY", fixtureKey)
 	env, err := keyed.Env(ctx, agent, "", "")
 	if err != nil {
 		t.Fatal(err)
@@ -360,6 +368,30 @@ func TestHostEnvLifecycleNeverTouchesVault(t *testing.T) {
 	}
 	if env["ANTHROPIC_AUTH_TOKEN"] != "" {
 		t.Fatal("hostEnv launch left the competing key variable in place")
+	}
+}
+
+// A draft using a different mode must not silently reuse the saved key.
+type inertRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f inertRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestCatalogRequiresKeyAfterStorageModeChange(t *testing.T) {
+	keyring.MockInit()
+	s := ForDataDir(t.TempDir(), "host-a")
+	in := fixture()
+	in.StorageMode = CredentialModeSession
+	if _, err := s.Save(t.Context(), agent, in); err != nil {
+		t.Fatal(err)
+	}
+	in.APIKey = ""
+	in.StorageMode = CredentialModeHostEnv
+	s.client = &http.Client{Transport: inertRoundTripper(func(*http.Request) (*http.Response, error) {
+		t.Fatal("catalog must not contact a transport without an explicitly re-entered credential")
+		return nil, errors.New("unexpected request")
+	})}
+	if _, err := s.ListModels(t.Context(), agent, in); err == nil {
+		t.Fatal("mode change must require an explicit credential")
 	}
 }
 
@@ -421,5 +453,31 @@ func TestModelDiscovery(t *testing.T) {
 	cancel()
 	if _, err := s.ListModels(ctx, agent, fixture()); !errors.Is(err, ErrListingFailed) {
 		t.Fatal("interrupted discovery returned success")
+	}
+}
+
+func TestHostDefaultConfigDirPrecedence(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	ordinary := filepath.Join(home, ".claude")
+	for _, tc := range []struct {
+		name, pin string
+		env       map[string]string
+		want      bool
+	}{
+		{"native default", "", nil, true},
+		{"explicit ordinary directory", "", map[string]string{"CLAUDE_CONFIG_DIR": ordinary, "HOME": home}, true},
+		{"alternate directory", "", map[string]string{"CLAUDE_CONFIG_DIR": filepath.Join(home, "account")}, false},
+		{"bound account even at ordinary directory", "", map[string]string{"CLAUDE_CONFIG_DIR": ordinary, "CLAUDE_SECURESTORAGE_CONFIG_DIR": ordinary}, false},
+		{"different effective home", "", map[string]string{"CLAUDE_CONFIG_DIR": ordinary, "HOME": filepath.Join(home, "other")}, false},
+		{"different provider pin", "direct", map[string]string{"CLAUDE_CONFIG_DIR": ordinary}, false},
+		{"explicit provider", "", map[string]string{"CLAUDE_CONFIG_DIR": ordinary, "ANTHROPIC_BASE_URL": "https://fixture.invalid"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := UsesHostDefault(tc.pin, "fixture", nil, tc.env); got != tc.want {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

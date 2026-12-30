@@ -41,6 +41,15 @@ func (m *Manager) applyLaunchProvider(ctx context.Context, env map[string]string
 			return err
 		}
 		if overlay != nil {
+			// Host-environment mode leaves exactly one credential variable
+			// inherited. An explicit empty project override would shadow it.
+			for _, key := range []string{"ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"} {
+				if _, supplied := overlay[key]; !supplied {
+					if _, overridden := env[key]; overridden {
+						return harnessendpoint.ErrHostCredentialMissing
+					}
+				}
+			}
 			for k, v := range overlay {
 				setProtectedEnv(env, k, v, envKeysCaseInsensitive)
 			}

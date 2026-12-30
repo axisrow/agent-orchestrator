@@ -2,6 +2,8 @@ package sessionmanager
 
 import (
 	"context"
+	"errors"
+	"path/filepath"
 	"testing"
 
 	"github.com/zalando/go-keyring"
@@ -98,5 +100,60 @@ func TestEndpointWorkerLaunch(t *testing.T) {
 				t.Fatal("inconsistent launch profile")
 			}
 		})
+	}
+}
+
+// An explicit path to the host's ordinary Claude directory is not a separate
+// account binding; the manual start must preserve the directory and use the
+// selected host profile.
+func TestManualLaunchUsesHostProfileWithDefaultConfigDir(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	store := harnessendpoint.ForDataDir(t.TempDir(), "verified")
+	const marker = "synthetic-session-only-marker"
+	const endpoint = "https://fixture.invalid/anthropic"
+	if _, err := store.Save(t.Context(), "claude-code", harnessendpoint.Input{Profile: harnessendpoint.Profile{BaseURL: endpoint, Model: "fixture", Models: []string{"fixture"}}, APIKey: marker, StorageMode: harnessendpoint.CredentialModeSession}); err != nil {
+		t.Fatal(err)
+	}
+	rt := &fakeRuntime{}
+	agent := &launchAuthAgent{recordingAgent: &recordingAgent{}, status: ports.AgentAuthStatusUnauthorized}
+	m, st, _ := newExitedResumeManager(t, rt, agent)
+	m.endpoints = store
+	rec := st.sessions["mer-1"]
+	rec.Harness, rec.Mode = domain.HarnessClaudeCode, domain.SessionModeTUI
+	st.sessions[rec.ID] = rec
+	project := st.projects["mer"]
+	dir := filepath.Join(home, ".claude")
+	project.Config.Env = map[string]string{"HOME": home, "CLAUDE_CONFIG_DIR": dir}
+	st.projects["mer"] = project
+	if _, err := m.OpenManualClaude(t.Context(), rec.ID, rec.Metadata.RuntimeLaunchID, true); err != nil {
+		t.Fatal(err)
+	}
+	env := rt.lastCfg.Env
+	if env["CLAUDE_CONFIG_DIR"] != dir || env["ANTHROPIC_BASE_URL"] != endpoint || env["ANTHROPIC_MODEL"] != "fixture" || env["ANTHROPIC_AUTH_TOKEN"] != marker {
+		t.Fatal("manual launch lost the host profile or config isolation")
+	}
+	if agent.env != nil || agent.lastLaunch.Prompt != "" {
+		t.Fatal("manual launch unexpectedly issued a task or auth probe")
+	}
+}
+
+func TestHostEnvLaunchRefusesExplicitBlankCredentialOverride(t *testing.T) {
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "synthetic-inherited-marker")
+	store := harnessendpoint.ForDataDir(t.TempDir(), "verified")
+	if _, err := store.Save(t.Context(), "claude-code", harnessendpoint.Input{Profile: harnessendpoint.Profile{BaseURL: "https://fixture.invalid", Model: "fixture", Models: []string{"fixture"}}, StorageMode: harnessendpoint.CredentialModeHostEnv}); err != nil {
+		t.Fatal(err)
+	}
+	m := &Manager{endpoints: store}
+	if err := m.applyLaunchProvider(t.Context(), map[string]string{"ANTHROPIC_AUTH_TOKEN": ""}, domain.ProjectRecord{ID: "fixture"}, domain.KindWorker, domain.HarnessClaudeCode, ports.AgentConfig{}); !errors.Is(err, harnessendpoint.ErrHostCredentialMissing) {
+		t.Fatal("blank project override must refuse launch")
+	}
+	env := map[string]string{}
+	if err := m.applyLaunchProvider(t.Context(), env, domain.ProjectRecord{ID: "fixture"}, domain.KindWorker, domain.HarnessClaudeCode, ports.AgentConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := env["ANTHROPIC_AUTH_TOKEN"]; ok {
+		t.Fatal("host mode must not copy the host key")
 	}
 }

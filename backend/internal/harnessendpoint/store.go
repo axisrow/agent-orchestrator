@@ -24,9 +24,10 @@ import (
 
 // Storage failures never expose vault errors, identifiers or filesystem paths.
 var (
-	ErrUnavailable       = errors.New("the host's endpoint profile is unavailable")
-	ErrCredential        = errors.New("cannot access the credential in this host's system keychain")
-	ErrCredentialMissing = errors.New("the session key is not kept across daemon restarts. Enter the API key again")
+	ErrUnavailable           = errors.New("the host's endpoint profile is unavailable")
+	ErrCredential            = errors.New("cannot access the credential in this host's system keychain")
+	ErrCredentialMissing     = errors.New("the session key is not kept across daemon restarts. Enter the API key again")
+	ErrHostCredentialMissing = errors.New("the selected host-environment credential is missing")
 )
 
 type record struct {
@@ -281,8 +282,22 @@ func decimal(n *int) string {
 // UsesHostDefault distinguishes a host default from a role pin, a bound
 // account, a project provider or a cloud credential. Never combine providers.
 func UsesHostDefault(pin, projectID string, entries []agentcreds.GatewayEntry, env map[string]string) bool {
-	if pin != "" || env["CLAUDE_CONFIG_DIR"] != "" || env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] != "" {
+	if pin != "" || env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] != "" {
 		return false
+	}
+	if dir := env["CLAUDE_CONFIG_DIR"]; dir != "" {
+		// An explicit reference to the host's ordinary config directory is
+		// equivalent to leaving it unset. An alternate directory or selected
+		// account (which also sets the secure-storage directory) still wins.
+		home, err := os.UserHomeDir()
+		if err != nil || !filepath.IsAbs(home) || !filepath.IsAbs(dir) || filepath.Clean(dir) != filepath.Join(home, ".claude") {
+			return false
+		}
+		for _, key := range []string{"HOME", "USERPROFILE"} {
+			if override := env[key]; override != "" && filepath.Clean(override) != filepath.Clean(home) {
+				return false
+			}
+		}
 	}
 	for _, k := range []string{"ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"} {
 		if env[k] != "" {
@@ -350,6 +365,11 @@ func (s *Store) Env(ctx context.Context, agent, model, effort string) (map[strin
 		// The key comes from this host's environment, but only through the
 		// variable the chosen auth style names: the competing one is blanked,
 		// so no launch has two candidate key sources or a style mismatch.
+		// Verify the selected inherited source before launching; never fall
+		// back to the harness's unrelated native login.
+		if !validKey(os.Getenv(spec.KeyEnv[r.AuthStyle])) {
+			return nil, ErrHostCredentialMissing
+		}
 		for style, name := range spec.KeyEnv {
 			if style != r.AuthStyle {
 				env[name] = ""

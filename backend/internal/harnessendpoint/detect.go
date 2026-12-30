@@ -28,6 +28,10 @@ func (s *Store) ListModels(ctx context.Context, agent string, in Input) ([]strin
 	if s == nil {
 		return nil, ErrUnavailable
 	}
+	mode, err := storageMode(in.StorageMode)
+	if err != nil {
+		return nil, err
+	}
 	p, err := normalizeTarget(spec, in.Profile)
 	if err != nil {
 		return nil, err
@@ -42,6 +46,10 @@ func (s *Store) ListModels(ctx context.Context, agent string, in Input) ([]strin
 				return nil, loadErr
 			}
 			return nil, errKeyForNewOrigin()
+		}
+		if saved.CredentialMode != mode {
+			s.mu.Unlock()
+			return nil, &ValidationError{"Enter an API key to preview the catalog."}
 		}
 		switch saved.CredentialMode {
 		case CredentialModeHostEnv:
