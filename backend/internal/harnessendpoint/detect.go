@@ -43,8 +43,20 @@ func (s *Store) ListModels(ctx context.Context, agent string, in Input) ([]strin
 			}
 			return nil, errKeyForNewOrigin()
 		}
-		key, err = s.get(saved.service(), saved.CredentialID)
-		s.mu.Unlock()
+		switch saved.CredentialMode {
+		case CredentialModeHostEnv:
+			s.mu.Unlock()
+			return nil, &ValidationError{"Enter an API key to preview the catalog."}
+		case CredentialModeSession:
+			key = s.session[saved.CredentialID]
+			s.mu.Unlock()
+			if !validKey(key) {
+				return nil, ErrCredentialMissing
+			}
+		default:
+			key, err = s.get(saved.service(), saved.CredentialID)
+			s.mu.Unlock()
+		}
 	}
 	if err != nil || !validKey(key) {
 		return nil, ErrCredential

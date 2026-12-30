@@ -24,15 +24,17 @@ import (
 
 // Storage failures never expose vault errors, identifiers or filesystem paths.
 var (
-	ErrUnavailable = errors.New("the host's endpoint profile is unavailable")
-	ErrCredential  = errors.New("cannot access the credential in this host's system keychain")
+	ErrUnavailable       = errors.New("the host's endpoint profile is unavailable")
+	ErrCredential        = errors.New("cannot access the credential in this host's system keychain")
+	ErrCredentialMissing = errors.New("the session key is not kept across daemon restarts. Enter the API key again")
 )
 
 type record struct {
 	Profile
-	HostID       string `json:"hostId"`
-	AgentID      string `json:"agentId"`
-	CredentialID string `json:"credentialId"`
+	HostID         string `json:"hostId"`
+	AgentID        string `json:"agentId"`
+	CredentialID   string `json:"credentialId,omitempty"`
+	CredentialMode string `json:"credentialMode"`
 }
 
 // The vault lookup itself includes the origin. Editing or copying the
@@ -48,6 +50,7 @@ type Store struct {
 	client       *http.Client
 	root, hostID string
 	mu           sync.Mutex
+	session      map[string]string
 	get          func(string, string) (string, error)
 	set          func(string, string, string) error
 	remove       func(string, string) error
@@ -59,7 +62,7 @@ func ForDataDir(dir, hostID string) *Store {
 	if dir == "" || hostID == "" {
 		return nil
 	}
-	return &Store{root: filepath.Join(dir, "harness-endpoints"), hostID: hostID, get: keyring.Get, set: keyring.Set, remove: keyring.Delete, publish: WriteFileAtomic}
+	return &Store{root: filepath.Join(dir, "harness-endpoints"), hostID: hostID, session: map[string]string{}, get: keyring.Get, set: keyring.Set, remove: keyring.Delete, publish: WriteFileAtomic}
 }
 
 func (s *Store) path(agent string) string { return filepath.Join(s.root, agent, "endpoint.json") }
@@ -75,7 +78,13 @@ func (s *Store) load(spec Spec) (record, bool, error) {
 	}
 	data, err := os.ReadFile(path)
 	var r record
-	if err != nil || json.Unmarshal(data, &r) != nil || r.HostID != s.hostID || r.AgentID != spec.AgentID || uuid.Validate(r.CredentialID) != nil {
+	if err != nil || json.Unmarshal(data, &r) != nil || r.HostID != s.hostID || r.AgentID != spec.AgentID {
+		return record{}, false, ErrUnavailable
+	}
+	if r.CredentialMode == "" {
+		r.CredentialMode = CredentialModeKeychain
+	}
+	if !storageModes[r.CredentialMode] || (r.CredentialMode != CredentialModeHostEnv && uuid.Validate(r.CredentialID) != nil) {
 		return record{}, false, ErrUnavailable
 	}
 	r.Profile, err = normalize(spec, r.Profile)
@@ -85,12 +94,21 @@ func (s *Store) load(spec Spec) (record, bool, error) {
 	return r, true, nil
 }
 
-func status(spec Spec, r record, found bool) Status {
+// status reports metadata only; a keychain probe never runs here, so an
+// unlocked vault is assumed for keychain profiles until a launch needs the key.
+func (s *Store) status(spec Spec, r record, found bool) Status {
 	if !found {
-		r.AuthStyle = spec.DefaultAuthStyle
-		r.Models = []string{}
+		r = record{Profile: Profile{AuthStyle: spec.DefaultAuthStyle, Models: []string{}}, CredentialMode: CredentialModeKeychain}
 	}
-	return Status{Profile: r.Profile, Configured: found, HasAPIKey: found, AuthStyles: spec.AuthStyles(), DefaultAuthStyle: spec.DefaultAuthStyle, SupportsModel: spec.ModelEnv != ""}
+	held := false
+	switch {
+	case !found, r.CredentialMode == CredentialModeHostEnv:
+	case r.CredentialMode == CredentialModeSession:
+		_, held = s.session[r.CredentialID]
+	case r.CredentialMode == CredentialModeKeychain:
+		held = true
+	}
+	return Status{Profile: r.Profile, Configured: found, HasAPIKey: found && r.CredentialMode != CredentialModeHostEnv, CredentialMode: r.CredentialMode, CredentialHeld: held, AuthStyles: spec.AuthStyles(), DefaultAuthStyle: spec.DefaultAuthStyle, SupportsModel: spec.ModelEnv != ""}
 }
 
 // Status reads metadata only. Opening Settings never unlocks a keychain.
@@ -105,11 +123,15 @@ func (s *Store) Status(agent string) (Status, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, found, err := s.load(spec)
-	return status(spec, r, found), err
+	return s.status(spec, r, found), err
 }
 
-// Save publishes one manifest pointing to an immutable vault item. Failed
-// writes only discard the staged item and never modify the live credential.
+// Save publishes one manifest. A keychain profile stages the key in the OS
+// vault before pointing the manifest at it, a session profile holds it in
+// memory only, and a hostEnv profile stores no key at all. Switching the
+// storage mode always requires the key again, so no secret moves between
+// stores. Failed writes only discard the staged key and never modify the
+// live credential.
 func (s *Store) Save(ctx context.Context, agent string, in Input) (Status, error) {
 	spec, ok := Lookup(agent)
 	if !ok {
@@ -117,6 +139,13 @@ func (s *Store) Save(ctx context.Context, agent string, in Input) (Status, error
 	}
 	if s == nil {
 		return Status{}, ErrUnavailable
+	}
+	mode, err := storageMode(in.StorageMode)
+	if err != nil {
+		return Status{}, err
+	}
+	if mode == CredentialModeHostEnv && in.APIKey != "" {
+		return Status{}, &ValidationError{"This mode stores no key. Clear the field or choose a storage mode."}
 	}
 	p, err := normalize(spec, in.Profile)
 	if err != nil {
@@ -134,23 +163,34 @@ func (s *Store) Save(ctx context.Context, agent string, in Input) (Status, error
 	if err != nil {
 		return Status{}, err
 	}
-	next := record{Profile: p, HostID: s.hostID, AgentID: agent, CredentialID: old.CredentialID}
+	next := record{Profile: p, HostID: s.hostID, AgentID: agent, CredentialMode: mode}
 	key := in.APIKey
-	if key == "" {
-		if !found {
+	switch {
+	case mode == CredentialModeHostEnv:
+		next.CredentialID = ""
+	case key != "":
+		next.CredentialID = uuid.NewString()
+	default:
+		if !found || old.CredentialMode != mode {
 			return Status{}, &ValidationError{"Enter an API key."}
 		}
 		if !sameOrigin(old.BaseURL, p.BaseURL) {
 			return Status{}, errKeyForNewOrigin()
 		}
-		key, err = s.get(old.service(), old.CredentialID)
-		if err != nil || !validKey(key) {
-			return Status{}, ErrCredential
+		next.CredentialID = old.CredentialID
+		if mode == CredentialModeSession {
+			key = s.session[old.CredentialID]
+			if !validKey(key) {
+				return Status{}, &ValidationError{"Enter an API key."}
+			}
+		} else {
+			key, err = s.get(old.service(), old.CredentialID)
+			if err != nil || !validKey(key) {
+				return Status{}, ErrCredential
+			}
 		}
-	} else {
-		next.CredentialID = uuid.NewString()
 	}
-	if strings.Contains(p.BaseURL, key) || slices.ContainsFunc(p.Models, func(id string) bool { return strings.Contains(id, key) }) {
+	if key != "" && (strings.Contains(p.BaseURL, key) || slices.ContainsFunc(p.Models, func(id string) bool { return strings.Contains(id, key) })) {
 		return Status{}, &ValidationError{"Keep credentials out of URLs and model IDs."}
 	}
 	if err := ctx.Err(); err != nil {
@@ -161,7 +201,8 @@ func (s *Store) Save(ctx context.Context, agent string, in Input) (Status, error
 	if err != nil || os.MkdirAll(filepath.Dir(path), 0o700) != nil {
 		return Status{}, ErrUnavailable
 	}
-	if in.APIKey != "" {
+	staged := in.APIKey != "" && mode != CredentialModeHostEnv
+	if mode == CredentialModeKeychain && staged {
 		if err := s.set(next.service(), next.CredentialID, in.APIKey); err != nil {
 			s.discard(next)
 			return Status{}, ErrCredential
@@ -170,20 +211,26 @@ func (s *Store) Save(ctx context.Context, agent string, in Input) (Status, error
 			s.discard(next)
 			return Status{}, ErrCredential
 		}
+	} else if mode == CredentialModeSession && staged {
+		s.session[next.CredentialID] = in.APIKey
 	}
 	if ctx.Err() != nil || s.publish(path, data) != nil {
-		if in.APIKey != "" {
+		if staged {
 			s.discard(next)
 		}
 		return Status{}, ErrUnavailable
 	}
-	if found && in.APIKey != "" {
+	if found && (next.CredentialID != old.CredentialID || mode != old.CredentialMode) {
 		s.discard(old)
 	}
-	return status(spec, next, true), nil
+	return s.status(spec, next, true), nil
 }
 
 func (s *Store) discard(r record) {
+	if r.CredentialMode == CredentialModeSession {
+		delete(s.session, r.CredentialID)
+		return
+	}
 	if err := s.remove(r.service(), r.CredentialID); err != nil && !errors.Is(err, keyring.ErrNotFound) {
 		slog.Warn("could not retire unreferenced endpoint credential", "agent", r.AgentID)
 	}
@@ -211,7 +258,7 @@ func (s *Store) Delete(agent string) (Status, error) {
 		}
 		s.discard(old)
 	}
-	return status(spec, record{}, false), nil
+	return s.status(spec, record{}, false), nil
 }
 
 func decimal(n *int) string {
@@ -241,7 +288,10 @@ func UsesHostDefault(pin, projectID string, entries []agentcreds.GatewayEntry, e
 }
 
 // Env resolves one coherent launch. The other authentication mechanisms are
-// explicitly shadowed, including credentials inherited by a child process.
+// explicitly shadowed, including credentials inherited by a child process. A
+// hostEnv profile leaves the harness's key variables untouched so the key
+// comes from this host's own environment, while still blanking the switches
+// and competing credentials that would route away from the endpoint.
 func (s *Store) Env(ctx context.Context, agent, model, effort string) (map[string]string, error) {
 	spec, ok := Lookup(agent)
 	if s == nil || !ok {
@@ -268,18 +318,28 @@ func (s *Store) Env(ctx context.Context, agent, model, effort string) (map[strin
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	key, err := s.get(r.service(), r.CredentialID)
-	if err != nil || !validKey(key) {
-		return nil, ErrCredential
-	}
 	env := map[string]string{spec.BaseURLEnv: r.BaseURL, spec.ModelEnv: r.Model}
-	for _, name := range spec.KeyEnv {
-		env[name] = ""
+	if r.CredentialMode != CredentialModeHostEnv {
+		var key string
+		if r.CredentialMode == CredentialModeSession {
+			key = s.session[r.CredentialID]
+			if !validKey(key) {
+				return nil, ErrCredentialMissing
+			}
+		} else {
+			key, err = s.get(r.service(), r.CredentialID)
+			if err != nil || !validKey(key) {
+				return nil, ErrCredential
+			}
+		}
+		for _, name := range spec.KeyEnv {
+			env[name] = ""
+		}
+		env[spec.KeyEnv[r.AuthStyle]] = key
 	}
 	for _, name := range spec.ClearEnv {
 		env[name] = ""
 	}
-	env[spec.KeyEnv[r.AuthStyle]] = key
 	if agent == "claude-code" {
 		env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = r.Haiku
 		env["ANTHROPIC_DEFAULT_SONNET_MODEL"] = r.Sonnet

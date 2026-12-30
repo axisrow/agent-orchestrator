@@ -8,12 +8,13 @@ import { CustomEndpointMethod } from "./CustomEndpointMethod";
 const remote = { target: { host: "127.0.0.1", port: 12345, user: "fixture" }, hostId: "selected" };
 const endpoint = {
 	baseUrl: "https://provider.invalid", authStyle: "bearer", model: "second", models: ["first", "second"],
-	configured: true, hasApiKey: true, haiku: "first", sonnet: "first", opus: "first", subagent: "first",
+	configured: true, hasApiKey: true, credentialMode: "keychain", credentialHeld: true,
+	haiku: "first", sonnet: "first", opus: "first", subagent: "first",
 	maxContextTokens: 1000000, autoCompactWindow: 1000000, effort: "max",
 };
 
-function show() {
-	const call = vi.fn().mockResolvedValue({ endpoint });
+function show(status = endpoint) {
+	const call = vi.fn().mockResolvedValue({ endpoint: status });
 	vi.stubGlobal("ao", { sshEndpoint: call });
 	const client = new QueryClient();
 	render(<QueryClientProvider client={client}><CustomEndpointMethod remote={remote} /></QueryClientProvider>);
@@ -34,8 +35,7 @@ it("saves the entire selected profile once, never puts the key into the query ca
 	expect(target).toEqual(remote.target);
 	expect(hostId).toBe(remote.hostId);
 	expect(action).toBe("save");
-	const { configured: _, hasApiKey: __, ...fields } = endpoint;
-	expect(body).toEqual({ ...fields, apiKey: "synthetic-only" });
+	expect(body).toEqual({ ...endpoint, configured: undefined, hasApiKey: undefined, credentialMode: undefined, credentialHeld: undefined, storageMode: "keychain", apiKey: "synthetic-only" });
 	expect(client.getMutationCache().getAll()).toHaveLength(0);
 	expect(client.getQueryCache().getAll()).toHaveLength(0);
 	await user.type(key, "new-marker");
@@ -44,6 +44,31 @@ it("saves the entire selected profile once, never puts the key into the query ca
 	expect(key).toBeRequired();
 	await user.click(screen.getByRole("button", { name: "Save" }));
 	expect(call).toHaveBeenCalledTimes(2);
+});
+
+it("saves an explicit session-only profile and explains that a restart drops the key", async () => {
+	const restarted = { ...endpoint, credentialMode: "session", credentialHeld: false };
+	const { call, user } = show(restarted);
+	expect(await screen.findByText("The session key is not kept after a restart. Enter the API key again to use this profile.")).toBeInTheDocument();
+	const key = screen.getByLabelText("API key");
+	expect(key).toBeRequired();
+	await user.click(await screen.findByLabelText("Credential storage"));
+	await user.click(screen.getByRole("menuitem", { name: "Session only" }));
+	await user.type(key, "synthetic-only");
+	await user.click(screen.getByRole("button", { name: "Save" }));
+	await waitFor(() => expect(call).toHaveBeenCalledTimes(2));
+	const [, , { body }] = call.mock.calls[1];
+	expect(body).toEqual({ ...restarted, configured: undefined, hasApiKey: undefined, credentialMode: undefined, credentialHeld: undefined, storageMode: "session", apiKey: "synthetic-only" });
+});
+
+it("saves a hostEnv profile without any key", async () => {
+	const { call, user } = show({ ...endpoint, credentialMode: "hostEnv", hasApiKey: false, credentialHeld: false });
+	const key = await screen.findByLabelText("API key");
+	expect(key).not.toBeRequired();
+	await user.click(screen.getByRole("button", { name: "Save" }));
+	await waitFor(() => expect(call).toHaveBeenCalledTimes(2));
+	const [, , { body }] = call.mock.calls[1];
+	expect(body).toEqual({ ...endpoint, configured: undefined, hasApiKey: undefined, credentialMode: undefined, credentialHeld: undefined, storageMode: "hostEnv", apiKey: undefined });
 });
 
 it("previews a reordered catalog, keeps manual IDs, preserves the default and exposes errors", async () => {

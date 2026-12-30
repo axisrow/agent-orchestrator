@@ -80,6 +80,8 @@ func endpointError(err error) error {
 		return apierr.Invalid("AGENT_ENDPOINT_UNSUPPORTED", harnessendpoint.ErrUnsupported.Error(), nil)
 	case errors.Is(err, harnessendpoint.ErrCredential):
 		return apierr.Unavailable("AGENT_ENDPOINT_CREDENTIAL", harnessendpoint.ErrCredential.Error())
+	case errors.Is(err, harnessendpoint.ErrCredentialMissing):
+		return apierr.Unavailable("AGENT_ENDPOINT_CREDENTIAL_MISSING", harnessendpoint.ErrCredentialMissing.Error())
 	case errors.Is(err, harnessendpoint.ErrKeyRejected):
 		return apierr.Invalid("AGENT_ENDPOINT_KEY_REJECTED", harnessendpoint.ErrKeyRejected.Error(), nil)
 	case errors.Is(err, harnessendpoint.ErrListingForbidden):
