@@ -94,6 +94,23 @@ function buildStoredZip(entries: { name: string; data: Buffer; deflate?: boolean
   return Buffer.concat([...parts, directory, end]);
 }
 
+// The one gate every canary run passes: child exit code (execFile rejects any
+// non-zero exit or timeout), completion marker, then the actual extracted
+// bytes. The negative canary case drives this same helper so the gate itself,
+// not a copied assertion, is what rejects a false success.
+async function expectExtractCanary(
+  childArgs: string[],
+  outDir: string,
+  extracted: { name: string; data: Buffer }[],
+): Promise<string> {
+  const { stdout } = await promisify(execFile)(process.execPath, childArgs, { timeout: 60_000 });
+  expect(stdout, "completion marker").toContain("EXTRACT_CANARY_OK");
+  for (const { name, data } of extracted) {
+    expect(await readFile(path.join(outDir, name)), name).toEqual(data);
+  }
+  return stdout;
+}
+
 describe("desktop release workflows", () => {
   const workflowsDirectory = path.join(repositoryRoot, ".github", "workflows");
   const artifactBuilder = path.join(workflowsDirectory, "build-artifacts.yml");
@@ -285,27 +302,27 @@ run: |
       await writeFile(path.join(workdir, "manifest.json"), JSON.stringify(manifest));
       // The false-success mode is a whole-process early exit mid-extraction, so
       // the extraction runs in a child whose exit code, completion marker and
-      // on-disk results the parent checks, like upstream #7238's canary.
-      const run = promisify(execFile);
-      const { stdout } = await run(
-        process.execPath,
+      // on-disk results the shared gate checks, like upstream #7238's canary.
+      await expectExtractCanary(
         [
           path.join(repositoryRoot, "frontend", "scripts", "extract-zip-canary-child.mjs"),
-          path.join(workdir, "fixture.zip"),
+          zipPath,
           path.join(workdir, "out"),
           path.join(workdir, "manifest.json"),
         ],
-        { timeout: 60_000 },
-      );
-      expect(stdout).toContain(`EXTRACT_CANARY_OK ${entries.length}`);
-      expect(
-        await readFile(path.join(workdir, "out", "pkg", "deep", "nested", "entry.txt"), "utf8"),
-      ).toBe("payload\n");
-      expect((await stat(path.join(workdir, "out", "pkg", "large", "deflated.bin"))).size).toBe(
-        large.length,
+        path.join(workdir, "out"),
+        entries,
       );
     } finally {
       await rm(workdir, { recursive: true, force: true });
     }
+  });
+
+  it("rejects a zero-exit child without the completion marker (false-success canary)", async () => {
+    // Forge's false success is exit code 0 with incomplete output; the same
+    // verification helper the real canary uses must reject it.
+    await expect(
+      expectExtractCanary(["-e", "process.exit(0)"], path.join(os.tmpdir(), "ao-canary-absent"), []),
+    ).rejects.toThrow();
   });
 });
