@@ -1,6 +1,7 @@
 package session
 
 import (
+	"encoding/json"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
@@ -29,17 +30,56 @@ func deriveKanbanPresentation(
 // directory on every Kanban derivation.
 func toContractKanbanSessionFacts(rec domain.SessionRecord, interrupted, signalCapable bool) contract.KanbanSessionFacts {
 	return contract.KanbanSessionFacts{
-		SessionFacts:      toContractSessionFacts(rec, signalCapable),
-		Interrupted:       interrupted,
-		HasArtifactOutput: rec.OutputType.HasArtifact(),
-		AutoReview:        rec.AutoReviewEnabled,
-		AutoInjectReview:  rec.AutoInjectReview,
-		AutoInjectCI:      rec.AutoInjectCI,
+		SessionFacts:        toContractSessionFacts(rec, signalCapable),
+		Interrupted:         interrupted,
+		OnlySubagentsActive: onlySubagentsActive(rec),
+		HasArtifactOutput:   rec.OutputType.HasArtifact(),
+		AutoReview:          rec.AutoReviewEnabled,
+		AutoInjectReview:    rec.AutoInjectReview,
+		AutoInjectCI:        rec.AutoInjectCI,
 		// Only a person's prompt resumes a done session. LatestInteractionAt
 		// also counts messages from other sessions, such as an orchestrator's
 		// note after the merge, which must leave the session done.
 		HumanPromptAt: rec.Metadata.LatestUserPromptAt,
 	}
+}
+
+// parentActivityFacts is the launch-scoped slice of the native hook-fact blob
+// (ClaudeActivityFacts / CodexActivityFacts) that records the parent turn's
+// own state. The displayed Activity merges the parent with its running
+// subagents, so without it an idle parent with live children is
+// indistinguishable from a working one.
+type parentActivityFacts struct {
+	LaunchID    string               `json:"launchId"`
+	ParentState domain.ActivityState `json:"parentState"`
+}
+
+// onlySubagentsActive reports that the session reads active only because its
+// subagents run while its own worker sits idle. The facts are launch-scoped:
+// a blob from an earlier launch, a damaged blob, or a harness that keeps none
+// leaves the displayed activity authoritative, so the AO-loop phrases keep
+// today's meaning.
+func onlySubagentsActive(rec domain.SessionRecord) bool {
+	if rec.Activity.State != domain.ActivityActive {
+		return false
+	}
+	var blob string
+	switch rec.Harness {
+	case domain.HarnessClaudeCode:
+		blob = rec.Metadata.ClaudeActivityFacts
+	case domain.HarnessCodex:
+		blob = rec.Metadata.CodexActivityFacts
+	default:
+		return false
+	}
+	if blob == "" || rec.Metadata.RuntimeLaunchID == "" {
+		return false
+	}
+	var facts parentActivityFacts
+	if err := json.Unmarshal([]byte(blob), &facts); err != nil {
+		return false
+	}
+	return facts.LaunchID == rec.Metadata.RuntimeLaunchID && facts.ParentState == domain.ActivityIdle
 }
 
 // prSettledAt is when a merged or closed PR reached that state; zero while it
