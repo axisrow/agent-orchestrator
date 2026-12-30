@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { EndpointInput, EndpointStatus } from "../../../../shared/host-snapshot";
+import { agentAccountProviderNames } from "../../../hooks/useAgentAccounts";
 import { requestEndpoint, useRefreshAfterEndpointChange, type EndpointTarget } from "../../../hooks/useAgentEndpoint";
 import { Button } from "../../ui/button";
 import { Input } from "../../ui/input";
@@ -12,7 +13,7 @@ export function SshEndpointAccount({ connection }: { connection: SshRead }) {
 	const remote = useMemo(() => ({ target: connection.target, hostId: connection.snapshot.hostId }), [connection]);
 	if (connection.snapshot.endpointAgent !== "claude-code") return null;
 	return <section className="space-y-3">
-		<h2 className="font-medium">Claude Code · {t("settings.harness.account")}</h2>
+		<h2 className="font-medium">{agentAccountProviderNames.claude} · {t("settings.harness.account")}</h2>
 		<CustomEndpointMethod key={JSON.stringify([remote, connection.checkedAt])} remote={remote} />
 	</section>;
 }
@@ -132,7 +133,7 @@ export function CustomEndpointMethod({ remote, onLogin }: { remote?: EndpointTar
 		<p className="text-xs text-muted-foreground">{t("endpoint.scope")}</p>
 		<fieldset disabled={busy || confirm} className="grid min-w-0 grid-cols-2 gap-3">
 			<label className={field + " col-span-2"}>{t("settings.gateway.baseUrl")}
-				<Input type="url" required spellCheck={false} autoCorrect="off" maxLength={2048} value={draft.baseUrl} placeholder="https://gateway.example.com"
+				<Input type="url" required spellCheck={false} autoCorrect="off" maxLength={2048} value={draft.baseUrl} placeholder={t("settings.gateway.baseUrlHint")}
 					onChange={event => {
 						if (endpointOrigin(event.target.value) !== endpointOrigin(draft.baseUrl) && password.current) password.current.value = "";
 						update({ baseUrl: event.target.value });
