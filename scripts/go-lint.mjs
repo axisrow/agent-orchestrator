@@ -9,7 +9,7 @@ import { realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const GOLANGCI_LINT_MODULE = 'github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.13.2';
+export const GOLANGCI_LINT_MODULE = 'github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.14.0';
 
 export const MIN_CONCURRENCY = 1;
 export const MAX_CONCURRENCY = 64;
