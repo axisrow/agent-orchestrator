@@ -155,6 +155,12 @@ func TestLocalHostLifecycleResumesWithoutDuplicateOwnership(t *testing.T) {
 	if err != nil || !ok || heldM2.Status != domain.BatchIntakeClaimed || heldM2.AttemptCount != 1 {
 		t.Fatalf("held M2 = %#v ok=%v err=%v, want the expired lease held durably", heldM2, ok, err)
 	}
+	if applied, err := store.CompleteBatchIntakeItem(ctx, first.ID, first.AttemptCount, session, restartAt); err != nil || !applied {
+		t.Fatalf("settle M1: applied=%v err=%v", applied, err)
+	}
+	if applied, err := store.CompleteBatchIntakeItem(ctx, first.ID, first.AttemptCount, session, restartAt); err != nil || applied {
+		t.Fatalf("M1 settled twice: applied=%v err=%v", applied, err)
+	}
 
 	// The one explicitly confirmed no-effect release returns M2 to pending
 	// for exactly one retry as attempt two; a stale or repeated release is
@@ -177,6 +183,9 @@ func TestLocalHostLifecycleResumesWithoutDuplicateOwnership(t *testing.T) {
 	}
 	if applied, err := store.CompleteBatchIntakeItem(ctx, retried.ID, retried.AttemptCount, session, restartAt); err != nil || !applied {
 		t.Fatalf("settle M2 retry: applied=%v err=%v", applied, err)
+	}
+	if applied, err := store.CompleteBatchIntakeItem(ctx, retried.ID, retried.AttemptCount, session, restartAt); err != nil || applied {
+		t.Fatalf("settled M2 retry settled twice: applied=%v err=%v", applied, err)
 	}
 
 	// The rest drains in stored order, each task gated, launched and settled once.
@@ -217,7 +226,8 @@ func TestLocalHostLifecycleResumesWithoutDuplicateOwnership(t *testing.T) {
 	// and the one pre-start retry visible only in M2's attempt count.
 	rollup, err := store.BatchIntakeRollup(ctx, mvpBatch)
 	if err != nil || rollup != (domain.BatchIntakeRollup{Done: 6}) {
-		t.Fatalf("final rollup = %+v err=%v, want 6 done", rollup, err)
+		dump, _ := store.ListBatchIntakeItems(ctx, mvpBatch)
+		t.Fatalf("final rollup = %+v err=%v, rows=%+v", rollup, err, dump)
 	}
 	rows, err = store.ListBatchIntakeItems(ctx, mvpBatch)
 	if err != nil || len(rows) != 6 {
