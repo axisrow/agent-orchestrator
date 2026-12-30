@@ -130,9 +130,12 @@ session_provision_attempts:9019
 app_settings_codex_proxy_url:20261214104948241
 qa_run:20261222155917961
 qa_run_session:20261223060330647
+pr_passport:20261226153152049
+passport_head_usage:20261226175403878
 review_run_started_at:20261226175458961
 batch_intake:20261228110000000
-batch_intake_plan_facts:20261229000000000"
+batch_intake_plan_facts:20261229000000000
+session_task_role:9020"
 
 is_fork_suffix() {
   printf '%s\n' "$FORK_SUFFIXES" | grep -qx "$1"

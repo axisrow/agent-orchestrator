@@ -489,6 +489,17 @@ func TestDeriveKanbanPresentationSinglePR(t *testing.T) {
 			want:       contract.DisplayCIFailing,
 		},
 		{
+			name: "only a running subagent does not read as fixing ci",
+			session: contract.KanbanSessionFacts{
+				SessionFacts:        contract.SessionFacts{Activity: contract.ActivityActive},
+				OnlySubagentsActive: true,
+				AutoInjectCI:        true,
+			},
+			pr:         contract.KanbanPRFacts{URL: "pr/1", CI: contract.CIFailing},
+			wantColumn: contract.KanbanValidating,
+			want:       contract.DisplayCIFailing,
+		},
+		{
 			name:       "failing ci on a draft with auto-fix off says ci failing",
 			pr:         contract.KanbanPRFacts{URL: "pr/1", Draft: true, CI: contract.CIFailing},
 			wantColumn: contract.KanbanValidating,
@@ -510,6 +521,20 @@ func TestDeriveKanbanPresentationSinglePR(t *testing.T) {
 		{
 			name:    "an ao changes request with auto-inject on but worker idle needs review",
 			session: contract.KanbanSessionFacts{AutoInjectReview: true},
+			pr: contract.KanbanPRFacts{
+				URL:       "pr/1",
+				ReviewRun: contract.KanbanReviewRunFacts{Present: true, ChangesRequested: true},
+			},
+			wantColumn: contract.KanbanValidating,
+			want:       contract.DisplayNeedsReview,
+		},
+		{
+			name: "only a running subagent does not read as addressing an ao changes request",
+			session: contract.KanbanSessionFacts{
+				SessionFacts:        contract.SessionFacts{Activity: contract.ActivityActive},
+				OnlySubagentsActive: true,
+				AutoInjectReview:    true,
+			},
 			pr: contract.KanbanPRFacts{
 				URL:       "pr/1",
 				ReviewRun: contract.KanbanReviewRunFacts{Present: true, ChangesRequested: true},
@@ -655,6 +680,20 @@ func TestDeriveKanbanPresentationSinglePR(t *testing.T) {
 			want:       contract.DisplayCommented,
 		},
 		{
+			name: "only a running subagent does not read as addressing external comments",
+			session: contract.KanbanSessionFacts{
+				SessionFacts:        contract.SessionFacts{Activity: contract.ActivityActive},
+				OnlySubagentsActive: true,
+				AutoInjectReview:    true,
+			},
+			pr: contract.KanbanPRFacts{
+				URL:            "pr/1",
+				ExternalReview: contract.KanbanExternalReviewFacts{Comments: true},
+			},
+			wantColumn: contract.KanbanNeedsReview,
+			want:       contract.DisplayCommented,
+		},
+		{
 			name: "an external changes request nobody is addressing requests changes",
 			pr: contract.KanbanPRFacts{
 				URL:            "pr/1",
@@ -681,6 +720,21 @@ func TestDeriveKanbanPresentationSinglePR(t *testing.T) {
 		{
 			name:    "an external changes request with auto-inject on but worker idle requests changes",
 			session: contract.KanbanSessionFacts{AutoInjectReview: true},
+			pr: contract.KanbanPRFacts{
+				URL:            "pr/1",
+				Review:         contract.ReviewChangesRequest,
+				ExternalReview: contract.KanbanExternalReviewFacts{ChangesRequested: true},
+			},
+			wantColumn: contract.KanbanNeedsReview,
+			want:       contract.DisplayChangesRequested,
+		},
+		{
+			name: "only a running subagent does not read as addressing an external changes request",
+			session: contract.KanbanSessionFacts{
+				SessionFacts:        contract.SessionFacts{Activity: contract.ActivityActive},
+				OnlySubagentsActive: true,
+				AutoInjectReview:    true,
+			},
 			pr: contract.KanbanPRFacts{
 				URL:            "pr/1",
 				Review:         contract.ReviewChangesRequest,

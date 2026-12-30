@@ -167,6 +167,12 @@ type SessionMetadata struct {
 	// Permissions pins the resolved launch policy independently of future project defaults.
 	Permissions PermissionMode `json:"permissions,omitempty"`
 
+	// TaskRole records the spawn-time task role (implementation default, qa)
+	// durably. ports.SpawnConfig.TaskRole is not persisted anywhere else, and
+	// issue duplicate admission needs to tell a QA session row from a
+	// development holder after a restart. Spawn-fixed: no UPDATE path changes it.
+	TaskRole TaskRole `json:"-"`
+
 	Branch            string `json:"branch,omitempty"`
 	WorkspacePath     string `json:"workspacePath,omitempty"`
 	WorkspaceRepoPath string `json:"workspaceRepoPath,omitempty"`

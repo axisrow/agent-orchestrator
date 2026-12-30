@@ -1,6 +1,9 @@
 package sqlite
 
 import (
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -77,9 +80,12 @@ var forkLocalMigrations = []string{
 	"pr_summary_cdc",
 	"qa_run",
 	"qa_run_session",
+	"pr_passport",
+	"passport_head_usage",
 	"review_run_started_at",
 	"batch_intake",
 	"batch_intake_plan_facts",
+	"session_task_role",
 	// "app_settings_scm_proxy_url" first shipped as 9014 in open PR #116; PR
 	// #113 claimed the same number in flight, so the file renumbered to 9015
 	// before merge (neither number reached an install).
@@ -169,6 +175,87 @@ func TestReservedRangeIsFreeOfUpstreamMigrations(t *testing.T) {
 				"an install that already applied the fork file silently skips the upstream one. "+
 				"Renumber the fork file to a fresh reserved version and repair live DBs instead.",
 				e.Name(), fork, version)
+		}
+	}
+}
+
+// canonicalMappings parses the CANONICAL_LIST block of the sync fixer
+// (local/toolbox/ao-fix-migration-collision.sh) into suffix → version.
+func canonicalMappings(t *testing.T) map[string]int64 {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "local", "toolbox", "ao-fix-migration-collision.sh"))
+	if err != nil {
+		t.Fatalf("read migration collision fixer: %v", err)
+	}
+	canonical := map[string]int64{}
+	inList := false
+	for _, line := range strings.Split(string(raw), "\n") {
+		if !inList && !strings.HasPrefix(line, `CANONICAL_LIST="`) {
+			continue
+		}
+		if !inList {
+			line = strings.TrimPrefix(line, `CANONICAL_LIST="`)
+			inList = true
+		}
+		last := strings.HasSuffix(line, `"`)
+		entry := strings.TrimSuffix(line, `"`)
+		if entry != "" {
+			name, version, found := strings.Cut(entry, ":")
+			if !found {
+				t.Fatalf("CANONICAL_LIST entry %q is not suffix:version", entry)
+			}
+			n, err := strconv.ParseInt(version, 10, 64)
+			if err != nil {
+				t.Fatalf("CANONICAL_LIST entry %q has a non-numeric version: %v", entry, err)
+			}
+			canonical[name] = n
+		}
+		if last {
+			break
+		}
+	}
+	return canonical
+}
+
+// TestForkMigrationsHaveCanonicalMappings pins the sync fixer's mapping to
+// forkLocalMigrations: a suffix without a CANONICAL_LIST entry loses its
+// reserved number to the fixer's auto-rename on the next sync rebase, which
+// re-burns the number on live installs — the hazard the reserved range
+// exists to prevent. Every suffix must be mapped, and to the version its
+// migration file actually carries.
+func TestForkMigrationsHaveCanonicalMappings(t *testing.T) {
+	canonical := canonicalMappings(t)
+	entries, err := migrationsFS.ReadDir("migrations")
+	if err != nil {
+		t.Fatalf("read migrations dir: %v", err)
+	}
+	versions := map[string]int64{}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		version, err := migrationFileNameVersion(e.Name())
+		if err != nil {
+			continue
+		}
+		name := e.Name()
+		if idx := strings.Index(name, "_"); idx >= 0 {
+			versions[name[idx+1:strings.LastIndex(name, ".")]] = version
+		}
+	}
+	for _, suffix := range forkLocalMigrations {
+		version, mapped := canonical[suffix]
+		if !mapped {
+			t.Errorf("fork migration %q has no canonical mapping in the sync fixer's CANONICAL_LIST: "+
+				"the next sync would auto-rename %d_%s.sql to a fresh reserved number and re-burn it "+
+				"on live installs. Add %q to CANONICAL_LIST in local/toolbox/ao-fix-migration-collision.sh.",
+				suffix, versions[suffix], suffix, suffix)
+			continue
+		}
+		if version != versions[suffix] {
+			t.Errorf("fork migration %q is mapped to version %d in CANONICAL_LIST but its file carries %d: "+
+				"a canonical number is the number of first publication and must never change.",
+				suffix, version, versions[suffix])
 		}
 	}
 }
