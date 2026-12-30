@@ -367,3 +367,51 @@ func TestPRSubscriptionDeliversNote(t *testing.T) {
 		t.Fatalf("note missing from wake: %v", msg.msgs)
 	}
 }
+
+func TestPRSubscriptionDeniedDeliveryKeepsWatchAndIndependentReactions(t *testing.T) {
+	st := newFakeStore()
+	// A manual-only Claude session before its authorization gate: every guard
+	// write is refused with SuppressedStartupPending/ErrAgentAuthRequired. The
+	// refusal is an expected state, not a failure.
+	protected := idleWatcher("manual-1")
+	protected.Metadata.RuntimeLaunchID = domain.ManualClaudeLaunchPrefix + "1"
+	st.sessions["manual-1"] = protected
+	st.sessions["w-1"] = idleWatcher("w-1")
+
+	prURL := "https://github.com/mer/repo/pull/12"
+	head := "a111111111111111111111111111111111111111"
+	// The protected session's watch was created first, so the evaluation loop
+	// reaches it before the independent one.
+	denied := watchSub("manual-1", head, domain.PREventCIFinished)
+	denied.ID = "sub_denied"
+	denied.CreatedAt = time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	seedWatch(t, st, denied)
+	normal := watchSub("w-1", head, domain.PREventCIFinished)
+	normal.ID = "sub_normal"
+	normal.CreatedAt = time.Date(2026, 12, 30, 10, 1, 0, 0, time.UTC)
+	seedWatch(t, st, normal)
+
+	sink := &fakeNotificationSink{}
+	m := New(st, &fakeMessenger{},
+		WithClock(func() time.Time { return time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC) }),
+		WithNotificationSink(sink))
+
+	obs := watchObservation(prURL, head, "passing", head)
+	obs.Mergeability.State = "mergeable"
+
+	// One observation reacting on the protected session: its watch stays
+	// deferred behind the guard, the independent watch on the same PR still
+	// fires, and the notification reaction still runs.
+	if err := m.ApplySCMObservation(ctx, "manual-1", obs); err != nil {
+		t.Fatalf("a denied delivery made the observation fatal: %v", err)
+	}
+	if st.subs["sub_denied"].Status != domain.PRSubscriptionActive {
+		t.Fatalf("denied watch status = %q, want still active", st.subs["sub_denied"].Status)
+	}
+	if st.subs["sub_normal"].Status != domain.PRSubscriptionFired || st.subs["sub_normal"].FiredEvent != domain.PREventCIFinished {
+		t.Fatalf("independent watch = %s/%s, want fired/ci_finished", st.subs["sub_normal"].Status, st.subs["sub_normal"].FiredEvent)
+	}
+	if len(sink.intents) == 0 {
+		t.Fatal("the observation's notification reaction was skipped")
+	}
+}

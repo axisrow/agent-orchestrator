@@ -45,12 +45,20 @@ func (m *Manager) applyPRSubscriptions(ctx context.Context, o ports.SCMObservati
 	}
 	now := m.clock().UTC()
 	prLabel := prIdentity(scmToPRObservation(o))
+	// The watches are independent: one watch's failure must not starve the
+	// others, so the loop keeps going and the first real error surfaces after
+	// every watch has had its pass. An expected guard refusal produces no
+	// error at all and reaches here as a plain defer.
+	var firstErr error
 	for _, sub := range subs {
 		if err := m.evaluatePRSubscription(ctx, store, sub, o, prURL, prLabel, now); err != nil {
-			return err
+			if firstErr == nil {
+				firstErr = err
+			}
+			slog.Default().Warn("lifecycle: PR watch evaluation failed", "subscription", sub.ID, "pr", prURL, "err", err)
 		}
 	}
-	return nil
+	return firstErr
 }
 
 // evaluatePRSubscription reaches at most one conclusion per watch per
@@ -205,6 +213,15 @@ func (m *Manager) firePRSubscription(
 	msg := formatPRWatchMessage(sub, event, summary, prURL)
 	outcome, err := m.sendOnce(ctx, sub.SessionID, prURL, key, sig, msg, 0, true)
 	if err != nil {
+		if outcome == sendOnceSuppressed {
+			// An expected guard refusal — a manual-only session sitting behind
+			// its authorization gate (SuppressedStartupPending/
+			// ErrAgentAuthRequired), a blocked session, a needs-input prompt:
+			// the watch stays active and retries on a later poll, and the
+			// observation continues with the other watches and reactions. The
+			// guard itself stays in charge: no delivery, no launch.
+			return nil
+		}
 		return err
 	}
 	if outcome != sendOnceAccounted {
