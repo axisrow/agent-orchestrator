@@ -1446,10 +1446,17 @@ func workflowTestID(name string) int64 {
 // the coordinate dropSupersededWorkflowRuns matches reruns on (upstream
 // #13718).
 func actionsCheckRunAt(workflow, name, conclusion string, id, runNumber, runAttempt float64) map[string]any {
+	return actionsCheckRunWithEvent("push", workflow, name, conclusion, id, runNumber, runAttempt)
+}
+
+// actionsCheckRunWithEvent overrides the triggering event: run identity is
+// (workflow databaseId, event), so two events of one workflow supersede
+// independently.
+func actionsCheckRunWithEvent(event, workflow, name, conclusion string, id, runNumber, runAttempt float64) map[string]any {
 	n := actionsCheckRun(workflow, name, conclusion, id)
 	n["checkSuite"] = map[string]any{
 		"workflowRun": map[string]any{
-			"event":      "push",
+			"event":      event,
 			"runNumber":  runNumber,
 			"runAttempt": runAttempt,
 			"workflow":   map[string]any{"databaseId": workflowTestID(workflow)},
@@ -1461,13 +1468,16 @@ func actionsCheckRunAt(workflow, name, conclusion string, id, runNumber, runAtte
 // Upstream #13718: a re-run of the same workflow (a newer runNumber)
 // supersedes every job of the older run — including jobs the new run does not
 // re-create (a gate retired from the workflow, a path-filtered matrix that
-// shrank). The orphaned rows from the superseded run must not pin the verdict;
-// a run without workflow metadata stays conservative on unknown.
+// shrank). The orphaned rows from the superseded run must not pin the verdict.
+// Supersession is scoped to one workflow+event identity: another workflow's
+// newest failing gate and a metadata-less run stay required (fail closed on
+// unknown).
 func TestCISummarySupersededWorkflowRunDropsOrphanedJobs(t *testing.T) {
 	cases := []struct {
-		name   string
-		nodes  []map[string]any
-		wantCI domain.CIState
+		name       string
+		nodes      []map[string]any
+		wantCI     domain.CIState
+		wantFailed []string
 	}{
 		{
 			name: "newer run drops orphaned cancelled gate job from superseded run",
@@ -1518,6 +1528,42 @@ func TestCISummarySupersededWorkflowRunDropsOrphanedJobs(t *testing.T) {
 			wantCI: domain.CIPassing,
 		},
 		{
+			// MAYA-131: dropping workflow A's superseded rows must not lose
+			// workflow B's real, still-newest failing gate — it stays required.
+			name: "an independent workflow's failing gate stays required while another workflow is superseded",
+			nodes: []map[string]any{
+				actionsCheckRunAt("Go", "lint", "FAILURE", 1, 1, 1),
+				actionsCheckRunAt("Go", "lint", "SUCCESS", 20, 2, 1),
+				actionsCheckRunAt("Frontend", "build", "FAILURE", 2, 1, 1),
+			},
+			wantCI:     domain.CIFailing,
+			wantFailed: []string{"build"},
+		},
+		{
+			// MAYA-131: identity is (workflow databaseId, event). A newer push
+			// run must not supersede a failing scheduled gate of the same
+			// workflow — if the event left the key, this case would read passing.
+			name: "a newer run of one event does not supersede another event of the same workflow",
+			nodes: []map[string]any{
+				actionsCheckRunWithEvent("push", "CI", "changes", "SUCCESS", 20, 2, 1),
+				actionsCheckRunWithEvent("schedule", "CI", "nightly-gate", "FAILURE", 2, 1, 1),
+			},
+			wantCI:     domain.CIFailing,
+			wantFailed: []string{"nightly-gate"},
+		},
+		{
+			// MAYA-131: without workflow metadata the run cannot be matched to
+			// its reruns, so it is always kept — a failing such check fails the
+			// set rather than silently disappearing behind a green newer run.
+			name: "a metadata-less failing check is kept and fails closed",
+			nodes: []map[string]any{
+				actionsCheckRun("Ghost", "external", "FAILURE", 9),
+				actionsCheckRunAt("CI", "changes", "SUCCESS", 20, 2, 1),
+			},
+			wantCI:     domain.CIFailing,
+			wantFailed: []string{"external"},
+		},
+		{
 			name: "a run without workflow metadata is always kept and stays conservative",
 			nodes: []map[string]any{
 				actionsCheckRun("CI", "ci-ok", "CANCELLED", 2),
@@ -1535,6 +1581,16 @@ func TestCISummarySupersededWorkflowRunDropsOrphanedJobs(t *testing.T) {
 			obs := scmObservationFromGraphQL(ports.SCMPRRef{Repo: ports.SCMRepo{Provider: "github", Host: "github.com", Owner: "octocat", Name: "hello", Repo: "octocat/hello"}, Number: 42}, pr)
 			if obs.CI.Summary != string(tc.wantCI) {
 				t.Fatalf("observer CI summary = %q, want %q", obs.CI.Summary, tc.wantCI)
+			}
+			if tc.wantFailed == nil {
+				return
+			}
+			var failed []string
+			for _, ch := range obs.CI.FailedChecks {
+				failed = append(failed, ch.Name)
+			}
+			if !slices.Equal(failed, tc.wantFailed) {
+				t.Fatalf("failed checks = %v, want %v", failed, tc.wantFailed)
 			}
 		})
 	}
