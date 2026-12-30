@@ -507,9 +507,13 @@ func TestRepoForTrackedPRWithoutReposOrIdentity(t *testing.T) {
 	if repoFullName(repo) != "o/r" {
 		t.Fatalf("resolved repo = %q, want o/r", repoFullName(repo))
 	}
-	repo, ok = repoForTrackedPR(knownPR(1), []ports.SCMRepo{testRepo})
-	if !ok || repoFullName(repo) != "o/r" {
-		t.Fatalf("single-candidate path must keep resolving o/r, got ok=%v repo=%q", ok, repoFullName(repo))
+	repo, ok = repoForTrackedPR(bare, []ports.SCMRepo{testRepo})
+	if !ok {
+		t.Fatal("single candidate repo must resolve a bare PR via len(repos)==1")
+	}
+	if repo.Provider != testRepo.Provider || repo.Host != testRepo.Host ||
+		repo.Owner != testRepo.Owner || repo.Name != testRepo.Name || repo.Repo != testRepo.Repo {
+		t.Fatalf("resolved repo = %#v, want %#v", repo, testRepo)
 	}
 }
 
