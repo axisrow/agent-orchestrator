@@ -60,7 +60,9 @@ When showing or demoing frontend changes, run `ao preview [url]` from inside the
 
 ### Desktop lab (running the real Electron app for UI review)
 
-For visual verification that needs the real app rather than `ao preview` or `dev:web`, run the checkout in an isolated worktree against scratch data. Never use the invoking working tree (it may hold unrelated uncommitted work) and never touch the user's real `~/.ao` data.
+For routine frontend screenshots, GIFs, and renderer visual verification, use the headless web path by default (`npm run web:capture` or `npm run web:preview` in `frontend/` — picks a free loopback port, applies the Rosé Pine dark theme at a fixed viewport, strips `AO_*` env vars, and never touches `~/.ao`).
+
+For visual verification that needs the real app rather than `ao preview` or the headless web path, run the checkout in an isolated worktree against scratch data. Never use the invoking working tree (it may hold unrelated uncommitted work) and never touch the user's real `~/.ao` data.
 
 ```bash
 git worktree add /tmp/ao-lab <branch>   # the PR branch under review

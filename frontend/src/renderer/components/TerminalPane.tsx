@@ -46,7 +46,7 @@ import { useWorkspaceQuery, workspaceQueryKeyForHost } from "../hooks/useWorkspa
 import { useRestoreSession } from "../hooks/useRestoreSession";
 import { useShellTerminals } from "../hooks/useShellTerminals";
 import { useCloudCp } from "../hooks/useCloudCp";
-import { terminalResetNonce, useTerminalResetStore } from "../stores/terminal-reset-store";
+import { terminalResetNonce, terminalStallNonce, useTerminalResetStore } from "../stores/terminal-reset-store";
 import { createCloudTerminalMux } from "../lib/cloud-terminal-mux";
 import { LazyChunkBoundary } from "./LazyChunkBoundary";
 
@@ -187,16 +187,26 @@ function terminalPropsMatch(left: TerminalPaneProps, right: TerminalPaneProps): 
 	);
 }
 
+// `resetNonce` and `stallNonce` arrive as parameters on purpose. React Compiler
+// memoizes this call on its arguments, so a nonce fetched from the store in here
+// would be frozen between renders for as long as the pane's target stays the
+// same object, and a bump would never reach a cache key. The pane subscribes to
+// both and passes their current values in.
 function cacheDescriptor(
 	session: WorkspaceSession | undefined,
 	terminalTarget: TerminalTarget | undefined,
-	terminalGeneration?: string,
+	terminalGeneration: string | undefined,
+	resetNonce: number,
+	stallNonce: number,
 ): TerminalCacheDescriptor | null {
 	if (terminalTarget?.kind === "shell") {
 		if (!terminalTargetBelongsToSession(terminalTarget, session?.id)) return null;
 		const ownerKey = `shell:${session?.id ?? "standalone"}:${terminalTarget.handleId}`;
+		// Keyed on the shell's own handle: a write-stall rebuild replaces the
+		// wedged shell, and only it. A standalone shell has no session, and the
+		// session's agent terminal is not implicated by a stalled shell.
 		return {
-			cacheKey: `${ownerKey}|handle:${terminalTarget.handleId}|generation:${terminalTarget.generation}`,
+			cacheKey: `${ownerKey}|handle:${terminalTarget.handleId}|generation:${terminalTarget.generation}|stall:${stallNonce}`,
 			generation: terminalTarget.generation,
 			handleId: terminalTarget.handleId,
 			kind: "shell",
@@ -218,7 +228,6 @@ function cacheDescriptor(
 	// while `generation` stays the raw value the workspace reconcile loop compares
 	// against session.terminalGeneration — so a restore does not look like a
 	// generation change that would dispose the fresh terminal on the next render.
-	const nonce = terminalResetNonce(session.id);
 	// The worker epoch is deliberately NOT in the cache key. A fresh cloud session
 	// attaches optimistically before its worker is up, when the epoch is still
 	// unknown; the moment the worker comes online the polled epoch flips from
@@ -227,8 +236,10 @@ function cacheDescriptor(
 	// reconcile loop instead disposes a worker terminal when its epoch moves
 	// BETWEEN two known values (a genuine re-provision), and a restore rebuilds via
 	// the nonce, so the key only needs the restore nonce to force a clean re-mint.
+	// The stall nonce is keyed by this terminal's own handle: a write-stall
+	// rebuild remounts the agent terminal that stalled and nothing else.
 	return {
-		cacheKey: `${ownerKey}|handle:${handleId}|reset:${nonce}`,
+		cacheKey: `${ownerKey}|handle:${handleId}|reset:${resetNonce}|stall:${stallNonce}`,
 		generation,
 		handleId,
 		kind: "worker",
@@ -409,7 +420,14 @@ export function TerminalCacheProvider({
 			// of the cached one whose cursor still points at the dead epoch's replay
 			// position. Without this the rebuilt mux dials `after=<stale>` and the new
 			// epoch (which replays from 0) never sends output, so the pane never opens.
-			const factoryKey = `${paneSession.id}:${kind}:${identity}:${terminalResetNonce(paneSession.id)}`;
+			// A write-stall rebuild mounts an empty xterm. Keying on that terminal's
+			// stall nonce hands it a factory with a fresh cursor, so the replay
+			// repaints the pane instead of resuming past its own history.
+			const stallHandle =
+				terminalTarget?.kind === "shell" || terminalTarget?.kind === "reviewer"
+					? terminalTarget.handleId
+					: paneSession.terminalHandleId;
+			const factoryKey = `${paneSession.id}:${kind}:${identity}:${terminalResetNonce(paneSession.id)}:${terminalStallNonce(stallHandle)}`;
 			const cached = cloudMuxFactoriesRef.current.get(factoryKey);
 			if (cached) return cached;
 			const sessionId = paneSession.id;
@@ -853,12 +871,24 @@ export function TerminalPane({
 	// a fresh mount against the new worker epoch. Reading through the store hook is
 	// what makes the bump reactive; cacheDescriptor/resolveCreateMux read the same
 	// value non-reactively. Placed above the early returns so the hook order is
-	// stable regardless of the render path.
-	useTerminalResetStore((state) => (session?.id ? (state.nonces[session.id] ?? 0) : 0));
-	const terminalKey =
+	// stable regardless of the render path. The value is handed to
+	// cacheDescriptor as a parameter rather than read from the store in there:
+	// React Compiler memoizes that call on its arguments, so only an argument
+	// can carry a bump into a cache key.
+	const resetNonce = useTerminalResetStore((state) => (session?.id ? (state.nonces[session.id] ?? 0) : 0));
+	// Same for the stall nonce of the handle this pane attaches by, which a
+	// write-stall rebuild bumps for that terminal alone. It is also part of the
+	// non-cached AttachedTerminal key (remote-worker and reviewer panes bypass
+	// the retained cache), so the rebuild replaces those terminals too.
+	const terminalHandleId =
 		terminalTarget?.kind === "reviewer" || terminalTarget?.kind === "shell"
 			? terminalTarget.handleId
-			: `${session?.terminalHandleId ?? "empty"}:${session?.terminalGeneration ?? ""}`;
+			: (session?.terminalHandleId ?? "");
+	const stallNonce = useTerminalResetStore((state) => state.stallNonces[terminalHandleId] ?? 0);
+	const terminalKey =
+		terminalTarget?.kind === "reviewer" || terminalTarget?.kind === "shell"
+			? `${terminalTarget.handleId}:${stallNonce}`
+			: `${session?.terminalHandleId ?? "empty"}:${session?.terminalGeneration ?? ""}:${stallNonce}`;
 
 	if (!window.ao) {
 		// A standalone shell has no agent and no branch, so it previews as a plain
@@ -943,7 +973,7 @@ export function TerminalPane({
 		onInputRequestResult,
 		createMux,
 	};
-	const descriptor = cacheDescriptor(session, terminalTarget, terminalGeneration);
+	const descriptor = cacheDescriptor(session, terminalTarget, terminalGeneration, resetNonce, stallNonce);
 	// The retained cache validates shells against the local daemon's shell list.
 	// A caller-owned transport may belong to another host.
 	if (cache && descriptor && !createMux) {
@@ -1362,14 +1392,6 @@ function AttachedTerminal({
 		};
 	}, [terminal, handleId, attach, attachSession?.id]);
 
-	if (initFailed) {
-		return (
-			<div className="terminal-surface grid h-full place-items-center p-4 font-mono text-xs text-terminal-plate-dim">
-				{t("terminal.initFailed")}
-			</div>
-		);
-	}
-
 	// A cloud pane that hit the connect-failure breaker (ticket minted but the
 	// WebSocket kept failing) shows a dedicated retryable overlay instead of the
 	// generic banner. Any other error (PTY crash, pane error) keeps the banner.
@@ -1457,6 +1479,14 @@ function AttachedTerminal({
 	const coverLabel = switchingLabel ?? switchingHeldRef.current;
 	const switchingCover = Boolean(coverLabel) && !hasVisibleContent && state !== "exited" && state !== "error";
 	const showEndedState = showEndedStatePreview && !isBoxComingUp && !session?.cloud && !booting && !coverLabel;
+
+	if (initFailed) {
+		return (
+			<div className="terminal-surface grid h-full place-items-center p-4 font-mono text-xs text-terminal-plate-dim">
+				{t("terminal.initFailed")}
+			</div>
+		);
+	}
 
 	return (
 		<div className="terminal-surface flex h-full min-h-0 flex-col" data-testid="session-terminal">

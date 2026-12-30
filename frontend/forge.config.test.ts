@@ -99,6 +99,17 @@ describe("native runtime resources", () => {
 	it("does not bundle tmux on Windows", () => {
 		expect(extraResourcesForPlatform("win32")).not.toContain("tmux");
 	});
+
+	it.skipIf(process.platform !== "darwin")("rejects a broken Electron bundle in postPackage before running any bundled command", async () => {
+		const contents = join(fixtureDir, "Preview.app", "Contents");
+		mkdirSync(contents, { recursive: true });
+		writeFileSync(join(contents, "Info.plist"), '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleName</key><string>Agent Orchestrator</string></dict></plist>');
+		await expect(config.hooks?.postPackage?.({} as never, {
+			platform: "darwin",
+			arch: "arm64",
+			outputPaths: [fixtureDir],
+		})).rejects.toThrow("packaged macOS app layout verification failed");
+	});
 });
 
 type MacSignOptions = {
@@ -128,6 +139,30 @@ afterEach(() => {
 	vi.resetModules();
 	sealDmg.mockReset();
 	verifyDmg.mockReset().mockImplementation(async () => undefined);
+});
+
+describe("opt-in local QA Preview package identity", () => {
+	it("keeps the normal bundle identity, ao-app protocol and non-preview main flag", async () => {
+		expect(config.packagerConfig?.appBundleId).toBe("dev.agent-orchestrator.desktop");
+		expect(config.packagerConfig?.protocols?.[0]?.schemes).toEqual(["ao-app"]);
+		vi.stubEnv("AO_QA_PREVIEW", "");
+		vi.resetModules();
+		const { default: vite } = await import("./vite.main.config");
+		expect(vite).toMatchObject({ define: { __AO_QA_PREVIEW__: "false" } });
+	});
+
+	it("uses a distinct bundle and no registered protocols, with a matching baked main-process flag", async () => {
+		vi.stubEnv("AO_QA_PREVIEW", "1");
+		vi.resetModules();
+		const { default: preview } = await import("./forge.config");
+		expect(preview.packagerConfig?.name).toBe("SuperAO QA Preview");
+		expect(preview.packagerConfig?.appBundleId).toBe("dev.agent-orchestrator.qa-preview");
+		expect(preview.packagerConfig?.protocols).toEqual([]);
+		expect(preview.packagerConfig?.extendInfo).toMatchObject({ CFBundleURLTypes: [] });
+		await expect(preview.hooks?.preMake?.({} as never)).rejects.toThrow("QA Preview cannot make or publish");
+		const { default: vite } = await import("./vite.main.config");
+		expect(vite).toMatchObject({ define: { __AO_QA_PREVIEW__: "true" } });
+	});
 });
 
 describe("macOS signing", () => {

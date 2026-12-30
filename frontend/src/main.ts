@@ -137,6 +137,7 @@ import {
 	showCloudSignInFailure,
 } from "./main/cloud-auth";
 import { installCloudLocalAuthIPC } from "./main/cloud-auth-local";
+import { isQaPreviewBuild, qaPreviewHomeIsolated, QA_PREVIEW_PORT, QA_PREVIEW_PROFILE } from "./main/qa-preview";
 import { createCloudAgentProxy } from "./main/cloud-agent-proxy";
 import { installCloudCpProxy } from "./main/cloud-cp-proxy";
 import { DEFAULT_POSTHOG_HOST, DEFAULT_POSTHOG_PROJECT_KEY } from "./shared/posthog-config";
@@ -224,7 +225,13 @@ process.stderr.on("error", ignoreStdStreamError);
 
 // The name shown in window titles, the menu bar, the dock, and the About panel.
 // Packaged bundle and installer filenames are unchanged.
-const APP_DISPLAY_NAME = "Orchestrator.inc";
+const qaPreview = isQaPreviewBuild();
+if (qaPreview && !qaPreviewHomeIsolated(os.homedir(), os.userInfo().homedir, process.env.AO_QA_PREVIEW_HOME)) {
+	console.error("QA Preview requires an explicit isolated HOME (AO_QA_PREVIEW_HOME) outside the account home.");
+	app.exit(1);
+	throw new Error("QA Preview launch refused: HOME is not isolated.");
+}
+const APP_DISPLAY_NAME = qaPreview ? "SuperAO QA Preview" : "Orchestrator.inc";
 
 // Must run before app ready so the About panel and default-menu role labels use it.
 // Unpackaged runs get a distinct name so the dev window, dock menu, and About
@@ -253,8 +260,20 @@ if (disableGpu === "1" || disableGpu === "true" || disableGpu === "yes" || disab
 
 // Opt-in Desktop variant. Resolve the profile before Chromium, the app
 // marker or the daemon can create any files. Keep dev and packaged separate.
-const superAO = process.env.AO_SUPERAO === "1";
-const superRoot = path.join(os.homedir(), ".ao", "superao", ...(app.isPackaged ? [] : ["dev"]));
+const superAO = qaPreview || process.env.AO_SUPERAO === "1";
+const superRoot = path.join(os.homedir(), ".ao", qaPreview ? QA_PREVIEW_PROFILE : "superao", ...(app.isPackaged ? [] : ["dev"]));
+if (qaPreview) {
+	// Never inherit a real AO's data directory, port or persistent daemon.
+	process.env.AO_DATA_DIR = path.join(superRoot, "data");
+	process.env.AO_RUN_FILE = path.join(superRoot, "running.json");
+	process.env.AO_PORT = String(QA_PREVIEW_PORT);
+	process.env.AO_KEEP_DAEMON = "off";
+	delete process.env.AO_DAEMON_COMMAND;
+	process.env.AO_TELEMETRY_EVENTS = "off";
+	process.env.AO_TELEMETRY_REMOTE = "off";
+	process.env.AO_TELEMETRY_METRICS = "off";
+	process.env.AO_TELEMETRY_RENDERER = "off";
+}
 if (superAO) {
 	process.env.AO_DATA_DIR = process.env.AO_DATA_DIR?.trim() || path.join(superRoot, "data");
 	process.env.AO_RUN_FILE = process.env.AO_RUN_FILE?.trim() || path.join(superRoot, "running.json");
@@ -1347,6 +1366,7 @@ function lookupWindowsExecutable(candidate: string): string | null {
 // terminal shell is used for the probe too, so shell profiles and PATH exports
 // stay consistent between standalone terminals and daemon startup.
 function ensureShellEnv(): Promise<void> {
+	if (qaPreview) return Promise.resolve(); // do not source the real login shell in local QA
 	if (!shellEnvPromise) {
 		if (process.platform === "win32") {
 			const probe =
@@ -1765,6 +1785,7 @@ async function waitForDaemonExit(port: number, budgetMs: number): Promise<boolea
 }
 
 async function refreshDaemonStatus(): Promise<DaemonStatus> {
+	if (qaPreview && !daemonProcess) return daemonStatus;
 	if (daemonProcess) {
 		return daemonStatus;
 	}
@@ -1933,6 +1954,10 @@ async function startDaemonInner(startEpoch: number, autoRestartIntent?: DaemonAu
 		return daemonStatus;
 	}
 	if (existing) {
+		if (qaPreview) {
+			setDaemonStatus({ state: "error", message: "QA Preview will not attach to an existing daemon.", code: "not_ready" });
+			return daemonStatus;
+		}
 		if (autoRestartIntent) return daemonStatus;
 		const ownership = browserDaemonOwnershipDecision(appRunId, existing);
 		if (shouldReplaceDaemonForStartup({ ownership, forceRequested: forceReplaceAdoptedRequested })) {
@@ -1979,6 +2004,10 @@ async function startDaemonInner(startEpoch: number, autoRestartIntent?: DaemonAu
 		return daemonStatus;
 	}
 	if (directDaemon) {
+		if (qaPreview) {
+			setDaemonStatus({ state: "error", message: "QA Preview port is occupied; refusing daemon attachment or replacement.", code: "not_ready" });
+			return daemonStatus;
+		}
 		if (autoRestartIntent) return daemonStatus;
 		let portAttachOwner: string | undefined;
 		let portAttachAppRunId: string | undefined;
@@ -2065,7 +2094,7 @@ async function startDaemonInner(startEpoch: number, autoRestartIntent?: DaemonAu
 		}
 	}
 	if (startCancelled() || (autoRestartIntent && orphanProbe)) return daemonStatus;
-	const holder = autoRestartIntent ? { pid: null, reason: "automatic recovery never signals a port holder" } : await portHolderPidToReplace({
+	const holder = qaPreview || autoRestartIntent ? { pid: null, reason: qaPreview ? "QA Preview never signals a port holder" : "automatic recovery never signals a port holder" } : await portHolderPidToReplace({
 		probe: orphanProbe,
 		runFile,
 		processStartMs: readProcessStartMs,
@@ -3257,6 +3286,7 @@ function focusCloudWindow(): void {
 }
 
 async function handleCloudDeepLinkAndFocus(url: string): Promise<void> {
+	if (qaPreview) return;
 	focusCloudWindow();
 	// Stripe Checkout and the Customer Portal return here (via the control
 	// plane's /billing/return page): open Settings on Billing, which re-reads
@@ -3434,7 +3464,7 @@ app.whenReady().then(async () => {
 		}
 	}
 
-	if (process.platform === "darwin" && app.isPackaged) {
+	if (!qaPreview && process.platform === "darwin" && app.isPackaged) {
 		const bundlePath = resolveBundlePath();
 		const action = decideRelocation({
 			inApplicationsFolder: app.isInApplicationsFolder(),
@@ -3476,41 +3506,43 @@ app.whenReady().then(async () => {
 	// A pre-fix bundle cannot be patched retroactively. After the maintained
 	// /Applications build runs, offer to retire older AO copies that can still
 	// overwrite it if Finder, Spotlight, or an old Dock tile launches them.
-	try {
-		const { formatStaleAppCopies, retireStaleMacAppCopies } = await import("./main/stale-app-copies");
-		await retireStaleMacAppCopies({
-			platform: process.platform,
-			isPackaged: app.isPackaged,
-			runningPath: resolveBundlePath(),
-			runningVersion: app.getVersion(),
-			confirm: async (copies) => {
-				const result = await dialog.showMessageBox({
-					type: "warning",
-					buttons: ["Move old copies to Trash", "Not now"],
-					defaultId: 0,
-					cancelId: 1,
-					title: "Remove old AO copies",
-					message: `Old copies of ${APP_DISPLAY_NAME} can replace your updated app.`,
-					detail: `${formatStaleAppCopies(copies)}\n\nMove these copies to Trash to prevent another downgrade. Your AO projects and sessions will not be removed.`,
-					noLink: true,
-				});
-				return result.response === 0;
-			},
-			trashItem: (candidate) => shell.trashItem(candidate),
-			reportFailures: async (paths) => {
-				await dialog.showMessageBox({
-					type: "warning",
-					buttons: ["OK"],
-					defaultId: 0,
-					title: "Some old copies could not be removed",
-					message: "Move these copies to Trash manually before launching AO again.",
-					detail: paths.join("\n"),
-					noLink: true,
-				});
-			},
-		});
-	} catch (err) {
-		console.warn("stale AO copy cleanup failed:", err);
+	if (!qaPreview) {
+		try {
+			const { formatStaleAppCopies, retireStaleMacAppCopies } = await import("./main/stale-app-copies");
+			await retireStaleMacAppCopies({
+				platform: process.platform,
+				isPackaged: app.isPackaged,
+				runningPath: resolveBundlePath(),
+				runningVersion: app.getVersion(),
+				confirm: async (copies) => {
+					const result = await dialog.showMessageBox({
+						type: "warning",
+						buttons: ["Move old copies to Trash", "Not now"],
+						defaultId: 0,
+						cancelId: 1,
+						title: "Remove old AO copies",
+						message: `Old copies of ${APP_DISPLAY_NAME} can replace your updated app.`,
+						detail: `${formatStaleAppCopies(copies)}\n\nMove these copies to Trash to prevent another downgrade. Your AO projects and sessions will not be removed.`,
+						noLink: true,
+					});
+					return result.response === 0;
+				},
+				trashItem: (candidate) => shell.trashItem(candidate),
+				reportFailures: async (paths) => {
+					await dialog.showMessageBox({
+						type: "warning",
+						buttons: ["OK"],
+						defaultId: 0,
+						title: "Some old copies could not be removed",
+						message: "Move these copies to Trash manually before launching AO again.",
+						detail: paths.join("\n"),
+						noLink: true,
+					});
+				},
+			});
+		} catch (err) {
+			console.warn("stale AO copy cleanup failed:", err);
+		}
 	}
 
 	const keybindingRunFile = runFilePath();
@@ -3563,7 +3595,7 @@ app.whenReady().then(async () => {
 	}
 
 	app.on("activate", () => {
-		if (BaseWindow.getAllWindows().length === 0) {
+		if (!mainWindow) {
 			void createWindow().catch((error) => console.error("failed to recreate main window:", error));
 		}
 	});
