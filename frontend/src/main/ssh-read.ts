@@ -109,7 +109,7 @@ function openTerminal(call: TerminalCall): TerminalProcess {
 	return terminalProcess(child);
 }
 
-const profileFields = new Set(["baseUrl", "authStyle", "model", "models", "haiku", "sonnet", "opus", "subagent", "maxContextTokens", "autoCompactWindow", "effort", "apiKey"]);
+const profileFields = new Set(["baseUrl", "authStyle", "model", "models", "haiku", "sonnet", "opus", "subagent", "maxContextTokens", "autoCompactWindow", "effort", "apiKey", "storageMode"]);
 
 // Keep credential bytes out of argv and out of old or unrelated SSH commands.
 // One process verifies the installation, then accepts exactly one request.
@@ -120,6 +120,8 @@ async function endpointViaSsh(target: SshTarget, expectHost: string, request: En
 	const credential = "body" in request ? request.body?.apiKey : undefined;
 	if (("body" in request) !== (action === "save" || action === "models")) return null;
 	if (!body || Object.keys(body).some(k => !profileFields.has(k))) return null;
+	const storageMode = "storageMode" in body ? body.storageMode : undefined;
+	if (storageMode !== undefined && storageMode !== "keychain" && storageMode !== "session" && storageMode !== "hostEnv") return null;
 	const payload = JSON.stringify(body) + "\n";
 	if (Buffer.byteLength(payload) > sendLimit) return null;
 	const agentId = "claude-code";

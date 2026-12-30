@@ -198,15 +198,19 @@ it("takes the manual worker from the latest verified snapshot and consumes start
 	expect(await open(shell.event(), target, "s1", "manual")).toBeNull();
 });
 
-it("keeps a credential off argv and off unverified, superseded or read-only connections", async () => {
+it.each([undefined, "keychain", "session", "hostEnv"] as const)("keeps a credential off argv and off unverified, superseded or read-only connections (storageMode=%s)", async storageMode => {
 	const profile = { baseUrl: "https://fixture.invalid", authStyle: "bearer", model: "fixture", models: ["fixture"] } as const;
-	const request = { action: "save" as const, body: { ...profile, models: [...profile.models], apiKey: "inert-marker" } };
+	const request = { action: "save" as const, body: { ...profile, models: [...profile.models], apiKey: "inert-marker", ...(storageMode === undefined ? {} : { storageMode }) } };
 	const bridge = createSshBridge(async () => JSON.stringify({ ...data, endpointAgent: "claude-code" }));
 	const disallowed = vi.fn();
 	expect(bridge.endpoint(target, data.hostId, request, disallowed)).toBeNull();
 	await bridge.read(target);
 	expect(bridge.endpoint(target, "other", request, disallowed)).toBeNull();
 	expect(bridge.endpoint({ ...target, port: 2345 }, data.hostId, request, disallowed)).toBeNull();
+	expect(disallowed).not.toHaveBeenCalled();
+	for (const field of [{ storageMode: "unsupported" }, { unknownField: true }]) {
+		expect(await bridge.endpoint(target, data.hostId, { ...request, body: { ...request.body, ...field } } as unknown as typeof request, disallowed)).toBeNull();
+	}
 	expect(disallowed).not.toHaveBeenCalled();
 	for (const mode of ["wrong host", "wrong harness", "closed", "old snapshot", "ok"]) {
 		await bridge.read(target);
@@ -224,6 +228,7 @@ it("keeps a credential off argv and off unverified, superseded or read-only conn
 		await settled();
 		if (mode === "ok") {
 			expect(ssh.input.length).toBe(2);
+			expect(JSON.parse(ssh.input[1]!)).toEqual(request.body);
 			ssh.process.stdout.end(JSON.stringify({ ...identity, endpoint: { ...profile, configured: true } }) + "\n");
 			expect(await pending).toHaveProperty("endpoint.model", "fixture");
 		} else {
