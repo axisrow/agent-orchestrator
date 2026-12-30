@@ -20,6 +20,8 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/controllers"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/terminal"
 )
@@ -315,8 +317,24 @@ func terminalRead(session, firstIdentity, laterIdentity string) (localRead, *int
 	return read, &probes, &reads
 }
 
+// sessionBody is what GET /api/v1/sessions/{id} writes, built from the
+// controller's own response type so the wire shape cannot drift from it.
+func sessionBody(t *testing.T, id string, terminated bool, handle string) string {
+	t.Helper()
+	body, err := json.Marshal(controllers.SessionResponse{Session: controllers.SessionView{
+		Session: domain.Session{
+			SessionRecord:    domain.SessionRecord{ID: domain.SessionID(id), IsTerminated: terminated},
+			TerminalHandleID: handle,
+		},
+	}})
+	if err != nil {
+		t.Fatalf("marshal session body: %v", err)
+	}
+	return string(body)
+}
+
 func TestRemoteTerminalHandle(t *testing.T) {
-	const live = `{"id":"s1","terminalHandleId":"handle-secret"}`
+	live := sessionBody(t, "s1", false, "handle-secret")
 	for _, tc := range []struct {
 		name       string
 		request    remoteTerminalRequest
@@ -332,9 +350,9 @@ func TestRemoteTerminalHandle(t *testing.T) {
 		{"host replaced", remoteTerminalRequest{Session: "s1", ExpectHost: "h1"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h2","apiVersion":1}`}, live, "", errTerminalHost, 1},
 		{"unsupported api", remoteTerminalRequest{Session: "s1"}, [2]string{`{"hostId":"h1","apiVersion":2}`, `{"hostId":"h1","apiVersion":2}`}, live, "", errTerminalHost, 0},
 		{"not found", remoteTerminalRequest{Session: "s1"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, "", "", errTerminalSession, 1},
-		{"other session", remoteTerminalRequest{Session: "s1"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, `{"id":"s2","terminalHandleId":"handle-secret"}`, "", errTerminalSession, 1},
-		{"terminated", remoteTerminalRequest{Session: "s1"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, `{"id":"s1","isTerminated":true,"terminalHandleId":"handle-secret"}`, "", errTerminalTerminated, 1},
-		{"no terminal", remoteTerminalRequest{Session: "s1"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, `{"id":"s1"}`, "", errTerminalMissing, 1},
+		{"other session", remoteTerminalRequest{Session: "s1"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, sessionBody(t, "s2", false, "handle-secret"), "", errTerminalSession, 1},
+		{"terminated", remoteTerminalRequest{Session: "s1"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, sessionBody(t, "s1", true, "handle-secret"), "", errTerminalTerminated, 1},
+		{"no terminal", remoteTerminalRequest{Session: "s1"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, sessionBody(t, "s1", false, ""), "", errTerminalMissing, 1},
 		{"path in id", remoteTerminalRequest{Session: "../sessions", ExpectHost: "h1"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, live, "", errTerminalRequest, 0},
 		{"empty id", remoteTerminalRequest{}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, live, "", errTerminalRequest, 0},
 		{"long id", remoteTerminalRequest{Session: strings.Repeat("a", 129)}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, live, "", errTerminalRequest, 0},
@@ -451,8 +469,8 @@ func (f *fakeMuxConn) received() []muxFrame {
 }
 
 func TestRemoteTerminalRelay(t *testing.T) {
-	const live = `{"id":"s1","terminalHandleId":"handle-secret"}`
 	const identity = `{"hostId":"h1","apiVersion":1}`
+	live := sessionBody(t, "s1", false, "handle-secret")
 	for _, tc := range []struct {
 		name     string
 		request  remoteTerminalRequest
@@ -645,7 +663,8 @@ func (s *relayStream) Close() error { return nil }
 
 func TestRemoteHostCLITerminalStreamsRealMux(t *testing.T) {
 	const identity = `{"hostId":"h1","apiVersion":1}`
-	const session = `{"id":"s1","terminalHandleId":"handle-secret","prompt":"private"}`
+	// The daemon's own body, plus a field the relay must never repeat.
+	session := strings.Replace(sessionBody(t, "s1", false, "handle-secret"), `{"session":{`, `{"session":{"prompt":"private",`, 1)
 	for _, oversized := range []bool{false, true} {
 		name := "attaches through the terminal manager"
 		if oversized {
@@ -812,5 +831,48 @@ func TestRemoteHostCLITerminalRefusesMalformedRequest(t *testing.T) {
 		if !errors.As(err, &usage) || out.Len() != 0 {
 			t.Fatalf("input of %d bytes: err=%v stdout=%q, want a usage error before any output", len(input), err, out.String())
 		}
+	}
+}
+
+// terminalSessions answers session reads the way the daemon's service does.
+type terminalSessions struct {
+	controllers.SessionService
+	session domain.Session
+	err     error
+}
+
+func (f *terminalSessions) Get(context.Context, domain.SessionID) (domain.Session, error) {
+	return f.session, f.err
+}
+
+// The daemon answers GET /api/v1/sessions/{id} with a { session } body. This
+// runs through the real router and controller, so a fixture written by hand
+// cannot hide a change to that shape again.
+func TestRemoteHostCLITerminalReadsRealSessionEnvelope(t *testing.T) {
+	for _, tc := range []struct {
+		name, handle, want string
+		terminated, absent bool
+	}{
+		{"live session", "handle-secret", "terminal unavailable", false, false},
+		{"terminated session", "handle-secret", "session is terminated", true, false},
+		{"session without a terminal", "", "session has no terminal", false, false},
+		{"unknown session", "", "session not found on this host", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setConfigEnv(t)
+			sessions := &terminalSessions{session: domain.Session{
+				SessionRecord:    domain.SessionRecord{ID: "s1", IsTerminated: tc.terminated},
+				TerminalHandleID: tc.handle,
+			}}
+			if tc.absent {
+				sessions.err = errors.New("session not found")
+			}
+			startDriftTestDaemon(t, sessions, &fakeProjectManager{}, "h1")
+			// This daemon serves no terminal mux, so a resolved session ends at the dial.
+			out, _, _ := executeCLI(t, Deps{ProcessAlive: func(int) bool { return true }, In: strings.NewReader(`{"session":"s1","expectHost":"h1"}` + "\n")}, "remote-host", "terminal")
+			if want := `{"ch":"terminal","id":"s1","type":"error","error":"` + tc.want + `"}` + "\n"; out != want {
+				t.Fatalf("output = %q, want %q", out, want)
+			}
+		})
 	}
 }

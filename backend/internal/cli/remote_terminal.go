@@ -42,12 +42,6 @@ type remoteTerminalRequest struct {
 	ExpectHost string `json:"expectHost"`
 }
 
-type remoteTerminalSession struct {
-	ID               string `json:"id"`
-	IsTerminated     bool   `json:"isTerminated"`
-	TerminalHandleID string `json:"terminalHandleId"`
-}
-
 // muxFrame carries the daemon's terminal mux protocol. A frame rebuilt here
 // keeps only these fields.
 type muxFrame struct {
@@ -159,11 +153,13 @@ func terminalHandle(ctx context.Context, request remoteTerminalRequest, read loc
 	if err != nil {
 		return "", err
 	}
-	var session remoteTerminalSession
+	// The daemon wraps the session in the same { session } body `ao session get` reads.
+	var res sessionResponse
 	path := "/api/v1/sessions/" + url.PathEscape(request.Session)
-	if err := read(ctx, http.MethodGet, path, nil, &session, map[string]string{"X-AO-Expected-Host-ID": hostID}); err != nil {
+	if err := read(ctx, http.MethodGet, path, nil, &res, map[string]string{"X-AO-Expected-Host-ID": hostID}); err != nil {
 		return "", fmt.Errorf("%w: %w", errTerminalSession, err)
 	}
+	session := res.Session
 	switch {
 	case session.ID != request.Session:
 		return "", errTerminalSession
