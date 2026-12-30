@@ -494,6 +494,21 @@ func TestRemoteTerminalManualRequiresOptInAndPinnedIdentity(t *testing.T) {
 	}
 }
 
+func TestRemoteTerminalManualRefusalIsNotSuccess(t *testing.T) {
+	t.Setenv("AO_QA_CLAUDE_WORKER", "s1")
+	read, _, _ := terminalRead("", `{"hostId":"h1","apiVersion":1}`, "")
+	request := remoteTerminalRequest{ExpectHost: "h1", Manual: &manualClaudeTarget{Worker: "s1", Generation: "stale"}}
+	refusal := muxFrame{Ch: "terminal", ID: "s1", Type: "error", Error: "worker changed"}
+	conn := newFakeMuxConn(fakeMuxStep{frame: refusal})
+	var out bytes.Buffer
+	err := relayTerminal(t.Context(), strings.NewReader(""), bufio.NewWriter(&out), request, read,
+		func(context.Context) (muxConn, error) { return conn, nil })
+	var got muxFrame
+	if !errors.Is(err, errTerminalUnavailable) || ExitCode(err) != 1 || json.Unmarshal(out.Bytes(), &got) != nil || got != refusal || len(conn.received()) != 0 {
+		t.Fatalf("refusal = %+v, error = %v", got, err)
+	}
+}
+
 func TestRemoteTerminalManualFiltersFrames(t *testing.T) {
 	opened := false
 	for _, tc := range []struct{ line, want string }{

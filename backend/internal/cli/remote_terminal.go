@@ -230,6 +230,25 @@ func relayTerminal(ctx context.Context, in io.Reader, out *bufio.Writer, request
 			defer func() { _ = conn.Close() }()
 			ctx, cancel := context.WithCancel(ctx)
 			defer cancel()
+			// Do not consume caller input until the daemon has accepted the
+			// generation. An early EOF must not mask a launch refusal.
+			if request.Manual != nil {
+				first, readErr := conn.Read(ctx)
+				if readErr != nil {
+					return errTerminalUnavailable
+				}
+				if first.Ch == "terminal" && first.Type == "error" && first.ID == request.Session {
+					_ = writeTerminalFrame(out, first)
+					return errTerminalUnavailable
+				}
+				if first.Ch != "system" || first.Type != "ready" || !strings.HasPrefix(first.Generation, domain.ManualClaudeLaunchPrefix) ||
+					(!request.Manual.Start && first.Generation != request.Manual.Generation) {
+					return errTerminalFrame
+				}
+				if err := writeTerminalFrame(out, first); err != nil {
+					return err
+				}
+			}
 			go func() {
 				defer cancel()
 				_ = sendTerminalFrames(ctx, in, conn, request.Session, handle, request.Manual != nil)
@@ -295,6 +314,9 @@ func writeTerminalFrames(ctx context.Context, out *bufio.Writer, conn muxConn, s
 		}
 		if err := writeTerminalFrame(out, frame); err != nil {
 			return err
+		}
+		if manual && frame.Type == "error" {
+			return errTerminalUnavailable
 		}
 		if frame.Type == "exited" || frame.Type == "error" {
 			return nil
