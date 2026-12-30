@@ -11,8 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"golang.org/x/sys/unix"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
 // tmux retains its pane command. Hand a provider credential to just the new
@@ -35,7 +36,7 @@ func runPane(ctx context.Context, cfg ports.RuntimeConfig, run func(string) erro
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
 	path := filepath.Join(dir, "credential")
-	if err := unix.Mkfifo(path, 0600); err != nil {
+	if err := unix.Mkfifo(path, 0o600); err != nil {
 		return err
 	}
 	cfg.Env = maps.Clone(cfg.Env)
@@ -49,9 +50,8 @@ func runPane(ctx context.Context, cfg ports.RuntimeConfig, run func(string) erro
 	for {
 		out, err := os.OpenFile(path, os.O_WRONLY|unix.O_NONBLOCK, 0)
 		if err == nil {
-			defer func() { _ = out.Close() }()
 			_, err = out.WriteString(secret + "\n")
-			return err
+			return errors.Join(err, out.Close())
 		}
 		if !errors.Is(err, unix.ENXIO) {
 			return err

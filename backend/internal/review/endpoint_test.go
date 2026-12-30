@@ -1,10 +1,12 @@
 package review
 
 import (
+	"testing"
+
+	"github.com/zalando/go-keyring"
+
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/harnessendpoint"
-	"github.com/zalando/go-keyring"
-	"testing"
 )
 
 func TestEndpointReviewerScope(t *testing.T) {

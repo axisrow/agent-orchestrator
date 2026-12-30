@@ -4,11 +4,12 @@ import (
 	"context"
 	"testing"
 
+	"github.com/zalando/go-keyring"
+
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/harnessendpoint"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/pkg/agentcreds"
-	"github.com/zalando/go-keyring"
 )
 
 func TestEndpointWorkerLaunch(t *testing.T) {

@@ -5,9 +5,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zalando/go-keyring"
+
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/harnessendpoint"
-	"github.com/zalando/go-keyring"
 )
 
 func TestEndpointCatalogFollowsLaunchScope(t *testing.T) {

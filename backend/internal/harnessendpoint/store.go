@@ -16,14 +16,16 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/aoagents/agent-orchestrator/backend/pkg/agentcreds"
 	"github.com/google/uuid"
 	"github.com/zalando/go-keyring"
+
+	"github.com/aoagents/agent-orchestrator/backend/pkg/agentcreds"
 )
 
+// Storage failures never expose vault errors, identifiers or filesystem paths.
 var (
-	ErrUnavailable = errors.New("The host's endpoint profile is unavailable")
-	ErrCredential  = errors.New("Cannot access the credential in this host's system keychain")
+	ErrUnavailable = errors.New("the host's endpoint profile is unavailable")
+	ErrCredential  = errors.New("cannot access the credential in this host's system keychain")
 )
 
 type record struct {
@@ -156,7 +158,7 @@ func (s *Store) Save(ctx context.Context, agent string, in Input) (Status, error
 	}
 	path := s.path(agent)
 	data, err := json.Marshal(next)
-	if err != nil || os.MkdirAll(filepath.Dir(path), 0700) != nil {
+	if err != nil || os.MkdirAll(filepath.Dir(path), 0o700) != nil {
 		return Status{}, ErrUnavailable
 	}
 	if in.APIKey != "" {

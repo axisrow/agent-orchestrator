@@ -12,10 +12,10 @@ import (
 
 // Catalog errors never carry upstream bodies, request headers or transport errors.
 var (
-	ErrKeyRejected      = errors.New("The provider rejected the API key")
-	ErrListingForbidden = errors.New("The provider forbids listing models. Enter IDs manually")
-	ErrNoModelListing   = errors.New("The endpoint has no model catalog. Enter IDs manually")
-	ErrListingFailed    = errors.New("Could not load the provider model catalog")
+	ErrKeyRejected      = errors.New("the provider rejected the API key")
+	ErrListingForbidden = errors.New("the provider forbids listing models. Enter IDs manually")
+	ErrNoModelListing   = errors.New("the endpoint has no model catalog. Enter IDs manually")
+	ErrListingFailed    = errors.New("could not load the provider model catalog")
 )
 
 // ListModels is an explicit, read-only discovery action. Neither saving a

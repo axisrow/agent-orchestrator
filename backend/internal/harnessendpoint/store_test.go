@@ -177,7 +177,7 @@ func TestModelDiscovery(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/v1/models" || r.Method != "GET" || r.Header.Get("x-api-key") != fixtureKey || r.Header.Get("Authorization") != "" {
+				if r.URL.Path != "/v1/models" || r.Method != http.MethodGet || r.Header.Get("x-api-key") != fixtureKey || r.Header.Get("Authorization") != "" {
 					t.Error("wrong request or followed redirect")
 				}
 				if tc.status == 307 {

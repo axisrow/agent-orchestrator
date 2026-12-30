@@ -212,7 +212,7 @@ func normalize(spec Spec, in Profile) (Profile, error) {
 }
 
 func validKey(key string) bool {
-	return len(key) > 0 && len(key) <= 2048 && strings.IndexFunc(key, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }) < 0
+	return key != "" && len(key) <= 2048 && strings.IndexFunc(key, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }) < 0
 }
 
 // normalizeModels trims and de-duplicates IDs in the user's order.
