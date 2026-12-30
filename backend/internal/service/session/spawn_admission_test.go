@@ -55,8 +55,20 @@ type seedRowCommander struct {
 	now time.Time
 }
 
+// identityCommander records the config each sequential spawn handed to the
+// manager, so tests can assert what reached buildPrompt.
+type identityCommander struct {
+	seedRowCommander
+	last ports.SpawnConfig
+}
+
+func (c *identityCommander) Spawn(ctx context.Context, cfg ports.SpawnConfig) (domain.SessionRecord, int, int, error) {
+	c.last = cfg
+	return c.seedRowCommander.Spawn(ctx, cfg)
+}
+
 func (c *seedRowCommander) Spawn(ctx context.Context, cfg ports.SpawnConfig) (domain.SessionRecord, int, int, error) {
-	rec, err := c.store.CreateSession(ctx, domain.SessionRecord{ProjectID: cfg.ProjectID, Kind: cfg.Kind, Harness: cfg.Harness, IssueID: cfg.IssueID, CreatedAt: c.now, UpdatedAt: c.now})
+	rec, err := c.store.CreateSession(ctx, domain.SessionRecord{ProjectID: cfg.ProjectID, Kind: cfg.Kind, Harness: cfg.Harness, IssueID: cfg.IssueID, ReviewOnly: cfg.ReviewOnly, CreatedAt: c.now, UpdatedAt: c.now})
 	if err != nil {
 		return domain.SessionRecord{}, 0, 0, err
 	}
@@ -482,8 +494,8 @@ func TestSpawnIssueAllowsIndependentScopes(t *testing.T) {
 		{"QA holder, development spawn", &domain.SessionRecord{ID: "qa-1", ProjectID: "mer", Kind: domain.KindWorker, ReviewOnly: true, IssueID: "github:acme/repo#12"}, false, ""},
 		{"orchestrator holder, development spawn", &domain.SessionRecord{ID: "orch-1", ProjectID: "mer", Kind: domain.KindOrchestrator, IssueID: "github:acme/repo#12"}, false, ""},
 		{"development holder, review-only spawn", &domain.SessionRecord{ID: "mer-2", ProjectID: "mer", Kind: domain.KindWorker, IssueID: "github:acme/repo#12", Activity: idle}, true, ""},
-		{"development holder, QA spawn", &domain.SessionRecord{ID: "mer-2", ProjectID: "mer", Kind: domain.KindWorker, IssueID: "github:acme/repo#12", Activity: idle}, false, domain.TaskRoleQA},
-		{"reviewer holder, QA spawn", &domain.SessionRecord{ID: "rev-1", ProjectID: "mer", Kind: domain.KindWorker, ReviewOnly: true, IssueID: "github:acme/repo#12"}, false, domain.TaskRoleQA},
+		{"development holder, QA spawn", &domain.SessionRecord{ID: "mer-2", ProjectID: "mer", Kind: domain.KindWorker, IssueID: "github:acme/repo#12", Activity: idle}, true, domain.TaskRoleQA},
+		{"reviewer holder, QA spawn", &domain.SessionRecord{ID: "rev-1", ProjectID: "mer", Kind: domain.KindWorker, ReviewOnly: true, IssueID: "github:acme/repo#12"}, true, domain.TaskRoleQA},
 		{"reviewer holder, review-only spawn", &domain.SessionRecord{ID: "rev-1", ProjectID: "mer", Kind: domain.KindWorker, ReviewOnly: true, IssueID: "github:acme/repo#12"}, true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -599,11 +611,46 @@ func TestSpawnIssueAndClaimGoesThroughPRAdmission(t *testing.T) {
 	}
 }
 
-// The durable issue marker belongs to development scopes only. A QA or
-// review-only spawn with an issue id keeps the issue in its prompt but writes
-// no issue_id on the session row, so a restart or a later spawn never reads
-// it as a development holder (the offline SQLite roundtrip repro).
-func TestSpawnNonDevelopmentScopesHoldNoIssueMarker(t *testing.T) {
+// Task identity survives for every admitted scope: reviewer, QA (review-only)
+// and orchestrator spawns with an issue reach the manager with the issue id
+// and any prefetched context intact, so buildTaskPrompt keeps composing the
+// task from the issue and AO_ISSUE_ID stays on the row. Nothing strips the
+// issue id at spawn time.
+func TestSpawnIssueIdentityPreservedForIndependentScopes(t *testing.T) {
+	st := sqlitetest.MustOpen(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := st.UpsertProject(ctx, domain.ProjectRecord{ID: "mer", Path: "/tmp/mer", RepoOriginURL: "https://github.com/acme/repo", RegisteredAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	cmd := &identityCommander{seedRowCommander: seedRowCommander{store: st, now: now}}
+	svc := NewWithDeps(Deps{Manager: cmd, Store: st})
+	for _, tc := range []struct {
+		name    string
+		cfg     ports.SpawnConfig
+		context string
+	}{
+		{"reviewer without prefetched context", ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IssueID: domain.IssueID("12"), ReviewOnly: true}, ""},
+		{"reviewer with prefetched context", ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IssueID: domain.IssueID("12"), ReviewOnly: true, IssueContext: "Issue 12 facts"}, "Issue 12 facts"},
+		{"QA pass with prefetched context", ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IssueID: domain.IssueID("12"), ReviewOnly: true, TaskRole: domain.TaskRoleQA, IssueContext: "Issue 12 facts"}, "Issue 12 facts"},
+		{"orchestrator without prefetched context", ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindOrchestrator, IssueID: domain.IssueID("12")}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, _, _, err := svc.Spawn(context.Background(), tc.cfg); err != nil {
+				t.Fatalf("spawn: %v", err)
+			}
+			if cmd.last.IssueID != domain.IssueID("12") || cmd.last.IssueContext != tc.context {
+				t.Fatalf("manager got issue=%q context=%q, want identity preserved", cmd.last.IssueID, cmd.last.IssueContext)
+			}
+		})
+	}
+}
+
+// A review-only row keeps its issue marker across a restart and still never
+// blocks development: the scope lives on the persisted row, so the fresh
+// service admits the authorized development and the same-scope duplicate
+// after it is refused with the development holder.
+func TestSpawnReviewOnlyMarkerDoesNotBlockDevelopmentAfterRestart(t *testing.T) {
 	st := sqlitetest.MustOpen(t)
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
@@ -611,38 +658,40 @@ func TestSpawnNonDevelopmentScopesHoldNoIssueMarker(t *testing.T) {
 		t.Fatal(err)
 	}
 	svc := NewWithDeps(Deps{Manager: &seedRowCommander{store: st, now: now}, Store: st})
-	marker := func(spawned domain.Session) string {
-		row, ok, err := st.GetSession(ctx, spawned.ID)
-		if err != nil || !ok {
-			t.Fatalf("session %s: %v %v", spawned.ID, ok, err)
-		}
-		return string(row.IssueID)
-	}
-	qa, _, _, err := svc.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IssueID: domain.IssueID("12"), TaskRole: domain.TaskRoleQA})
-	if err != nil {
-		t.Fatalf("QA spawn: %v", err)
-	}
-	if got := marker(qa); got != "" {
-		t.Fatalf("QA row holds issue %q, want no durable marker", got)
-	}
-	rev, _, _, err := svc.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IssueID: domain.IssueID("12"), ReviewOnly: true})
-	if err != nil {
-		t.Fatalf("review-only spawn: %v", err)
-	}
-	if got := marker(rev); got != "" {
-		t.Fatalf("review-only row holds issue %q, want no durable marker", got)
+	if _, _, _, err := svc.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IssueID: domain.IssueID("12"), ReviewOnly: true}); err != nil {
+		t.Fatalf("reviewer spawn: %v", err)
 	}
 	fresh := NewWithDeps(Deps{Manager: &seedRowCommander{store: st, now: now}, Store: st})
 	dev, _, _, err := fresh.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IssueID: domain.IssueID("12")})
 	if err != nil {
-		t.Fatalf("authorized development after a restart refused: %v", err)
+		t.Fatalf("authorized development refused by a review-only row: %v", err)
 	}
-	if got := marker(dev); got != "12" {
-		t.Fatalf("development marker = %q, want the issue", got)
-	}
-	_, _, _, err = svc.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IssueID: domain.IssueID("12")})
+	_, _, _, err = fresh.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IssueID: domain.IssueID("12")})
 	if got := refusal(err); got == nil || got.Code != "SPAWN_ISSUE_ALREADY_OWNED" || got.Details["ownerSessionId"] != string(dev.ID) {
 		t.Fatalf("same-scope duplicate = %+v, err = %v, want the development holder", got, err)
+	}
+}
+
+// A QA task that is not review-only cannot hold an issue: TaskRole is not
+// persisted, so such a row would read as development ownership after a
+// restart and falsely refuse authorized development. The refusal is explicit;
+// the QA launcher's review-only shape and issue-free QA tasks are unaffected.
+func TestSpawnQATaskWithoutReviewOnlyCannotHoldIssue(t *testing.T) {
+	svc, cmd := newIssueAdmissionService(t, nil, false)
+	cfg := ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IssueID: domain.IssueID("12"), TaskRole: domain.TaskRoleQA}
+	_, _, _, err := svc.Spawn(context.Background(), cfg)
+	if got := refusal(err); got == nil || got.Code != "SPAWN_ISSUE_QA_SCOPE_UNSUPPORTED" {
+		t.Fatalf("refusal = %+v, err = %v", got, err)
+	}
+	if cmd.spawnCalls != 0 {
+		t.Fatalf("spawned %d session(s) for an unsupported combination", cmd.spawnCalls)
+	}
+	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", RepoOriginURL: "https://github.com/acme/repo"}
+	claimSvc := NewWithDeps(Deps{Manager: &fakeCommander{}, Store: st, SCM: openAdmissionPR(), PRClaimer: &fakePRClaimer{}})
+	_, _, _, err = claimSvc.Spawn(context.Background(), ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IssueID: domain.IssueID("12"), TaskRole: domain.TaskRoleQA, Claim: &ports.SpawnClaim{PR: "7"}})
+	if got := refusal(err); got == nil || got.Code != "SPAWN_ISSUE_QA_SCOPE_UNSUPPORTED" {
+		t.Fatalf("claim variant = %+v, err = %v", got, err)
 	}
 }
 
@@ -673,6 +722,7 @@ func TestSpawnIssueConcurrentIndependentScopes(t *testing.T) {
 			cfg := ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IssueID: domain.IssueID("12")}
 			if i >= perScope {
 				cfg.TaskRole = domain.TaskRoleQA
+				cfg.ReviewOnly = true
 			}
 			_, _, _, err := svc.Spawn(ctx, cfg)
 			results <- struct {
@@ -702,7 +752,13 @@ func TestSpawnIssueConcurrentIndependentScopes(t *testing.T) {
 			t.Fatalf("QA task refused: %v", r.err)
 		}
 		devRefused++
-		owner = domain.SessionID(got.Details["ownerSessionId"].(string))
+		if holder := domain.SessionID(got.Details["ownerSessionId"].(string)); holder == "" {
+			t.Fatalf("refusal without holder: %v", r.err)
+		} else if owner == "" {
+			owner = holder
+		} else if owner != holder {
+			t.Fatalf("two development winners: %s and %s", owner, holder)
+		}
 	}
 	if qaAdmitted != perScope || devRefused != perScope-1 {
 		t.Fatalf("qaAdmitted=%d devRefused=%d, want %d and %d", qaAdmitted, devRefused, perScope, perScope-1)
@@ -711,16 +767,9 @@ func TestSpawnIssueConcurrentIndependentScopes(t *testing.T) {
 	if err != nil || len(sessions) != perScope+1 {
 		t.Fatalf("sessions = %d (err %v), want one development holder and the QA tasks", len(sessions), err)
 	}
-	marked := 0
 	for _, sess := range sessions {
-		if sess.IssueID != "" {
-			marked++
-			if sess.ID != owner {
-				t.Fatalf("marker on %s, want the development winner %s", sess.ID, owner)
-			}
+		if sess.IssueID != "12" {
+			t.Fatalf("session %s lost its issue marker %q, want identity preserved", sess.ID, sess.IssueID)
 		}
-	}
-	if marked != 1 {
-		t.Fatalf("%d rows carry an issue marker, want only the development winner", marked)
 	}
 }

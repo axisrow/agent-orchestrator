@@ -507,6 +507,9 @@ func (s *Service) spawn(ctx context.Context, cfg ports.SpawnConfig) (domain.Sess
 			return domain.Session{}, 0, 0, apierr.Invalid("HARNESS_REQUIRED", "harness is required for a standalone session", nil)
 		}
 	}
+	if err := refuseAmbiguousIssueScope(cfg); err != nil {
+		return domain.Session{}, 0, 0, err
+	}
 	if key, ok := s.issueAdmissionLockKey(cfg, project); ok {
 		unlock := s.lockIssueAdmission(key)
 		defer unlock()
@@ -537,7 +540,6 @@ func (s *Service) spawn(ctx context.Context, cfg ports.SpawnConfig) (domain.Sess
 		}
 	}
 	cfg = s.withIssueContext(ctx, cfg, project)
-	cfg = stripNonDevelopmentIssueMarker(cfg)
 	rec, promptBytes, systemPromptBytes, err := s.spawnWithTelemetry(ctx, cfg, project)
 	if err != nil {
 		s.invalidateAgentReadinessAfterLaunchFailure(cfg.Harness, err)

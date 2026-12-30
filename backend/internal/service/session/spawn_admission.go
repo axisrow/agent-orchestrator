@@ -122,23 +122,24 @@ func (s *Service) admitSpawnIssue(ctx context.Context, cfg ports.SpawnConfig, pr
 }
 
 // developmentSpawnScope reports whether a spawn is development work: the only
-// scope that takes the durable issue marker and can be a duplicate.
+// scope that can be a duplicate of another development session on one issue.
 func developmentSpawnScope(cfg ports.SpawnConfig) bool {
 	return cfg.Kind != domain.KindOrchestrator && !cfg.ReviewOnly && cfg.TaskRole.WithDefault() == domain.TaskRoleImplementation
 }
 
-// stripNonDevelopmentIssueMarker blanks a spawn's issue id for scopes that do
-// not take the durable issue marker. TaskRole travels with the task and is
-// not persisted, so a reviewer or QA row carrying issue_id would read as a
-// development holder after a restart and falsely refuse later authorized
-// development; those tasks keep the issue in their prompt and enrichment.
-// A claim spawn is the PR admission's business and keeps its marker.
-func stripNonDevelopmentIssueMarker(cfg ports.SpawnConfig) ports.SpawnConfig {
-	if cfg.IssueID == "" || cfg.Claim != nil || developmentSpawnScope(cfg) {
-		return cfg
+// refuseAmbiguousIssueScope rejects a QA task that is not review-only yet
+// claims an issue. TaskRole travels with the task and is not persisted, so
+// such a session row cannot be told from development ownership later and
+// would falsely refuse authorized development after a restart; in the
+// existing role model QA tasks are review-only sessions (the QA launcher's
+// shape), and their issue stays on the row without blocking development.
+// The issue id itself is never stripped: prompt identity, AO_ISSUE_ID and the
+// row marker are preserved for every admitted scope.
+func refuseAmbiguousIssueScope(cfg ports.SpawnConfig) error {
+	if cfg.IssueID == "" || cfg.ReviewOnly || cfg.Kind == domain.KindOrchestrator || cfg.TaskRole.WithDefault() != domain.TaskRoleQA {
+		return nil
 	}
-	cfg.IssueID = ""
-	return cfg
+	return apierr.Invalid("SPAWN_ISSUE_QA_SCOPE_UNSUPPORTED", "a qa task that is not review-only cannot hold an issue: set reviewOnly for acceptance work, or drop the issueId", map[string]any{"taskRole": string(domain.TaskRoleQA)})
 }
 
 // issueAdmissionGuardsDevelopment reports whether a session counts as
