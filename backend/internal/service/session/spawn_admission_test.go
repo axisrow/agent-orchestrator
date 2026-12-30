@@ -466,18 +466,36 @@ func TestSpawnIssueOnlyAdmitsWhenTheIssueIsFree(t *testing.T) {
 	}
 }
 
-// A review-only holder of an issue is a role conflict, never an implementation
-// owner: the spawn is refused without messaging or changing the holder.
-func TestSpawnIssueOnlyRefusesReviewOnlyHolder(t *testing.T) {
-	reviewer := &domain.SessionRecord{ID: "rev-1", ProjectID: "mer", Kind: domain.KindWorker, ReviewOnly: true, IssueID: "github:acme/repo#12", Activity: domain.Activity{State: domain.ActivityIdle}}
-	svc, cmd := newIssueAdmissionService(t, reviewer, false)
-	_, _, _, err := svc.Spawn(context.Background(), ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IssueID: domain.IssueID("12")})
-	got := refusal(err)
-	if got == nil || got.Code != "SPAWN_ISSUE_ROLE_CONFLICT" || got.Details["route"] != "role-conflict" || got.Details["ownerSessionId"] != "rev-1" {
-		t.Fatalf("refusal = %+v, err = %v", got, err)
-	}
-	if cmd.spawnCalls != 0 || len(cmd.sent) != 0 {
-		t.Fatalf("spawns=%d sent=%v, want a silent refusal", cmd.spawnCalls, cmd.sent)
+// Independent scopes never block development admission: a reviewer or QA
+// session holding the issue, a review-only or QA spawn on a held issue, and
+// an orchestrator holder all spawn. Only two development sessions of one
+// issue are a duplicate (TestSpawnIssueOnlyRefusesDuplicateHolder).
+func TestSpawnIssueAllowsIndependentScopes(t *testing.T) {
+	idle := domain.Activity{State: domain.ActivityIdle}
+	for _, tc := range []struct {
+		name       string
+		holder     *domain.SessionRecord
+		reviewOnly bool
+		taskRole   domain.TaskRole
+	}{
+		{"reviewer holder, development spawn", &domain.SessionRecord{ID: "rev-1", ProjectID: "mer", Kind: domain.KindWorker, ReviewOnly: true, IssueID: "github:acme/repo#12", Activity: idle}, false, ""},
+		{"QA holder, development spawn", &domain.SessionRecord{ID: "qa-1", ProjectID: "mer", Kind: domain.KindWorker, ReviewOnly: true, IssueID: "github:acme/repo#12"}, false, ""},
+		{"orchestrator holder, development spawn", &domain.SessionRecord{ID: "orch-1", ProjectID: "mer", Kind: domain.KindOrchestrator, IssueID: "github:acme/repo#12"}, false, ""},
+		{"development holder, review-only spawn", &domain.SessionRecord{ID: "mer-2", ProjectID: "mer", Kind: domain.KindWorker, IssueID: "github:acme/repo#12", Activity: idle}, true, ""},
+		{"development holder, QA spawn", &domain.SessionRecord{ID: "mer-2", ProjectID: "mer", Kind: domain.KindWorker, IssueID: "github:acme/repo#12", Activity: idle}, false, domain.TaskRoleQA},
+		{"reviewer holder, QA spawn", &domain.SessionRecord{ID: "rev-1", ProjectID: "mer", Kind: domain.KindWorker, ReviewOnly: true, IssueID: "github:acme/repo#12"}, false, domain.TaskRoleQA},
+		{"reviewer holder, review-only spawn", &domain.SessionRecord{ID: "rev-1", ProjectID: "mer", Kind: domain.KindWorker, ReviewOnly: true, IssueID: "github:acme/repo#12"}, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, cmd := newIssueAdmissionService(t, tc.holder, false)
+			cfg := ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IssueID: domain.IssueID("12"), ReviewOnly: tc.reviewOnly, TaskRole: tc.taskRole}
+			if _, _, _, err := svc.Spawn(context.Background(), cfg); err != nil {
+				t.Fatalf("spawn: %v", err)
+			}
+			if cmd.spawnCalls != 1 {
+				t.Fatalf("spawns = %d, want the independent scope admitted", cmd.spawnCalls)
+			}
+		})
 	}
 }
 

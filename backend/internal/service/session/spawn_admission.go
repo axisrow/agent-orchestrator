@@ -85,12 +85,16 @@ func (s *Service) refuseLiveOwner(ctx context.Context, prURL string, ownerID dom
 	return spawnClaimRefusal("SPAWN_PR_ALREADY_OWNED", "SPAWN_PR_ROLE_CONFLICT", "pr", prURL, owner, noTakeover)
 }
 
-// admitSpawnIssue refuses an issue-only spawn whose issue a live session of
-// the project already holds, before anything is created. The caller holds the
-// per-issue admission lock, so the check and the seed row's issue id commit
-// atomically within the daemon: a racing spawn of the same issue always finds
-// the winner's row and is refused before it creates anything. Durable per-issue
-// reservations across daemon restarts stay with the session row.
+// admitSpawnIssue refuses a development spawn whose issue a live development
+// session of the project already holds, before anything is created. Only two
+// development sessions of one issue are a duplicate: reviewer, QA and
+// orchestrator scopes are intentionally independent of development and of
+// each other, so their sessions never block this admission. The caller holds
+// the per-issue admission lock, so the check and the seed row's issue id
+// commit atomically within the daemon: a racing spawn of the same issue
+// always finds the winner's row and is refused before it creates anything.
+// Durable per-issue reservations across daemon restarts stay with the
+// session row.
 func (s *Service) admitSpawnIssue(ctx context.Context, cfg ports.SpawnConfig, project domain.ProjectRecord) error {
 	if _, ok := s.issueAdmissionLockKey(cfg, project); !ok {
 		return nil
@@ -105,6 +109,9 @@ func (s *Service) admitSpawnIssue(ctx context.Context, cfg ports.SpawnConfig, pr
 		if sess.IsTerminated || sess.IssueID == "" || !s.sameIssue(string(sess.IssueID), raw, key, project, cfg.TrackerProvider) {
 			continue
 		}
+		if !issueAdmissionGuardsDevelopment(sess) {
+			continue
+		}
 		display := key
 		if display == "" {
 			display = raw
@@ -114,13 +121,24 @@ func (s *Service) admitSpawnIssue(ctx context.Context, cfg ports.SpawnConfig, pr
 	return nil
 }
 
+// issueAdmissionGuardsDevelopment reports whether a session counts as
+// development work on an issue for duplicate admission. ReviewOnly sessions
+// (reviewer and QA passes) and orchestrators carry intentionally independent
+// scopes; ports.SpawnConfig.TaskRole travels with the task and is not
+// persisted, so the session row can only show review-only.
+func issueAdmissionGuardsDevelopment(sess domain.SessionRecord) bool {
+	return !sess.ReviewOnly && sess.Kind != domain.KindOrchestrator
+}
+
 // issueAdmissionLockKey reports the per-issue lock key for an issue-only
-// worker spawn, or false when the spawn takes no issue admission lock: a
-// claim spawn is the PR admission's business, and orchestrators, scratch
-// projects and standalone sessions have their own guards.
+// development spawn, or false when the spawn takes no issue admission lock: a
+// claim spawn is the PR admission's business, reviewer and QA scopes are
+// independent, and orchestrators, scratch projects and standalone sessions
+// have their own guards.
 func (s *Service) issueAdmissionLockKey(cfg ports.SpawnConfig, project domain.ProjectRecord) (string, bool) {
 	if cfg.IssueID == "" || cfg.Claim != nil || project.ID == "" || s.store == nil ||
-		cfg.Kind == domain.KindOrchestrator || project.Kind.WithDefault() == domain.ProjectKindScratch {
+		cfg.Kind == domain.KindOrchestrator || project.Kind.WithDefault() == domain.ProjectKindScratch ||
+		cfg.ReviewOnly || cfg.TaskRole.WithDefault() == domain.TaskRoleQA {
 		return "", false
 	}
 	key := s.issueKey(string(cfg.IssueID), project, cfg.TrackerProvider)
