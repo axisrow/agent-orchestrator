@@ -7,7 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
+	"net"
 	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"text/tabwriter"
@@ -15,6 +22,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/config"
 	"github.com/aoagents/agent-orchestrator/backend/internal/hostcall"
 )
 
@@ -25,6 +33,8 @@ type knownHost struct {
 	URL    string `json:"url"`
 	Token  string `json:"token"`
 }
+
+func (h knownHost) name() string { return cmp.Or(h.Label, h.HostID) }
 
 // hostReadCommands are the only commands that take --host. Each reads through
 // GET and changes nothing; a changing command has no flag, so --host is a
@@ -42,7 +52,69 @@ var (
 	errHostReadOnly = errors.New("--host only reads: this call would change something, so run it on that machine")
 )
 
-func noKnownHosts(bool) ([]knownHost, error) { return nil, nil }
+// fileKnownHosts reads the host directory afresh on every call. A missing file
+// means no machine is known; anything else wrong with it is an error, so a
+// mistyped entry never silently loses its address or its token.
+func fileKnownHosts(bool) ([]knownHost, error) {
+	cfg, err := config.Load()
+	if err != nil {
+		return nil, err
+	}
+	path := filepath.Join(cfg.DataDir, "cli-hosts.json")
+	data, err := os.ReadFile(path) // #nosec G304 -- fixed file under the AO data dir.
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var file struct {
+		Hosts []knownHost `json:"hosts"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&file); err != nil {
+		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	if err := dec.Decode(new(any)); err != io.EOF {
+		return nil, fmt.Errorf("read %s: unexpected data after the host list", path)
+	}
+	seen, secret := map[string]bool{}, false
+	for i, host := range file.Hosts {
+		switch {
+		case host.HostID == "" || strings.TrimSpace(host.HostID) != host.HostID:
+			return nil, fmt.Errorf("%s: hosts[%d] needs a hostId without surrounding spaces", path, i)
+		case seen[host.HostID]:
+			return nil, fmt.Errorf("%s: hosts[%d] repeats hostId %q", path, i, host.HostID)
+		case host.URL != "" && !addressAllowed(host.URL):
+			return nil, fmt.Errorf("%s: hosts[%d] has an unusable url %q: http only on 127.0.0.1 or localhost, https elsewhere", path, i, host.URL)
+		}
+		seen[host.HostID], secret = true, secret || host.Token != ""
+	}
+	if secret && runtime.GOOS != "windows" {
+		if info, err := os.Stat(path); err == nil && info.Mode().Perm()&0o077 != 0 {
+			return nil, fmt.Errorf("%s holds tokens and lets other users read it; run chmod 600 on it", path)
+		}
+	}
+	return file.Hosts, nil
+}
+
+// addressAllowed keeps plain HTTP on loopback, where an SSH tunnel reaches a
+// daemon's listener; anywhere else the address must be https.
+func addressAllowed(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil {
+		return false
+	}
+	switch u.Scheme {
+	case "https":
+		return u.Host != ""
+	case "http":
+		ip := net.ParseIP(u.Hostname())
+		return u.Host != "" && (u.Hostname() == "localhost" || ip != nil && ip.IsLoopback())
+	}
+	return false
+}
 
 func addHostFlag(cmd *cobra.Command, c *commandContext) {
 	if hostReadCommands[cmd.CommandPath()] {
@@ -175,15 +247,17 @@ func (c *commandContext) callHost(ctx context.Context, host knownHost, method, p
 	for name, value := range headers {
 		req.Header.Set(name, value)
 	}
-	req.Header.Set("Authorization", "Bearer "+host.Token)
+	if host.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+host.Token)
+	}
 	req.Header.Set("X-AO-Expected-Host-ID", host.HostID)
 	resp, err := client.Do(req) // #nosec G704 -- the address is one the directory lists for this machine.
 	if err != nil {
-		return nil, daemonUnavailableError{message: fmt.Sprintf("reach %s: %v", host.Label, err), cause: err}
+		return nil, daemonUnavailableError{message: fmt.Sprintf("reach %s: %v", host.name(), err), cause: err}
 	}
 	if resp.StatusCode == 530 {
 		_ = resp.Body.Close()
-		return nil, daemonUnavailableError{message: host.Label + " is offline", cause: errNotDelivered}
+		return nil, daemonUnavailableError{message: host.name() + " is offline", cause: errNotDelivered}
 	}
 	return resp, nil
 }
@@ -195,13 +269,13 @@ func (c *commandContext) checkHostIdentity(ctx context.Context, client *http.Cli
 	case err == nil:
 		return nil
 	case errors.As(err, &unreachable) && unreachable.Offline:
-		return daemonUnavailableError{message: host.Label + " is offline", cause: errNotDelivered}
+		return daemonUnavailableError{message: host.name() + " is offline", cause: errNotDelivered}
 	case unreachable != nil:
-		return daemonUnavailableError{message: fmt.Sprintf("reach %s: %v", host.Label, unreachable.Err), cause: errors.Join(errNotDelivered, unreachable.Err)}
+		return daemonUnavailableError{message: fmt.Sprintf("reach %s: %v", host.name(), unreachable.Err), cause: errors.Join(errNotDelivered, unreachable.Err)}
 	case errors.Is(err, hostcall.ErrIncompatible):
-		return fmt.Errorf("%s runs an AO version this ao cannot talk to; update both to the same release", host.Label)
+		return fmt.Errorf("%s runs an AO version this ao cannot talk to; update both to the same release", host.name())
 	}
-	return fmt.Errorf("%s's address now reaches another machine; %w", host.Label, errNotDelivered)
+	return fmt.Errorf("%s's address now reaches another machine; %w", host.name(), errNotDelivered)
 }
 
 func (c *commandContext) pinHost(ctx context.Context, refresh bool) (knownHost, error) {
@@ -239,7 +313,7 @@ func (c *commandContext) resolveHost(ctx context.Context, refresh bool) (knownHo
 	case !refresh:
 		return c.resolveHost(ctx, true)
 	case len(named) == 1:
-		return knownHost{}, fmt.Errorf("%s has no address yet; run `ao remote-host status` on it", named[0].Label)
+		return knownHost{}, fmt.Errorf("%s has no address yet; run `ao remote-host status` on it", named[0].name())
 	}
 	return knownHost{}, fmt.Errorf("no machine named %q; list them with `ao hosts`", c.host)
 }

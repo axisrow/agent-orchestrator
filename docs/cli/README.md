@@ -34,7 +34,7 @@ Every product command resolves to a daemon HTTP route. Run `ao <command>
 | `ao version` / `ao --version` | Print build metadata.                                                                                                             |
 | `ao daemon`                   | Run the daemon in the foreground (normally supervised by the desktop app or an OS service manager).                               |
 | `ao remote-host status/enable/disable` | Inspect or toggle this machine's authenticated remote listener through the local daemon. |
-| `ao hosts`, `--host NAME`     | List the machines a read command can run on. `ao session ls|get`, `ao project ls|get` and `ao orchestrator ls` take `--host NAME` (a machine's name or ID) and read from that machine only; changing commands have no such flag. No directory source is wired yet, so no machine is known. |
+| `ao hosts`, `--host NAME`     | List the machines a read command can run on. `ao session ls|get`, `ao project ls|get` and `ao orchestrator ls` take `--host NAME` (a machine's name or ID) and read from that machine only; changing commands have no such flag. The directory is `<AO_DATA_DIR>/cli-hosts.json` (default `~/.ao/data/cli-hosts.json`): `{"hosts":[{"hostId":"h_…","label":"build","url":"http://127.0.0.1:13100","token":""}]}`. `http` is accepted only on a loopback address, such as an SSH tunnel to a daemon's loopback listener; anywhere else use `https`. `token` is optional, and a file that holds one must be readable by you alone (`chmod 600`). |
 
 For a self-hosted machine, use the [host setup command](../self-hosted-remote.md)
 to install the daemon with its Claude Chat runtime and start the OS user

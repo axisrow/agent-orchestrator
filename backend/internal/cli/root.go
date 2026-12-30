@@ -139,7 +139,7 @@ func DefaultDeps() Deps {
 		DoctorGitLabRESTBase:     defaultDoctorGitLabRESTBase,
 		DoctorGitLabHostRESTBase: defaultDoctorGitLabHostRESTBase,
 		OpenAIRESTBase:           defaultOpenAIRESTBase,
-		KnownHosts:               noKnownHosts,
+		KnownHosts:               fileKnownHosts,
 		Now:                      time.Now,
 		Sleep:                    time.Sleep,
 	}

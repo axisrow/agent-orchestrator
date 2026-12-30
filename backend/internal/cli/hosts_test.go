@@ -5,8 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,8 +20,9 @@ import (
 
 type fakeHostCall struct{ method, path, auth, expectedHost string }
 
-// fakeHost answers like the authenticated remote listener: the identity probe
-// is open, every other route needs this host's token and expected host ID.
+// fakeHost answers like the daemon behind a tunnel: the identity probe is
+// open, every other route needs the expected host ID, and the token when the
+// host has one (a loopback listener behind SSH has none).
 type fakeHost struct {
 	id, token string
 	srv       *httptest.Server
@@ -52,10 +57,11 @@ func newFakeHost(t *testing.T, id, token string) *fakeHost {
 		h.mu.Lock()
 		h.calls = append(h.calls, fakeHostCall{r.Method, r.URL.Path, r.Header.Get("Authorization"), r.Header.Get("X-AO-Expected-Host-ID")})
 		h.mu.Unlock()
+		auth := r.Header.Get("Authorization")
 		switch {
 		case h.misdirect.Load() || r.Header.Get("X-AO-Expected-Host-ID") != h.id:
 			w.WriteHeader(http.StatusMisdirectedRequest)
-		case h.refuse.Load() || r.Header.Get("Authorization") != "Bearer "+h.token:
+		case h.refuse.Load() || (h.token == "") != (auth == "") || (auth != "" && auth != "Bearer "+h.token):
 			w.WriteHeader(http.StatusUnauthorized)
 		case r.Method+" "+r.URL.Path == "GET /api/v1/projects":
 			_, _ = io.WriteString(w, `{"projects":[{"id": "p-1","name": "demo"}]}`)
@@ -108,7 +114,11 @@ func (d *fakeDirectory) hosts(refresh bool) ([]knownHost, error) {
 	return d.fresh, nil
 }
 
-func hostDeps(d *fakeDirectory) Deps { return Deps{KnownHosts: d.hosts} }
+func hostDeps(d *fakeDirectory) Deps {
+	deps := offlineDeps()
+	deps.KnownHosts = d.hosts
+	return deps
+}
 
 // threeHosts registers three machines whose names collide ("build" and
 // "Build") and that each hold the same local project p-1 and session s-1.
@@ -228,7 +238,7 @@ func TestHostFlagStaysOnTheMachineTheNameFirstMatched(t *testing.T) {
 
 func TestHostFlagChecksTheMachineBeforeEveryCall(t *testing.T) {
 	h := newFakeHost(t, "h_b", "tok")
-	c := &commandContext{deps: Deps{}.withDefaults()}
+	c := &commandContext{deps: offlineDeps().withDefaults()}
 	host := h.entry("box")
 	resp, err := c.callHost(context.Background(), host, http.MethodGet, "/api/v1/projects", nil, nil, time.Second)
 	if err != nil {
@@ -274,7 +284,7 @@ func TestHostFlagNamesOneMachine(t *testing.T) {
 	if offline.probes.Load() != 1 || len(offline.apiCalls()) != 0 {
 		t.Fatalf("offline machine: %d identity probes, calls %+v; want one probe, no call and no retry", offline.probes.Load(), offline.apiCalls())
 	}
-	_, _, err := executeCLI(t, Deps{}, "project", "ls", "--host", "box", "--json")
+	_, _, err := executeCLI(t, offlineDeps(), "project", "ls", "--host", "box", "--json")
 	if err == nil || !strings.Contains(err.Error(), `no machine named "box"`) {
 		t.Fatalf("with no directory: err = %v, want the unknown-machine error", err)
 	}
@@ -282,7 +292,7 @@ func TestHostFlagNamesOneMachine(t *testing.T) {
 
 func TestHostFlagMustNameAMachine(t *testing.T) {
 	_, a, b, c := threeHosts(t)
-	_, _, err := executeCLI(t, Deps{}, "project", "ls", "--host", " ")
+	_, _, err := executeCLI(t, offlineDeps(), "project", "ls", "--host", " ")
 	if ExitCode(err) != 2 || !strings.Contains(err.Error(), "--host is empty") {
 		t.Fatalf("err = %v (exit %d), want the empty --host usage error", err, ExitCode(err))
 	}
@@ -335,14 +345,14 @@ func TestHostFlagIsNotAvailableOnChangingCommands(t *testing.T) {
 		{"project", "rm", "p-1", "--host", "h_b"},
 		{"remote-host", "disable", "--host", "h_b"},
 	} {
-		_, _, err := executeCLI(t, Deps{}, args...)
+		_, _, err := executeCLI(t, offlineDeps(), args...)
 		if ExitCode(err) != 2 || !strings.Contains(err.Error(), "unknown flag: --host") {
 			t.Fatalf("%v: err = %v (exit %d), want the usage error", args, err, ExitCode(err))
 		}
 	}
 	assertNoContact(t, a, b, c)
 
-	routing := &commandContext{deps: Deps{}.withDefaults(), host: "h_b"}
+	routing := &commandContext{deps: offlineDeps().withDefaults(), host: "h_b"}
 	if err := routing.doJSON(context.Background(), http.MethodPost, "sessions/s-1/kill", struct{}{}, nil); !errors.Is(err, errHostReadOnly) {
 		t.Fatalf("err = %v, want %v", err, errHostReadOnly)
 	}
@@ -428,5 +438,107 @@ func TestHostsListsMachines(t *testing.T) {
 	}
 	if strings.Contains(out, "tok-") {
 		t.Fatalf("output %q prints a token", out)
+	}
+}
+
+func writeHostsFile(t *testing.T, cfg testConfig, body string, mode fs.FileMode) string {
+	t.Helper()
+	if err := os.MkdirAll(cfg.dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(cfg.dataDir, "cli-hosts.json")
+	if err := os.WriteFile(path, []byte(body), mode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// loopbackOnly refuses any request that would leave this machine.
+type loopbackOnly struct{ http.RoundTripper }
+
+func (l loopbackOnly) RoundTrip(r *http.Request) (*http.Response, error) {
+	ip := net.ParseIP(r.URL.Hostname())
+	if r.URL.Hostname() != "localhost" && (ip == nil || !ip.IsLoopback()) {
+		return nil, fmt.Errorf("test request would leave this machine: %s", r.URL)
+	}
+	return l.RoundTripper.RoundTrip(r)
+}
+
+func offlineDeps() Deps {
+	return Deps{HTTPClient: &http.Client{Transport: loopbackOnly{http.DefaultTransport}}}
+}
+
+func TestHostsFileIsTheDirectory(t *testing.T) {
+	cfg := setConfigEnv(t)
+	a := newFakeHost(t, "h_a", "")
+	b := newFakeHost(t, "h_b", "")
+	writeHostsFile(t, cfg, `{"hosts":[{"hostId":"h_a","label":"build","url":"`+a.srv.URL+`"},{"hostId":"h_b","label":"Build","url":"`+b.srv.URL+`"}]}`, 0o600)
+
+	out, _, err := executeCLI(t, offlineDeps(), "session", "get", "s-1", "--host", "h_b", "--json")
+	if err != nil || !strings.Contains(out, "worker on h_b") {
+		t.Fatalf("output %q, err = %v", out, err)
+	}
+	if got := b.apiCalls(); len(got) != 1 || got[0] != (fakeHostCall{"GET", "/api/v1/sessions/s-1", "", "h_b"}) {
+		t.Fatalf("calls on h_b = %+v, want one read naming the host and carrying no credential", got)
+	}
+	if n := len(a.apiCalls()); n != 0 {
+		t.Fatalf("%d calls reached another machine", n)
+	}
+	out, _, err = executeCLI(t, offlineDeps(), "hosts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"build", "h_a", "Build", "h_b", "online"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("output %q missing %q", out, want)
+		}
+	}
+}
+
+func TestHostsFileFailsClosed(t *testing.T) {
+	cfg := setConfigEnv(t)
+	hosts := offlineDeps().withDefaults().KnownHosts
+	if got, err := hosts(false); err != nil || len(got) != 0 {
+		t.Fatalf("without a file: hosts = %+v, err = %v; want none and no error", got, err)
+	}
+	for _, tc := range []struct {
+		name string
+		body string
+		mode fs.FileMode
+		want string
+	}{
+		{"not JSON", `{`, 0o600, "cli-hosts.json"},
+		{"unknown field", `{"hosts":[{"hostId":"h_a","tokn":"x"}]}`, 0o600, "tokn"},
+		{"data after the list", `{"hosts":[]} {}`, 0o600, "after the host list"},
+		{"no host id", `{"hosts":[{"label":"build"}]}`, 0o600, "needs a hostId"},
+		{"repeated host id", `{"hosts":[{"hostId":"h_a"},{"hostId":"h_a"}]}`, 0o600, `repeats hostId "h_a"`},
+		{"plain HTTP beyond loopback", `{"hosts":[{"hostId":"h_a","url":"http://192.168.1.10:3001"}]}`, 0o600, "unusable url"},
+		{"credentials in the URL", `{"hosts":[{"hostId":"h_a","url":"https://user:pw@example.com"}]}`, 0o600, "unusable url"},
+		{"token other users can read", `{"hosts":[{"hostId":"h_a","url":"https://example.com","token":"t"}]}`, 0o644, "chmod 600"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeHostsFile(t, cfg, tc.body, tc.mode)
+			if _, err := hosts(false); err == nil || !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want it to name the file and mention %q", err, tc.want)
+			}
+		})
+	}
+
+	writeHostsFile(t, cfg, `{"hosts":[`, 0o600)
+	_, _, err := executeCLI(t, offlineDeps(), "project", "ls", "--host", "h_a", "--json")
+	if err == nil || !strings.Contains(err.Error(), "cli-hosts.json") {
+		t.Fatalf("read with a bad directory: err = %v, want it refused before any call", err)
+	}
+	_, _, err = executeCLI(t, offlineDeps(), "hosts")
+	if err == nil || !strings.Contains(err.Error(), "cli-hosts.json") {
+		t.Fatalf("ao hosts with a bad directory: err = %v, want it refused", err)
+	}
+
+	writeHostsFile(t, cfg, `{"hosts":[{"hostId":"h_a","url":"https://example.com","token":"t"},{"hostId":"h_b","label":"vm","url":"http://[::1]:3001"}]}`, 0o600)
+	if got, err := hosts(false); err != nil || len(got) != 2 {
+		t.Fatalf("valid file: hosts = %+v, err = %v", got, err)
 	}
 }
