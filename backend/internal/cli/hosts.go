@@ -203,6 +203,7 @@ func (c *commandContext) doJSONOnHost(ctx context.Context, method, path string, 
 	if err != nil {
 		return err
 	}
+	defer func() { _ = resp.Body.Close() }()
 	return c.readResponse(resp, method, path, out)
 }
 
@@ -210,7 +211,7 @@ func (c *commandContext) doJSONOnHost(ctx context.Context, method, path string, 
 // lists for it. A refused token, another machine at the address, or an address
 // that stopped answering is retried once if the directory now lists it differently.
 func (c *commandContext) sendToHost(ctx context.Context, method, path string, body []byte, headers map[string]string, timeout time.Duration) (*http.Response, error) {
-	host, err := c.pinHost(ctx, false)
+	host, err := c.pinHost(false)
 	if err != nil {
 		return nil, err
 	}
@@ -221,7 +222,7 @@ func (c *commandContext) sendToHost(ctx context.Context, method, path string, bo
 	if err != nil && method != http.MethodGet && !errors.Is(err, errNotDelivered) {
 		return nil, err
 	}
-	fresh, refreshErr := c.pinHost(ctx, true)
+	fresh, refreshErr := c.pinHost(true)
 	if refreshErr != nil || (fresh.URL == host.URL && (err != nil || fresh.Token == host.Token)) {
 		return resp, err
 	}
@@ -278,10 +279,10 @@ func (c *commandContext) checkHostIdentity(ctx context.Context, client *http.Cli
 	return fmt.Errorf("%s's address now reaches another machine; %w", host.name(), errNotDelivered)
 }
 
-func (c *commandContext) pinHost(ctx context.Context, refresh bool) (knownHost, error) {
+func (c *commandContext) pinHost(refresh bool) (knownHost, error) {
 	c.hostMu.Lock()
 	defer c.hostMu.Unlock()
-	host, err := c.resolveHost(ctx, refresh)
+	host, err := c.resolveHost(refresh)
 	if err == nil {
 		c.hostID = host.HostID
 	}
@@ -290,7 +291,7 @@ func (c *commandContext) pinHost(ctx context.Context, refresh bool) (knownHost, 
 
 // resolveHost finds --host among the known machines by ID or name, reading
 // the directory again when the list has no usable match.
-func (c *commandContext) resolveHost(ctx context.Context, refresh bool) (knownHost, error) {
+func (c *commandContext) resolveHost(refresh bool) (knownHost, error) {
 	hosts, err := c.deps.KnownHosts(refresh)
 	if err != nil {
 		return knownHost{}, err
@@ -311,7 +312,7 @@ func (c *commandContext) resolveHost(ctx context.Context, refresh bool) (knownHo
 	case len(named) == 1 && named[0].URL != "":
 		return named[0], nil
 	case !refresh:
-		return c.resolveHost(ctx, true)
+		return c.resolveHost(true)
 	case len(named) == 1:
 		return knownHost{}, fmt.Errorf("%s has no address yet; run `ao remote-host status` on it", named[0].name())
 	}
