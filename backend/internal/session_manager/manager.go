@@ -3401,6 +3401,16 @@ func (m *Manager) relaunchRestoredSession(ctx context.Context, rec domain.Sessio
 // terminal identity, and provider-native conversation remain available for an
 // exact ResumeAgentWithMode call.
 func (m *Manager) ExitAgent(ctx context.Context, id domain.SessionID) (domain.SessionRecord, error) {
+	return m.exitAgent(ctx, id, nil)
+}
+
+// ExitAgentForProviderSwitch fences the stop to the controller whose provider
+// was compared. A manual launch may have replaced it before we took the gate.
+func (m *Manager) ExitAgentForProviderSwitch(ctx context.Context, id domain.SessionID, expected domain.SessionControllerOwner) (domain.SessionRecord, error) {
+	return m.exitAgent(ctx, id, &expected)
+}
+
+func (m *Manager) exitAgent(ctx context.Context, id domain.SessionID, expected *domain.SessionControllerOwner) (domain.SessionRecord, error) {
 	if err := m.beginAgentOperation(ctx, id, agentOperationExit); err != nil {
 		if errors.Is(err, errAgentOperationInProgress) {
 			err = ErrAgentExitInProgress
@@ -3408,9 +3418,6 @@ func (m *Manager) ExitAgent(ctx context.Context, id domain.SessionID) (domain.Se
 		return domain.SessionRecord{}, fmt.Errorf("exit agent %s: %w", id, err)
 	}
 	defer m.endAgentOperation(id, agentOperationExit)
-	if err := m.clearInterruptedRecovery(id); err != nil {
-		return domain.SessionRecord{}, err
-	}
 
 	if active, err := m.hasActiveInterfaceTransition(ctx, id); err != nil {
 		return domain.SessionRecord{}, fmt.Errorf("exit agent %s: interface transition: %w", id, err)
@@ -3423,6 +3430,12 @@ func (m *Manager) ExitAgent(ctx context.Context, id domain.SessionID) (domain.Se
 	}
 	if !ok {
 		return domain.SessionRecord{}, fmt.Errorf("exit agent %s: %w", id, ErrNotFound)
+	}
+	if expected != nil && (rec.IsManualClaude() || rec.ControllerOwner() != *expected) {
+		return domain.SessionRecord{}, fmt.Errorf("exit agent %s: provider switch cannot stop this controller", id)
+	}
+	if err := m.clearInterruptedRecovery(id); err != nil {
+		return domain.SessionRecord{}, err
 	}
 	if rec.IsTerminated {
 		return domain.SessionRecord{}, fmt.Errorf("exit agent %s: %w", id, ErrTerminated)

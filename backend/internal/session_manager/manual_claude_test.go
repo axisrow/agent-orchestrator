@@ -8,6 +8,50 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
+func newProviderSwitchWorker() (*Manager, *fakeStore, *fakeRuntime, domain.SessionRecord) {
+	m, st, rt, _ := newManager()
+	rec := domain.SessionRecord{
+		ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode,
+		Mode: domain.SessionModeTUI, Activity: domain.Activity{State: domain.ActivityActive},
+		Metadata: domain.SessionMetadata{RuntimeHandleID: "tmux-mer-1", RuntimeLaunchID: "original"},
+	}
+	st.sessions[rec.ID] = rec
+	rt.aliveByHandle = map[string]bool{rec.Metadata.RuntimeHandleID: true}
+	return m, st, rt, rec
+}
+
+func TestProviderSwitchCannotStopReplacedOrManualController(t *testing.T) {
+	m, st, rt, rec := newProviderSwitchWorker()
+	expected := rec.ControllerOwner()
+	for _, launch := range []string{"replacement", domain.ManualClaudeLaunchPrefix + "fixture"} {
+		rec.Metadata.RuntimeLaunchID = launch
+		st.sessions[rec.ID] = rec
+		if _, err := m.ExitAgentForProviderSwitch(t.Context(), rec.ID, expected); err == nil {
+			t.Fatal("a stale provider comparison stopped a new controller")
+		}
+	}
+	if _, err := m.ExitAgentForProviderSwitch(t.Context(), rec.ID, rec.ControllerOwner()); err == nil {
+		t.Fatal("a matching owner does not authorize an automatic stop of a manual session")
+	}
+	if rt.destroyed != 0 || st.sessions[rec.ID].Metadata.RuntimeReleasedLaunchID != "" || st.sessions[rec.ID].Activity.State != domain.ActivityActive {
+		t.Fatal("rejected switch released or stopped the live terminal")
+	}
+	if _, err := m.ExitAgent(t.Context(), rec.ID); err != nil || rt.destroyed != 1 {
+		t.Fatalf("explicit exit failed: %v, destroyed=%d", err, rt.destroyed)
+	}
+	if _, err := m.ResumeAgentForProviderSwitch(t.Context(), rec.ID); !errors.Is(err, ports.ErrAgentAuthRequired) || rt.created != 0 {
+		t.Fatalf("automatic resume after explicit exit: %v, created=%d", err, rt.created)
+	}
+}
+
+func TestProviderSwitchStopsMatchingOrdinaryController(t *testing.T) {
+	m, _, rt, rec := newProviderSwitchWorker()
+	exited, err := m.ExitAgentForProviderSwitch(t.Context(), rec.ID, rec.ControllerOwner())
+	if err != nil || exited.Activity.State != domain.ActivityExited || rt.destroyed != 1 {
+		t.Fatalf("ordinary worker exit: %v, state=%s, destroyed=%d", err, exited.Activity.State, rt.destroyed)
+	}
+}
+
 func TestManualClaudeWorker(t *testing.T) {
 	rt := &fakeRuntime{}
 	agent := &launchAuthAgent{recordingAgent: &recordingAgent{}, status: ports.AgentAuthStatusUnauthorized}
