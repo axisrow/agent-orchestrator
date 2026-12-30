@@ -15,7 +15,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/config"
-	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/controllers"
 )
 
 const (
@@ -134,11 +133,8 @@ func validTerminalSession(id string) bool {
 	return len(id) <= 128 && sessionIDPattern.MatchString(id)
 }
 
-// terminalHandle resolves the caller's target on this daemon. A session maps
-// to its runtime handle; when no such session exists, the daemon's standalone
-// shell terminals are the other namespace the relay may show — that is where
-// the harness auth/onboarding PTYs live (#726). Both are read-only here: the
-// relay forwards no input to the pane.
+// terminalHandle resolves the caller's session on this daemon. Only the daemon
+// maps a session to its runtime handle, and only a live session has one to show.
 func terminalHandle(ctx context.Context, request remoteTerminalRequest, read localRead) (string, error) {
 	if !validTerminalSession(request.Session) {
 		return "", errTerminalRequest
@@ -157,22 +153,7 @@ func terminalHandle(ctx context.Context, request remoteTerminalRequest, read loc
 	if err != nil {
 		return "", err
 	}
-	handle, err := sessionTerminal(ctx, request, read, hostID)
-	if errors.Is(err, errTerminalSession) {
-		handle, err = shellTerminalHandle(ctx, request, read, hostID)
-	}
-	if err != nil {
-		return "", err
-	}
-	if _, err := probe(); err != nil {
-		return "", err
-	}
-	return handle, nil
-}
-
-// sessionTerminal resolves a live session's terminal handle. The daemon wraps
-// the session in the same { session } body `ao session get` reads.
-func sessionTerminal(ctx context.Context, request remoteTerminalRequest, read localRead, hostID string) (string, error) {
+	// The daemon wraps the session in the same { session } body `ao session get` reads.
 	var res sessionResponse
 	path := "/api/v1/sessions/" + url.PathEscape(request.Session)
 	if err := read(ctx, http.MethodGet, path, nil, &res, map[string]string{"X-AO-Expected-Host-ID": hostID}); err != nil {
@@ -187,25 +168,10 @@ func sessionTerminal(ctx context.Context, request remoteTerminalRequest, read lo
 	case session.TerminalHandleID == "":
 		return "", errTerminalMissing
 	}
+	if _, err := probe(); err != nil {
+		return "", err
+	}
 	return session.TerminalHandleID, nil
-}
-
-// shellTerminalHandle resolves a standalone shell terminal by its handle id.
-// The harness auth/onboarding flows (#726) create their PTYs in this
-// namespace, so a restricted SSH viewer can watch them without the daemon
-// ever exposing input: the relay strips data and forwards open/resize/close
-// only.
-func shellTerminalHandle(ctx context.Context, request remoteTerminalRequest, read localRead, hostID string) (string, error) {
-	var list controllers.ListShellTerminalsResponse
-	if err := read(ctx, http.MethodGet, "/api/v1/shell-terminals", nil, &list, map[string]string{"X-AO-Expected-Host-ID": hostID}); err != nil {
-		return "", fmt.Errorf("%w: %w", errTerminalSession, err)
-	}
-	for _, terminal := range list.ShellTerminals {
-		if terminal.HandleID == request.Session {
-			return terminal.HandleID, nil
-		}
-	}
-	return "", errTerminalSession
 }
 
 // relayTerminal streams one session's terminal as newline-delimited mux
