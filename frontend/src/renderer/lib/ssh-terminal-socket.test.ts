@@ -25,6 +25,25 @@ function overSsh(bridge: SshTerminalBridge) {
 	);
 }
 
+it("sends manual input and resize only through the selected worker's bridge", async () => {
+	const { bridge, sent, receive } = fakeBridge(7);
+	const socket = sshTerminalSocket(bridge, target, "s1", "refused", "unreachable", true);
+	const mux = createTerminalMux("ssh", socket as unknown as typeof WebSocket);
+	mux.open("s1", 80, 24);
+	await settle();
+	expect(bridge.open).toHaveBeenCalledWith(target, "s1", "manual");
+	receive.get(7)!('{"ch":"system","type":"ready","generation":"manual-claude-1"}');
+	receive.get(7)!('{"ch":"terminal","id":"s1","type":"opened"}');
+	mux.sendInput("s1", "\x1b[B");
+	mux.resize("s1", 96, 32);
+	expect(sent.map(frame => JSON.parse(frame))).toEqual([
+		{ ch: "terminal", id: "s1", type: "open", cols: 80, rows: 24 },
+		{ ch: "terminal", id: "s1", type: "data", data: "G1tC" },
+		{ ch: "terminal", id: "s1", type: "resize", cols: 96, rows: 32 },
+	]);
+	mux.dispose();
+});
+
 it("carries the daemon's frames over one bridge and closes it when the channel ends", async () => {
 	const { bridge, sent, receive } = fakeBridge(7);
 	const mux = overSsh(bridge);

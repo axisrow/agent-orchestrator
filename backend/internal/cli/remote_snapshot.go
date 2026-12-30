@@ -4,8 +4,12 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"os"
+	"strings"
 
 	"github.com/spf13/cobra"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
 
 // Keep the local CLI boundary narrow. Never serialize connection details,
@@ -20,11 +24,14 @@ type snapshotProjects struct {
 		Name string `json:"name"`
 	} `json:"projects"`
 }
+type snapshotSession struct {
+	ID        string              `json:"id"`
+	ProjectID string              `json:"projectId"`
+	Manual    *manualClaudeTarget `json:"manual,omitempty"`
+}
+
 type snapshotSessions struct {
-	Sessions []struct {
-		ID        string `json:"id"`
-		ProjectID string `json:"projectId"`
-	} `json:"sessions"`
+	Sessions []snapshotSession `json:"sessions"`
 }
 
 type localSnapshot struct {
@@ -69,12 +76,34 @@ func readLocalSnapshot(ctx context.Context, expected string, read func(context.C
 			break
 		}
 		headers := map[string]string{"X-AO-Expected-Host-ID": expected}
+		var sessions struct {
+			Sessions []struct {
+				ID, ProjectID, Kind, Mode, Harness, TerminalGeneration string
+				IsTerminated, ReviewOnly                               bool
+				Activity                                               sessionActivity
+			} `json:"sessions"`
+		}
 		var out any = &result.snapshotProjects
 		if path != "projects" {
-			out = &result.snapshotSessions
+			out = &sessions
 		}
 		if err := read(ctx, http.MethodGet, "/api/v1/"+path, nil, out, headers); err != nil {
 			return nil, err
+		}
+		if sessions.Sessions != nil {
+			// Only the SSH account's explicit opt-in can advertise an interactive worker.
+			allowed := os.Getenv("AO_QA_CLAUDE_WORKER")
+			result.Sessions = make([]snapshotSession, 0, len(sessions.Sessions))
+			for _, s := range sessions.Sessions {
+				item := snapshotSession{ID: s.ID, ProjectID: s.ProjectID}
+				start := s.Activity.State == "exited"
+				if allowed != "" && s.ID == allowed && s.Kind == "worker" && s.Harness == "claude-code" && s.Mode == "tui" &&
+					!s.IsTerminated && !s.ReviewOnly && s.TerminalGeneration != "" &&
+					(start || strings.HasPrefix(s.TerminalGeneration, domain.ManualClaudeLaunchPrefix)) {
+					item.Manual = &manualClaudeTarget{Worker: s.ID, Generation: s.TerminalGeneration, Start: start}
+				}
+				result.Sessions = append(result.Sessions, item)
+			}
 		}
 	}
 	if result.Projects == nil || result.Sessions == nil {

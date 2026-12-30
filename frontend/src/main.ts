@@ -226,6 +226,7 @@ process.stderr.on("error", ignoreStdStreamError);
 // The name shown in window titles, the menu bar, the dock, and the About panel.
 // Packaged bundle and installer filenames are unchanged.
 const qaPreview = isQaPreviewBuild();
+const qaSshOnly = qaPreview && process.argv.includes("--ssh-only");
 if (qaPreview && !qaPreviewHomeIsolated(os.homedir(), os.userInfo().homedir, process.env.AO_QA_PREVIEW_HOME)) {
 	console.error("QA Preview requires an explicit isolated HOME (AO_QA_PREVIEW_HOME) outside the account home.");
 	app.exit(1);
@@ -309,6 +310,7 @@ const desktopDataDir = resolveDesktopDataDir(process.env, os.homedir(), desktopL
 const superLaunchArgs = superAO
 	? ["--superao", ...(readFirstRunLaunchSync(path.dirname(process.env.AO_RUN_FILE!), desktopDataDir) ? ["--superao-first-run"] : [])]
 	: [];
+if (qaSshOnly) superLaunchArgs.push("--superao-qa-ssh-only");
 let telemetryPolicyController: DesktopTelemetryController | null = null;
 let agentSwitchVisibilityController: AgentSwitchVisibilityController | null = null;
 const trustedShellWebContents = new Map<number, WebContents>();
@@ -1818,6 +1820,8 @@ async function refreshDaemonStatus(): Promise<DaemonStatus> {
 }
 
 async function startDaemon(options: { forceReplaceAdopted?: boolean; autoRestartIntent?: DaemonAutoRestartIntent } = {}): Promise<DaemonStatus> {
+	// The QA SSH window needs no local harness discovery or account access.
+	if (qaSshOnly) return daemonStatus;
 	if (!options.autoRestartIntent && daemonStartAutoRestartIntent) {
 		daemonStartEpoch += 1;
 		daemonStartPromise = null;
@@ -2952,6 +2956,7 @@ type GitHubOwner = { login: string; avatarUrl: string };
 let cachedGitHubOwners: GitHubOwner[] = [];
 
 async function refreshGitHubOwners(): Promise<GitHubOwner[]> {
+	if (qaSshOnly) return [];
 	await ensureShellEnv();
 	try {
 		const { stdout } = await execFileAsync("gh", ["api", "user", "--jq", "[.login, .avatar_url] | @tsv"], {

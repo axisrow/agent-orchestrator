@@ -16,6 +16,13 @@ export function verifiedSnapshot(raw: string, expected?: string): HostSnapshot {
 	return {
 		hostId, apiVersion: 1,
 		projects: data.projects.map(p => ({ id: field(p.id), name: field(p.name) })),
-		sessions: data.sessions.map(s => ({ id: field(s.id), projectId: field(s.projectId) })),
+		sessions: data.sessions.map(s => {
+			const session = { id: field(s.id), projectId: field(s.projectId) };
+			if (s.manual === undefined) return session;
+			const { worker, generation, start } = s.manual;
+			if (worker !== session.id || typeof start !== "boolean" || typeof generation !== "string"
+				|| !/^[a-zA-Z0-9_-]{1,128}$/.test(generation)) throw new Error("Unverified Claude Code worker");
+			return { ...session, manual: { worker, generation, start } };
+		}),
 	};
 }

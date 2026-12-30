@@ -309,6 +309,8 @@
 	"home.sshRead": "SSH · 読み取り専用",
 	"home.sshDisconnect": "切断",
 	"home.sshTerminal": "ターミナルを開く",
+	"home.sshOpenClaude": "Claude Code を開く",
+	"home.sshManual": "Claude Code · 手動入力",
 	"home.sshTerminalHint": "このセッションのターミナルの読み取り専用ビューです。入力は無効です。",
 	"home.sshTerminalUnavailable": "ホストがこのターミナルを提供しませんでした。その SSH アカウントが ao remote-host terminal を許可していることを確認してください。",
 	"home.sshTerminalUnreachable": "SSH でこのホストに接続できませんでした。ポート、ユーザー、信頼済みホスト鍵、SSH エージェントを確認してください。",

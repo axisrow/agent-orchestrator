@@ -1118,7 +1118,10 @@ func (*fakeSessionLifecycle) ReapOrphanWorkers(context.Context) ([]string, error
 }
 
 func (f *fakeSessionLifecycle) SetShellTerminalCloser(sessionmanager.ShellTerminalCloser) {}
-func (f *fakeSessionLifecycle) SetTerminalInputGate(sessionmanager.TerminalInputGate)     {}
+func (f *fakeSessionLifecycle) OpenManualClaude(context.Context, domain.SessionID, string, bool) (ports.FencedRuntimeRef, error) {
+	panic("unexpected manual launch")
+}
+func (f *fakeSessionLifecycle) SetTerminalInputGate(sessionmanager.TerminalInputGate) {}
 func (f *fakeSessionLifecycle) AcquireSessionInput(domain.SessionID) (func(), bool) {
 	return func() {}, true
 }

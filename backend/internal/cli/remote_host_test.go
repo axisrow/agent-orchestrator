@@ -352,6 +352,8 @@ func TestRemoteTerminalHandle(t *testing.T) {
 		{"not found", remoteTerminalRequest{Session: "s1"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, "", "", errTerminalSession, 1},
 		{"other session", remoteTerminalRequest{Session: "s1"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, sessionBody(t, "s2", false, "handle-secret"), "", errTerminalSession, 1},
 		{"terminated", remoteTerminalRequest{Session: "s1"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, sessionBody(t, "s1", true, "handle-secret"), "", errTerminalTerminated, 1},
+		{"exited child", remoteTerminalRequest{Session: "s1"}, [2]string{`{"hostId":"h1","apiVersion":1}`}, `{"session":{"id":"s1","activity":{"state":"exited"},"terminalHandleId":"stale"}}`, "", errTerminalTerminated, 1},
+		{"manual forbidden to viewers", remoteTerminalRequest{Session: "s1"}, [2]string{`{"hostId":"h1","apiVersion":1}`}, `{"session":{"id":"s1","terminalGeneration":"manual-claude-test","terminalHandleId":"private"}}`, "", errTerminalMissing, 1},
 		{"no terminal", remoteTerminalRequest{Session: "s1"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, sessionBody(t, "s1", false, ""), "", errTerminalMissing, 1},
 		{"path in id", remoteTerminalRequest{Session: "../sessions", ExpectHost: "h1"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, live, "", errTerminalRequest, 0},
 		{"empty id", remoteTerminalRequest{}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, live, "", errTerminalRequest, 0},
@@ -399,7 +401,7 @@ func TestRemoteTerminalClientFrames(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opened := tc.opened
-			got, ok := relayClientFrame([]byte(tc.line), "s1", "handle-secret", &opened)
+			got, ok := relayClientFrame([]byte(tc.line), "s1", "handle-secret", &opened, false)
 			if !ok || !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("frame=%+v ok=%v, want %+v", got, ok, tc.want)
 			}
@@ -407,7 +409,7 @@ func TestRemoteTerminalClientFrames(t *testing.T) {
 	}
 	for _, line := range []string{`{"ch":`, `not json`, `{"ch":"terminal","type":"open","id":"s1","cols":70000}`} {
 		opened := false
-		if _, ok := relayClientFrame([]byte(line), "s1", "handle-secret", &opened); ok {
+		if _, ok := relayClientFrame([]byte(line), "s1", "handle-secret", &opened, false); ok {
 			t.Fatalf("malformed frame %q accepted", line)
 		}
 	}
@@ -464,6 +466,62 @@ func (f *fakeMuxConn) received() []muxFrame {
 			f.sent = append(f.sent, frame)
 		default:
 			return f.sent
+		}
+	}
+}
+
+func TestRemoteTerminalManualRequiresOptInAndPinnedIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name, allowed, host, worker, generation string
+		ok                                      bool
+	}{
+		{"disabled", "", "h1", "s1", "gen", false},
+		{"wrong worker", "s1", "h1", "s2", "gen", false},
+		{"wrong host", "s1", "h2", "s1", "gen", false},
+		{"unpinned", "s1", "", "s1", "gen", false},
+		{"no generation", "s1", "h1", "s1", "", false},
+		{"scoped", "s1", "h1", "s1", "gen", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AO_QA_CLAUDE_WORKER", tc.allowed)
+			read, _, reads := terminalRead("", `{"hostId":"h1","apiVersion":1}`, "")
+			req := remoteTerminalRequest{ExpectHost: tc.host, Session: tc.worker, Manual: &manualClaudeTarget{Worker: tc.worker, Generation: tc.generation}}
+			handle, err := terminalHandle(t.Context(), req, read)
+			if (err == nil) != tc.ok || (tc.ok && handle != tc.worker) || *reads != 0 {
+				t.Fatalf("manual selector = %q, %v, ordinary terminal reads = %d", handle, err, *reads)
+			}
+		})
+	}
+}
+
+func TestRemoteTerminalManualRefusalIsNotSuccess(t *testing.T) {
+	t.Setenv("AO_QA_CLAUDE_WORKER", "s1")
+	read, _, _ := terminalRead("", `{"hostId":"h1","apiVersion":1}`, "")
+	request := remoteTerminalRequest{ExpectHost: "h1", Manual: &manualClaudeTarget{Worker: "s1", Generation: "stale"}}
+	refusal := muxFrame{Ch: "terminal", ID: "s1", Type: "error", Error: "worker changed"}
+	conn := newFakeMuxConn(fakeMuxStep{frame: refusal})
+	var out bytes.Buffer
+	err := relayTerminal(t.Context(), strings.NewReader(""), bufio.NewWriter(&out), request, read,
+		func(context.Context) (muxConn, error) { return conn, nil })
+	var got muxFrame
+	if !errors.Is(err, errTerminalUnavailable) || ExitCode(err) != 1 || json.Unmarshal(out.Bytes(), &got) != nil || got != refusal || len(conn.received()) != 0 {
+		t.Fatalf("refusal = %+v, error = %v", got, err)
+	}
+}
+
+func TestRemoteTerminalManualFiltersFrames(t *testing.T) {
+	opened := false
+	for _, tc := range []struct{ line, want string }{
+		{`{"ch":"terminal","id":"w","type":"data","data":"eA=="}`, ""},
+		{`{"ch":"terminal","id":"w","type":"open"}`, "open"},
+		{`{"ch":"terminal","id":"other","type":"data","data":"eA=="}`, ""},
+		{`{"ch":"subscribe","type":"subscribe"}`, ""},
+		{`{"ch":"terminal","id":"w","type":"data","data":"eA==","role":"other","force":true}`, "data"},
+		{`{"ch":"terminal","id":"w","type":"resize","cols":99,"rows":24}`, "resize"},
+	} {
+		frame, ok := relayClientFrame([]byte(tc.line), "w", "w", &opened, true)
+		if !ok || (frame == nil) != (tc.want == "") || (frame != nil && (frame.Type != tc.want || frame.ID != "w" || frame.Role != "" || frame.Force)) {
+			t.Fatalf("frame %+v, want %q", frame, tc.want)
 		}
 	}
 }

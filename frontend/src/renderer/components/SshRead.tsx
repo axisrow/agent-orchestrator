@@ -65,26 +65,24 @@ export function SshSidebar() {
 	);
 }
 
-// The relay on the host drops every keystroke and names the pane by session,
-// so neither input nor the runtime handle crosses the SSH channel.
-function SshTerminal({ target, session }: { target: SshTarget; session: string }) {
+function SshTerminal({ target, session, manual }: { target: SshTarget; session: string; manual: boolean }) {
 	const { t } = useTranslation();
 	const bridge = window.ao?.sshTerminal;
 	if (!bridge) return <p className="p-6" role="alert">{t("home.sshTerminalUnavailable")}</p>;
-	return <SshAttachment target={target} session={session} bridge={bridge} refused={t("home.sshTerminalUnavailable")}
+	return <SshAttachment target={target} session={session} manual={manual} bridge={bridge} refused={t("home.sshTerminalUnavailable")}
 		unreachable={t("home.sshTerminalUnreachable")} />;
 }
 
-function SshAttachment({ target, session, bridge, refused, unreachable }: {
-	target: SshTarget; session: string; bridge: SshTerminalBridge; refused: string; unreachable: string;
+function SshAttachment({ target, session, manual, bridge, refused, unreachable }: {
+	target: SshTarget; session: string; manual: boolean; bridge: SshTerminalBridge; refused: string; unreachable: string;
 }) {
 	const { t } = useTranslation();
 	const theme = useResolvedTheme();
 	const createMux = useCallback(() => createTerminalMux(
-		"ssh", sshTerminalSocket(bridge, target, session, refused, unreachable) as unknown as typeof WebSocket,
-	), [bridge, target, session, refused, unreachable]);
+		"ssh", sshTerminalSocket(bridge, target, session, refused, unreachable, manual) as unknown as typeof WebSocket,
+	), [bridge, target, session, manual, refused, unreachable]);
 	const { attach, state, error } = useTerminalSession(undefined, {
-		daemonReady: true, readOnly: true, shellTerminalHandleId: session, createMux,
+		daemonReady: true, readOnly: !manual, shellTerminalHandleId: session, createMux,
 		// SSH, the host and its daemon all answer before the pane opens.
 		openTimeoutMs: 15000,
 	});
@@ -104,15 +102,17 @@ function SshAttachment({ target, session, bridge, refused, unreachable }: {
 	}, [terminal, attach]);
 	const notice = state === "error"
 		? t("terminal.error", { error: error ?? t("terminal.connectionFailed") })
-		: state === "reattaching" ? t("terminal.reattaching") : undefined;
+		: state === "reattaching" ? t("terminal.reattaching")
+		: state === "exited" ? t("terminal.agentExited")
+		: state === "connecting" ? t("terminal.connecting") : undefined;
 	return (
 		<div className="terminal-surface relative min-h-0 flex-1 pl-2">
 			<LazyChunkBoundary>
 				<Suspense fallback={null}>
-					<XtermTerminal theme={theme} ariaLabel={t("terminal.sessionAria")} onReady={setTerminal} />
+					<XtermTerminal theme={theme} ariaLabel={t("terminal.sessionAria")} onReady={setTerminal} focusRequested={manual} />
 				</Suspense>
 			</LazyChunkBoundary>
-			{notice && <p role="status" className="absolute left-4 top-2 rounded bg-muted px-2 py-1 text-xs">{notice}</p>}
+			{notice && <p role="status" className="absolute bottom-3 left-4 rounded bg-muted px-3 py-2 text-sm">{notice}</p>}
 		</div>
 	);
 }
@@ -122,6 +122,8 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 	const navigate = useNavigate();
 	const current = useSshRead(s => s.current);
 	const [busy, setBusy] = useState(false);
+	// A route or deep link can only open a read-only viewer. Launch requires a click.
+	const [manualWorker, setManualWorker] = useState<string>();
 	function leave() {
 		disconnectSsh();
 		void navigate({ to: "/", replace: true });
@@ -135,24 +137,32 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 	const { target, snapshot } = current;
 	const selected = snapshot.projects.find(p => p.id === project);
 	const sessions = snapshot.sessions.filter(s => !project || s.projectId === project);
-	if (session) {
+	const manual = !session && !!manualWorker;
+	const worker = session ?? manualWorker;
+	if (worker) {
 		// Only a session of the verified snapshot opens; the host resolves the rest.
-		if (!sessions.some(s => s.id === session)) return failed;
+		if (!sessions.some(s => s.id === worker && (!manual || s.manual))) return failed;
 		return (
 			<main className="flex h-full w-full flex-col">
 				<div className="flex items-center gap-3 border-b px-4 py-2 text-sm">
-					<Button variant="outline" onClick={() => void navigate(destination(hostId, project))}>{t("home.sshTerminalBack")}</Button>
-					<span className="truncate font-mono text-xs">{session}</span>
-					<span className="ml-auto text-muted-foreground">{t("home.sshTerminalHint")}</span>
+					<Button variant="outline" onClick={() => {
+						setManualWorker(undefined);
+						void navigate(destination(hostId, project));
+					}}>{t("home.sshTerminalBack")}</Button>
+					<span className="truncate font-mono text-xs">{target.user}@{target.host}:{target.port} · {worker}</span>
+					<span className="ml-auto text-muted-foreground">{manual ? t("home.sshManual") : t("home.sshTerminalHint")}</span>
 				</div>
-				<SshTerminal target={target} session={session} />
+				<SshTerminal key={JSON.stringify([target, worker, manual])} target={target} session={worker} manual={manual} />
 			</main>
 		);
 	}
 	return (
 		<main className="mx-auto h-full w-full max-w-3xl space-y-5 overflow-auto px-8 py-12 text-sm">
 			<h1 className="text-xl font-medium">{target.user}@{target.host}:{target.port}</h1>
-			<p className="break-all text-muted-foreground">{t("home.sshRead")} · {t("home.dockerApi", { version: snapshot.apiVersion })} · {hostId}</p>
+			<p className="break-all text-muted-foreground">
+				{!sessions.some(s => s.manual) && <>{t("home.sshRead")} · </>}
+				{t("home.dockerApi", { version: snapshot.apiVersion })} · {hostId}
+			</p>
 			<p className="text-xs text-muted-foreground">{t("shell.updatedAt", { time: new Date(current.checkedAt).toLocaleString() })}</p>
 			<div className="flex gap-3">
 				<Button variant="outline" disabled={busy} onClick={async () => {
@@ -169,9 +179,11 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 				<h2 className="font-medium">{selected && selected.name + " · "}{t("command.group.sessions")} ({sessions.length})</h2>
 				<ul className="space-y-2">{sessions.map(s => <li className="flex items-center gap-3" key={s.id}>
 					<span className="min-w-0 flex-1 break-all">{s.projectId} · {s.id}</span>
-					<Button size="sm" variant="outline" onClick={() => void navigate({
-						to: "/ssh/$sshHost", params: { sshHost: hostId }, search: { project, session: s.id },
-					})}>{t("home.sshTerminal")}</Button>
+					{s.manual
+						? <Button size="sm" disabled={busy} onClick={() => setManualWorker(s.id)}>{t("home.sshOpenClaude")}</Button>
+						: <Button size="sm" variant="outline" onClick={() => void navigate({
+							to: "/ssh/$sshHost", params: { sshHost: hostId }, search: { project, session: s.id },
+						})}>{t("home.sshTerminal")}</Button>}
 				</li>)}</ul>
 			</>}
 		</main>

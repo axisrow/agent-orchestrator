@@ -309,6 +309,8 @@
 	"home.sshRead": "SSH · Nur lesen",
 	"home.sshDisconnect": "Trennen",
 	"home.sshTerminal": "Terminal öffnen",
+	"home.sshOpenClaude": "Claude Code öffnen",
+	"home.sshManual": "Claude Code · Manuelle Eingabe",
 	"home.sshTerminalHint": "Schreibgeschützte Ansicht des Sitzungsterminals. Eingabe ist deaktiviert.",
 	"home.sshTerminalUnavailable": "Der Host hat dieses Terminal nicht bereitgestellt. Prüfen Sie, dass sein SSH-Konto ao remote-host terminal erlaubt.",
 	"home.sshTerminalUnreachable": "SSH konnte diesen Host nicht erreichen. Prüfen Sie Port, Benutzer, vertrauenswürdigen Hostschlüssel und SSH-Agenten.",

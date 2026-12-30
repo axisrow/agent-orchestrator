@@ -46,6 +46,7 @@ const (
 type attachment struct {
 	id     string
 	handle ports.RuntimeHandle
+	bound  ports.FencedRuntimeRef
 	src    Source
 	log    *slog.Logger
 	onOpen func()
@@ -131,7 +132,7 @@ func (a *attachment) run(ctx context.Context) {
 			}
 			continue
 		}
-		if !alive {
+		if !alive || !a.ownsGeneration(ctx) {
 			a.markExited()
 			return
 		}
@@ -159,6 +160,12 @@ func (a *attachment) run(ctx context.Context) {
 			continue
 		}
 
+		// A replacement may reuse the handle while Attach is in flight.
+		if !a.ownsGeneration(ctx) {
+			_ = p.Close()
+			a.markExited()
+			return
+		}
 		if !a.setPTY(p) {
 			_ = p.Close()
 			return
@@ -189,6 +196,14 @@ func (a *attachment) run(ctx context.Context) {
 		}
 		a.log.Debug("terminal re-attaching", "id", a.id, "failures", failures)
 	}
+}
+
+func (a *attachment) ownsGeneration(ctx context.Context) bool {
+	if a.bound.Generation == "" {
+		return true
+	}
+	prober, ok := a.src.(ports.FencedRuntimeProber)
+	return ok && prober.ProbeFencedRuntime(ctx, a.bound).Liveness == ports.FencedAlive
 }
 
 // copyOut pumps PTY output to the sink until the PTY closes or errors.

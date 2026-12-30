@@ -42,6 +42,8 @@ describe("local QA Preview runtime", () => {
 		expect(QA_PREVIEW_PORT).not.toBe(DEFAULT_DAEMON_PORT);
 		const main = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../main.ts"), "utf8");
 		expect(main).toContain('process.env.AO_PORT = String(QA_PREVIEW_PORT)');
+		expect(main).toContain('const qaSshOnly = qaPreview && process.argv.includes("--ssh-only")');
+		expect(main).toMatch(/async function refreshGitHubOwners\([^\n]*\n\s*if \(qaSshOnly\) return \[\]/);
 		expect(main).toContain('process.env.AO_DATA_DIR = path.join(superRoot, "data")');
 		expect(main).toContain('process.env.AO_RUN_FILE = path.join(superRoot, "running.json")');
 		expect(main).toContain('if (qaPreview && !daemonProcess) return daemonStatus');
