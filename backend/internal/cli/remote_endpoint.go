@@ -36,10 +36,11 @@ func newRemoteEndpointCommand(c *commandContext) *cobra.Command {
 			if os.Getenv("AO_SSH_ENDPOINT_AGENT") != remoteEndpointAgent {
 				return errRemoteEndpoint
 			}
-			local := *c
+			deps := c.deps
 			client := *c.deps.HTTPClient
 			client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-			local.deps.HTTPClient = &client
+			deps.HTTPClient = &client
+			local := &commandContext{deps: deps}
 			return relayEndpoint(cmd.Context(), cmd.InOrStdin(), cmd.OutOrStdout(), local.doJSONPathWithHeaders)
 		}}
 }

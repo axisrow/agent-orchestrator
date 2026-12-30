@@ -46,10 +46,11 @@ func newRemoteSnapshotCommand(c *commandContext) *cobra.Command {
 	cmd := &cobra.Command{
 		Use: "snapshot", Short: "Read this daemon's identity, projects and active sessions as JSON", Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			local := *c
+			deps := c.deps
 			client := *c.deps.HTTPClient
 			client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-			local.deps.HTTPClient = &client
+			deps.HTTPClient = &client
+			local := &commandContext{deps: deps}
 			snapshot, err := readLocalSnapshot(cmd.Context(), expected, local.doJSONPathWithHeaders)
 			if err != nil {
 				return err

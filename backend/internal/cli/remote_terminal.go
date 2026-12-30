@@ -86,10 +86,11 @@ func newRemoteTerminalCommand(c *commandContext) *cobra.Command {
 			if err != nil || len(line) > terminalLineLimit || json.Unmarshal(bytes.TrimSpace(line), &request) != nil {
 				return usageError{errTerminalRequest}
 			}
-			local := *c
+			deps := c.deps
 			client := *c.deps.HTTPClient
 			client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-			local.deps.HTTPClient = &client
+			deps.HTTPClient = &client
+			local := &commandContext{deps: deps}
 			out := bufio.NewWriterSize(cmd.OutOrStdout(), 64<<10)
 			return relayTerminal(cmd.Context(), in, out, request, local.doJSONPathWithHeaders, func(ctx context.Context) (muxConn, error) {
 				return local.dialTerminalMux(ctx, request)
