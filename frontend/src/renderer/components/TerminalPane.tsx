@@ -870,11 +870,11 @@ export function TerminalPane({
 	// it) re-renders the pane and recomputes the descriptor/mux key below, forcing
 	// a fresh mount against the new worker epoch. Reading through the store hook is
 	// what makes the bump reactive; cacheDescriptor/resolveCreateMux read the same
-	// a fresh mount against the new worker epoch. Placed above the early returns
-	// so the hook order is stable regardless of the render path. The value is
-	// handed to cacheDescriptor as a parameter rather than read from the store
-	// in there: React Compiler memoizes that call on its arguments, so only an
-	// argument can carry a bump into a cache key.
+	// value non-reactively. Placed above the early returns so the hook order is
+	// stable regardless of the render path. The value is handed to
+	// cacheDescriptor as a parameter rather than read from the store in there:
+	// React Compiler memoizes that call on its arguments, so only an argument
+	// can carry a bump into a cache key.
 	const resetNonce = useTerminalResetStore((state) => (session?.id ? (state.nonces[session.id] ?? 0) : 0));
 	// Same for the stall nonce of the handle this pane attaches by, which a
 	// write-stall rebuild bumps for that terminal alone. It is also part of the
