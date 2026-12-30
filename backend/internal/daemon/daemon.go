@@ -44,6 +44,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/dailylog"
 	"github.com/aoagents/agent-orchestrator/backend/internal/datadirlock"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/harnessendpoint"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/controllers"
 	"github.com/aoagents/agent-orchestrator/backend/internal/lifecycle"
@@ -531,7 +532,15 @@ func Run() error {
 		return codexagent.New().ResolveBinary(resolveCtx)
 	}, log)
 	accountFactory.Proxy = codexProxy
+	// All routing, catalog and credential checks share the same machine-bound
+	// identity. A failed initialization disables host-scoped settings.
+	hostIdentity, identityErr := mobilebridge.EnsureLocalIdentity(cfg.DataDir)
+	if identityErr != nil {
+		log.Warn("could not establish host identity; /api/v1/identity will report unimplemented", "error", identityErr)
+	}
+	endpoints := harnessendpoint.ForDataDir(cfg.DataDir, hostIdentity.HostID)
 	agentDeps := agentsvc.Deps{
+		Endpoints:  endpoints,
 		CodexProxy: codexProxy,
 		Cache:      store, Discoverer: modelDiscoverer, Projects: store, Sessions: store, Context: ctx, Logger: log,
 		ProviderEntries:        providerEntryLookup(store),
@@ -557,17 +566,8 @@ func Run() error {
 		}
 		return fmt.Errorf("reviewer resolver: %w", err)
 	}
-	// Stable, machine-bound host identity (mobilebridge identity.json). Loaded
-	// before any service that routes spawns so the routing guard knows this
-	// daemon's id from the first request. A failure here is not fatal: the
-	// /api/v1/identity probe then answers 501 and target-host checks fail
-	// closed until the identity exists.
-	hostIdentity, identityErr := mobilebridge.EnsureLocalIdentity(cfg.DataDir)
-	if identityErr != nil {
-		log.Warn("could not establish host identity; /api/v1/identity will report unimplemented", "error", identityErr)
-	}
 
-	sessionSvc, reviewSvc, wiredSessMgr, err := startSession(ctx, cfg, hostIdentity.HostID, runtimeAdapter, store, lcStack.LCM, lcStack.ArtifactVersions, messenger, telemetrySink, notificationWriter, agents, agentSvc, managedPreview, browserBroker, browserAuthority, chatLauncher{svc: chatSvc, persistentHostReconcileDone: persistentHostsReconciled}, reviewerChatsRecovered, settingsSvc, tracker, codexOperationGate, reviewers, scmHTTP, log)
+	sessionSvc, reviewSvc, wiredSessMgr, err := startSession(ctx, cfg, hostIdentity.HostID, endpoints, runtimeAdapter, store, lcStack.LCM, lcStack.ArtifactVersions, messenger, telemetrySink, notificationWriter, agents, agentSvc, managedPreview, browserBroker, browserAuthority, chatLauncher{svc: chatSvc, persistentHostReconcileDone: persistentHostsReconciled}, reviewerChatsRecovered, settingsSvc, tracker, codexOperationGate, reviewers, scmHTTP, log)
 	if err != nil {
 		stop()
 		lcStack.Stop()
@@ -829,6 +829,7 @@ func Run() error {
 	systemChecks.SetGitHubAuthTerminalOpener(shellTermSvc)
 	agentAuthSvc := agentauth.NewWithAgentResolver(hostCommands, agentSvc, shellTermSvc, cfg.DataDir)
 	agentAuthSvc.CodexProxy = codexProxy
+	agentAuthSvc.Endpoints = endpoints
 	agentSvc.SetCodexAccountLoginTerminalOpener(shellTermSvc)
 	agentAccountSvc.SetTerminals(shellTermSvc)
 	// Late-bound so Kill/Cleanup close a session's scoped shells before its

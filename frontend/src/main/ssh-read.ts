@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import type { IpcMain, IpcMainEvent, WebContents } from "electron";
-import type { HostSnapshot, ManualClaudeTarget, SshTarget } from "../shared/host-snapshot";
+import type { EndpointReply, EndpointRequest, HostSnapshot, ManualClaudeTarget, SshTarget } from "../shared/host-snapshot";
 import { terminalReadOnlyFromEnv } from "../shared/launch-env";
 import { verifiedSnapshot } from "./verified-snapshot";
 
@@ -66,11 +66,15 @@ type TerminalProcess = {
 // The only variable input is the request line: the daemon's identity stays
 // pinned in this process and the session comes from its verified snapshot.
 export function terminalInvocation(target: SshTarget, session: string, expectHost: string, manual?: ManualClaudeTarget) {
-	const { options, args } = sshInvocation(target, terminalCommand, true);
+	return streamInvocation(target, terminalCommand, manual ? { manual, expectHost } : { session, expectHost });
+}
+
+function streamInvocation(target: SshTarget, command: string, header: object) {
+	const { options, args } = sshInvocation(target, command, true);
 	return {
 		args,
 		options: { env: options.env, shell: false, stdio: ["pipe", "pipe", "ignore"] as ["pipe", "pipe", "ignore"] },
-		request: `${JSON.stringify(manual ? { manual, expectHost } : { session, expectHost })}\n`,
+		request: `${JSON.stringify(header)}\n`,
 	};
 }
 
@@ -105,25 +109,81 @@ function openTerminal(call: TerminalCall): TerminalProcess {
 	return terminalProcess(child);
 }
 
+const profileFields = new Set(["baseUrl", "authStyle", "model", "models", "haiku", "sonnet", "opus", "subagent", "maxContextTokens", "autoCompactWindow", "effort", "apiKey", "storageMode"]);
+
+// Keep credential bytes out of argv and out of old or unrelated SSH commands.
+// One process verifies the installation, then accepts exactly one request.
+async function endpointViaSsh(target: SshTarget, expectHost: string, request: EndpointRequest, selected: () => boolean, launch: typeof openTerminal): Promise<EndpointReply | null> {
+	if (!request || !["get", "save", "models", "clear"].includes(request.action)) return null;
+	const { action } = request;
+	const body = "body" in request ? request.body : {};
+	const credential = "body" in request ? request.body?.apiKey : undefined;
+	if (("body" in request) !== (action === "save" || action === "models")) return null;
+	if (!body || Object.keys(body).some(k => !profileFields.has(k))) return null;
+	const storageMode = "storageMode" in body ? body.storageMode : undefined;
+	if (storageMode !== undefined && storageMode !== "keychain" && storageMode !== "session" && storageMode !== "hostEnv") return null;
+	const payload = JSON.stringify(body) + "\n";
+	if (Buffer.byteLength(payload) > sendLimit) return null;
+	const agentId = "claude-code";
+	const call = streamInvocation(target, "ao remote-host endpoint", { expectHost, agentId, action });
+	const child = launch(call);
+	child.onExit(() => {}); // The stream closes on spawn failure too.
+	const timeout = setTimeout(() => child.kill(), 30000);
+	try {
+		if (!child.stdin || !child.stdout) return null;
+		child.stdin.write(call.request);
+		let ready = action === "get";
+		let buffer = "";
+		child.stdout.setEncoding("utf8");
+		for await (const chunk of child.stdout) {
+			buffer += chunk;
+			if (Buffer.byteLength(buffer) > sendLimit || !selected()) return null;
+			if (!buffer.includes("\n")) continue;
+			const reply = JSON.parse(buffer);
+			buffer = "";
+			if (reply.hostId !== expectHost || reply.agentId !== agentId) return null;
+			if (!ready) {
+				if (reply.ready !== true) return null;
+				ready = true;
+				child.stdin.end(payload);
+				continue;
+			}
+			if (credential && JSON.stringify(reply).includes(credential)) return null;
+			if (typeof reply.code === "string" && /^[A-Z_]{1,80}$/.test(reply.code)) return { code: reply.code, requestId: reply.requestId };
+			if (action === "models") return Array.isArray(reply.models) && reply.models.every((id: unknown) => typeof id === "string") ? { models: reply.models } : null;
+			const status = reply.endpoint;
+			return status && typeof status.configured === "boolean" && typeof status.baseUrl === "string" && Array.isArray(status.models)
+				&& !("apiKey" in status) ? { endpoint: status } : null;
+		}
+	} catch { /* No SSH stderr or remote payload reaches the renderer. */ }
+	finally { clearTimeout(timeout); child.kill(); }
+	return null;
+}
+
 export function createSshBridge(run = readViaSsh) {
 	// The authenticated SSH channel establishes the first AO identity. Keep
 	// the pin across disconnects for this app process, never on disk.
 	const pins = new Map<string, string>();
-	let selected: { key: string; sessions: HostSnapshot["sessions"] } | undefined;
+	let selected: { key: string; sessions: HostSnapshot["sessions"]; endpointAgent?: string } | undefined;
+	let generation = 0;
+	const disconnect = () => { generation++; selected = undefined; };
 	const pin = (target: unknown) => (isLocalTarget(target) ? pins.get(targetKey(target)) ?? null : null);
 	let busy = false;
 	const read = async (target: unknown) => {
 		if (busy || !isLocalTarget(target)) return null;
 		const key = targetKey(target);
-		selected = undefined;
+		disconnect();
+		const connection = generation;
 		busy = true;
 		try {
 			const data = verifiedSnapshot(await run(target), pins.get(key));
+			if (generation !== connection) return null;
 			pins.set(key, data.hostId);
 			if (terminalReadOnlyFromEnv(process.env)) {
+				delete data.endpointAgent;
 				for (const session of data.sessions) delete session.manual;
 			}
-			selected = { key, sessions: structuredClone(data.sessions) };
+			selected = { key, sessions: structuredClone(data.sessions), endpointAgent: data.endpointAgent };
 			return data;
 		} catch {
 			return null; // Do not expose stderr, agent details or arbitrary remote output.
@@ -133,7 +193,13 @@ export function createSshBridge(run = readViaSsh) {
 	};
 	const sessionFor = (target: SshTarget, worker: string) =>
 		selected?.key === targetKey(target) ? selected.sessions.find(s => s.id === worker) : undefined;
-	return { read, pin, sessionFor };
+	const endpoint = (target: unknown, hostId: string, request: EndpointRequest, launch = openTerminal) => {
+		const current = selected;
+		if (!isLocalTarget(target) || current?.key !== targetKey(target) || current.endpointAgent !== "claude-code"
+			|| pin(target) !== hostId || terminalReadOnlyFromEnv(process.env)) return null;
+		return endpointViaSsh(target, hostId, request, () => current === selected, launch);
+	};
+	return { read, pin, sessionFor, endpoint, disconnect };
 }
 
 export function createSshReader(run = readViaSsh) {
@@ -209,7 +275,7 @@ export function createSshTerminal(launch = openTerminal) {
 export function registerSshRead(
 	ipc: IpcMain,
 	shell: () => WebContents | null,
-	{ read, pin, sessionFor }: ReturnType<typeof createSshBridge> = createSshBridge(),
+	{ read, pin, sessionFor, endpoint, disconnect }: ReturnType<typeof createSshBridge> = createSshBridge(),
 	terminal = createSshTerminal(),
 ) {
 	const fromShell = (event: Pick<IpcMainEvent, "sender" | "senderFrame">) =>
@@ -218,6 +284,11 @@ export function registerSshRead(
 		if (extra.length || !fromShell(event)) return null;
 		return read(target);
 	});
+	ipc.on("local-ssh:disconnect", (event) => {
+		if (fromShell(event)) disconnect();
+	});
+	ipc.handle("local-ssh:endpoint", (event, target, hostId, request, ...extra) =>
+		extra.length || !fromShell(event) ? null : endpoint(target, hostId, request));
 	ipc.handle("local-ssh:terminal", (event, target: unknown, session, mode, ...extra) => {
 		// The host relay bounds the session id the same way.
 		if (extra.length || !fromShell(event) || typeof session !== "string" || session.length > sessionLimit

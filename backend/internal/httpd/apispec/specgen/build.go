@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/harnessendpoint"
 
 	jsonschema "github.com/swaggest/jsonschema-go"
 	openapi "github.com/swaggest/openapi-go"
@@ -485,6 +486,12 @@ var schemaNames = map[string]string{ //nolint:gosec // Public OpenAPI type names
 	"ControllersStartAgentInstallRequest":         "StartAgentInstallRequest",
 	"ControllersAgentInstallJobsResponse":         "AgentInstallJobsResponse",
 	"AgentauthAction":                             "AgentAuthAction",
+	"ControllersAgentEndpointResponse":            "AgentEndpointResponse",
+	"ControllersAgentEndpointModelsResponse":      "AgentEndpointModelsResponse",
+	"HarnessendpointStatus":                       "AgentEndpointStatus",
+	"HarnessendpointInput":                        "SetAgentEndpointRequest",
+	"HarnessendpointProfile":                      "AgentEndpointProfile",
+	"HarnessendpointAuthStyle":                    "AgentEndpointAuthStyle",
 	"AgentauthPlan":                               "AgentAuthPlan",
 	"ControllersListAgentAuthPlansResponse":       "ListAgentAuthPlansResponse",
 	"ControllersStartAgentAuthResponse":           "StartAgentAuthResponse",
@@ -1664,7 +1671,21 @@ func cueOperations() []operation {
 }
 
 func agentOperations() []operation {
+	endpointParams := []any{controllers.AgentIDParam{}, controllers.EndpointHostHeader{}}
+	endpointErrors := []respUnit{
+		{http.StatusBadRequest, envelope.APIError{}},
+		{http.StatusForbidden, envelope.APIError{}},
+		{http.StatusNotFound, envelope.APIError{}},
+		{http.StatusConflict, envelope.APIError{}},
+		{http.StatusServiceUnavailable, envelope.APIError{}},
+		{http.StatusNotImplemented, envelope.APIError{}},
+	}
+	endpointResults := append([]respUnit{{http.StatusOK, controllers.AgentEndpointResponse{}}}, endpointErrors...)
 	return []operation{
+		{method: http.MethodGet, path: "/api/v1/agents/{agent}/endpoint", id: "getAgentEndpoint", tag: "agents", summary: "Read the non-secret profile of an installed harness", pathParams: []any{controllers.AgentIDParam{}}, resps: endpointResults},
+		{method: http.MethodPut, path: "/api/v1/agents/{agent}/endpoint", id: "setAgentEndpoint", tag: "agents", summary: "Save one complete endpoint profile on the selected host", pathParams: endpointParams, reqBody: harnessendpoint.Input{}, resps: endpointResults},
+		{method: http.MethodDelete, path: "/api/v1/agents/{agent}/endpoint", id: "clearAgentEndpoint", tag: "agents", summary: "Return future launches to native settings", pathParams: endpointParams, resps: endpointResults},
+		{method: http.MethodPost, path: "/api/v1/agents/{agent}/endpoint/models", id: "listAgentEndpointModels", tag: "agents", summary: "Preview an endpoint catalog without saving changes", pathParams: endpointParams, reqBody: harnessendpoint.Input{}, resps: append([]respUnit{{http.StatusOK, controllers.AgentEndpointModelsResponse{}}}, endpointErrors...)},
 		{
 			method: http.MethodGet, path: "/api/v1/agents/auth-plans", id: "listAgentAuthPlans", tag: "agents",
 			summary: "Return display-safe native authentication plans for supported agents",

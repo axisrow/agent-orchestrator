@@ -38,6 +38,7 @@ type localSnapshot struct {
 	localIdentity
 	snapshotProjects
 	snapshotSessions
+	EndpointAgent string `json:"endpointAgent,omitempty"`
 }
 
 func newRemoteSnapshotCommand(c *commandContext) *cobra.Command {
@@ -62,6 +63,9 @@ func newRemoteSnapshotCommand(c *commandContext) *cobra.Command {
 
 func readLocalSnapshot(ctx context.Context, expected string, read func(context.Context, string, string, any, any, map[string]string) error) (*localSnapshot, error) {
 	var result localSnapshot
+	if os.Getenv("AO_SSH_ENDPOINT_AGENT") == remoteEndpointAgent {
+		result.EndpointAgent = remoteEndpointAgent
+	}
 	for _, path := range []string{"projects", "sessions?active=true", ""} {
 		var identity localIdentity
 		if err := read(ctx, http.MethodGet, "/api/v1/identity", nil, &identity, nil); err != nil {

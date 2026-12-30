@@ -24,6 +24,7 @@ var routineInternalCLICommands = []string{
 	"ao status",
 	"ao remote-host snapshot",
 	"ao remote-host terminal",
+	"ao remote-host endpoint",
 	"ao session ls",
 	"ao session top",
 	"ao session audit",

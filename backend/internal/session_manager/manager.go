@@ -25,6 +25,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/attachmentstore"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/harnessendpoint"
 	"github.com/aoagents/agent-orchestrator/backend/internal/orphanreap"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	aoprocess "github.com/aoagents/agent-orchestrator/backend/internal/process"
@@ -462,6 +463,7 @@ type Manager struct {
 	daemonRunID string
 	// providerEntries supplies the stored gateway entries (see Deps.ProviderEntries).
 	providerEntries func(ctx context.Context) []agentcreds.GatewayEntry
+	endpoints       *harnessendpoint.Store
 	agentReadiness  ports.AgentReadinessProvider
 	// messenger is a sessionguard.Guard wrapping the raw messenger, so every
 	// pane write is guarded (re-read state, refuse a blocked session) without
@@ -1008,6 +1010,7 @@ type Deps struct {
 	// provider pin — or, pinless, the default gateway entry — against. Nil means
 	// none are configured and launches fall through to the settings chain.
 	ProviderEntries func(ctx context.Context) []agentcreds.GatewayEntry
+	Endpoints       *harnessendpoint.Store
 	// UserConfig supplies global prompt overrides from the user-config singleton.
 	// Nil preserves the historical hardcoded baseline.
 	UserConfig UserConfigSource
@@ -1083,6 +1086,7 @@ func New(d Deps) *Manager {
 		logger:          d.Logger,
 		userConfig:      d.UserConfig,
 		providerEntries: d.ProviderEntries,
+		endpoints:       d.Endpoints,
 		workspaceGates:  make(map[domain.ProjectID]*sync.Mutex),
 	}
 	if m.clock == nil {
@@ -1659,14 +1663,17 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 		m.rollbackSeedSpawnWorkspace(ctx, rec, ws, workspaceProject, true, false)
 		return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnBrowser, err)
 	}
-	m.applyRoleProviderPin(ctx, env, project.ID, cfg.Kind, project.Config)
+	if err := m.applyLaunchProvider(ctx, env, project, cfg.Kind, cfg.Harness, adapterConfig); err != nil {
+		m.rollbackSeedSpawnWorkspace(ctx, rec, ws, workspaceProject, true, false)
+		return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnPrepare, err)
+	}
 	m.augmentAgentRuntimeEnv(agent, env)
 	pinRuntimePermissionEnv(env, adapterConfig.Permissions)
 	if validator, ok := agent.(ports.AgentLaunchAuthValidator); ok {
 		status, authErr := validator.ValidateLaunchAuth(ctx, ws.Path, env)
 		if authErr != nil {
 			m.logger.Debug("spawn: launch authentication probe inconclusive; continuing",
-				"sessionID", id, "harness", cfg.Harness, "error", agentlaunch.RedactValues(authErr.Error(), project.Config.Env))
+				"sessionID", id, "harness", cfg.Harness, "error", agentlaunch.RedactValues(authErr.Error(), env))
 		} else if status == ports.AgentAuthStatusUnauthorized {
 			m.rollbackSeedSpawnWorkspace(ctx, rec, ws, workspaceProject, true, false)
 			return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn %s: %w", id, ports.ErrAgentAuthRequired)
@@ -1749,7 +1756,7 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 	timings.mark("runtime")
 	if err != nil {
 		m.rollbackSeedSpawnWorkspace(ctx, rec, ws, workspaceProject, true, false)
-		return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrRuntimeCreate, agentlaunch.RedactError(err, project.Config.Env))
+		return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrRuntimeCreate, agentlaunch.RedactError(err, env))
 	}
 
 	metadata := domain.SessionMetadata{
@@ -1901,9 +1908,17 @@ func (m *Manager) resolveAgentConfig(ctx context.Context, cfg ports.SpawnConfig,
 	// Validate against the saved catalog first so a launch does not wait on a
 	// live model discovery. Rediscover only when the saved catalog cannot answer:
 	// it failed, is stale or updating, or lacks the requested model or effort.
-	catalog, err := m.modelCatalog.Models(ctx, string(cfg.Harness), string(cfg.ProjectID), false)
+	scope := string(cfg.ProjectID)
+	if m.endpoints != nil && cfg.Harness == domain.HarnessClaudeCode && scope != "" {
+		if profile, err := m.endpoints.Status(string(cfg.Harness)); err != nil {
+			return ports.AgentConfig{}, err
+		} else if profile.Configured {
+			scope += "@role:" + string(cfg.Kind)
+		}
+	}
+	catalog, err := m.modelCatalog.Models(ctx, string(cfg.Harness), scope, false)
 	if err != nil || !savedCatalogCovers(catalog, modelID, resolved.Effort) {
-		catalog, err = m.modelCatalog.Models(ctx, string(cfg.Harness), string(cfg.ProjectID), true)
+		catalog, err = m.modelCatalog.Models(ctx, string(cfg.Harness), scope, true)
 	}
 	if err != nil {
 		if modelChangedWithoutExplicitEffort {
@@ -3386,6 +3401,16 @@ func (m *Manager) relaunchRestoredSession(ctx context.Context, rec domain.Sessio
 // terminal identity, and provider-native conversation remain available for an
 // exact ResumeAgentWithMode call.
 func (m *Manager) ExitAgent(ctx context.Context, id domain.SessionID) (domain.SessionRecord, error) {
+	return m.exitAgent(ctx, id, nil)
+}
+
+// ExitAgentForProviderSwitch fences the stop to the controller whose provider
+// was compared. A manual launch may have replaced it before we took the gate.
+func (m *Manager) ExitAgentForProviderSwitch(ctx context.Context, id domain.SessionID, expected domain.SessionControllerOwner) (domain.SessionRecord, error) {
+	return m.exitAgent(ctx, id, &expected)
+}
+
+func (m *Manager) exitAgent(ctx context.Context, id domain.SessionID, expected *domain.SessionControllerOwner) (domain.SessionRecord, error) {
 	if err := m.beginAgentOperation(ctx, id, agentOperationExit); err != nil {
 		if errors.Is(err, errAgentOperationInProgress) {
 			err = ErrAgentExitInProgress
@@ -3393,9 +3418,6 @@ func (m *Manager) ExitAgent(ctx context.Context, id domain.SessionID) (domain.Se
 		return domain.SessionRecord{}, fmt.Errorf("exit agent %s: %w", id, err)
 	}
 	defer m.endAgentOperation(id, agentOperationExit)
-	if err := m.clearInterruptedRecovery(id); err != nil {
-		return domain.SessionRecord{}, err
-	}
 
 	if active, err := m.hasActiveInterfaceTransition(ctx, id); err != nil {
 		return domain.SessionRecord{}, fmt.Errorf("exit agent %s: interface transition: %w", id, err)
@@ -3408,6 +3430,12 @@ func (m *Manager) ExitAgent(ctx context.Context, id domain.SessionID) (domain.Se
 	}
 	if !ok {
 		return domain.SessionRecord{}, fmt.Errorf("exit agent %s: %w", id, ErrNotFound)
+	}
+	if expected != nil && (rec.IsManualClaude() || rec.ControllerOwner() != *expected) {
+		return domain.SessionRecord{}, fmt.Errorf("exit agent %s: provider switch cannot stop this controller", id)
+	}
+	if err := m.clearInterruptedRecovery(id); err != nil {
+		return domain.SessionRecord{}, err
 	}
 	if rec.IsTerminated {
 		return domain.SessionRecord{}, fmt.Errorf("exit agent %s: %w", id, ErrTerminated)
@@ -3955,8 +3983,11 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 		// launch copy. A manual start must never resume or replay a prior task.
 		rec.Metadata.Prompt = ""
 		rec.Metadata.AgentSessionID = ""
-	} else {
-		m.applyRoleProviderPin(ctx, env, project.ID, rec.Kind, project.Config)
+		// Start at today's defaults, without replaying the previous task's flags.
+		agentConfig.Model, agentConfig.Effort = "", ""
+	}
+	if err := m.applyLaunchProvider(ctx, env, project, rec.Kind, rec.Harness, agentConfig); err != nil {
+		return RestoreResult{}, relaunchFailed("provider profile", err)
 	}
 	m.augmentAgentRuntimeEnv(agent, env)
 	pinRuntimePermissionEnv(env, agentConfig.Permissions)
@@ -3964,7 +3995,7 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 		status, authErr := validator.ValidateLaunchAuth(ctx, ws.Path, env)
 		if authErr != nil {
 			m.logger.Debug("restore: launch authentication probe inconclusive; continuing",
-				"sessionID", rec.ID, "harness", rec.Harness, "error", authErr)
+				"sessionID", rec.ID, "harness", rec.Harness, "error", agentlaunch.RedactError(authErr, env))
 		} else if status == ports.AgentAuthStatusUnauthorized {
 			return RestoreResult{}, fmt.Errorf("%s %s: %w", operation, rec.ID, ports.ErrAgentAuthRequired)
 		}
@@ -4093,7 +4124,7 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 	}
 	if err != nil {
 		m.cleanupSystemPromptDir(rec.ID)
-		return RestoreResult{}, relaunchFailed("runtime", fmt.Errorf("%s %s: runtime: %w", operation, rec.ID, agentlaunch.RedactError(err, project.Config.Env)))
+		return RestoreResult{}, relaunchFailed("runtime", fmt.Errorf("%s %s: runtime: %w", operation, rec.ID, agentlaunch.RedactError(err, env)))
 	}
 	// The fresh binding supersedes any pre-boot pty-host tree of this session
 	// (fork issue #115): reap it here, best-effort, without failing the launch.

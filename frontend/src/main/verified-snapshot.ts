@@ -15,6 +15,7 @@ export function verifiedSnapshot(raw: string, expected?: string): HostSnapshot {
 		|| !Array.isArray(data.sessions)) throw new Error("Unverified AO installation");
 	return {
 		hostId, apiVersion: 1,
+		...(data.endpointAgent === "claude-code" && { endpointAgent: data.endpointAgent }),
 		projects: data.projects.map(p => ({ id: field(p.id), name: field(p.name) })),
 		sessions: data.sessions.map(s => {
 			const session = { id: field(s.id), projectId: field(s.projectId) };

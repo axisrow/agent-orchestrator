@@ -9,6 +9,7 @@ export const useSshRead = create<{ current: SshRead | null }>(() => ({ current: 
 let generation = 0;
 export function disconnectSsh() {
 	generation++;
+	window.ao?.disconnectSsh?.();
 	useSshRead.setState({ current: null });
 }
 

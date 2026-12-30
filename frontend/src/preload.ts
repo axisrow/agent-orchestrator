@@ -1,4 +1,4 @@
-import type { LocalDocker, ReadSshHost, SshTarget, SshTerminalBridge } from "./shared/host-snapshot";
+import type { LocalDocker, ReadSshHost, SshTarget, SshTerminalBridge, SshEndpoint } from "./shared/host-snapshot";
 import { contextBridge, ipcRenderer, webUtils } from "electron";
 import { linksExternalFromArgv, rightPanelExpandedFromArgv, terminalReadOnlyFromArgv } from "./shared/launch-env";
 import { APP_SHORTCUT_CHANNEL, CLOSE_SHELL_TERMINAL_SHORTCUT_CHANNEL, KEYBOARD_SHORTCUTS_HELP_CHANNEL, NEXT_SESSION_SHORTCUT_CHANNEL, NEXT_TAB_SHORTCUT_CHANNEL, NEW_SESSION_SHORTCUT_CHANNEL, NEW_SHELL_TERMINAL_SHORTCUT_CHANNEL, OPEN_SETTINGS_SHORTCUT_CHANNEL, PREVIOUS_SESSION_SHORTCUT_CHANNEL, PREVIOUS_TAB_SHORTCUT_CHANNEL, SET_CLOSE_SHELL_TERMINAL_SHORTCUT_ENABLED_CHANNEL, SET_TERMINAL_FOCUSED_CHANNEL, TERMINAL_FONT_SIZE_SHORTCUT_CHANNEL, type AppShortcutEvent, type KeybindingOverrides } from "./shared/shortcuts";
@@ -186,6 +186,8 @@ function isRendererQueuePurgeRequest(value: unknown): value is RendererTelemetry
 
 const api = {
 	readSshHost: ((target) => ipcRenderer.invoke("local-ssh:read", target)) as ReadSshHost,
+	sshEndpoint: ((target, hostId, request) => ipcRenderer.invoke("local-ssh:endpoint", target, hostId, request)) as SshEndpoint,
+	disconnectSsh: () => ipcRenderer.send("local-ssh:disconnect"),
 	sshTerminal: {
 		open: (target: SshTarget, sessionId: string, mode?: "manual") =>
 			ipcRenderer.invoke("local-ssh:terminal", target, sessionId, mode) as Promise<number | null>,
@@ -807,7 +809,9 @@ const api = {
 
 contextBridge.exposeInMainWorld("ao", api);
 
-export type AoBridge = Omit<typeof api, "localDocker" | "readSshHost" | "sshTerminal"> & {
+export type AoBridge = Omit<typeof api, "localDocker" | "readSshHost" | "sshTerminal" | "sshEndpoint" | "disconnectSsh"> & {
+	sshEndpoint?: SshEndpoint;
+	disconnectSsh?(): void;
 	localDocker?: LocalDocker;
 	readSshHost?: ReadSshHost;
 	sshTerminal?: SshTerminalBridge;

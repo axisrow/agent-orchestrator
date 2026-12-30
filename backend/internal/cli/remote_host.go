@@ -33,6 +33,7 @@ func newRemoteHostCommand(ctx *commandContext) *cobra.Command {
 	root := &cobra.Command{Use: "remote-host", Short: "Manage this machine's remote listener"}
 	root.AddCommand(newRemoteSnapshotCommand(ctx))
 	root.AddCommand(newRemoteTerminalCommand(ctx))
+	root.AddCommand(newRemoteEndpointCommand(ctx))
 	var tunnel, tunnelOnly bool
 	for _, action := range []struct {
 		name, method, path string

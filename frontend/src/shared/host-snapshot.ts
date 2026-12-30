@@ -1,3 +1,5 @@
+import type { components } from "../api/schema";
+
 export interface DockerTarget {
 	containerId: string;
 	hostId: string;
@@ -11,6 +13,7 @@ export interface ManualClaudeTarget {
 
 export interface HostSnapshot {
 	hostId: string;
+	endpointAgent?: "claude-code";
 	apiVersion: 1;
 	projects: { id: string; name: string }[];
 	sessions: { id: string; projectId: string; manual?: ManualClaudeTarget }[];
@@ -28,6 +31,12 @@ export interface SshTarget {
 }
 
 export type ReadSshHost = (target: SshTarget) => Promise<HostSnapshot | null>;
+
+export type EndpointInput = components["schemas"]["SetAgentEndpointRequest"];
+export type EndpointStatus = components["schemas"]["AgentEndpointStatus"];
+export type EndpointRequest = { action: "get" } | { action: "clear" } | { action: "save" | "models"; body: EndpointInput };
+export type EndpointReply = { endpoint: EndpointStatus } | { models: string[] } | { code: string; requestId?: string };
+export type SshEndpoint = (target: SshTarget, hostId: string, request: EndpointRequest) => Promise<EndpointReply | null>;
 
 // One opened bridge carries one session's terminal frames in both directions.
 export interface SshTerminalBridge {
