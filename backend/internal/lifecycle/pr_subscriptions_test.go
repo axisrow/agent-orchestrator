@@ -334,6 +334,58 @@ func TestPRSubscriptionNoChecksAfterGraceFiresFinished(t *testing.T) {
 	}
 }
 
+func TestPRSubscriptionInterveningPendingResetsNoChecksGrace(t *testing.T) {
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	m, st, msg := newManager(WithClock(clock))
+	st.sessions["w-1"] = idleWatcher("w-1")
+	seedWatch(t, st, watchSub("w-1", "a111111111111111111111111111111111111111", domain.PREventCIFinished))
+
+	if err := m.ApplySCMObservation(ctx, "w-1", watchObservation(st.subs["sub_test1"].PRURL, "a111111111111111111111111111111111111111", "none", "a111111111111111111111111111111111111111")); err != nil {
+		t.Fatal(err)
+	}
+	if st.subs["sub_test1"].Baseline.NoChecksAt.IsZero() {
+		t.Fatal("no-checks baseline was not recorded")
+	}
+
+	// A known-pending observation proves the watched head has checks: the
+	// durable timer cannot carry across it.
+	now = now.Add(time.Minute)
+	if err := m.ApplySCMObservation(ctx, "w-1", watchObservation(st.subs["sub_test1"].PRURL, "a111111111111111111111111111111111111111", "pending", "a111111111111111111111111111111111111111")); err != nil {
+		t.Fatal(err)
+	}
+	if !st.subs["sub_test1"].Baseline.NoChecksAt.IsZero() || st.subs["sub_test1"].Baseline.NoChecksHead != "" {
+		t.Fatal("intervening pending did not reset the no-checks baseline")
+	}
+
+	// The grace now measures an uninterrupted no-checks run.
+	now = now.Add(time.Minute)
+	if err := m.ApplySCMObservation(ctx, "w-1", watchObservation(st.subs["sub_test1"].PRURL, "a111111111111111111111111111111111111111", "none", "a111111111111111111111111111111111111111")); err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.msgs) != 0 || st.subs["sub_test1"].Baseline.NoChecksAt.IsZero() {
+		t.Fatalf("second no-checks run: msgs=%d baseline=%v", len(msg.msgs), st.subs["sub_test1"].Baseline.NoChecksAt.IsZero())
+	}
+
+	// Still inside the fresh grace period: the stale timer would have fired here.
+	now = now.Add(time.Minute)
+	if err := m.ApplySCMObservation(ctx, "w-1", watchObservation(st.subs["sub_test1"].PRURL, "a111111111111111111111111111111111111111", "none", "a111111111111111111111111111111111111111")); err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.msgs) != 0 {
+		t.Fatalf("stale grace timer fired: %d wakes", len(msg.msgs))
+	}
+
+	// Past the fresh grace period the watch concludes.
+	now = now.Add(domain.PRSubscriptionNoChecksGrace)
+	if err := m.ApplySCMObservation(ctx, "w-1", watchObservation(st.subs["sub_test1"].PRURL, "a111111111111111111111111111111111111111", "none", "a111111111111111111111111111111111111111")); err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.msgs) != 1 || st.subs["sub_test1"].FiredEvent != domain.PREventCIFinished {
+		t.Fatalf("fresh no-checks conclusion: msgs=%d event=%q", len(msg.msgs), st.subs["sub_test1"].FiredEvent)
+	}
+}
+
 func TestPRSubscriptionSettledPRClosesWatchSilently(t *testing.T) {
 	m, st, msg := newManager()
 	st.sessions["w-1"] = idleWatcher("w-1")

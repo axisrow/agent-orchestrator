@@ -170,6 +170,7 @@ func TestMarkWatchedPRsSetsWatchingFact(t *testing.T) {
 	st := newFakeStore()
 	st.sessions["w-1"] = subscriptionSession("w-1")
 	head := "a111111111111111111111111111111111111111"
+	stale := "b222222222222222222222222222222222222222"
 	st.prs["w-1"] = []domain.PullRequest{{URL: "https://github.com/o/r/pull/1", SessionID: "w-1", Number: 1, HeadSHA: head}}
 	svc := subscriptionService(st, true)
 
@@ -179,16 +180,27 @@ func TestMarkWatchedPRsSetsWatchingFact(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// The wait fact is exact-head: a watch labels only the PR whose current
+	// head is the commit the watch was created for. A stale watch (the PR
+	// moved on) and an unknown PR head must never read as waiting.
 	prs := []domain.PRFacts{
-		{URL: "https://github.com/o/r/pull/1", CI: domain.CIPending, Draft: true},
+		{URL: "https://github.com/o/r/pull/1", HeadSHA: head, CI: domain.CIPending, Draft: true},
+		{URL: "https://github.com/o/r/pull/1", HeadSHA: stale, CI: domain.CIPending},
+		{URL: "https://github.com/o/r/pull/1", HeadSHA: "", CI: domain.CIPending},
 		{URL: "https://github.com/o/r/pull/2", CI: domain.CIPending},
 	}
 	watched := svc.watchedPRURLsForSessions(context.Background(), []domain.SessionID{"w-1"})
 	markWatchedPRs(prs, watched["w-1"])
 	if !prs[0].WatchingCI {
-		t.Fatal("watched PR missing the waiting fact")
+		t.Fatal("current-head watch missing the waiting fact")
 	}
 	if prs[1].WatchingCI {
+		t.Fatal("stale watch labeled the moved-on PR as waiting")
+	}
+	if prs[2].WatchingCI {
+		t.Fatal("unknown PR head labeled as waiting")
+	}
+	if prs[3].WatchingCI {
 		t.Fatal("unwatched PR got the waiting fact")
 	}
 

@@ -3,16 +3,17 @@ package session
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/pkg/contract"
 )
 
-// watchedPRURLsForSessions reads every active watch once and groups the PR
-// URLs by watching session, so a list read costs one statement however many
-// sessions it covers. A store failure leaves nothing watched: the statuses
-// then read exactly as they did before this feature existed.
+// watchedPRURLsForSessions reads every active watch once and groups the
+// exact-head pairs by watching session, so a list read costs one statement
+// however many sessions it covers. A store failure leaves nothing watched: the
+// statuses then read exactly as they did before this feature existed.
 func (s *Service) watchedPRURLsForSessions(ctx context.Context, ids []domain.SessionID) map[domain.SessionID]map[string]bool {
 	subs, err := s.store.ListActivePRSubscriptions(ctx)
 	if err != nil {
@@ -27,23 +28,32 @@ func (s *Service) watchedPRURLsForSessions(ctx context.Context, ids []domain.Ses
 		if !wanted[sub.SessionID] {
 			continue
 		}
+		head := strings.ToLower(strings.TrimSpace(sub.HeadSHA))
+		if head == "" {
+			continue
+		}
 		if out[sub.SessionID] == nil {
 			out[sub.SessionID] = map[string]bool{}
 		}
-		out[sub.SessionID][sub.PRURL] = true
+		out[sub.SessionID][watchKey(sub.PRURL, head)] = true
 	}
 	return out
 }
 
+func watchKey(prURL, head string) string {
+	return prURL + "\x00" + head
+}
+
 // markWatchedPRs decorates the PR facts with the session's active exact-head
 // watches, so the status derivations can tell a worker waiting on CI from one
-// that is idle.
+// that is idle. The fact is exact-head: a watch labels only the PR whose
+// current head is the commit the watch was created for. A stale watch (the PR
+// moved on) reads nothing here — the lifecycle path delivers the supersede
+// notice and closes it — and an unknown PR head can never match.
 func markWatchedPRs(prs []domain.PRFacts, watched map[string]bool) {
-	if len(watched) == 0 {
-		return
-	}
 	for i := range prs {
-		prs[i].WatchingCI = watched[prs[i].URL]
+		head := strings.ToLower(strings.TrimSpace(prs[i].HeadSHA))
+		prs[i].WatchingCI = head != "" && watched[watchKey(prs[i].URL, head)]
 	}
 }
 

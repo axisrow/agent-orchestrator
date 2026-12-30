@@ -132,6 +132,16 @@ func (m *Manager) concludePRSubscription(
 	)
 	switch ci {
 	case domain.CIPending, domain.CIUnknown, "":
+		// A known-pending observation proves the watched head has checks, so
+		// the durable no-checks timer cannot carry across it: a recorded
+		// "no checks" from an earlier poll is stale, and the grace measures an
+		// uninterrupted run. Resetting only fires when a run is actually set.
+		if sub.Baseline.NoChecksHead != "" || !sub.Baseline.NoChecksAt.IsZero() {
+			sub.Baseline = domain.PRSubscriptionBaseline{}
+			if err := store.UpdatePRSubscriptionBaseline(ctx, sub.ID, sub.Baseline); err != nil {
+				return err
+			}
+		}
 		return nil
 	case domain.CIPassing:
 		event, summary = domain.PREventCIPassed, formatWatchCIPassedSummary(prLabel, o)
