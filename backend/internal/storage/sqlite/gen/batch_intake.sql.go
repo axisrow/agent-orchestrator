@@ -17,23 +17,14 @@ const claimBatchIntakeItem = `-- name: ClaimBatchIntakeItem :execrows
 UPDATE batch_intake_items
 SET status = 'claimed', attempt_count = attempt_count + 1,
     claimed_at = ?, lease_expires_at = ?, error_message = NULL, updated_at = ?
-WHERE id = ?
-  AND (
-      status = 'pending'
-      OR (
-          status = 'claimed'
-          AND lease_expires_at IS NOT NULL
-          AND lease_expires_at <= ?
-      )
-  )
+WHERE id = ? AND status = 'pending'
 `
 
 type ClaimBatchIntakeItemParams struct {
-	ClaimedAt        sql.NullTime
-	LeaseExpiresAt   sql.NullTime
-	UpdatedAt        time.Time
-	ID               domain.BatchIntakeItemID
-	LeaseExpiresAt_2 sql.NullTime
+	ClaimedAt      sql.NullTime
+	LeaseExpiresAt sql.NullTime
+	UpdatedAt      time.Time
+	ID             domain.BatchIntakeItemID
 }
 
 func (q *Queries) ClaimBatchIntakeItem(ctx context.Context, arg ClaimBatchIntakeItemParams) (int64, error) {
@@ -42,7 +33,6 @@ func (q *Queries) ClaimBatchIntakeItem(ctx context.Context, arg ClaimBatchIntake
 		arg.LeaseExpiresAt,
 		arg.UpdatedAt,
 		arg.ID,
-		arg.LeaseExpiresAt_2,
 	)
 	if err != nil {
 		return 0, err
@@ -77,6 +67,17 @@ func (q *Queries) CompleteBatchIntakeItem(ctx context.Context, arg CompleteBatch
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const countClaimedBatchIntakeItems = `-- name: CountClaimedBatchIntakeItems :one
+SELECT COUNT(*) AS item_count FROM batch_intake_items WHERE status = 'claimed'
+`
+
+func (q *Queries) CountClaimedBatchIntakeItems(ctx context.Context) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countClaimedBatchIntakeItems)
+	var item_count int64
+	err := row.Scan(&item_count)
+	return item_count, err
 }
 
 const failBatchIntakeItem = `-- name: FailBatchIntakeItem :execrows
@@ -215,20 +216,13 @@ SELECT i.id, i.batch_id, i.project_id, i.spawn_client_request_id, i.prompt,
 FROM batch_intake_items i
 JOIN projects p ON p.id = i.project_id
 WHERE p.archived_at IS NULL
-  AND (
-      i.status = 'pending'
-      OR (
-          i.status = 'claimed'
-          AND i.lease_expires_at IS NOT NULL
-          AND i.lease_expires_at <= ?
-      )
-  )
+  AND i.status = 'pending'
 ORDER BY i.created_at, i.id
 LIMIT 1
 `
 
-func (q *Queries) GetNextClaimableBatchIntakeItem(ctx context.Context, leaseExpiresAt sql.NullTime) (BatchIntakeItem, error) {
-	row := q.db.QueryRowContext(ctx, getNextClaimableBatchIntakeItem, leaseExpiresAt)
+func (q *Queries) GetNextClaimableBatchIntakeItem(ctx context.Context) (BatchIntakeItem, error) {
+	row := q.db.QueryRowContext(ctx, getNextClaimableBatchIntakeItem)
 	var i BatchIntakeItem
 	err := row.Scan(
 		&i.ID,
@@ -528,27 +522,6 @@ func (q *Queries) ReleaseBatchIntakeItem(ctx context.Context, arg ReleaseBatchIn
 		arg.ID,
 		arg.AttemptCount,
 	)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected()
-}
-
-const releaseExpiredBatchIntakeItemLeases = `-- name: ReleaseExpiredBatchIntakeItemLeases :execrows
-UPDATE batch_intake_items
-SET status = 'pending', claimed_at = NULL, lease_expires_at = NULL,
-    error_message = ?, updated_at = ?
-WHERE status = 'claimed' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?
-`
-
-type ReleaseExpiredBatchIntakeItemLeasesParams struct {
-	ErrorMessage   sql.NullString
-	UpdatedAt      time.Time
-	LeaseExpiresAt sql.NullTime
-}
-
-func (q *Queries) ReleaseExpiredBatchIntakeItemLeases(ctx context.Context, arg ReleaseExpiredBatchIntakeItemLeasesParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, releaseExpiredBatchIntakeItemLeases, arg.ErrorMessage, arg.UpdatedAt, arg.LeaseExpiresAt)
 	if err != nil {
 		return 0, err
 	}

@@ -254,6 +254,22 @@ func TestBatchSurvivesReconnectAndStaleAttemptCannotComplete(t *testing.T) {
 	}
 
 	afterRestart := intakeNow.Add(2 * time.Minute)
+	// An expired lease is not proof of no effect: the row stays claimed
+	// until the explicitly confirmed no-effect release returns it to
+	// pending, and only then is it retried as attempt two.
+	if n, err := store.CountClaimedBatchIntakeItems(ctx); err != nil || n != 1 {
+		t.Fatalf("claimed count after reconnect = %d err=%v, want the expired lease held", n, err)
+	}
+	held, ok, err := store.GetBatchIntakeItem(ctx, claims[4].ID)
+	if err != nil || !ok || held.Status != domain.BatchIntakeClaimed || held.AttemptCount != 1 {
+		t.Fatalf("expired lease must stay claimed: %#v ok=%v err=%v", held, ok, err)
+	}
+	if released, err := store.ReleaseBatchIntakeItem(ctx, held.ID, held.AttemptCount, "lease expired without confirmed effect", afterRestart); err != nil || !released {
+		t.Fatalf("explicit no-effect release: %v %v", released, err)
+	}
+	if n, err := store.CountClaimedBatchIntakeItems(ctx); err != nil || n != 0 {
+		t.Fatalf("claimed count after explicit release = %d err=%v, want zero", n, err)
+	}
 	current, ok, err := store.ClaimNextBatchIntakeItem(ctx, afterRestart, afterRestart.Add(time.Minute))
 	if err != nil || !ok || current.ID != claims[4].ID || current.AttemptCount != 2 {
 		t.Fatalf("expired lease: ok=%v id=%s attempt=%d err=%v, want %s as attempt 2", ok, current.ID, current.AttemptCount, err, claims[4].ID)

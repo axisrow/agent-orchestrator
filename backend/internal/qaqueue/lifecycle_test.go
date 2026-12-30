@@ -138,37 +138,50 @@ func TestLocalHostLifecycleResumesWithoutDuplicateOwnership(t *testing.T) {
 		t.Fatalf("launches after duplicate %v, want only M1 once", adapter.launched)
 	}
 
-	// M1's lease survived the restart and is not handed out twice; M2's
-	// expired before its start and is retried as attempt 2.
-	next, ok, err := store.ClaimNextBatchIntakeItem(ctx, restartAt, restartAt.Add(time.Minute))
-	if err != nil || !ok || next.ID != "M2" || next.AttemptCount != 2 {
-		t.Fatalf("claim after restart: ok=%v id=%s attempt=%d err=%v, want M2 as attempt 2", ok, next.ID, next.AttemptCount, err)
-	}
+	// M1's lease survived the restart and is not handed out twice. M2's
+	// lease expired with no session: its outcome is unknown, so the row
+	// stays claimed durably — it is never re-issued — while independent
+	// tasks keep flowing around it.
 	session := newIntakeSession(t, store)
+	flowed, ok, err := store.ClaimNextBatchIntakeItem(ctx, restartAt, restartAt.Add(time.Minute))
+	if err != nil || !ok || flowed.ID != "M3" || flowed.AttemptCount != 1 {
+		t.Fatalf("claim after restart must flow past the held M2: ok=%v id=%s attempt=%d err=%v", ok, flowed.ID, flowed.AttemptCount, err)
+	}
+	adapter.launch(flowed)
+	if applied, err := store.CompleteBatchIntakeItem(ctx, flowed.ID, flowed.AttemptCount, session, restartAt); err != nil || !applied {
+		t.Fatalf("settle M3: applied=%v err=%v", applied, err)
+	}
+	heldM2, ok, err := store.GetBatchIntakeItem(ctx, "M2")
+	if err != nil || !ok || heldM2.Status != domain.BatchIntakeClaimed || heldM2.AttemptCount != 1 {
+		t.Fatalf("held M2 = %#v ok=%v err=%v, want the expired lease held durably", heldM2, ok, err)
+	}
+
+	// The one explicitly confirmed no-effect release returns M2 to pending
+	// for exactly one retry as attempt two; a stale or repeated release is
+	// a no-op, and the retried row settles with its persisted facts.
+	if released, err := store.ReleaseBatchIntakeItem(ctx, "M2", 1, "lease expired without confirmed effect", restartAt); err != nil || !released {
+		t.Fatalf("explicit no-effect release of M2: %v %v", released, err)
+	}
+	retried, ok, err := store.ClaimNextBatchIntakeItem(ctx, restartAt, restartAt.Add(time.Minute))
+	if err != nil || !ok || retried.ID != "M2" || retried.AttemptCount != 2 {
+		t.Fatalf("claim after explicit release: ok=%v id=%s attempt=%d err=%v, want M2 as attempt 2", ok, retried.ID, retried.AttemptCount, err)
+	}
+	adapter.launch(retried)
 	for _, stale := range []int64{1, 0} {
-		if applied, err := store.CompleteBatchIntakeItem(ctx, next.ID, stale, session, restartAt); err != nil || applied {
+		if applied, err := store.CompleteBatchIntakeItem(ctx, retried.ID, stale, session, restartAt); err != nil || applied {
 			t.Fatalf("stale attempt %d completed M2: applied=%v err=%v", stale, applied, err)
 		}
-		if applied, err := store.FailBatchIntakeItem(ctx, next.ID, stale, "late failure", restartAt); err != nil || applied {
+		if applied, err := store.FailBatchIntakeItem(ctx, retried.ID, stale, "late failure", restartAt); err != nil || applied {
 			t.Fatalf("stale attempt %d failed M2: applied=%v err=%v", stale, applied, err)
 		}
 	}
-	adapter.launch(next)
-
-	// Reconciliation settles each resumed claim exactly once.
-	if applied, err := store.CompleteBatchIntakeItem(ctx, first.ID, first.AttemptCount, session, restartAt); err != nil || !applied {
-		t.Fatalf("settle M1: applied=%v err=%v", applied, err)
-	}
-	if applied, err := store.CompleteBatchIntakeItem(ctx, first.ID, first.AttemptCount, session, restartAt); err != nil || applied {
-		t.Fatalf("M1 settled twice: applied=%v err=%v", applied, err)
-	}
-	if applied, err := store.CompleteBatchIntakeItem(ctx, second.ID, next.AttemptCount, session, restartAt); err != nil || !applied {
-		t.Fatalf("settle M2: applied=%v err=%v", applied, err)
+	if applied, err := store.CompleteBatchIntakeItem(ctx, retried.ID, retried.AttemptCount, session, restartAt); err != nil || !applied {
+		t.Fatalf("settle M2 retry: applied=%v err=%v", applied, err)
 	}
 
 	// The rest drains in stored order, each task gated, launched and settled once.
 	drainAt := restartAt.Add(time.Minute)
-	for _, want := range []string{"M3", "M4", "M5", "M6"} {
+	for _, want := range []string{"M4", "M5", "M6"} {
 		rows, err := store.ListBatchIntakeItems(ctx, mvpBatch)
 		if err != nil {
 			t.Fatalf("list before %s: %v", want, err)
