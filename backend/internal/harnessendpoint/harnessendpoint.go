@@ -127,17 +127,46 @@ type Profile struct {
 	Effort            string    `json:"effort,omitempty" enum:"low,medium,high,xhigh,max"`
 }
 
+// Credential storage modes. Keychain keeps the key in the host's OS vault,
+// session keeps it only in this daemon's memory until the daemon restarts,
+// and hostEnv stores nothing: the harness reads the key from the host's own
+// environment at launch.
+const (
+	CredentialModeKeychain = "keychain"
+	CredentialModeSession  = "session"
+	CredentialModeHostEnv  = "hostEnv"
+)
+
+var storageModes = map[string]bool{CredentialModeKeychain: true, CredentialModeSession: true, CredentialModeHostEnv: true}
+
+// storageMode validates the requested mode; empty requests the keychain.
+func storageMode(mode string) (string, error) {
+	if mode == "" {
+		return CredentialModeKeychain, nil
+	}
+	if !storageModes[mode] {
+		return "", &ValidationError{"Choose a supported credential storage mode."}
+	}
+	return mode, nil
+}
+
 // Input is used only for a write. Omission preserves a key at the same origin.
 type Input struct {
 	Profile
-	APIKey string `json:"apiKey,omitempty" writeOnly:"true"`
+	StorageMode string `json:"storageMode,omitempty" enum:"keychain,session,hostEnv"`
+	APIKey      string `json:"apiKey,omitempty" writeOnly:"true"`
 }
 
-// Status never includes credentials or vault identifiers.
+// Status never includes credentials or vault identifiers. CredentialHeld says
+// whether this daemon can currently supply the key: true for a keychain
+// profile without probing the vault, live memory for a session profile, and
+// always false for hostEnv.
 type Status struct {
 	Profile
 	Configured       bool        `json:"configured"`
 	HasAPIKey        bool        `json:"hasApiKey"`
+	CredentialMode   string      `json:"credentialMode" enum:"keychain,session,hostEnv"`
+	CredentialHeld   bool        `json:"credentialHeld"`
 	AuthStyles       []AuthStyle `json:"authStyles"`
 	DefaultAuthStyle AuthStyle   `json:"defaultAuthStyle"`
 	SupportsModel    bool        `json:"supportsModel"`

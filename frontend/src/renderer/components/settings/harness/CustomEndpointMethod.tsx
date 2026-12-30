@@ -29,12 +29,19 @@ export function endpointOrigin(baseUrl: string | undefined): string {
 
 const tiers = ["haiku", "sonnet", "opus", "subagent"] as const;
 const effortLevels = ["low", "medium", "high", "xhigh", "max"] as const;
+const storageModes = ["keychain", "session", "hostEnv"] as const;
+const storageHints = {
+	keychain: "endpoint.storage.keychainHint",
+	session: "endpoint.storage.sessionHint",
+	hostEnv: "endpoint.storage.hostEnvHint",
+} as const;
 const errorKeys = {
 	AGENT_ENDPOINT_KEY_REJECTED: "endpoint.rejected",
 	AGENT_ENDPOINT_CATALOG_FORBIDDEN: "endpoint.forbidden",
 	AGENT_ENDPOINT_NO_CATALOG: "endpoint.empty",
 	AGENT_ENDPOINT_CATALOG_FAILED: "endpoint.failed",
 	AGENT_ENDPOINT_CREDENTIAL: "endpoint.vault",
+	AGENT_ENDPOINT_CREDENTIAL_MISSING: "endpoint.keyMissing",
 	AGENT_ENDPOINT_INVALID: "endpoint.invalid",
 } as const;
 
@@ -51,9 +58,9 @@ export function CustomEndpointMethod({ remote, onLogin }: { remote?: EndpointTar
 	const password = useRef<HTMLInputElement>(null);
 
 	function load(hostId: string, endpoint: EndpointStatus) {
-		const { baseUrl, authStyle, models, model, haiku, sonnet, opus, subagent, maxContextTokens, autoCompactWindow, effort } = endpoint;
+		const { baseUrl, authStyle, models, model, haiku, sonnet, opus, subagent, maxContextTokens, autoCompactWindow, effort, credentialMode } = endpoint;
 		setSaved({ hostId, endpoint });
-		setDraft({ baseUrl, authStyle, models, model, haiku, sonnet, opus, subagent, maxContextTokens, autoCompactWindow, effort });
+		setDraft({ baseUrl, authStyle, models, model, haiku, sonnet, opus, subagent, maxContextTokens, autoCompactWindow, effort, storageMode: credentialMode || "keychain" });
 		setIds(models.join(", "));
 		if (password.current) password.current.value = "";
 	}
@@ -72,7 +79,12 @@ export function CustomEndpointMethod({ remote, onLogin }: { remote?: EndpointTar
 	if (!draft || !saved) return busy ? <p role="status">{t("common.loading")}</p> : <div><p role="alert">{error}</p>{nativeLogin}</div>;
 	const { hostId, endpoint } = saved;
 	const models = [...new Set(ids.split(/[\s,]+/).filter(Boolean))];
-	const keepKey = endpoint.hasApiKey && endpointOrigin(endpoint.baseUrl) === endpointOrigin(draft.baseUrl);
+	const storageMode = draft.storageMode || "keychain";
+	// A kept key must be the one saved for this mode and origin. A session key
+	// the daemon no longer holds needs re-entry even at the same origin.
+	const keepKey = endpoint.configured && storageMode === endpoint.credentialMode && endpoint.hasApiKey
+		&& endpointOrigin(endpoint.baseUrl) === endpointOrigin(draft.baseUrl)
+		&& (storageMode !== "session" || endpoint.credentialHeld);
 	const update = (patch: Partial<EndpointInput>) => {
 		setError(""); setMessage(""); setConfirm(false);
 		setDraft({ ...draft, ...patch });
@@ -82,7 +94,7 @@ export function CustomEndpointMethod({ remote, onLogin }: { remote?: EndpointTar
 		setConfirm(false);
 		setMessage(""); setError("");
 		const apiKey = password.current?.value;
-		if (action !== "clear" && (!draft.baseUrl || (!keepKey && !apiKey))) {
+		if (action !== "clear" && (!draft.baseUrl || (storageMode !== "hostEnv" && !keepKey && !apiKey))) {
 			setError(t("endpoint.enterKey")); return;
 		}
 		if (action === "save" && (!models.length || [draft.model, ...tiers.map(k => draft[k])].some(id => id && !models.includes(id))
@@ -131,6 +143,7 @@ export function CustomEndpointMethod({ remote, onLogin }: { remote?: EndpointTar
 			<Button size="sm" type="button" variant="outline" onClick={() => setConfirm(false)}>{t("confirm.cancel")}</Button>
 		</div>}
 		<p className="text-xs text-muted-foreground">{t("endpoint.scope")}</p>
+		{endpoint.configured && endpoint.credentialMode === "session" && !endpoint.credentialHeld && <p role="status" className="text-xs text-muted-foreground">{t("endpoint.keyMissing")}</p>}
 		<fieldset disabled={busy || confirm} className="grid min-w-0 grid-cols-2 gap-3">
 			<label className={field + " col-span-2"}>{t("settings.gateway.baseUrl")}
 				<Input type="url" required spellCheck={false} autoCorrect="off" maxLength={2048} value={draft.baseUrl} placeholder={t("settings.gateway.baseUrlHint")}
@@ -140,13 +153,19 @@ export function CustomEndpointMethod({ remote, onLogin }: { remote?: EndpointTar
 					}} />
 			</label>
 			<label className={field}>{t("endpoint.key")}
-				<Input ref={password} type="password" autoComplete="new-password" spellCheck={false} required={!keepKey}
+				<Input ref={password} type="password" autoComplete="new-password" spellCheck={false} required={!keepKey && storageMode !== "hostEnv"}
 					maxLength={2048} placeholder={keepKey ? "••••••••" : ""} onChange={() => { setMessage(""); setError(""); }} />
 			</label>
 			<div className={field}>{t("endpoint.auth")}
 				<SettingsOptionMenu aria-label={t("endpoint.auth")} value={draft.authStyle} disabled={busy || confirm}
 					options={[{ value: "bearer", label: "Bearer" }, { value: "api-key", label: "x-api-key" }]}
 					onChange={(authStyle: EndpointInput["authStyle"]) => update({ authStyle })} />
+			</div>
+			<div className={field + " col-span-2"}>{t("endpoint.storage")}
+				<SettingsOptionMenu aria-label={t("endpoint.storage")} value={storageMode} disabled={busy || confirm}
+					options={storageModes.map(value => ({ value, label: t(`endpoint.storage.${value}`) }))}
+					onChange={(mode: EndpointInput["storageMode"]) => update({ storageMode: mode || undefined })} />
+				<p className="text-muted-foreground">{t(storageHints[storageMode])}</p>
 			</div>
 			<label className={field + " col-span-2"}>{t("endpoint.ids")}
 				<Input value={ids} required spellCheck={false} autoCorrect="off" onChange={event => { setIds(event.target.value); update({}); }} />

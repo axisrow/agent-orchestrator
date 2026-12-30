@@ -160,6 +160,209 @@ func TestProfileCommitRestartAndRollback(t *testing.T) {
 	}
 }
 
+func TestCredentialStorageModes(t *testing.T) {
+	keyring.MockInit()
+	ctx := t.Context()
+
+	// A headless host: the OS vault refuses every write. Only the keychain
+	// mode needs it; the session mode saves and launches without the vault.
+	dir := t.TempDir()
+	s := ForDataDir(dir, "host-a")
+	s.set = func(string, string, string) error { return errors.New("Secret Service unavailable") }
+	if _, err := s.Save(ctx, agent, fixture()); !errors.Is(err, ErrCredential) {
+		t.Fatal("keychain save ignored the broken vault")
+	}
+	if _, err := s.Status(agent); err != nil {
+		t.Fatal(err)
+	}
+	session := fixture()
+	session.StorageMode = CredentialModeSession
+	saved, err := s.Save(ctx, agent, session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.CredentialMode != CredentialModeSession || !saved.CredentialHeld {
+		t.Fatal("session save did not hold the key")
+	}
+	if public, err := json.Marshal(saved); err != nil || bytes.Contains(public, []byte(fixtureKey)) {
+		t.Fatal("status exposed the key")
+	}
+	if manifest, err := os.ReadFile(s.path(agent)); err != nil || bytes.Contains(manifest, []byte(fixtureKey)) || bytes.Contains(manifest, []byte("credentialId\":\"\"")) {
+		t.Fatal("session manifest persisted the key")
+	}
+	env, err := s.Env(ctx, agent, "", "")
+	if err != nil || env["ANTHROPIC_AUTH_TOKEN"] != fixtureKey || env["ANTHROPIC_API_KEY"] != "" {
+		t.Fatal("session launch failed")
+	}
+
+	// A restarted daemon keeps the public profile but not the key, and the
+	// re-entered key re-arms the same profile.
+	restarted := ForDataDir(dir, "host-a")
+	status, err := restarted.Status(agent)
+	if err != nil || !status.Configured || !status.HasAPIKey || status.CredentialHeld {
+		t.Fatal("restart lost the profile or fabricated the key")
+	}
+	if _, err := restarted.Env(ctx, agent, "", ""); !errors.Is(err, ErrCredentialMissing) {
+		t.Fatal("launch without the session key did not refuse")
+	}
+	in := fixture()
+	in.StorageMode = CredentialModeSession
+	in.APIKey = ""
+	if _, err := restarted.Save(ctx, agent, in); err == nil {
+		t.Fatal("re-arm without the key succeeded")
+	}
+	if _, err := restarted.Save(ctx, agent, session); err != nil {
+		t.Fatal(err)
+	}
+	if env, err := restarted.Env(ctx, agent, "", ""); err != nil || env["ANTHROPIC_AUTH_TOKEN"] != fixtureKey {
+		t.Fatal("re-entered key did not re-arm the profile")
+	}
+
+	// Switching the storage mode requires the key again; the keychain profile
+	// then launches from the vault and retires the memory entry.
+	switched := fixture()
+	switched.StorageMode = CredentialModeKeychain
+	switched.APIKey = ""
+	if _, err := restarted.Save(ctx, agent, switched); err == nil {
+		t.Fatal("mode switch reused the old key")
+	}
+	switched.APIKey = fixtureKey
+	if _, err := restarted.Save(ctx, agent, switched); err != nil {
+		t.Fatal(err)
+	}
+	if env, err := restarted.Env(ctx, agent, "", ""); err != nil || env["ANTHROPIC_AUTH_TOKEN"] != fixtureKey {
+		t.Fatal("keychain switch failed")
+	}
+	if _, err := restarted.Delete(agent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restarted.Env(ctx, agent, "", ""); err != nil {
+		t.Fatal("keychain launch survived deletion")
+	}
+
+	// The hostEnv mode stores no key at all: the harness reads one from this
+	// host's environment, so AO blanks competing switches but leaves the key
+	// variables untouched.
+	host := ForDataDir(t.TempDir(), "host-a")
+	hostEnv := fixture()
+	hostEnv.StorageMode = CredentialModeHostEnv
+	if _, err := host.Save(ctx, agent, hostEnv); err == nil {
+		t.Fatal("hostEnv save accepted a key")
+	}
+	hostEnv.APIKey = ""
+	saved, err = host.Save(ctx, agent, hostEnv)
+	if err != nil || saved.HasAPIKey || saved.CredentialHeld || saved.CredentialMode != CredentialModeHostEnv {
+		t.Fatal("hostEnv save stored a key or wrong metadata")
+	}
+	if manifest, err := os.ReadFile(host.path(agent)); err != nil || bytes.Contains(manifest, []byte(fixtureKey)) || bytes.Contains(manifest, []byte("credentialId")) {
+		t.Fatal("hostEnv manifest persisted a key reference")
+	}
+	env, err = host.Env(ctx, agent, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env["ANTHROPIC_BASE_URL"] == "" || env["CLAUDE_CODE_OAUTH_TOKEN"] != "" {
+		t.Fatal("hostEnv launch lost the endpoint or kept a competing credential")
+	}
+	if _, ok := env["ANTHROPIC_AUTH_TOKEN"]; ok {
+		t.Fatal("hostEnv launch set a key variable")
+	}
+	if _, err := host.ListModels(ctx, agent, hostEnv); err == nil {
+		t.Fatal("hostEnv discovery used no key")
+	}
+	if _, err := host.Delete(agent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(host.path(agent)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("hostEnv manifest survived deletion")
+	}
+}
+
+// Regression: a session key is bound to its origin exactly like a vault item.
+// Tampering with the non-secret manifest cannot redirect the key to another
+// endpoint; the launch refuses and the empty-key reuse refuses.
+func TestSessionKeyOriginBinding(t *testing.T) {
+	keyring.MockInit()
+	bound := ForDataDir(t.TempDir(), "host-a")
+	session := fixture()
+	session.StorageMode = CredentialModeSession
+	if _, err := bound.Save(t.Context(), agent, session); err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := os.ReadFile(bound.path(agent))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bound.path(agent), bytes.Replace(manifest, []byte("provider.invalid"), []byte("elsewhere.invalid"), 1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if env, err := bound.Env(t.Context(), agent, "", ""); !errors.Is(err, ErrCredentialMissing) {
+		t.Fatal("tampered manifest did not refuse the session key:", err, env)
+	} else if env != nil {
+		t.Fatal("refused launch returned an env overlay")
+	}
+	in := fixture()
+	in.StorageMode = CredentialModeSession
+	in.APIKey = ""
+	if _, err := bound.Save(t.Context(), agent, in); err == nil {
+		t.Fatal("tampered manifest reused the session key")
+	}
+	if _, err := bound.Status(agent); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Regression: a hostEnv record never touches the OS vault, not even to retire
+// it, and a broken vault must not block any part of its lifecycle. Its launch
+// keeps exactly one candidate key source: the variable the chosen auth style
+// names; the competing key variable is blanked and the chosen one is left to
+// the host's environment.
+func TestHostEnvLifecycleNeverTouchesVault(t *testing.T) {
+	keyring.MockInit()
+	ctx := t.Context()
+	broken := ForDataDir(t.TempDir(), "host-a")
+	calls := 0
+	broken.get = func(string, string) (string, error) { calls++; return "", errors.New("vault broken") }
+	broken.set = func(string, string, string) error { calls++; return errors.New("vault broken") }
+	broken.remove = func(string, string) error { calls++; return errors.New("vault broken") }
+	noStore := fixture()
+	noStore.StorageMode = CredentialModeHostEnv
+	noStore.APIKey = ""
+	if saved, err := broken.Save(ctx, agent, noStore); err != nil || saved.HasAPIKey || saved.CredentialHeld {
+		t.Fatal("hostEnv save needed the vault:", err)
+	}
+	if _, err := broken.Status(agent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := broken.ListModels(ctx, agent, noStore); err == nil {
+		t.Fatal("hostEnv discovery without a key must refuse")
+	}
+	if _, err := broken.Delete(agent); err != nil {
+		t.Fatal("hostEnv delete needed the vault:", err)
+	}
+	if calls != 0 {
+		t.Fatal("hostEnv lifecycle touched the OS vault")
+	}
+	keyed := ForDataDir(t.TempDir(), "host-a")
+	styleSwitch := fixture()
+	styleSwitch.StorageMode = CredentialModeHostEnv
+	styleSwitch.APIKey = ""
+	styleSwitch.AuthStyle = AuthAPIKey
+	if _, err := keyed.Save(ctx, agent, styleSwitch); err != nil {
+		t.Fatal(err)
+	}
+	env, err := keyed.Env(ctx, agent, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := env["ANTHROPIC_API_KEY"]; ok {
+		t.Fatal("hostEnv launch must leave the chosen key variable to the host")
+	}
+	if env["ANTHROPIC_AUTH_TOKEN"] != "" {
+		t.Fatal("hostEnv launch left the competing key variable in place")
+	}
+}
+
 func TestModelDiscovery(t *testing.T) {
 	keyring.MockInit()
 	for _, tc := range []struct {

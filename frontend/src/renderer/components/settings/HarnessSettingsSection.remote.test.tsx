@@ -141,7 +141,7 @@ it("offers the selected SSH account separately and drops the form when that conn
 	const target = { host: "127.0.0.1", port: 2345, user: "fixture" };
 	const snapshot = { hostId: "verified", apiVersion: 1 as const, projects: [], sessions: [], endpointAgent: "claude-code" as const };
 	useSshRead.setState({ current: { target, snapshot, checkedAt: 1 } });
-	const sshEndpoint = vi.fn().mockResolvedValue({ endpoint: { baseUrl: "https://fixture.invalid", configured: true, hasApiKey: true, authStyle: "bearer", models: ["one"], model: "one" } });
+	const sshEndpoint = vi.fn().mockResolvedValue({ endpoint: { baseUrl: "https://fixture.invalid", configured: true, hasApiKey: true, credentialMode: "keychain", credentialHeld: true, authStyle: "bearer", models: ["one"], model: "one" } });
 	vi.stubGlobal("ao", { ...aoBridge, sshEndpoint });
 	const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 	const local = vi.spyOn(apiClient, "PUT");

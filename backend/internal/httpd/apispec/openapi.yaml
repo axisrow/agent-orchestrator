@@ -13149,6 +13149,14 @@ components:
           type: string
         configured:
           type: boolean
+        credentialHeld:
+          type: boolean
+        credentialMode:
+          enum:
+          - keychain
+          - session
+          - hostEnv
+          type: string
         defaultAuthStyle:
           type: string
         effort:
@@ -13188,6 +13196,8 @@ components:
       - models
       - configured
       - hasApiKey
+      - credentialMode
+      - credentialHeld
       - authStyles
       - defaultAuthStyle
       - supportsModel
@@ -20713,6 +20723,12 @@ components:
         opus:
           type: string
         sonnet:
+          type: string
+        storageMode:
+          enum:
+          - keychain
+          - session
+          - hostEnv
           type: string
         subagent:
           type: string

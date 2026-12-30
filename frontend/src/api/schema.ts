@@ -4474,6 +4474,9 @@ export interface components {
             autoCompactWindow?: null | number;
             baseUrl: string;
             configured: boolean;
+            credentialHeld: boolean;
+            /** @enum {string} */
+            credentialMode: "keychain" | "session" | "hostEnv";
             defaultAuthStyle: string;
             /** @enum {string} */
             effort?: "low" | "medium" | "high" | "xhigh" | "max";
@@ -7398,6 +7401,8 @@ export interface components {
             models: string[];
             opus?: string;
             sonnet?: string;
+            /** @enum {string} */
+            storageMode?: "keychain" | "session" | "hostEnv";
             subagent?: string;
         };
         SetChatViewRequest: {
