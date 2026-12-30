@@ -14,7 +14,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"text/tabwriter"
@@ -26,15 +25,19 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/hostcall"
 )
 
-// knownHost is one machine --host may name, in the shape a host directory lists it.
+// knownHost is one machine --host may name: its ID, its name and the local
+// end of a tunnel to it. It carries no credential.
 type knownHost struct {
 	HostID string `json:"hostId"`
 	Label  string `json:"label"`
 	URL    string `json:"url"`
-	Token  string `json:"token"`
 }
 
 func (h knownHost) name() string { return cmp.Or(h.Label, h.HostID) }
+
+func (h knownHost) remote() hostcall.Host {
+	return hostcall.Host{HostID: h.HostID, Label: h.Label, URL: h.URL}
+}
 
 // hostReadCommands are the only commands that take --host. Each reads through
 // GET and changes nothing; a changing command has no flag, so --host is a
@@ -52,9 +55,9 @@ var (
 	errHostReadOnly = errors.New("--host only reads: this call would change something, so run it on that machine")
 )
 
-// fileKnownHosts reads the host directory afresh on every call. A missing file
+// fileKnownHosts reads the host list afresh on every call. A missing file
 // means no machine is known; anything else wrong with it is an error, so a
-// mistyped entry never silently loses its address or its token.
+// mistyped entry never silently loses its address.
 func fileKnownHosts(bool) ([]knownHost, error) {
 	cfg, err := config.Load()
 	if err != nil {
@@ -79,7 +82,7 @@ func fileKnownHosts(bool) ([]knownHost, error) {
 	if err := dec.Decode(new(any)); err != io.EOF {
 		return nil, fmt.Errorf("read %s: unexpected data after the host list", path)
 	}
-	seen, secret := map[string]bool{}, false
+	seen := map[string]bool{}
 	for i, host := range file.Hosts {
 		switch {
 		case host.HostID == "" || strings.TrimSpace(host.HostID) != host.HostID:
@@ -87,33 +90,22 @@ func fileKnownHosts(bool) ([]knownHost, error) {
 		case seen[host.HostID]:
 			return nil, fmt.Errorf("%s: hosts[%d] repeats hostId %q", path, i, host.HostID)
 		case host.URL != "" && !addressAllowed(host.URL):
-			return nil, fmt.Errorf("%s: hosts[%d] has an unusable url %q: http only on 127.0.0.1 or localhost, https elsewhere", path, i, host.URL)
+			return nil, fmt.Errorf("%s: hosts[%d] needs an http address on 127.0.0.1 or localhost, the local end of a tunnel you already run; got %q", path, i, host.URL)
 		}
-		seen[host.HostID], secret = true, secret || host.Token != ""
-	}
-	if secret && runtime.GOOS != "windows" {
-		if info, err := os.Stat(path); err == nil && info.Mode().Perm()&0o077 != 0 {
-			return nil, fmt.Errorf("%s holds tokens and lets other users read it; run chmod 600 on it", path)
-		}
+		seen[host.HostID] = true
 	}
 	return file.Hosts, nil
 }
 
-// addressAllowed keeps plain HTTP on loopback, where an SSH tunnel reaches a
-// daemon's listener; anywhere else the address must be https.
+// addressAllowed accepts plain HTTP on loopback only: the local end of a
+// tunnel the user already runs to that machine's daemon.
 func addressAllowed(raw string) bool {
 	u, err := url.Parse(raw)
 	if err != nil || u.User != nil {
 		return false
 	}
-	switch u.Scheme {
-	case "https":
-		return u.Host != ""
-	case "http":
-		ip := net.ParseIP(u.Hostname())
-		return u.Host != "" && (u.Hostname() == "localhost" || ip != nil && ip.IsLoopback())
-	}
-	return false
+	ip := net.ParseIP(u.Hostname())
+	return u.Scheme == "http" && u.Host != "" && (u.Hostname() == "localhost" || ip != nil && ip.IsLoopback())
 }
 
 func addHostFlag(cmd *cobra.Command, c *commandContext) {
@@ -150,18 +142,30 @@ func (c *commandContext) listHosts(cmd *cobra.Command, jsonOut bool) error {
 		return err
 	}
 	client := hostcall.NewClient(c.deps.HTTPClient, 2*time.Second)
-	online := make([]bool, len(hosts))
+	states := make([]string, len(hosts))
 	var wg sync.WaitGroup
 	for i, host := range hosts {
 		if host.URL == "" {
 			continue
 		}
-		wg.Go(func() { online[i] = c.checkHostIdentity(cmd.Context(), client, host) == nil })
+		wg.Go(func() {
+			err := hostcall.CheckIdentity(cmd.Context(), client, host.remote())
+			switch {
+			case err == nil:
+				states[i] = "online"
+			case errors.Is(err, hostcall.ErrIncompatible):
+				states[i] = "incompatible"
+			case errors.Is(err, hostcall.ErrOtherMachine):
+				states[i] = "other machine"
+			default:
+				states[i] = "offline"
+			}
+		})
 	}
 	wg.Wait()
 	rows := make([]hostJSON, len(hosts))
 	for i, host := range hosts {
-		rows[i] = hostJSON{Name: host.Label, HostID: host.HostID, URL: host.URL, Online: online[i]}
+		rows[i] = hostJSON{Name: host.Label, HostID: host.HostID, URL: host.URL, Online: states[i] == "online"}
 	}
 	if jsonOut {
 		return writeJSON(cmd.OutOrStdout(), map[string][]hostJSON{"hosts": rows})
@@ -176,11 +180,11 @@ func (c *commandContext) listHosts(cmd *cobra.Command, jsonOut bool) error {
 		return err
 	}
 	for i, host := range hosts {
-		status := "offline"
-		if online[i] {
-			status = "online"
+		status := cmp.Or(states[i], "offline")
+		if host.URL == "" {
+			status = "no address"
 		}
-		if _, err := fmt.Fprintf(writer, "%s\t%s\t%s\t%s\n", host.Label, host.HostID, status, host.URL); err != nil {
+		if _, err := fmt.Fprintf(writer, "%s\t%s\t%s\t%s\n", host.name(), host.HostID, status, host.URL); err != nil {
 			return err
 		}
 	}
@@ -207,9 +211,9 @@ func (c *commandContext) doJSONOnHost(ctx context.Context, method, path string, 
 	return c.readResponse(resp, method, path, out)
 }
 
-// sendToHost calls --host's daemon at the address and token the directory
-// lists for it. A refused token, another machine at the address, or an address
-// that stopped answering is retried once if the directory now lists it differently.
+// sendToHost calls --host's machine at the address the host list gives it. A
+// refused read, another machine at the address, or an address that stopped
+// answering is retried once if the list now gives a different address.
 func (c *commandContext) sendToHost(ctx context.Context, method, path string, body []byte, headers map[string]string, timeout time.Duration) (*http.Response, error) {
 	host, err := c.pinHost(false)
 	if err != nil {
@@ -223,7 +227,7 @@ func (c *commandContext) sendToHost(ctx context.Context, method, path string, bo
 		return nil, err
 	}
 	fresh, refreshErr := c.pinHost(true)
-	if refreshErr != nil || (fresh.URL == host.URL && (err != nil || fresh.Token == host.Token)) {
+	if refreshErr != nil || fresh.URL == host.URL {
 		return resp, err
 	}
 	if resp != nil {
@@ -232,6 +236,8 @@ func (c *commandContext) sendToHost(ctx context.Context, method, path string, bo
 	return c.callHost(ctx, fresh, method, path, body, headers, timeout)
 }
 
+// callHost checks the machine's identity, then sends one request that names
+// it. No credential is sent: the address is a loopback tunnel the user runs.
 func (c *commandContext) callHost(ctx context.Context, host knownHost, method, path string, body []byte, headers map[string]string, timeout time.Duration) (*http.Response, error) {
 	base := strings.TrimRight(host.URL, "/")
 	client := hostcall.NewClient(c.deps.HTTPClient, timeout)
@@ -248,11 +254,8 @@ func (c *commandContext) callHost(ctx context.Context, host knownHost, method, p
 	for name, value := range headers {
 		req.Header.Set(name, value)
 	}
-	if host.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+host.Token)
-	}
 	req.Header.Set("X-AO-Expected-Host-ID", host.HostID)
-	resp, err := client.Do(req) // #nosec G704 -- the address is one the directory lists for this machine.
+	resp, err := client.Do(req) // #nosec G704 -- the address is a loopback tunnel the user runs to this machine.
 	if err != nil {
 		return nil, daemonUnavailableError{message: fmt.Sprintf("reach %s: %v", host.name(), err), cause: err}
 	}
@@ -264,7 +267,7 @@ func (c *commandContext) callHost(ctx context.Context, host knownHost, method, p
 }
 
 func (c *commandContext) checkHostIdentity(ctx context.Context, client *http.Client, host knownHost) error {
-	err := hostcall.CheckIdentity(ctx, client, hostcall.Host(host))
+	err := hostcall.CheckIdentity(ctx, client, host.remote())
 	var unreachable *hostcall.UnreachableError
 	switch {
 	case err == nil:
@@ -286,7 +289,7 @@ func (c *commandContext) pinHost(refresh bool) (knownHost, error) {
 }
 
 // resolveHost finds --host among the known machines by ID or name, reading
-// the directory again when the list has no usable match.
+// the host list again when it has no usable match.
 func (c *commandContext) resolveHost(refresh bool) (knownHost, error) {
 	hosts, err := c.deps.KnownHosts(refresh)
 	if err != nil {
@@ -315,7 +318,7 @@ func (c *commandContext) resolveHost(refresh bool) (knownHost, error) {
 		for _, host := range hosts {
 			if host.HostID == match.HostID {
 				if seen {
-					return knownHost{}, fmt.Errorf("duplicate host ID %q in the directory", match.HostID)
+					return knownHost{}, fmt.Errorf("duplicate host ID %q in the host list", match.HostID)
 				}
 				seen = true
 			}
