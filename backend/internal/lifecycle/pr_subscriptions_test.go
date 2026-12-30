@@ -386,6 +386,130 @@ func TestPRSubscriptionInterveningPendingResetsNoChecksGrace(t *testing.T) {
 	}
 }
 
+// deferredNoChecksFixture seeds a manual-only session whose every delivery is
+// refused by the authorization guard, so a subscribed outcome leaves the watch
+// active with a deferred wake.
+func deferredNoChecksFixture(t *testing.T) (*Manager, *fakeStore, *fakeMessenger, *time.Time, string) {
+	t.Helper()
+	st := newFakeStore()
+	protected := idleWatcher("manual-1")
+	protected.Metadata.RuntimeLaunchID = domain.ManualClaudeLaunchPrefix + "1"
+	st.sessions["manual-1"] = protected
+	head := "a111111111111111111111111111111111111111"
+	sub := watchSub("manual-1", head, domain.PREventCIFinished)
+	seedWatch(t, st, sub)
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	msg := &fakeMessenger{}
+	m := New(st, msg, WithClock(func() time.Time { return now }))
+	return m, st, msg, &now, sub.PRURL
+}
+
+func TestPRSubscriptionDeferredRedResetsNoChecksGrace(t *testing.T) {
+	m, st, msg, now, prURL := deferredNoChecksFixture(t)
+	head := "a111111111111111111111111111111111111111"
+	// The watch wake is asserted in isolation: the independent legacy
+	// auto-inject CI nudge stays off so its own delivery path does not
+	// interfere with the deferred grace assertions.
+	st.prPolicies[prURL] = false
+
+	if err := m.ApplySCMObservation(ctx, "manual-1", watchObservation(prURL, head, "none", head)); err != nil {
+		t.Fatal(err)
+	}
+	if st.subs["sub_test1"].Baseline.NoChecksAt.IsZero() {
+		t.Fatal("no-checks baseline was not recorded")
+	}
+
+	// A failing run the guard defers still proves the head has checks: the
+	// durable timer cannot carry across it, wake or no wake.
+	*now = now.Add(time.Minute)
+	obs := watchObservation(prURL, head, "failing", head)
+	obs.CI.FailedChecks = []ports.SCMCheckObservation{{Name: "go test", Status: string(domain.PRCheckFailed)}}
+	if err := m.ApplySCMObservation(ctx, "manual-1", obs); err != nil {
+		t.Fatal(err)
+	}
+	if !st.subs["sub_test1"].Baseline.NoChecksAt.IsZero() || st.subs["sub_test1"].Baseline.NoChecksHead != "" {
+		t.Fatal("deferred red did not reset the no-checks baseline")
+	}
+	if st.subs["sub_test1"].Status != domain.PRSubscriptionActive {
+		t.Fatalf("deferred red closed the watch: %q", st.subs["sub_test1"].Status)
+	}
+
+	// The stale timer must not conclude "no checks ran" off the old record.
+	*now = now.Add(time.Minute)
+	if err := m.ApplySCMObservation(ctx, "manual-1", watchObservation(prURL, head, "none", head)); err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.msgs) != 0 || st.subs["sub_test1"].Baseline.NoChecksAt.IsZero() {
+		t.Fatalf("stale timer concluded on the second none: msgs=%d", len(msg.msgs))
+	}
+
+	*now = now.Add(time.Minute)
+	if err := m.ApplySCMObservation(ctx, "manual-1", watchObservation(prURL, head, "none", head)); err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.msgs) != 0 {
+		t.Fatalf("fresh grace fired early: %d wakes", len(msg.msgs))
+	}
+
+	// Past the fresh grace period the watch concludes — and the conclusion is
+	// itself deferred behind the authorization guard: no wake to the protected
+	// session, the watch stays open for a later poll, "no checks ran" never
+	// rides a stale record.
+	*now = now.Add(domain.PRSubscriptionNoChecksGrace)
+	if err := m.ApplySCMObservation(ctx, "manual-1", watchObservation(prURL, head, "none", head)); err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.msgs) != 0 || st.subs["sub_test1"].Status != domain.PRSubscriptionActive {
+		t.Fatalf("conclusion delivered to the protected session: msgs=%d status=%s", len(msg.msgs), st.subs["sub_test1"].Status)
+	}
+}
+
+func TestPRSubscriptionDeferredGreenResetsNoChecksGrace(t *testing.T) {
+	m, st, msg, now, prURL := deferredNoChecksFixture(t)
+	head := "a111111111111111111111111111111111111111"
+	// The watch only asked for failures, so a green run is an unsubscribed
+	// outcome: the watch stays open either way.
+	sub := st.subs["sub_test1"]
+	sub.Events = []domain.PRSubscriptionEvent{domain.PREventCIFailed}
+	st.subs["sub_test1"] = sub
+
+	if err := m.ApplySCMObservation(ctx, "manual-1", watchObservation(prURL, head, "none", head)); err != nil {
+		t.Fatal(err)
+	}
+	if st.subs["sub_test1"].Baseline.NoChecksAt.IsZero() {
+		t.Fatal("no-checks baseline was not recorded")
+	}
+
+	// A deferred green still proves the head has checks.
+	*now = now.Add(time.Minute)
+	if err := m.ApplySCMObservation(ctx, "manual-1", watchObservation(prURL, head, "passing", head)); err != nil {
+		t.Fatal(err)
+	}
+	if !st.subs["sub_test1"].Baseline.NoChecksAt.IsZero() || st.subs["sub_test1"].Baseline.NoChecksHead != "" {
+		t.Fatal("deferred green did not reset the no-checks baseline")
+	}
+	if st.subs["sub_test1"].Status != domain.PRSubscriptionActive {
+		t.Fatalf("unsubscribed green closed the watch: %q", st.subs["sub_test1"].Status)
+	}
+
+	// The stale timer must not conclude "no checks ran" off the old record.
+	*now = now.Add(time.Minute)
+	if err := m.ApplySCMObservation(ctx, "manual-1", watchObservation(prURL, head, "none", head)); err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.msgs) != 0 {
+		t.Fatalf("stale timer concluded on the second none: %d wakes", len(msg.msgs))
+	}
+
+	*now = now.Add(domain.PRSubscriptionNoChecksGrace)
+	if err := m.ApplySCMObservation(ctx, "manual-1", watchObservation(prURL, head, "none", head)); err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.msgs) != 0 || st.subs["sub_test1"].Baseline.NoChecksAt.IsZero() {
+		t.Fatalf("fresh grace window: msgs=%d baseline=%v", len(msg.msgs), st.subs["sub_test1"].Baseline.NoChecksAt.IsZero())
+	}
+}
+
 func TestPRSubscriptionSettledPRClosesWatchSilently(t *testing.T) {
 	m, st, msg := newManager()
 	st.sessions["w-1"] = idleWatcher("w-1")
@@ -465,5 +589,42 @@ func TestPRSubscriptionDeniedDeliveryKeepsWatchAndIndependentReactions(t *testin
 	}
 	if len(sink.intents) == 0 {
 		t.Fatal("the observation's notification reaction was skipped")
+	}
+}
+
+func TestPRSubscriptionGuardStoreErrorIsObservableButNotStarving(t *testing.T) {
+	st := newFakeStore()
+	// The guard cannot read this session: a real store error, distinct from
+	// the expected authorization refusal.
+	st.getSessionErrs["broken-1"] = fmt.Errorf("store read failed")
+	st.sessions["broken-1"] = idleWatcher("broken-1")
+	st.sessions["w-1"] = idleWatcher("w-1")
+
+	prURL := "https://github.com/mer/repo/pull/12"
+	head := "a111111111111111111111111111111111111111"
+	broken := watchSub("broken-1", head, domain.PREventCIFinished)
+	broken.ID = "sub_broken"
+	broken.CreatedAt = time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	seedWatch(t, st, broken)
+	normal := watchSub("w-1", head, domain.PREventCIFinished)
+	normal.ID = "sub_normal"
+	normal.CreatedAt = time.Date(2026, 12, 30, 10, 1, 0, 0, time.UTC)
+	seedWatch(t, st, normal)
+
+	m := New(st, &fakeMessenger{}, WithClock(func() time.Time { return time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC) }))
+
+	// The observation reacts on the healthy session, and the PR's watch list
+	// reaches both watches. The broken watch's guard read fails: the store
+	// error surfaces to the observer (the poll retries it), but the unrelated
+	// watch still had its pass.
+	err := m.ApplySCMObservation(ctx, "w-1", watchObservation(prURL, head, "passing", head))
+	if err == nil || !strings.Contains(err.Error(), "store read failed") {
+		t.Fatalf("err = %v, want the guard store error observable", err)
+	}
+	if st.subs["sub_broken"].Status != domain.PRSubscriptionActive {
+		t.Fatalf("broken watch status = %q, want still active", st.subs["sub_broken"].Status)
+	}
+	if st.subs["sub_normal"].Status != domain.PRSubscriptionFired {
+		t.Fatalf("unrelated watch status = %q, want fired despite the store error", st.subs["sub_normal"].Status)
 	}
 }

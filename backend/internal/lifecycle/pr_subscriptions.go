@@ -2,6 +2,7 @@ package lifecycle
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -126,26 +127,37 @@ func (m *Manager) concludePRSubscription(
 	watched string,
 	now time.Time,
 ) error {
+	// Any attributed observation that is not "no checks" proves the watched
+	// head has checks, so the durable no-checks timer cannot carry across it —
+	// whether the wake lands, is deferred behind a guard, or describes an
+	// outcome nobody subscribed to. The grace measures an uninterrupted
+	// no-checks run.
+	clearNoChecks := func() error {
+		if sub.Baseline.NoChecksHead == "" && sub.Baseline.NoChecksAt.IsZero() {
+			return nil
+		}
+		sub.Baseline = domain.PRSubscriptionBaseline{}
+		return store.UpdatePRSubscriptionBaseline(ctx, sub.ID, sub.Baseline)
+	}
 	var (
 		event   domain.PRSubscriptionEvent
 		summary string
 	)
 	switch ci {
 	case domain.CIPending, domain.CIUnknown, "":
-		// A known-pending observation proves the watched head has checks, so
-		// the durable no-checks timer cannot carry across it: a recorded
-		// "no checks" from an earlier poll is stale, and the grace measures an
-		// uninterrupted run. Resetting only fires when a run is actually set.
-		if sub.Baseline.NoChecksHead != "" || !sub.Baseline.NoChecksAt.IsZero() {
-			sub.Baseline = domain.PRSubscriptionBaseline{}
-			if err := store.UpdatePRSubscriptionBaseline(ctx, sub.ID, sub.Baseline); err != nil {
-				return err
-			}
+		if err := clearNoChecks(); err != nil {
+			return err
 		}
 		return nil
 	case domain.CIPassing:
+		if err := clearNoChecks(); err != nil {
+			return err
+		}
 		event, summary = domain.PREventCIPassed, formatWatchCIPassedSummary(prLabel, o)
 	case domain.CIFailing:
+		if err := clearNoChecks(); err != nil {
+			return err
+		}
 		event, summary = domain.PREventCIFailed, formatWatchCIFailedSummary(prLabel, o)
 	case domain.CINone:
 		// The provider confirms the head has no checks. A fresh push can read
@@ -223,13 +235,14 @@ func (m *Manager) firePRSubscription(
 	msg := formatPRWatchMessage(sub, event, summary, prURL)
 	outcome, err := m.sendOnce(ctx, sub.SessionID, prURL, key, sig, msg, 0, true)
 	if err != nil {
-		if outcome == sendOnceSuppressed {
-			// An expected guard refusal — a manual-only session sitting behind
-			// its authorization gate (SuppressedStartupPending/
-			// ErrAgentAuthRequired), a blocked session, a needs-input prompt:
-			// the watch stays active and retries on a later poll, and the
-			// observation continues with the other watches and reactions. The
-			// guard itself stays in charge: no delivery, no launch.
+		if outcome == sendOnceSuppressed && errors.Is(err, ports.ErrAgentAuthRequired) {
+			// An expected refusal: a manual-only session sitting behind its
+			// authorization gate (SuppressedStartupPending/
+			// ErrAgentAuthRequired). The watch stays active and retries on a
+			// later poll, and the observation continues with the other watches
+			// and reactions. The guard itself stays in charge: no delivery,
+			// no launch. A real guard failure (a store read error, a send
+			// failure) is not an authorization refusal and stays loud.
 			return nil
 		}
 		return err
