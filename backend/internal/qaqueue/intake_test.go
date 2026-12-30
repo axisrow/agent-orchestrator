@@ -339,9 +339,8 @@ func TestSettledBatchIsTerminalUnderClaimAndReplay(t *testing.T) {
 		t.Fatalf("settled rollup after replay = %+v err=%v, want 150 done", rollup, err)
 	}
 	for i, row := range rows {
-		before := settled[i]
-		if row.Status != before.Status || row.AttemptCount != before.AttemptCount || !reflect.DeepEqual(row.SessionID, before.SessionID) || !reflect.DeepEqual(row.Plan, before.Plan) {
-			t.Fatalf("row %s changed across replay and reopen: %s/%d/session %v became %s/%d/session %v", row.ID, before.Status, before.AttemptCount, before.SessionID, row.Status, row.AttemptCount, row.SessionID)
+		if !reflect.DeepEqual(row, settled[i]) {
+			t.Fatalf("row %s changed across replay and reopen: before %+v, after %+v", row.ID, settled[i], row)
 		}
 	}
 	if _, ok, err := store.ClaimNextBatchIntakeItem(ctx, at.Add(3*time.Hour), at.Add(4*time.Hour)); err != nil || ok {
