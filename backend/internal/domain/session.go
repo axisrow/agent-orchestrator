@@ -491,7 +491,8 @@ type SessionProvisionAttempts struct {
 // AcceptedCoordinationID returns the delivery witnessed by the current
 // launch's checkpoint, or an empty string when there is no such evidence.
 func (s SessionRecord) AcceptedCoordinationID() string {
-	if s.Metadata.ConversationCheckpointState == ConversationCheckpointCoordination &&
+	if s.Metadata.RuntimeLaunchID != "" &&
+		s.Metadata.ConversationCheckpointState == ConversationCheckpointCoordination &&
 		s.Metadata.ConversationCheckpointGeneration == s.Metadata.RuntimeLaunchID {
 		return s.Metadata.ConversationCheckpointTurnID
 	}

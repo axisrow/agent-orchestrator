@@ -3480,6 +3480,66 @@ func TestTransitionMessageRetryAfterTUIRestart(t *testing.T) {
 	}
 }
 
+// A matching delivery ID alone is not evidence that the current launch accepted
+// the prompt. Missing or stale generation evidence must not retire an outbox row.
+func TestTransitionRetryRequiresCurrentLaunchAcceptance(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		launch     string
+		checkpoint string
+		user       bool
+		wantWrites int
+	}{
+		{name: "matching", launch: "current", checkpoint: "current", wantWrites: 0},
+		{name: "empty", launch: "", checkpoint: "", wantWrites: 1},
+		{name: "mismatch", launch: "current", checkpoint: "previous", wantWrites: 1},
+		{name: "user-authored", launch: "current", checkpoint: "current", user: true, wantWrites: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			manager, store, _, _, _ := newTransitionManager(t, domain.SessionModeTUI)
+			const key, message = "interface-transition:482", "review is ready"
+			now := time.Now()
+			transition := domain.SessionInterfaceTransition{
+				ID: "transition-completed", SessionID: "session-1",
+				SourceMode: domain.SessionModeChat, TargetMode: domain.SessionModeTUI,
+				Policy: domain.SessionInterfaceTransitionDrain, Phase: domain.SessionInterfaceTransitionCompleted,
+				CreatedAt: now, UpdatedAt: now, CompletedAt: now,
+			}
+			store.transitions[transition.ID] = transition
+			rec := store.sessions[transition.SessionID]
+			rec.Metadata.RuntimeLaunchID = tc.launch
+			rec.Metadata.ConversationCheckpointState = domain.ConversationCheckpointCoordination
+			rec.Metadata.ConversationCheckpointGeneration = tc.checkpoint
+			rec.Metadata.ConversationCheckpointNativeID = rec.Metadata.AgentSessionID
+			rec.Metadata.ConversationCheckpointTurnID = key
+			store.sessions[transition.SessionID] = rec
+			if err := store.EnqueueSessionInterfaceTransitionMessage(ctx, transition.ID, key, message, now, ports.MessageDeliveryOptions{AuthoredByUser: tc.user}); err != nil {
+				t.Fatal(err)
+			}
+			if err := manager.deliverTransitionMessages(ctx, transition); err != nil {
+				t.Fatal(err)
+			}
+			got := nonEmptyWrites(store.messenger.msgs)
+			if len(got) != tc.wantWrites {
+				t.Fatalf("writes = %v, want %d", got, tc.wantWrites)
+			}
+			if tc.wantWrites == 1 {
+				if tc.user {
+					if got[0] != message {
+						t.Fatalf("user message = %q", got[0])
+					}
+				} else if sessionDeliveryIDOf(got[0]) != key {
+					t.Fatalf("retry lost the delivery ID: %v", got)
+				}
+			}
+			if pending, err := store.ListPendingSessionInterfaceTransitionMessages(ctx, transition.ID); err != nil || len(pending) != 0 {
+				t.Fatalf("pending after retry = %+v err=%v", pending, err)
+			}
+		})
+	}
+}
+
 func TestTransitionAcceptanceSurvivesCheckpointReplacement(t *testing.T) {
 	for _, scenario := range []string{"cleared", "overwritten"} {
 		t.Run(scenario, func(t *testing.T) {
