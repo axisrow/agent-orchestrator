@@ -22,6 +22,8 @@ func IsRoutineInternalCLICommand(commandPath string) bool {
 
 var routineInternalCLICommands = []string{
 	"ao status",
+	"ao remote-host snapshot",
+	"ao remote-host terminal",
 	"ao session ls",
 	"ao session top",
 	"ao session audit",
@@ -83,6 +85,7 @@ var legacyActorlessSystemCLICommands = map[string]struct{}{
 var legacyActorlessUserCLICommands = map[string]struct{}{
 	"ao agent":                  {},
 	"ao agent ls":               {},
+	"ao agent install":          {},
 	"ao automation":             {},
 	"ao automation create":      {},
 	"ao automation delete":      {},
@@ -174,7 +177,8 @@ var legacyActorlessUserCLICommands = map[string]struct{}{
 	"ao review cancel":       {},
 	"ao review ls":           {},
 	// Fork-only command (ao review pr), slotted with the review family.
-	"ao review pr": {},
+	"ao review pr":         {},
+	"ao review standalone": {},
 	// Fork-only publish-only recovery (issue #402), same family.
 	"ao review publish":      {},
 	"ao review submit":       {},

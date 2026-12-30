@@ -1,9 +1,11 @@
+import { StandaloneReviews } from "./StandaloneReviews";
 import { useMemo, useState, type ReactNode } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useTranslation } from "react-i18next";
 import { Archive, ChevronRight, Folder, FolderOpen, GitPullRequest, Loader2, Trash2, TriangleAlert, X } from "lucide-react";
 import { getKanbanColumnView, sessionLifecycleRunning, sessionLifecycleState, sessionLifecycleStateView } from "@aoagents/product-ui";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { ReportHistory } from "./ReportHistory";
 import { OverviewOrphans, OverviewResources } from "./OverviewResources";
 import { OrchestratorIcon } from "./icons";
 import { NavRowHighlight } from "./NavRowHighlight";
@@ -415,6 +417,7 @@ export function OverviewPage() {
 						])}
 					</div>
 				</header>
+				<StandaloneReviews />
 				<OverviewResources />
 				<div className="px-4 py-3">
 					{workspacesQuery.isError ? (
@@ -623,6 +626,7 @@ function ProjectGroup({
 				>
 					{project.name}
 				</button>
+				{project.kind !== "cloud" && <ReportHistory project={project} />}
 				{undelivered > 0 && (
 					<BadgeCount count={undelivered} label={t("overview.undeliveredCount", { count: undelivered })} />
 				)}

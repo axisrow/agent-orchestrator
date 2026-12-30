@@ -57,19 +57,20 @@ type ReportOutputResponse struct {
 // ReportResponse is one persisted worker claim. Delivery fields surface the
 // outbox state for the fork's developer-mode board indicator.
 type ReportResponse struct {
-	ID               string                 `json:"id"`
-	SessionID        string                 `json:"sessionId"`
-	ProjectID        string                 `json:"projectId"`
-	State            string                 `json:"state,omitempty"`
-	Note             string                 `json:"note,omitempty"`
-	Message          string                 `json:"message,omitempty"`
-	Outputs          []ReportOutputResponse `json:"outputs,omitempty"`
-	CreatedAt        time.Time              `json:"createdAt"`
-	RepeatCount      int64                  `json:"repeatCount"`
-	DeliveryState    string                 `json:"deliveryState,omitempty"`
-	DeliveryAttempts int64                  `json:"deliveryAttempts,omitempty"`
-	AvailableAt      *time.Time             `json:"availableAt,omitempty"`
-	LastError        string                 `json:"lastError,omitempty"`
+	RecipientSessionID string                 `json:"recipientSessionId,omitempty"`
+	ID                 string                 `json:"id"`
+	SessionID          string                 `json:"sessionId"`
+	ProjectID          string                 `json:"projectId"`
+	State              string                 `json:"state,omitempty"`
+	Note               string                 `json:"note,omitempty"`
+	Message            string                 `json:"message,omitempty"`
+	Outputs            []ReportOutputResponse `json:"outputs,omitempty"`
+	CreatedAt          time.Time              `json:"createdAt"`
+	RepeatCount        int64                  `json:"repeatCount"`
+	DeliveryState      string                 `json:"deliveryState,omitempty"`
+	DeliveryAttempts   int64                  `json:"deliveryAttempts,omitempty"`
+	AvailableAt        *time.Time             `json:"availableAt,omitempty"`
+	LastError          string                 `json:"lastError,omitempty"`
 }
 
 // StuckDeliveryGroupResponse is one (project, cause-class) group of stuck
@@ -554,7 +555,7 @@ type SpawnSessionRequest struct {
 	ParentSessionID domain.SessionID       `json:"parentSessionId,omitempty"`
 	TrackerProvider domain.TrackerProvider `json:"trackerProvider,omitempty" enum:"github,gitlab"`
 	Kind            domain.SessionKind     `json:"kind,omitempty" enum:"worker,orchestrator"`
-	Harness         domain.AgentHarness    `json:"harness,omitempty" enum:"claude-code,codex,opencode-v2,agy,pi,omp"`
+	Harness         domain.AgentHarness    `json:"harness,omitempty" enum:"claude-code,codex,opencode-v2,agy,pi,omp,grok"`
 	Branch          string                 `json:"branch,omitempty"`
 	// Mode picks the conversation controller: chat talks to the agent over a
 	// structured connection, tui opens the agent's native terminal interface.
@@ -607,6 +608,14 @@ type SpawnSessionRequest struct {
 	// to learn whether the start succeeded. Ignored for standalone and TUI
 	// sessions, which always start before the response.
 	Async bool `json:"async,omitempty"`
+	// TargetHostID is the host identity the client expects to reach (the
+	// stable h_... id from GET /api/v1/identity). A daemon answering with a
+	// different identity refuses the spawn before anything is created. Omitted
+	// keeps the previous behavior.
+	TargetHostID string `json:"targetHostId,omitempty" maxLength:"128"`
+	// TaskRole states the kind of work: implementation (default) or an
+	// explicitly assigned QA task. A QA-only host accepts qa tasks only.
+	TaskRole string `json:"taskRole,omitempty" enum:"implementation,qa"`
 }
 
 // AttachmentInput is one file attached to a spawn, delegate, stage, or send
@@ -1310,7 +1319,7 @@ type DelegateTaskRequest struct {
 	ClientRequestID string              `json:"clientRequestId,omitempty" maxLength:"128"`
 	ProjectID       domain.ProjectID    `json:"projectId"`
 	Brief           string              `json:"brief" maxLength:"16384"`
-	Agent           domain.AgentHarness `json:"agent,omitempty" enum:"claude-code,codex,opencode-v2,agy,pi,omp,fake"`
+	Agent           domain.AgentHarness `json:"agent,omitempty" enum:"claude-code,codex,opencode-v2,agy,pi,omp,grok,fake"`
 	Model           string              `json:"model,omitempty" maxLength:"256"`
 	// Effort is an explicit, provider-advertised model tuning override. Nil
 	// inherits the project default; an empty string selects the provider default.
@@ -1694,6 +1703,8 @@ type SetActivityResponse struct {
 // restore. State is used for reviewer-pane live review presentation only; it
 // does not mutate the worker session lifecycle row.
 type SetReviewActivityRequest struct {
+	RunID          string `json:"runId,omitempty"`
+	WorkerID       string `json:"workerId,omitempty"`
 	State          string `json:"state,omitempty" enum:"active,idle,waiting_input,blocked,exited" description:"Reviewer activity state reported by a hook. Used for reviewer-pane live status, not worker session state."`
 	Event          string `json:"event,omitempty" description:"AO hook sub-command that produced this signal."`
 	AgentSessionID string `json:"agentSessionId,omitempty" description:"Native reviewer session identifier used to resume its transcript."`
@@ -2216,6 +2227,71 @@ type ListAutomationsResponse struct {
 	NextCursor  string               `json:"nextCursor,omitempty"`
 }
 
+// BatchIDParam identifies one durable batch plan.
+type BatchIDParam struct {
+	BatchID string `path:"batchId" description:"Batch identifier."`
+}
+
+// BatchIntakeNeedRequest is one task dependency carried by a plan item.
+type BatchIntakeNeedRequest struct {
+	TaskID   string `json:"taskId"`
+	Requires string `json:"requires"`
+}
+
+// BatchIntakePlanFactsRequest mirrors the owner-approved plan scope persisted
+// with one intake item.
+type BatchIntakePlanFactsRequest struct {
+	Repository     string                   `json:"repository,omitempty"`
+	Revision       string                   `json:"revision,omitempty"`
+	Harness        string                   `json:"harness,omitempty"`
+	Provider       string                   `json:"provider,omitempty"`
+	Account        string                   `json:"account,omitempty"`
+	AllowedHosts   []string                 `json:"allowedHosts,omitempty"`
+	Needs          []BatchIntakeNeedRequest `json:"needs,omitempty"`
+	SpawnIssue     string                   `json:"spawnIssue,omitempty"`
+	Worktree       string                   `json:"worktree,omitempty"`
+	Heavy          bool                     `json:"heavy,omitempty"`
+	UnknownOutcome bool                     `json:"unknownOutcome,omitempty"`
+}
+
+// EnqueueBatchItemRequest is one item of a submitted batch spawn plan.
+type EnqueueBatchItemRequest struct {
+	ID                   string                       `json:"id,omitempty"`
+	SpawnClientRequestID string                       `json:"spawnClientRequestId"`
+	Prompt               string                       `json:"prompt" maxLength:"16384"`
+	Plan                 *BatchIntakePlanFactsRequest `json:"plan,omitempty"`
+}
+
+// EnqueueBatchRequest is the body accepted when submitting a batch spawn plan.
+type EnqueueBatchRequest struct {
+	BatchID   string                    `json:"batchId,omitempty"`
+	ProjectID string                    `json:"projectId"`
+	Items     []EnqueueBatchItemRequest `json:"items"`
+}
+
+// BatchIntakeItemResponse is one durable row of an accepted batch.
+type BatchIntakeItemResponse struct {
+	ID                   string     `json:"id"`
+	BatchID              string     `json:"batchId"`
+	SpawnClientRequestID string     `json:"spawnClientRequestId"`
+	Status               string     `json:"status" enum:"pending,claimed,done,failed"`
+	SessionID            string     `json:"sessionId,omitempty"`
+	AttemptCount         int64      `json:"attemptCount"`
+	ErrorMessage         string     `json:"errorMessage,omitempty"`
+	CreatedAt            time.Time  `json:"createdAt"`
+	FinishedAt           *time.Time `json:"finishedAt,omitempty"`
+}
+
+// BatchIntakeResponse is one batch's durable rows plus its read-time rollup.
+type BatchIntakeResponse struct {
+	BatchID string                    `json:"batchId"`
+	Pending int64                     `json:"pending"`
+	Claimed int64                     `json:"claimed"`
+	Done    int64                     `json:"done"`
+	Failed  int64                     `json:"failed"`
+	Items   []BatchIntakeItemResponse `json:"items"`
+}
+
 // AutomationRunResponse is the API representation of one scheduled occurrence.
 type AutomationRunResponse struct {
 	ID             string     `json:"id"`
@@ -2251,8 +2327,8 @@ type AgentUpdateAdvisoryQuery struct {
 // catalog. The daemon still owns the argv behind the method id.
 type StartAgentInstallRequest struct {
 	Method          string                       `json:"method,omitempty" description:"Server-issued installation method id. Omit to use the recommended viable method for an install or reinstall, and the method that owns the installed copy for an update."`
-	Operation       systeminstall.AgentOperation `json:"operation,omitempty" enum:"install,reinstall,update" description:"Requested operation. Defaults to install for older clients."`
-	ExpectedVersion string                       `json:"expectedVersion,omitempty" description:"For updates, the available version explicitly approved by the user. The update must reach it. It is installed only when it lies between the installed version and the latest release AO found; otherwise that latest release is installed. A version at or below the installed one, or one sent with another operation, is rejected with INVALID_UPDATE_VERSION."`
+	Operation       systeminstall.AgentOperation `json:"operation,omitempty" enum:"install,reinstall,update,pin,uninstall" description:"Requested operation. Defaults to install for older clients."`
+	ExpectedVersion string                       `json:"expectedVersion,omitempty" description:"For pin, the exact approved managed Grok version. For updates, the available version explicitly approved by the user. The update must reach it. It is installed only when it lies between the installed version and the latest release AO found; otherwise that latest release is installed. A version at or below the installed one, or one sent with another operation, is rejected with INVALID_UPDATE_VERSION."`
 }
 
 // AgentInstallJobsResponse hydrates Settings with the latest durable job for
@@ -2486,6 +2562,12 @@ type DevImportProjectsResponse struct {
 // PRIDParam is the {id} path parameter shared by the /prs/{id} routes.
 type PRIDParam struct {
 	ID string `path:"id" description:"PR number."`
+}
+
+// ReadyPRRequest pins the draft to the head shown on the card.
+type ReadyPRRequest struct {
+	PRURL           string `json:"prUrl" minLength:"1"`
+	ExpectedHeadSHA string `json:"expectedHeadSha" minLength:"40"`
 }
 
 // MergePRRequest is the body of POST /api/v1/prs/{id}/merge. Both fields pin
@@ -3592,7 +3674,8 @@ type TriggerReviewRequest struct {
 	InterfaceMode domain.ReviewerInterfaceMode `json:"interfaceMode,omitempty" enum:"chat,tui"`
 	PRURL         string                       `json:"prUrl,omitempty" description:"Restrict the pass to this pull request, attaching it to the session first if AO does not track it yet (never from another active session). Omit to review every eligible PR on the session."`
 	// Source labels who asked for the pass. Omitted means a person (manual).
-	Source string `json:"source,omitempty" enum:"manual,agent" description:"Who requested the pass: manual (a person, the default) or agent (an AO session through the CLI)."`
+	Source       string `json:"source,omitempty" enum:"manual,agent" description:"Who requested the pass: manual (a person, the default) or agent (an AO session through the CLI)."`
+	StalledRunID string `json:"stalledRunId,omitempty" description:"For a confirmed manual rerun of one PR, require this stalled run to still be current."`
 	// RejectReviewedHead is the CLI's same-commit policy. Omitting it keeps the
 	// reuse behavior the desktop app relies on.
 	RejectReviewedHead bool `json:"rejectReviewedHead,omitempty" description:"Return 409 instead of reusing when every open PR head is already being reviewed or already has a review."`

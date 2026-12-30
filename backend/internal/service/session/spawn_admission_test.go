@@ -289,3 +289,99 @@ func TestSpawnClaimHoldsWhenOwnershipCannotBeChecked(t *testing.T) {
 		t.Fatalf("standalone claim = %v (spawns %d)", err, cmd.spawnCalls)
 	}
 }
+
+// newRoutingService builds a session service for #713 routing guard tests:
+// hostID is this daemon's stable identity, role the environment it serves.
+func newRoutingService(t *testing.T, role domain.HostRole, hostID string) (*Service, *fakeCommander, *fakeStore) {
+	t.Helper()
+	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", RepoOriginURL: "https://github.com/acme/repo"}
+	cmd := &fakeCommander{}
+	return NewWithDeps(Deps{Manager: cmd, Store: st, HostRole: role, HostID: hostID}), cmd, st
+}
+
+// A spawn addressed to another host is refused before anything exists, and a
+// retry of the refused request cannot create a duplicate because nothing was
+// ever stored to replay.
+func TestSpawnRouteRefusesForeignHostBeforeAnythingExists(t *testing.T) {
+	svc, cmd, st := newRoutingService(t, domain.HostRoleWorking, "h_working")
+	cfg := ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, TargetHostID: "h_qa-stand"}
+	for i := range 2 {
+		_, _, _, err := svc.Spawn(context.Background(), cfg)
+		if got := refusal(err); got == nil || got.Code != "HOST_IDENTITY_MISMATCH" || got.Details["targetHostId"] != "h_qa-stand" {
+			t.Fatalf("retry %d: refusal = %+v, err = %v", i+1, got, err)
+		}
+	}
+	if cmd.spawnCalls != 0 || len(st.sessions) != 0 {
+		t.Fatalf("misaddressed spawn left side effects: spawns=%d sessions=%d", cmd.spawnCalls, len(st.sessions))
+	}
+
+	_, _, _, err := svc.Spawn(context.Background(), mergeSpawnClaim(cfg, "mer", &ports.SpawnClaim{PR: "7"}))
+	if got := refusal(err); got == nil || got.Code != "HOST_IDENTITY_MISMATCH" || cmd.spawnCalls != 0 {
+		t.Fatalf("claim spawn = %+v (spawns %d), identity must gate before the PR reservation", got, err)
+	}
+}
+
+// A QA-only host refuses implementation work — explicitly or by the
+// implementation default — before the session row, workspace or agent, and
+// accepts an explicitly assigned QA task.
+func TestQAOnlyHostRejectsImplementationBeforeLaunch(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		taskRole domain.TaskRole
+		wantCode string
+	}{
+		{"default is implementation", "", "HOST_ROLE_REJECTED"},
+		{"explicit implementation", domain.TaskRoleImplementation, "HOST_ROLE_REJECTED"},
+		{"unknown role", "deploy", "TASK_ROLE_INVALID"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, cmd, st := newRoutingService(t, domain.HostRoleQAOnly, "h_qa")
+			_, _, _, err := svc.Spawn(context.Background(), ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, TaskRole: tc.taskRole})
+			if got := refusal(err); got == nil || got.Code != tc.wantCode {
+				t.Fatalf("refusal = %+v, err = %v, want %s", got, err, tc.wantCode)
+			}
+			if cmd.spawnCalls != 0 || len(st.sessions) != 0 {
+				t.Fatalf("QA-only host started work: spawns=%d sessions=%d", cmd.spawnCalls, len(st.sessions))
+			}
+		})
+	}
+
+	svc, cmd, _ := newRoutingService(t, domain.HostRoleQAOnly, "h_qa")
+	spawned, _, _, err := svc.Spawn(context.Background(), ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, TaskRole: domain.TaskRoleQA})
+	if err != nil || cmd.spawnCalls != 1 || spawned.ID != "mer-9" {
+		t.Fatalf("QA task on QA-only host: spawned=%s err=%v spawns=%d, want it accepted", spawned.ID, err, cmd.spawnCalls)
+	}
+}
+
+// Two synthetic profiles: the working host takes implementation and QA work
+// addressed to it, the QA stand takes only the QA assignment, and each host
+// refuses work addressed to the other. No infra, no agents — the fake
+// commander counts what would have launched.
+func TestTwoProfilesRouteByRoleAndIdentity(t *testing.T) {
+	working, workingCmd, _ := newRoutingService(t, domain.HostRoleWorking, "h_working")
+	qa, qaCmd, _ := newRoutingService(t, domain.HostRoleQAOnly, "h_qa")
+	devTask := func(host string) ports.SpawnConfig {
+		return ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, TargetHostID: host}
+	}
+	qaTask := func(host string) ports.SpawnConfig {
+		return ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, TargetHostID: host, TaskRole: domain.TaskRoleQA}
+	}
+
+	if _, _, _, err := working.Spawn(context.Background(), devTask("h_working")); err != nil {
+		t.Fatalf("dev task on working host: %v", err)
+	}
+	_, _, _, misaddressed := qa.Spawn(context.Background(), devTask("h_working"))
+	if got := refusal(misaddressed); got == nil || got.Code != "HOST_IDENTITY_MISMATCH" || qaCmd.spawnCalls != 0 {
+		t.Fatalf("dev task at QA stand = %+v (spawns %d), want identity refusal", got, qaCmd.spawnCalls)
+	}
+	if _, _, _, err := qa.Spawn(context.Background(), qaTask("h_qa")); err != nil {
+		t.Fatalf("QA task on QA-only host: %v", err)
+	}
+	if _, _, _, err := working.Spawn(context.Background(), qaTask("h_working")); err != nil {
+		t.Fatalf("QA task on working host: %v", err)
+	}
+	if workingCmd.spawnCalls != 2 || qaCmd.spawnCalls != 1 {
+		t.Fatalf("launches: working=%d qa=%d, want 2 and 1", workingCmd.spawnCalls, qaCmd.spawnCalls)
+	}
+}

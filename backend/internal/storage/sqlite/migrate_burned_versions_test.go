@@ -242,10 +242,12 @@ var shippedMigrations = map[int64]string{
 	20261204194446023: "20261204194446023_review_run_publish_attempts.sql",
 	20261214104948241: "20261214104948241_app_settings_codex_proxy_url.sql",
 	20261217120000000: "20261217120000000_pr_summary_cdc.sql",
+	20261219200000000: "20261219200000000_pr_facts_covering_indexes.sql",
 	20261222155917961: "20261222155917961_qa_run.sql",
 	20261223060330647: "20261223060330647_qa_run_session.sql",
 	20261226153152049: "20261226153152049_pr_passport.sql",
 	20261226175403878: "20261226175403878_passport_head_usage.sql",
+	20261226175458961: "20261226175458961_review_run_started_at.sql",
 	9001:              "9001_add_user_config.sql",
 	9006:              "9006_session_provider_stamp.sql",
 	9011:              "9011_gateway_entries.sql",
@@ -254,6 +256,10 @@ var shippedMigrations = map[int64]string{
 	9014:              "9014_orphan_workers_notification.sql",
 	9015:              "9015_app_settings_scm_proxy_url.sql",
 	9019:              "9019_session_provision_attempts.sql",
+	20261226231746995: "20261226231746995_standalone_reviews.sql",
+	20261226234550679: "20261226234550679_review_bot_state.sql",
+	20261228110000000: "20261228110000000_batch_intake.sql",
+	20261229000000000: "20261229000000000_batch_intake_plan_facts.sql",
 }
 
 // burnedVersion reports version numbers that must never be (re)used: they

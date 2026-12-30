@@ -213,6 +213,38 @@ type AwakeState struct {
 	Document string
 }
 
+type BatchIntakeItem struct {
+	ID                   domain.BatchIntakeItemID
+	BatchID              string
+	ProjectID            domain.ProjectID
+	SpawnClientRequestID string
+	Prompt               string
+	SessionID            *domain.SessionID
+	Status               domain.BatchIntakeStatus
+	AttemptCount         int64
+	ClaimedAt            sql.NullTime
+	LeaseExpiresAt       sql.NullTime
+	FinishedAt           sql.NullTime
+	ErrorMessage         sql.NullString
+	CreatedAt            time.Time
+	UpdatedAt            time.Time
+}
+
+type BatchIntakePlanFact struct {
+	ItemID         string
+	Repository     string
+	Revision       string
+	Harness        string
+	Provider       string
+	Account        string
+	AllowedHosts   string
+	Needs          string
+	SpawnIssue     string
+	Worktree       string
+	Heavy          int64
+	UnknownOutcome int64
+}
+
 type ChangeLog struct {
 	Seq       int64
 	ProjectID *domain.ProjectID
@@ -719,6 +751,11 @@ type Review struct {
 	IsArchived             bool
 }
 
+type ReviewBotState struct {
+	Scope   string
+	Payload string
+}
+
 type ReviewRun struct {
 	ID                string
 	ReviewID          string
@@ -737,6 +774,8 @@ type ReviewRun struct {
 	TriggerSource     domain.ReviewTriggerSource
 	GithubReviewState string
 	PublishAttempts   int64
+	StartedAt         sql.NullTime
+	PickupWaitSince   sql.NullTime
 	Findings          string
 	PublishState      string
 	PublishError      string
@@ -918,6 +957,14 @@ type ShellTerminal struct {
 	SessionID                 sql.NullString
 	Transient                 bool
 	PreviewCapabilityVerifier string
+}
+
+type StandaloneReview struct {
+	ID      string
+	PRURL   string
+	HeadSha string
+	BaseSha string
+	Payload string
 }
 
 type TelemetryEvent struct {

@@ -2287,6 +2287,94 @@ paths:
       summary: Manage desktop Stay Awake
       tags:
       - settings
+  /api/v1/batches:
+    post:
+      operationId: enqueueBatch
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EnqueueBatchRequest'
+        required: true
+      responses:
+        "202":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchIntakeResponse'
+          description: Accepted
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Accept a durable batch spawn plan
+      tags:
+      - batches
+  /api/v1/batches/{batchId}:
+    get:
+      operationId: getBatch
+      parameters:
+      - description: Batch identifier.
+        in: path
+        name: batchId
+        required: true
+        schema:
+          description: Batch identifier.
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchIntakeResponse'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Read one batch's durable rows and derived counts
+      tags:
+      - batches
   /api/v1/browser/commands:
     post:
       operationId: executeBrowserCommand
@@ -4615,6 +4703,65 @@ paths:
       summary: Read local PR provenance by exact head
       tags:
       - prs
+  /api/v1/prs/{id}/ready:
+    post:
+      operationId: readyPR
+      parameters:
+      - description: PR number.
+        in: path
+        name: id
+        required: true
+        schema:
+          description: PR number.
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReadyPRRequest'
+        required: true
+      responses:
+        "204":
+          description: No Content
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "422":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Unprocessable Entity
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+        "503":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Service Unavailable
+      summary: Mark a draft pull request ready for review
+      tags:
+      - prs
   /api/v1/prs/{id}/resolve-comments:
     post:
       operationId: resolveComments
@@ -5404,6 +5551,104 @@ paths:
                 $ref: '#/components/schemas/APIError'
           description: Not Implemented
       summary: Report a reviewer-owned hook signal
+      tags:
+      - reviews
+  /api/v1/reviews/standalone:
+    get:
+      operationId: listStandaloneReviews
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandaloneReviewsResponse'
+          description: OK
+        "422":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Unprocessable Entity
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: List independent PR review jobs
+      tags:
+      - reviews
+    post:
+      operationId: requestStandaloneReview
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StandaloneReviewInput'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandaloneReviewsResponse'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "422":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Unprocessable Entity
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Request an independent PR review without a worker
+      tags:
+      - reviews
+  /api/v1/reviews/standalone/submit:
+    post:
+      operationId: submitStandaloneReview
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StandaloneSubmitInput'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReviewRunResponse'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "422":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Unprocessable Entity
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Record the active independent reviewer's result
       tags:
       - reviews
   /api/v1/sessions:
@@ -12435,6 +12680,8 @@ components:
           type: string
         id:
           type: string
+        installation:
+          type: string
         label:
           type: string
         lastUsedAt:
@@ -12444,9 +12691,15 @@ components:
           type:
           - "null"
           - string
+        module:
+          $ref: '#/components/schemas/HarnessModule'
+        readiness:
+          type: string
         usageCount:
           description: Number of retained sessions currently attributed to this agent.
           type: integer
+        version:
+          type: string
       required:
       - id
       - label
@@ -12557,6 +12810,8 @@ components:
           - installed
           - not_installed
           - unknown
+          type: string
+        version:
           type: string
       required:
       - state
@@ -12725,6 +12980,8 @@ components:
           type:
           - "null"
           - string
+        module:
+          $ref: '#/components/schemas/HarnessModule'
         usageCount:
           type: integer
       required:
@@ -13539,6 +13796,111 @@ components:
       - reason
       - paused
       - networkOutcome
+      type: object
+    BatchIntakeItemResponse:
+      properties:
+        attemptCount:
+          format: int64
+          type: integer
+        batchId:
+          type: string
+        createdAt:
+          format: date-time
+          type: string
+        errorMessage:
+          type: string
+        finishedAt:
+          format: date-time
+          type:
+          - "null"
+          - string
+        id:
+          type: string
+        sessionId:
+          type: string
+        spawnClientRequestId:
+          type: string
+        status:
+          enum:
+          - pending
+          - claimed
+          - done
+          - failed
+          type: string
+      required:
+      - id
+      - batchId
+      - spawnClientRequestId
+      - status
+      - attemptCount
+      - createdAt
+      type: object
+    BatchIntakeNeedRequest:
+      properties:
+        requires:
+          type: string
+        taskId:
+          type: string
+      required:
+      - taskId
+      - requires
+      type: object
+    BatchIntakePlanFactsRequest:
+      properties:
+        account:
+          type: string
+        allowedHosts:
+          items:
+            type: string
+          type: array
+        harness:
+          type: string
+        heavy:
+          type: boolean
+        needs:
+          items:
+            $ref: '#/components/schemas/BatchIntakeNeedRequest'
+          type: array
+        provider:
+          type: string
+        repository:
+          type: string
+        revision:
+          type: string
+        spawnIssue:
+          type: string
+        unknownOutcome:
+          type: boolean
+        worktree:
+          type: string
+      type: object
+    BatchIntakeResponse:
+      properties:
+        batchId:
+          type: string
+        claimed:
+          format: int64
+          type: integer
+        done:
+          format: int64
+          type: integer
+        failed:
+          format: int64
+          type: integer
+        items:
+          items:
+            $ref: '#/components/schemas/BatchIntakeItemResponse'
+          type: array
+        pending:
+          format: int64
+          type: integer
+      required:
+      - batchId
+      - pending
+      - claimed
+      - done
+      - failed
+      - items
       type: object
     BrowserCommandRequest:
       properties:
@@ -15663,6 +16025,7 @@ components:
           - agy
           - pi
           - omp
+          - grok
           - fake
           type: string
         approvalMode:
@@ -16046,6 +16409,8 @@ components:
           type: integer
         reason:
           type: string
+        reconcile:
+          $ref: '#/components/schemas/DomainTurnReconcile'
         resetAt:
           format: date-time
           type:
@@ -16059,6 +16424,41 @@ components:
       - at
       - source
       - status
+      type: object
+    DomainTurnReconcile:
+      properties:
+        acceptedAt:
+          format: date-time
+          type:
+          - "null"
+          - string
+        at:
+          format: date-time
+          type: string
+        attempts:
+          type: integer
+        deliveryID:
+          type: string
+        headSHA:
+          type: string
+        mergeCommitSHA:
+          type: string
+        outcome:
+          type: string
+        prURL:
+          type: string
+        reason:
+          type: string
+        retryable:
+          type: boolean
+        reviewRetiredAt:
+          format: date-time
+          type:
+          - "null"
+          - string
+      required:
+      - at
+      - outcome
       type: object
     DomainUsageModel:
       properties:
@@ -16119,6 +16519,35 @@ components:
           type: array
       required:
       - endpoints
+      type: object
+    EnqueueBatchItemRequest:
+      properties:
+        id:
+          type: string
+        plan:
+          $ref: '#/components/schemas/BatchIntakePlanFactsRequest'
+        prompt:
+          maxLength: 16384
+          type: string
+        spawnClientRequestId:
+          type: string
+      required:
+      - spawnClientRequestId
+      - prompt
+      type: object
+    EnqueueBatchRequest:
+      properties:
+        batchId:
+          type: string
+        items:
+          items:
+            $ref: '#/components/schemas/EnqueueBatchItemRequest'
+          type: array
+        projectId:
+          type: string
+      required:
+      - projectId
+      - items
       type: object
     EnsureAgentReadinessRequest:
       properties:
@@ -16374,6 +16803,34 @@ components:
           maxItems: 20000
           type: array
       type: object
+    HarnessModule:
+      properties:
+        adapterVersion:
+          type: string
+        compatibleMajors:
+          items:
+            type: integer
+          type: array
+        operations:
+          items:
+            type: string
+          type: array
+        platforms:
+          items:
+            type: string
+          type: array
+        schemaVersion:
+          type: integer
+        source:
+          type: string
+      required:
+      - schemaVersion
+      - adapterVersion
+      - platforms
+      - source
+      - compatibleMajors
+      - operations
+      type: object
     IdentityResponse:
       properties:
         apiVersion:
@@ -16542,6 +16999,7 @@ components:
           - pi
           - agy
           - omp
+          - grok
           - cloudflared
           type: string
         updatedAt:
@@ -17395,6 +17853,8 @@ components:
           type: string
         previousRun:
           $ref: '#/components/schemas/ReviewRun'
+        stalled:
+          type: boolean
         status:
           enum:
           - needs_review
@@ -18089,6 +18549,18 @@ components:
       - evidence
       - outcome
       type: object
+    ReadyPRRequest:
+      properties:
+        expectedHeadSha:
+          minLength: 40
+          type: string
+        prUrl:
+          minLength: 1
+          type: string
+      required:
+      - prUrl
+      - expectedHeadSha
+      type: object
     RefreshSessionPRsResponse:
       properties:
         ok:
@@ -18348,6 +18820,8 @@ components:
           type: array
         projectId:
           type: string
+        recipientSessionId:
+          type: string
         repeatCount:
           format: int64
           type: integer
@@ -18507,6 +18981,26 @@ components:
         turnId:
           type: string
       type: object
+    ReviewBotStatus:
+      properties:
+        automatic:
+          type: boolean
+        enabled:
+          type: boolean
+        paused:
+          items:
+            type: string
+          type: array
+        publish:
+          type: boolean
+        repository:
+          type: string
+      required:
+      - enabled
+      - repository
+      - automatic
+      - publish
+      type: object
     ReviewRun:
       properties:
         autoInjectReview:
@@ -18547,6 +19041,11 @@ components:
           type: string
         sessionId:
           type: string
+        startedAt:
+          format: date-time
+          type:
+          - "null"
+          - string
         status:
           type: string
         targetSha:
@@ -19604,6 +20103,8 @@ components:
         launchId:
           description: AO process generation that produced the signal.
           type: string
+        runId:
+          type: string
         state:
           description: Reviewer activity state reported by a hook. Used for reviewer-pane
             live status, not worker session state.
@@ -19613,6 +20114,8 @@ components:
           - waiting_input
           - blocked
           - exited
+          type: string
+        workerId:
           type: string
       type: object
     SetReviewActivityResponse:
@@ -19897,6 +20400,7 @@ components:
           - agy
           - pi
           - omp
+          - grok
           type: string
         issueId:
           type: string
@@ -19926,6 +20430,14 @@ components:
           type: string
         reviewOnly:
           type: boolean
+        targetHostId:
+          maxLength: 128
+          type: string
+        taskRole:
+          enum:
+          - implementation
+          - qa
+          type: string
         trackerProvider:
           enum:
           - github
@@ -19967,6 +20479,89 @@ components:
       required:
       - sessionId
       - paths
+      type: object
+    StandaloneReview:
+      properties:
+        baseSha:
+          type: string
+        botCoverage:
+          type: string
+        botMode:
+          type: string
+        botModel:
+          type: string
+        botScope:
+          type: string
+        githubCommentId:
+          type: string
+        githubCommentUrl:
+          type: string
+        phase:
+          type: string
+        problem:
+          type: string
+        routing:
+          type: string
+        run:
+          $ref: '#/components/schemas/ReviewRun'
+      required:
+      - run
+      - baseSha
+      - phase
+      - routing
+      type: object
+    StandaloneReviewInput:
+      properties:
+        botCommand:
+          enum:
+          - review
+          - full review
+          - pause
+          - resume
+          - cancel
+          - reconcile
+          - retry delivery
+          type: string
+        prUrl:
+          type: string
+      required:
+      - prUrl
+      type: object
+    StandaloneReviewsResponse:
+      properties:
+        bot:
+          $ref: '#/components/schemas/ReviewBotStatus'
+        isolatedLaunchConfigured:
+          description: Supported host and sandbox setting. The daemon verifies isolation
+            before queuing and again at launch.
+          type: boolean
+        jobs:
+          items:
+            $ref: '#/components/schemas/StandaloneReview'
+          type: array
+      required:
+      - jobs
+      - isolatedLaunchConfigured
+      type: object
+    StandaloneSubmitInput:
+      properties:
+        body:
+          type: string
+        comments:
+          items:
+            $ref: '#/components/schemas/ControllersSubmitReviewComment'
+          type: array
+        launchId:
+          type: string
+        runId:
+          type: string
+        verdict:
+          type: string
+      required:
+      - runId
+      - launchId
+      - verdict
+      - body
       type: object
     StartAgentAccountLoginRequest:
       properties:
@@ -20014,11 +20609,12 @@ components:
     StartAgentInstallRequest:
       properties:
         expectedVersion:
-          description: For updates, the available version explicitly approved by the
-            user. The update must reach it. It is installed only when it lies between
-            the installed version and the latest release AO found; otherwise that
-            latest release is installed. A version at or below the installed one,
-            or one sent with another operation, is rejected with INVALID_UPDATE_VERSION.
+          description: For pin, the exact approved managed Grok version. For updates,
+            the available version explicitly approved by the user. The update must
+            reach it. It is installed only when it lies between the installed version
+            and the latest release AO found; otherwise that latest release is installed.
+            A version at or below the installed one, or one sent with another operation,
+            is rejected with INVALID_UPDATE_VERSION.
           type: string
         method:
           description: Server-issued installation method id. Omit to use the recommended
@@ -20031,6 +20627,8 @@ components:
           - install
           - reinstall
           - update
+          - pin
+          - uninstall
           type: string
       type: object
     StartAwakeRequest:
@@ -20517,6 +21115,10 @@ components:
           enum:
           - manual
           - agent
+          type: string
+        stalledRunId:
+          description: For a confirmed manual rerun of one PR, require this stalled
+            run to still be current.
           type: string
       type: object
     TriggerReviewResponse:

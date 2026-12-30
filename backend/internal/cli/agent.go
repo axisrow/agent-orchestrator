@@ -1,7 +1,9 @@
 package cli
 
 import (
+	"encoding/json"
 	"fmt"
+	"regexp"
 	"sort"
 	"text/tabwriter"
 
@@ -15,9 +17,13 @@ type agentListOptions struct {
 
 // agentInfo mirrors the daemon's agent Info body for the CLI client.
 type agentInfo struct {
-	ID         string `json:"id"`
-	Label      string `json:"label"`
-	AuthStatus string `json:"authStatus,omitempty"`
+	Module       json.RawMessage `json:"module,omitempty"`
+	Version      string          `json:"version,omitempty"`
+	Installation string          `json:"installation,omitempty"`
+	Readiness    string          `json:"readiness,omitempty"`
+	ID           string          `json:"id"`
+	Label        string          `json:"label"`
+	AuthStatus   string          `json:"authStatus,omitempty"`
 }
 
 // agentInventory mirrors GET /api/v1/agents and POST /api/v1/agents/refresh.
@@ -28,6 +34,7 @@ type agentInventory struct {
 }
 
 type agentReadinessObservation struct {
+	Version    string `json:"version,omitempty"`
 	State      string `json:"state"`
 	Freshness  string `json:"freshness"`
 	ReasonCode string `json:"reasonCode"`
@@ -35,6 +42,7 @@ type agentReadinessObservation struct {
 }
 
 type agentReadinessSnapshot struct {
+	Module             json.RawMessage           `json:"module,omitempty"`
 	ID                 string                    `json:"id"`
 	Label              string                    `json:"label"`
 	Installation       agentReadinessObservation `json:"installation"`
@@ -58,7 +66,7 @@ func newAgentCommand(ctx *commandContext) *cobra.Command {
 		Use:   "agent",
 		Short: "Inspect agent catalog readiness",
 	}
-	cmd.AddCommand(newAgentListCommand(ctx))
+	cmd.AddCommand(newAgentListCommand(ctx), newAgentInstallCommand(ctx))
 	return cmd
 }
 
@@ -92,7 +100,11 @@ func readinessInventory(readiness agentReadinessResponse) agentInventory {
 		if authStatus == "not_applicable" {
 			authStatus = "authorized"
 		}
-		info := agentInfo{ID: snapshot.ID, Label: snapshot.Label, AuthStatus: authStatus}
+		info := agentInfo{
+			ID: snapshot.ID, Label: snapshot.Label, AuthStatus: authStatus,
+			Module: snapshot.Module, Version: snapshot.Installation.Version,
+			Installation: snapshot.Installation.ReasonCode, Readiness: snapshot.EffectiveReadiness,
+		}
 		inv.Supported = append(inv.Supported, info)
 		if snapshot.Installation.State == "installed" {
 			inv.Installed = append(inv.Installed, info)
@@ -124,6 +136,14 @@ func writeAgentList(cmd *cobra.Command, inv agentInventory) error {
 	for _, info := range inv.Supported {
 		installLabel := "needs install"
 		authLabel := "auth unknown"
+		switch info.Installation {
+		case "incompatible":
+			installLabel = "incompatible"
+		case "install_check_failed", "install_check_timeout":
+			installLabel = "check failed"
+		case "install_identity_pending", "not_checked":
+			installLabel = "unverified"
+		}
 		if installedInfo, ok := installed[info.ID]; ok {
 			installLabel = "installed"
 			switch installedInfo.AuthStatus {
@@ -142,6 +162,12 @@ func writeAgentList(cmd *cobra.Command, inv agentInventory) error {
 			installLabel = "installed"
 			authLabel = "authorized"
 		}
+		if info.Version != "" {
+			installLabel += " " + info.Version
+		}
+		if info.Readiness == "ready" {
+			authLabel += " (ready)"
+		}
 		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", info.ID, info.Label, installLabel, authLabel); err != nil {
 			return err
 		}
@@ -155,4 +181,44 @@ func agentInfoByID(infos []agentInfo) map[string]agentInfo {
 		out[info.ID] = info
 	}
 	return out
+}
+
+func newAgentInstallCommand(ctx *commandContext) *cobra.Command {
+	var status, uninstall bool
+	var pin string
+	cmd := &cobra.Command{
+		Use:   "install <agent>",
+		Short: "Start installation of one harness and print its job",
+		Args:  usageArgs(cobra.ExactArgs(1)),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if !regexp.MustCompile("^[a-z0-9][a-z0-9-]*$").MatchString(args[0]) {
+				return usageError{fmt.Errorf("invalid agent id")}
+			}
+			path := "agents/" + args[0] + "/install"
+			var job json.RawMessage
+			var err error
+			if status {
+				err = ctx.getJSON(cmd.Context(), path, &job)
+			} else {
+				request := map[string]string{"operation": "install"}
+				if uninstall {
+					request["operation"] = "uninstall"
+				}
+				if cmd.Flags().Changed("pin") {
+					request["operation"] = "pin"
+					request["expectedVersion"] = pin
+				}
+				err = ctx.postJSON(cmd.Context(), path, request, &job)
+			}
+			if err != nil {
+				return err
+			}
+			return writeJSON(cmd.OutOrStdout(), job)
+		},
+	}
+	cmd.Flags().StringVar(&pin, "pin", "", "Switch idle AO-managed Grok to an approved version (upgrade or rollback)")
+	cmd.Flags().BoolVar(&uninstall, "uninstall", false, "Uninstall idle AO-managed Grok, keeping user settings")
+	cmd.Flags().BoolVar(&status, "status", false, "Read the last job without starting an install")
+	cmd.MarkFlagsMutuallyExclusive("pin", "uninstall", "status")
+	return cmd
 }

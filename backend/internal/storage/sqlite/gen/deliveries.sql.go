@@ -73,16 +73,18 @@ const assignPendingReportsToBatch = `-- name: AssignPendingReportsToBatch :exec
 UPDATE deliveries
 SET delivery_batch_id = ?1
 WHERE project_id = ?2 AND delivery_state = 'pending'
+  AND (CAST(?3 AS TEXT) = '' OR recipient_session_id = ?3)
   AND delivery_batch_id = ''
 `
 
 type AssignPendingReportsToBatchParams struct {
 	DeliveryBatchID string
 	ProjectID       string
+	Recipient       string
 }
 
 func (q *Queries) AssignPendingReportsToBatch(ctx context.Context, arg AssignPendingReportsToBatchParams) error {
-	_, err := q.db.ExecContext(ctx, assignPendingReportsToBatch, arg.DeliveryBatchID, arg.ProjectID)
+	_, err := q.db.ExecContext(ctx, assignPendingReportsToBatch, arg.DeliveryBatchID, arg.ProjectID, arg.Recipient)
 	return err
 }
 
@@ -92,7 +94,8 @@ SET delivery_state = 'claimed', claim_token = ?1,
     claimed_at = ?2, delivery_attempts = delivery_attempts + 1,
     last_error = ''
 WHERE project_id = ?3 AND delivery_state = 'pending'
-  AND delivery_batch_id = ?4
+  AND (CAST(?4 AS TEXT) = '' OR recipient_session_id = ?4)
+  AND delivery_batch_id = ?5
 RETURNING id, kind, session_id, project_id, recipient_session_id, state, note, message, created_at, delivery_state, available_at, settlement_deadline, repeat_count, claim_token, claimed_at, delivery_attempts, acknowledged_at, last_error, emitted_at, delivery_batch_id
 `
 
@@ -100,6 +103,7 @@ type ClaimPendingReportsByBatchParams struct {
 	ClaimToken      string
 	ClaimedAt       sql.NullTime
 	ProjectID       string
+	Recipient       string
 	DeliveryBatchID string
 }
 
@@ -108,6 +112,7 @@ func (q *Queries) ClaimPendingReportsByBatch(ctx context.Context, arg ClaimPendi
 		arg.ClaimToken,
 		arg.ClaimedAt,
 		arg.ProjectID,
+		arg.Recipient,
 		arg.DeliveryBatchID,
 	)
 	if err != nil {
@@ -155,9 +160,14 @@ func (q *Queries) ClaimPendingReportsByBatch(ctx context.Context, arg ClaimPendi
 const createReport = `-- name: CreateReport :one
 INSERT INTO deliveries (
     id, session_id, project_id, state, note, message, created_at, available_at,
-    settlement_deadline, repeat_count
+    settlement_deadline, repeat_count, recipient_session_id
 )
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+VALUES (?1, ?2, ?3, ?4,
+    ?5, ?6, ?7, ?8,
+    ?9, ?10,
+    (SELECT min(id) FROM sessions WHERE project_id = ?3
+     AND kind = 'orchestrator' AND NOT is_terminated AND activity_state <> 'exited'
+     GROUP BY project_id HAVING count(*) = 1))
 RETURNING id, kind, session_id, project_id, recipient_session_id, state, note, message, created_at, delivery_state, available_at, settlement_deadline, repeat_count, claim_token, claimed_at, delivery_attempts, acknowledged_at, last_error, emitted_at, delivery_batch_id
 `
 
@@ -174,6 +184,8 @@ type CreateReportParams struct {
 	RepeatCount        int64
 }
 
+// Bind at emission, before a busy recipient can disappear. Never infer a
+// destination from a future orchestrator when the original is ambiguous.
 func (q *Queries) CreateReport(ctx context.Context, arg CreateReportParams) (Delivery, error) {
 	row := q.db.QueryRowContext(ctx, createReport,
 		arg.ID,
@@ -438,18 +450,21 @@ func (q *Queries) ListPendingDeliveryProjects(ctx context.Context) ([]string, er
 
 const listPendingReportsByProjectSchedule = `-- name: ListPendingReportsByProjectSchedule :many
 SELECT id, kind, session_id, project_id, recipient_session_id, state, note, message, created_at, delivery_state, available_at, settlement_deadline, repeat_count, claim_token, claimed_at, delivery_attempts, acknowledged_at, last_error, emitted_at, delivery_batch_id FROM deliveries
-WHERE project_id = ? AND delivery_state = 'pending'
+WHERE project_id = ?1 AND delivery_state = 'pending'
+  AND (CAST(?2 AS TEXT) = '' OR recipient_session_id = ?2)
 ORDER BY available_at, created_at, id
-LIMIT ?
+LIMIT ?3
 `
 
 type ListPendingReportsByProjectScheduleParams struct {
 	ProjectID string
-	Limit     int64
+	Recipient string
+	RowLimit  int64
 }
 
+// The empty filter is reserved for project-wide retirement on archive.
 func (q *Queries) ListPendingReportsByProjectSchedule(ctx context.Context, arg ListPendingReportsByProjectScheduleParams) ([]Delivery, error) {
-	rows, err := q.db.QueryContext(ctx, listPendingReportsByProjectSchedule, arg.ProjectID, arg.Limit)
+	rows, err := q.db.QueryContext(ctx, listPendingReportsByProjectSchedule, arg.ProjectID, arg.Recipient, arg.RowLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -779,6 +794,25 @@ func (q *Queries) MarkRecipientlessPendingReports(ctx context.Context, arg MarkR
 		return nil, err
 	}
 	return items, nil
+}
+
+const markUnroutableReports = `-- name: MarkUnroutableReports :exec
+UPDATE deliveries
+SET last_error = CASE WHEN recipient_session_id IS NULL THEN 'original report recipient unknown'
+                      ELSE 'waiting for original orchestrator ' || recipient_session_id END
+WHERE project_id = ?1 AND kind = 'report' AND delivery_state = 'pending'
+  AND (recipient_session_id IS NULL OR recipient_session_id <> ?2)
+  AND last_error IN ('', 'project has no active orchestrator')
+`
+
+type MarkUnroutableReportsParams struct {
+	ProjectID string
+	Recipient sql.NullString
+}
+
+func (q *Queries) MarkUnroutableReports(ctx context.Context, arg MarkUnroutableReportsParams) error {
+	_, err := q.db.ExecContext(ctx, markUnroutableReports, arg.ProjectID, arg.Recipient)
+	return err
 }
 
 const putReportInterrupt = `-- name: PutReportInterrupt :exec

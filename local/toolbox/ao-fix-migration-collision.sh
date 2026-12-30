@@ -123,10 +123,18 @@ delivery_events:20261103111611413
 pr_ci_state_none:20261104175252405
 conversation_turns_session_completed_index:20261106094908275
 review_run_publish_attempts:20261204194446023
+pr_summary_cdc:20261217120000000
+standalone_reviews:20261226231746995
+review_bot_state:20261226234550679
 session_provision_attempts:9019
 app_settings_codex_proxy_url:20261214104948241
 qa_run:20261222155917961
-qa_run_session:20261223060330647"
+qa_run_session:20261223060330647
+pr_passport:20261226153152049
+passport_head_usage:20261226175403878
+review_run_started_at:20261226175458961
+batch_intake:20261228110000000
+batch_intake_plan_facts:20261229000000000"
 
 is_fork_suffix() {
   printf '%s\n' "$FORK_SUFFIXES" | grep -qx "$1"

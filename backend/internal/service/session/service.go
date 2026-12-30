@@ -224,6 +224,12 @@ type Service struct {
 	store     Store
 	prClaimer ports.PRClaimer
 	scm       scmProvider
+	// hostID is this daemon's stable identity and hostRole the environment it
+	// explicitly serves. Together they gate every spawn before anything is
+	// created: a task addressed to another host, or implementation work on a
+	// QA-only host, is refused — never re-routed.
+	hostID   string
+	hostRole domain.HostRole
 	// githubRepos lets ClaimPR accept a PR on the repository a github.com
 	// trusted origin or canonical repo resolves to after a rename or transfer.
 	githubRepos         ports.GitHubRepositoryResolver
@@ -369,6 +375,13 @@ type Deps struct {
 	// flag it as stalled. Zero selects DefaultTurnStallAfter. Display-only:
 	// nothing is killed or restarted on the strength of it.
 	TurnStallAfter time.Duration
+	// HostID is this daemon's stable identity (mobilebridge identity). Empty
+	// disables the target-host check and fails closed for requests that name
+	// a host.
+	HostID string
+	// HostRole is the environment this host explicitly serves. Empty resolves
+	// to the working host, which keeps every existing caller unchanged.
+	HostRole domain.HostRole
 }
 
 // NewWithDeps wires a session service with optional PR-claim dependencies.
@@ -377,7 +390,7 @@ func NewWithDeps(d Deps) *Service {
 	if backgroundContext == nil {
 		backgroundContext = context.Background()
 	}
-	s := &Service{manager: d.Manager, store: d.Store, prClaimer: d.PRClaimer, scm: d.SCM, tracker: d.Tracker, clock: d.Clock, dataDir: d.DataDir, signalCapable: d.SignalCapable, telemetry: d.Telemetry, logger: d.Logger, backgroundContext: backgroundContext, agentReadiness: d.AgentReadiness, githubIdentity: d.GithubIdentity, providerEntries: d.ProviderEntries, titleRefinementSlots: make(chan struct{}, delegatedTaskTitleConcurrency), titleRefinementCancels: map[domain.SessionID]context.CancelFunc{}, outputTypeReconciler: d.OutputTypeReconciler, artifactDeleter: d.ArtifactDeleter, turnStallAfter: d.TurnStallAfter}
+	s := &Service{manager: d.Manager, store: d.Store, prClaimer: d.PRClaimer, scm: d.SCM, hostID: d.HostID, hostRole: d.HostRole, tracker: d.Tracker, clock: d.Clock, dataDir: d.DataDir, signalCapable: d.SignalCapable, telemetry: d.Telemetry, logger: d.Logger, backgroundContext: backgroundContext, agentReadiness: d.AgentReadiness, githubIdentity: d.GithubIdentity, providerEntries: d.ProviderEntries, titleRefinementSlots: make(chan struct{}, delegatedTaskTitleConcurrency), titleRefinementCancels: map[domain.SessionID]context.CancelFunc{}, outputTypeReconciler: d.OutputTypeReconciler, artifactDeleter: d.ArtifactDeleter, turnStallAfter: d.TurnStallAfter}
 	if s.turnStallAfter <= 0 {
 		s.turnStallAfter = DefaultTurnStallAfter
 	}
@@ -403,6 +416,9 @@ func (s *Service) Spawn(ctx context.Context, cfg ports.SpawnConfig) (domain.Sess
 	} else if found {
 		sess, err := s.toSession(ctx, rec)
 		return sess, 0, 0, err
+	}
+	if err := s.guardRoute(cfg); err != nil {
+		return domain.Session{}, 0, 0, err
 	}
 	if cfg.ClientRequestID != "" && cfg.Kind != domain.KindWorker {
 		return domain.Session{}, 0, 0, apierr.Invalid("CLIENT_REQUEST_WORKER_REQUIRED", "clientRequestId is supported for worker sessions only", nil)
@@ -436,6 +452,41 @@ func (s *Service) Spawn(ctx context.Context, cfg ports.SpawnConfig) (domain.Sess
 		}
 	}
 	return s.spawn(ctx, cfg)
+}
+
+// guardRoute refuses a spawn addressed to another host, or implementation work
+// on a QA-only host, before any session row, workspace or agent is built. A
+// refused spawn is final: there is no fallback onto another host, and a retry
+// of a refused request finds nothing to replay, so it cannot create a
+// duplicate either.
+func (s *Service) guardRoute(cfg ports.SpawnConfig) error {
+	if !cfg.TaskRole.Valid() {
+		return apierr.Invalid("TASK_ROLE_INVALID", fmt.Sprintf("unknown taskRole %q: must be implementation or qa", string(cfg.TaskRole)), nil)
+	}
+	if cfg.TargetHostID != "" && cfg.TargetHostID != s.hostID {
+		return apierr.Invalid("HOST_IDENTITY_MISMATCH", fmt.Sprintf("task addressed to host %s but this host is %s; nothing was created", cfg.TargetHostID, displayHostID(s.hostID)), map[string]any{"targetHostId": cfg.TargetHostID, "hostId": s.hostID})
+	}
+	if s.hostRole.WithDefault() == domain.HostRoleQAOnly && cfg.TaskRole.WithDefault() != domain.TaskRoleQA {
+		return apierr.Invalid("HOST_ROLE_REJECTED", "this host is QA-only and accepts explicitly assigned QA tasks only; route implementation work to the working AO host", map[string]any{"hostId": s.hostID, "hostRole": string(s.hostRole), "taskRole": string(cfg.TaskRole)})
+	}
+	if s.logger != nil {
+		s.logger.Info("spawn route",
+			"hostId", displayHostID(s.hostID),
+			"hostRole", string(s.hostRole.WithDefault()),
+			"taskRole", string(cfg.TaskRole.WithDefault()),
+			"targetHostId", displayHostID(cfg.TargetHostID),
+			"kind", string(cfg.Kind))
+	}
+	return nil
+}
+
+// displayHostID keeps the refusal readable when a daemon booted without an
+// identity: an empty id must not render as a bare double space.
+func displayHostID(id string) string {
+	if id == "" {
+		return "(unknown)"
+	}
+	return id
 }
 
 func (s *Service) spawn(ctx context.Context, cfg ports.SpawnConfig) (domain.Session, int, int, error) {

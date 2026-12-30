@@ -60,6 +60,9 @@ const mergeRefreshAttempts = 2
 
 // ActionDeps contains the storage and SCM boundaries used by ActionService.
 type ActionDeps struct {
+	ReadyMarker    ports.SCMReadyMarker
+	RefreshSession func(domain.SessionID)
+
 	Store        actionStore
 	ResolveStore resolveStore
 	Merger       ports.SCMMerger
@@ -94,6 +97,9 @@ const mergeRefreshBackoff = 1500 * time.Millisecond
 
 // ActionService validates current pull request state before applying mutations.
 type ActionService struct {
+	readyMarker    ports.SCMReadyMarker
+	refreshSession func(domain.SessionID)
+
 	store        actionStore
 	resolve      resolveStore
 	merger       ports.SCMMerger
@@ -139,6 +145,9 @@ func NewActionService(deps ActionDeps) *ActionService {
 		retryBackoff = mergeRefreshBackoff
 	}
 	return &ActionService{
+		readyMarker:    deps.ReadyMarker,
+		refreshSession: deps.RefreshSession,
+
 		store:        deps.Store,
 		resolve:      resolve,
 		merger:       deps.Merger,

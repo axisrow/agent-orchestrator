@@ -350,6 +350,25 @@ function CloudInterfaceSwitchLoader({ target }: { target: "chat" | "tui" }) {
 	);
 }
 
+function TurnRefusalStatus({ failure }: { failure: components["schemas"]["DomainTurnFailure"] }) {
+	const { t, i18n } = useTranslation();
+	const label = failure.reason === "rate_limit" ? t("session.refusal.rateLimit")
+		: failure.reason === "usage_limit" ? t("chat.usageLimit.title")
+		: failure.reason === "model_unavailable" ? t("session.refusal.modelUnavailable")
+		: t("session.refusal.unknown");
+	const reset = failure.reason === "usage_limit" && failure.resetAt ? Date.parse(failure.resetAt) : NaN;
+	return (
+		<p role="status" className="shrink-0 px-4 py-2 text-xs text-foreground">
+			{failure.code}{failure.providerCode ? ` · ${failure.providerCode}` : ""} · {label}
+			{reset > Date.parse(failure.at) && (
+				<> · {t("session.refusal.reset", {
+					time: new Intl.DateTimeFormat(i18n.language, { dateStyle: "medium", timeStyle: "short" }).format(reset),
+				})}</>
+			)}
+		</p>
+	);
+}
+
 /** Paused-sandbox chip. Names Coder only for a Coder session; any other provider reads "Paused". */
 function CloudPausedStatus({ stage }: { stage: "paused" | "paused_by_coder" }) {
 	const { t } = useTranslation();
@@ -1592,14 +1611,16 @@ export function SessionView({ sessionId, cloudOrgId, projectId, hostId }: Sessio
 		setHandoffDialogOpen(false);
 	}, [sessionId]);
 
+	const visibleTerminalKind = reviewerChatId || (reviewerStartingSelected && reviewerStarting) ? "reviewer" : routedTerminalTarget.kind;
+
 	// The pane shows one terminal at a time, so selecting a shell or the reviewer
 	// takes the agent's terminal off screen while the route still points here.
 	// Publish which one is showing: the notification runtime lives outside this
 	// subtree and must not treat "on the session route" as "watching the agent".
 	useEffect(() => {
-		setVisibleTerminalKind(uiSessionId, reviewerChatId || (reviewerStartingSelected && reviewerStarting) ? "reviewer" : routedTerminalTarget.kind);
+		setVisibleTerminalKind(uiSessionId, visibleTerminalKind);
 		return () => clearVisibleTerminalKind(uiSessionId);
-	}, [clearVisibleTerminalKind, reviewerChatId, reviewerStarting, reviewerStartingSelected, routedTerminalTarget.kind, uiSessionId, setVisibleTerminalKind]);
+	}, [clearVisibleTerminalKind, visibleTerminalKind, uiSessionId, setVisibleTerminalKind]);
 
 	const prepareFilesInspector = useCallback(() => {
 		if (browserOnly) return;
@@ -2032,6 +2053,9 @@ export function SessionView({ sessionId, cloudOrgId, projectId, hostId }: Sessio
 							className="relative z-chrome flex h-inspector-tabs w-full shrink-0 overflow-hidden"
 							data-testid="session-topbar-host"
 						/>
+						{!terminated && visibleTerminalKind === "worker" && !fileTabs.activePath && session?.turnFailure?.code === 429 && (
+							<TurnRefusalStatus failure={session.turnFailure} />
+						)}
 						<div className="relative min-h-0 flex-1" ref={bindHandoffDialogContainer}>
 							{isCloudPausedStage(cloudStage) ? <CloudPausedStatus stage={cloudStage} /> : null}
 							{/* In Chat, a failed checkout or Setup shows in the conversation, as a failed local start does. */}

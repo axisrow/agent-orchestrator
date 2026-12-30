@@ -40,6 +40,21 @@ func (m *Manager) foldTurnFailure(ctx context.Context, checkpoint *domain.Sessio
 	existing := checkpoint.TurnFailure
 	if turnFailureClearingEvents[s.Event] {
 		if existing != nil && !s.Timestamp.IsZero() && s.Timestamp.After(existing.At) {
+			// The auto-resume prompt is the same episode, not a new task. Its
+			// current-generation correlated ACK is the durable acceptance.
+			if s.Event == "user-prompt-submit" && s.ConversationCheckpointOrigin == domain.ConversationCheckpointOriginCoordination {
+				decision := existing.Reconcile
+				if decision != nil && decision.DeliveryID != "" && s.CoordinationID == decision.DeliveryID && s.LaunchID != "" && s.LaunchID == rec.Metadata.RuntimeLaunchID && decision.AcceptedAt == nil && (decision.Outcome == domain.TurnReconcilePending || decision.Outcome == domain.TurnReconcileResumed || decision.Outcome == domain.TurnReconcileBlocked) {
+					next, ack := *existing, *decision
+					at := s.Timestamp
+					ack.Outcome, ack.AcceptedAt, ack.Retryable, ack.Reason = domain.TurnReconcileResumed, &at, false, ""
+					next.Reconcile = &ack
+					checkpoint.TurnFailure = &next
+					return true
+				}
+				// Another internal prompt does not prove a new human task or a successful turn.
+				return false
+			}
 			checkpoint.TurnFailure = nil
 			return true
 		}
@@ -65,6 +80,15 @@ func (m *Manager) foldTurnFailure(ctx context.Context, checkpoint *domain.Sessio
 		incoming.Status = domain.TurnDiagIdentified
 		if incoming.Reason == "" || incoming.Reason == domain.TurnRefusalUnknown {
 			incoming.Status = domain.TurnDiagUnknown
+		}
+		// A resumed turn the provider refused again stays in its episode: the
+		// one automatic decision was spent (fork issue #678).
+		if existing != nil && existing.Reconcile != nil && existing.Reconcile.DeliveryID != "" {
+			decision := *existing.Reconcile
+			decision.Outcome = domain.TurnReconcileBlocked
+			decision.Reason = "automatic quota continuation was already attempted in this episode"
+			decision.Retryable = false
+			incoming.Reconcile = &decision
 		}
 		checkpoint.TurnFailure = &incoming
 		return true
