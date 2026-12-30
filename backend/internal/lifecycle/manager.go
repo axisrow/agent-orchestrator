@@ -1150,9 +1150,10 @@ retryProjection:
 	// persists it even when the activity state itself is unchanged.
 	if s.Valid {
 		if m.foldTurnFailure(ctx, &checkpoint, rec, s, now) {
-			// Only queue new failures. The existing post-commit path discards
-			// events on a lost projection and duplicate deliveries never fold.
-			if f := checkpoint.TurnFailure; m.telemetry != nil && rec.Harness == domain.HarnessClaudeCode && f != nil && f.Code == 429 {
+			// Only queue new failures, not continuation ACKs that update the
+			// existing reconciliation receipt. The existing post-commit path
+			// discards events on a lost projection and duplicate deliveries never fold.
+			if f := checkpoint.TurnFailure; s.Event == "stop-failure" && m.telemetry != nil && rec.Harness == domain.HarnessClaudeCode && f != nil && f.Code == 429 {
 				postCommitEvents = append(postCommitEvents, ports.TelemetryEvent{
 					Name: ports.ClaudeQuotaEvent, Source: "lifecycle", OccurredAt: f.At, Level: ports.TelemetryLevelInfo,
 					SessionID: &rec.ID, Payload: map[string]any{
