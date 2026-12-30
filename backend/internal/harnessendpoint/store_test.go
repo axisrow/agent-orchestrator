@@ -278,6 +278,91 @@ func TestCredentialStorageModes(t *testing.T) {
 	}
 }
 
+// Regression: a session key is bound to its origin exactly like a vault item.
+// Tampering with the non-secret manifest cannot redirect the key to another
+// endpoint; the launch refuses and the empty-key reuse refuses.
+func TestSessionKeyOriginBinding(t *testing.T) {
+	keyring.MockInit()
+	bound := ForDataDir(t.TempDir(), "host-a")
+	session := fixture()
+	session.StorageMode = CredentialModeSession
+	if _, err := bound.Save(t.Context(), agent, session); err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := os.ReadFile(bound.path(agent))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bound.path(agent), bytes.Replace(manifest, []byte("provider.invalid"), []byte("elsewhere.invalid"), 1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if env, err := bound.Env(t.Context(), agent, "", ""); !errors.Is(err, ErrCredentialMissing) {
+		t.Fatal("tampered manifest did not refuse the session key:", err, env)
+	} else if env != nil {
+		t.Fatal("refused launch returned an env overlay")
+	}
+	in := fixture()
+	in.StorageMode = CredentialModeSession
+	in.APIKey = ""
+	if _, err := bound.Save(t.Context(), agent, in); err == nil {
+		t.Fatal("tampered manifest reused the session key")
+	}
+	if _, err := bound.Status(agent); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Regression: a hostEnv record never touches the OS vault, not even to retire
+// it, and a broken vault must not block any part of its lifecycle. Its launch
+// keeps exactly one candidate key source: the variable the chosen auth style
+// names; the competing key variable is blanked and the chosen one is left to
+// the host's environment.
+func TestHostEnvLifecycleNeverTouchesVault(t *testing.T) {
+	keyring.MockInit()
+	ctx := t.Context()
+	broken := ForDataDir(t.TempDir(), "host-a")
+	calls := 0
+	broken.get = func(string, string) (string, error) { calls++; return "", errors.New("vault broken") }
+	broken.set = func(string, string, string) error { calls++; return errors.New("vault broken") }
+	broken.remove = func(string, string) error { calls++; return errors.New("vault broken") }
+	noStore := fixture()
+	noStore.StorageMode = CredentialModeHostEnv
+	noStore.APIKey = ""
+	if saved, err := broken.Save(ctx, agent, noStore); err != nil || saved.HasAPIKey || saved.CredentialHeld {
+		t.Fatal("hostEnv save needed the vault:", err)
+	}
+	if _, err := broken.Status(agent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := broken.ListModels(ctx, agent, noStore); err == nil {
+		t.Fatal("hostEnv discovery without a key must refuse")
+	}
+	if _, err := broken.Delete(agent); err != nil {
+		t.Fatal("hostEnv delete needed the vault:", err)
+	}
+	if calls != 0 {
+		t.Fatal("hostEnv lifecycle touched the OS vault")
+	}
+	keyed := ForDataDir(t.TempDir(), "host-a")
+	styleSwitch := fixture()
+	styleSwitch.StorageMode = CredentialModeHostEnv
+	styleSwitch.APIKey = ""
+	styleSwitch.AuthStyle = AuthAPIKey
+	if _, err := keyed.Save(ctx, agent, styleSwitch); err != nil {
+		t.Fatal(err)
+	}
+	env, err := keyed.Env(ctx, agent, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := env["ANTHROPIC_API_KEY"]; ok {
+		t.Fatal("hostEnv launch must leave the chosen key variable to the host")
+	}
+	if env["ANTHROPIC_AUTH_TOKEN"] != "" {
+		t.Fatal("hostEnv launch left the competing key variable in place")
+	}
+}
+
 func TestModelDiscovery(t *testing.T) {
 	keyring.MockInit()
 	for _, tc := range []struct {

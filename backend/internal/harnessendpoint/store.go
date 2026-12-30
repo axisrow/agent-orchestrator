@@ -104,7 +104,7 @@ func (s *Store) status(spec Spec, r record, found bool) Status {
 	switch {
 	case !found, r.CredentialMode == CredentialModeHostEnv:
 	case r.CredentialMode == CredentialModeSession:
-		_, held = s.session[r.CredentialID]
+		_, held = s.session[bindingKey(r)]
 	case r.CredentialMode == CredentialModeKeychain:
 		held = true
 	}
@@ -179,7 +179,7 @@ func (s *Store) Save(ctx context.Context, agent string, in Input) (Status, error
 		}
 		next.CredentialID = old.CredentialID
 		if mode == CredentialModeSession {
-			key = s.session[old.CredentialID]
+			key = s.session[bindingKey(old)]
 			if !validKey(key) {
 				return Status{}, &ValidationError{"Enter an API key."}
 			}
@@ -212,7 +212,7 @@ func (s *Store) Save(ctx context.Context, agent string, in Input) (Status, error
 			return Status{}, ErrCredential
 		}
 	} else if mode == CredentialModeSession && staged {
-		s.session[next.CredentialID] = in.APIKey
+		s.session[bindingKey(next)] = in.APIKey
 	}
 	if ctx.Err() != nil || s.publish(path, data) != nil {
 		if staged {
@@ -226,9 +226,19 @@ func (s *Store) Save(ctx context.Context, agent string, in Input) (Status, error
 	return s.status(spec, next, true), nil
 }
 
+// bindingKey identifies a session-held key exactly like the vault lookup
+// identifies a keychain item: by the origin binding and the immutable item
+// id. Editing the manifest cannot redirect the key to another origin.
+func bindingKey(r record) string {
+	return r.service() + "\x00" + r.CredentialID
+}
+
 func (s *Store) discard(r record) {
-	if r.CredentialMode == CredentialModeSession {
-		delete(s.session, r.CredentialID)
+	switch r.CredentialMode {
+	case CredentialModeHostEnv:
+		return
+	case CredentialModeSession:
+		delete(s.session, bindingKey(r))
 		return
 	}
 	if err := s.remove(r.service(), r.CredentialID); err != nil && !errors.Is(err, keyring.ErrNotFound) {
@@ -322,7 +332,7 @@ func (s *Store) Env(ctx context.Context, agent, model, effort string) (map[strin
 	if r.CredentialMode != CredentialModeHostEnv {
 		var key string
 		if r.CredentialMode == CredentialModeSession {
-			key = s.session[r.CredentialID]
+			key = s.session[bindingKey(r)]
 			if !validKey(key) {
 				return nil, ErrCredentialMissing
 			}
@@ -336,6 +346,15 @@ func (s *Store) Env(ctx context.Context, agent, model, effort string) (map[strin
 			env[name] = ""
 		}
 		env[spec.KeyEnv[r.AuthStyle]] = key
+	} else {
+		// The key comes from this host's environment, but only through the
+		// variable the chosen auth style names: the competing one is blanked,
+		// so no launch has two candidate key sources or a style mismatch.
+		for style, name := range spec.KeyEnv {
+			if style != r.AuthStyle {
+				env[name] = ""
+			}
+		}
 	}
 	for _, name := range spec.ClearEnv {
 		env[name] = ""

@@ -48,7 +48,7 @@ func (s *Store) ListModels(ctx context.Context, agent string, in Input) ([]strin
 			s.mu.Unlock()
 			return nil, &ValidationError{"Enter an API key to preview the catalog."}
 		case CredentialModeSession:
-			key = s.session[saved.CredentialID]
+			key = s.session[bindingKey(saved)]
 			s.mu.Unlock()
 			if !validKey(key) {
 				return nil, ErrCredentialMissing
