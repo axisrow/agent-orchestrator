@@ -182,6 +182,26 @@ func (c *commandContext) doJSONPathWithHeaders(
 	return c.doJSONPathWithHeadersAndTimeout(ctx, method, path, body, out, headers, commandTimeout)
 }
 
+// daemonPort returns the loopback port of the daemon this CLI serves, with the
+// same not-running and stale-run-file diagnosis every daemon call gives.
+func (c *commandContext) daemonPort() (int, error) {
+	cfg, err := config.Load()
+	if err != nil {
+		return 0, err
+	}
+	info, err := runfile.Read(cfg.RunFilePath)
+	if err != nil {
+		return 0, err
+	}
+	if info == nil {
+		return 0, daemonUnavailableError{message: "AO daemon is not running — start it with `ao start`", cause: errDaemonNotRunning}
+	}
+	if !c.deps.ProcessAlive(info.PID) {
+		return 0, daemonUnavailableError{message: fmt.Sprintf("AO daemon is not running (stale run-file at %s) — start it with `ao start`", cfg.RunFilePath), cause: errDaemonNotRunning}
+	}
+	return info.Port, nil
+}
+
 func (c *commandContext) doJSONPathWithHeadersAndTimeout(
 	ctx context.Context,
 	method, path string,
@@ -192,19 +212,9 @@ func (c *commandContext) doJSONPathWithHeadersAndTimeout(
 	if c.host != "" {
 		return c.doJSONOnHost(ctx, method, path, body, out, headers, timeout)
 	}
-	cfg, err := config.Load()
+	port, err := c.daemonPort()
 	if err != nil {
 		return err
-	}
-	info, err := runfile.Read(cfg.RunFilePath)
-	if err != nil {
-		return err
-	}
-	if info == nil {
-		return daemonUnavailableError{message: "AO daemon is not running — start it with `ao start`", cause: errDaemonNotRunning}
-	}
-	if !c.deps.ProcessAlive(info.PID) {
-		return daemonUnavailableError{message: fmt.Sprintf("AO daemon is not running (stale run-file at %s) — start it with `ao start`", cfg.RunFilePath), cause: errDaemonNotRunning}
 	}
 
 	var reader io.Reader = http.NoBody
@@ -215,7 +225,7 @@ func (c *commandContext) doJSONPathWithHeadersAndTimeout(
 		}
 		reader = bytes.NewReader(payload)
 	}
-	url := fmt.Sprintf("http://%s:%d%s", config.LoopbackHost, info.Port, path)
+	url := fmt.Sprintf("http://%s:%d%s", config.LoopbackHost, port, path)
 	req, err := http.NewRequestWithContext(ctx, method, url, reader) // #nosec G704 -- daemon host is fixed loopback; path is an internal API route.
 	if err != nil {
 		return err

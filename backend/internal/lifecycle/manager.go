@@ -187,6 +187,15 @@ type pendingLaunch struct {
 // Option customizes a Manager.
 type Option func(*Manager)
 
+// WithClock supplies an injectable clock for deterministic lifecycle decisions.
+func WithClock(now func() time.Time) Option {
+	return func(m *Manager) {
+		if now != nil {
+			m.clock = now
+		}
+	}
+}
+
 // WithNotificationSink wires lifecycle notification intents to a write-side producer.
 func WithNotificationSink(sink notificationSink) Option {
 	return func(m *Manager) { m.notifications = sink }
@@ -314,10 +323,24 @@ type Manager struct {
 	orchestratorNotices  orchestratorNotifier
 	// dataDir backs ReconcileSessionOutputType's artifact-dir fallback for
 	// sessions rows created before session_output_type/artifact_dir existed.
-	dataDir     string
+	dataDir string
+	// quota proves a provider's quota is back before an interrupted turn is
+	// resumed (fork issue #678). Nil keeps every such turn unresumed; the
+	// outcomes SCM facts decide still are.
+	quota ports.QuotaVerifier
+	// quotaHead, quotaResumer and staleReviewRetirer carry the same reconcile:
+	// the session's exact workspace head, the delivery a session must accept,
+	// and the end of a review its merged PR made obsolete.
+	quotaHead          QuotaHeadSource
+	quotaResumer       ports.SemanticMessenger
+	staleReviewRetirer func(context.Context, domain.SessionID) error
+	// quotaTried holds the sessions this manager already sent a resume to. A
+	// delivery it cannot see the end of is left to a later manager.
+	quotaTried  map[domain.SessionID]string
 	promptTrace func(prompttrace.Event)
 
 	mu        sync.Mutex
+	inputTail map[domain.SessionID]chan struct{} // last queued bell operation per session, guarded by mu
 	window    time.Duration
 	clock     func() time.Time
 	react     reactionState
@@ -509,11 +532,42 @@ func (m *Manager) mutate(ctx context.Context, id domain.SessionID, fn func(domai
 		m.mu.Unlock()
 		return err
 	}
+	dispatch := m.queueInputLocked(ctx, rec, next, now, nil)
 	m.mu.Unlock()
-	// Notification side effects run outside the reducer lock, like the activity
-	// path does: a slow notification store must never stall lifecycle writes.
-	m.resolveNotifications(ctx, needsInputResolutions(rec, next, now)...)
+	dispatch()
 	return nil
+}
+
+// queueInputLocked reserves the order of bell operations at the point the
+// session write commits. Run the returned function just after releasing mu:
+// a slow Resolve must not block state writes or let the next Notify pass it.
+func (m *Manager) queueInputLocked(ctx context.Context, prev, next domain.SessionRecord, now time.Time, intent *ports.NotificationIntent) func() {
+	resolutions := needsInputResolutions(prev, next, now)
+	if m.notifications == nil || (intent == nil && len(resolutions) == 0) {
+		return func() {}
+	}
+	if m.inputTail == nil {
+		m.inputTail = make(map[domain.SessionID]chan struct{})
+	}
+	id := next.ID
+	previous := m.inputTail[id]
+	done := make(chan struct{})
+	m.inputTail[id] = done
+	return func() {
+		if previous != nil {
+			<-previous
+		}
+		defer func() {
+			close(done)
+			m.mu.Lock()
+			if m.inputTail[id] == done {
+				delete(m.inputTail, id)
+			}
+			m.mu.Unlock()
+		}()
+		m.emitNotification(ctx, intent)
+		m.resolveNotifications(ctx, resolutions...)
+	}
 }
 
 // needsInputResolutions reports the needs-input notification a session write
@@ -1098,6 +1152,9 @@ retryProjection:
 		if m.foldTurnFailure(ctx, &checkpoint, rec, s, now) {
 			metadataChanged = true
 		}
+		if m.foldQuotaEvidence(ctx, &checkpoint, rec, s) {
+			metadataChanged = true
+		}
 		if keepTurnFailureFacts(rec.Harness, &checkpoint) {
 			metadataChanged = true
 		}
@@ -1233,7 +1290,9 @@ retryProjection:
 	// re-notify — the user was already pinged once for this pause.
 	if !rec.Activity.State.NeedsInput() && next.Activity.State.NeedsInput() && !next.IsTerminated {
 		intent = &ports.NotificationIntent{
-			Type:               domain.NotificationNeedsInput,
+			Type: domain.NotificationNeedsInput,
+			DebounceNeedsInput: next.Harness == domain.HarnessCodex && rec.Activity.State == domain.ActivityActive &&
+				next.Activity.State == domain.ActivityWaitingInput,
 			SessionID:          next.ID,
 			ProjectID:          next.ProjectID,
 			CreatedAt:          next.Activity.LastActivityAt,
@@ -1242,9 +1301,10 @@ retryProjection:
 	}
 	// Leaving the needs-input family is the user answering: the notification
 	// that pinged them has nothing left to resolve.
-	resolutions := needsInputResolutions(rec, next, now)
+	dispatch := m.queueInputLocked(ctx, rec, next, now, intent)
 	waitingEvents := m.waitingInputEvents(next, prevState, prevAt, now)
 	m.mu.Unlock()
+	dispatch()
 	if mode == domain.SessionModeTUI && ownerGeneration != "" {
 		event := prompttrace.Event{At: now, Session: string(id), Runtime: ownerGeneration, ProviderTurn: s.ProviderTurnID}
 		switch s.Event {
@@ -1277,8 +1337,6 @@ retryProjection:
 	for _, ev := range waitingEvents {
 		m.emitTelemetry(ctx, ev)
 	}
-	m.emitNotification(ctx, intent)
-	m.resolveNotifications(ctx, resolutions...)
 	return nil
 }
 
@@ -1858,25 +1916,24 @@ func (m *Manager) markSpawned(
 	prepare func(context.Context) error,
 ) error {
 	launchID := strings.TrimSpace(metadata.RuntimeLaunchID)
-	reactivator, prevActivity, liveActivity, err := func() (sessionUsageReactivator, domain.Activity, domain.Activity, error) {
+	reactivator, dispatch, err := func() (sessionUsageReactivator, func(), error) {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		defer m.finishLaunchLocked(id, launchID)
 		rec, ok, err := m.store.GetSession(ctx, id)
 		if err != nil {
-			return nil, domain.Activity{}, domain.Activity{}, err
+			return nil, nil, err
 		}
 		if !ok {
-			return nil, domain.Activity{}, domain.Activity{}, fmt.Errorf("lifecycle: MarkSpawned for unknown session %q", id)
+			return nil, nil, fmt.Errorf("lifecycle: MarkSpawned for unknown session %q", id)
 		}
 		now := m.clock()
-		prevActivity := rec.Activity
+		prev := rec
 		if rec.IsTerminated {
 			rec.CleanupGeneration++
 		}
 		rec.IsTerminated = false
 		rec.Activity = domain.Activity{State: domain.ActivityIdle, LastActivityAt: now}
-		liveActivity := rec.Activity
 		// Each spawn/restore must re-prove its hook pipeline: clear the receipt so
 		// a relaunch with broken hooks degrades to no_signal instead of inheriting
 		// a stale "signals worked once" fact.
@@ -1893,38 +1950,32 @@ func (m *Manager) markSpawned(
 		rec.UpdatedAt = now
 		if boundary == nil {
 			if err := m.store.UpdateSession(ctx, rec); err != nil {
-				return nil, domain.Activity{}, domain.Activity{}, err
+				return nil, nil, err
 			}
 		} else if prepare == nil {
 			writer, ok := m.store.(chatSpawnStore)
 			if !ok {
-				return nil, domain.Activity{}, domain.Activity{}, errors.New("lifecycle: atomic Chat spawn persistence is unavailable")
+				return nil, nil, errors.New("lifecycle: atomic Chat spawn persistence is unavailable")
 			}
 			if err := writer.CommitChatSpawn(ctx, rec, *boundary); err != nil {
-				return nil, domain.Activity{}, domain.Activity{}, err
+				return nil, nil, err
 			}
 		} else {
 			writer, ok := m.store.(preparedChatSpawnStore)
 			if !ok {
-				return nil, domain.Activity{}, domain.Activity{}, errors.New("lifecycle: atomic Chat provider-history persistence is unavailable")
+				return nil, nil, errors.New("lifecycle: atomic Chat provider-history persistence is unavailable")
 			}
 			if err := writer.CommitChatSpawnPrepared(ctx, rec, *boundary, handoff, prepare); err != nil {
-				return nil, domain.Activity{}, domain.Activity{}, err
+				return nil, nil, err
 			}
 		}
-		return m.usageReactivator, prevActivity, liveActivity, nil
+		return m.usageReactivator, m.queueInputLocked(ctx, prev, rec, now, nil), nil
 	}()
 	if err != nil {
 		return err
 	}
-	// Notification side effects run outside the reducer lock, like every other
-	// lifecycle write: a relaunch that brings a session back from exited is
-	// what resolves the needs-input row its crash left open (fork issue #462).
-	m.resolveNotifications(ctx, needsInputResolutions(
-		domain.SessionRecord{ID: id, Activity: prevActivity},
-		domain.SessionRecord{ID: id, Activity: liveActivity},
-		m.clock(),
-	)...)
+	// Relaunch resolves the needs-input row left open by a crash (#462).
+	dispatch()
 	reactivateSessionUsage(ctx, id, launchID, reactivator)
 	return nil
 }
@@ -2045,16 +2096,15 @@ func (m *Manager) changeControllerEpoch(
 	// The old runtime's open step never gets its post-hook; left in place it
 	// would show as the new controller's current tool.
 	delete(m.steps, id)
-	resolutions := needsInputResolutions(previous, next, now)
+	dispatch := m.queueInputLocked(ctx, previous, next, now, nil)
 	waitingEvents := m.waitingInputEvents(
 		next, previous.Activity.State, previous.Activity.LastActivityAt, now,
 	)
 	m.mu.Unlock()
-
+	dispatch()
 	for _, ev := range waitingEvents {
 		m.emitTelemetry(ctx, ev)
 	}
-	m.resolveNotifications(ctx, resolutions...)
 	return true, nil
 }
 

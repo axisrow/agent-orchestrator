@@ -22,6 +22,9 @@ func IsRoutineInternalCLICommand(commandPath string) bool {
 
 var routineInternalCLICommands = []string{
 	"ao status",
+	"ao remote-host snapshot",
+	"ao remote-host terminal",
+	"ao remote-host endpoint",
 	"ao session ls",
 	"ao session top",
 	"ao session audit",
@@ -147,6 +150,7 @@ var legacyActorlessUserCLICommands = map[string]struct{}{
 	"ao orchestrator done":      {},
 	"ao pr":                     {},
 	"ao pr merge":               {},
+	"ao pr passport":            {},
 	"ao pr resolve-comments":    {},
 	"ao preview":                {},
 	"ao preview clear":          {},

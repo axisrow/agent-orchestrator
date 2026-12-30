@@ -12013,6 +12013,9 @@ func TestSendSemanticTUIDoesNotAcceptPaneWrite(t *testing.T) {
 	defer cancel()
 
 	err := m.SendSemantic(ctx, "s1", "report", "report-batch:unaccepted")
+	if !errors.Is(err, ports.ErrReportOutcomeUnknown) {
+		t.Fatalf("missing post-dispatch uncertainty: %v", err)
+	}
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("SendSemantic error = %v, want context deadline", err)
 	}

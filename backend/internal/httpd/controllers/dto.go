@@ -8,6 +8,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/devimport"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/harnessendpoint"
 	"github.com/aoagents/agent-orchestrator/backend/internal/legacyimport"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	agentsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/agent"
@@ -57,19 +58,20 @@ type ReportOutputResponse struct {
 // ReportResponse is one persisted worker claim. Delivery fields surface the
 // outbox state for the fork's developer-mode board indicator.
 type ReportResponse struct {
-	ID               string                 `json:"id"`
-	SessionID        string                 `json:"sessionId"`
-	ProjectID        string                 `json:"projectId"`
-	State            string                 `json:"state,omitempty"`
-	Note             string                 `json:"note,omitempty"`
-	Message          string                 `json:"message,omitempty"`
-	Outputs          []ReportOutputResponse `json:"outputs,omitempty"`
-	CreatedAt        time.Time              `json:"createdAt"`
-	RepeatCount      int64                  `json:"repeatCount"`
-	DeliveryState    string                 `json:"deliveryState,omitempty"`
-	DeliveryAttempts int64                  `json:"deliveryAttempts,omitempty"`
-	AvailableAt      *time.Time             `json:"availableAt,omitempty"`
-	LastError        string                 `json:"lastError,omitempty"`
+	RecipientSessionID string                 `json:"recipientSessionId,omitempty"`
+	ID                 string                 `json:"id"`
+	SessionID          string                 `json:"sessionId"`
+	ProjectID          string                 `json:"projectId"`
+	State              string                 `json:"state,omitempty"`
+	Note               string                 `json:"note,omitempty"`
+	Message            string                 `json:"message,omitempty"`
+	Outputs            []ReportOutputResponse `json:"outputs,omitempty"`
+	CreatedAt          time.Time              `json:"createdAt"`
+	RepeatCount        int64                  `json:"repeatCount"`
+	DeliveryState      string                 `json:"deliveryState,omitempty"`
+	DeliveryAttempts   int64                  `json:"deliveryAttempts,omitempty"`
+	AvailableAt        *time.Time             `json:"availableAt,omitempty"`
+	LastError          string                 `json:"lastError,omitempty"`
 }
 
 // StuckDeliveryGroupResponse is one (project, cause-class) group of stuck
@@ -160,6 +162,25 @@ type ProjectIDParam struct {
 // TaskPreparationTokenParam identifies an unclaimed speculative task workspace.
 type TaskPreparationTokenParam struct {
 	Token string `path:"token" description:"Opaque speculative task-worktree token."`
+}
+
+// EndpointHostHeader binds a settings write or an explicit discovery to this device.
+type EndpointHostHeader struct {
+	HostID string `header:"X-AO-Expected-Host-ID" required:"true"`
+}
+
+// AgentEndpointResponse exposes the selected host and a write-only-key profile.
+type AgentEndpointResponse struct {
+	HostID   string                 `json:"hostId"`
+	AgentID  string                 `json:"agentId"`
+	Endpoint harnessendpoint.Status `json:"endpoint"`
+}
+
+// AgentEndpointModelsResponse is an unsaved provider catalog.
+type AgentEndpointModelsResponse struct {
+	HostID  string   `json:"hostId"`
+	AgentID string   `json:"agentId"`
+	Models  []string `json:"models"`
 }
 
 // AgentIDParam is the {agent} path parameter for one-agent catalog probes.
@@ -607,6 +628,14 @@ type SpawnSessionRequest struct {
 	// to learn whether the start succeeded. Ignored for standalone and TUI
 	// sessions, which always start before the response.
 	Async bool `json:"async,omitempty"`
+	// TargetHostID is the host identity the client expects to reach (the
+	// stable h_... id from GET /api/v1/identity). A daemon answering with a
+	// different identity refuses the spawn before anything is created. Omitted
+	// keeps the previous behavior.
+	TargetHostID string `json:"targetHostId,omitempty" maxLength:"128"`
+	// TaskRole states the kind of work: implementation (default) or an
+	// explicitly assigned QA task. A QA-only host accepts qa tasks only.
+	TaskRole string `json:"taskRole,omitempty" enum:"implementation,qa"`
 }
 
 // AttachmentInput is one file attached to a spawn, delegate, stage, or send
@@ -1632,6 +1661,63 @@ type ClaimPRResponse struct {
 	TakenOverFrom []domain.SessionID `json:"takenOverFrom"`
 }
 
+// ListPRSubscriptionsQuery is the query for GET /sessions/{sessionId}/pr/subscriptions.
+type ListPRSubscriptionsQuery struct {
+	All bool `query:"all,omitempty" description:"Include fired and canceled subscriptions."`
+}
+
+// PRSubscriptionIDParam is the {subscriptionId} path parameter.
+type PRSubscriptionIDParam struct {
+	SubscriptionID string `path:"subscriptionId" description:"PR subscription identifier."`
+}
+
+// CreatePRSubscriptionRequest is the body of POST /sessions/{sessionId}/pr/subscriptions.
+type CreatePRSubscriptionRequest struct {
+	PR      string   `json:"pr,omitempty" description:"A tracked PR reference (URL or #number); empty means the session's own single open PR."`
+	Events  []string `json:"events" minItems:"1" description:"Events to wait for: ci_passed, ci_failed or ci_finished."`
+	Note    string   `json:"note,omitempty" description:"Free-form note delivered with the watch's wake."`
+	HeadSHA string   `json:"headSha,omitempty" description:"The exact commit the watch waits on; empty means the PR's current head."`
+}
+
+// PRSubscriptionDTO is one PR event subscription owned by a session.
+type PRSubscriptionDTO struct {
+	ID           string           `json:"id"`
+	SessionID    domain.SessionID `json:"sessionId"`
+	PRURL        string           `json:"prUrl"`
+	PRNumber     int              `json:"prNumber"`
+	Events       []string         `json:"events"`
+	Note         string           `json:"note,omitempty"`
+	HeadSHA      string           `json:"headSha,omitempty"`
+	Status       string           `json:"status" enum:"active,fired,canceled" description:"A fired watch delivered its event once; a canceled one was closed by the user or because the PR settled."`
+	FiredEvent   string           `json:"firedEvent,omitempty"`
+	FiredSummary string           `json:"firedSummary,omitempty"`
+	CreatedAt    time.Time        `json:"createdAt"`
+	ClosedAt     *time.Time       `json:"closedAt,omitempty"`
+}
+
+// PRSubscriptionCurrentState reports the PR's latest observed state when a subscription is created.
+type PRSubscriptionCurrentState struct {
+	CI      string `json:"ci"`
+	Review  string `json:"review"`
+	HeadSHA string `json:"headSha,omitempty"`
+}
+
+// CreatePRSubscriptionResponse is the body of POST /sessions/{sessionId}/pr/subscriptions.
+type CreatePRSubscriptionResponse struct {
+	Subscription PRSubscriptionDTO          `json:"subscription"`
+	CurrentState PRSubscriptionCurrentState `json:"currentState"`
+}
+
+// ListPRSubscriptionsResponse is the body of GET /sessions/{sessionId}/pr/subscriptions.
+type ListPRSubscriptionsResponse struct {
+	Subscriptions []PRSubscriptionDTO `json:"subscriptions"`
+}
+
+// CancelPRSubscriptionResponse is the body of DELETE /sessions/{sessionId}/pr/subscriptions/{subscriptionId}.
+type CancelPRSubscriptionResponse struct {
+	Subscription PRSubscriptionDTO `json:"subscription"`
+}
+
 // SetActivityRequest is the body of POST /api/v1/sessions/{sessionId}/activity.
 // Event/ToolName/ToolUseID are optional correlation facts: which AO hook
 // sub-command produced the state and, for tool-use hooks, which tool call it
@@ -2216,6 +2302,71 @@ type AutomationEnvelope struct {
 type ListAutomationsResponse struct {
 	Automations []AutomationResponse `json:"automations"`
 	NextCursor  string               `json:"nextCursor,omitempty"`
+}
+
+// BatchIDParam identifies one durable batch plan.
+type BatchIDParam struct {
+	BatchID string `path:"batchId" description:"Batch identifier."`
+}
+
+// BatchIntakeNeedRequest is one task dependency carried by a plan item.
+type BatchIntakeNeedRequest struct {
+	TaskID   string `json:"taskId"`
+	Requires string `json:"requires"`
+}
+
+// BatchIntakePlanFactsRequest mirrors the owner-approved plan scope persisted
+// with one intake item.
+type BatchIntakePlanFactsRequest struct {
+	Repository     string                   `json:"repository,omitempty"`
+	Revision       string                   `json:"revision,omitempty"`
+	Harness        string                   `json:"harness,omitempty"`
+	Provider       string                   `json:"provider,omitempty"`
+	Account        string                   `json:"account,omitempty"`
+	AllowedHosts   []string                 `json:"allowedHosts,omitempty"`
+	Needs          []BatchIntakeNeedRequest `json:"needs,omitempty"`
+	SpawnIssue     string                   `json:"spawnIssue,omitempty"`
+	Worktree       string                   `json:"worktree,omitempty"`
+	Heavy          bool                     `json:"heavy,omitempty"`
+	UnknownOutcome bool                     `json:"unknownOutcome,omitempty"`
+}
+
+// EnqueueBatchItemRequest is one item of a submitted batch spawn plan.
+type EnqueueBatchItemRequest struct {
+	ID                   string                       `json:"id,omitempty"`
+	SpawnClientRequestID string                       `json:"spawnClientRequestId"`
+	Prompt               string                       `json:"prompt" maxLength:"16384"`
+	Plan                 *BatchIntakePlanFactsRequest `json:"plan,omitempty"`
+}
+
+// EnqueueBatchRequest is the body accepted when submitting a batch spawn plan.
+type EnqueueBatchRequest struct {
+	BatchID   string                    `json:"batchId,omitempty"`
+	ProjectID string                    `json:"projectId"`
+	Items     []EnqueueBatchItemRequest `json:"items"`
+}
+
+// BatchIntakeItemResponse is one durable row of an accepted batch.
+type BatchIntakeItemResponse struct {
+	ID                   string     `json:"id"`
+	BatchID              string     `json:"batchId"`
+	SpawnClientRequestID string     `json:"spawnClientRequestId"`
+	Status               string     `json:"status" enum:"pending,claimed,done,failed"`
+	SessionID            string     `json:"sessionId,omitempty"`
+	AttemptCount         int64      `json:"attemptCount"`
+	ErrorMessage         string     `json:"errorMessage,omitempty"`
+	CreatedAt            time.Time  `json:"createdAt"`
+	FinishedAt           *time.Time `json:"finishedAt,omitempty"`
+}
+
+// BatchIntakeResponse is one batch's durable rows plus its read-time rollup.
+type BatchIntakeResponse struct {
+	BatchID string                    `json:"batchId"`
+	Pending int64                     `json:"pending"`
+	Claimed int64                     `json:"claimed"`
+	Done    int64                     `json:"done"`
+	Failed  int64                     `json:"failed"`
+	Items   []BatchIntakeItemResponse `json:"items"`
 }
 
 // AutomationRunResponse is the API representation of one scheduled occurrence.
@@ -3459,8 +3610,11 @@ type SettingsResponse struct {
 	// ChatHibernationEnabled is the developer-mode gate for idle Chat process shutdown.
 	ChatHibernationEnabled bool `json:"chatHibernationEnabled"`
 	// VersionRefresh moves idle open sessions to a harness release installed while they ran.
-	VersionRefresh bool   `json:"versionRefresh" description:"After a harness update, idle open sessions restart on the new release instead of running the old one until they happen to restart."`
-	CodexProxyURL  string `json:"codexProxyUrl" description:"Proxy for newly launched Codex processes. Empty preserves the launch environment."`
+	VersionRefresh bool `json:"versionRefresh" description:"After a harness update, idle open sessions restart on the new release instead of running the old one until they happen to restart."`
+	// BackgroundCI gates PR event subscriptions: new watches are refused while
+	// it is off, so a machine that never opted in keeps today's behavior.
+	BackgroundCI  bool   `json:"backgroundCi" description:"Allow sessions to subscribe to exact-head PR CI events and be woken once when the event lands."`
+	CodexProxyURL string `json:"codexProxyUrl" description:"Proxy for newly launched Codex processes. Empty preserves the launch environment."`
 	// ScmProxyURL is the explicit outbound proxy for the daemon's SCM clients.
 	// Empty keeps the standard environment behavior; a set value wins over it.
 	ScmProxyURL string `json:"scmProxyUrl" description:"Outbound proxy URL (http/https/socks5/socks5h) for the daemon's GitHub and GitLab clients. Empty uses the standard proxy environment variables."`
@@ -3504,6 +3658,11 @@ type UpdateCloudOfferingRequest struct {
 
 // UpdateVersionRefreshRequest flips whether open sessions move to new harness releases.
 type UpdateVersionRefreshRequest struct {
+	Enabled *bool `json:"enabled"`
+}
+
+// UpdateBackgroundCIRequest switches Background CI.
+type UpdateBackgroundCIRequest struct {
 	Enabled *bool `json:"enabled"`
 }
 

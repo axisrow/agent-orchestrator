@@ -383,7 +383,10 @@ func (r *Runtime) Create(ctx context.Context, cfg ports.RuntimeConfig) (ports.Ru
 		}
 		err = r.createStandalone(ctx, socket, id, cfg)
 	} else {
-		_, err = r.run(ctx, newSessionArgs(id, cfg.WorkspacePath, r.shell, buildLaunchCommand(cfg))...)
+		err = runPane(ctx, cfg, func(command string) error {
+			_, err := r.run(ctx, newSessionArgs(id, cfg.WorkspacePath, r.shell, command)...)
+			return err
+		})
 	}
 	if err != nil {
 		return ports.RuntimeHandle{}, tmuxPossibleCreateFailure(
@@ -485,8 +488,10 @@ func (r *Runtime) Restart(ctx context.Context, handle ports.RuntimeHandle, cfg p
 		return ports.RuntimeHandle{}, err
 	}
 
-	launchCmd := buildLaunchCommand(cfg)
-	if _, err := r.runForSession(ctx, id, respawnPaneArgs(id, cfg.WorkspacePath, r.shell, launchCmd)...); err != nil {
+	if err := runPane(ctx, cfg, func(command string) error {
+		_, err := r.runForSession(ctx, id, respawnPaneArgs(id, cfg.WorkspacePath, r.shell, command)...)
+		return err
+	}); err != nil {
 		return ports.RuntimeHandle{}, fmt.Errorf("tmux runtime: restart session %s: %w", id, err)
 	}
 	alive, err := r.IsAlive(ctx, handle)
@@ -1049,7 +1054,7 @@ func (r *Runtime) pasteMessage(ctx context.Context, id, message string) error {
 	bufferName := fmt.Sprintf("ao-send-%d-%d", os.Getpid(), sendBufferCounter.Add(1))
 	for i, piece := range chunks(message, r.chunkSize) {
 		if _, err := r.runForSession(ctx, id, setBufferArgs(bufferName, piece, i > 0)...); err != nil {
-			return fmt.Errorf("stage buffer %s: %w", bufferName, err)
+			return fmt.Errorf("%w: stage buffer %s: %w", ports.ErrMessageNotWritten, bufferName, err)
 		}
 	}
 	if _, err := r.runForSession(ctx, id, pasteBufferArgs(id, bufferName)...); err != nil {

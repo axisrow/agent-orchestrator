@@ -7,8 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/claudecode"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/internal/sessionguard"
 )
 
 // promptBoundaryStore flips the session flipAfter after its first read: to a
@@ -245,6 +247,8 @@ func (surfaceInspectingAgent) InspectTerminalSurface(output string) ports.Termin
 		return ports.TerminalSurfaceObservation{Work: ports.TerminalSurfaceWorkActive}
 	case "surface-idle":
 		return ports.TerminalSurfaceObservation{Work: ports.TerminalSurfaceWorkIdle, Composer: ports.TerminalComposerEmpty}
+	case "surface-decision":
+		return ports.TerminalSurfaceObservation{Work: ports.TerminalSurfaceWorkBlocked}
 	default:
 		return ports.TerminalSurfaceObservation{}
 	}
@@ -253,10 +257,17 @@ func (surfaceInspectingAgent) InspectTerminalSurface(output string) ports.Termin
 // surfaceRuntime serves one fixed rendered-screen snapshot from GetStyledOutput.
 type surfaceRuntime struct {
 	*fakeRuntime
-	output string
+	output    string
+	outputErr error
 }
 
-func (r surfaceRuntime) GetStyledOutput(context.Context, ports.RuntimeHandle, int) (string, error) {
+func (r surfaceRuntime) GetStyledOutput(ctx context.Context, _ ports.RuntimeHandle, _ int) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if r.outputErr != nil {
+		return "", r.outputErr
+	}
 	return r.output, nil
 }
 
@@ -364,5 +375,158 @@ func TestSendIdleSurfaceAcceptedAfterRepaste(t *testing.T) {
 	}
 	if id, ok := domain.CoordinationDeliveryID(writes[0]); !ok || st.sessions["s1"].Metadata.ConversationCheckpointTurnID != id {
 		t.Fatal("session must end up with the delivery id accepted")
+	}
+}
+
+// claudeQuestionFrame is a rendered Claude question the real claudecode
+// inspector reads as blocked: the provider question UI with five options and
+// the navigation footer.
+const claudeQuestionFrame = "Which sample color?\n" +
+	"❯ 1. Blue\n" +
+	"     Sample A with a description\n" +
+	"     that wraps onto another row\n" +
+	"  2. Red\n" +
+	"     Sample B\n" +
+	"  3. Yellow\n" +
+	"     Sample C\n" +
+	"  4. Orange\n" +
+	"     Sample D\n" +
+	"  5. Type something else\n" +
+	"\n" +
+	"↑/↓ to navigate · enter to select · esc to cancel"
+
+func claudeIdleFrame() string {
+	rule := "\x1b[38;5;244m" + strings.Repeat("─", 48) + "\x1b[39m"
+	return rule + "\n\x1b[39m❯\u00a0\x1b[7m \x1b[0m\n" + rule + "\n⏵⏵ bypass permissions on"
+}
+
+func TestSendSemanticHoldsReportWhileSurfaceShowsDecision(t *testing.T) {
+	// The provider hook that flips the durable record to blocked has not run
+	// yet (upstream #13682's delayed hook), so the record still reads idle with
+	// a receipt left by an earlier launch — neither fact may let an automatic
+	// report paste over the live question. The refusal must be a no-write
+	// ErrAwaitingDecision so the report coordinator releases the batch unread,
+	// and once the question clears the same delivery lands exactly once.
+	st := newFakeStore()
+	rec := acceptedPastStartup("s1")
+	rec.Metadata.RuntimeHandleID = "runtime-1"
+	rec.Metadata.ConversationCheckpointState = domain.ConversationCheckpointCoordination
+	rec.Metadata.ConversationCheckpointGeneration = "launch-0"
+	rec.Metadata.ConversationCheckpointTurnID = "report-batch:color"
+	st.sessions["s1"] = rec
+	delivered := 0
+	msg := &fakeMessenger{onSend: func(_ domain.SessionID, message string) {
+		if strings.TrimSpace(message) == "" {
+			return
+		}
+		delivered++
+		current := st.sessions["s1"]
+		current.Activity.State = domain.ActivityActive
+		current.Metadata.ConversationCheckpointState = domain.ConversationCheckpointCoordination
+		current.Metadata.ConversationCheckpointGeneration = "launch-1"
+		current.Metadata.ConversationCheckpointTurnID = "report-batch:color"
+		st.sessions["s1"] = current
+	}}
+	rt := &surfaceRuntime{fakeRuntime: &fakeRuntime{}, output: claudeQuestionFrame}
+	m := newSurfaceSendTestManager(t, claudecode.New(), msg, st, rt)
+
+	err := m.SendSemantic(t.Context(), "s1", "worker finished", "report-batch:color")
+	if !errors.Is(err, ErrAwaitingDecision) || len(msg.msgs) != 0 {
+		t.Fatalf("live question: err=%v writes=%v, want ErrAwaitingDecision and no writes", err, msg.msgs)
+	}
+
+	rt.output = claudeIdleFrame()
+	if err := m.SendSemantic(t.Context(), "s1", "worker finished", "report-batch:color"); err != nil {
+		t.Fatalf("after the question clears: %v", err)
+	}
+	if delivered != 1 || len(msg.msgs) != 1 {
+		t.Fatalf("deliveries=%d writes=%v, want exactly one report delivery", delivered, msg.msgs)
+	}
+}
+
+func TestSendEndsWaitWhenSurfaceShowsPendingDecision(t *testing.T) {
+	// A question that appears after the first paste ends the acceptance wait as
+	// delivered: neither a re-paste nor an Enter may land on it. Without the
+	// blocked half of the busy-pane guard this re-pastes a second ordinary
+	// turn onto the question.
+	st := newFakeStore()
+	rec := acceptedPastStartup("s1")
+	rec.Metadata.RuntimeHandleID = "runtime-1"
+	st.sessions["s1"] = rec
+	msg := &fakeMessenger{}
+	m := newSurfaceSendTestManager(t, surfaceInspectingAgent{}, msg, st, &surfaceRuntime{fakeRuntime: &fakeRuntime{}, output: "surface-decision"})
+
+	if err := m.Send(t.Context(), "s1", "answer: yes, ship it", nil); err != nil {
+		t.Fatalf("Send: %v (a visible question is the visible delivery state)", err)
+	}
+	if writes := nonEmptyWrites(msg.msgs); len(writes) != 1 {
+		t.Fatalf("pane writes = %d (%q), want the original paste only", len(writes), writes)
+	}
+	if len(msg.msgs) != 1 {
+		t.Fatalf("all writes = %v, want no Enter nudge onto the question", msg.msgs)
+	}
+}
+
+// nudgeSafeSurfaceAgent adds the activity signals confirmActive requires to
+// the surface-inspecting fake, so the Enter-nudge path runs.
+type nudgeSafeSurfaceAgent struct{ surfaceInspectingAgent }
+
+func (nudgeSafeSurfaceAgent) EmitsSubmitActivity() bool  { return true }
+func (nudgeSafeSurfaceAgent) EmitsBlockedActivity() bool { return true }
+
+func TestConfirmActiveNudgeSkipsWhenSurfaceShowsDecision(t *testing.T) {
+	// The durable record reads idle (the blocking hook has not run), so the
+	// nudge loop reaches its Enter retry: the rendered question must hold it,
+	// because the retry's Enter would answer the decision on the user's behalf.
+	// On a readable idle surface the nudge still fires.
+	st := newFakeStore()
+	rec := acceptedPastStartup("s1")
+	rec.Metadata.RuntimeHandleID = "runtime-1"
+	st.sessions["s1"] = rec
+	rt := &surfaceRuntime{fakeRuntime: &fakeRuntime{}, output: "surface-decision"}
+	m := newSurfaceSendTestManager(t, nudgeSafeSurfaceAgent{}, &fakeMessenger{}, st, rt)
+
+	nudges := 0
+	m.confirmActiveWithNudge(t.Context(), "s1", nil, func(context.Context) (sessionguard.Outcome, error) {
+		nudges++
+		return sessionguard.Sent, nil
+	})
+	if nudges != 0 {
+		t.Fatalf("Enter nudges = %d, want none while the surface shows a question", nudges)
+	}
+
+	rt.output = "surface-idle"
+	m.confirmActiveWithNudge(t.Context(), "s1", nil, func(context.Context) (sessionguard.Outcome, error) {
+		nudges++
+		return sessionguard.Sent, nil
+	})
+	if nudges == 0 {
+		t.Fatal("an idle surface must keep the Enter nudge")
+	}
+}
+
+func TestSurfaceShowsDecisionFailsOpen(t *testing.T) {
+	// Only positive screen evidence proves a decision: an unavailable capture
+	// or a cancelled probe reports false so delivery keeps its existing
+	// behavior, and the busy-pane read fails open the same way.
+	st := newFakeStore()
+	rec := acceptedPastStartup("s1")
+	rec.Metadata.RuntimeHandleID = "runtime-1"
+	st.sessions["s1"] = rec
+	rt := &surfaceRuntime{fakeRuntime: &fakeRuntime{}, output: "surface-decision", outputErr: errors.New("capture unavailable")}
+	m := newSurfaceSendTestManager(t, surfaceInspectingAgent{}, &fakeMessenger{}, st, rt)
+
+	if m.surfaceShowsDecision(t.Context(), rec) {
+		t.Fatal("a capture error must not prove a decision")
+	}
+	if m.surfaceShowsBusyPane(t.Context(), rec) {
+		t.Fatal("a capture error must not prove a busy pane")
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	rt.outputErr = nil
+	if m.surfaceShowsDecision(ctx, rec) {
+		t.Fatal("a cancelled probe must not prove a decision")
 	}
 }

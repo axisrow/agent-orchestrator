@@ -2,11 +2,13 @@ package daemon
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	reportsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/report"
+	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
 )
 
 type reportDeliverySession struct {
@@ -72,6 +74,97 @@ func TestReportExpiryAgeFromEnv(t *testing.T) {
 	for _, tc := range cases {
 		if got := reportExpiryAgeFromEnv(func(string) string { return tc.raw }); got != tc.want {
 			t.Fatalf("reportExpiryAgeFromEnv(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestReportReplacementCannotClaimOldMailbox(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	store, err := sqlite.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if store != nil {
+			_ = store.Close()
+		}
+	})
+	if err := store.UpsertProject(ctx, domain.ProjectRecord{ID: "p", Path: "/repo/p", RegisteredAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	create := func(kind domain.SessionKind) domain.SessionRecord {
+		t.Helper()
+		rec, err := store.CreateSession(ctx, domain.SessionRecord{ProjectID: "p", Kind: kind, Mode: domain.SessionModeChat,
+			Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: now}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rec
+	}
+	worker := create(domain.KindWorker)
+	save := func(id string) {
+		t.Helper()
+		if _, err := store.CreateReport(ctx, domain.ReportRecord{ID: id, SessionID: worker.ID, ProjectID: "p", Message: id,
+			CreatedAt: now, AvailableAt: now, DeliveryState: domain.ReportPending, RepeatCount: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save("unbound")
+	first := create(domain.KindOrchestrator)
+	save("original")
+	// Neither the session replacement nor a daemon restart may rebind it.
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = sqlite.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.Activity.State = domain.ActivityExited
+	if err := store.UpdateSession(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Minute)
+	second := create(domain.KindOrchestrator)
+	save("fresh")
+	sessions := &reportDeliverySession{}
+	deps := reportsvc.CoordinatorDeps{Store: store, Delivery: reportSemanticDelivery{sessions: sessions, store: store}, Now: func() time.Time { return now }}
+	if _, err := reportsvc.NewCoordinator(deps).RunDue(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if sessions.sentID != second.ID || !strings.Contains(sessions.sentMessage, "fresh") || strings.Contains(sessions.sentMessage, "original") || strings.Contains(sessions.sentMessage, "unbound") {
+		t.Fatalf("replacement %s received %q", second.ID, sessions.sentMessage)
+	}
+	batch, err := reportsvc.NewCoordinator(deps).PreparePiggyback(ctx, second.ID)
+	if err != nil || len(batch.Reports) != 0 {
+		t.Fatalf("replacement piggyback=%+v err=%v", batch, err)
+	}
+	for id, recipient := range map[string]domain.SessionID{"original": first.ID, "unbound": ""} {
+		rec, ok, err := store.GetReport(ctx, id)
+		if err != nil || !ok || rec.RecipientSessionID != recipient || rec.DeliveryState != domain.ReportPending || rec.DeliveryAttempts != 0 || rec.LastError == "" || rec.Message != id {
+			t.Fatalf("held report=%+v err=%v", rec, err)
+		}
+	}
+	second.Activity.State = domain.ActivityExited
+	if err := store.UpdateSession(ctx, second); err != nil {
+		t.Fatal(err)
+	}
+	first.Activity.State = domain.ActivityIdle
+	if err := store.UpdateSession(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reportsvc.NewCoordinator(deps).RunDue(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if sessions.sentID != first.ID || !strings.Contains(sessions.sentMessage, "original") || strings.Contains(sessions.sentMessage, "unbound") {
+		t.Fatalf("restored recipient got %+v", sessions)
+	}
+	for id, recipient := range map[string]domain.SessionID{"original": first.ID, "fresh": second.ID} {
+		rec, ok, err := store.GetReport(ctx, id)
+		if err != nil || !ok || rec.RecipientSessionID != recipient || rec.DeliveryState != domain.ReportAcknowledged || rec.DeliveryAttempts != 1 {
+			t.Fatalf("accepted report=%+v err=%v", rec, err)
 		}
 	}
 }
