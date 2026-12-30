@@ -51,7 +51,6 @@ type Store interface {
 	MarkBatchIntakeItemStarted(context.Context, domain.BatchIntakeItemID, int64, domain.SessionID, time.Time) (bool, error)
 	CompleteBatchIntakeItem(context.Context, domain.BatchIntakeItemID, int64, domain.SessionID, time.Time) (bool, error)
 	FailBatchIntakeItem(context.Context, domain.BatchIntakeItemID, int64, string, time.Time) (bool, error)
-	ReleaseExpiredBatchIntakeItemLeases(context.Context, string, time.Time) (int64, error)
 	ReleaseBatchIntakeItem(context.Context, domain.BatchIntakeItemID, int64, string, time.Time) (bool, error)
 	ReleaseUnstartedBatchIntakeItemLeases(context.Context, string, time.Time) (int64, error)
 	ListClaimedBatchIntakeItemsWithSession(context.Context) ([]domain.BatchIntakeItem, error)
