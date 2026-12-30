@@ -32,9 +32,9 @@ test('explicit invalid values fail closed', () => {
 test('root lint gate delegates to the script and pins the CI golangci-lint version', () => {
   const root = '..';
   assert.equal(JSON.parse(readFileSync(new URL(`${root}/package.json`, import.meta.url), 'utf8')).scripts.lint, 'node scripts/go-lint.mjs');
-  assert.match(GOLANGCI_LINT_MODULE, /golangci-lint@v2\.13\.2$/);
+  assert.match(GOLANGCI_LINT_MODULE, /golangci-lint@v2\.14\.0$/);
   const goWorkflow = readFileSync(new URL(`${root}/.github/workflows/go.yml`, import.meta.url), 'utf8');
-  assert.match(goWorkflow, /version: v2\.13\.2/);
+  assert.match(goWorkflow, /version: v2\.14\.0/);
   assert.match(goWorkflow, /node --test scripts\/go-lint\.test\.mjs/);
 });
 
