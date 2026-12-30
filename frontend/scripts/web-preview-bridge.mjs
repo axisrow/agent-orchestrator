@@ -182,6 +182,7 @@ export function buildSampleApiFixtures(now = new Date()) {
 
 	return {
 		"/api/v1/settings": {
+			backgroundCi: false,
 			chatHarnesses: ["claude-code", "codex", "cursor"],
 			chatHibernationEnabled: false,
 			client: "desktop",

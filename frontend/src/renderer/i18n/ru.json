@@ -3083,6 +3083,7 @@
 	"displayStatus.reviewFailed": "Ошибка ревью",
 	"displayStatus.reviewPending": "Ревью ожидается",
 	"displayStatus.draft": "Черновик",
+	"displayStatus.waitingForCi": "Ожидание CI",
 	"displayStatus.ciFailing": "Ошибки CI",
 	"displayStatus.commented": "Есть комментарии",
 	"displayStatus.changesRequested": "Запрошены изменения",

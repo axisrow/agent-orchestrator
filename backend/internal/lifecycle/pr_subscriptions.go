@@ -23,7 +23,10 @@ type prSubscriptionStore interface {
 // path — the watcher that already polls PRs — and delivers a wake through the
 // same nudge contract the CI-failure reactions use, so there is no second
 // dispatcher. Watches from any session on this PR are evaluated here, because
-// the PR owner is the observed session.
+// the PR owner is the observed session. That also names the ceiling: the
+// observer skips terminated owner sessions, so a watch on their PR fires only
+// after the owner is restored (exited owners keep being observed); until then
+// the watch stays open, holding one of the session's slots.
 func (m *Manager) applyPRSubscriptions(ctx context.Context, o ports.SCMObservation) error {
 	prURL := firstSCMNonEmpty(o.PR.URL, o.PR.HTMLURL)
 	if prURL == "" {
@@ -91,13 +94,13 @@ func (m *Manager) evaluatePRSubscription(
 		if prHead == "" || prHead == watched {
 			return nil
 		}
-		return m.supersedePRSubscription(ctx, store, sub, o, prURL, prLabel, prHead, watched, now)
+		return m.supersedePRSubscription(ctx, store, sub, prURL, prLabel, prHead, watched, now)
 	case prHead == watched:
 		// No per-commit CI attribution; the aggregate summary is the current
 		// head's, which is the watched one.
 		return m.concludePRSubscription(ctx, store, sub, o, prURL, prLabel, ci, watched, now)
 	case prHead != "":
-		return m.supersedePRSubscription(ctx, store, sub, o, prURL, prLabel, prHead, watched, now)
+		return m.supersedePRSubscription(ctx, store, sub, prURL, prLabel, prHead, watched, now)
 	}
 	return nil
 }
@@ -158,7 +161,7 @@ func (m *Manager) concludePRSubscription(
 		return nil
 	}
 	event = subscribed
-	return m.firePRSubscription(ctx, store, sub, o, prURL, event, summary, watched, now)
+	return m.firePRSubscription(ctx, store, sub, prURL, event, summary, watched, now)
 }
 
 // watchEventMatches reports whether a subscribed event fires for an observed
@@ -176,12 +179,11 @@ func (m *Manager) supersedePRSubscription(
 	ctx context.Context,
 	store prSubscriptionStore,
 	sub domain.PRSubscription,
-	o ports.SCMObservation,
 	prURL, prLabel, prHead, watched string,
 	now time.Time,
 ) error {
 	summary := fmt.Sprintf("%s now points to %s. The watched commit %s was superseded.", prLabel, shortCommitSHA(prHead), shortCommitSHA(watched))
-	return m.firePRSubscription(ctx, store, sub, o, prURL, domain.PREventSuperseded, summary, watched, now)
+	return m.firePRSubscription(ctx, store, sub, prURL, domain.PREventSuperseded, summary, watched, now)
 }
 
 // firePRSubscription delivers a watch wake once through the shared nudge
@@ -193,7 +195,6 @@ func (m *Manager) firePRSubscription(
 	ctx context.Context,
 	store prSubscriptionStore,
 	sub domain.PRSubscription,
-	o ports.SCMObservation,
 	prURL string,
 	event domain.PRSubscriptionEvent,
 	summary, watched string,

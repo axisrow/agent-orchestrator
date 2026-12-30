@@ -240,13 +240,13 @@ type Service struct {
 	hostRole domain.HostRole
 	// githubRepos lets ClaimPR accept a PR on the repository a github.com
 	// trusted origin or canonical repo resolves to after a rename or transfer.
-	githubRepos         ports.GitHubRepositoryResolver
-	tracker             ports.Tracker
-	clock               func() time.Time
+	githubRepos ports.GitHubRepositoryResolver
+	tracker     ports.Tracker
+	clock       func() time.Time
 	// backgroundCI gates new PR watches: nil, or a false return, refuses to
 	// create one so a machine that never opted in keeps today's behavior.
-	backgroundCI         func(context.Context) bool
-	dataDir              string
+	backgroundCI        func(context.Context) bool
+	dataDir             string
 	telemetry           ports.EventSink
 	logger              *slog.Logger
 	backgroundContext   context.Context

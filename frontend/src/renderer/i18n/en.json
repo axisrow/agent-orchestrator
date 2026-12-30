@@ -2761,6 +2761,7 @@
 	"displayStatus.reviewFailed": "Review failed",
 	"displayStatus.reviewPending": "Review pending",
 	"displayStatus.draft": "Draft",
+	"displayStatus.waitingForCi": "Waiting for CI",
 	"displayStatus.ciFailing": "CI failing",
 	"displayStatus.commented": "Commented",
 	"displayStatus.changesRequested": "Changes requested",

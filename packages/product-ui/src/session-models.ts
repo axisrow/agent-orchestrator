@@ -82,6 +82,7 @@ export const DISPLAY_STATUSES = [
 	"Review failed",
 	"Review pending",
 	"Draft",
+	"Waiting for CI",
 	"CI failing",
 	"Commented",
 	"Changes requested",

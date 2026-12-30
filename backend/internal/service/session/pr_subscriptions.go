@@ -90,6 +90,13 @@ func (s *Service) CreatePRSubscription(ctx context.Context, id domain.SessionID,
 	} else {
 		expectedHeadSHA = strings.ToLower(strings.TrimSpace(pr.HeadSHA))
 	}
+	if expectedHeadSHA == "" {
+		// A watch with no head can never evaluate: the observation compare has
+		// nothing to match, so it would silently hold one of the session's
+		// slots forever. The PR row has not been enriched yet; a later create
+		// after the observer's first read will know the head.
+		return CreatePRSubscriptionResult{}, apierr.Invalid("PR_HEAD_UNKNOWN", "The PR's head commit is not known yet. Refresh the PR and try again, or pass headSha.", nil)
+	}
 
 	sub := domain.PRSubscription{
 		ID:        "sub_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
@@ -192,7 +199,7 @@ func (s *Service) resolvePRForSubscription(ctx context.Context, rec domain.Sessi
 		}
 		nums := make([]string, len(open))
 		for i, pr := range open {
-			nums[i] = "#"+strconv.Itoa(pr.Number)
+			nums[i] = "#" + strconv.Itoa(pr.Number)
 		}
 		return domain.PullRequest{}, apierr.Invalid("PR_AMBIGUOUS", "Multiple open PRs on this session ("+strings.Join(nums, ", ")+"). Pass pr to choose one.", nil)
 	}

@@ -114,10 +114,31 @@ func TestCreatePRSubscriptionRejectsBadInput(t *testing.T) {
 	}
 }
 
+func TestCreatePRSubscriptionRefusesAnUnresolvableHead(t *testing.T) {
+	st := newFakeStore()
+	st.sessions["w-1"] = subscriptionSession("w-1")
+	// A PR row the enricher has not filled in yet: no head to watch. Creating
+	// the watch anyway would give it an empty head that never evaluates while
+	// silently holding one of the session's 25 slots.
+	st.prs["w-1"] = []domain.PullRequest{{URL: "https://github.com/o/r/pull/1", SessionID: "w-1", Number: 1}}
+	svc := subscriptionService(st, true)
+
+	_, err := svc.CreatePRSubscription(context.Background(), "w-1", CreatePRSubscriptionInput{
+		Events: []domain.PRSubscriptionEvent{domain.PREventCIFinished},
+	})
+	var apiErr *apierr.Error
+	if !errors.As(err, &apiErr) || apiErr.Code != "PR_HEAD_UNKNOWN" {
+		t.Fatalf("err = %v, want PR_HEAD_UNKNOWN", err)
+	}
+	if len(st.subscriptions) != 0 {
+		t.Fatalf("unresolvable head stored %d subscriptions", len(st.subscriptions))
+	}
+}
+
 func TestCancelPRSubscriptionIsOwnerScoped(t *testing.T) {
 	st := newFakeStore()
 	st.sessions["w-1"] = subscriptionSession("w-1")
-	st.prs["w-1"] = []domain.PullRequest{{URL: "https://github.com/o/r/pull/1", SessionID: "w-1", Number: 1}}
+	st.prs["w-1"] = []domain.PullRequest{{URL: "https://github.com/o/r/pull/1", SessionID: "w-1", Number: 1, HeadSHA: "a111111111111111111111111111111111111111"}}
 	svc := subscriptionService(st, true)
 
 	created, err := svc.CreatePRSubscription(context.Background(), "w-1", CreatePRSubscriptionInput{

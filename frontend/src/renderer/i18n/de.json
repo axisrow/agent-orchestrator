@@ -2309,6 +2309,7 @@
 	"displayStatus.reviewFailed": "Review fehlgeschlagen",
 	"displayStatus.reviewPending": "Review ausstehend",
 	"displayStatus.draft": "Entwurf",
+	"displayStatus.waitingForCi": "Warten auf CI",
 	"displayStatus.ciFailing": "Prüfungen fehlgeschlagen",
 	"displayStatus.commented": "Kommentiert",
 	"displayStatus.changesRequested": "Änderungen angefordert",

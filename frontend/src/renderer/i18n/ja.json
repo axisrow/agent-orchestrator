@@ -2309,6 +2309,7 @@
 	"displayStatus.reviewFailed": "レビュー失敗",
 	"displayStatus.reviewPending": "レビュー保留中",
 	"displayStatus.draft": "ドラフト",
+	"displayStatus.waitingForCi": "CI を待機中",
 	"displayStatus.ciFailing": "チェック失敗",
 	"displayStatus.commented": "コメント済み",
 	"displayStatus.changesRequested": "変更要求あり",

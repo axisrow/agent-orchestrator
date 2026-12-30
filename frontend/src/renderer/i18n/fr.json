@@ -2342,6 +2342,7 @@
 	"displayStatus.reviewFailed": "Échec de la revue",
 	"displayStatus.reviewPending": "Revue en attente",
 	"displayStatus.draft": "Brouillon",
+	"displayStatus.waitingForCi": "En attente de la CI",
 	"displayStatus.ciFailing": "Vérifications en échec",
 	"displayStatus.commented": "Commenté",
 	"displayStatus.changesRequested": "Modifications demandées",

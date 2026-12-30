@@ -2342,6 +2342,7 @@
 	"displayStatus.reviewFailed": "Falha na revisão",
 	"displayStatus.reviewPending": "Revisão pendente",
 	"displayStatus.draft": "Rascunho",
+	"displayStatus.waitingForCi": "Aguardando CI",
 	"displayStatus.ciFailing": "Verificações falhando",
 	"displayStatus.commented": "Comentado",
 	"displayStatus.changesRequested": "Alterações solicitadas",

@@ -618,11 +618,15 @@ func (f *fakeStore) ListActivePRSubscriptions(context.Context) ([]domain.PRSubsc
 }
 
 func (f *fakeStore) ListActivePRSubscriptionsBySession(_ context.Context, sessionID domain.SessionID) ([]domain.PRSubscription, error) {
-	return f.listSubscriptions(func(sub domain.PRSubscription) bool { return sub.SessionID == sessionID && sub.Status == domain.PRSubscriptionActive }), nil
+	return f.listSubscriptions(func(sub domain.PRSubscription) bool {
+		return sub.SessionID == sessionID && sub.Status == domain.PRSubscriptionActive
+	}), nil
 }
 
 func (f *fakeStore) ListActivePRSubscriptionsByPR(_ context.Context, prURL string) ([]domain.PRSubscription, error) {
-	return f.listSubscriptions(func(sub domain.PRSubscription) bool { return sub.PRURL == prURL && sub.Status == domain.PRSubscriptionActive }), nil
+	return f.listSubscriptions(func(sub domain.PRSubscription) bool {
+		return sub.PRURL == prURL && sub.Status == domain.PRSubscriptionActive
+	}), nil
 }
 
 func (f *fakeStore) listSubscriptions(keep func(domain.PRSubscription) bool) []domain.PRSubscription {

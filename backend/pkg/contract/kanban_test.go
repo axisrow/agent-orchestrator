@@ -906,6 +906,16 @@ func TestDeriveKanbanPresentationWaitingForCI(t *testing.T) {
 			want:       contract.DisplayWaitingForCI,
 		},
 		{
+			// The session-status pipeline deliberately ranks a required review
+			// above the wait; the needs-review column must read the same facts
+			// the same way instead of erasing the review gate.
+			name:       "a required review keeps its phrase over the wait",
+			session:    contract.KanbanSessionFacts{SessionFacts: contract.SessionFacts{Activity: contract.ActivityIdle}},
+			pr:         contract.KanbanPRFacts{URL: "pr/1", CI: contract.CIPending, WatchingCI: true, Review: contract.ReviewRequired},
+			wantColumn: contract.KanbanNeedsReview,
+			want:       contract.DisplayNeedsHumanReview,
+		},
+		{
 			name:       "pending checks on a watched mergeable pr are not success",
 			session:    contract.KanbanSessionFacts{SessionFacts: contract.SessionFacts{Activity: contract.ActivityIdle}},
 			pr:         contract.KanbanPRFacts{URL: "pr/1", Mergeability: contract.MergeMergeable, CI: contract.CIPending, WatchingCI: true},

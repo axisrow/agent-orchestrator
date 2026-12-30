@@ -12,8 +12,8 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/gen"
 )
 
-// prSubscriptionStore returns
-// ErrPRSubscriptionLimitReached when a session already holds
+// CreatePRSubscription stores a new active watch, returning
+// ErrPRSubscriptionLimitReached when the session already holds
 // domain.MaxActivePRSubscriptions active watches.
 func (s *Store) CreatePRSubscription(ctx context.Context, sub domain.PRSubscription) (domain.PRSubscription, error) {
 	events, err := json.Marshal(sub.Events)
@@ -50,6 +50,7 @@ func (s *Store) CreatePRSubscription(ctx context.Context, sub domain.PRSubscript
 	return prSubscriptionFromRow(row), nil
 }
 
+// GetPRSubscription reads one watch by id; ok=false when it does not exist.
 func (s *Store) GetPRSubscription(ctx context.Context, id string) (domain.PRSubscription, bool, error) {
 	row, err := s.qr.GetPRSubscription(ctx, id)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -61,6 +62,8 @@ func (s *Store) GetPRSubscription(ctx context.Context, id string) (domain.PRSubs
 	return prSubscriptionFromRow(row), true, nil
 }
 
+// ListPRSubscriptionsBySession returns every watch the session holds, closed
+// ones included, newest first.
 func (s *Store) ListPRSubscriptionsBySession(ctx context.Context, sessionID domain.SessionID) ([]domain.PRSubscription, error) {
 	rows, err := s.qr.ListPRSubscriptionsBySession(ctx, sessionID)
 	if err != nil {
@@ -73,6 +76,8 @@ func (s *Store) ListPRSubscriptionsBySession(ctx context.Context, sessionID doma
 	return out, nil
 }
 
+// ListActivePRSubscriptionsBySession returns the session's watches that are
+// still open, newest first.
 func (s *Store) ListActivePRSubscriptionsBySession(ctx context.Context, sessionID domain.SessionID) ([]domain.PRSubscription, error) {
 	rows, err := s.qr.ListActivePRSubscriptionsBySession(ctx, sessionID)
 	if err != nil {
@@ -85,6 +90,8 @@ func (s *Store) ListActivePRSubscriptionsBySession(ctx context.Context, sessionI
 	return out, nil
 }
 
+// ListActivePRSubscriptionsByPR returns the watches any session holds on one
+// PR, oldest first, so evaluation reaches them in creation order.
 func (s *Store) ListActivePRSubscriptionsByPR(ctx context.Context, prURL string) ([]domain.PRSubscription, error) {
 	rows, err := s.qr.ListActivePRSubscriptionsByPR(ctx, prURL)
 	if err != nil {
@@ -111,6 +118,8 @@ func (s *Store) ListActivePRSubscriptions(ctx context.Context) ([]domain.PRSubsc
 	return out, nil
 }
 
+// UpdatePRSubscriptionBaseline persists the watch's durable evaluation
+// bookkeeping, leaving the watch open.
 func (s *Store) UpdatePRSubscriptionBaseline(ctx context.Context, id string, baseline domain.PRSubscriptionBaseline) error {
 	data, err := json.Marshal(baseline)
 	if err != nil {

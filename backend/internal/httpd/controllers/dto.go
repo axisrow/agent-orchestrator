@@ -3593,8 +3593,8 @@ type SettingsResponse struct {
 	VersionRefresh bool `json:"versionRefresh" description:"After a harness update, idle open sessions restart on the new release instead of running the old one until they happen to restart."`
 	// BackgroundCI gates PR event subscriptions: new watches are refused while
 	// it is off, so a machine that never opted in keeps today's behavior.
-	BackgroundCI   bool   `json:"backgroundCi" description:"Allow sessions to subscribe to exact-head PR CI events and be woken once when the event lands."`
-	CodexProxyURL  string `json:"codexProxyUrl" description:"Proxy for newly launched Codex processes. Empty preserves the launch environment."`
+	BackgroundCI  bool   `json:"backgroundCi" description:"Allow sessions to subscribe to exact-head PR CI events and be woken once when the event lands."`
+	CodexProxyURL string `json:"codexProxyUrl" description:"Proxy for newly launched Codex processes. Empty preserves the launch environment."`
 	// ScmProxyURL is the explicit outbound proxy for the daemon's SCM clients.
 	// Empty keeps the standard environment behavior; a set value wins over it.
 	ScmProxyURL string `json:"scmProxyUrl" description:"Outbound proxy URL (http/https/socks5/socks5h) for the daemon's GitHub and GitLab clients. Empty uses the standard proxy environment variables."`

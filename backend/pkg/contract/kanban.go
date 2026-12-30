@@ -511,12 +511,25 @@ func changesRequestedOn(pr KanbanPRFacts) bool {
 // waitingOnWatchedCI reports an idle worker whose watched exact-head check is
 // still pending. The display functions order their cases so every phrase they
 // render -- fixing CI, addressing comments, a standing changes request, live
-// comments, a review pass -- keeps its place ahead of the wait; merge
-// conflicts need a fix, not a wait.
+// comments, a review pass -- keeps its place ahead of the wait, and the
+// remaining review facts align with the session-status pipeline: a required
+// review, a standing changes request, unresolved comments, a running AO
+// review pass, and merge conflicts each outrank the wait. Only the draft
+// reading folds those provider facts into one phrase, so there the pending
+// checks -- the live fact on top of it -- speak instead.
 func waitingOnWatchedCI(session KanbanSessionFacts, pr KanbanPRFacts) bool {
-	return session.Activity == ActivityIdle &&
-		pr.CI == CIPending && pr.WatchingCI &&
-		pr.Mergeability != MergeConflicting
+	if session.Activity != ActivityIdle || pr.CI != CIPending || !pr.WatchingCI {
+		return false
+	}
+	if pr.Mergeability == MergeConflicting {
+		return false
+	}
+	if pr.Draft {
+		return true
+	}
+	return pr.Review != ReviewChangesRequest && pr.Review != ReviewRequired &&
+		!pr.ExternalReview.Comments && !pr.ExternalReview.ChangesRequested &&
+		!pr.ReviewRun.Running && !pr.ReviewRun.ChangesRequested
 }
 
 // readyDisplayStatus reports how the PR landed, or what is left between an
