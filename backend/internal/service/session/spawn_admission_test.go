@@ -68,7 +68,7 @@ func (c *identityCommander) Spawn(ctx context.Context, cfg ports.SpawnConfig) (d
 }
 
 func (c *seedRowCommander) Spawn(ctx context.Context, cfg ports.SpawnConfig) (domain.SessionRecord, int, int, error) {
-	rec, err := c.store.CreateSession(ctx, domain.SessionRecord{ProjectID: cfg.ProjectID, Kind: cfg.Kind, Harness: cfg.Harness, IssueID: cfg.IssueID, ReviewOnly: cfg.ReviewOnly, CreatedAt: c.now, UpdatedAt: c.now})
+	rec, err := c.store.CreateSession(ctx, domain.SessionRecord{ProjectID: cfg.ProjectID, Kind: cfg.Kind, Harness: cfg.Harness, IssueID: cfg.IssueID, ReviewOnly: cfg.ReviewOnly, Metadata: domain.SessionMetadata{TaskRole: cfg.TaskRole}, CreatedAt: c.now, UpdatedAt: c.now})
 	if err != nil {
 		return domain.SessionRecord{}, 0, 0, err
 	}
@@ -491,11 +491,11 @@ func TestSpawnIssueAllowsIndependentScopes(t *testing.T) {
 		taskRole   domain.TaskRole
 	}{
 		{"reviewer holder, development spawn", &domain.SessionRecord{ID: "rev-1", ProjectID: "mer", Kind: domain.KindWorker, ReviewOnly: true, IssueID: "github:acme/repo#12", Activity: idle}, false, ""},
-		{"QA holder, development spawn", &domain.SessionRecord{ID: "qa-1", ProjectID: "mer", Kind: domain.KindWorker, ReviewOnly: true, IssueID: "github:acme/repo#12"}, false, ""},
+		{"QA holder, development spawn", &domain.SessionRecord{ID: "qa-1", ProjectID: "mer", Kind: domain.KindWorker, IssueID: "github:acme/repo#12", Metadata: domain.SessionMetadata{TaskRole: domain.TaskRoleQA}}, false, ""},
 		{"orchestrator holder, development spawn", &domain.SessionRecord{ID: "orch-1", ProjectID: "mer", Kind: domain.KindOrchestrator, IssueID: "github:acme/repo#12"}, false, ""},
 		{"development holder, review-only spawn", &domain.SessionRecord{ID: "mer-2", ProjectID: "mer", Kind: domain.KindWorker, IssueID: "github:acme/repo#12", Activity: idle}, true, ""},
-		{"development holder, QA spawn", &domain.SessionRecord{ID: "mer-2", ProjectID: "mer", Kind: domain.KindWorker, IssueID: "github:acme/repo#12", Activity: idle}, true, domain.TaskRoleQA},
-		{"reviewer holder, QA spawn", &domain.SessionRecord{ID: "rev-1", ProjectID: "mer", Kind: domain.KindWorker, ReviewOnly: true, IssueID: "github:acme/repo#12"}, true, domain.TaskRoleQA},
+		{"development holder, QA spawn", &domain.SessionRecord{ID: "mer-2", ProjectID: "mer", Kind: domain.KindWorker, IssueID: "github:acme/repo#12", Activity: idle}, false, domain.TaskRoleQA},
+		{"reviewer holder, QA spawn", &domain.SessionRecord{ID: "rev-1", ProjectID: "mer", Kind: domain.KindWorker, ReviewOnly: true, IssueID: "github:acme/repo#12"}, false, domain.TaskRoleQA},
 		{"reviewer holder, review-only spawn", &domain.SessionRecord{ID: "rev-1", ProjectID: "mer", Kind: domain.KindWorker, ReviewOnly: true, IssueID: "github:acme/repo#12"}, true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -633,6 +633,7 @@ func TestSpawnIssueIdentityPreservedForIndependentScopes(t *testing.T) {
 		{"reviewer without prefetched context", ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IssueID: domain.IssueID("12"), ReviewOnly: true}, ""},
 		{"reviewer with prefetched context", ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IssueID: domain.IssueID("12"), ReviewOnly: true, IssueContext: "Issue 12 facts"}, "Issue 12 facts"},
 		{"QA pass with prefetched context", ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IssueID: domain.IssueID("12"), ReviewOnly: true, TaskRole: domain.TaskRoleQA, IssueContext: "Issue 12 facts"}, "Issue 12 facts"},
+		{"public QA shape without prefetched context", ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IssueID: domain.IssueID("12"), TaskRole: domain.TaskRoleQA}, ""},
 		{"orchestrator without prefetched context", ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindOrchestrator, IssueID: domain.IssueID("12")}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -672,26 +673,41 @@ func TestSpawnReviewOnlyMarkerDoesNotBlockDevelopmentAfterRestart(t *testing.T) 
 	}
 }
 
-// A QA task that is not review-only cannot hold an issue: TaskRole is not
-// persisted, so such a row would read as development ownership after a
-// restart and falsely refuse authorized development. The refusal is explicit;
-// the QA launcher's review-only shape and issue-free QA tasks are unaffected.
-func TestSpawnQATaskWithoutReviewOnlyCannotHoldIssue(t *testing.T) {
-	svc, cmd := newIssueAdmissionService(t, nil, false)
-	cfg := ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IssueID: domain.IssueID("12"), TaskRole: domain.TaskRoleQA}
-	_, _, _, err := svc.Spawn(context.Background(), cfg)
-	if got := refusal(err); got == nil || got.Code != "SPAWN_ISSUE_QA_SCOPE_UNSUPPORTED" {
-		t.Fatalf("refusal = %+v, err = %v", got, err)
+// The public QA shape (taskRole qa, reviewOnly false, with an issue id, with
+// or without a claim) stays admitted, its task role survives a restart on the
+// persisted row, and it never blocks later authorized development.
+func TestSpawnQARolePersistedAcrossRestartAndDoesNotBlockDevelopment(t *testing.T) {
+	st := sqlitetest.MustOpen(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := st.UpsertProject(ctx, domain.ProjectRecord{ID: "mer", Path: "/tmp/mer", RepoOriginURL: "https://github.com/acme/repo", RegisteredAt: now}); err != nil {
+		t.Fatal(err)
 	}
-	if cmd.spawnCalls != 0 {
-		t.Fatalf("spawned %d session(s) for an unsupported combination", cmd.spawnCalls)
+	svc := NewWithDeps(Deps{Manager: &seedRowCommander{store: st, now: now}, Store: st})
+	qa, _, _, err := svc.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IssueID: domain.IssueID("12"), TaskRole: domain.TaskRoleQA})
+	if err != nil {
+		t.Fatalf("QA spawn: %v", err)
 	}
-	st := newFakeStore()
-	st.projects["mer"] = domain.ProjectRecord{ID: "mer", RepoOriginURL: "https://github.com/acme/repo"}
-	claimSvc := NewWithDeps(Deps{Manager: &fakeCommander{}, Store: st, SCM: openAdmissionPR(), PRClaimer: &fakePRClaimer{}})
-	_, _, _, err = claimSvc.Spawn(context.Background(), ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IssueID: domain.IssueID("12"), TaskRole: domain.TaskRoleQA, Claim: &ports.SpawnClaim{PR: "7"}})
-	if got := refusal(err); got == nil || got.Code != "SPAWN_ISSUE_QA_SCOPE_UNSUPPORTED" {
-		t.Fatalf("claim variant = %+v, err = %v", got, err)
+	row, ok, err := st.GetSession(ctx, qa.ID)
+	if err != nil || !ok || row.Metadata.TaskRole != domain.TaskRoleQA {
+		t.Fatalf("QA row taskRole = %q (%v %v), want the persisted qa stamp", row.Metadata.TaskRole, ok, err)
+	}
+	claimed := &ports.SpawnClaim{PR: "7"}
+	claimSvc := NewWithDeps(Deps{Manager: &seedRowCommander{store: st, now: now}, Store: st, SCM: openAdmissionPR(), PRClaimer: &fakePRClaimer{}})
+	if _, _, _, err := claimSvc.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IssueID: domain.IssueID("12"), TaskRole: domain.TaskRoleQA, Claim: claimed}); err != nil {
+		t.Fatalf("QA claim spawn: %v", err)
+	}
+	if claimed.URL != admissionPR {
+		t.Fatalf("claim = %+v, want the PR claimed", claimed)
+	}
+	fresh := NewWithDeps(Deps{Manager: &seedRowCommander{store: st, now: now}, Store: st})
+	dev, _, _, err := fresh.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IssueID: domain.IssueID("12")})
+	if err != nil {
+		t.Fatalf("authorized development refused by QA rows: %v", err)
+	}
+	_, _, _, err = fresh.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IssueID: domain.IssueID("12")})
+	if got := refusal(err); got == nil || got.Code != "SPAWN_ISSUE_ALREADY_OWNED" || got.Details["ownerSessionId"] != string(dev.ID) {
+		t.Fatalf("same-scope duplicate = %+v, err = %v, want the development holder", got, err)
 	}
 }
 
@@ -722,7 +738,6 @@ func TestSpawnIssueConcurrentIndependentScopes(t *testing.T) {
 			cfg := ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IssueID: domain.IssueID("12")}
 			if i >= perScope {
 				cfg.TaskRole = domain.TaskRoleQA
-				cfg.ReviewOnly = true
 			}
 			_, _, _, err := svc.Spawn(ctx, cfg)
 			results <- struct {

@@ -80,6 +80,7 @@ var forkLocalMigrations = []string{
 	"review_run_started_at",
 	"batch_intake",
 	"batch_intake_plan_facts",
+	"session_task_role",
 	// "app_settings_scm_proxy_url" first shipped as 9014 in open PR #116; PR
 	// #113 claimed the same number in flight, so the file renumbered to 9015
 	// before merge (neither number reached an install).

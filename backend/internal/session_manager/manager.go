@@ -6406,7 +6406,7 @@ func seedRecord(cfg ports.SpawnConfig, projectConfig domain.ProjectConfig, userC
 		// Resolved before this point and persisted here. There is no UPDATE
 		// statement that can change it afterwards.
 		Mode:              domain.NormalizeSessionMode(cfg.RequestedMode),
-		Metadata:          domain.SessionMetadata{Permissions: permissions},
+		Metadata:          domain.SessionMetadata{Permissions: permissions, TaskRole: cfg.TaskRole},
 		RequestedOutput:   cfg.RequestedOutput,
 		OutputType:        domain.SessionOutputNone,
 		AutoReviewEnabled: (projectConfig.AutoReview || cfg.ReviewOnly) && !cfg.AutoReviewOff,

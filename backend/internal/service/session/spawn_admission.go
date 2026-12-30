@@ -127,28 +127,19 @@ func developmentSpawnScope(cfg ports.SpawnConfig) bool {
 	return cfg.Kind != domain.KindOrchestrator && !cfg.ReviewOnly && cfg.TaskRole.WithDefault() == domain.TaskRoleImplementation
 }
 
-// refuseAmbiguousIssueScope rejects a QA task that is not review-only yet
-// claims an issue. TaskRole travels with the task and is not persisted, so
-// such a session row cannot be told from development ownership later and
-// would falsely refuse authorized development after a restart; in the
-// existing role model QA tasks are review-only sessions (the QA launcher's
-// shape), and their issue stays on the row without blocking development.
-// The issue id itself is never stripped: prompt identity, AO_ISSUE_ID and the
-// row marker are preserved for every admitted scope.
-func refuseAmbiguousIssueScope(cfg ports.SpawnConfig) error {
-	if cfg.IssueID == "" || cfg.ReviewOnly || cfg.Kind == domain.KindOrchestrator || cfg.TaskRole.WithDefault() != domain.TaskRoleQA {
-		return nil
-	}
-	return apierr.Invalid("SPAWN_ISSUE_QA_SCOPE_UNSUPPORTED", "a qa task that is not review-only cannot hold an issue: set reviewOnly for acceptance work, or drop the issueId", map[string]any{"taskRole": string(domain.TaskRoleQA)})
-}
-
 // issueAdmissionGuardsDevelopment reports whether a session counts as
 // development work on an issue for duplicate admission. ReviewOnly sessions
 // (reviewer and QA passes) and orchestrators carry intentionally independent
 // scopes; ports.SpawnConfig.TaskRole travels with the task and is not
 // persisted, so the session row can only show review-only.
+// issueAdmissionGuardsDevelopment reports whether a session counts as
+// development work on an issue for duplicate admission. The spawn-time task
+// role is persisted on the row (sessions.task_role, spawn-fixed), so a QA
+// holder is recognizable after a restart; review-only and orchestrator rows
+// carry their scopes on ReviewOnly and Kind. All three are intentionally
+// independent of development and never block this admission.
 func issueAdmissionGuardsDevelopment(sess domain.SessionRecord) bool {
-	return !sess.ReviewOnly && sess.Kind != domain.KindOrchestrator
+	return !sess.ReviewOnly && sess.Kind != domain.KindOrchestrator && sess.Metadata.TaskRole.WithDefault() != domain.TaskRoleQA
 }
 
 // issueAdmissionLockKey reports the per-issue lock key for an issue-only

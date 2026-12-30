@@ -824,6 +824,7 @@ type Session struct {
 	ProviderBaseURL                  string
 	ProviderModel                    string
 	ProvisionAttempts                sql.NullString
+	TaskRole                         domain.TaskRole
 }
 
 type SessionAgentAccount struct {
