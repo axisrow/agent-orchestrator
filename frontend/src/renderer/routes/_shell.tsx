@@ -1300,6 +1300,7 @@ const replacementErrorCount = Object.keys(orchestratorReplacementErrors).length;
 	const shellContextValue = useMemo(
 		() => ({
 			daemonStatus,
+			remoteHosts,
 			workspaceStartupState,
 			cloneProject,
 			createProject,
@@ -1312,6 +1313,7 @@ const replacementErrorCount = Object.keys(orchestratorReplacementErrors).length;
 			cloneProject,
 			createProject,
 			daemonStatus,
+			remoteHosts,
 			initializeProjectRepository,
 			openProjectSettings,
 			openProject,
