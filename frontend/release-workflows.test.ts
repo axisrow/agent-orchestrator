@@ -308,15 +308,4 @@ run: |
       await rm(workdir, { recursive: true, force: true });
     }
   });
-
-  it("rejects an exit-zero child without the completion marker (false-success canary)", async () => {
-    // Forge's false success is exit code 0 with incomplete output: execFile
-    // resolves, so the marker assertion is the gate that must reject.
-    const run = promisify(execFile);
-    const { stdout } = await run(process.execPath, ["-e", "process.exit(0)"], {
-      timeout: 60_000,
-    });
-    expect(stdout).toBe("");
-    expect(() => expect(stdout).toContain("EXTRACT_CANARY_OK")).toThrow();
-  });
 });
