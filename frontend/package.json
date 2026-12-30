@@ -22,6 +22,8 @@
 		"predev": "npm run build:daemon -- --dev && node ./scripts/build-wake-helper.mjs --if-supported && node ./scripts/ensure-browser-runtime.mjs && npm run build:acp-runtime",
 		"dev": "electron-forge start",
 		"dev:web": "node ./scripts/dev-web.mjs",
+		"web:preview": "node ./scripts/web-capture.mjs --serve",
+		"web:capture": "node ./scripts/web-capture.mjs",
 		"build": "npm run package",
 		"prepackage": "node ./scripts/check-package-node.mjs && npm run build:daemon && npm run build:tmux && npm run browser-runtime:prepare && npm run build:acp-runtime",
 		"package": "electron-forge package",

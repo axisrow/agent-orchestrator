@@ -22,3 +22,12 @@ export interface SshTarget {
 }
 
 export type ReadSshHost = (target: SshTarget) => Promise<HostSnapshot | null>;
+
+// One opened bridge carries one session's terminal frames in both directions.
+export interface SshTerminalBridge {
+	open(target: SshTarget, sessionId: string): Promise<number | null>;
+	send(id: number, frame: string): void;
+	close(id: number): void;
+	/** A null frame means the SSH channel ended; sshFailed is set when ssh itself reported the failure. */
+	onFrame(id: number, listener: (frame: string | null, sshFailed?: boolean) => void): () => void;
+}

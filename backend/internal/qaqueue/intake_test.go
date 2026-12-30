@@ -298,3 +298,52 @@ func TestBatchSurvivesReconnectAndStaleAttemptCannotComplete(t *testing.T) {
 		t.Fatalf("final rollup = %+v err=%v, want %+v", rollup, err, want)
 	}
 }
+
+func TestSettledBatchIsTerminalUnderClaimAndReplay(t *testing.T) {
+	store, dir := openIntakeStore(t)
+	ctx := context.Background()
+	plan := intakePlan(synthTasks())
+	if _, err := store.EnqueueBatchIntake(ctx, plan); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+
+	at := intakeNow
+	for i := range plan {
+		at = at.Add(time.Second)
+		item, ok, err := store.ClaimNextBatchIntakeItem(ctx, at, at.Add(time.Minute))
+		if err != nil || !ok || item.ID != plan[i].ID || item.AttemptCount != 1 {
+			t.Fatalf("claim %d: ok=%v id=%s attempt=%d err=%v, want %s once in stored order", i, ok, item.ID, item.AttemptCount, err, plan[i].ID)
+		}
+		if applied, err := store.CompleteBatchIntakeItem(ctx, item.ID, item.AttemptCount, newIntakeSession(t, store), at); err != nil || !applied {
+			t.Fatalf("complete %s: applied=%v err=%v", item.ID, applied, err)
+		}
+	}
+
+	settled, err := store.ListBatchIntakeItems(ctx, intakeBatch)
+	if err != nil || len(settled) != 150 {
+		t.Fatalf("settled rows before replay: n=%d err=%v, want 150", len(settled), err)
+	}
+	if _, ok, err := store.ClaimNextBatchIntakeItem(ctx, at.Add(time.Hour), at.Add(2*time.Hour)); err != nil || ok {
+		t.Fatalf("claim of a settled batch: ok=%v err=%v, want nothing claimable", ok, err)
+	}
+	if _, err := store.EnqueueBatchIntake(ctx, plan); err != nil {
+		t.Fatalf("replay of a settled plan: %v", err)
+	}
+
+	store = reopenIntakeStore(t, store, dir)
+	rows, err := store.ListBatchIntakeItems(ctx, intakeBatch)
+	if err != nil || len(rows) != 150 {
+		t.Fatalf("rows after replay: n=%d err=%v, want 150", len(rows), err)
+	}
+	if rollup, err := store.BatchIntakeRollup(ctx, intakeBatch); err != nil || rollup != (domain.BatchIntakeRollup{Done: 150}) {
+		t.Fatalf("settled rollup after replay = %+v err=%v, want 150 done", rollup, err)
+	}
+	for i, row := range rows {
+		if !reflect.DeepEqual(row, settled[i]) {
+			t.Fatalf("row %s changed across replay and reopen: before %+v, after %+v", row.ID, settled[i], row)
+		}
+	}
+	if _, ok, err := store.ClaimNextBatchIntakeItem(ctx, at.Add(3*time.Hour), at.Add(4*time.Hour)); err != nil || ok {
+		t.Fatalf("claim after replay and reopen: ok=%v err=%v, want still nothing claimable", ok, err)
+	}
+}

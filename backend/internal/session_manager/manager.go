@@ -5465,6 +5465,14 @@ func (m *Manager) SendSemantic(ctx context.Context, id domain.SessionID, message
 	if semanticMessageAccepted(rec, clientMessageID) {
 		return nil
 	}
+	// A rendered question the durable record does not show yet (the provider
+	// hook that flips blocked can lag) must hold an automatic report before the
+	// write, not after: the refusal stays a clean no-write error, the batch
+	// returns to the mailbox unread, and the paste's trailing Enter never
+	// answers the decision on the user's behalf (upstream #13682).
+	if m.surfaceShowsDecision(ctx, rec) {
+		return fmt.Errorf("send %s: %w", id, ErrAwaitingDecision)
+	}
 	// A surface already holding queued input would queue this batch too — the
 	// pane write would append a copy that never becomes a prompt and never
 	// credits its correlation id (fork issue #205). Refuse before writing.
@@ -5870,6 +5878,16 @@ func (m *Manager) confirmActiveWithNudge(ctx context.Context, id domain.SessionI
 		// per-poll check inside waitForActive cannot cover; a store failure
 		// inside the guard fails closed (no Enter on an unknown state).
 		if m.confirmationStopRequested(ctx, id, attempt, stop) {
+			return
+		}
+		// The durable record can still read idle while the rendered surface
+		// already shows the question (a lagging provider hook), so the screen
+		// is checked at the same boundary the guard re-reads the record: an
+		// Enter-only retry there would answer the decision (upstream #13682).
+		// A failed or missing read keeps the nudge; the guard's own just-in-time
+		// check still refuses a write it cannot prove safe.
+		if rec, found, readErr := m.store.GetSession(ctx, id); readErr == nil && found && m.surfaceShowsDecision(ctx, rec) {
+			m.logger.Info("send: surface shows a pending decision; skipping Enter nudge", "sessionID", id, "attempt", attempt)
 			return
 		}
 		nudgeOutcome, nudgeErr := nudge(ctx)
@@ -6406,7 +6424,7 @@ func seedRecord(cfg ports.SpawnConfig, projectConfig domain.ProjectConfig, userC
 		// Resolved before this point and persisted here. There is no UPDATE
 		// statement that can change it afterwards.
 		Mode:              domain.NormalizeSessionMode(cfg.RequestedMode),
-		Metadata:          domain.SessionMetadata{Permissions: permissions},
+		Metadata:          domain.SessionMetadata{Permissions: permissions, TaskRole: cfg.TaskRole},
 		RequestedOutput:   cfg.RequestedOutput,
 		OutputType:        domain.SessionOutputNone,
 		AutoReviewEnabled: (projectConfig.AutoReview || cfg.ReviewOnly) && !cfg.AutoReviewOff,

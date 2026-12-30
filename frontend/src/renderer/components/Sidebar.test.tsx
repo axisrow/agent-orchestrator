@@ -564,6 +564,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+	vi.unstubAllEnvs();
 	vi.restoreAllMocks();
 });
 
@@ -725,6 +726,7 @@ describe("Sidebar", () => {
 	});
 
 	it("keeps the Settings footer flush with the bottom edge", () => {
+		vi.stubEnv("VITE_AO_HIDE_CONNECT_MOBILE", undefined);
 		renderSidebar();
 
 		const footer = document.querySelector('[data-sidebar="footer"]');
@@ -2091,6 +2093,7 @@ describe("Sidebar", () => {
 	});
 
 	it("opens the Mobile settings page from the footer", async () => {
+		vi.stubEnv("VITE_AO_HIDE_CONNECT_MOBILE", undefined);
 		const user = userEvent.setup();
 		renderSidebar();
 		await user.click((await screen.findAllByRole("button", { name: "Connect mobile" }))[0]);
@@ -2098,10 +2101,38 @@ describe("Sidebar", () => {
 		expect(navigateMock).not.toHaveBeenCalled();
 	});
 
-	it("always shows Connect mobile", () => {
-		renderSidebar();
+	describe.each(["light", "dark"] as const)("Connect mobile in the %s theme", (theme) => {
+		beforeEach(() => {
+			document.documentElement.classList.toggle("dark", theme === "dark");
+		});
 
-		expect(screen.getByRole("button", { name: "Connect mobile" })).toBeVisible();
+		afterEach(() => {
+			document.documentElement.classList.remove("dark");
+		});
+
+		it("keeps the expanded and rail shortcuts by default", () => {
+			vi.stubEnv("VITE_AO_HIDE_CONNECT_MOBILE", undefined);
+			renderSidebar({ initialOpen: false });
+			expect(screen.getAllByLabelText("Connect mobile")).toHaveLength(2);
+			expect(screen.getByText("Connect mobile")).toBeInTheDocument();
+		});
+
+		it("omits both shortcuts and opens Settings after expanding the sidebar", async () => {
+			vi.stubEnv("VITE_AO_HIDE_CONNECT_MOBILE", "1");
+			const user = userEvent.setup();
+			renderSidebar({ initialOpen: false });
+
+			// The collapsed offcanvas footer is inert. Check even its hidden buttons.
+			expect(screen.queryByLabelText("Connect mobile")).not.toBeInTheDocument();
+			await user.click(screen.getByRole("button", { name: "Expand sidebar" }));
+			expect(screen.queryByLabelText("Connect mobile")).not.toBeInTheDocument();
+			expect(screen.queryByText("Connect mobile")).not.toBeInTheDocument();
+			const settings = screen.getByRole("button", { name: "Settings" });
+			expect(settings).toHaveAttribute("tabindex", "0");
+			await user.click(settings);
+			expect(useUiStore.getState().settingsModal).toEqual({ scope: "global" });
+			expect(navigateMock).not.toHaveBeenCalled();
+		});
 	});
 
 	it("opens the command palette when Search is clicked", async () => {
