@@ -286,13 +286,24 @@ func TestRemoteHostCLIHeadlessStartupHint(t *testing.T) {
 
 func terminalLines(lines ...string) string { return strings.Join(lines, "\n") + "\n" }
 
-// terminalRead serves the identity probe and the s1 session. An empty session
+// terminalRead serves the identity probe, the s1 session and, when handles
+// are given, the shell terminal list the #726 fallback reads. An empty session
 // answers 404, as the daemon does for a session this host does not own.
-func terminalRead(session, firstIdentity, laterIdentity string) (localRead, *int, *int) {
+func terminalRead(session, firstIdentity, laterIdentity string, shellHandles ...string) (localRead, *int, *int) {
 	probes, reads := 0, 0
 	read := func(_ context.Context, method, path string, body, out any, headers map[string]string) error {
 		if method != http.MethodGet || body != nil {
 			return errors.New("unexpected mutation")
+		}
+		if strings.HasPrefix(path, "/api/v1/sessions/") {
+			reads++
+			if headers["X-AO-Expected-Host-ID"] != "h1" {
+				return errors.New("unqualified session read")
+			}
+			if session == "" {
+				return apiResponseError{StatusCode: http.StatusNotFound}
+			}
+			return json.Unmarshal([]byte(session), out)
 		}
 		switch path {
 		case "/api/v1/identity":
@@ -302,15 +313,20 @@ func terminalRead(session, firstIdentity, laterIdentity string) (localRead, *int
 				identity = laterIdentity
 			}
 			return json.Unmarshal([]byte(identity), out)
-		case "/api/v1/sessions/s1":
+		case "/api/v1/shell-terminals":
 			reads++
 			if headers["X-AO-Expected-Host-ID"] != "h1" {
-				return errors.New("unqualified session read")
+				return errors.New("unqualified shell terminal read")
 			}
-			if session == "" {
-				return apiResponseError{StatusCode: http.StatusNotFound}
+			entries := make([]controllers.ShellTerminalResponse, 0, len(shellHandles))
+			for _, handle := range shellHandles {
+				entries = append(entries, controllers.ShellTerminalResponse{HandleID: handle, Title: "Harness auth"})
 			}
-			return json.Unmarshal([]byte(session), out)
+			raw, err := json.Marshal(controllers.ListShellTerminalsResponse{ShellTerminals: entries})
+			if err != nil {
+				return err
+			}
+			return json.Unmarshal(raw, out)
 		}
 		return errors.New("unexpected path " + path)
 	}
@@ -340,25 +356,29 @@ func TestRemoteTerminalHandle(t *testing.T) {
 		request    remoteTerminalRequest
 		identities [2]string
 		session    string
+		shells     []string
 		want       string
 		wantErr    error
 		reads      int
 	}{
-		{"ok", remoteTerminalRequest{Session: "s1", ExpectHost: "h1"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, live, "handle-secret", nil, 1},
-		{"unpinned", remoteTerminalRequest{Session: "s1"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, live, "handle-secret", nil, 1},
-		{"other host", remoteTerminalRequest{Session: "s1", ExpectHost: "h2"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, live, "", errTerminalHost, 0},
-		{"host replaced", remoteTerminalRequest{Session: "s1", ExpectHost: "h1"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h2","apiVersion":1}`}, live, "", errTerminalHost, 1},
-		{"unsupported api", remoteTerminalRequest{Session: "s1"}, [2]string{`{"hostId":"h1","apiVersion":2}`, `{"hostId":"h1","apiVersion":2}`}, live, "", errTerminalHost, 0},
-		{"not found", remoteTerminalRequest{Session: "s1"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, "", "", errTerminalSession, 1},
-		{"other session", remoteTerminalRequest{Session: "s1"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, sessionBody(t, "s2", false, "handle-secret"), "", errTerminalSession, 1},
-		{"terminated", remoteTerminalRequest{Session: "s1"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, sessionBody(t, "s1", true, "handle-secret"), "", errTerminalTerminated, 1},
-		{"no terminal", remoteTerminalRequest{Session: "s1"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, sessionBody(t, "s1", false, ""), "", errTerminalMissing, 1},
-		{"path in id", remoteTerminalRequest{Session: "../sessions", ExpectHost: "h1"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, live, "", errTerminalRequest, 0},
-		{"empty id", remoteTerminalRequest{}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, live, "", errTerminalRequest, 0},
-		{"long id", remoteTerminalRequest{Session: strings.Repeat("a", 129)}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, live, "", errTerminalRequest, 0},
+		{"ok", remoteTerminalRequest{Session: "s1", ExpectHost: "h1"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, live, nil, "handle-secret", nil, 1},
+		{"unpinned", remoteTerminalRequest{Session: "s1"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, live, nil, "handle-secret", nil, 1},
+		{"other host", remoteTerminalRequest{Session: "s1", ExpectHost: "h2"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, live, nil, "", errTerminalHost, 0},
+		{"host replaced", remoteTerminalRequest{Session: "s1", ExpectHost: "h1"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h2","apiVersion":1}`}, live, nil, "", errTerminalHost, 1},
+		{"unsupported api", remoteTerminalRequest{Session: "s1"}, [2]string{`{"hostId":"h1","apiVersion":2}`, `{"hostId":"h1","apiVersion":2}`}, live, nil, "", errTerminalHost, 0},
+		{"not found", remoteTerminalRequest{Session: "s1"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, "", nil, "", errTerminalSession, 2},
+		{"other session", remoteTerminalRequest{Session: "s1"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, sessionBody(t, "s2", false, "handle-secret"), nil, "", errTerminalSession, 2},
+		{"terminated", remoteTerminalRequest{Session: "s1"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, sessionBody(t, "s1", true, "handle-secret"), nil, "", errTerminalTerminated, 1},
+		{"no terminal", remoteTerminalRequest{Session: "s1"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, sessionBody(t, "s1", false, ""), nil, "", errTerminalMissing, 1},
+		{"shell fallback", remoteTerminalRequest{Session: "shellterm-0123456789abcdef", ExpectHost: "h1"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, "", []string{"shellterm-0123456789abcdef", "shellterm-fedcba0987654321"}, "shellterm-0123456789abcdef", nil, 2},
+		{"shell fallback absent", remoteTerminalRequest{Session: "shellterm-0123456789abcdef"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, "", []string{"shellterm-fedcba0987654321"}, "", errTerminalSession, 2},
+		{"shell session wins", remoteTerminalRequest{Session: "shellterm-0123456789abcdef"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, sessionBody(t, "shellterm-0123456789abcdef", false, "handle-secret"), nil, "handle-secret", nil, 1},
+		{"path in id", remoteTerminalRequest{Session: "../sessions", ExpectHost: "h1"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, live, nil, "", errTerminalRequest, 0},
+		{"empty id", remoteTerminalRequest{}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, live, nil, "", errTerminalRequest, 0},
+		{"long id", remoteTerminalRequest{Session: strings.Repeat("a", 129)}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, live, nil, "", errTerminalRequest, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			read, probes, reads := terminalRead(tc.session, tc.identities[0], tc.identities[1])
+			read, probes, reads := terminalRead(tc.session, tc.identities[0], tc.identities[1], tc.shells...)
 			handle, err := terminalHandle(t.Context(), tc.request, read)
 			if handle != tc.want || !errors.Is(err, tc.wantErr) || *reads != tc.reads {
 				t.Fatalf("handle=%q err=%v reads=%d, want %q %v %d", handle, err, *reads, tc.want, tc.wantErr, tc.reads)
