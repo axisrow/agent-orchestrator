@@ -542,6 +542,14 @@ func (s SessionProvisionState) IsProvisioning() bool {
 // IsStandalone reports whether the session has no registered project owner.
 func (s SessionRecord) IsStandalone() bool { return s.ProjectID == "" }
 
+// ManualClaudeLaunchPrefix marks daemon-issued, keyboard-only generations.
+const ManualClaudeLaunchPrefix = "manual-claude-"
+
+// IsManualClaude is a delivery restriction, never proof of runtime ownership.
+func (s SessionRecord) IsManualClaude() bool {
+	return strings.HasPrefix(s.Metadata.RuntimeLaunchID, ManualClaudeLaunchPrefix)
+}
+
 // RuntimeReleased reports that AO ended the current terminal launch on purpose
 // and kept the session stopped. That launch's runtime is gone by design, so its
 // death is not a crash; a resume starts a new launch, which this never covers.

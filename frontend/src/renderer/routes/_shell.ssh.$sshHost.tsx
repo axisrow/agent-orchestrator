@@ -1,8 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { SshProjects } from "../components/SshRead";
 
-// No API proxy, input, mutation or fallback to a local project. A terminal is
-// shown only for a session of the verified snapshot.
+// URL navigation is view-only. A manual launch requires an explicit action.
 export const Route = createFileRoute("/_shell/ssh/$sshHost")({
 	validateSearch: (search: Record<string, unknown>) => ({
 		project: typeof search.project === "string" ? search.project : undefined,
@@ -14,5 +13,5 @@ export const Route = createFileRoute("/_shell/ssh/$sshHost")({
 function SshProjectRoute() {
 	const { sshHost: hostId } = Route.useParams();
 	const { project, session } = Route.useSearch();
-	return <SshProjects hostId={hostId} project={project} session={session} />;
+	return <SshProjects key={JSON.stringify([hostId, project, session])} hostId={hostId} project={project} session={session} />;
 }

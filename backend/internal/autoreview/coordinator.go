@@ -226,22 +226,21 @@ func (c *Coordinator) evaluate(ctx context.Context, id domain.SessionID, heads m
 		return Result{}, err
 	}
 	harnessRuns := make([]domain.ReviewRun, 0, len(runs))
+	hasRunning := reviewcore.HasRunningRun(runs, harness)
 	for _, run := range runs {
 		if run.Harness == harness || run.Harness == "" {
 			harnessRuns = append(harnessRuns, run)
 		}
 	}
-	states := reviewcore.Plan(prs, harnessRuns)
+	states := reviewcore.PlanAuto(prs, harnessRuns)
 	if len(states) == 0 {
 		return Result{Reason: "no_pr"}, nil
 	}
 	eligible := false
-	hasRunning := false
 	reason := "planner_ineligible"
 	for _, state := range states {
 		switch state.Status {
 		case reviewcore.ReviewStateRunning:
-			hasRunning = true
 			reason = "review_running"
 		case reviewcore.ReviewStateUpToDate:
 			reason = "already_approved"
@@ -287,6 +286,9 @@ func triggerResultReason(prs []domain.PullRequest, result reviewcore.TriggerResu
 		if state.Status == reviewcore.ReviewStateRunning {
 			return "review_running"
 		}
+	}
+	if reviewcore.HasRunningRun(result.Runs, harness) {
+		return "review_running"
 	}
 	runs := make([]domain.ReviewRun, 0, len(result.Runs))
 	for _, run := range result.Runs {

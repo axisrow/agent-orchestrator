@@ -167,10 +167,52 @@ it("reports a process that could not start as a failed SSH connection", () => {
 	expect(child.kill).toHaveBeenCalledTimes(1);
 });
 
+it("takes the manual worker from the latest verified snapshot and consumes start exactly once", async () => {
+	const shell = fakeShell();
+	const manual = { worker: "s1", generation: "old", start: true };
+	const run = vi.fn(async () => JSON.stringify({ ...data, sessions: [{ id: "s1", projectId: "p", manual }] }));
+	const opened: ReturnType<typeof fakeSsh>[] = [];
+	registerSshRead(shell.ipc, () => shell.sender, createSshBridge(run), createSshTerminal(() => {
+		const ssh = fakeSsh();
+		opened.push(ssh);
+		return ssh.process;
+	}));
+	const open = shell.handlers.get("local-ssh:terminal")!;
+	const read = shell.handlers.get("local-ssh:read")!;
+	expect(await open(shell.event(), target, "s1", "manual")).toBeNull();
+	await read(shell.event(), target);
+	expect(await open(shell.event(), target, "s2", "manual")).toBeNull();
+	expect(await open(shell.event(), { ...target, port: target.port + 1 }, "s1", "manual")).toBeNull();
+	expect(await open(shell.event(), target, "s1", manual)).toBeNull();
+	expect(await open(shell.event({}, {}), target, "s1", "manual")).toBeNull();
+	expect(opened).toHaveLength(0);
+	expect(await open(shell.event(), target, "s1", "manual")).toBe(1);
+	expect(JSON.parse(opened[0]!.input[0]!)).toEqual({ expectHost: data.hostId, manual });
+	opened[0]!.process.stdout.write('{"ch":"system","type":"ready","generation":"manual-claude-new"}\n');
+	await settled();
+	expect(await open(shell.event(), target, "s1", "manual")).toBe(2);
+	expect(JSON.parse(opened[1]!.input[0]!)).toEqual({ expectHost: data.hostId,
+		manual: { worker: "s1", generation: "manual-claude-new", start: false } });
+	run.mockResolvedValueOnce(JSON.stringify({ ...data, sessions: [{ id: "s2", projectId: "p", manual }] }));
+	expect(await read(shell.event(), target)).toBeNull();
+	expect(await open(shell.event(), target, "s1", "manual")).toBeNull();
+});
+
+it("keeps a view-only Desktop from starting a manual worker", async () => {
+	vi.stubEnv("AO_TERMINAL_READ_ONLY", "1");
+	try {
+		const bridge = createSshBridge(async () => JSON.stringify({ ...data, sessions: [
+			{ id: "s1", projectId: "p", manual: { worker: "s1", generation: "old", start: true } },
+		] }));
+		expect((await bridge.read(target))?.sessions[0]?.manual).toBeUndefined();
+		expect(bridge.sessionFor(target, "s1")?.manual).toBeUndefined();
+	} finally { vi.unstubAllEnvs(); }
+});
+
 it("opens a terminal only for a verified host, a session id and the shell frame", async () => {
 	const shell = fakeShell();
 	const opened: ReturnType<typeof fakeSsh>[] = [];
-	const run = vi.fn(async () => JSON.stringify(data));
+	const run = vi.fn(async () => JSON.stringify({ ...data, sessions: [{ id: "s1", projectId: "p" }] }));
 	registerSshRead(shell.ipc, () => shell.sender, createSshBridge(run), createSshTerminal(() => {
 		const ssh = fakeSsh();
 		opened.push(ssh);
@@ -189,6 +231,8 @@ it("opens a terminal only for a verified host, a session id and the shell frame"
 	expect(opened).toHaveLength(0);
 
 	await shell.handlers.get("local-ssh:read")!(shell.event(), target);
+	expect(await open(shell.event(), target, "shellterm-foreign")).toBeNull();
+	expect(await open(shell.event(), target, "s2")).toBeNull();
 	const id = await open(shell.event(), target, "s1") as number;
 	const ssh = opened[0]!;
 	expect(id).toBe(1);
@@ -210,8 +254,6 @@ it("opens a terminal only for a verified host, a session id and the shell frame"
 	// A replaced identity is refused by the read and never becomes the pin.
 	run.mockResolvedValue(JSON.stringify({ ...data, hostId: data.hostId.replace("01234567", "ab123456") }));
 	expect(await shell.handlers.get("local-ssh:read")!(shell.event(), target)).toBeNull();
-	expect(await open(shell.event(), target, "s1")).toBe(id + 1);
-	expect(opened.map(attempt => attempt.input[0])).toEqual([
-		`{"session":"s1","expectHost":"${data.hostId}"}\n`, `{"session":"s1","expectHost":"${data.hostId}"}\n`,
-	]);
+	expect(await open(shell.event(), target, "s1")).toBeNull();
+	expect(opened).toHaveLength(1);
 });

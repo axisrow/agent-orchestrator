@@ -238,6 +238,7 @@ func (l *lifecycleStack) Stop() {
 // and Reconcile on the next boot adopts them, preserving session IDs. Re-adding
 // the method here is a visible, reviewable interface change.
 type sessionLifecycle interface {
+	OpenManualClaude(ctx context.Context, id domain.SessionID, generation string, start bool) (ports.FencedRuntimeRef, error)
 	Reconcile(ctx context.Context) error
 	ReconcileStartupSafety(ctx context.Context) error
 	ReconnectAwakeAgent(ctx context.Context, target domain.AwakeAgentTarget) error
