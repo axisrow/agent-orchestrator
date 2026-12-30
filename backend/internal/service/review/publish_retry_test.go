@@ -54,6 +54,7 @@ func TestRetryPublicationReconcilesLostResponseWithoutDuplicatePost(t *testing.T
 	st := &fakeStore{ok: true, run: retriableRun(domain.ReviewPublishUncertain)}
 	pub := &lookupPublisher{fakePublisher: &fakePublisher{}, found: true, result: ports.SCMReviewPublicationMatch{ReviewID: "9001", State: "COMMENTED"}}
 	svc := publicationTestService(t, st, pub)
+	svc.prRefresher = stubRefresher{err: errors.New("provider unreachable")}
 
 	run, err := svc.RetryPublication(context.Background(), "worker-1", "run-1")
 	if err != nil {
@@ -243,5 +244,95 @@ func TestRetryPublicationRejectsForeignOrMissingRuns(t *testing.T) {
 	}
 	if _, err := svc.RetryPublication(context.Background(), "worker-2", "run-1"); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("foreign run error = %v, want ErrInvalid", err)
+	}
+}
+
+func TestRetryPublicationRequiresConfirmedMetadata(t *testing.T) {
+	for _, state := range []domain.ReviewRunPublishState{
+		domain.ReviewPublishUncertain, domain.ReviewPublishPublishing,
+		domain.ReviewPublishFailed, domain.ReviewPublishPending,
+	} {
+		t.Run(string(state), func(t *testing.T) {
+			st := &fakeStore{ok: true, run: retriableRun(state)}
+			pub := &lookupPublisher{fakePublisher: &fakePublisher{}}
+			svc := publicationTestService(t, st, pub)
+			svc.prRefresher = stubRefresher{err: errors.New("provider unreachable")}
+			run, err := svc.RetryPublication(context.Background(), "worker-1", "run-1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pub.fakePublisher.calls != 0 || run.PublishAttempts != 0 {
+				t.Fatalf("POSTs = %d, attempts = %d", pub.fakePublisher.calls, run.PublishAttempts)
+			}
+			if !strings.Contains(run.PublishError, "provider unreachable") || !strings.Contains(run.PublishError, "ao review publish") {
+				t.Fatalf("missing cause or retry command: %q", run.PublishError)
+			}
+			if state == domain.ReviewPublishUncertain || state == domain.ReviewPublishPublishing {
+				if run.PublishState != domain.ReviewPublishUncertain || pub.lastLookup.BodyMarker == "" {
+					t.Fatalf("expected reconciliation and uncertain outcome, got %+v", run)
+				}
+			}
+
+			svc.prRefresher = stubRefresher{}
+			pub.fakePublisher.result = ports.SCMReviewPublishResult{ReviewID: "9004", State: "APPROVED"}
+			recovered, err := svc.RetryPublication(context.Background(), "worker-1", run.ID)
+			if err != nil || pub.fakePublisher.calls != 1 || recovered.GithubReviewID != "9004" {
+				t.Fatalf("healthy retry: POSTs = %d, run = %+v, error = %v", pub.fakePublisher.calls, recovered, err)
+			}
+		})
+	}
+}
+
+func TestRetryPublicationMissingMetadata(t *testing.T) {
+	for _, missing := range []string{"refresher", "head"} {
+		t.Run(missing, func(t *testing.T) {
+			st := &fakeStore{ok: true, run: retriableRun(domain.ReviewPublishUncertain)}
+			pub := &lookupPublisher{fakePublisher: &fakePublisher{}}
+			svc := publicationTestService(t, st, pub)
+			if missing == "refresher" {
+				svc.prRefresher = nil
+			} else {
+				st.prs[0].HeadSHA = ""
+			}
+			run, err := svc.RetryPublication(context.Background(), "worker-1", "run-1")
+			if err != nil || pub.fakePublisher.calls != 0 || run.PublishState != domain.ReviewPublishUncertain {
+				t.Fatalf("POSTs = %d, state = %s, error = %v", pub.fakePublisher.calls, run.PublishState, err)
+			}
+		})
+	}
+}
+
+func TestRetryPublicationMissingHeadAcrossRestart(t *testing.T) {
+	for _, tc := range []struct {
+		initial, want domain.ReviewRunPublishState
+	}{
+		{domain.ReviewPublishPending, domain.ReviewPublishFailed},
+		{domain.ReviewPublishFailed, domain.ReviewPublishFailed},
+		{domain.ReviewPublishPublishing, domain.ReviewPublishUncertain},
+		{domain.ReviewPublishUncertain, domain.ReviewPublishUncertain},
+	} {
+		t.Run(string(tc.initial), func(t *testing.T) {
+			st := &fakeStore{ok: true, run: retriableRun(tc.initial)}
+			pub := &fakeGitHubProvider{}
+			svc := publicationTestService(t, st, pub)
+			st.prs[0].HeadSHA = ""
+			run, err := svc.RetryPublication(context.Background(), "worker-1", "run-1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if run.PublishState != tc.want || pub.calls != 0 {
+				t.Errorf("manual retry: state = %q, want %q, POSTs = %d", run.PublishState, tc.want, pub.calls)
+			}
+
+			// Restart with the persisted outcome and a still unknown head.
+			seedRecoveryRun(st, st.run)
+			restarted := New(nil, st, WithReviewPublisher(pub), WithPRRefresher(stubRefresher{}))
+			if err := restarted.RecoverUncertainPublications(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if pub.calls != 0 || st.run.PublishAttempts != 0 || st.run.PublishState != tc.want {
+				t.Fatalf("restart: POSTs = %d, attempts = %d, state = %q, want %q", pub.calls, st.run.PublishAttempts, st.run.PublishState, tc.want)
+			}
+		})
 	}
 }

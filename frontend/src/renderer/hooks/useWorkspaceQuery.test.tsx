@@ -77,6 +77,21 @@ beforeEach(() => {
 });
 
 describe("useWorkspaceQuery", () => {
+	it.each(["ready", "checking", "unavailable"])("exposes the 429 cause only with verified status (%s)", async (statusReadiness) => {
+		const turnFailure = {
+			at: "2026-12-25T05:00:00Z", source: "hook", status: "identified", code: 429,
+			providerCode: 1308, reason: "usage_limit", resetAt: "2026-12-25T07:00:00Z",
+		};
+		respondWith({
+			projects: { data: { projects: [{ id: "p1", name: "Project", path: "/tmp/project" }] } },
+			sessions: { data: { sessions: [{ id: "s1", projectId: "p1", harness: "claude-code", status: "needs_input",
+				statusReadiness, turnFailure, activity: { state: "blocked", lastActivityAt: turnFailure.at }, prs: [] }] } },
+		});
+		const { result } = renderHook(() => useWorkspaceQuery(), { wrapper });
+		await waitFor(() => expect(result.current.isSuccess).toBe(true));
+		expect(result.current.data?.[0].sessions[0].turnFailure).toEqual(statusReadiness === "ready" ? turnFailure : undefined);
+	});
+
 	it.each(["pending", "failed", "removed"])("keeps local workspace cleanup state %s", async (workspaceCleanup) => {
 		respondWith({
 			projects: { data: { projects: [{ id: "p1", name: "Project", path: "/tmp/project" }] } },

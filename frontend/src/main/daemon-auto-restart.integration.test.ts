@@ -38,7 +38,7 @@ function deferred<T>() {
 	return { promise, resolve };
 }
 
-function setup() {
+function setup(qaPreview = false, qaSshOnly = false) {
 	let marker: string | Error = JSON.stringify({ pid: 42, port: 3001 });
 	const read = vi.fn(async () => {
 		if (marker instanceof Error) throw marker;
@@ -67,7 +67,10 @@ function setup() {
 	const establishSupervisorLink = vi.fn();
 	const daemonEnv = vi.fn((keep: boolean) => ({ AO_OWNER: keep ? "persistent" : "app" }));
 	const env: Record<string, string | undefined> = {};
+	const identifyPortHolder = vi.fn(portHolderPidToReplace);
 	const context = vm.createContext({
+		qaPreview,
+		qaSshOnly,
 		console, Date, setTimeout, clearTimeout, setInterval, clearInterval, Buffer, path,
 		openSync: vi.fn(() => 73), closeSync: vi.fn(),
 		process: { env, platform: "linux", resourcesPath: "/owned/lab", kill },
@@ -82,7 +85,7 @@ function setup() {
 		shouldLinkOnAttach: () => false, establishSupervisorLink, resolveDaemonFromPort: direct,
 		resolvedDaemonPort: () => 3001, readDaemonProbe: probe, daemonIdentityError: () => null,
 		runFilePath: () => "/owned/running.json", parseRunFile, readFile: read, rm: unlink,
-		portHolderPidToReplace, readProcessStartMs: async () => null, processAlive: () => false,
+		portHolderPidToReplace: identifyPortHolder, readProcessStartMs: async () => null, processAlive: () => false,
 		existsSync: () => true, ensureBundledTmuxStaged: stage, keepDaemonAlive,
 		spawn, daemonEnv, browserRuntimeToken: "test-only", createListenPortScanner,
 		RUN_FILE_FRESHNESS_SKEW_MS: 1000, RUN_FILE_POLL_MS: 100, PORT_DISCOVERY_TIMEOUT_MS: 5000,
@@ -95,7 +98,7 @@ function setup() {
 	});
 	vm.runInContext(`${controller}\nfunction setDaemonStatus(status) { daemonStatus = status; }`, context);
 	return {
-		read, unlink, spawn, children, fetch: fetchMock, probe, kill, inspect, direct, stage, supervisorDisposed, establishSupervisorLink, daemonEnv, env,
+		read, unlink, spawn, children, identifyPortHolder, fetch: fetchMock, probe, kill, inspect, direct, stage, supervisorDisposed, establishSupervisorLink, daemonEnv, env,
 		setMarker(value: string | Error) { marker = value; },
 		start: () => ipc.get("daemon:start")!(), stop: () => ipc.get("daemon:stop")!(), restart: () => ipc.get("daemon:restart")!(),
 		status: () => vm.runInContext("daemonStatus", context),
@@ -110,6 +113,16 @@ beforeEach(() => vi.useFakeTimers());
 afterEach(() => vi.useRealTimers());
 
 describe("main.ts daemon lifecycle wiring with controlled I/O", () => {
+	it("keeps local daemons untouched when the SSH-only QA window starts or restarts", async () => {
+		const h = setup(true, true);
+		await h.start();
+		await h.restart();
+		expect(h.inspect).not.toHaveBeenCalled();
+		expect(h.direct).not.toHaveBeenCalled();
+		expect(h.spawn).not.toHaveBeenCalled();
+		expect(h.kill).not.toHaveBeenCalled();
+	});
+
 	it("restarts a crashed child through the actual startup path", async () => {
 		const h = setup();
 		await h.start();
@@ -341,6 +354,50 @@ describe("main.ts daemon lifecycle wiring with controlled I/O", () => {
 		await h.refresh();
 		expect(h.fetch).toHaveBeenCalledTimes(1);
 		expect(h.spawn).toHaveBeenCalledTimes(1);
+	});
+
+
+	it("QA Preview refuses run-file daemon ownership instead of attaching or replacing", async () => {
+		const h = setup(true);
+		h.inspect.mockResolvedValue({ status: { state: "ready", port: 3001, pid: 99 }, owner: "app", appRunId: "previous-launch" });
+		await h.start();
+		expect(h.status()).toMatchObject({ state: "error", code: "not_ready", message: "QA Preview will not attach to an existing daemon." });
+		expect(h.fetch).not.toHaveBeenCalled();
+		expect(h.kill).not.toHaveBeenCalled();
+		expect(h.establishSupervisorLink).not.toHaveBeenCalled();
+		expect(h.spawn).not.toHaveBeenCalled();
+	});
+
+	it("QA Preview refuses a daemon found directly on its port", async () => {
+		const h = setup(true);
+		h.direct.mockResolvedValue({ state: "ready", port: 3001, pid: 99 });
+		await h.start();
+		expect(h.status()).toMatchObject({ state: "error", code: "not_ready", message: "QA Preview port is occupied; refusing daemon attachment or replacement." });
+		expect(h.fetch).not.toHaveBeenCalled();
+		expect(h.kill).not.toHaveBeenCalled();
+		expect(h.establishSupervisorLink).not.toHaveBeenCalled();
+		expect(h.spawn).not.toHaveBeenCalled();
+	});
+
+	it("QA Preview status polling cannot adopt a daemon it did not spawn", async () => {
+		const h = setup(true);
+		h.inspect.mockResolvedValue({ status: { state: "ready", port: 3001, pid: 99 }, owner: "app", appRunId: "previous-launch" });
+		const before = h.status();
+		await h.refresh();
+		expect(h.status()).toEqual(before);
+		expect(h.inspect).not.toHaveBeenCalled();
+		expect(h.fetch).not.toHaveBeenCalled();
+		expect(h.spawn).not.toHaveBeenCalled();
+	});
+
+	it("QA Preview never attempts to identify or signal an orphan port holder", async () => {
+		const h = setup(true);
+		h.setMarker(JSON.stringify({ pid: 99, port: 3001 }));
+		h.probe.mockResolvedValueOnce({ status: "ok", service: "agent-orchestrator-daemon", pid: 99 });
+		await h.start();
+		expect(h.identifyPortHolder).not.toHaveBeenCalled();
+		expect(h.kill).not.toHaveBeenCalled();
+		expect(h.unlink).not.toHaveBeenCalled();
 	});
 
 	it("disposes the dead child's supervisor reconnect loop before classifying its exit", async () => {

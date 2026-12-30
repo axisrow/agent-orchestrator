@@ -1066,6 +1066,7 @@ func rowToRecord(row gen.GetSessionRow) domain.SessionRecord {
 		ReviewOnly:         row.ReviewOnly,
 		OutputType:         normalizeSessionOutputType(domain.SessionOutputType(row.SessionOutputType)),
 		Metadata: domain.SessionMetadata{
+			TaskRole:                         row.TaskRole,
 			Branch:                           row.Branch,
 			WorkspacePath:                    row.WorkspacePath,
 			WorkspaceRepoPath:                row.WorkspaceRepoPath,
@@ -1247,6 +1248,7 @@ func recordToInsert(rec domain.SessionRecord, num int64) gen.InsertSessionParams
 		AutoInjectReview:                 rec.AutoInjectReview,
 		AutoInjectCI:                     rec.AutoInjectCI,
 		ReviewOnly:                       rec.ReviewOnly,
+		TaskRole:                         rec.Metadata.TaskRole,
 		CleanupGeneration:                rec.CleanupGeneration,
 		BrowserCapabilityVerifier:        rec.Metadata.BrowserCapabilityVerifier,
 		ArtifactDir:                      rec.Metadata.ArtifactDir,

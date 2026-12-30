@@ -99,6 +99,7 @@ export function LocalHarnessContent({ focusAgentId, hostId, search, onDetailChan
 	const startAgentAuth = useStartAgentAuth(hostId);
 	const startAgentLogout = useStartAgentAuth(hostId, "logout");
 	const [logoutRequest, setLogoutRequest] = useState<AgentId | null>(null);
+	const [showEndpoint, setShowEndpoint] = useState(false);
 	// An update that cannot run alongside open sessions lists the ones it waits for.
 	const [inUseSessions, setInUseSessions] = useState<{ agentId: AgentId; inUse: HarnessInUse } | null>(null);
 	const [authStates, setAuthStates] = useState<AgentAuthStates>({});
@@ -357,13 +358,17 @@ export function LocalHarnessContent({ focusAgentId, hostId, search, onDetailChan
 		if (!startLogin || autoLoginHandledRef.current || !targetAgentId) return;
 		if (agents.isPending || authPlans.isPending) return;
 		autoLoginHandledRef.current = true;
+		if (!hostId && targetAgentId === "claude-code") {
+			setShowEndpoint(true);
+			return;
+		}
 		const plan = agentAuthPlans.get(targetAgentId);
 		if (!plan || !plan.available || plan.action === "instructions") return;
 		// New tasks start on a saved account: the CLI's own login would not fix
 		// them, so the page opens on the accounts list instead.
 		if (cliLoginOnOwnRow(targetAgentId)) return;
 		void startAuthRef.current(targetAgentId);
-	}, [agentAuthPlans, agents.isPending, authPlans.isPending, cliLoginOnOwnRow, startLogin, targetAgentId]);
+	}, [agentAuthPlans, agents.isPending, authPlans.isPending, cliLoginOnOwnRow, hostId, startLogin, targetAgentId]);
 
 	useEffect(() => {
 		for (const job of jobs.data ?? []) {
@@ -753,6 +758,8 @@ export function LocalHarnessContent({ focusAgentId, hostId, search, onDetailChan
 	const accountTab = (details: HarnessDetails) => {
 		const { agentId, rowAuthWorkflow } = details;
 		return <HarnessAccountTab
+			showEndpoint={showEndpoint}
+			onShowEndpoint={setShowEndpoint}
 			details={details}
 			hostId={hostId}
 			authWorkflowActive={Boolean(authWorkflow)}
