@@ -17,10 +17,12 @@ export function cancelSshRead() {
 	generation++;
 }
 
-export async function readSsh(target: SshTarget) {
+export async function readSsh(target: SshTarget, expectedHostId?: string) {
 	const request = ++generation;
-	const snapshot = await window.ao?.readSshHost?.(target).catch(() => null);
+	const read = window.ao?.readSshHost;
+	const snapshot = await (expectedHostId === undefined ? read?.(target) : read?.(target, expectedHostId))?.catch(() => null);
 	if (request !== generation) return undefined;
-	useSshRead.setState({ current: snapshot ? { target, snapshot, checkedAt: Date.now() } : null });
-	return snapshot ?? null;
+	const verified = snapshot && (expectedHostId === undefined || snapshot.hostId === expectedHostId) ? snapshot : null;
+	useSshRead.setState({ current: verified ? { target, snapshot: verified, checkedAt: Date.now() } : null });
+	return verified;
 }

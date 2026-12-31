@@ -41,12 +41,13 @@ func Handler(c *Catalog) http.Handler {
 		case "POST " + RoutePrefix + "/register":
 			var input struct {
 				Target
-				Label string `json:"label"`
+				Label          *string `json:"label"`
+				ExpectedHostID string  `json:"expectedHostId"`
 			}
 			if !decodeRequest(w, r, &input) {
 				return
 			}
-			entry, err := c.Register(r.Context(), input.Target, input.Label)
+			entry, err := c.RegisterExpected(r.Context(), input.Target, input.Label, input.ExpectedHostID)
 			if err != nil {
 				catalogError(w, err)
 				return

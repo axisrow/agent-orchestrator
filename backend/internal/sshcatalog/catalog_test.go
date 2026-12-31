@@ -266,3 +266,31 @@ func TestConcurrentRepeatedRegistrationHasOneRecord(t *testing.T) {
 		t.Fatal("concurrent registration created duplicates")
 	}
 }
+
+func TestDesktopExpectedIdentityRefusesBeforePersistenceAndPreservesCLILabel(t *testing.T) {
+	var calls []verification
+	id := two
+	c, err := Open(t.TempDir(), func(_ context.Context, target Target, expected string) (Identity, error) {
+		calls = append(calls, verification{target, expected})
+		return Identity{id, 1}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.RegisterExpected(context.Background(), local, nil, one); !errors.Is(err, ErrUnverified) || len(c.List()) != 0 {
+		t.Fatal("Desktop observed host A but daemon persisted B")
+	}
+	id = one
+	if _, err := c.Register(context.Background(), local, "CLI label"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.RegisterExpected(context.Background(), local, nil, two); !errors.Is(err, ErrConflict) || len(calls) != 2 {
+		t.Fatal("conflicting Desktop pin reached transport")
+	}
+	if e, err := c.RegisterExpected(context.Background(), local, nil, one); err != nil || e.Label != "CLI label" {
+		t.Fatal("Desktop refresh lost CLI label")
+	}
+	if len(calls) != 3 || calls[2] != (verification{local, one}) {
+		t.Fatal("missing exact expected pin")
+	}
+}

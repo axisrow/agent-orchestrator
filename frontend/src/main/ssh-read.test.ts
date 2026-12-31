@@ -328,3 +328,49 @@ it("opens a terminal only for a verified host, a session id and the shell frame"
 	expect(await open(shell.event(), target, "s1")).toBeNull();
 	expect(opened).toHaveLength(1);
 });
+
+it("selects a CLI-registered host through the shared catalog and verifies the exact pin", async () => {
+	const saved = { ...target, hostId: data.hostId, label: "CLI QA" };
+	const catalog = { list: vi.fn(async () => [saved]), register: vi.fn(async () => saved) };
+	const run = vi.fn(async () => JSON.stringify(data));
+	const bridge = createSshBridge(run, catalog);
+	expect(await bridge.list()).toEqual([saved]);
+	expect(await bridge.read(target, data.hostId)).toEqual(data);
+	expect(catalog.register).toHaveBeenCalledWith(target, data.hostId);
+	expect(bridge.pin(target)).toBe(data.hostId);
+});
+
+it("does not contact SSH or fall back on unavailable or stale shared catalog", async () => {
+	const saved = { ...target, hostId: data.hostId };
+	const run = vi.fn(async () => JSON.stringify(data));
+	const catalog = { list: vi.fn<() => Promise<typeof saved[]>>().mockRejectedValueOnce(new Error("unavailable")).mockResolvedValueOnce([]), register: vi.fn(async () => saved) };
+	const bridge = createSshBridge(run, catalog);
+	expect(await bridge.read(target)).toBeNull();
+	expect(await bridge.read(target, data.hostId)).toBeNull();
+	expect(run).not.toHaveBeenCalled();
+	expect(catalog.register).not.toHaveBeenCalled();
+});
+
+it("does not select a host if the Desktop snapshot or daemon acknowledgement disagrees", async () => {
+	const saved = { ...target, hostId: data.hostId };
+	const other = "h_22222222-2222-2222-2222-222222222222";
+	const catalog = { list: vi.fn().mockResolvedValueOnce([saved]).mockResolvedValueOnce([]), register: vi.fn(async () => ({ ...saved, hostId: other })) };
+	const run = vi.fn().mockResolvedValueOnce(JSON.stringify({ ...data, hostId: other })).mockResolvedValueOnce(JSON.stringify(data));
+	const bridge = createSshBridge(run, catalog);
+	expect(await bridge.read(target, data.hostId)).toBeNull();
+	expect(catalog.register).not.toHaveBeenCalled();
+	expect(await bridge.read(target)).toBeNull();
+	expect(catalog.register).toHaveBeenCalledTimes(1);
+	expect(bridge.pin(target)).toBeNull();
+});
+
+it("does not recreate a removed catalog pin on refresh", async () => {
+	const saved = { ...target, hostId: data.hostId };
+	const catalog = { list: vi.fn().mockResolvedValueOnce([saved]).mockResolvedValueOnce([]), register: vi.fn(async () => saved) };
+	const run = vi.fn(async () => JSON.stringify(data));
+	const bridge = createSshBridge(run, catalog);
+	expect(await bridge.read(target)).toEqual(data);
+	expect(await bridge.read(target)).toBeNull();
+	expect(run).toHaveBeenCalledTimes(1);
+	expect(catalog.register).toHaveBeenCalledTimes(1);
+});

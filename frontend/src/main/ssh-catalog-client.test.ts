@@ -1,0 +1,39 @@
+import { expect, it, vi } from "vitest";
+import { SshCatalogClient } from "./ssh-catalog-client";
+
+const hostId = "h_11111111-1111-1111-1111-111111111111";
+const target = { host: "127.0.0.1", port: 17843, user: "fixture" };
+const saved = { ...target, hostId, label: "CLI QA" };
+const origin = () => "http://127.0.0.1:3001";
+
+it("lists and registers through only the exact local daemon API", async () => {
+	const fetcher = vi.fn().mockResolvedValueOnce(Response.json({ hosts: [saved] })).mockResolvedValueOnce(Response.json({ host: saved }));
+	const client = new SshCatalogClient(origin, fetcher);
+	expect(await client.list()).toEqual([saved]);
+	expect(await client.register(target, hostId)).toEqual(saved);
+	expect(fetcher.mock.calls[0][0]).toBe(`${origin()}/internal/ssh-catalog/hosts`);
+	expect(fetcher.mock.calls[0][1]).toMatchObject({ method: "GET", redirect: "error", credentials: "omit" });
+	expect(fetcher.mock.calls[1][0]).toBe(`${origin()}/internal/ssh-catalog/register`);
+	expect(JSON.parse(fetcher.mock.calls[1][1].body)).toEqual({ ...target, expectedHostId: hostId });
+});
+
+it.each([null, "https://127.0.0.1:3001", "http://localhost:3001", "http://other.invalid:3001", "http://127.0.0.1:3001/path", "http://user@127.0.0.1:3001"])("does not route to unavailable or nonliteral daemon origin %s", async base => {
+	const fetcher = vi.fn();
+	await expect(new SshCatalogClient(() => base, fetcher).list()).rejects.toThrow();
+	expect(fetcher).not.toHaveBeenCalled();
+});
+
+it("refuses mismatched host, target, redirect and malformed catalog", async () => {
+	const fetcher = vi.fn().mockResolvedValueOnce(Response.json({ host: { ...saved, hostId: "h_22222222-2222-2222-2222-222222222222" } }))
+		.mockResolvedValueOnce(Response.json({ host: { ...saved, port: 22 } }))
+		.mockResolvedValueOnce(new Response(null, { status: 302 }))
+		.mockResolvedValueOnce(Response.json({ hosts: [saved, saved] }))
+		.mockResolvedValueOnce(Response.json({ hosts: [{ ...saved, token: "fixture" }] }));
+	const client = new SshCatalogClient(origin, fetcher);
+	await expect(client.register(target, hostId)).rejects.toThrow();
+	await expect(client.register(target, hostId)).rejects.toThrow();
+	await expect(client.list()).rejects.toThrow();
+	await expect(client.list()).rejects.toThrow();
+	await expect(client.list()).rejects.toThrow();
+	expect(fetcher).toHaveBeenCalledTimes(5);
+});

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import type { IpcMain, IpcMainEvent, WebContents } from "electron";
-import type { EndpointReply, EndpointRequest, HostSnapshot, ManualClaudeTarget, SshTarget, SshTaskReply } from "../shared/host-snapshot";
+import type { EndpointReply, EndpointRequest, HostSnapshot, ManualClaudeTarget, SshTarget, SshTaskReply, SshCatalogEntry } from "../shared/host-snapshot";
 import { terminalReadOnlyFromEnv } from "../shared/launch-env";
 import { verifiedSnapshot } from "./verified-snapshot";
 
@@ -160,24 +160,46 @@ async function endpointViaSsh(target: SshTarget, expectHost: string, request: En
 	return null;
 }
 
-export function createSshBridge(run = readViaSsh) {
-	// The authenticated SSH channel establishes the first AO identity. Keep
-	// the pin across disconnects for this app process, never on disk.
+type SharedSshCatalog = { list(): Promise<SshCatalogEntry[]>; register(target: SshTarget, expectedHostId: string): Promise<SshCatalogEntry> };
+const hostIdPattern = /^h_[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+
+export function createSshBridge(run = readViaSsh, catalog?: SharedSshCatalog) {
+	// Keep the verified pin across disconnects in this process. In catalog mode,
+	// the local daemon also owns the durable pin; an API failure is never a
+	// fallback to the old ephemeral path. Explicit SSH-only Preview has no local daemon.
 	const pins = new Map<string, string>();
 	let selected: { key: string; sessions: HostSnapshot["sessions"]; endpointAgent?: string; taskProject?: string } | undefined;
 	let generation = 0;
 	const disconnect = () => { generation++; selected = undefined; };
 	const pin = (target: unknown) => (isLocalTarget(target) ? pins.get(targetKey(target)) ?? null : null);
 	let busy = false;
-	const read = async (target: unknown) => {
-		if (busy || !isLocalTarget(target)) return null;
+	const list = async () => {
+		if (!catalog) return null;
+		try { return await catalog.list(); } catch { return null; }
+	};
+	const read = async (target: unknown, requestedHostId?: unknown) => {
+		if (busy || !isLocalTarget(target) || (requestedHostId !== undefined && (typeof requestedHostId !== "string" || !hostIdPattern.test(requestedHostId) || !catalog))) return null;
 		const key = targetKey(target);
 		disconnect();
 		const connection = generation;
 		busy = true;
 		try {
-			const data = verifiedSnapshot(await run(target), pins.get(key));
+			let expected = pins.get(key);
+			if (catalog) {
+				const entries = await catalog.list();
+				if (generation !== connection) return null;
+				const registered = entries.find(e => targetKey(e) === key);
+				// A record removed by the owner must not be silently recreated by a
+				// lingering connected view or a late refresh.
+				if ((requestedHostId && registered?.hostId !== requestedHostId) || (expected && registered?.hostId !== expected)) return null;
+				expected = registered?.hostId ?? expected;
+			}
+			const data = verifiedSnapshot(await run(target), expected);
 			if (generation !== connection) return null;
+			if (catalog) {
+				const registered = await catalog.register(target, data.hostId);
+				if (generation !== connection || registered.hostId !== data.hostId || targetKey(registered) !== key) return null;
+			}
 			pins.set(key, data.hostId);
 			if (terminalReadOnlyFromEnv(process.env)) {
 				delete data.endpointAgent;
@@ -228,7 +250,7 @@ export function createSshBridge(run = readViaSsh) {
 		finally { clearTimeout(timeout); child.kill(); starting = false; }
 		return null;
 	};
-	return { read, pin, sessionFor, endpoint, task, disconnect };
+	return { read, list, pin, sessionFor, endpoint, task, disconnect };
 }
 
 export function createSshReader(run = readViaSsh) {
@@ -304,15 +326,16 @@ export function createSshTerminal(launch = openTerminal) {
 export function registerSshRead(
 	ipc: IpcMain,
 	shell: () => WebContents | null,
-	{ read, pin, sessionFor, endpoint, task, disconnect }: ReturnType<typeof createSshBridge> = createSshBridge(),
+	{ read, list, pin, sessionFor, endpoint, task, disconnect }: ReturnType<typeof createSshBridge> = createSshBridge(),
 	terminal = createSshTerminal(),
 ) {
 	const fromShell = (event: Pick<IpcMainEvent, "sender" | "senderFrame">) =>
 		event.sender === shell() && event.senderFrame === event.sender.mainFrame;
-	ipc.handle("local-ssh:read", (event, target, ...extra) => {
+	ipc.handle("local-ssh:read", (event, target, expectedHostId, ...extra) => {
 		if (extra.length || !fromShell(event)) return null;
-		return read(target);
+		return read(target, expectedHostId);
 	});
+	ipc.handle("local-ssh:catalog", (event, ...extra) => extra.length || !fromShell(event) ? null : list());
 	ipc.on("local-ssh:disconnect", (event) => {
 		if (fromShell(event)) disconnect();
 	});

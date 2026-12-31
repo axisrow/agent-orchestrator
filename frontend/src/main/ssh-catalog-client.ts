@@ -1,0 +1,67 @@
+import type { SshCatalogEntry, SshTarget } from "../shared/host-snapshot";
+import { isLocalTarget } from "./ssh-read";
+
+type Fetcher = (input: string, init: RequestInit) => Promise<Response>;
+const prefix = "/internal/ssh-catalog";
+const maxBytes = 1024 * 1024;
+const hostIdPattern = /^h_[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+
+function entry(value: unknown): SshCatalogEntry {
+	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid SSH catalog entry");
+	const row = value as SshCatalogEntry;
+	const { host, port, user, hostId, label } = row;
+	const keys = Object.keys(row);
+	if (!keys.every(k => ["host", "port", "user", "hostId", "label"].includes(k)) || !isLocalTarget({ host, port, user }) || typeof hostId !== "string" || !hostIdPattern.test(hostId) || (label !== undefined && (typeof label !== "string" || label.length > 128 || /[\p{Cc}\p{Cf}]/u.test(label)))) throw new Error("Invalid SSH catalog entry");
+	return { host, port, user, hostId, ...(label !== undefined && { label }) };
+}
+
+async function boundedJSON(response: Response): Promise<unknown> {
+	const reader = response.body?.getReader();
+	if (!reader) throw new Error("Missing SSH catalog response");
+	let size = 0;
+	const decoder = new TextDecoder("utf-8", { fatal: true });
+	let raw = "";
+	try {
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			size += value.byteLength;
+			if (size > maxBytes) throw new Error("SSH catalog response exceeds limit");
+			raw += decoder.decode(value, { stream: true });
+		}
+		raw += decoder.decode();
+		return JSON.parse(raw);
+	} finally { await reader.cancel().catch(() => undefined); }
+}
+
+// Native main process only: no renderer-supplied origin, credentials or
+// transport. The local daemon is the single catalog authority.
+export class SshCatalogClient {
+	constructor(private readonly origin: () => string | null, private readonly fetcher: Fetcher = fetch) {}
+	async list(): Promise<SshCatalogEntry[]> {
+		const body = await this.request("/hosts") as { hosts?: unknown[] };
+		if (!body || !Array.isArray(body.hosts) || body.hosts.length > 256) throw new Error("Invalid SSH catalog list");
+		const hosts = body.hosts.map(entry);
+		if (new Set(hosts.map(h => h.hostId)).size !== hosts.length || new Set(hosts.map(h => `${h.user}@${h.host}:${h.port}`)).size !== hosts.length) throw new Error("Duplicate SSH catalog identity");
+		return hosts;
+	}
+	async register(target: SshTarget, expectedHostId: string): Promise<SshCatalogEntry> {
+		if (!isLocalTarget(target) || !hostIdPattern.test(expectedHostId)) throw new Error("Invalid SSH catalog identity");
+		const body = await this.request("/register", { ...target, expectedHostId }) as { host?: unknown };
+		const verified = entry(body?.host);
+		if (verified.hostId !== expectedHostId || verified.host !== target.host || verified.port !== target.port || verified.user !== target.user) throw new Error("SSH catalog identity mismatch");
+		return verified;
+	}
+	private async request(path: "/hosts" | "/register", body?: object): Promise<unknown> {
+		const origin = this.origin();
+		if (!origin) throw new Error("SSH catalog daemon unavailable");
+		const base = new URL(origin);
+		if (base.protocol !== "http:" || base.hostname !== "127.0.0.1" || !base.port || base.username || base.password || base.pathname !== "/" || base.search || base.hash) throw new Error("Invalid SSH catalog daemon origin");
+		const response = await this.fetcher(`${base.origin}${prefix}${path}`, {
+			method: body ? "POST" : "GET", redirect: "error", credentials: "omit", cache: "no-store", signal: AbortSignal.timeout(15_000),
+			...(body && { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
+		});
+		if (!response.ok || response.redirected) throw new Error("SSH catalog request refused");
+		return boundedJSON(response);
+	}
+}

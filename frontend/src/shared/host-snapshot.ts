@@ -31,7 +31,13 @@ export interface SshTarget {
 	user: string;
 }
 
-export type ReadSshHost = (target: SshTarget) => Promise<HostSnapshot | null>;
+export interface SshCatalogEntry extends SshTarget {
+	hostId: string;
+	label?: string;
+}
+
+export type ListSshHosts = () => Promise<SshCatalogEntry[] | null>;
+export type ReadSshHost = (target: SshTarget, expectedHostId?: string) => Promise<HostSnapshot | null>;
 
 export type EndpointInput = components["schemas"]["SetAgentEndpointRequest"];
 export type EndpointStatus = components["schemas"]["AgentEndpointStatus"];

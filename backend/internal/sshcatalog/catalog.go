@@ -116,6 +116,9 @@ func validLabel(s string) bool {
 	return true
 }
 
+// ValidHostID reports whether the value is a canonical AO host identity.
+func ValidHostID(id string) bool { return hostIDPattern.MatchString(id) }
+
 func validEntry(e Entry) bool {
 	return hostIDPattern.MatchString(e.HostID) && validTarget(e.Target) && validLabel(e.Label)
 }
@@ -216,7 +219,14 @@ func (c *Catalog) check(ctx context.Context, target Target, expected string) (Id
 // existing target is pinned to its first proven identity; a known identity at
 // a new destination is rejected until the owner explicitly removes it.
 func (c *Catalog) Register(ctx context.Context, target Target, label string) (Entry, error) {
-	if !validTarget(target) || !validLabel(label) {
+	return c.RegisterExpected(ctx, target, &label, "")
+}
+
+// RegisterExpected lets a client bind its observed identity to the daemon's
+// own strict verification. A claimed ID alone is never accepted. An omitted
+// label preserves the existing record rather than overwriting another client.
+func (c *Catalog) RegisterExpected(ctx context.Context, target Target, label *string, expectedHostID string) (Entry, error) {
+	if !validTarget(target) || (label != nil && !validLabel(*label)) || (expectedHostID != "" && !hostIDPattern.MatchString(expectedHostID)) {
 		return Entry{}, ErrInvalid
 	}
 	c.mu.Lock()
@@ -232,6 +242,12 @@ func (c *Catalog) Register(ctx context.Context, target Target, label string) (En
 			break
 		}
 	}
+	if expected != "" && expectedHostID != "" && expected != expectedHostID {
+		return Entry{}, ErrConflict
+	}
+	if expected == "" {
+		expected = expectedHostID
+	}
 	if index < 0 && len(c.hosts) >= maxHosts {
 		return Entry{}, ErrStorage
 	}
@@ -244,7 +260,12 @@ func (c *Catalog) Register(ctx context.Context, target Target, label string) (En
 			return Entry{}, ErrConflict
 		}
 	}
-	entry := Entry{HostID: id.HostID, Target: target, Label: label}
+	entry := Entry{HostID: id.HostID, Target: target}
+	if label != nil {
+		entry.Label = *label
+	} else if index >= 0 {
+		entry.Label = c.hosts[index].Label
+	}
 	next := slices.Clone(c.hosts)
 	if index >= 0 {
 		if next[index] == entry {

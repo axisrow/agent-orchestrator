@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useTranslation } from "react-i18next";
-import type { SshTarget, SshTerminalBridge } from "../../shared/host-snapshot";
+import type { SshTarget, SshTerminalBridge, SshCatalogEntry } from "../../shared/host-snapshot";
 import { useTerminalSession, type AttachableTerminal } from "../hooks/useTerminalSession";
 import { sshTerminalSocket } from "../lib/ssh-terminal-socket";
 import { createTerminalMux } from "../lib/terminal-mux";
@@ -24,22 +24,35 @@ export function SshForm() {
 	const navigate = useNavigate();
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState(false);
-	useEffect(() => () => cancelSshRead(), []);
-	async function submit(event: FormEvent<HTMLFormElement>) {
-		event.preventDefault();
+	const [saved, setSaved] = useState<SshCatalogEntry[]>([]);
+	useEffect(() => {
+		let active = true;
+		void window.ao?.listSshHosts?.().then(hosts => { if (active && hosts) setSaved(hosts); }).catch(() => undefined);
+		return () => { active = false; cancelSshRead(); };
+	}, []);
+	async function connect(target: SshTarget, expectedHostId?: string) {
 		if (busy) return;
-		const fields = new FormData(event.currentTarget);
 		setBusy(true);
 		setError(false);
-		const data = await readSsh({ host: String(fields.get("host")), port: Number(fields.get("port")), user: String(fields.get("user")) });
+		const data = await readSsh(target, expectedHostId);
 		if (data === undefined) return;
 		setBusy(false);
 		if (!data) setError(true);
 		else await navigate(destination(data.hostId));
 	}
+	async function submit(event: FormEvent<HTMLFormElement>) {
+		event.preventDefault();
+		const fields = new FormData(event.currentTarget);
+		await connect({ host: String(fields.get("host")), port: Number(fields.get("port")), user: String(fields.get("user")) });
+	}
 	return (
 		<form className="grid gap-3 text-sm" onSubmit={submit}>
 			<p className="text-muted-foreground">{t("home.sshHint")}</p>
+			{saved.length > 0 && <div className="grid gap-1" aria-label={t("remote.savedHosts")}>
+				<span className="text-muted-foreground">{t("remote.savedHosts")}</span>
+				{saved.map(({ hostId, label, host, port, user }) => <Button key={hostId} type="button" variant="outline" disabled={busy}
+					onClick={() => void connect({ host, port, user }, hostId)}>{label ? `${label} (${user}@${host}:${port})` : `${user}@${host}:${port}`}</Button>)}
+			</div>}
 			<div className="grid grid-cols-[1fr_6rem] gap-3">
 				<label>{t("remote.host")}<Input name="host" defaultValue="127.0.0.1" required pattern="127[.]0[.]0[.]1" disabled={busy} /></label>
 				<label>{t("home.sshPort")}<Input name="port" type="number" defaultValue="22" min={1} max={65535} required disabled={busy} /></label>
