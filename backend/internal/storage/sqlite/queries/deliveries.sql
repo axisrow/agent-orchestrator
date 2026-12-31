@@ -1,7 +1,7 @@
 -- name: CreateReport :one
 INSERT INTO deliveries (
     id, session_id, project_id, state, note, message, created_at, available_at,
-    settlement_deadline, repeat_count, recipient_session_id
+    settlement_deadline, repeat_count, recipient_session_id, worker_claim, wait_condition, wait_until
 )
 -- Bind at emission, before a busy recipient can disappear. Never infer a
 -- destination from a future orchestrator when the original is ambiguous.
@@ -10,7 +10,9 @@ VALUES (sqlc.arg(id), sqlc.arg(session_id), sqlc.arg(project_id), sqlc.arg(state
     sqlc.arg(settlement_deadline), sqlc.arg(repeat_count),
     (SELECT min(id) FROM sessions WHERE project_id = sqlc.arg(project_id)
      AND kind = 'orchestrator' AND NOT is_terminated AND activity_state <> 'exited'
-     GROUP BY project_id HAVING count(*) = 1))
+     GROUP BY project_id HAVING count(*) = 1),
+    sqlc.arg(worker_claim), sqlc.arg(wait_condition), sqlc.narg(wait_until))
+ON CONFLICT(id) DO NOTHING
 RETURNING *;
 
 -- name: CreateReportOutput :exec
@@ -25,7 +27,7 @@ SELECT * FROM report_outputs WHERE report_id = ? ORDER BY position;
 
 -- name: ListReportsBySession :many
 SELECT * FROM deliveries WHERE session_id = ?
-ORDER BY created_at, CASE WHEN state = 'checkpoint' AND note GLOB 'ao-progress/v1 *' THEN rowid END, id;
+ORDER BY created_at, CASE WHEN state = 'checkpoint' AND worker_claim = '' AND note GLOB 'ao-progress/v1 *' THEN rowid END, id;
 
 -- name: ListReportedPRURLs :many
 SELECT o.reference FROM report_outputs o
@@ -35,7 +37,7 @@ ORDER BY r.created_at, r.id, o.position;
 
 -- name: ListReportsByProject :many
 SELECT * FROM deliveries WHERE project_id = ?
-ORDER BY created_at, CASE WHEN state = 'checkpoint' AND note GLOB 'ao-progress/v1 *' THEN rowid END, id;
+ORDER BY created_at, CASE WHEN state = 'checkpoint' AND worker_claim = '' AND note GLOB 'ao-progress/v1 *' THEN rowid END, id;
 
 -- name: ListPendingDeliveryProjects :many
 -- Pull-semantics drain pass: every project currently holding unread report
@@ -200,5 +202,5 @@ ORDER BY project_id, created_at, id;
 -- name: ListProgressReports :many
 -- Only the explicit protocol and its durable deadline notices participate.
 SELECT * FROM deliveries
-WHERE kind = 'report' AND state = 'checkpoint' AND note GLOB 'ao-progress/v1 *'
+WHERE kind = 'report' AND state = 'checkpoint' AND worker_claim = '' AND note GLOB 'ao-progress/v1 *'
 ORDER BY session_id, created_at, rowid;

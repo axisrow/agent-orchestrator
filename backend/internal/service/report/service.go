@@ -2,7 +2,10 @@ package report
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -22,11 +25,12 @@ type Store interface {
 
 // CreateInput is the validated caller payload before AO-derived ownership and deadlines.
 type CreateInput struct {
-	SessionID domain.SessionID
-	State     domain.ReportState
-	Note      string
-	Message   string
-	Outputs   []domain.ReportOutput
+	WaitCondition, WaitFor, RequestID string
+	SessionID                         domain.SessionID
+	State                             domain.ReportState
+	Note                              string
+	Message                           string
+	Outputs                           []domain.ReportOutput
 }
 
 // ArtifactRecorder shows a reported artifact in the worker's chat thread. It
@@ -118,6 +122,10 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (domain.ReportR
 	if err := domain.ValidateReportContent(input.State, input.Note, input.Message, input.Outputs); err != nil {
 		return domain.ReportRecord{}, apierr.Invalid("INVALID_REPORT", "Report state, note, message, or outputs are invalid", nil)
 	}
+	duration, err := domain.ParseReportWait(input.State, input.WaitCondition, input.WaitFor)
+	if err != nil || !domain.ValidReportRequestID(input.RequestID) {
+		return domain.ReportRecord{}, apierr.Invalid("INVALID_REPORT", "Invalid wait condition, duration or request ID", nil)
+	}
 	session, ok, err := s.store.GetSession(ctx, input.SessionID)
 	if err != nil {
 		return domain.ReportRecord{}, err
@@ -130,9 +138,30 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (domain.ReportR
 	}
 
 	progress := isProgress(input.State, input.Note)
-	if progress {
+	if progress || input.RequestID != "" {
+		// The same key can be used by a progress or an ordinary report. Keep
+		// the durable lookup and any progress mutation in the same critical
+		// section so a conflicting keyed write cannot slip between them.
 		s.progressMu.Lock()
 		defer s.progressMu.Unlock()
+	}
+	var requestReportID string
+	if input.RequestID != "" {
+		// The unique ledger ID remains the final fence across daemon restarts.
+		requestReportID = fmt.Sprintf("rpt_%x", sha256.Sum256([]byte(string(session.ID)+"\x00"+input.RequestID)))
+		reader, ok := s.store.(interface {
+			GetReport(context.Context, string) (domain.ReportRecord, bool, error)
+		})
+		if !ok {
+			return domain.ReportRecord{}, errors.New("report: request lookup is required")
+		}
+		existing, found, err := reader.GetReport(ctx, requestReportID)
+		if err != nil {
+			return domain.ReportRecord{}, err
+		}
+		if found {
+			return reportReplay(existing, session, input, duration)
+		}
 	}
 	now := s.now().UTC()
 	if progress {
@@ -154,7 +183,17 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (domain.ReportR
 		CreatedAt: now, DeliveryState: domain.ReportPending, AvailableAt: now,
 		SettlementDeadline: settlementDeadline, RepeatCount: 1,
 	}
+	if input.State == domain.ReportWaiting {
+		rec.WaitCondition = input.WaitCondition
+		rec.WaitUntil = now.Add(duration)
+	}
+	if requestReportID != "" {
+		rec.ID = requestReportID
+	}
 	created, err := s.store.CreateReport(ctx, rec)
+	if requestReportID != "" && errors.Is(err, domain.ErrReportExists) {
+		return reportReplay(created, session, input, duration)
+	}
 	if err != nil {
 		return created, err
 	}
@@ -175,4 +214,15 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (domain.ReportR
 		}
 	}
 	return created, nil
+}
+
+// reportReplay is shared by the early durable lookup and the storage-level
+// unique ID fence. A retry never replays progress or extends a wait deadline.
+func reportReplay(existing domain.ReportRecord, session domain.SessionRecord, input CreateInput, duration time.Duration) (domain.ReportRecord, error) {
+	if existing.SessionID != session.ID || existing.ProjectID != session.ProjectID || existing.State != input.State ||
+		existing.Note != input.Note || existing.Message != input.Message || !slices.Equal(existing.Outputs, input.Outputs) ||
+		existing.WaitCondition != input.WaitCondition || (input.State == domain.ReportWaiting && existing.WaitUntil.Sub(existing.CreatedAt) != duration) {
+		return domain.ReportRecord{}, apierr.Conflict("REPORT_REQUEST_CONFLICT", "Request ID already used for a different report", nil)
+	}
+	return existing, nil
 }

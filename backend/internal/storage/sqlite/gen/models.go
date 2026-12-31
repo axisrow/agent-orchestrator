@@ -475,6 +475,9 @@ type Delivery struct {
 	LastError          string
 	EmittedAt          sql.NullTime
 	DeliveryBatchID    string
+	WorkerClaim        string
+	WaitCondition      string
+	WaitUntil          sql.NullTime
 }
 
 type DeliveryEvent struct {
