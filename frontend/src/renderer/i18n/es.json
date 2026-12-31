@@ -2613,6 +2613,7 @@
 	"endpoint.failed": "Error al cargar. Se conserva tu selección.",
 	"endpoint.vault": "Desbloquea el llavero del host o activa Secret Service.",
 	"endpoint.invalid": "Comprueba la URL, las asignaciones de modelos y los límites de contexto y compactación.",
+	"endpoint.baseUrlInvalid": "Introduce una URL HTTPS completa; HTTP solo se permite en loopback. No incluyas credenciales, consulta, fragmento ni /v1 final.",
 	"endpoint.unavailable": "No se pudo verificar el host, la instalación o el perfil.",
 	"endpoint.enterKey": "Introduce la URL base y una clave para este origen.",
 	"endpoint.storage": "Almacenamiento de la clave",

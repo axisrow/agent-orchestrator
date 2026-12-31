@@ -1701,6 +1701,7 @@
 	"endpoint.failed": "Could not load models. Your selection is unchanged.",
 	"endpoint.vault": "The host keychain is unavailable. Unlock it or enable Secret Service.",
 	"endpoint.invalid": "Check the URL, model IDs, tier selections, context and compaction limit.",
+	"endpoint.baseUrlInvalid": "Enter a full HTTPS URL; HTTP is allowed only on loopback. Do not include credentials, query, fragment, or a trailing /v1.",
 	"endpoint.unavailable": "Could not verify the selected host, installation or profile.",
 	"endpoint.enterKey": "Enter the base URL and a key for this origin.",
 	"endpoint.storage": "Credential storage",

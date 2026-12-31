@@ -87,6 +87,24 @@ it("previews a reordered catalog, keeps manual IDs, preserves the default and ex
 	expect(call.mock.calls.slice(1).every(([, , request]) => request.action === "models" && request.body.model === "second")).toBe(true);
 });
 
+it("shows a field-specific URL error and sends neither save nor catalog requests for a malformed URL", async () => {
+	const { user, call } = show();
+	const baseUrl = await screen.findByLabelText("Base URL");
+	fireEvent.change(baseUrl, { target: { value: "ttps://provider.invalid" } });
+
+	await user.click(screen.getByRole("button", { name: "Load models" }));
+	const error = await screen.findByRole("alert");
+	expect(error).toHaveTextContent("Enter a full HTTPS URL");
+	expect(baseUrl).toHaveAttribute("aria-invalid", "true");
+	expect(baseUrl).toHaveAttribute("aria-describedby", error.id);
+	expect(screen.getByDisplayValue("first, second")).toBeInTheDocument();
+	expect(screen.getByRole("button", { name: "Default model" })).toHaveTextContent("second");
+
+	await user.click(screen.getByRole("button", { name: "Save" }));
+	expect(call).toHaveBeenCalledTimes(1);
+	expect(call.mock.calls[0][2]).toEqual({ action: "get" });
+});
+
 it("refuses a stale target without falling back to the local daemon", async () => {
 	const sshEndpoint = vi.fn();
 	vi.stubGlobal("ao", { sshEndpoint });

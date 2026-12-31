@@ -2579,6 +2579,7 @@
 	"endpoint.failed": "取得できませんでした。選択は保持されます。",
 	"endpoint.vault": "ホストのキーチェーンを解除するか、Secret Service を有効にしてください。",
 	"endpoint.invalid": "URL、モデル、割り当て、コンテキストと圧縮の上限を確認してください。",
+	"endpoint.baseUrlInvalid": "完全な HTTPS URL を入力してください。HTTP はループバックのみ許可されます。認証情報、クエリ、フラグメント、末尾の /v1 は含めないでください。",
 	"endpoint.unavailable": "ホスト、インストールまたはプロファイルを確認できませんでした。",
 	"endpoint.enterKey": "ベース URL とこのオリジンのキーを入力してください。",
 	"endpoint.storage": "認証情報の保存先",

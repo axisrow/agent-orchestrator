@@ -2579,6 +2579,7 @@
 	"endpoint.failed": "Laden fehlgeschlagen. Die Auswahl bleibt erhalten.",
 	"endpoint.vault": "Schlüsselbund des Hosts entsperren oder Secret Service aktivieren.",
 	"endpoint.invalid": "URL, Modelle, Zuweisungen und Kontextgrenzen prüfen.",
+	"endpoint.baseUrlInvalid": "Geben Sie eine vollständige HTTPS-URL ein; HTTP ist nur für Loopback zulässig. Keine Zugangsdaten, Abfrage, Fragment oder abschließendes /v1.",
 	"endpoint.unavailable": "Host, Installation oder Profil konnte nicht geprüft werden.",
 	"endpoint.enterKey": "Basis-URL und Schlüssel für diese Adresse eingeben.",
 	"endpoint.storage": "Speicherung des Schlüssels",

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { EndpointInput, EndpointStatus } from "../../../../shared/host-snapshot";
 import { agentAccountProviderNames } from "../../../hooks/useAgentAccounts";
@@ -25,6 +25,27 @@ export function endpointOrigin(baseUrl: string | undefined): string {
 	} catch {
 		return value;
 	}
+}
+
+function validEndpointBaseUrl(value: string): boolean {
+	const baseUrl = value.trim();
+	if (!baseUrl || baseUrl.length > 2048 || /[?#\\\r\n\t]/.test(baseUrl)) return false;
+	let url: URL;
+	try {
+		url = new URL(baseUrl);
+	} catch {
+		return false;
+	}
+	if (!url.hostname || url.username || url.password || url.search || url.hash || url.port === "0") return false;
+	const path = url.pathname.replace(/\/+$/, "");
+	if (path.endsWith("/v1")) return false;
+	if (url.protocol === "https:") return true;
+	if (url.protocol !== "http:") return false;
+	const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+	if (host === "localhost" || host === "::1") return true;
+	const octets = host.split(".");
+	return octets.length === 4 && octets[0] === "127" &&
+		octets.every(octet => /^\d+$/.test(octet) && Number(octet) <= 255);
 }
 
 const tiers = ["haiku", "sonnet", "opus", "subagent"] as const;
@@ -56,6 +77,8 @@ export function CustomEndpointMethod({ remote, onLogin }: { remote?: EndpointTar
 	const [message, setMessage] = useState("");
 	const [error, setError] = useState("");
 	const password = useRef<HTMLInputElement>(null);
+	const baseUrlErrorId = useId();
+	const [baseUrlTouched, setBaseUrlTouched] = useState(false);
 
 	function load(hostId: string, endpoint: EndpointStatus) {
 		const { baseUrl, authStyle, models, model, haiku, sonnet, opus, subagent, maxContextTokens, autoCompactWindow, effort, credentialMode } = endpoint;
@@ -78,6 +101,7 @@ export function CustomEndpointMethod({ remote, onLogin }: { remote?: EndpointTar
 	const nativeLogin = onLogin && <Button type="button" size="sm" variant="outline" disabled={busy} onClick={onLogin}>{t("endpoint.login")}</Button>;
 	if (!draft || !saved) return busy ? <p role="status">{t("common.loading")}</p> : <div><p role="alert">{error}</p>{nativeLogin}</div>;
 	const { hostId, endpoint } = saved;
+	const baseUrlInvalid = baseUrlTouched && !validEndpointBaseUrl(draft.baseUrl);
 	const models = [...new Set(ids.split(/[\s,]+/).filter(Boolean))];
 	const storageMode = draft.storageMode || "keychain";
 	// A kept key must be the one saved for this mode and origin. A session key
@@ -93,6 +117,10 @@ export function CustomEndpointMethod({ remote, onLogin }: { remote?: EndpointTar
 		if (busy) return;
 		setConfirm(false);
 		setMessage(""); setError("");
+		if (action !== "clear" && !validEndpointBaseUrl(draft.baseUrl)) {
+			setBaseUrlTouched(true);
+			return;
+		}
 		const apiKey = password.current?.value;
 		if (action !== "clear" && (!draft.baseUrl || (storageMode !== "hostEnv" && !keepKey && !apiKey))) {
 			setError(t("endpoint.enterKey")); return;
@@ -131,7 +159,7 @@ export function CustomEndpointMethod({ remote, onLogin }: { remote?: EndpointTar
 	return <form className="space-y-3 rounded-lg border p-4 text-sm" autoComplete="off" onSubmit={event => {
 		event.preventDefault();
 		void apply("save");
-	}}>
+	}} noValidate>
 		<div className="flex flex-wrap items-center justify-between gap-2">
 			<h3 className="font-medium">{t("endpoint.custom")}</h3>
 			{!endpoint.configured && nativeLogin}
@@ -147,10 +175,14 @@ export function CustomEndpointMethod({ remote, onLogin }: { remote?: EndpointTar
 		<fieldset disabled={busy || confirm} className="grid min-w-0 grid-cols-2 gap-3">
 			<label className={field + " col-span-2"}>{t("settings.gateway.baseUrl")}
 				<Input type="url" required spellCheck={false} autoCorrect="off" maxLength={2048} value={draft.baseUrl} placeholder={t("settings.gateway.baseUrlHint")}
+					aria-invalid={baseUrlInvalid ? true : undefined}
+					aria-describedby={baseUrlInvalid ? baseUrlErrorId : undefined}
+					onBlur={() => setBaseUrlTouched(true)}
 					onChange={event => {
 						if (endpointOrigin(event.target.value) !== endpointOrigin(draft.baseUrl) && password.current) password.current.value = "";
 						update({ baseUrl: event.target.value });
 					}} />
+				{baseUrlInvalid && <p id={baseUrlErrorId} role="alert" className="text-xs text-error">{t("endpoint.baseUrlInvalid")}</p>}
 			</label>
 			<label className={field}>{t("endpoint.key")}
 				<Input ref={password} type="password" autoComplete="new-password" spellCheck={false} required={!keepKey && storageMode !== "hostEnv"}

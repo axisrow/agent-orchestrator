@@ -2613,6 +2613,7 @@
 	"endpoint.failed": "Échec du chargement. Votre sélection est conservée.",
 	"endpoint.vault": "Déverrouillez le trousseau de l’hôte ou activez Secret Service.",
 	"endpoint.invalid": "Vérifiez l’URL, les modèles, les affectations et les limites de contexte et de compression.",
+	"endpoint.baseUrlInvalid": "Saisissez une URL HTTPS complète ; HTTP est autorisé uniquement sur loopback. N’incluez ni identifiants, requête, fragment ni /v1 final.",
 	"endpoint.unavailable": "Vérification de l’hôte, de l’installation ou du profil impossible.",
 	"endpoint.enterKey": "Saisissez l’URL de base et une clé pour cette origine.",
 	"endpoint.storage": "Stockage de la clé",
