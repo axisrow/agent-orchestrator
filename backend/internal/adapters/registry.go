@@ -3,6 +3,8 @@ package adapters
 import (
 	"fmt"
 	"sort"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
 
 // Capability identifies a feature an adapter provides, such as running an
@@ -18,11 +20,12 @@ const (
 // Manifest is an adapter's self-description: its id, human-facing name and
 // description, version, and the capabilities it provides.
 type Manifest struct {
-	ID           string       `json:"id"`
-	Name         string       `json:"name"`
-	Description  string       `json:"description"`
-	Version      string       `json:"version"`
-	Capabilities []Capability `json:"capabilities"`
+	Module       *domain.HarnessModule `json:"module,omitempty"`
+	ID           string                `json:"id"`
+	Name         string                `json:"name"`
+	Description  string                `json:"description"`
+	Version      string                `json:"version"`
+	Capabilities []Capability          `json:"capabilities"`
 }
 
 // Adapter is the minimal contract every registered adapter satisfies.
@@ -52,6 +55,9 @@ func (r *Registry) Register(adapter Adapter) error {
 	manifest := adapter.Manifest()
 	if manifest.ID == "" {
 		return fmt.Errorf("adapter id is required")
+	}
+	if m := manifest.Module; m != nil && (m.SchemaVersion != 1 || m.AdapterVersion != manifest.Version || len(m.Platforms) == 0 || len(m.CompatibleMajors) == 0 || len(m.Operations) == 0 || m.Source == "") {
+		return fmt.Errorf("adapter %q has an incompatible module manifest", manifest.ID)
 	}
 	if _, exists := r.adapters[manifest.ID]; exists {
 		return fmt.Errorf("adapter %q is already registered", manifest.ID)

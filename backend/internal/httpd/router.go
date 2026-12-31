@@ -15,6 +15,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/config"
 	"github.com/aoagents/agent-orchestrator/backend/internal/daemonmeta"
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/controllers"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/envelope"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
@@ -74,6 +75,9 @@ func NewRouterWithControl(cfg config.Config, log *slog.Logger, termMgr *terminal
 
 	mountHealth(r, cfg, deps.Readiness, deps.UsageHookMetrics)
 	mountTerminalMux(r, termMgr, log, cfg.AllowedOrigins)
+	if cfg.HostRole == domain.HostRoleQAOnly && termMgr != nil && deps.OpenManualClaude != nil {
+		r.Get("/internal/manual-claude/{sessionId}/mux", manualClaudeMux(termMgr, log, deps))
+	}
 	mountControl(r, control)
 	mountTelemetry(r, cfg, deps.Telemetry)
 	mountMobile(r, deps.Mobile)

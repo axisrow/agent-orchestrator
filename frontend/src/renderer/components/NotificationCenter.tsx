@@ -61,7 +61,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "./ui/popover";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 import { useCloudNotifications } from "../hooks/useCloudNotifications";
 import { clearRemoteNotification, clearRemoteNotifications, connectRemoteNotificationStreams, fetchRemoteNotificationsPage, markRemoteNotificationsRead, remoteNotificationsQueryKey, useRemoteNotificationHosts } from "../hooks/useRemoteNotifications";
-import { bellUnreadCount, isPendingInput, needsHumanFeedback, panelShowsNotification } from "../../shared/notification-signals";
+import { bellUnreadCount, isPendingInput, panelShowsNotification } from "../../shared/notification-signals";
 import { useSessionReadStore } from "../stores/session-read-store";
 import type { CloudCpNotification } from "../lib/cloud-cp/types";
 
@@ -434,9 +434,12 @@ export function NotificationCenter({ style }: NotificationCenterProps) {
 	const remoteHistoryGeneration = useRef(0);
 	const remoteFirstPageKeys = useRef(new Map<string, string>());
 	const unreadQuery = useNotificationsQuery("unread");
-	const allQuery = useNotificationsQuery("all", open);
+	// Read decisions exist only in history. Observe it before the first open
+	// so a restart restores the same quiet badge as the panel (#618).
+	const loud = useLoudNotifications();
+	const allQuery = useNotificationsQuery("all", open || !loud);
 	const remoteUnread = useRemoteNotificationHosts("unread");
-	const remoteAll = useRemoteNotificationHosts("all", open);
+	const remoteAll = useRemoteNotificationHosts("all", open || !loud);
 	// CloudNotificationRuntime keeps this list live; the panel only reads it.
 	// Its response also carries the server's total unread count for the badge.
 	const cloudAll = useCloudNotifications("all", { live: false });
@@ -446,11 +449,7 @@ export function NotificationCenter({ style }: NotificationCenterProps) {
 	const clearOne = useClearNotificationMutation();
 	const restoreSession = useRestoreSession();
 	const notifications = useMemo(() => getCachedNotifications(allQuery.data), [allQuery.data]);
-	// The badge counts the unread query while the feed lists the all query's
-	// loaded pages, and the quiet hide-list can strip those pages down to zero
-	// counted rows — a needs_input row deeper than pagination then holds the
-	// bell lit over an empty panel (fork issue #451). Feed the unread rows too,
-	// deduped against the all-list copy, so every counted row is visible.
+	// Keep unread decisions beyond the loaded history pages (#451).
 	const unreadRows = useMemo(() => {
 		const listed = new Set(notifications.map((item) => item.id));
 		return getCachedNotifications(unreadQuery.data).filter((item) => !listed.has(item.id));
@@ -458,7 +457,7 @@ export function NotificationCenter({ style }: NotificationCenterProps) {
 	const remoteItems = useMemo(() => remoteAll.hosts.map((host) => {
 		const seen = new Set<string>();
 		const unread = remoteUnread.hosts.find((item) => item.hostId === host.hostId)?.data;
-		const items = [unread, host.data, ...(remoteOlderPages[host.hostId] ?? [])].filter((page): page is NotificationsPage => Boolean(page)).flatMap((page) =>
+		const items = [host.data, unread, ...(remoteOlderPages[host.hostId] ?? [])].filter((page): page is NotificationsPage => Boolean(page)).flatMap((page) =>
 			page.notifications.filter((notification) => {
 				if (seen.has(notification.id)) return false;
 				seen.add(notification.id);
@@ -481,12 +480,6 @@ export function NotificationCenter({ style }: NotificationCenterProps) {
 			setRemoteLoadingEarlierHost(null);
 		}
 	}, [remoteAll.hosts, remoteLoadingEarlierHost, remoteOlderPages]);
-	// Quiet by default: only human-feedback events ring the bell and badge the
-	// launcher, and the feed below keeps out everything that is not a decision
-	// or a failure (owner policy decision, fork issues #283 and #370). Loud
-	// mode (AO_NO_QUIET_NOTIFICATIONS) restores the upstream feed and counts
-	// every unread row.
-	const loud = useLoudNotifications();
 	// Hold older Cloud rows until the local pagination window reaches them.
 	const localHasMore = Boolean(allQuery.hasNextPage);
 	const visibleCloudItems = useMemo(() => {
@@ -500,7 +493,7 @@ export function NotificationCenter({ style }: NotificationCenterProps) {
 		// the panel holds back (fork issue #451).
 		return cloudItems.filter((item) =>
 			Date.parse(item.createdAt) >= oldestLocal ||
-			(!loud && item.status === "unread" && needsHumanFeedback(item.type)));
+			(!loud && panelShowsNotification(item, false)));
 	}, [cloudItems, localHasMore, loud, notifications]);
 	const entries = useMemo(() => [
 		...notifications.map((notification) => ({ hostId: LOCAL_HOST, label: "", notification })),
@@ -509,9 +502,6 @@ export function NotificationCenter({ style }: NotificationCenterProps) {
 			hostId: host.hostId, label: host.label, notification,
 		}))),
 	].sort((a, b) => b.notification.createdAt.localeCompare(a.notification.createdAt)), [notifications, remoteItems, unreadRows]);
-	const unreadCount = bellUnreadCount(getCachedNotifications(unreadQuery.data), loud) +
-		remoteUnread.hosts.reduce((count, host) => count + bellUnreadCount(host.data?.notifications ?? [], loud), 0) +
-		bellUnreadCount(cloudItems, loud);
 	const confirmedClearSnapshot = isNotificationsCacheFromClear(queryClient);
 	const { openSession } = useNotificationTargetNavigation();
 	const navigateToSession = useNavigateToSession();
@@ -830,7 +820,7 @@ export function NotificationCenter({ style }: NotificationCenterProps) {
 			if (generation === remoteHistoryGeneration.current) setRemoteLoadingEarlierHost(null);
 		}
 	};
-	// Local history only loads once the panel opens, while cloud rows are cached
+	// Loud history only loads once the panel opens, while cloud rows are cached
 	// in the background. Hold the list until local arrives so rows don't pop in,
 	// and keep a local load failure visible even when cloud rows exist.
 	const localEmpty = notifications.length === 0;
@@ -838,31 +828,20 @@ export function NotificationCenter({ style }: NotificationCenterProps) {
 	const localLoading = allQuery.isLoading && localEmpty;
 	const remoteLoadFailed = remoteAll.hosts.some((host) => host.isError);
 	const remoteLoading = remoteAll.hosts.some((host) => host.isLoading);
-	// Local, remote, and Cloud rows interleave by creation time. Quiet mode
-	// drops the non-decision outcomes and review findings (fork issues #283
-	// and #370) from every surface at this one merge point, and the bell count
-	// above counts only the signal classes — which reach this list from the
-	// unread sources even when the all pages have not reached them (fork
-	// issue #451) — so the counter can never point at a row the feed hides.
-	// Read parity (fork issue #376) also retires handled rows
-	// from the quiet feed: a row whose issue is resolved and that has been
-	// read has nothing left to decide. A row acknowledged during this panel
-	// opening keeps rendering (highlighted) so rows cannot vanish mid-viewing;
-	// loud mode keeps the upstream full feed.
 	const rows = useMemo(() => {
 		const merged = [
 			...entries.map((entry) => ({ kind: "host" as const, ...entry })),
 			...visibleCloudItems.map((item) => ({ kind: "cloud" as const, item })),
 		];
 		return merged
-			.filter((row) => {
-				const item = row.kind === "cloud" ? row.item : row.notification;
-				const key = row.kind === "cloud" ? cloudRowKey(item.id) : notificationKey(row.hostId, item.id);
-				const handled = Boolean(item.resolvedAt) && item.status === "read";
-				return panelShowsNotification(item, loud) && (loud || !handled || highlightedIds.has(key));
-			})
+			.filter((row) => panelShowsNotification(row.kind === "cloud" ? row.item : row.notification, loud))
 			.sort((a, b) => Date.parse(b.kind === "cloud" ? b.item.createdAt : b.notification.createdAt) - Date.parse(a.kind === "cloud" ? a.item.createdAt : a.notification.createdAt));
-	}, [entries, highlightedIds, loud, visibleCloudItems]);
+	}, [entries, loud, visibleCloudItems]);
+	const unreadCount = loud
+		? bellUnreadCount(getCachedNotifications(unreadQuery.data), true) +
+			remoteUnread.hosts.reduce((count, host) => count + bellUnreadCount(host.data?.notifications ?? [], true), 0) +
+			bellUnreadCount(cloudItems, true)
+		: rows.length;
 	const isEmpty = rows.length === 0;
 
 	return (
@@ -1008,7 +987,11 @@ export function NotificationCenter({ style }: NotificationCenterProps) {
 							const sessionKey = sessionId ? hostSessionKey(sessionId, hostId) : undefined;
 							const sessionReady = hostId === LOCAL_HOST ? sessionsReady : Boolean(sessionKey && loadedRemoteSessionIds.has(sessionKey));
 							const meta = sessionKey ? sessionMeta.get(sessionKey) : undefined;
-							const resolved = { ...notification, projectId: meta?.projectId.trim() ?? "" };
+							// Retained, resolved local history may still be read when its
+							// project is no longer listed (#628). Do not use the historical
+							// project for unresolved notifications or remote session routing.
+							const retainedHistory = hostId === LOCAL_HOST && sessionReady && notification.status === "read" && !!notification.resolvedAt;
+							const resolved = { ...notification, projectId: meta?.projectId.trim() ?? (retainedHistory ? notification.projectId.trim() : "") };
 							const terminated = Boolean(sessionKey) && terminatedIds.has(sessionKey ?? "");
 							const key = notificationKey(hostId, notification.id);
 							// Restoring only makes sense when an agent is actually paused waiting

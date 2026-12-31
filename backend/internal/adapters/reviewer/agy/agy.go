@@ -177,7 +177,7 @@ func (r *Reviewer) verifySignedIn(ctx context.Context, binary, configRoot string
 		)}
 	}
 	return &ports.ReviewerAuthRequiredError{Guidance: fmt.Sprintf(
-		"Agy is not signed in for reviews. Sign in once by running `%s` and choosing a login method, then retry the review. Reviewer sessions reuse your Agy sign-in; if you are already signed in and reuse did not work, sign in inside this reviewer home with `HOME=%s XDG_CONFIG_HOME=%s %s`.",
+		"Agy is not signed in for reviews. Sign in once by running %#q and choosing a login method, then retry the review. Reviewer sessions reuse your Agy sign-in; if you are already signed in and reuse did not work, sign in inside this reviewer home with `HOME=%s XDG_CONFIG_HOME=%s %s`.",
 		bin, home, home, bin,
 	)}
 }

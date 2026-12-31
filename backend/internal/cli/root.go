@@ -278,6 +278,7 @@ func NewRootCommand(deps Deps) *cobra.Command {
 	root.AddCommand(newUserConfigCommand(ctx))
 	root.AddCommand(newPsCommand(ctx))
 	root.AddCommand(newQACommand(ctx))
+	root.AddCommand(newQuotaCommand(ctx))
 
 	return root
 }

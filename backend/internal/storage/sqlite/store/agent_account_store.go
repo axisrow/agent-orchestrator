@@ -102,6 +102,30 @@ func (s *Store) GetSessionAgentAccount(ctx context.Context, id domain.SessionID,
 	return accountID, true, nil
 }
 
+// GetSessionQuotaAccount returns a current explicit managed-account binding
+// only when it already existed at the current launch's first observed signal.
+// A binding changed mid-generation, a removed account, the device login, and
+// an unbound session never prove which quota identity served that launch.
+func (s *Store) GetSessionQuotaAccount(ctx context.Context, id domain.SessionID, p domain.AgentAccountProvider, boundBefore time.Time) (string, bool, error) {
+	var accountID string
+	var boundAt time.Time
+	err := s.readDB.QueryRowContext(ctx, `SELECT b.account_id, b.bound_at FROM session_agent_accounts b
+JOIN agent_accounts a ON a.id = b.account_id AND a.provider = b.provider
+WHERE b.session_id = ? AND b.provider = ? AND b.bound_at = (
+    SELECT MAX(bound_at) FROM session_agent_accounts WHERE session_id = b.session_id AND provider = b.provider
+)`, string(id), string(p)).Scan(&accountID, &boundAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("read explicit session quota account: %w", err)
+	}
+	if boundBefore.IsZero() || boundAt.After(boundBefore) || accountID == domain.DeviceAgentAccountID(p) {
+		return "", false, nil
+	}
+	return accountID, true, nil
+}
+
 // AgentAccountUsageSince sums model usage per account, UTC day and model.
 func (s *Store) AgentAccountUsageSince(ctx context.Context, since time.Time) ([]domain.AgentAccountUsage, error) {
 	rows, err := s.qr.AgentAccountUsageSince(ctx, sql.NullTime{Time: since.UTC(), Valid: true})

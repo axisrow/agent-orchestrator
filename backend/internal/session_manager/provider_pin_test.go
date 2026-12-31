@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/pkg/agentcreds"
 )
 
@@ -27,16 +28,20 @@ func TestRoleProviderPinMapsSessionKind(t *testing.T) {
 func TestApplyRoleProviderPinOverlaysLaunchEnv(t *testing.T) {
 	m := &Manager{}
 	env := map[string]string{"ANTHROPIC_BASE_URL": "https://settings.example"}
-	m.applyRoleProviderPin(context.Background(), env, "proj", domain.KindWorker, domain.ProjectConfig{
+	if err := m.applyLaunchProvider(context.Background(), env, domain.ProjectRecord{ID: "proj", Config: domain.ProjectConfig{
 		Worker: domain.RoleOverride{Provider: domain.ProviderDirect},
-	})
+	}}, domain.KindWorker, domain.HarnessClaudeCode, ports.AgentConfig{}); err != nil {
+		t.Fatal(err)
+	}
 	if env["ANTHROPIC_BASE_URL"] != "" {
 		t.Fatalf("direct pin should shadow the base URL, got %q", env["ANTHROPIC_BASE_URL"])
 	}
 
 	// A pinless role with no configured gateway entry must not touch the env.
 	env = map[string]string{"ANTHROPIC_BASE_URL": "https://settings.example"}
-	m.applyRoleProviderPin(context.Background(), env, "proj", domain.KindWorker, domain.ProjectConfig{})
+	if err := m.applyLaunchProvider(context.Background(), env, domain.ProjectRecord{ID: "proj", Config: domain.ProjectConfig{}}, domain.KindWorker, domain.HarnessClaudeCode, ports.AgentConfig{}); err != nil {
+		t.Fatal(err)
+	}
 	if env["ANTHROPIC_BASE_URL"] != "https://settings.example" {
 		t.Fatalf("pinless role changed the env: %v", env)
 	}
@@ -52,16 +57,20 @@ func TestApplyRoleProviderPinAppliesDefaultEntry(t *testing.T) {
 		}
 	}}
 	env := map[string]string{}
-	m.applyRoleProviderPin(context.Background(), env, "proj", domain.KindWorker, domain.ProjectConfig{})
+	if err := m.applyLaunchProvider(context.Background(), env, domain.ProjectRecord{ID: "proj", Config: domain.ProjectConfig{}}, domain.KindWorker, domain.HarnessClaudeCode, ports.AgentConfig{}); err != nil {
+		t.Fatal(err)
+	}
 	if env["ANTHROPIC_BASE_URL"] != "https://project.example" || env["ANTHROPIC_AUTH_TOKEN"] != "project-token" || env["ANTHROPIC_MODEL"] != "glm-5" {
 		t.Fatalf("default entry env = %v, want the project-scope entry", env)
 	}
 
 	// An explicit pin wins over the default entry.
 	env = map[string]string{}
-	m.applyRoleProviderPin(context.Background(), env, "proj", domain.KindWorker, domain.ProjectConfig{
+	if err := m.applyLaunchProvider(context.Background(), env, domain.ProjectRecord{ID: "proj", Config: domain.ProjectConfig{
 		Worker: domain.RoleOverride{Provider: domain.ProviderDirect},
-	})
+	}}, domain.KindWorker, domain.HarnessClaudeCode, ports.AgentConfig{}); err != nil {
+		t.Fatal(err)
+	}
 	if env["ANTHROPIC_BASE_URL"] != "" || env["ANTHROPIC_AUTH_TOKEN"] != "" {
 		t.Fatalf("direct pin env = %v, want empty shadows", env)
 	}

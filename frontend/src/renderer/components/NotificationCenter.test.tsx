@@ -651,7 +651,7 @@ describe("NotificationCenter", () => {
 		await clickOpen();
 
 		expect(screen.queryByText("Handled prompt needs input")).not.toBeInTheDocument();
-		expect(screen.getByText("Resolved but unseen needs input")).toBeInTheDocument();
+		expect(screen.queryByText("Resolved but unseen needs input")).not.toBeInTheDocument();
 		expect(screen.getByText("Docs sweep needs input")).toBeInTheDocument();
 	});
 
@@ -672,6 +672,7 @@ describe("NotificationCenter", () => {
 	});
 
 	it("keeps later unread pages highlighted when they load after open", async () => {
+		useLoudMode();
 		const laterUnread: NotificationDTO = {
 			id: "ntf_later",
 			sessionId: "sess-1",
@@ -1019,6 +1020,43 @@ describe("NotificationCenter", () => {
 		});
 	});
 
+	it("opens retained history without restoring when the project is no longer listed", async () => {
+		useLoudMode(); // Quiet mode hides read, resolved rows.
+		workspaceQueryMock.mockReturnValue({ data: [], isSuccess: true, isError: false, refetch: vi.fn() });
+		const retained = { ...allNotifications[3], resolvedAt: "2026-07-19T10:00:00Z" };
+		notificationQueryMock.mockImplementation((status: NotificationListStatus) => status === "all" ? {
+			...stableAllQuery,
+			data: { pageParams: [""], pages: [{ notifications: [retained], unreadCount: 0, unresolvedCount: 0 }] },
+		} : notificationQueryResult(status));
+		renderNotificationCenter();
+		await userEvent.click(screen.getByRole("button", { name: /notifications/i }));
+		expect(screen.queryByRole("button", { name: "Restore session" })).not.toBeInTheDocument();
+		await userEvent.click(await screen.findByText(retained.body));
+		expect(navigateMock).toHaveBeenCalledWith({
+			to: "/projects/$projectId/sessions/$sessionId",
+			params: { projectId: retained.projectId, sessionId: retained.sessionId },
+		});
+		expect(restoreSessionMock).not.toHaveBeenCalled();
+	});
+
+	it("does not open unresolved history with only a stale saved project", async () => {
+		useLoudMode();
+		workspaceQueryMock.mockReturnValue({ data: [], isSuccess: true, isError: false, refetch: vi.fn() });
+		const unresolved = allNotifications[3];
+		notificationQueryMock.mockImplementation((status: NotificationListStatus) => status === "all" ? {
+			...stableAllQuery,
+			data: { pageParams: [""], pages: [{ notifications: [unresolved], unreadCount: 0, unresolvedCount: 1 }] },
+		} : notificationQueryResult(status));
+		renderNotificationCenter();
+		await userEvent.click(screen.getByRole("button", { name: /notifications/i }));
+		const body = await screen.findByText(unresolved.body);
+		const row = body.closest<HTMLElement>('[role="listitem"]')!;
+		await userEvent.click(body);
+		expect(within(row).getByText("Session unavailable")).toBeInTheDocument();
+		expect(navigateMock).not.toHaveBeenCalled();
+		expect(restoreSessionMock).not.toHaveBeenCalled();
+	});
+
 	it("does not open terminated sessions from the row and restores them instead", async () => {
 		renderNotificationCenter();
 		await clickOpen();
@@ -1274,13 +1312,47 @@ describe("NotificationCenter quiet feed", () => {
 				: notificationQueryResult(status);
 	}
 
+	it("restores only the read approval and clears it on resolution without removing delivery history (#618)", async () => {
+		const history: NotificationDTO[] = [
+			{ ...allNotifications[1], type: "delivery_died", id: "dead", status: "read",
+				title: "Report delivery died", body: "Superseded by a newer prompt" },
+			{ ...allNotifications[1], type: "stuck_delivery", id: "routing",
+				title: "Report delivery is failing", body: "No active orchestrator, zero attempts" },
+			{ ...allNotifications[1], id: "approval", status: "read",
+				title: "Approve deployment", body: "Deployment cannot proceed without approval." },
+		];
+		const original = structuredClone(history);
+		function load(rows: NotificationDTO[]) {
+			notificationQueryMock.mockImplementation((status: NotificationListStatus) =>
+				queryWith(status === "all" ? rows : rows.filter((item) => item.status === "unread"))("all"));
+			return renderNotificationCenter();
+		}
+		const first = load(history);
+		expect(screen.getByRole("button", { name: "1 unread notifications" })).toBeInTheDocument();
+		await clickOpen();
+		expect(screen.getAllByRole("listitem")).toHaveLength(1);
+		expect(screen.getByText("Approve deployment")).toBeInTheDocument();
+		first.unmount();
+		const refreshed = load(structuredClone(history));
+		await clickOpen();
+		expect(screen.getByText("Approve deployment")).toBeInTheDocument();
+		refreshed.unmount();
+		load(history.map((item) => item.id === "approval" ? { ...item, resolvedAt: "2026-12-25T12:00:00Z" } : item));
+		expect(screen.queryByRole("button", { name: /unread notifications/ })).not.toBeInTheDocument();
+		await userEvent.click(screen.getByRole("button", { name: "Notifications" }));
+		expect(await screen.findByText("No notifications yet.")).toBeInTheDocument();
+		expect(history).toEqual(original);
+		expect(clearOneMock).not.toHaveBeenCalled();
+		expect(clearAllMock).not.toHaveBeenCalled();
+	});
+
 	it("keeps informational outcomes and review findings out of the quiet feed and the bell count steady", async () => {
 		notificationQueryMock.mockImplementation(queryWith([...allNotifications, ...informationalRows]));
 		renderNotificationCenter();
 		await clickOpen();
 
 		expect(screen.getByText("Checkout flow needs input")).toBeInTheDocument();
-		expect(screen.getByText("Report delivery died")).toBeInTheDocument();
+		expect(screen.queryByText("Report delivery died")).not.toBeInTheDocument();
 		// Outcomes and review findings stay out of the feed (fork issue #370),
 		// including the ready_to_merge row of the default fixture (ntf_2).
 		expect(screen.queryByLabelText("Fix checkout totals · PR #67")).not.toBeInTheDocument();
@@ -1290,8 +1362,8 @@ describe("NotificationCenter quiet feed", () => {
 		expect(screen.queryByLabelText("PR #74 is ready to merge")).not.toBeInTheDocument();
 		expect(screen.queryByLabelText("Review found changes for PR #75")).not.toBeInTheDocument();
 		// The informational unread rows never reach the counter: the badge still
-		// counts only the needs_input row.
-		expect(screen.getByRole("button", { name: "1 unread notifications" })).toBeInTheDocument();
+		// counts all three pending input rows, including read ones.
+		expect(screen.getByRole("button", { name: "3 unread notifications" })).toBeInTheDocument();
 	});
 
 	// Fork issue #451: the badge counts the unread query while the feed lists
@@ -1472,15 +1544,15 @@ describe("NotificationCenter cloud rows", () => {
 
 		expect(screen.queryByText("acme/cloud#8 is ready to merge.")).not.toBeInTheDocument();
 		expect(screen.queryByText("acme/cloud#2 has unresolved review feedback.")).not.toBeInTheDocument();
-		expect(screen.getByRole("button", { name: "1 unread notifications" })).toBeInTheDocument();
+		expect(screen.getByRole("button", { name: "3 unread notifications" })).toBeInTheDocument();
 	});
 
-	it("rings the bell only for signal-class unread rows", () => {
+	it("rings the bell for pending decisions including read rows", () => {
 		renderNotificationCenter();
 
 		// ntf_2 (ready_to_merge) and the cloud ready row never reach the badge:
-		// only the needs_input row counts (fork issue #370).
-		expect(screen.getByRole("button", { name: "1 unread notifications" })).toBeInTheDocument();
+		// only the three needs_input rows count.
+		expect(screen.getByRole("button", { name: "3 unread notifications" })).toBeInTheDocument();
 	});
 
 	it("rings the bell for every unread row in loud mode", async () => {
@@ -1563,8 +1635,8 @@ describe("NotificationCenter cloud rows", () => {
 			await clickOpen();
 
 			expect(screen.getByText("acme/cloud#1 is waiting for your response.")).toBeInTheDocument();
-			// Both counted rows — the local pending one and this cloud one — render.
-			expect(screen.getByRole("button", { name: "2 unread notifications" })).toBeInTheDocument();
+			// All three local decisions and the cloud decision count.
+			expect(screen.getByRole("button", { name: "4 unread notifications" })).toBeInTheDocument();
 		});
 	});
 
