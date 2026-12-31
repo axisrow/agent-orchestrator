@@ -1345,6 +1345,8 @@ const listFailedLatestTurns = `-- name: ListFailedLatestTurns :many
 WITH RECURSIVE wanted_session AS (
     SELECT CAST(j.value AS TEXT) AS session_id
     FROM json_each(?) AS j
+    JOIN sessions ON sessions.id = CAST(j.value AS TEXT)
+    WHERE sessions.session_mode = 'chat'
 ),
 session_conversation AS (
     SELECT wanted_session.session_id, (

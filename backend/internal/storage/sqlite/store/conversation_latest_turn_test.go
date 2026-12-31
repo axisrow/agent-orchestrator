@@ -192,3 +192,35 @@ func TestListFailedLatestTurnsFollowsTheActiveBranch(t *testing.T) {
 		t.Fatalf("a failed turn on an inactive branch was reported: %q", message)
 	}
 }
+
+func TestListFailedLatestTurnsDoesNotLeakAfterSwitchToTerminal(t *testing.T) {
+	ctx := context.Background()
+	s, session, conversation := seededChatConversation(t)
+	appendBranchPrompt(t, s, session, conversation, "generation-root", "a", "A")
+	if err := s.SettleTurnByID(ctx, "turn-a", domain.TurnStateFailed, "old chat failure", testNow); err != nil {
+		t.Fatal(err)
+	}
+	before, err := s.ListFailedLatestTurns(ctx, []domain.SessionID{session.ID})
+	if err != nil || before[session.ID] != "old chat failure" {
+		t.Fatalf("current Chat error missing before switch: %v %v", before, err)
+	}
+	changed, err := s.CommitSessionControllerEpoch(ctx, session.ID, domain.SessionModeChat, domain.SessionModeTUI, "thread-root", testNow.Add(time.Minute))
+	if err != nil || !changed {
+		t.Fatalf("switch: %v %v", changed, err)
+	}
+	rec, found, err := s.GetSession(ctx, session.ID)
+	if err != nil || !found || rec.Mode != domain.SessionModeTUI || rec.Activity.State != domain.ActivityIdle {
+		t.Fatalf("terminal: %+v %v", rec, err)
+	}
+	got, err := s.ListFailedLatestTurns(ctx, []domain.SessionID{session.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg, ok := got[session.ID]; ok {
+		t.Fatalf("previous Chat failure leaked into current Terminal state: %q", msg)
+	}
+	turn, err := s.LatestConversationTurn(ctx, conversation.ID)
+	if err != nil || turn.ID != "turn-a" || turn.State != domain.TurnStateFailed {
+		t.Fatalf("switch discarded durable Chat history: %+v %v", turn, err)
+	}
+}
