@@ -38,6 +38,42 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/agents/{agent}/endpoint": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read the non-secret profile of an installed harness */
+        get: operations["getAgentEndpoint"];
+        /** Save one complete endpoint profile on the selected host */
+        put: operations["setAgentEndpoint"];
+        post?: never;
+        /** Return future launches to native settings */
+        delete: operations["clearAgentEndpoint"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agents/{agent}/endpoint/models": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Preview an endpoint catalog without saving changes */
+        post: operations["listAgentEndpointModels"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/agents/{agent}/install": {
         parameters: {
             query?: never;
@@ -1823,6 +1859,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/prs/{id}/passport": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read local PR provenance by exact head */
+        get: operations["getPRPassport"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/prs/{id}/ready": {
         parameters: {
             query?: never;
@@ -3057,6 +3110,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/sessions/{sessionId}/pr/subscriptions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List pull request event subscriptions for a session */
+        get: operations["listSessionPRSubscriptions"];
+        put?: never;
+        /** Subscribe a session to exact-head pull request CI events */
+        post: operations["createSessionPRSubscription"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/sessions/{sessionId}/pr/subscriptions/{subscriptionId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Cancel an active pull request event subscription */
+        delete: operations["cancelSessionPRSubscription"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/sessions/{sessionId}/preview": {
         parameters: {
             query?: never;
@@ -3798,6 +3886,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/settings/background-ci": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Turn Background CI on or off for this machine */
+        patch: operations["updateBackgroundCI"];
+        trace?: never;
+    };
     "/api/v1/settings/chat-hibernation": {
         parameters: {
             query?: never;
@@ -4352,6 +4457,39 @@ export interface components {
             terminateOnPrMerge?: boolean;
             workerPromptOverride?: string;
         };
+        AgentEndpointModelsResponse: {
+            agentId: string;
+            hostId: string;
+            models: string[];
+        };
+        AgentEndpointResponse: {
+            agentId: string;
+            endpoint: components["schemas"]["AgentEndpointStatus"];
+            hostId: string;
+        };
+        AgentEndpointStatus: {
+            /** @enum {string} */
+            authStyle: "bearer" | "api-key";
+            authStyles: string[];
+            autoCompactWindow?: null | number;
+            baseUrl: string;
+            configured: boolean;
+            credentialHeld: boolean;
+            /** @enum {string} */
+            credentialMode: "keychain" | "session" | "hostEnv";
+            defaultAuthStyle: string;
+            /** @enum {string} */
+            effort?: "low" | "medium" | "high" | "xhigh" | "max";
+            haiku?: string;
+            hasApiKey: boolean;
+            maxContextTokens?: null | number;
+            model: string;
+            models: string[];
+            opus?: string;
+            sonnet?: string;
+            subagent?: string;
+            supportsModel: boolean;
+        };
         AgentInfo: {
             /**
              * @description Auth probe result. authorized means a provider round-trip accepted the credential; configured means a credential exists locally but was never validated, and must not be presented as ready; spawn remains the authoritative validation point.
@@ -4843,6 +4981,9 @@ export interface components {
             sessionId: string;
             transport: string;
         };
+        CancelPRSubscriptionResponse: {
+            subscription: components["schemas"]["PRSubscription"];
+        };
         CancelReviewResponse: {
             reviewerHandleId: string;
             reviews: components["schemas"]["PRReviewState"][];
@@ -5194,7 +5335,7 @@ export interface components {
             createdAt: string;
             displayName?: string;
             /** @enum {string} */
-            displayStatus: "Working" | "Blocked" | "Exited" | "No signal" | "Interrupted" | "Awaiting PR" | "Fixing CI failures" | "Addressing comments" | "Needs review" | "Review scheduled" | "Reviewing" | "Review failed" | "Review pending" | "Draft" | "CI failing" | "Commented" | "Changes requested" | "Needs human review" | "Mergeable" | "Approved" | "Merged" | "Closed without merge" | "Terminated";
+            displayStatus: "Working" | "Blocked" | "Exited" | "No signal" | "Interrupted" | "Awaiting PR" | "Fixing CI failures" | "Addressing comments" | "Needs review" | "Review scheduled" | "Reviewing" | "Review failed" | "Review pending" | "Draft" | "Waiting for CI" | "CI failing" | "Commented" | "Changes requested" | "Needs human review" | "Mergeable" | "Approved" | "Merged" | "Closed without merge" | "Terminated";
             effort?: string;
             harness?: string;
             /** Format: date-time */
@@ -5229,6 +5370,10 @@ export interface components {
             provisionState?: "provisioning" | "ready" | "failed";
             provisionSteps?: components["schemas"]["SessionProvisionStep"][];
             prs: components["schemas"]["SessionPRFacts"][];
+            qaWait?: components["schemas"]["QAWait"];
+            qaWaitUnavailable?: boolean;
+            /** @enum {string} */
+            quotaResetState?: "unknown" | "scheduled" | "elapsed_unconfirmed";
             /** @enum {string} */
             requestedOutput?: "artifact";
             reviewOnly?: boolean;
@@ -5237,9 +5382,10 @@ export interface components {
             reviewerHarness?: "claude-code" | "codex" | "opencode-v2" | "pi" | "agy";
             /** @enum {string} */
             scmStatus?: "pr_open" | "draft" | "ci_failed" | "review_pending" | "merge_blocked" | "changes_requested" | "commented" | "approved" | "mergeable" | "merged";
+            stackMergeGateUrl?: string;
             staleBinary?: components["schemas"]["SessionStaleBinary"];
             /** @enum {string} */
-            status: "working" | "pr_open" | "draft" | "ci_failed" | "review_pending" | "merge_blocked" | "changes_requested" | "commented" | "approved" | "mergeable" | "merged" | "needs_input" | "exited" | "idle" | "terminated" | "no_signal" | "unknown_error";
+            status: "working" | "pr_open" | "draft" | "ci_failed" | "waiting_for_ci" | "review_pending" | "merge_blocked" | "changes_requested" | "commented" | "approved" | "mergeable" | "merged" | "needs_input" | "exited" | "idle" | "terminated" | "no_signal" | "unknown_error";
             /** @enum {string} */
             statusReadiness: "checking" | "ready" | "unavailable";
             terminalGeneration?: string;
@@ -5254,6 +5400,7 @@ export interface components {
             turnToolInflightName?: string;
             /** Format: date-time */
             updatedAt: string;
+            watchedCI?: components["schemas"]["WatchedCI"];
             /** @enum {string} */
             workspaceCleanup?: "pending" | "removed" | "preserved_dirty" | "failed" | "not_applicable";
         };
@@ -5508,6 +5655,7 @@ export interface components {
             sessionId: string;
             settings: components["schemas"]["ConversationTurnSettingsPayload"];
             supportsExcerpts?: boolean;
+            supportsRequireIdle?: boolean;
             threadState?: components["schemas"]["ConversationThreadStatePayload"];
             title?: string;
             turns: components["schemas"]["ConversationTurnResponse"][];
@@ -5575,13 +5723,30 @@ export interface components {
             rrule?: string;
             timezone: string;
         };
+        CreatePRSubscriptionRequest: {
+            /** @description Events to wait for: ci_passed, ci_failed or ci_finished. */
+            events: string[];
+            /** @description The exact commit the watch waits on; empty means the PR's current head. */
+            headSha?: string;
+            /** @description Free-form note delivered with the watch's wake. */
+            note?: string;
+            /** @description A tracked PR reference (URL or #number); empty means the session's own single open PR. */
+            pr?: string;
+        };
+        CreatePRSubscriptionResponse: {
+            currentState: components["schemas"]["PRSubscriptionCurrentState"];
+            subscription: components["schemas"]["PRSubscription"];
+        };
         CreateReportRequest: {
             message?: string;
             note?: string;
             outputs?: components["schemas"]["ReportOutputRequest"][];
+            requestId?: string;
             sessionId: string;
             /** @enum {string} */
-            state?: "checkpoint" | "needs_input" | "stuck" | "done";
+            state?: "checkpoint" | "needs_input" | "stuck" | "done" | "blocked" | "waiting";
+            waitCondition?: string;
+            waitFor?: string;
         };
         CreateReportResponse: {
             id: string;
@@ -5709,6 +5874,34 @@ export interface components {
             lastActivityAt: string;
             state: string;
         };
+        DomainHeadWorker: {
+            headSha: string;
+            sessionId: string;
+            /** Format: int64 */
+            throughSeq: number;
+        };
+        DomainPRPassport: {
+            associations: components["schemas"]["DomainHeadWorker"][];
+            backendModel: string;
+            configurations: components["schemas"]["DomainWorkerConfig"][];
+            headSha: string;
+            mergeActor: string;
+            mergeCommitSha: string;
+            merged: boolean;
+            ownerAuthorization: string;
+            reviews: components["schemas"]["DomainPassportReview"][];
+            sessionUsage: components["schemas"]["DomainUsageModel"][];
+            url: string;
+        };
+        DomainPassportReview: {
+            id: string;
+            matchesHead: boolean;
+            reviewer: string;
+            source: string;
+            state: string;
+            targetSha: string;
+            verdict: string;
+        };
         DomainReviewFinding: {
             body: string;
             line: number;
@@ -5763,6 +5956,25 @@ export interface components {
             retryable?: boolean;
             /** Format: date-time */
             reviewRetiredAt?: null | string;
+        };
+        DomainUsageModel: {
+            headSha: string;
+            model: string;
+            provider: string;
+            sessionId: string;
+        };
+        DomainWorkerConfig: {
+            effort: string;
+            harness: string;
+            requestedModel: string;
+            routeHost: string;
+            routeModel: string;
+            runId: string;
+            /** Format: int64 */
+            seq: number;
+            sessionId: string;
+            taskId: string;
+            turnId: string;
         };
         EndpointsResponse: {
             endpoints: components["schemas"]["MobileEndpoint"][];
@@ -6046,6 +6258,9 @@ export interface components {
             summary: components["schemas"]["WorkspaceSummary"];
             truncated: boolean;
         };
+        ListPRSubscriptionsResponse: {
+            subscriptions: components["schemas"]["PRSubscription"][];
+        };
         ListProjectsResponse: {
             projects: components["schemas"]["ProjectSummary"][];
         };
@@ -6286,6 +6501,31 @@ export interface components {
             status: "needs_review" | "running" | "up_to_date" | "changes_requested" | "ineligible";
             targetSha: string;
             title: string;
+        };
+        PRSubscription: {
+            /** Format: date-time */
+            closedAt?: null | string;
+            /** Format: date-time */
+            createdAt: string;
+            events: string[];
+            firedEvent?: string;
+            firedSummary?: string;
+            headSha?: string;
+            id: string;
+            note?: string;
+            prNumber: number;
+            prUrl: string;
+            sessionId: string;
+            /**
+             * @description A fired watch delivered its event once; a canceled one was closed by the user or because the PR settled.
+             * @enum {string}
+             */
+            status: "active" | "fired" | "canceled";
+        };
+        PRSubscriptionCurrentState: {
+            ci: string;
+            headSha?: string;
+            review: string;
         };
         PeekedSessionPRFacts: {
             /** @enum {string} */
@@ -6558,6 +6798,14 @@ export interface components {
             outcome: string;
             title: string;
         };
+        QAWait: {
+            prNumber: number;
+            prUrl: string;
+            qaSessionId: string;
+            runId: string;
+            /** Format: date-time */
+            startedAt: string;
+        };
         ReadyPRRequest: {
             expectedHeadSha: string;
             prUrl: string;
@@ -6677,6 +6925,10 @@ export interface components {
             repeatCount: number;
             sessionId: string;
             state?: string;
+            waitCondition?: string;
+            waitExpired?: boolean;
+            /** Format: date-time */
+            waitUntil?: null | string;
         };
         ResolveCommentsResponse: {
             ok: boolean;
@@ -6803,7 +7055,9 @@ export interface components {
             clientMessageId?: string;
             continuation?: boolean;
             excerpts?: components["schemas"]["ConversationExcerptReferenceRequest"][];
+            requireIdle?: boolean;
             resources?: components["schemas"]["ConversationResourceContentRequest"][];
+            senderSessionId?: string;
             text: string;
         };
         SendConversationMessageResponse: {
@@ -6919,6 +7173,8 @@ export interface components {
         SessionPRFacts: {
             /** @enum {string} */
             ci: "unknown" | "pending" | "passing" | "failing" | "none";
+            /** @enum {string} */
+            kanbanColumn?: "validating" | "needs_review" | "ready";
             /** @enum {string} */
             mergeability: "unknown" | "mergeable" | "conflicting" | "blocked" | "unstable";
             number: number;
@@ -7087,6 +7343,8 @@ export interface components {
         SetActivityRequest: {
             /** @description Native agent session identifier used to resume its transcript. */
             agentSessionId?: string;
+            /** @description GitHub Actions run explicitly watched by a background shell. Never a command or its output. */
+            ciWatchUrl?: string;
             /**
              * @description Whether the main-turn boundary came from a human or AO coordination.
              * @enum {string}
@@ -7156,6 +7414,24 @@ export interface components {
             ok: boolean;
             sessionId: string;
             state: string;
+        };
+        SetAgentEndpointRequest: {
+            apiKey?: string;
+            /** @enum {string} */
+            authStyle: "bearer" | "api-key";
+            autoCompactWindow?: null | number;
+            baseUrl: string;
+            /** @enum {string} */
+            effort?: "low" | "medium" | "high" | "xhigh" | "max";
+            haiku?: string;
+            maxContextTokens?: null | number;
+            model: string;
+            models: string[];
+            opus?: string;
+            sonnet?: string;
+            /** @enum {string} */
+            storageMode?: "keychain" | "session" | "hostEnv";
+            subagent?: string;
         };
         SetChatViewRequest: {
             active: boolean;
@@ -7240,6 +7516,8 @@ export interface components {
             agentConfig: components["schemas"]["AgentConfig"];
         };
         SettingsResponse: {
+            /** @description Allow sessions to subscribe to exact-head PR CI events and be woken once when the event lands. */
+            backgroundCi: boolean;
             chatHarnesses: string[];
             chatHibernationEnabled: boolean;
             client: string;
@@ -7318,6 +7596,9 @@ export interface components {
             /** @enum {string} */
             requestedOutput?: "artifact";
             reviewOnly?: boolean;
+            targetHostId?: string;
+            /** @enum {string} */
+            taskRole?: "implementation" | "qa";
             /** @enum {string} */
             trackerProvider?: "github" | "gitlab";
         };
@@ -7637,6 +7918,9 @@ export interface components {
             rrule?: null | string;
             timezone?: null | string;
         };
+        UpdateBackgroundCIRequest: {
+            enabled: null | boolean;
+        };
         UpdateChatHibernationRequest: {
             enabled: null | boolean;
         };
@@ -7688,6 +7972,16 @@ export interface components {
             account?: components["schemas"]["AgentAccountResponse"];
             /** @enum {string} */
             status: "waiting" | "complete" | "duplicate" | "mismatch";
+        };
+        WatchedCI: {
+            headSha: string;
+            name: string;
+            prUrl: string;
+            /** Format: date-time */
+            since: string;
+            /** @enum {string} */
+            state: "pending" | "passing" | "failing" | "cancelled";
+            url: string;
         };
         WorkspaceCommitSummary: {
             author: string;
@@ -7953,6 +8247,328 @@ export interface operations {
             };
             /** @description Not Implemented */
             501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    getAgentEndpoint: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent adapter identifier. */
+                agent: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentEndpointResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    setAgentEndpoint: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-AO-Expected-Host-ID": string;
+            };
+            path: {
+                /** @description Agent adapter identifier. */
+                agent: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetAgentEndpointRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentEndpointResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    clearAgentEndpoint: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-AO-Expected-Host-ID": string;
+            };
+            path: {
+                /** @description Agent adapter identifier. */
+                agent: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentEndpointResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    listAgentEndpointModels: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-AO-Expected-Host-ID": string;
+            };
+            path: {
+                /** @description Agent adapter identifier. */
+                agent: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetAgentEndpointRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentEndpointModelsResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -13993,6 +14609,68 @@ export interface operations {
             };
         };
     };
+    getPRPassport: {
+        parameters: {
+            query: {
+                /** @description The pull request's URL. */
+                prUrl: string;
+            };
+            header?: never;
+            path: {
+                /** @description PR number. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DomainPRPassport"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
     readyPR: {
         parameters: {
             query?: never;
@@ -18881,6 +19559,183 @@ export interface operations {
             };
         };
     };
+    listSessionPRSubscriptions: {
+        parameters: {
+            query?: {
+                /** @description Include fired and canceled subscriptions. */
+                all?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description Session identifier, e.g. project-1. */
+                sessionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ListPRSubscriptionsResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    createSessionPRSubscription: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Session identifier, e.g. project-1. */
+                sessionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreatePRSubscriptionRequest"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreatePRSubscriptionResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    cancelSessionPRSubscription: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Session identifier, e.g. project-1. */
+                sessionId: string;
+                /** @description PR subscription identifier. */
+                subscriptionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CancelPRSubscriptionResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
     getSessionPreview: {
         parameters: {
             query?: never;
@@ -21951,6 +22806,57 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SettingsResponse"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    updateBackgroundCI: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateBackgroundCIRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SettingsResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
                 };
             };
             /** @description Internal Server Error */

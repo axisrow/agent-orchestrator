@@ -1,7 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { useLocation, useNavigate, useParams } from "@tanstack/react-router";
-import { Archive, CalendarClock, File, Folder, LayoutDashboard, Plus } from "lucide-react";
+import { Archive, CalendarClock, File, Folder, LayoutDashboard } from "lucide-react";
 import { type ReactNode } from "react";
 import { AwakeControl } from "./AwakeControl";
 import { NotificationCenter } from "./NotificationCenter";
@@ -43,6 +43,7 @@ import {
 } from "../lib/agent-switch-presentation";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 import { CueRunMenu } from "./chat/CueRunMenu";
+import { NewTaskButton } from "./NewTaskButton";
 
 const isMac = isMacPlatform();
 export const topbarDragStyle = isMac ? ({ WebkitAppRegion: "drag" } as React.CSSProperties) : undefined;
@@ -190,7 +191,7 @@ export function ShellTopbar({
 					<div className="inline-flex min-w-0 items-center gap-1.5" data-testid="board-topbar-label">
 						<span className={cn(topbarProjectLabelClass, "inline-flex items-center gap-1.5")}>
 							<LayoutDashboard aria-hidden="true" className="size-icon-md" />
-							{t("shell.board")}
+							{location.pathname.startsWith("/ssh/") ? t("home.sshRead") : t("shell.board")}
 							{hostId ? <span className="truncate text-muted-foreground">· {labelForHost(hostId) ?? hostId}</span> : null}
 						</span>
 					</div>
@@ -216,24 +217,7 @@ export function ShellTopbar({
 										{sessionAction}
 									</div>
 								) : null}
-								<Tooltip>
-									<TooltipTrigger asChild>
-										<span className="inline-flex" style={noDragStyle}>
-											<TopbarButton
-												aria-label={t("shell.newTask")}
-												className="topbar-control--labeled"
-												data-priority="primary"
-												disabled={startingOrchestrator || isProjectRestarting || isProvisioning}
-												onClick={openNewTask}
-												variant="accent"
-											>
-												<Plus className="size-icon-md" aria-hidden="true" />
-												<span data-compact-label>{t("newTask.task")}</span>
-											</TopbarButton>
-										</span>
-									</TooltipTrigger>
-									<TooltipContent side="bottom">{t("shell.newTask")}</TooltipContent>
-								</Tooltip>
+								<NewTaskButton disabled={startingOrchestrator || isProjectRestarting || isProvisioning} onClick={openNewTask} style={noDragStyle} />
 							</>
 						) : null}
 						{/* Open-in-editor leads the session actions: it is the only

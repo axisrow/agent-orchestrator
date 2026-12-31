@@ -11,6 +11,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
 )
 
 type fakeActionStore struct {
@@ -88,13 +89,13 @@ type fakeActionWriter struct {
 	mergedAt         time.Time
 }
 
-func (f *fakeActionWriter) MarkPRMerged(_ context.Context, prURL, mergeCommitSHA string, mergedAt time.Time) error {
+func (f *fakeActionWriter) MarkPRMerged(_ context.Context, prURL string, outcome ports.SCMPRObservation, mergedAt time.Time) error {
 	f.writeCalls++
 	if f.writeErr != nil {
 		return f.writeErr
 	}
 	f.mergedURL = prURL
-	f.mergeCommitSHA = mergeCommitSHA
+	f.mergeCommitSHA = outcome.MergeCommitSHA
 	f.mergedAt = mergedAt
 	return nil
 }
@@ -134,15 +135,17 @@ type fakeSCMAction struct {
 }
 
 type fakeActionLifecycle struct {
+	initiator ports.MergeInitiator
 	calls     int
 	sessionID domain.SessionID
 	obs       ports.SCMObservation
 	err       error
 }
 
-func (f *fakeActionLifecycle) ApplySCMObservation(_ context.Context, sessionID domain.SessionID, obs ports.SCMObservation) error {
+func (f *fakeActionLifecycle) ApplySCMObservation(ctx context.Context, sessionID domain.SessionID, obs ports.SCMObservation) error {
 	f.calls++
 	f.sessionID = sessionID
+	f.initiator = ports.MergeInitiatorFromContext(ctx)
 	f.obs = obs
 	return f.err
 }
@@ -594,11 +597,19 @@ func TestActionServiceMerge_PublishedReviewCommentsDoNotBlockMerge(t *testing.T)
 		t.Fatalf("merge calls = %d, want 1", scm.mergeCalls)
 	}
 
+	// A stale finding remains attributable by review id after approval,
+	// even when both AO and the human use the same provider login.
+	scm.review.Decision = string(domain.ReviewApproved)
+	scm.review.Threads[0].Outdated = true
+	if _, err := svc.Merge(context.Background(), MergeRequest{PRID: "42", PRURL: pr.URL, ExpectedHeadSHA: pr.HeadSHA}); err != nil || scm.mergeCalls != 2 {
+		t.Fatalf("approved stale AO finding: %v calls=%d", err, scm.mergeCalls)
+	}
+
 	// The same thread from a reviewer AO did not publish stays a blocker.
 	store.published = []string{"0000000001"}
 	svc = NewActionService(ActionDeps{Store: store, Reader: scm, Merger: scm})
 	_, err := svc.Merge(context.Background(), MergeRequest{PRID: "42", PRURL: pr.URL, ExpectedHeadSHA: pr.HeadSHA})
-	if !errors.Is(err, ErrPRPreconditions) || scm.mergeCalls != 1 {
+	if !errors.Is(err, ErrPRPreconditions) || scm.mergeCalls != 2 {
 		t.Fatalf("human thread error = %v, calls = %d", err, scm.mergeCalls)
 	}
 }
@@ -981,5 +992,60 @@ func TestMarkReadyTrackedDraft(t *testing.T) {
 	marker.err = errors.Join(errors.New("missing pull request"), ports.ErrSCMNotFound)
 	if err := svc.MarkReady(ctx, req); !errors.Is(err, ErrPRNotFound) || refreshed != pr.SessionID {
 		t.Fatalf("missing draft: err=%v refresh=%s", err, refreshed)
+	}
+}
+
+// A lost response does not prove that the attempted squash won the race.
+// The provider may instead report an external merge of a different head.
+func TestActionServiceMerge_RecheckedPassport(t *testing.T) {
+	for _, head := range []string{strings.Repeat("a", 40), strings.Repeat("b", 40)} {
+		t.Run(head[:1], func(t *testing.T) {
+			ctx := t.Context()
+			now := time.Now().UTC().Truncate(time.Second)
+			store := sqlitetest.MustOpen(t)
+			if err := store.UpsertProject(ctx, domain.ProjectRecord{ID: "demo", Path: t.TempDir(), RegisteredAt: now}); err != nil {
+				t.Fatal(err)
+			}
+			session, err := store.CreateSession(ctx, domain.SessionRecord{ProjectID: "demo", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode, CreatedAt: now, UpdatedAt: now})
+			if err != nil {
+				t.Fatal(err)
+			}
+			pr, scm := mergeableActionFixture()
+			pr.SessionID = session.ID
+			approval := domain.PullRequestReview{ID: "r", Author: "reviewer", State: domain.ReviewApproved, TargetSHA: pr.HeadSHA, SubmittedAt: now}
+			if err := store.WriteSCMObservation(ctx, pr, nil, []domain.PullRequestReview{approval}, nil, nil, ports.ReviewWriteReplace); err != nil {
+				t.Fatal(err)
+			}
+			commit := strings.Repeat("c", 40)
+			scm.mergeErr = errors.New("lost response")
+			scm.fetchObs = []ports.SCMObservation{scm.observation, {Fetched: true, PR: ports.SCMPRObservation{
+				URL: pr.URL, Number: pr.Number, HeadSHA: head, Merged: true, MergedBy: "bot", MergeCommitSHA: commit, MergedAtProvider: now,
+			}}}
+			lifecycle := &fakeActionLifecycle{}
+			svc := NewActionService(ActionDeps{Lifecycle: lifecycle, Store: store, MergeWriter: store, Reader: scm, Merger: scm, RetryBackoff: time.Millisecond})
+			_, mergeErr := svc.Merge(ports.WithMergeInitiator(ctx, ports.MergeInitiatorAO), MergeRequest{PRID: "42", PRURL: pr.URL, ExpectedHeadSHA: pr.HeadSHA})
+			if scm.mergeCalls != 1 || scm.fetchCalls != 2 || scm.request.ExpectedHeadSHA != pr.HeadSHA {
+				t.Fatalf("calls: merge=%d fetch=%d err=%v", scm.mergeCalls, scm.fetchCalls, mergeErr)
+			}
+			report, err := svc.Passport(ctx, "42", pr.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			same := head == pr.HeadSHA
+			if lifecycle.calls != 1 || lifecycle.obs.PR.HeadSHA != head || (lifecycle.initiator == ports.MergeInitiatorAO) != same {
+				t.Errorf("merge notice for %s: initiator=%q calls=%d", head, lifecycle.initiator, lifecycle.calls)
+			}
+			row, found, err := store.GetPR(ctx, pr.URL)
+			if err != nil || !found || !row.MergedAtProvider.Equal(now) {
+				t.Errorf("provider timestamp %v, found=%v err=%v", row.MergedAtProvider, found, err)
+			}
+			if !report.Merged || report.HeadSHA != head || report.MergeCommitSHA != commit || report.MergeActor != "bot" ||
+				len(report.Reviews) != 1 || report.Reviews[0].MatchesHead != same || len(report.Associations) == 0 || report.Associations[len(report.Associations)-1].HeadSHA != head {
+				t.Fatalf("inconsistent rechecked passport: %+v", report)
+			}
+			if same && mergeErr != nil || !same && !errors.Is(mergeErr, ErrPRHeadChanged) {
+				t.Fatalf("unexpected merge result for %s: %v", head, mergeErr)
+			}
+		})
 	}
 }

@@ -674,3 +674,85 @@ func TestBatchIntakeRejectsMixedCrossBatchReplayAtomically(t *testing.T) {
 		t.Fatalf("oversized prompt = %d body=%s, want 400", res.Code, res.Body.String())
 	}
 }
+
+func waitForHoldReason(t *testing.T, svc *batchintake.Service, batchID, itemID string) domain.BatchIntakeItem {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		items, err := svc.Status(context.Background(), batchID)
+		if err != nil {
+			t.Fatalf("Status: %v", err)
+		}
+		if items[0].ID == domain.BatchIntakeItemID(itemID) && items[0].Status == domain.BatchIntakePending && items[0].ErrorMessage != "" {
+			return items[0]
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("item %s was never held with a reason; items=%#v", itemID, items)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// Routing holds (#713): an item whose plan names authorized hosts that
+// exclude this host stays pending with its reason — never dispatched here,
+// never failed, no fallback — and dispatches once the plan admits this host.
+func TestBatchIntakeHoldsItemForAuthorizedHost(t *testing.T) {
+	_, svc, spawner, cancel := newTestService(t)
+	defer cancel()
+	ctx := context.Background()
+	items := plan("batch-1", 1)
+	items[0].Plan = &domain.BatchIntakePlanFacts{Repository: "acme/repo", Revision: "r1", AllowedHosts: []string{"h_remote"}}
+	if _, err := svc.Enqueue(ctx, "batch-1", items); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+
+	held := waitForHoldReason(t, svc, "batch-1", "batch-1-item-1")
+	if !strings.Contains(held.ErrorMessage, "waiting for an authorized host") {
+		t.Fatalf("hold reason = %q, want the authorized-host explanation", held.ErrorMessage)
+	}
+	if len(spawner.spawns()) != 0 {
+		t.Fatalf("unroutable item dispatched %d spawn(s)", len(spawner.spawns()))
+	}
+
+	// The second profile admits this host: the same plan dispatches there.
+	store2, _, spawner2, cancel2 := newTestService(t)
+	defer cancel2()
+	authorized := plan("batch-1", 1)
+	authorized[0].Plan = &domain.BatchIntakePlanFacts{Repository: "acme/repo", Revision: "r1", AllowedHosts: []string{"h_local", "h_remote"}}
+	routed := batchintake.New(ctx, batchintake.Deps{Store: store2, Spawner: spawner2, HostID: "h_local"})
+	if _, err := routed.Enqueue(ctx, "batch-1", authorized); err != nil {
+		t.Fatalf("Enqueue on the authorized host: %v", err)
+	}
+	completion := newTestReportService(t, store2, routed)
+	drainToCompletion(t, routed, completion, "batch-1", domain.BatchIntakeRollup{Done: 1})
+	if len(spawner2.spawns()) != 1 {
+		t.Fatalf("authorized item did not dispatch: %d spawns", len(spawner2.spawns()))
+	}
+}
+
+// A QA-only host does not serve the batch queue at all: every item stays
+// pending with the reason, nothing is spawned or failed. Explicitly assigned
+// QA work goes through the direct spawn boundary instead.
+func TestBatchIntakeQAOnlyHostHoldsEveryItem(t *testing.T) {
+	store, _, spawner, cancel := newTestService(t)
+	defer cancel()
+	ctx := context.Background()
+	svc := batchintake.New(ctx, batchintake.Deps{Store: store, Spawner: spawner, HostID: "h_qa", HostRole: domain.HostRoleQAOnly})
+	items := plan("batch-1", 2)
+	items[0].Plan = &domain.BatchIntakePlanFacts{Repository: "acme/repo", Revision: "r1", AllowedHosts: []string{"h_qa"}}
+	if _, err := svc.Enqueue(ctx, "batch-1", items); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+
+	held := waitForHoldReason(t, svc, "batch-1", "batch-1-item-1")
+	if !strings.Contains(held.ErrorMessage, "QA-only") {
+		t.Fatalf("hold reason = %q, want the QA-only explanation", held.ErrorMessage)
+	}
+	list, err := svc.Status(ctx, "batch-1")
+	if err != nil || list[1].Status != domain.BatchIntakePending || list[1].ErrorMessage != "" {
+		t.Fatalf("later item disturbed by the hold: %#v err=%v", list[1], err)
+	}
+	if len(spawner.spawns()) != 0 {
+		t.Fatalf("QA-only host dispatched %d spawn(s)", len(spawner.spawns()))
+	}
+}

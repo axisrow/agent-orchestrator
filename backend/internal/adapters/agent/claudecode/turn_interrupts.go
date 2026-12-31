@@ -30,7 +30,7 @@ var claudeInterruptMarkers = []string{
 }
 
 // LastTurnEnd reports the newest Claude Code turn end: an Esc interrupt, a
-// marked API refusal (429), or a
+// marked API refusal (429), a recognized DNS failure, or a
 // completed turn whose Stop (or StopFailure) hook never reached AO. Claude
 // fires no hook when Esc interrupts a turn, whether it is streaming a reply,
 // running a tool or waiting at a permission prompt: not Stop, not StopFailure,
@@ -99,10 +99,11 @@ func claudeAssistantRecord(line []byte) (end ports.TurnEnd, assistant, decided b
 		return ports.TurnEnd{}, false, false
 	}
 	var record struct {
-		Type        string `json:"type"`
-		IsSidechain bool   `json:"isSidechain"`
-		IsAPIError  bool   `json:"isApiErrorMessage"`
-		Timestamp   string `json:"timestamp"`
+		Type        string          `json:"type"`
+		IsSidechain bool            `json:"isSidechain"`
+		IsAPIError  bool            `json:"isApiErrorMessage"`
+		Error       json.RawMessage `json:"error"`
+		Timestamp   string          `json:"timestamp"`
 		Message     struct {
 			Content    json.RawMessage `json:"content"`
 			StopReason string          `json:"stop_reason"`
@@ -120,6 +121,14 @@ func claudeAssistantRecord(line []byte) (end ports.TurnEnd, assistant, decided b
 	if record.IsAPIError {
 		var blocks []struct{ Type, Text string }
 		if json.Unmarshal(record.Message.Content, &blocks) == nil {
+			// Only one exact text block on a compatible API error record
+			// can prove this DNS diagnosis. Do not retain its raw text.
+			var class string
+			if (len(record.Error) == 0 || json.Unmarshal(record.Error, &class) == nil) &&
+				(class == "" || class == "api_error") && len(blocks) == 1 &&
+				blocks[0].Type == "text" && domain.IsClaudeDNSFailure(blocks[0].Text) {
+				return ports.TurnEnd{At: at, FailureClass: domain.TurnFailureClassDNS}, true, true
+			}
 			for _, block := range blocks {
 				// A bare number inside a provider detail or request ID is
 				// not an HTTP status.

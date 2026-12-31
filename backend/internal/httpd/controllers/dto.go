@@ -8,6 +8,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/devimport"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/harnessendpoint"
 	"github.com/aoagents/agent-orchestrator/backend/internal/legacyimport"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	agentsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/agent"
@@ -27,11 +28,15 @@ import (
 // loopback API, it is not cryptographic proof of worker authorship. Reports do
 // not mutate or derive authoritative session status.
 type CreateReportRequest struct {
-	SessionID string                `json:"sessionId"`
-	State     string                `json:"state,omitempty" enum:"checkpoint,needs_input,stuck,done"`
-	Note      string                `json:"note,omitempty" maxLength:"1000"`
-	Message   string                `json:"message,omitempty" maxLength:"1000"`
-	Outputs   []ReportOutputRequest `json:"outputs,omitempty"`
+	SessionID     string `json:"sessionId"`
+	State         string `json:"state,omitempty" enum:"checkpoint,needs_input,stuck,done,blocked,waiting"`
+	WaitFor       string `json:"waitFor,omitempty"`
+	WaitCondition string `json:"waitCondition,omitempty"`
+	RequestID     string `json:"requestId,omitempty" maxLength:"128"`
+
+	Note    string                `json:"note,omitempty" maxLength:"1000"`
+	Message string                `json:"message,omitempty" maxLength:"1000"`
+	Outputs []ReportOutputRequest `json:"outputs,omitempty"`
 }
 
 // ReportOutputRequest is one ordered structured output reference.
@@ -57,6 +62,9 @@ type ReportOutputResponse struct {
 // ReportResponse is one persisted worker claim. Delivery fields surface the
 // outbox state for the fork's developer-mode board indicator.
 type ReportResponse struct {
+	WaitCondition      string                 `json:"waitCondition,omitempty"`
+	WaitUntil          *time.Time             `json:"waitUntil,omitempty"`
+	WaitExpired        bool                   `json:"waitExpired,omitempty"`
 	RecipientSessionID string                 `json:"recipientSessionId,omitempty"`
 	ID                 string                 `json:"id"`
 	SessionID          string                 `json:"sessionId"`
@@ -161,6 +169,25 @@ type ProjectIDParam struct {
 // TaskPreparationTokenParam identifies an unclaimed speculative task workspace.
 type TaskPreparationTokenParam struct {
 	Token string `path:"token" description:"Opaque speculative task-worktree token."`
+}
+
+// EndpointHostHeader binds a settings write or an explicit discovery to this device.
+type EndpointHostHeader struct {
+	HostID string `header:"X-AO-Expected-Host-ID" required:"true"`
+}
+
+// AgentEndpointResponse exposes the selected host and a write-only-key profile.
+type AgentEndpointResponse struct {
+	HostID   string                 `json:"hostId"`
+	AgentID  string                 `json:"agentId"`
+	Endpoint harnessendpoint.Status `json:"endpoint"`
+}
+
+// AgentEndpointModelsResponse is an unsaved provider catalog.
+type AgentEndpointModelsResponse struct {
+	HostID  string   `json:"hostId"`
+	AgentID string   `json:"agentId"`
+	Models  []string `json:"models"`
 }
 
 // AgentIDParam is the {agent} path parameter for one-agent catalog probes.
@@ -608,6 +635,14 @@ type SpawnSessionRequest struct {
 	// to learn whether the start succeeded. Ignored for standalone and TUI
 	// sessions, which always start before the response.
 	Async bool `json:"async,omitempty"`
+	// TargetHostID is the host identity the client expects to reach (the
+	// stable h_... id from GET /api/v1/identity). A daemon answering with a
+	// different identity refuses the spawn before anything is created. Omitted
+	// keeps the previous behavior.
+	TargetHostID string `json:"targetHostId,omitempty" maxLength:"128"`
+	// TaskRole states the kind of work: implementation (default) or an
+	// explicitly assigned QA task. A QA-only host accepts qa tasks only.
+	TaskRole string `json:"taskRole,omitempty" enum:"implementation,qa"`
 }
 
 // AttachmentInput is one file attached to a spawn, delegate, stage, or send
@@ -1348,6 +1383,7 @@ type DelegateTaskResponse struct {
 
 // SessionPRFacts is the pull-request read shape returned under session PR routes.
 type SessionPRFacts struct {
+	KanbanColumn   domain.KanbanColumn   `json:"kanbanColumn,omitempty" enum:"validating,needs_review,ready"`
 	URL            string                `json:"url"`
 	Number         int                   `json:"number"`
 	State          string                `json:"state" enum:"draft,open,merged,closed"`
@@ -1633,6 +1669,63 @@ type ClaimPRResponse struct {
 	TakenOverFrom []domain.SessionID `json:"takenOverFrom"`
 }
 
+// ListPRSubscriptionsQuery is the query for GET /sessions/{sessionId}/pr/subscriptions.
+type ListPRSubscriptionsQuery struct {
+	All bool `query:"all,omitempty" description:"Include fired and canceled subscriptions."`
+}
+
+// PRSubscriptionIDParam is the {subscriptionId} path parameter.
+type PRSubscriptionIDParam struct {
+	SubscriptionID string `path:"subscriptionId" description:"PR subscription identifier."`
+}
+
+// CreatePRSubscriptionRequest is the body of POST /sessions/{sessionId}/pr/subscriptions.
+type CreatePRSubscriptionRequest struct {
+	PR      string   `json:"pr,omitempty" description:"A tracked PR reference (URL or #number); empty means the session's own single open PR."`
+	Events  []string `json:"events" minItems:"1" description:"Events to wait for: ci_passed, ci_failed or ci_finished."`
+	Note    string   `json:"note,omitempty" description:"Free-form note delivered with the watch's wake."`
+	HeadSHA string   `json:"headSha,omitempty" description:"The exact commit the watch waits on; empty means the PR's current head."`
+}
+
+// PRSubscriptionDTO is one PR event subscription owned by a session.
+type PRSubscriptionDTO struct {
+	ID           string           `json:"id"`
+	SessionID    domain.SessionID `json:"sessionId"`
+	PRURL        string           `json:"prUrl"`
+	PRNumber     int              `json:"prNumber"`
+	Events       []string         `json:"events"`
+	Note         string           `json:"note,omitempty"`
+	HeadSHA      string           `json:"headSha,omitempty"`
+	Status       string           `json:"status" enum:"active,fired,canceled" description:"A fired watch delivered its event once; a canceled one was closed by the user or because the PR settled."`
+	FiredEvent   string           `json:"firedEvent,omitempty"`
+	FiredSummary string           `json:"firedSummary,omitempty"`
+	CreatedAt    time.Time        `json:"createdAt"`
+	ClosedAt     *time.Time       `json:"closedAt,omitempty"`
+}
+
+// PRSubscriptionCurrentState reports the PR's latest observed state when a subscription is created.
+type PRSubscriptionCurrentState struct {
+	CI      string `json:"ci"`
+	Review  string `json:"review"`
+	HeadSHA string `json:"headSha,omitempty"`
+}
+
+// CreatePRSubscriptionResponse is the body of POST /sessions/{sessionId}/pr/subscriptions.
+type CreatePRSubscriptionResponse struct {
+	Subscription PRSubscriptionDTO          `json:"subscription"`
+	CurrentState PRSubscriptionCurrentState `json:"currentState"`
+}
+
+// ListPRSubscriptionsResponse is the body of GET /sessions/{sessionId}/pr/subscriptions.
+type ListPRSubscriptionsResponse struct {
+	Subscriptions []PRSubscriptionDTO `json:"subscriptions"`
+}
+
+// CancelPRSubscriptionResponse is the body of DELETE /sessions/{sessionId}/pr/subscriptions/{subscriptionId}.
+type CancelPRSubscriptionResponse struct {
+	Subscription PRSubscriptionDTO `json:"subscription"`
+}
+
 // SetActivityRequest is the body of POST /api/v1/sessions/{sessionId}/activity.
 // Event/ToolName/ToolUseID are optional correlation facts: which AO hook
 // sub-command produced the state and, for tool-use hooks, which tool call it
@@ -1642,6 +1735,7 @@ type ClaimPRResponse struct {
 // state-only semantics.
 // AgentSessionID may arrive without State on metadata-only SessionStart hooks.
 type SetActivityRequest struct {
+	CIWatchURL                   string                              `json:"ciWatchUrl,omitempty" maxLength:"256" description:"GitHub Actions run explicitly watched by a background shell. Never a command or its output."`
 	ObservedAt                   time.Time                           `json:"observedAt,omitempty" description:"Time the local hook process observed the event, before delivery to the daemon."`
 	State                        string                              `json:"state,omitempty" enum:"active,idle,waiting_input,blocked,exited" description:"Agent activity state reported by an agent hook. Optional for metadata-only hooks."`
 	Event                        string                              `json:"event,omitempty" description:"AO hook sub-command that produced this state (e.g. post-tool-use)."`
@@ -2808,7 +2902,11 @@ func (r *SetChatViewRequest) UnmarshalJSON(data []byte) error {
 
 // SendConversationMessageRequest is a message for a Chat session's agent.
 type SendConversationMessageRequest struct {
-	Text string `json:"text"`
+	// RequireIdle refuses delivery instead of queueing behind another turn.
+	RequireIdle bool `json:"requireIdle,omitempty"`
+	// SenderSessionID identifies an automation sender for idle-only delivery.
+	SenderSessionID string `json:"senderSessionId,omitempty"`
+	Text            string `json:"text"`
 	// ClientMessageID makes delivery idempotent. A retry carrying the same value
 	// must not produce a second provider turn.
 	ClientMessageID string                                `json:"clientMessageId,omitempty"`
@@ -3203,7 +3301,8 @@ type ConversationActivityResponse struct {
 
 // ConversationSnapshotResponse is the durable read model a client bootstraps from.
 type ConversationSnapshotResponse struct {
-	ContinueTurnID string `json:"continueTurnId"`
+	SupportsRequireIdle bool   `json:"supportsRequireIdle,omitempty"`
+	ContinueTurnID      string `json:"continueTurnId"`
 	// SupportsExcerpts advertises daemon-owned source verification separately from
 	// provider capabilities. Older daemons silently ignore the excerpts input.
 	SupportsExcerpts           bool   `json:"supportsExcerpts,omitempty"`
@@ -3525,8 +3624,11 @@ type SettingsResponse struct {
 	// ChatHibernationEnabled is the developer-mode gate for idle Chat process shutdown.
 	ChatHibernationEnabled bool `json:"chatHibernationEnabled"`
 	// VersionRefresh moves idle open sessions to a harness release installed while they ran.
-	VersionRefresh bool   `json:"versionRefresh" description:"After a harness update, idle open sessions restart on the new release instead of running the old one until they happen to restart."`
-	CodexProxyURL  string `json:"codexProxyUrl" description:"Proxy for newly launched Codex processes. Empty preserves the launch environment."`
+	VersionRefresh bool `json:"versionRefresh" description:"After a harness update, idle open sessions restart on the new release instead of running the old one until they happen to restart."`
+	// BackgroundCI gates PR event subscriptions: new watches are refused while
+	// it is off, so a machine that never opted in keeps today's behavior.
+	BackgroundCI  bool   `json:"backgroundCi" description:"Allow sessions to subscribe to exact-head PR CI events and be woken once when the event lands."`
+	CodexProxyURL string `json:"codexProxyUrl" description:"Proxy for newly launched Codex processes. Empty preserves the launch environment."`
 	// ScmProxyURL is the explicit outbound proxy for the daemon's SCM clients.
 	// Empty keeps the standard environment behavior; a set value wins over it.
 	ScmProxyURL string `json:"scmProxyUrl" description:"Outbound proxy URL (http/https/socks5/socks5h) for the daemon's GitHub and GitLab clients. Empty uses the standard proxy environment variables."`
@@ -3570,6 +3672,11 @@ type UpdateCloudOfferingRequest struct {
 
 // UpdateVersionRefreshRequest flips whether open sessions move to new harness releases.
 type UpdateVersionRefreshRequest struct {
+	Enabled *bool `json:"enabled"`
+}
+
+// UpdateBackgroundCIRequest switches Background CI.
+type UpdateBackgroundCIRequest struct {
 	Enabled *bool `json:"enabled"`
 }
 

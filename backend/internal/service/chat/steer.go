@@ -734,6 +734,36 @@ func makeSteerActivity(
 	}, nil
 }
 
+// steeredInput is what a steer activity delivered to the provider.
+type steeredInput struct {
+	text    string
+	rawText string
+	// storedOnTurn is set when the steer carried a queued batch whose provider
+	// input AO recorded on the turn it was steered into.
+	storedOnTurn bool
+}
+
+// steerInput is the input a steer activity delivered: the text the provider was
+// sent when AO captured it, as the user wrote it otherwise.
+func steerInput(activity domain.ConversationActivity) (steeredInput, bool) {
+	if activity.Kind != domain.ActivityKindSystem || len(activity.Detail) == 0 {
+		return steeredInput{}, false
+	}
+	var detail struct {
+		Event                     string `json:"event"`
+		Text                      string `json:"text"`
+		ProviderInputText         string `json:"providerInputText"`
+		ProviderInputStoredOnTurn bool   `json:"providerInputStoredOnTurn"`
+	}
+	if json.Unmarshal(activity.Detail, &detail) != nil || detail.Event != "steer" {
+		return steeredInput{}, false
+	}
+	if detail.ProviderInputText != "" {
+		return steeredInput{text: detail.ProviderInputText, rawText: detail.Text, storedOnTurn: detail.ProviderInputStoredOnTurn}, true
+	}
+	return steeredInput{text: detail.Text}, true
+}
+
 // steerItemID is the dedupe key for a recorded steer, or empty when the caller
 // supplied no idempotency handle and every request is a distinct piece of guidance.
 func steerItemID(clientMessageID string) string {

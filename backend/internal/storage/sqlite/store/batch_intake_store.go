@@ -185,7 +185,7 @@ func (s *Store) ClaimNextBatchIntakeItem(ctx context.Context, now, leaseExpiresA
 	var claimed domain.BatchIntakeItem
 	found := false
 	err := s.inTx(ctx, "claim batch intake item", func(q *gen.Queries) error {
-		candidate, err := q.GetNextClaimableBatchIntakeItem(ctx, timePtrToNullTime(&now))
+		candidate, err := q.GetNextClaimableBatchIntakeItem(ctx)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -193,11 +193,10 @@ func (s *Store) ClaimNextBatchIntakeItem(ctx context.Context, now, leaseExpiresA
 			return err
 		}
 		rows, err := q.ClaimBatchIntakeItem(ctx, gen.ClaimBatchIntakeItemParams{
-			ClaimedAt:        timePtrToNullTime(&now),
-			LeaseExpiresAt:   timePtrToNullTime(&leaseExpiresAt),
-			UpdatedAt:        now,
-			ID:               candidate.ID,
-			LeaseExpiresAt_2: timePtrToNullTime(&now),
+			ClaimedAt:      timePtrToNullTime(&now),
+			LeaseExpiresAt: timePtrToNullTime(&leaseExpiresAt),
+			UpdatedAt:      now,
+			ID:             candidate.ID,
 		})
 		if err != nil || rows == 0 {
 			return err
@@ -255,21 +254,6 @@ func (s *Store) FailBatchIntakeItem(ctx context.Context, id domain.BatchIntakeIt
 		return false, fmt.Errorf("fail batch intake item %s: %w", id, err)
 	}
 	return rows > 0, nil
-}
-
-// ReleaseExpiredBatchIntakeItemLeases returns every expired claim to pending.
-func (s *Store) ReleaseExpiredBatchIntakeItemLeases(ctx context.Context, message string, now time.Time) (int64, error) {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	rows, err := s.qw.ReleaseExpiredBatchIntakeItemLeases(ctx, gen.ReleaseExpiredBatchIntakeItemLeasesParams{
-		ErrorMessage:   nullableString(message),
-		UpdatedAt:      now,
-		LeaseExpiresAt: timePtrToNullTime(&now),
-	})
-	if err != nil {
-		return 0, fmt.Errorf("release expired batch intake leases: %w", err)
-	}
-	return rows, nil
 }
 
 // ReleaseBatchIntakeItem returns one claim to pending behind its attempt
@@ -335,6 +319,15 @@ func (s *Store) ListClaimedBatchIntakeItemsWithSession(ctx context.Context) ([]d
 		items = append(items, batchIntakeItemFromGen(row))
 	}
 	return items, nil
+}
+
+// CountClaimedBatchIntakeItems reports how many rows currently hold a lease.
+func (s *Store) CountClaimedBatchIntakeItems(ctx context.Context) (int64, error) {
+	count, err := s.qr.CountClaimedBatchIntakeItems(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("count claimed batch intake items: %w", err)
+	}
+	return count, nil
 }
 
 // BatchIntakeRollup counts one batch's items per durable status at read time.

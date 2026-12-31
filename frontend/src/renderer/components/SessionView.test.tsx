@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render as rtlRender, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import * as navigationFailure from "../lib/navigation-failure";
 import { SessionView } from "./SessionView";
 import { appShortcutBus } from "../test/app-shortcut-bus";
 import { useFilesTopbarHost } from "./files-topbar-host";
@@ -236,7 +237,7 @@ const { workspaces, workspaceQueryState, shellTerminalsState } = vi.hoisted(() =
 		{ id: "proj-1", name: "my-app", path: "/p", type: "main", sessions: [worker, secondWorker, orchestrator] },
 		{ id: "proj-2", name: "other-app", path: "/q", type: "main", sessions: [crossProjectWorker] },
 	];
-	const workspaceQueryState: { data: WorkspaceSummary[] | undefined; isLoading: boolean; directLoading?: boolean } = {
+	const workspaceQueryState: { data: WorkspaceSummary[] | undefined; isLoading: boolean; directLoading?: boolean; directSession?: WorkspaceSession } = {
 		data: workspaces,
 		isLoading: false,
 	};
@@ -810,7 +811,7 @@ vi.mock("../hooks/useWorkspaceQuery", () => ({
 		return ({
 		data: workspaceQueryState.data
 			?.flatMap((workspace) => workspace.sessions)
-			.find((session) => session.id === sessionId),
+			.find((session) => session.id === sessionId) ?? workspaceQueryState.directSession,
 		isLoading: workspaceQueryState.directLoading ?? workspaceQueryState.isLoading,
 		});
 	},
@@ -972,6 +973,7 @@ describe("SessionView", () => {
 		workspaceQueryState.data = workspaces;
 		workspaceQueryState.isLoading = false;
 		workspaceQueryState.directLoading = undefined;
+		workspaceQueryState.directSession = undefined;
 		useUiStore.setState({
 			activeShellTerminalHandleId: null,
 			workspaceFileOpenRequest: null,
@@ -1170,6 +1172,24 @@ describe("SessionView", () => {
 		expect(resumeAgentPostMock).not.toHaveBeenCalled();
 	});
 
+	it.each(["notification", "deep link", "open tab"])("blocks restore after project archival via %s", (entry) => {
+		const session = workerSession("sess-1");
+		session.isTerminated = true;
+		session.status = "terminated";
+		workspaceQueryState.directSession = session;
+		const route = () => <SessionView projectId={entry === "deep link" ? undefined : session.workspaceId} sessionId={session.id} />;
+		if (entry !== "open tab") workspaceQueryState.data = [];
+		const view = render(route());
+		if (entry === "open tab") {
+			expect(screen.getByTestId("session-detail")).toBeInTheDocument();
+			workspaceQueryState.data = [];
+			view.rerender(route());
+		}
+		expect(screen.getByText(/project is archived or unavailable/i)).toBeInTheDocument();
+		expect(screen.queryByTestId("session-detail")).not.toBeInTheDocument();
+		expect(resumeAgentPostMock).not.toHaveBeenCalled();
+	});
+
 	it("keeps terminated sessions stopped when opened", async () => {
 		const session = workerSession("sess-1");
 		session.isTerminated = true;
@@ -1307,13 +1327,17 @@ describe("SessionView", () => {
 	});
 
 	it("waits for the direct session lookup after the workspace list has loaded", () => {
+		const report = vi.spyOn(navigationFailure, "reportNavigationFailure");
 		workspaceQueryState.data = [];
 		workspaceQueryState.directLoading = true;
 		const view = render(<SessionView projectId="proj-1" sessionId="starting-orchestrator" />);
 		expect(screen.queryByText(/Session not found/)).not.toBeInTheDocument();
+		expect(report).not.toHaveBeenCalled();
 		workspaceQueryState.directLoading = false;
 		view.rerender(<SessionView projectId="proj-1" sessionId="starting-orchestrator" />);
 		expect(screen.getByText(/Session not found/)).toBeInTheDocument();
+		expect(report).toHaveBeenCalledWith({ source: "deep-link", route: "session", reason: "target-unavailable" });
+		report.mockRestore();
 	});
 
 	it("does not use another project's cached session as a local route fallback", () => {

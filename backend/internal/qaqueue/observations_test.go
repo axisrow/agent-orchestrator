@@ -1,6 +1,7 @@
 package qaqueue
 
 import (
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -38,6 +39,31 @@ func deref(v *float64) any {
 }
 
 func TestStaleReadingHoldsOnlyItsOwnHost(t *testing.T) {
+	// Only normalization is observable here. Launch refusal remains BLOCKED (STALE-1).
+	t.Run("fresh peer across a stale sample", func(t *testing.T) {
+		peer, other := hostOf("macos"), hostOf("windows")
+		policy := capacityobs.Policy{MaxAge: 30 * time.Second, CPUPercent: 90, MemoryPercent: 90, DiskPercent: 90, IOPercent: 90, SessionSlots: peer.Slots - peer.Reserved}
+		// Supply synthetic disk and IO values so missing signals cannot mask a stale hold.
+		reading := hostReading(peer, observedAt, 20, 1)
+		disk, io := 40.0, 10.0
+		reading.DiskUsedPercent, reading.IOPressurePercent = &disk, &io
+		before := capacityobs.Host(reading, nil, policy, observedAt)
+		if before.HostID != peer.ID || before.Freshness != capacityobs.FreshnessFresh || before.Status != capacityobs.StateAvailable || len(before.Reasons) != 0 {
+			t.Fatalf("fresh peer: %+v", before)
+		}
+
+		late := hostReading(other, observedAt.Add(-2*time.Minute), 95, other.Slots-other.Reserved)
+		late.DiskUsedPercent, late.IOPressurePercent = &disk, &io
+		stale := capacityobs.Host(late, nil, policy, observedAt)
+		if stale.HostID != other.ID || stale.Freshness != capacityobs.FreshnessStale || stale.Status != capacityobs.StateUnknown || !slices.Equal(stale.Reasons, []string{capacityobs.ReasonStale}) {
+			t.Fatalf("stale host: %+v", stale)
+		}
+		after := capacityobs.Host(reading, &before, policy, observedAt)
+		if !reflect.DeepEqual(after, before) {
+			t.Fatalf("fresh peer changed after stale %s: before=%+v after=%+v", other.ID, before, after)
+		}
+	})
+
 	for i, h := range fakeHosts() {
 		policy := capacityobs.Policy{MaxAge: 30 * time.Second, CPUPercent: 90, MemoryPercent: 90, DiskPercent: 90, IOPercent: 90, SessionSlots: h.Slots - h.Reserved}
 		cpu := 20 + float64(i)*10
