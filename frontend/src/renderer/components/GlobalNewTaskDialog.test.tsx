@@ -96,6 +96,12 @@ describe("GlobalNewTaskDialog", () => {
 		});
 	});
 
+	it("never sends an SSH composer request to the daemon dialog", () => {
+		renderDialog();
+		act(() => useUiStore.getState().requestNewTask("proj-7", "box-a", "ssh"));
+		expect(screen.queryByTestId("new-task-dialog")).not.toBeInTheDocument();
+	});
+
 	it("keeps the host when creating a task for a remote project", async () => {
 		const user = userEvent.setup();
 		const queryClient = renderDialog();

@@ -1,7 +1,7 @@
 import {
 	type ClipboardEvent,
 	type DragEvent,
-	type FormEvent,
+	type ComponentPropsWithoutRef,
 	type ReactNode,
 	memo,
 	useCallback,
@@ -246,12 +246,6 @@ export function TaskComposerView({
 		[onPromptChange],
 	);
 
-	const submit = (event: FormEvent<HTMLFormElement>) => {
-		event.preventDefault();
-		if (!canSubmit || submission.isSubmitting) return;
-		submission.onSubmit(promptRef.current);
-	};
-
 	const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
 		if (submission.isSubmitting) return;
 		const files = Array.from(event.clipboardData?.files ?? []);
@@ -277,9 +271,44 @@ export function TaskComposerView({
 	};
 
 	return (
-		<form
-			onSubmit={submit}
-			className="composer-prompt-surface flex flex-col transition-[background-color,box-shadow]"
+		<TaskComposerForm
+			canSubmit={canSubmit}
+			isSubmitting={submission.isSubmitting}
+			labels={labels}
+			onCreate={() => submission.onSubmit(promptRef.current)}
+			controls={
+				<>
+					<div
+						className={`composer-run-controls${showEffort ? " composer-run-controls-with-effort" : ""}`}
+						role="group"
+						aria-label={labels.runsWith}
+					>
+						<div className="composer-toolbar-slot">
+							{renderAgentControl({ ...agent, id: agentId })}
+						</div>
+						<div className="composer-toolbar-slot">
+							{renderModelControl({ ...model, id: modelId })}
+						</div>
+						{showEffort ? (
+							<div className="composer-toolbar-slot composer-toolbar-effort-slot">
+								{renderEffortControl({ ...effort, id: effortId, label: labels.effort })}
+							</div>
+						) : null}
+					</div>
+
+					<button
+						type="button"
+						disabled={submission.isSubmitting}
+						className="inline-flex size-(--size-composer-toolbar-height) shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
+						aria-label={labels.addFile}
+						onClick={() => {
+							if (!submission.isSubmitting) fileInputRef.current?.click();
+						}}
+					>
+						<Paperclip className="size-icon-base" aria-hidden="true" />
+					</button>
+				</>
+			}
 			data-dragging={isDragging || undefined}
 			onDrop={handleDrop}
 			onDragOver={handleDragOver}
@@ -409,45 +438,40 @@ export function TaskComposerView({
 					) : null}
 				</div>
 			)}
+		</TaskComposerForm>
+	);
+}
 
+// A promptless manual terminal shares the normal submit boundary and toolbar,
+// without mounting prompt, attachment, or model controls it cannot honor.
+export function TaskComposerForm({
+	canSubmit, isSubmitting, labels, onCreate, controls, children, ...events
+}: Pick<ComponentPropsWithoutRef<"form">, "children" | "onDrop" | "onDragOver" | "onDragLeave"> & {
+	canSubmit: boolean;
+	isSubmitting: boolean;
+	labels: Pick<TaskComposerLabels, "start" | "starting">;
+	onCreate: () => void;
+	controls: ReactNode;
+}) {
+	return (
+		<form
+			{...events}
+			className="composer-prompt-surface flex flex-col transition-[background-color,box-shadow]"
+			onSubmit={(event) => {
+				event.preventDefault();
+				if (canSubmit && !isSubmitting) onCreate();
+			}}
+		>
+			{children}
 			<div className="composer-toolbar">
-				<div
-					className={`composer-run-controls${showEffort ? " composer-run-controls-with-effort" : ""}`}
-					role="group"
-					aria-label={labels.runsWith}
-				>
-					<div className="composer-toolbar-slot">
-						{renderAgentControl({ ...agent, id: agentId })}
-					</div>
-					<div className="composer-toolbar-slot">
-						{renderModelControl({ ...model, id: modelId })}
-					</div>
-					{showEffort ? (
-						<div className="composer-toolbar-slot composer-toolbar-effort-slot">
-							{renderEffortControl({ ...effort, id: effortId, label: labels.effort })}
-						</div>
-					) : null}
-				</div>
-
-				<button
-					type="button"
-					disabled={submission.isSubmitting}
-					className="inline-flex size-(--size-composer-toolbar-height) shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
-					aria-label={labels.addFile}
-					onClick={() => {
-						if (!submission.isSubmitting) fileInputRef.current?.click();
-					}}
-				>
-					<Paperclip className="size-icon-base" aria-hidden="true" />
-				</button>
-
+				{controls}
 				<button
 					type="submit"
-					disabled={submission.isSubmitting || !canSubmit}
+					disabled={isSubmitting || !canSubmit}
 					className="inline-flex h-(--size-composer-toolbar-height) shrink-0 items-center justify-center gap-1.5 rounded-md bg-primary px-3 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary/80 disabled:pointer-events-none disabled:opacity-50"
 				>
-					{submission.isSubmitting ? <Loader2 className="size-icon-base animate-spin" aria-hidden="true" /> : null}
-					{submission.isSubmitting ? labels.starting : labels.start}
+					{isSubmitting ? <Loader2 className="size-icon-base animate-spin" aria-hidden="true" /> : null}
+					{isSubmitting ? labels.starting : labels.start}
 				</button>
 			</div>
 		</form>
