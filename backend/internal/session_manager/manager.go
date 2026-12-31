@@ -2961,6 +2961,18 @@ func (m *Manager) kill(ctx context.Context, id domain.SessionID, backgroundClean
 	if !ok {
 		return KillResult{}, nil // already gone: benign race
 	}
+	// A repeated archive must not re-run user cleanup commands or reset a
+	// completed teardown to pending. Restore starts a new cleanup generation.
+	if backgroundCleanup && rec.IsTerminated {
+		facts, tracked, err := m.store.GetSessionCleanupFacts(ctx, id)
+		if err != nil {
+			return KillResult{}, fmt.Errorf("kill %s: read workspace cleanup: %w", id, err)
+		}
+		if tracked && facts.SessionGeneration == rec.CleanupGeneration &&
+			!facts.RuntimeReleasedAt.IsZero() && facts.WorkspaceDisposition == domain.DispositionRemoved {
+			return KillResult{Freed: true}, nil
+		}
+	}
 	m.stopPreviewBestEffort(ctx, id)
 	m.destroyBrowserBestEffort(ctx, id)
 	handle := runtimeHandle(rec.Metadata)

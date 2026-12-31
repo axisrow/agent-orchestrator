@@ -196,3 +196,37 @@ func TestArchive605ExplicitResumeCancelsFence(t *testing.T) {
 		t.Fatalf("explicit resume did not clear fence: attempts=%+v state=%v starts=%d", row.ProvisionAttempts, row.Activity.State, len(launcher.started))
 	}
 }
+
+func TestArchive605RepeatedKillRespectsCompletedCleanup(t *testing.T) {
+	ctx := context.Background()
+	m, st, ws, rec := newCleanupFixture(t, "echo done")
+	jobs := deferredBackground(m)
+	result, err := m.RequestKill(ctx, rec.ID)
+	if err != nil || !result.CleanupPending || len(*jobs) != 1 {
+		t.Fatalf("initial archive: %+v %v", result, err)
+	}
+	drainDeferred(jobs)
+	facts, ok, err := st.GetSessionCleanupFacts(ctx, rec.ID)
+	if err != nil || !ok || facts.WorkspaceDisposition != domain.DispositionRemoved || ws.destroyed != 1 {
+		t.Fatalf("initial cleanup: %+v %v destroys=%d", facts, err, ws.destroyed)
+	}
+
+	result, err = m.RequestKill(ctx, rec.ID)
+	if err != nil || !result.Freed || result.CleanupPending || len(*jobs) != 0 {
+		t.Fatalf("repeated archive: %+v %v jobs=%d", result, err, len(*jobs))
+	}
+	again, ok, err := st.GetSessionCleanupFacts(ctx, rec.ID)
+	if err != nil || !ok || again.AttemptCount != 1 || again.WorkspaceDisposition != domain.DispositionRemoved {
+		t.Fatalf("completed cleanup changed: %+v %v", again, err)
+	}
+
+	// A later generation cannot reuse the previous workspace's removal.
+	row := st.sessions[rec.ID]
+	row.CleanupGeneration++
+	st.sessions[rec.ID] = row
+	result, err = m.RequestKill(ctx, rec.ID)
+	if err != nil || !result.CleanupPending || len(*jobs) != 1 {
+		t.Fatalf("stale removal suppressed cleanup: %+v %v jobs=%d", result, err, len(*jobs))
+	}
+	drainDeferred(jobs)
+}
