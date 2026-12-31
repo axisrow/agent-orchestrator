@@ -2,6 +2,7 @@
 import type { AppLocale } from "../shared/ui-locale";
 
 export const TRAY_MESSAGE_KEYS = [
+	"session.unavailable",
 	"tray.untitledSession",
 	"tray.attentionTooltip_one",
 	"tray.attentionTooltip_other",
@@ -15,6 +16,7 @@ export type TrayMessageKey = (typeof TRAY_MESSAGE_KEYS)[number];
 
 export const trayCatalogs: Record<AppLocale, Record<TrayMessageKey, string>> = {
 	"en": {
+		"session.unavailable": "Session unavailable",
 		"tray.untitledSession": "Untitled session",
 		"tray.attentionTooltip_one": "{{count}} session needs attention",
 		"tray.attentionTooltip_other": "{{count}} sessions need attention",
@@ -24,6 +26,7 @@ export const trayCatalogs: Record<AppLocale, Record<TrayMessageKey, string>> = {
 		"tray.quit": "Quit AO Completely"
 	},
 	"zh-CN": {
+		"session.unavailable": "会话不可用",
 		"tray.untitledSession": "未命名会话",
 		"tray.attentionTooltip_one": "{{count}} 个会话需要关注",
 		"tray.attentionTooltip_other": "{{count}} 个会话需要关注",
@@ -33,6 +36,7 @@ export const trayCatalogs: Record<AppLocale, Record<TrayMessageKey, string>> = {
 		"tray.quit": "完全退出 AO"
 	},
 	"ja": {
+		"session.unavailable": "セッションを利用できません",
 		"tray.untitledSession": "無題のセッション",
 		"tray.attentionTooltip_one": "{{count}} 件のセッションに対応が必要です",
 		"tray.attentionTooltip_other": "{{count}} 件のセッションに対応が必要です",
@@ -42,6 +46,7 @@ export const trayCatalogs: Record<AppLocale, Record<TrayMessageKey, string>> = {
 		"tray.quit": "AO を完全に終了"
 	},
 	"ko": {
+		"session.unavailable": "세션을 사용할 수 없습니다",
 		"tray.untitledSession": "제목 없는 세션",
 		"tray.attentionTooltip_one": "{{count}}개 세션에 확인이 필요합니다",
 		"tray.attentionTooltip_other": "{{count}}개 세션에 확인이 필요합니다",
@@ -51,6 +56,7 @@ export const trayCatalogs: Record<AppLocale, Record<TrayMessageKey, string>> = {
 		"tray.quit": "AO 완전히 종료"
 	},
 	"es": {
+		"session.unavailable": "Sesión no disponible",
 		"tray.untitledSession": "Sesión sin título",
 		"tray.attentionTooltip_one": "{{count}} sesión requiere atención",
 		"tray.attentionTooltip_other": "{{count}} sesiones requieren atención",
@@ -60,6 +66,7 @@ export const trayCatalogs: Record<AppLocale, Record<TrayMessageKey, string>> = {
 		"tray.quit": "Salir completamente de AO"
 	},
 	"fr": {
+		"session.unavailable": "Session indisponible",
 		"tray.untitledSession": "Session sans titre",
 		"tray.attentionTooltip_one": "{{count}} session nécessite votre attention",
 		"tray.attentionTooltip_other": "{{count}} sessions nécessitent votre attention",
@@ -69,6 +76,7 @@ export const trayCatalogs: Record<AppLocale, Record<TrayMessageKey, string>> = {
 		"tray.quit": "Quitter complètement AO"
 	},
 	"de": {
+		"session.unavailable": "Sitzung nicht verfügbar",
 		"tray.untitledSession": "Unbenannte Sitzung",
 		"tray.attentionTooltip_one": "{{count}} Sitzung benötigt Aufmerksamkeit",
 		"tray.attentionTooltip_other": "{{count}} Sitzungen benötigen Aufmerksamkeit",
@@ -78,6 +86,7 @@ export const trayCatalogs: Record<AppLocale, Record<TrayMessageKey, string>> = {
 		"tray.quit": "AO vollständig beenden"
 	},
 	"pt-BR": {
+		"session.unavailable": "Sessão indisponível",
 		"tray.untitledSession": "Sessão sem título",
 		"tray.attentionTooltip_one": "{{count}} sessão precisa de atenção",
 		"tray.attentionTooltip_other": "{{count}} sessões precisam de atenção",
@@ -87,6 +96,7 @@ export const trayCatalogs: Record<AppLocale, Record<TrayMessageKey, string>> = {
 		"tray.quit": "Sair completamente do AO"
 	},
 	"ru": {
+		"session.unavailable": "Сессия недоступна",
 		"tray.untitledSession": "Сессия без названия",
 		"tray.attentionTooltip_one": "{{count}} сессия требует внимания",
 		"tray.attentionTooltip_other": "{{count}} сессии требуют внимания",

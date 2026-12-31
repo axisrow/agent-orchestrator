@@ -19,7 +19,8 @@ const (
 	ReviewStateUpToDate = contract.AOReviewUpToDate
 	// ReviewStateChangesRequested means AO requested changes on the PR's current head.
 	ReviewStateChangesRequested = contract.AOReviewChangesRequested
-	// ReviewStateIneligible means the PR is closed, merged, or missing required facts.
+	// ReviewStateIneligible means the PR is closed, merged, missing required facts,
+	// or a draft excluded from automatic review.
 	ReviewStateIneligible = contract.AOReviewIneligible
 )
 
@@ -30,13 +31,14 @@ type PRReviewState struct {
 	Title       string            `json:"title"`
 	TargetSHA   string            `json:"targetSha"`
 	Status      StateStatus       `json:"status" enum:"needs_review,running,up_to_date,changes_requested,ineligible"`
+	Stalled     bool              `json:"stalled,omitempty"`
 	LatestRun   *domain.ReviewRun `json:"latestRun,omitempty"`
 	PreviousRun *domain.ReviewRun `json:"previousRun,omitempty"`
 }
 
 // Plan computes per-PR review work from the currently observed PRs and existing
-// review runs. It is pure so the trigger path and API list path share exactly
-// the same eligibility/status rules.
+// review runs for explicit triggers and the API read model. Automatic review
+// paths must use PlanAuto to apply the draft policy.
 func Plan(prs []domain.PullRequest, runs []domain.ReviewRun) []PRReviewState {
 	latest := latestRunsByPRAndSHA(runs)
 	reviews := make([]PRReviewState, 0, len(prs))
@@ -48,7 +50,7 @@ func Plan(prs []domain.PullRequest, runs []domain.ReviewRun) []PRReviewState {
 			TargetSHA: pr.HeadSHA,
 			Status:    ReviewStateNeedsReview,
 		}
-		if run, ok := latestCompletedRunForOtherSHA(runs, review.PRURL, review.TargetSHA); ok {
+		if run, ok := latestCompletedRun(runs, review.PRURL, review.TargetSHA, false); ok {
 			review.PreviousRun = &run
 		}
 		if pr.URL == "" || pr.HeadSHA == "" || pr.Merged || pr.Closed {
@@ -68,7 +70,15 @@ func Plan(prs []domain.PullRequest, runs []domain.ReviewRun) []PRReviewState {
 				review.Status = ReviewStateUpToDate
 			case run.Verdict == domain.VerdictChangesRequested:
 				review.Status = ReviewStateChangesRequested
-			case run.Status == domain.ReviewRunFailed || run.Status == domain.ReviewRunCancelled:
+			case run.Status == domain.ReviewRunFailed:
+				switch run.Body {
+				case reviewerIdleTurnStalled, reviewerWaitingTurnStalled, reviewerBlockedTurnStalled, reviewerPickupExpired, reviewerRunExpired, domain.ReviewRunSkipped:
+					review.Stalled = true
+					// A stalled rerun cannot lift an outstanding request for changes.
+					if prior, ok := latestCompletedRun(runs, review.PRURL, review.TargetSHA, true); ok {
+						review.PreviousRun = &prior
+					}
+				}
 				review.Status = ReviewStateNeedsReview
 			default:
 				review.Status = ReviewStateNeedsReview
@@ -85,14 +95,30 @@ func Plan(prs []domain.PullRequest, runs []domain.ReviewRun) []PRReviewState {
 	return reviews
 }
 
-func latestCompletedRunForOtherSHA(runs []domain.ReviewRun, prURL, targetSHA string) (domain.ReviewRun, bool) {
+// PlanAuto is the planner for every automatic review path. It excludes draft PRs
+// from new work while retaining active passes.
+func PlanAuto(prs []domain.PullRequest, runs []domain.ReviewRun) []PRReviewState {
+	reviews := Plan(prs, runs)
+	drafts := make(map[string]bool, len(prs))
+	for _, pr := range prs {
+		drafts[pr.URL] = pr.Draft
+	}
+	for i := range reviews {
+		if drafts[reviews[i].PRURL] && reviews[i].Status != ReviewStateRunning {
+			reviews[i].Status = ReviewStateIneligible
+		}
+	}
+	return reviews
+}
+
+func latestCompletedRun(runs []domain.ReviewRun, prURL, targetSHA string, sameHead bool) (domain.ReviewRun, bool) {
 	if prURL == "" || targetSHA == "" {
 		return domain.ReviewRun{}, false
 	}
 	var latest domain.ReviewRun
 	found := false
 	for _, run := range runs {
-		if run.PRURL != prURL || run.TargetSHA == "" || run.TargetSHA == targetSHA {
+		if run.PRURL != prURL || run.TargetSHA == "" || (run.TargetSHA == targetSHA) != sameHead {
 			continue
 		}
 		if run.Status != domain.ReviewRunComplete && run.Status != domain.ReviewRunDelivered {

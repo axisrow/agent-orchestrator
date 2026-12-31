@@ -151,3 +151,27 @@ func TestRetryAfterUpdateNeverFallsBackToFreshTerminal(t *testing.T) {
 		}
 	}
 }
+
+func TestTerminalResumeProbeIssuesNoBrowserCapability(t *testing.T) {
+	mgr, store, rt := newChatManager(t, &recordingLauncher{})
+	mgr.runtime = idleWorkloadRuntime{rt}
+	issuer := &scriptedBrowserCapabilities{}
+	mgr.browserCapabilities = issuer
+	agent := &recordingAgent{}
+	mgr.agents = singleAgent{agent}
+	store.sessions["terminal"] = domain.SessionRecord{ID: "terminal", ProjectID: chatTestProject, Kind: domain.KindWorker,
+		Harness: domain.HarnessCodex, Mode: domain.SessionModeTUI,
+		Activity: domain.Activity{State: domain.ActivityIdle},
+		Metadata: domain.SessionMetadata{WorkspacePath: "/ws/terminal", Branch: "ao/terminal",
+			RuntimeHandleID: "pane-terminal", AgentSessionID: "native-1"}}
+
+	if _, err := mgr.BusyHarnessSessions(context.Background(), domain.HarnessCodex); err != nil {
+		t.Fatal(err)
+	}
+	if agent.restoreCalls == 0 {
+		t.Fatal("the probe never asked the adapter for a restore command")
+	}
+	if issuer.calls != 0 {
+		t.Fatalf("the resume probe issued %d browser capabilities; a probe is not a launch and must not mint credentials", issuer.calls)
+	}
+}

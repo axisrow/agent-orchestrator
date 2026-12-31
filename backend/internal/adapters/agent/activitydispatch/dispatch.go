@@ -29,6 +29,7 @@ var Derivers = map[string]DeriveFunc{
 	// Adapters that parse hook payloads for finer-grained state keep their own
 	// deriver; the rest share the name-only StandardDeriveActivityState.
 	"claude-code": claudecode.DeriveActivityState,
+	"grok":        claudecode.DeriveActivityState,
 	"omp":         omp.DeriveActivityState,
 	"codex":       codex.DeriveActivityState,
 	"agy":         agy.DeriveActivityState,

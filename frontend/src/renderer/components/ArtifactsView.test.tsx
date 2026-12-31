@@ -154,6 +154,16 @@ describe("ArtifactsView", () => {
 		expect(screen.getAllByRole("region").map((section) => section.getAttribute("aria-label"))).toEqual(["agent-orchestrator"]);
 	});
 
+	it("disables a projectless artifact before requesting its file", async () => {
+		mocks.workspaces = [{ ...withArtifacts[0], id: "" }];
+		renderView();
+		const row = screen.getByRole("button", { name: /artifacts-user-flow\.html/ });
+		expect(row).toBeDisabled();
+		await userEvent.click(row);
+		expect(mocks.navigate).not.toHaveBeenCalled();
+		expect(useUiStore.getState().workspaceFileOpenRequest).toBeFalsy();
+	});
+
 	it("opens the source session and hands it the clicked artifact", async () => {
 		const user = userEvent.setup();
 		renderView();

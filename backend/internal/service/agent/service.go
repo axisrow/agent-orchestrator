@@ -16,6 +16,7 @@ import (
 	agentregistry "github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/registry"
 	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/harnessendpoint"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/pkg/agentcreds"
@@ -72,6 +73,7 @@ type modelCatalogCall struct {
 // Service owns normalized harness readiness and the unchanged model catalog.
 // Consumers share coordinator checks instead of probing adapters directly.
 type Service struct {
+	endpoints *harnessendpoint.Store
 	agents    []agentregistry.HarnessAgent
 	readiness *readinessCoordinator
 	// savedDefaultSignIn reports the sign-in of the saved account new sessions
@@ -112,6 +114,7 @@ type Service struct {
 
 // Deps contains optional durable dependencies for the agent catalog service.
 type Deps struct {
+	Endpoints         *harnessendpoint.Store
 	CodexProxy        agentlaunch.CodexProxy
 	Cache             ports.AgentModelCatalogCache
 	Discoverer        ports.AgentModelDiscoverer
@@ -158,6 +161,7 @@ func NewWithDeps(deps Deps) *Service {
 	agents := factory()
 	svc := newService(agents, deps.Cache, deps.Discoverer)
 	svc.modelDiscoveryDir = deps.ModelDiscoveryDir
+	svc.endpoints = deps.Endpoints
 	svc.providerEntries = deps.ProviderEntries
 	svc.projects = deps.Projects
 	svc.readinessWarm = make(chan struct{})
@@ -426,6 +430,9 @@ func (s *Service) RefreshModels(ctx context.Context, agentID, scope string, cata
 }
 
 func (s *Service) modelCatalog(ctx context.Context, agentID, scope string, refresh bool) (ports.AgentModelCatalog, error) {
+	if cat, ok, err := s.endpointCatalog(ctx, agentID, scope); ok || err != nil {
+		return cat, err
+	}
 	if s.discoverer == nil {
 		return ports.AgentModelCatalog{}, apierr.Internal("MODEL_DISCOVERY_UNAVAILABLE", "Model discovery is unavailable")
 	}
@@ -728,17 +735,7 @@ func (s *Service) rolePinnedDiscoveryRequest(ctx context.Context, request ports.
 	for key, value := range project.Config.Env {
 		env[key] = value
 	}
-	var pin string
-	switch role {
-	case "orchestrator":
-		pin = project.Config.Orchestrator.Provider
-	case "reviewer":
-		if len(project.Config.Reviewers) > 0 {
-			pin = project.Config.Reviewers[0].Provider
-		}
-	default:
-		pin = project.Config.Worker.Provider
-	}
+	pin := roleProvider(project.Config, role)
 	var entries []agentcreds.GatewayEntry
 	if s.providerEntries != nil {
 		entries = s.providerEntries(ctx)
@@ -843,6 +840,9 @@ func (s *Service) coalesceModelLoad(
 	agentID, projectID string,
 	mode modelLoadMode,
 ) (ports.AgentModelCatalog, error) {
+	if cat, ok, err := s.endpointCatalog(ctx, agentID, projectID); ok || err != nil {
+		return cat, err
+	}
 	key := agentID + "\x00" + projectID
 	s.modelCallMu.Lock()
 	if active := s.modelCalls[key]; active != nil {

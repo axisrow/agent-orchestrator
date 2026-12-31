@@ -77,6 +77,21 @@ beforeEach(() => {
 });
 
 describe("useWorkspaceQuery", () => {
+	it.each(["ready", "checking", "unavailable"])("exposes the 429 cause only with verified status (%s)", async (statusReadiness) => {
+		const turnFailure = {
+			at: "2026-12-25T05:00:00Z", source: "hook", status: "identified", code: 429,
+			providerCode: 1308, reason: "usage_limit", resetAt: "2026-12-25T07:00:00Z",
+		};
+		respondWith({
+			projects: { data: { projects: [{ id: "p1", name: "Project", path: "/tmp/project" }] } },
+			sessions: { data: { sessions: [{ id: "s1", projectId: "p1", harness: "claude-code", status: "needs_input",
+				statusReadiness, turnFailure, activity: { state: "blocked", lastActivityAt: turnFailure.at }, prs: [] }] } },
+		});
+		const { result } = renderHook(() => useWorkspaceQuery(), { wrapper });
+		await waitFor(() => expect(result.current.isSuccess).toBe(true));
+		expect(result.current.data?.[0].sessions[0].turnFailure).toEqual(statusReadiness === "ready" ? turnFailure : undefined);
+	});
+
 	it.each(["pending", "failed", "removed"])("keeps local workspace cleanup state %s", async (workspaceCleanup) => {
 		respondWith({
 			projects: { data: { projects: [{ id: "p1", name: "Project", path: "/tmp/project" }] } },
@@ -641,10 +656,12 @@ describe("useWorkspaceQuery", () => {
 
 		const { result } = renderHook(() => useWorkspaceTraySessions(), { wrapper });
 		await waitFor(() => expect(result.current.isSuccess).toBe(true));
+		expect(result.current.resolveProject({ cloudOrgId: null, projectId: "old", sessionId: "working" })).toBe("proj-1");
+		expect(result.current.resolveProject({ cloudOrgId: null, projectId: "proj-1", sessionId: "gone" })).toBeUndefined();
 		expect(result.current.data).toEqual([
-			{ projectId: "proj-1", projectName: "my-app", sessionId: "needs-input", title: "Needs input" },
-			{ projectId: "proj-1", projectName: "my-app", sessionId: "blocked", title: "Blocked" },
-			{ projectId: "proj-1", projectName: "my-app", sessionId: "decision", title: "Decision" },
+			{ cloudOrgId: null, projectId: "proj-1", projectName: "my-app", sessionId: "needs-input", title: "Needs input" },
+			{ cloudOrgId: null, projectId: "proj-1", projectName: "my-app", sessionId: "blocked", title: "Blocked" },
+			{ cloudOrgId: null, projectId: "proj-1", projectName: "my-app", sessionId: "decision", title: "Decision" },
 		]);
 	});
 
@@ -712,7 +729,7 @@ describe("useWorkspaceQuery", () => {
 		const { result } = renderHook(() => useWorkspaceTraySessions(), { wrapper });
 		await waitFor(() => expect(result.current.isSuccess).toBe(true));
 		expect(result.current.data).toEqual([
-			{ projectId: "proj-1", projectName: "my-app", sessionId: "alive", title: "Alive" },
+			{ cloudOrgId: null, projectId: "proj-1", projectName: "my-app", sessionId: "alive", title: "Alive" },
 		]);
 	});
 
@@ -843,6 +860,29 @@ describe("cloud projects made elsewhere", () => {
 		cloudState.ready = true;
 		cloudState.org = { id: "org-1" };
 		respondWith({});
+	});
+
+	it("rejects stale Cloud tray clicks even if a local session has the same ID", async () => {
+		respondWith({
+			projects: { data: { projects: [{ id: "local", name: "app", path: "/p" }] } },
+			sessions: { data: { sessions: [{ id: "shared", projectId: "local", status: "needs_input", harness: "codex" }] } },
+		});
+		listProjectsMock.mockResolvedValue({ items: [] });
+		const { result } = renderHook(() => useWorkspaceTraySessions(), { wrapper });
+		await waitFor(() => expect(result.current.data).toHaveLength(1));
+		expect(result.current.resolveProject({ cloudOrgId: "org-1", projectId: "gone", sessionId: "shared" })).toBeUndefined();
+	});
+
+	it("follows a Cloud move only within the original organization", async () => {
+		listProjectsMock.mockResolvedValue({ items: [cloudProject("new", "app")] });
+		listSessionsMock.mockResolvedValue({ items: [{ ...cloudSession("shared", "new"), status: "needs_input", activityState: "waiting_input" }] });
+		const { result } = renderHook(() => useWorkspaceTraySessions(), { wrapper });
+		await waitFor(() => expect(result.current.data).toHaveLength(1));
+		const target = { projectId: "old", sessionId: "shared" };
+		expect(result.current.resolveProject({ ...target, cloudOrgId: "org-1" })).toBe("new");
+		expect(result.current.resolveProject({ ...target, cloudOrgId: null })).toBeUndefined();
+		expect(result.current.resolveProject({ ...target, cloudOrgId: "org-2" })).toBeUndefined();
+		expect(result.current.data?.[0].cloudOrgId).toBe("org-1");
 	});
 
 	it("refetches the project list once when the session list has a session of an unknown project", async () => {

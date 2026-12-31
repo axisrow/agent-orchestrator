@@ -711,6 +711,47 @@ describe("SessionInspector PR section", () => {
     ).toBeInTheDocument();
   });
 
+  it("marks a GitHub draft ready only on click and sends the displayed head", async () => {
+    const url = "https://github.com/acme/repo/pull/8";
+    const headSha = "a".repeat(40);
+    const summary = prSummary(8, "draft", {
+      url, headSha,
+      mergeability: { state: "blocked", reasons: ["draft"], prUrl: url, conflictFiles: [] },
+    });
+    const respond = commonGetsResponder();
+    getMock.mockImplementation(async (path: string) => path === "/api/v1/sessions/{sessionId}/pr"
+      ? { data: { prs: [summary], linkedPrs: [] } }
+      : respond(path));
+    postMock.mockImplementation(async () => ({ response: { status: 204 } }));
+    renderWithQuery(
+      <SessionInspector session={session([pr(8, "draft", { url, mergeability: "blocked" })])} />,
+      undefined,
+      (client) => seedPRSummaries(client, [summary]),
+    );
+    const button = await screen.findByRole("button", { name: "Ready for review" });
+    expect(postCallsFor("/api/v1/prs/{id}/ready")).toHaveLength(0);
+    fireEvent.click(button);
+    await waitFor(() => expect(postMock).toHaveBeenCalledWith("/api/v1/prs/{id}/ready", {
+      params: { path: { id: "8" } },
+      body: { prUrl: url, expectedHeadSha: headSha },
+    }));
+    expect(postCallsFor("/api/v1/prs/{id}/merge")).toHaveLength(0);
+  });
+
+  it("does not offer Ready for review on GitLab, open, or unpinned cards", () => {
+    const summaries = [
+      prSummary(8, "draft", { provider: "gitlab", url: "https://gitlab.com/acme/repo/-/merge_requests/8", headSha: "a".repeat(40) }),
+      prSummary(9, "open", { headSha: "b".repeat(40) }),
+      prSummary(10, "draft", { headSha: "" }),
+    ];
+    renderWithQuery(
+      <SessionInspector session={session(summaries.map(({ number, state, url }) => pr(number, state, { url })))} />,
+      undefined,
+      (client) => seedPRSummaries(client, summaries),
+    );
+    expect(screen.queryByRole("button", { name: "Ready for review" })).not.toBeInTheDocument();
+  });
+
   // Issue #503: a draft reads as "Merge blocked · draft" to the provider
   // whatever else is true, and the card used to stop there — an approved,
   // green draft was indistinguishable from one nobody had looked at.
@@ -2552,6 +2593,49 @@ describe("SessionInspector summary reviews", () => {
     await waitFor(() => expect(postMock).toHaveBeenCalledWith("/api/v1/sessions/{sessionId}/reviews/trigger", expect.anything()));
     expect(onOpenReviewerChat).not.toHaveBeenCalled();
     expect(onOpenReviewerTerminal).not.toHaveBeenCalled();
+  });
+
+  it("retries only the stalled PR while automatic review is enabled", async () => {
+    mockCommonGets([], "", [
+      { ...reviewState(3, "needs_review", "abc123"), stalled: true,
+        latestRun: { ...approvedReview, triggerSource: "auto", status: "failed", verdict: "" } },
+      reviewState(4, "up_to_date"),
+    ]);
+    postMock.mockResolvedValue({ response: { status: 201 }, data: { reviews: [], runs: [] } });
+    renderWithQuery(
+      <SessionInspector session={session([pr(3, "open"), pr(4, "open")], { autoReviewEnabled: true })} />,
+    );
+    await openReviewsSection();
+    await userEvent.click(await screen.findByRole("button", { name: "Re-run review #3" }));
+    await waitFor(() => expect(postMock).toHaveBeenCalledWith(
+      "/api/v1/sessions/{sessionId}/reviews/trigger",
+      expect.objectContaining({ body: { prUrl: approvedReview.prUrl, rejectReviewedHead: true } }),
+    ));
+  });
+
+  it.each(["approved", "changes_requested"])("confirms a stalled rerun after %s only for that PR", async (verdict) => {
+    const stalled = { ...approvedReview, id: "failed-2", status: "failed", verdict: "" };
+    const reviews = [
+      { ...reviewState(3, "needs_review", "abc123"), stalled: true, latestRun: stalled },
+      reviewState(4, "up_to_date"),
+    ];
+    const respond = commonGetsResponder();
+    getMock.mockImplementation(async (path: string) => {
+      if (path === "/api/v1/sessions/{sessionId}/reviews") {
+        return { data: { reviewerHandleId: "", reviews, runs: [{ ...approvedReview, verdict }, stalled] } };
+      }
+      return respond(path);
+    });
+    postMock.mockResolvedValue({ response: { status: 201 }, data: { reviews: [], runs: [] } });
+    renderWithQuery(<SessionInspector session={session([pr(3, "open"), pr(4, "open")], { autoReviewEnabled: true })} />);
+    await openReviewsSection();
+    await userEvent.click(await screen.findByRole("button", { name: "Re-run review #3" }));
+    expect(postMock).not.toHaveBeenCalledWith("/api/v1/sessions/{sessionId}/reviews/trigger", expect.anything());
+    await userEvent.click(await screen.findByRole("button", { name: "Re-review commit" }));
+    await waitFor(() => expect(postMock).toHaveBeenCalledWith(
+      "/api/v1/sessions/{sessionId}/reviews/trigger",
+      expect.objectContaining({ body: { prUrl: stalled.prUrl, rerun: true, stalledRunId: stalled.id } }),
+    ));
   });
 
   it("lets the daemon select the reviewer interface", async () => {

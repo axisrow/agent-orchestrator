@@ -391,7 +391,9 @@ function cardStatus(
 		| "pr.card.aoReviewChangesRequested"
 		| "pr.card.aoReviewFailed"
 		| "pr.card.aoReviewCancelled"
+		| "pr.card.aoReviewQueued"
 		| "pr.card.aoReviewRunning"
+		| "pr.card.aoReviewStalled"
 		| "pr.card.aoReviewOutdated"
 		| "pr.facts.stale",
 	tone: PRDisplayTone,
@@ -549,8 +551,12 @@ function aoReviewCardRow(pr: SessionPRSummary, ao: PRReviewState | undefined): P
 	// `ao_review` keeps this row's React key and reviewDetailsAction handling
 	// distinct from the GitHub review-decision row above.
 	const latestStale = aoRunStale(pr, ao.latestRun?.targetSha);
+	if (ao.status === "needs_review" && ao.stalled && !latestStale) {
+		return cardStatus("ao_review", "pr.card.aoReviewStalled", "warning");
+	}
 	if (ao.status === "running" && !latestStale) {
-		return cardStatus("ao_review", "pr.card.aoReviewRunning", "neutral", undefined, [], undefined, true, ao.latestRun?.createdAt);
+		if (ao.latestRun && !ao.latestRun.startedAt) return cardStatus("ao_review", "pr.card.aoReviewQueued", "passive");
+		return cardStatus("ao_review", "pr.card.aoReviewRunning", "neutral", undefined, [], undefined, true, ao.latestRun?.startedAt ?? undefined);
 	}
 	if (pr.state === "draft" && !latestStale && ao.status === "needs_review") {
 		if (ao.latestRun?.status === "failed") return cardStatus("ao_review", "pr.card.aoReviewFailed", "warning");
@@ -578,11 +584,12 @@ function aoReviewCardRow(pr: SessionPRSummary, ao: PRReviewState | undefined): P
 	return undefined;
 }
 
-// A push can make latestRun stale before the reviews query refreshes.
-// Only a completed verdict can supersede the planner's previousRun.
+// A stalled rerun can retain a verdict for this same head in previousRun.
+// Otherwise a push can make latestRun stale; only a completed verdict can
+// supersede the planner’s previousRun.
 function outdatedAoRun(pr: SessionPRSummary, ao: PRReviewState): ReviewRunFacts | undefined {
 	const run = ao.latestRun;
-	if (run && aoRunStale(pr, run.targetSha)
+	if (!ao.stalled && run && aoRunStale(pr, run.targetSha)
 		&& (run.status === "complete" || run.status === "delivered")
 		&& (run.verdict === "approved" || run.verdict === "changes_requested")) {
 		return run;

@@ -293,7 +293,7 @@ func newSpawnCommand(ctx *commandContext) *cobra.Command {
 	})
 	f.StringVarP(&opts.project, "project", "p", "", "Project id to spawn the session in (default: AO_PROJECT_ID or the current registered repo)")
 	f.BoolVar(&opts.standalone, "standalone", false, "Spawn a projectless worker in an AO-managed plain directory (requires --agent)")
-	f.StringVar(&opts.harness, "harness", "", "Agent harness / --agent: claude-code, codex, opencode-v2, agy, pi, omp (default: project worker.agent; orchestrator spawns default to project orchestrator.agent; required if the project has none)")
+	f.StringVar(&opts.harness, "harness", "", "Agent harness / --agent: claude-code, codex, opencode-v2, agy, pi, omp, grok (default: project worker.agent; orchestrator spawns default to project orchestrator.agent; required if the project has none)")
 	f.StringVar(&opts.kind, "kind", "", "Session role: worker or orchestrator (default: worker)")
 	f.StringVar(&opts.mode, "mode", "", "Initial session interface: chat (structured agent connection) or tui (the agent's native terminal). Omitted uses the daemon default; compatible sessions can switch later.")
 	f.StringVar(&opts.branch, "branch", "", "Branch for git project sessions (default: ao/<session-id>/root; unsupported for standalone or Scratch sessions)")
@@ -511,6 +511,18 @@ func (c *commandContext) preflightSpawnAgentAuth(ctx context.Context, cmd *cobra
 		return fmt.Errorf("agent %q is not supported by this daemon; pass a supported --agent or run `ao agent ls`", agentID)
 	}
 	snapshot := readiness.Agents[0]
+	if agentID == "grok" {
+		if snapshot.Installation.State == "not_installed" {
+			return fmt.Errorf("spawn: Grok Build is missing. Run ao agent install grok")
+		}
+		if snapshot.Installation.State != "installed" {
+			return fmt.Errorf("spawn: Grok Build launch blocked: %s", snapshot.Installation.Reason)
+		}
+		if snapshot.Authentication.State != "authorized" || snapshot.EffectiveReadiness != "ready" {
+			return fmt.Errorf("spawn: Grok Build login unconfirmed. Sign in through Settings and check grok usage --json")
+		}
+		return nil
+	}
 	if snapshot.Installation.State == "not_installed" {
 		return fmt.Errorf("agent %q needs install; install the agent CLI before spawning", agentID)
 	}

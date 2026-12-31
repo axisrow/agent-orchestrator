@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -125,5 +126,18 @@ func TestRunInstallIsolatedKeepsUserVariablesOut(t *testing.T) {
 	wantDir, _ := filepath.EvalSymlinks(dir)
 	if want := "unset|http://proxy:8080|yes|/bin/sh|" + wantDir; output.String() != want {
 		t.Fatalf("installer saw %q, want %q", output.String(), want)
+	}
+}
+
+func TestStandaloneReviewVersionProbeCredentials(t *testing.T) {
+	t.Setenv("AO_GITHUB_TOKEN", "publish-fixture")
+	bin := filepath.Join(t.TempDir(), "claude")
+	if err := os.WriteFile(bin, []byte(`#!/bin/sh
+test -z "$AO_GITHUB_TOKEN$GH_TOKEN$GITHUB_TOKEN" && test "$GH_CONFIG_DIR" = /dev/null
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := (Adapter{}).Run(t.Context(), []string{bin, "--version"}, io.Discard, io.Discard); err != nil {
+		t.Fatal("SCM sources reached version probe")
 	}
 }
