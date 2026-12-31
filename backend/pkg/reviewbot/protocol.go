@@ -200,6 +200,7 @@ type Response struct {
 	Event    *Event
 	Target   Target
 	Snapshot Snapshot
+	Decision ReviewDecision
 	Proof    Proof
 	Numbers  []int
 	Error    string

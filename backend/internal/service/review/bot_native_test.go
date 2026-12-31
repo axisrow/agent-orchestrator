@@ -78,7 +78,11 @@ func (f *mateFixture) Call(ctx context.Context, q bot.Request) (bot.Response, er
 	case "target":
 		return bot.Response{Target: f.target}, nil
 	case "snapshot":
-		return bot.Response{Snapshot: bot.Snapshot{Title: f.title, MergeBase: strings.Repeat("c", 40), Files: []bot.File{{Filename: "main.go", Changes: 1, Patch: "@@ -0,0 +1 @@\n+return x"}}}}, nil
+		decision := bot.ReviewDecision{
+			Head: q.Target.Head, ObservedAt: time.Unix(1000, 0),
+			Origin: "collaborator", Reason: "approved_read_only", AllowSnapshot: true,
+		}
+		return bot.Response{Target: q.Target, Decision: decision, Snapshot: bot.Snapshot{Title: f.title, MergeBase: strings.Repeat("c", 40), Files: []bot.File{{Filename: "main.go", Changes: 1, Patch: "@@ -0,0 +1 @@\n+return x"}}}}, nil
 	case "publish":
 		if !q.Target.Same(f.target) || f.posts.Add(1) != 1 {
 			return bot.Response{}, bot.ErrDenied

@@ -89,6 +89,14 @@ func (s *Service) analyze(ctx context.Context, j *domain.StandaloneReview, m *me
 	if err != nil {
 		return err
 	}
+	// A triage diff (including responses from older gateways) is data only.
+	// Never supply it to the native runner or resume a previous submission.
+	if !r.Decision.AllowSnapshot || r.Decision.Reason != "approved_read_only" ||
+		(r.Decision.Origin != "owner" && r.Decision.Origin != "collaborator") ||
+		r.Decision.Head != m.Target.Head || r.Decision.ObservedAt.IsZero() ||
+		!r.Target.Same(m.Target) || !r.Target.Eligible() || r.Target.HeadRepoID != r.Target.RepoID {
+		return bot.ErrDenied
+	}
 	snap := r.Snapshot
 	if _, err = snap.Index(); err != nil {
 		return err

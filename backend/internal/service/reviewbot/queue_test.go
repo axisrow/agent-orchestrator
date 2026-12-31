@@ -52,6 +52,7 @@ type fixture struct {
 	modelError, sendError, postError, findError        error
 	owner                                              string
 	onRun                                              func()
+	snapshotResponse                                   func(*bot.Response)
 }
 
 func setup(t *testing.T) *fixture {
@@ -86,6 +87,11 @@ func (f *fixture) Call(_ context.Context, q bot.Request) (bot.Response, error) {
 		r.Target.Number = q.Target.Number
 	case "snapshot":
 		r.Snapshot = f.snap
+		r.Target = q.Target
+		r.Decision = bot.ReviewDecision{Head: q.Target.Head, ObservedAt: f.now, Origin: "collaborator", Reason: "approved_read_only", AllowSnapshot: true}
+		if f.snapshotResponse != nil {
+			f.snapshotResponse(&r)
+		}
 	case "retry":
 		// A lost response after reservation can never grant another POST.
 		f.retries++
@@ -197,6 +203,39 @@ func (f *fixture) phase(want string) {
 	j := f.jobs()[0]
 	if j.Phase != want {
 		f.t.Fatalf("want %s, got %+v", want, j)
+	}
+}
+
+func TestTriageNeverLaunchesReviewer(t *testing.T) {
+	t.Run("fork despite allow flag", func(t *testing.T) {
+		f := setup(t)
+		f.target.HeadRepoID = 9
+		f.cmd(bot.Review)
+		f.step(true)
+		f.phase("blocked")
+		if f.calls != 0 || f.posts != 0 {
+			t.Fatal("fork reached reviewer or publication")
+		}
+	})
+	for name, change := range map[string]func(*bot.Response){
+		"unknown despite allow flag": func(r *bot.Response) { r.Decision.Origin = "unknown" },
+		"wrong reason":               func(r *bot.Response) { r.Decision.Reason = "invalid_approval" },
+		"legacy":                     func(r *bot.Response) { r.Decision = bot.ReviewDecision{} },
+		"external":                   func(r *bot.Response) { r.Decision.AllowSnapshot = false; r.Decision.Origin = "external" },
+		"wrong head":                 func(r *bot.Response) { r.Decision.Head = r.Target.Base },
+		"wrong base":                 func(r *bot.Response) { r.Target.Base = r.Target.Head },
+		"missing time":               func(r *bot.Response) { r.Decision.ObservedAt = time.Time{} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := setup(t)
+			f.snapshotResponse = change
+			f.cmd(bot.Review)
+			f.step(true)
+			f.phase("blocked")
+			if f.calls != 0 || f.posts != 0 || f.resolves != 0 || f.deliveries != 0 {
+				t.Fatal("triage triggered reviewer, publication or routing")
+			}
+		})
 	}
 }
 

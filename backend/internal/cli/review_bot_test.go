@@ -111,7 +111,11 @@ func (g *mateCLIGateway) Call(ctx context.Context, q bot.Request) (bot.Response,
 	case "next":
 		return bot.Response{}, nil
 	case "snapshot":
-		return bot.Response{Snapshot: bot.Snapshot{MergeBase: strings.Repeat("c", 40), Files: []bot.File{
+		decision := bot.ReviewDecision{
+			Head: q.Target.Head, ObservedAt: time.Unix(1000, 0),
+			Origin: "collaborator", Reason: "approved_read_only", AllowSnapshot: true,
+		}
+		return bot.Response{Target: q.Target, Decision: decision, Snapshot: bot.Snapshot{MergeBase: strings.Repeat("c", 40), Files: []bot.File{
 			{Filename: "src/Пример файла.go", Patch: "@@ -0,0 +1 @@\n+fixed", Changes: 1},
 		}}}, nil
 	case "publish", "retry":
@@ -133,7 +137,7 @@ func TestReviewBotNativeCLI(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	reviews := reviewsvc.New(engine, store, reviewsvc.WithStandalone(ctx, store, nil, dir, 1))
-	scope := bot.Scope{AppID: 1, InstallationID: 2, RepositoryID: 3, ActorID: 4, Login: "test-app", Repository: bot.PilotRepository}
+	scope := bot.Scope{AppID: 1, InstallationID: 2, RepositoryID: 9, ActorID: 4, Login: "test-app", Repository: bot.PilotRepository}
 	gateway := &mateCLIGateway{}
 	queue, err := reviews.AttachBot(svc.Config{Scope: scope, Publish: true}, store, gateway, nil)
 	if err != nil {

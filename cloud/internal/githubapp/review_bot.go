@@ -25,11 +25,14 @@ type ReviewInbox interface {
 
 // ReviewApp has no push, merge, checkout, OAuth or worker-claim surface.
 type ReviewApp struct {
-	scope             bot.Scope
-	secret            string
-	store             ReviewInbox
-	client            *Client
-	allowPublish      bool
+	scope        bot.Scope
+	secret       string
+	store        ReviewInbox
+	client       *Client
+	allowPublish bool
+	// Only the gateway can supply current operator evidence. An unconfigured
+	// gateway serves metadata and the exact diff, never a full snapshot.
+	evidence          func(context.Context, bot.Target, int64) (reviewEvidence, error)
 	daemonFingerprint [32]byte
 }
 
@@ -47,6 +50,7 @@ func NewReviewApp(scope bot.Scope, secret, pem string, fingerprint [32]byte, sto
 
 type botRepo struct {
 	ID       int64
+	Owner    botUser
 	FullName string `json:"full_name"`
 	Default  string `json:"default_branch"`
 }
@@ -269,6 +273,32 @@ func (b botReader) commandAllowed(ctx context.Context, e bot.Event) (bool, error
 	return bot.HasWritePermission(e.SenderID, auth.User.ID, auth.Permission), nil
 }
 
+type reviewEvidence struct {
+	Policy           bot.ReviewPolicy
+	Approval         bot.ReviewApproval
+	Author, Approver bot.ReviewActor
+}
+
+// Bind the server-side permission evidence to the freshly fetched PR. Neither
+// webhook senders nor RPC callers can assert an author, policy or approval.
+func (a *ReviewApp) decide(ctx context.Context, pr botPull) bot.ReviewDecision {
+	t := pr.target()
+	o := bot.ReviewOrigin{
+		Target: t, RepoOwnerID: pr.Base.Repo.Owner.ID, HeadOwnerID: pr.Head.Repo.Owner.ID,
+		ObservedAt: a.client.now(),
+	}
+	denied := bot.ReviewDecision{Head: t.Head, ObservedAt: o.ObservedAt, Origin: "unknown", Reason: "missing_provenance"}
+	if a.evidence == nil || pr.User.ID <= 0 || pr.User.Type != "User" {
+		return denied
+	}
+	e, err := a.evidence(ctx, t, pr.User.ID)
+	if err != nil || e.Policy.Scope != a.scope || e.Author.ID != pr.User.ID || e.Author.Type != pr.User.Type {
+		return denied
+	}
+	o.Author, o.Approver = e.Author, e.Approver
+	return e.Policy.DecideReview(a.client.now(), o, e.Approval)
+}
+
 func (a *ReviewApp) Call(ctx context.Context, q bot.Request) (out bot.Response, err error) {
 	defer func() {
 		var he *HTTPError
@@ -354,10 +384,15 @@ func (a *ReviewApp) Call(ctx context.Context, q bot.Request) (out bot.Response, 
 	if !out.Target.Same(q.Target) || !out.Target.Eligible() {
 		return out, bot.ErrStale
 	}
+	out.Decision = a.decide(ctx, pr)
 	switch q.Op {
 	case "snapshot":
-		out.Snapshot, err = b.snapshot(ctx, pr, q.Previous)
+		out.Snapshot, err = b.snapshot(ctx, pr, q.Previous, out.Decision)
 	case "publish", "retry":
+		// Keep the separate publication gate above, including on retries.
+		if !out.Decision.AllowSnapshot {
+			return out, bot.ErrDenied
+		}
 		out.Proof, err = b.publish(ctx, q)
 	default:
 		err = bot.ErrDenied
