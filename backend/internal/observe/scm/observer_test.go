@@ -4683,3 +4683,28 @@ func TestPoll_PreservesFactsOfDetachedPRs(t *testing.T) {
 		}
 	})
 }
+
+func TestStaleSameHeadSnapshot(t *testing.T) {
+	local := knownPR(1)
+	local.UpdatedAtProvider = time.Unix(100, 0).UTC()
+	local.ObservedAt = time.Unix(110, 0).UTC()
+	local.LastSeenAt = time.Unix(120, 0).UTC()
+	obs := testObs(1)
+	obs.PR.UpdatedAtProvider = local.UpdatedAtProvider
+	obs.ObservedAt = local.LastSeenAt
+	if !staleSameHeadSnapshot(local, obs) {
+		t.Fatal("tied provider and poll times cannot establish freshness")
+	}
+	obs.ObservedAt = local.LastSeenAt.Add(time.Second)
+	if staleSameHeadSnapshot(local, obs) {
+		t.Fatal("later CI rerun may have the same PR timestamp")
+	}
+	obs.PR.UpdatedAtProvider = local.UpdatedAtProvider.Add(-time.Second)
+	if !staleSameHeadSnapshot(local, obs) {
+		t.Fatal("later poll must not override older provider time")
+	}
+	obs.PR.HeadSHA = "new-head"
+	if staleSameHeadSnapshot(local, obs) {
+		t.Fatal("previous head's timestamp must not suppress a new head")
+	}
+}
