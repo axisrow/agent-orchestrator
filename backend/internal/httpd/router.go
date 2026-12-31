@@ -19,6 +19,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/controllers"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/envelope"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/internal/sshcatalog"
 	"github.com/aoagents/agent-orchestrator/backend/internal/telemetrymeta"
 	"github.com/aoagents/agent-orchestrator/backend/internal/terminal"
 )
@@ -82,6 +83,7 @@ func NewRouterWithControl(cfg config.Config, log *slog.Logger, termMgr *terminal
 		}
 	}
 	mountControl(r, control)
+	mountSSHCatalog(r, cfg.DataDir)
 	mountTelemetry(r, cfg, deps.Telemetry)
 	mountMobile(r, deps.Mobile)
 	mountAwake(r, &controllers.AwakeController{Svc: deps.Awake})
@@ -89,6 +91,21 @@ func NewRouterWithControl(cfg config.Config, log *slog.Logger, termMgr *terminal
 	api.Register(r)
 
 	return r
+}
+
+// mountSSHCatalog creates exactly one catalog for this daemon's DataDir. The
+// LAN/tunnel transport already blocks /internal/ irrespective of headers.
+// Storage failure leaves the internal API unavailable, never another catalog.
+func mountSSHCatalog(r chi.Router, dataDir string) {
+	if dataDir == "" {
+		return
+	}
+	catalog, _ := sshcatalog.Open(dataDir, sshcatalog.NewLocalSnapshotVerifier())
+	handler := sshcatalog.Handler(catalog)
+	r.Get(sshcatalog.RoutePrefix+"/hosts", handler.ServeHTTP)
+	r.Post(sshcatalog.RoutePrefix+"/register", handler.ServeHTTP)
+	r.Post(sshcatalog.RoutePrefix+"/refresh", handler.ServeHTTP)
+	r.Post(sshcatalog.RoutePrefix+"/remove", handler.ServeHTTP)
 }
 
 func previewOriginMiddleware(sessions *controllers.SessionsController) func(http.Handler) http.Handler {
