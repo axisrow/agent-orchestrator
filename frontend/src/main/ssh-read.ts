@@ -118,11 +118,27 @@ function sshDiagnostic(error: unknown, stage: "ssh-keygen" | "ssh", target: SshT
 	return details ? new SshDiagnostic({ stage, exitCode: code, details }) : undefined;
 }
 
+// ssh-add -l only lists identities; exit 2 means the agent cannot be contacted.
+// Exit 1 is not specific to an empty agent, so require its exact C-locale line.
+// Never return the identity list, fingerprints, socket path or arbitrary output.
+function agentDiagnostic(error: unknown): SshDiagnostic | undefined {
+	if (!error || typeof error !== "object") return;
+	const { code, stdout, stderr } = error as { code?: unknown; stdout?: unknown; stderr?: unknown };
+	if (code === 2) return new SshDiagnostic({ stage: "agent", exitCode: 2, details: "Cannot contact SSH agent" });
+	if (code === 1 && typeof stdout === "string" && typeof stderr === "string"
+		&& stdout.length + stderr.length <= 4096
+		&& `${stdout}\n${stderr}`.trim() === "The agent has no identities.") {
+		return new SshDiagnostic({ stage: "agent", exitCode: 1, details: "SSH agent has no loaded identities" });
+	}
+}
+
 export async function readViaSsh(target: SshTarget, invoke = execute) {
 	const { keyCheck, options, args, knownHosts } = snapshotInvocation(target);
 	if (!options.env.SSH_AUTH_SOCK) throw new SshDiagnostic({ stage: "agent", details: "SSH agent unavailable" });
 	try { await invoke("/usr/bin/ssh-keygen", keyCheck, options); }
 	catch (error) { throw sshDiagnostic(error, "ssh-keygen", target, knownHosts) ?? error; }
+	try { await invoke("/usr/bin/ssh-add", ["-l"], { ...options, env: { ...options.env, LC_ALL: "C" }, timeout: 2000, maxBuffer: 65536 }); }
+	catch (error) { throw agentDiagnostic(error) ?? error; }
 	try {
 		const { stdout } = await invoke("/usr/bin/ssh", args, options);
 		return stdout;

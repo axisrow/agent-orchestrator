@@ -9,6 +9,8 @@ import (
 )
 
 type sessionReport struct {
+	ID            string                     `json:"id"`
+	LastError     string                     `json:"lastError"`
 	SessionID     string                     `json:"sessionId"`
 	ProjectID     string                     `json:"projectId"`
 	CreatedAt     time.Time                  `json:"createdAt"`
@@ -19,8 +21,9 @@ type sessionReport struct {
 
 // Reports are claims, independent of runtime status. Only read the mailbox
 // once per project with idle artifact workers. A failed read leaves the
-// daemon's session facts intact.
-func (c *commandContext) addArtifactOutcomes(ctx context.Context, sessions []sessionDTO) {
+// daemon's session facts intact. A persisted result is not delivery or QA.
+func (c *commandContext) readArtifactReports(ctx context.Context, sessions []sessionDTO) map[string]sessionReport {
+	reports := make(map[string]sessionReport)
 	projects := make(map[string]map[string]*sessionDTO)
 	for i := range sessions {
 		s := &sessions[i]
@@ -50,16 +53,27 @@ func (c *commandContext) addArtifactOutcomes(ctx context.Context, sessions []ses
 				continue
 			}
 			delete(workers, r.SessionID)
-			if r.State != domain.ReportDone || r.DeliveryState != domain.ReportAcknowledged || r.CreatedAt.IsZero() ||
+			if r.State != domain.ReportDone || r.CreatedAt.IsZero() || r.LastError == domain.ReportSupersededReason ||
 				(s.LastUserMessageAt != nil && s.LastUserMessageAt.After(r.CreatedAt)) {
 				continue
 			}
 			for _, out := range r.Outputs {
 				if out.Kind == string(domain.ReportOutputArtifact) && out.Reference != "" {
-					s.ReportedOutcome = "completed"
+					reports[s.ID] = r
 					break
 				}
 			}
+		}
+	}
+	return reports
+}
+
+// Keep the original acknowledged-only outcome projection for legacy callers.
+func (c *commandContext) addArtifactOutcomes(ctx context.Context, sessions []sessionDTO) {
+	reports := c.readArtifactReports(ctx, sessions)
+	for i := range sessions {
+		if r, ok := reports[sessions[i].ID]; ok && r.DeliveryState == domain.ReportAcknowledged {
+			sessions[i].ReportedOutcome = "completed"
 		}
 	}
 }

@@ -457,9 +457,9 @@ it("never opens the remote SSH process without its existing trusted key and agen
 		expect(invoke).toHaveBeenCalledTimes(1);
 		expect(invoke.mock.calls[0]?.[0]).toBe("/usr/bin/ssh-keygen");
 		invoke.mockReset();
-		invoke.mockResolvedValueOnce({ stdout: "trusted", stderr: "" }).mockResolvedValueOnce({ stdout: JSON.stringify(data), stderr: "" });
+		invoke.mockResolvedValueOnce({ stdout: "trusted", stderr: "" }).mockResolvedValueOnce({ stdout: "private fingerprint", stderr: "" }).mockResolvedValueOnce({ stdout: JSON.stringify(data), stderr: "" });
 		expect(await readViaSsh(pilot, invoke)).toBe(JSON.stringify(data));
-		expect(invoke.mock.calls.map(call => call[0])).toEqual(["/usr/bin/ssh-keygen", "/usr/bin/ssh"]);
+		expect(invoke.mock.calls.map(call => call[0])).toEqual(["/usr/bin/ssh-keygen", "/usr/bin/ssh-add", "/usr/bin/ssh"]);
 		vi.stubEnv("SSH_AUTH_SOCK", "");
 		invoke.mockClear();
 		await expect(readViaSsh(pilot, invoke)).rejects.toThrow("SSH agent unavailable");
@@ -467,17 +467,37 @@ it("never opens the remote SSH process without its existing trusted key and agen
 	} finally { vi.unstubAllEnvs(); }
 });
 
+it("distinguishes an empty SSH agent from an unreachable agent without exposing output", async () => {
+	vi.stubEnv("SSH_AUTH_SOCK", "/fixture/private-agent-socket");
+	try {
+		const invoke = vi.fn();
+		const read = createSshReader(target => readViaSsh(target, invoke));
+		for (const [failure, expected] of [
+			[{ code: 1, stdout: "The agent has no identities.\n", stderr: "" }, { error: { stage: "agent", exitCode: 1, details: "SSH agent has no loaded identities" } }],
+			[{ code: 1, stdout: "", stderr: "The agent has no identities.\r\n" }, { error: { stage: "agent", exitCode: 1, details: "SSH agent has no loaded identities" } }],
+			[{ code: 2, stdout: "private fingerprint", stderr: "private socket path" }, { error: { stage: "agent", exitCode: 2, details: "Cannot contact SSH agent" } }],
+			[{ code: 1, stdout: "private fingerprint", stderr: "unknown failure" }, null],
+			[{ code: "ENOENT", message: "private command" }, null],
+		] as const) {
+			invoke.mockReset().mockResolvedValueOnce({ stdout: "trusted", stderr: "" }).mockRejectedValueOnce(failure);
+			expect(await read(pilot)).toEqual(expected);
+			expect(invoke.mock.calls.map(call => call[0])).toEqual(["/usr/bin/ssh-keygen", "/usr/bin/ssh-add"]);
+			expect(invoke.mock.calls[1]?.[1]).toEqual(["-l"]);
+		}
+	} finally { vi.unstubAllEnvs(); }
+});
+
 it("reports exact safe SSH failure details without command, stdout or secret stderr", async () => {
 	vi.stubEnv("SSH_AUTH_SOCK", "/fixture/private-agent-socket");
 	try {
 		const message = `ssh: connect to host ${pilot.host} port ${pilot.port}: Operation timed out`;
-		const invoke = vi.fn().mockResolvedValueOnce({ stdout: "trusted", stderr: "" }).mockRejectedValueOnce({
+		const invoke = vi.fn().mockResolvedValueOnce({ stdout: "trusted", stderr: "" }).mockResolvedValueOnce({ stdout: "private fingerprint", stderr: "" }).mockRejectedValueOnce({
 			code: 255, message: "private command with token=secret", stdout: "secret stdout",
 			stderr: `${message}\nAuthorization: Bearer secret\nssh: connect to host attacker.example port 22: Operation timed out\n`,
 		});
 		const read = createSshReader(target => readViaSsh(target, invoke));
 		expect(await read(pilot)).toEqual({ error: { stage: "ssh", exitCode: 255, details: message } });
-		expect(invoke).toHaveBeenCalledTimes(2);
+		expect(invoke).toHaveBeenCalledTimes(3);
 	} finally { vi.unstubAllEnvs(); }
 });
 
@@ -492,11 +512,11 @@ it("distinguishes missing trust, host verification and public-key rejection; bla
 		invoke.mockRejectedValueOnce({ code: 1, stderr: "" });
 		expect(await read(pilot)).toEqual({ error: { stage: "ssh-keygen", exitCode: 1, details: "Host key not found in ~/.ssh/known_hosts." } });
 		for (const details of ["Host key verification failed.", `${pilot.user}@${pilot.host}: Permission denied (publickey).`]) {
-			invoke.mockResolvedValueOnce({ stdout: "trusted", stderr: "" }).mockRejectedValueOnce({ code: 255, stderr: details + "\n" });
+			invoke.mockResolvedValueOnce({ stdout: "trusted", stderr: "" }).mockResolvedValueOnce({ stdout: "private fingerprint", stderr: "" }).mockRejectedValueOnce({ code: 255, stderr: details + "\n" });
 			expect(await read(pilot)).toEqual({ error: { stage: "ssh", exitCode: 255, details } });
 		}
 		for (const stderr of ["", "token=private", "x".repeat(5000)]) {
-			invoke.mockResolvedValueOnce({ stdout: "trusted", stderr: "" }).mockRejectedValueOnce({ code: 255, stderr });
+			invoke.mockResolvedValueOnce({ stdout: "trusted", stderr: "" }).mockResolvedValueOnce({ stdout: "private fingerprint", stderr: "" }).mockRejectedValueOnce({ code: 255, stderr });
 			expect(await read(pilot)).toBeNull();
 		}
 		vi.stubEnv("SSH_AUTH_SOCK", "");

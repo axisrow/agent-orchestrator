@@ -149,3 +149,20 @@ it("shows the original safe timeout detail in the actual SSH dialog and keeps ge
 		expect(await screen.findByRole("alert")).toHaveTextContent("SSH");
 	} finally { window.ao = previous; }
 });
+
+
+it.each([
+	[undefined, "SSH agent is unavailable (SSH_AUTH_SOCK is not set)."],
+	[1, "SSH agent is running but has no loaded identities. Load your SSH key and try again."],
+	[2, "Cannot contact the SSH agent. Check that it is running and accessible."],
+])("shows a localized SSH agent diagnostic for exit %s", async (exitCode, message) => {
+	const previous = window.ao;
+	try {
+		window.ao = { ...previous!, readSshHost: vi.fn().mockResolvedValue({ error: { stage: "agent", exitCode, details: "internal diagnostic" } }) };
+		openSetup(false);
+		fireEvent.change(screen.getByLabelText("User"), { target: { value: "fixture" } });
+		fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+		expect(await screen.findByText(message)).toBeVisible();
+		expect(screen.queryByText("internal diagnostic")).not.toBeInTheDocument();
+	} finally { window.ao = previous; }
+});

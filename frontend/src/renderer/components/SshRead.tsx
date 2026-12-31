@@ -62,7 +62,7 @@ export function SshForm() {
 				{diagnostic && <details open>
 					<summary className="cursor-pointer text-muted-foreground">{t("daemon.showDetails")}</summary>
 					<p className="text-xs text-muted-foreground">{t("daemon.details.code", { code: diagnostic.exitCode === undefined ? diagnostic.stage : `${diagnostic.stage} (${diagnostic.exitCode})` })}</p>
-					<p className="break-all font-mono text-xs">{diagnostic.details}</p>
+					<p className="break-all font-mono text-xs">{diagnostic.stage === "agent" ? t(diagnostic.exitCode === 1 ? "home.sshAgentEmpty" : diagnostic.exitCode === 2 ? "home.sshAgentUnreachable" : "home.sshAgentMissing") : diagnostic.details}</p>
 				</details>}
 			</div>}
 			<Button type="submit" className="justify-self-start" disabled={busy}>{busy ? t("common.loading") : t("cloudCredential.connect")}</Button>
