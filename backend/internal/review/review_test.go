@@ -3338,54 +3338,65 @@ func TestAutoTriggerDoesNotAppendPRToLiveRunningReviewer(t *testing.T) {
 	}
 }
 
-func TestAutoTriggerSkipsDraftsInMixedBatch(t *testing.T) {
+func TestAutoTriggerSkipsIneligiblePRsInMixedBatch(t *testing.T) {
 	store := &fakeStore{}
 	launcher := &fakeLauncher{handle: "review-mer-1"}
 	prs := fakePRs{prs: []domain.PullRequest{
 		{URL: "https://github.com/o/r/pull/1", Number: 1, HeadSHA: "draft-sha", Draft: true},
-		{URL: "https://github.com/o/r/pull/2", Number: 2, HeadSHA: "ready-sha"},
+		{URL: "https://github.com/o/r/pull/2", Number: 2, HeadSHA: "conflicting-sha", Mergeability: domain.MergeConflicting},
+		{URL: "https://github.com/o/r/pull/3", Number: 3, HeadSHA: "ready-sha"},
 	}}
 	eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prs, fakeProjects{}, launcher)
 	res, err := triggerWithSource(context.Background(), eng, "mer-1", "", domain.AgentConfig{}, domain.ReviewTriggerAuto)
-	if err != nil || !res.Created || len(res.CreatedRuns) != 1 || len(store.runs) != 1 || res.CreatedRuns[0].PRURL != prs.prs[1].URL {
+	if err != nil || !res.Created || len(res.CreatedRuns) != 1 || len(store.runs) != 1 || res.CreatedRuns[0].PRURL != prs.prs[2].URL {
 		t.Fatalf("mixed batch = %+v runs=%+v error=%v", res, store.runs, err)
 	}
-	if launcher.spawnCount != 1 || len(launcher.gotSpec.ReviewQueue) != 1 || launcher.gotSpec.ReviewQueue[0].PRURL != prs.prs[1].URL {
-		t.Fatalf("reviewer received draft work: %+v", launcher)
+	if launcher.spawnCount != 1 || len(launcher.gotSpec.ReviewQueue) != 1 || launcher.gotSpec.ReviewQueue[0].PRURL != prs.prs[2].URL {
+		t.Fatalf("reviewer received ineligible work: %+v", launcher)
 	}
 }
 
-func TestAutoTriggerRevalidatesDraftBeforeRunCreation(t *testing.T) {
-	for _, tt := range []struct {
-		name    string
-		status  domain.ReviewRunStatus
-		verdict domain.ReviewVerdict
-		harness domain.ReviewerHarness
-		config  domain.AgentConfig
+func TestAutoTriggerRevalidatesIneligiblePRBeforeRunCreation(t *testing.T) {
+	for _, state := range []struct {
+		name         string
+		draft        bool
+		mergeability domain.Mergeability
 	}{
-		{name: "unreviewed"},
-		{name: "retryable failure", status: domain.ReviewRunFailed},
-		{name: "approved with changed config", status: domain.ReviewRunComplete, verdict: domain.VerdictApproved, config: domain.AgentConfig{Model: "other-model"}},
-		{name: "changes requested with changed config", status: domain.ReviewRunComplete, verdict: domain.VerdictChangesRequested, config: domain.AgentConfig{Model: "other-model"}},
-		{name: "different reviewer", status: domain.ReviewRunComplete, verdict: domain.VerdictApproved, harness: domain.ReviewerOpenCodeV2},
+		{name: "draft", draft: true},
+		{name: "conflicting", mergeability: domain.MergeConflicting},
 	} {
-		t.Run(tt.name, func(t *testing.T) {
-			store := &fakeStore{}
-			if tt.status != "" {
-				store.runs = []domain.ReviewRun{{ID: "previous", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode,
-					PRURL: "https://github.com/o/r/pull/1", TargetSHA: "sha1", Status: tt.status, Verdict: tt.verdict, TriggerSource: domain.ReviewTriggerAuto}}
-			}
-			launcher := &fakeLauncher{handle: "review-mer-1"}
-			prs := prAt("sha1")
-			eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prs, fakeProjects{}, launcher)
-			// The coordinator may have seen ready; the engine must use the latest stored fact.
-			prs.prs[0].Draft = true
-			before := len(store.runs)
-			res, err := triggerWithSource(context.Background(), eng, "mer-1", tt.harness, tt.config, domain.ReviewTriggerAuto)
-			if err != nil || res.Created || len(res.CreatedRuns) != 0 || len(store.runs) != before || launcher.spawned || launcher.notified {
-				t.Fatalf("draft created automatic work: result=%+v runs=%+v launcher=%+v error=%v", res, store.runs, launcher, err)
-			}
-		})
+		for _, tt := range []struct {
+			name    string
+			status  domain.ReviewRunStatus
+			verdict domain.ReviewVerdict
+			harness domain.ReviewerHarness
+			config  domain.AgentConfig
+		}{
+			{name: "unreviewed"},
+			{name: "retryable failure", status: domain.ReviewRunFailed},
+			{name: "approved with changed config", status: domain.ReviewRunComplete, verdict: domain.VerdictApproved, config: domain.AgentConfig{Model: "other-model"}},
+			{name: "changes requested with changed config", status: domain.ReviewRunComplete, verdict: domain.VerdictChangesRequested, config: domain.AgentConfig{Model: "other-model"}},
+			{name: "different reviewer", status: domain.ReviewRunComplete, verdict: domain.VerdictApproved, harness: domain.ReviewerOpenCodeV2},
+		} {
+			t.Run(state.name+"/"+tt.name, func(t *testing.T) {
+				store := &fakeStore{}
+				if tt.status != "" {
+					store.runs = []domain.ReviewRun{{ID: "previous", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode,
+						PRURL: "https://github.com/o/r/pull/1", TargetSHA: "sha1", Status: tt.status, Verdict: tt.verdict, TriggerSource: domain.ReviewTriggerAuto}}
+				}
+				launcher := &fakeLauncher{handle: "review-mer-1"}
+				prs := prAt("sha1")
+				eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prs, fakeProjects{}, launcher)
+				// The coordinator may have seen ready; the engine must use the latest stored fact.
+				prs.prs[0].Draft = state.draft
+				prs.prs[0].Mergeability = state.mergeability
+				before := len(store.runs)
+				res, err := triggerWithSource(context.Background(), eng, "mer-1", tt.harness, tt.config, domain.ReviewTriggerAuto)
+				if err != nil || res.Created || len(res.CreatedRuns) != 0 || len(store.runs) != before || launcher.spawned || launcher.notified {
+					t.Fatalf("ineligible PR created automatic work: result=%+v runs=%+v launcher=%+v error=%v", res, store.runs, launcher, err)
+				}
+			})
+		}
 	}
 }
 
@@ -3476,30 +3487,30 @@ func TestAutoTriggerReconcilesDeadDraftWithoutReplacement(t *testing.T) {
 	}
 }
 
-func TestExplicitDraftReviewAndRerunRemainAvailable(t *testing.T) {
+func TestExplicitReviewSkipsDraftAndConflictingPRs(t *testing.T) {
 	for _, source := range []domain.ReviewTriggerSource{domain.ReviewTriggerManual, domain.ReviewTriggerAgent} {
-		t.Run(string(source), func(t *testing.T) {
-			store := &fakeStore{}
-			launcher := &fakeLauncher{handle: "review-mer-1", alive: true}
-			prs := prAt("sha1")
-			prs.prs[0].Draft = true
-			eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prs, fakeProjects{}, launcher)
-			opts := TriggerOptions{Source: source}
-			res, err := eng.TriggerWithOptions(context.Background(), "mer-1", opts)
-			if err != nil || !res.Created || len(store.runs) != 1 {
-				t.Fatalf("explicit draft review = %+v runs=%+v error=%v", res, store.runs, err)
-			}
-			again, err := eng.TriggerWithOptions(context.Background(), "mer-1", opts)
-			if err != nil || again.Created || len(store.runs) != 1 {
-				t.Fatalf("same-head draft duplicated: %+v error=%v", again, err)
-			}
-			store.runs[0].Status, store.runs[0].Verdict = domain.ReviewRunComplete, domain.VerdictApproved
-			opts.Rerun = true
-			res, err = eng.TriggerWithOptions(context.Background(), "mer-1", opts)
-			if err != nil || !res.Created || len(store.runs) != 2 {
-				t.Fatalf("explicit draft rerun = %+v runs=%+v error=%v", res, store.runs, err)
-			}
-		})
+		for _, state := range []struct {
+			name         string
+			draft        bool
+			mergeability domain.Mergeability
+		}{
+			{name: "draft", draft: true},
+			{name: "conflicting", mergeability: domain.MergeConflicting},
+		} {
+			t.Run(string(source)+"/"+state.name, func(t *testing.T) {
+				store := &fakeStore{}
+				launcher := &fakeLauncher{handle: "review-mer-1", alive: true}
+				prs := prAt("sha1")
+				prs.prs[0].Draft = state.draft
+				prs.prs[0].Mergeability = state.mergeability
+				eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prs, fakeProjects{}, launcher)
+				opts := TriggerOptions{Source: source, Rerun: true}
+				res, err := eng.TriggerWithOptions(context.Background(), "mer-1", opts)
+				if err != nil || res.Created || len(store.runs) != 0 || launcher.spawned || launcher.notified {
+					t.Fatalf("explicit review started for ineligible PR: result=%+v runs=%+v launcher=%+v error=%v", res, store.runs, launcher, err)
+				}
+			})
+		}
 	}
 }
 

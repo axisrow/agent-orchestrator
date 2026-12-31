@@ -17,7 +17,10 @@ func TestPlanStatuses(t *testing.T) {
 		want StateStatus
 	}{
 		{name: "open needs review", pr: planPR("pr1", 1, "sha1"), want: ReviewStateNeedsReview},
-		{name: "draft needs review", pr: withDraft(planPR("pr1", 1, "sha1")), want: ReviewStateNeedsReview},
+		{name: "draft ineligible", pr: withDraft(planPR("pr1", 1, "sha1")), want: ReviewStateIneligible},
+		{name: "conflicting ineligible", pr: withMergeability(planPR("pr1", 1, "sha1"), domain.MergeConflicting), want: ReviewStateIneligible},
+		{name: "unknown mergeability needs review", pr: withMergeability(planPR("pr1", 1, "sha1"), domain.MergeUnknown), want: ReviewStateNeedsReview},
+		{name: "blocked mergeability needs review", pr: withMergeability(planPR("pr1", 1, "sha1"), domain.MergeBlocked), want: ReviewStateNeedsReview},
 		{name: "merged ineligible", pr: withMerged(planPR("pr1", 1, "sha1")), want: ReviewStateIneligible},
 		{name: "closed ineligible", pr: withClosed(planPR("pr1", 1, "sha1")), want: ReviewStateIneligible},
 		{name: "approved current sha up to date", pr: planPR("pr1", 1, "sha1"), runs: []domain.ReviewRun{
@@ -121,7 +124,7 @@ func TestPlanAutoDraftPolicy(t *testing.T) {
 		{name: "cancelled", run: domain.ReviewRun{Status: domain.ReviewRunCancelled}, want: ReviewStateIneligible},
 		{name: "approved", run: domain.ReviewRun{Status: domain.ReviewRunComplete, Verdict: domain.VerdictApproved}, want: ReviewStateIneligible},
 		{name: "changes requested", run: domain.ReviewRun{Status: domain.ReviewRunComplete, Verdict: domain.VerdictChangesRequested}, want: ReviewStateIneligible},
-		{name: "running", run: domain.ReviewRun{Status: domain.ReviewRunRunning}, want: ReviewStateRunning},
+		{name: "running", run: domain.ReviewRun{Status: domain.ReviewRunRunning}, want: ReviewStateIneligible},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -167,6 +170,37 @@ func withMerged(pr domain.PullRequest) domain.PullRequest {
 func withClosed(pr domain.PullRequest) domain.PullRequest {
 	pr.Closed = true
 	return pr
+}
+
+func withMergeability(pr domain.PullRequest, mergeability domain.Mergeability) domain.PullRequest {
+	pr.Mergeability = mergeability
+	return pr
+}
+
+func TestPlanRejectsReviewRunsWhenPRBecomesIneligible(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		pr   domain.PullRequest
+		run  domain.ReviewRun
+	}{
+		{
+			name: "draft while a review is running",
+			pr:   withDraft(planPR("pr1", 1, "sha1")),
+			run:  domain.ReviewRun{ID: "running", PRURL: "pr1", TargetSHA: "sha1", Status: domain.ReviewRunRunning},
+		},
+		{
+			name: "conflict after an approval",
+			pr:   withMergeability(planPR("pr1", 1, "sha1"), domain.MergeConflicting),
+			run:  domain.ReviewRun{ID: "approved", PRURL: "pr1", TargetSHA: "sha1", Status: domain.ReviewRunComplete, Verdict: domain.VerdictApproved},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := Plan([]domain.PullRequest{tc.pr}, []domain.ReviewRun{tc.run})[0]
+			if got.Status != ReviewStateIneligible || got.LatestRun == nil || got.LatestRun.ID != tc.run.ID {
+				t.Fatalf("review state = %+v, want ineligible with latest run %q preserved", got, tc.run.ID)
+			}
+		})
+	}
 }
 
 func TestStalledRerunPreservesCurrentHeadVerdict(t *testing.T) {
