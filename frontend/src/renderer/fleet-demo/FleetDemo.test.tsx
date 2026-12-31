@@ -1,6 +1,8 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { fleetAt } from "./fleet";
+import { APP_LOCALES } from "../../shared/ui-locale";
+import { demoFormat, demoLocale, demoMessages } from "./messages";
 
 afterEach(() => {
 	vi.useRealTimers();
@@ -56,7 +58,7 @@ it("plays, filters, inspects and resets the board without touching live data or 
 	vi.spyOn(Storage.prototype, "setItem").mockImplementation(access);
 	const { FleetDemo } = await import("./FleetDemo");
 	vi.useFakeTimers();
-	render(<FleetDemo />);
+	render(<FleetDemo language="en" />);
 	const snapshot = () => screen.getAllByTestId("board-session-card").map((card) => card.textContent);
 	const initial = snapshot();
 	expect(initial).toHaveLength(100);
@@ -102,4 +104,24 @@ it("plays, filters, inspects and resets the board without touching live data or 
 	fireEvent.change(screen.getByLabelText("Seed"), { target: { value: "2" } });
 	expect(snapshot()).not.toEqual(initial);
 	expect(access).not.toHaveBeenCalled();
+});
+
+it("provides complete localized demo chrome and preserves the explicit simulation disclaimer", async () => {
+	const english = demoMessages("en");
+	for (const locale of APP_LOCALES) {
+		const labels = demoMessages(locale);
+		expect(Object.keys(labels).sort()).toEqual(Object.keys(english).sort());
+		expect(Object.values(labels).every((label) => label.trim().length > 0)).toBe(true);
+		expect(demoFormat(labels.workers, { visible: 100, total: 100 })).toContain("100");
+	}
+	expect(demoLocale("ru-RU")).toBe("ru");
+	expect(demoLocale("unknown")).toBe("en");
+	const { FleetDemo } = await import("./FleetDemo");
+	render(<FleetDemo language="ru-RU" />);
+	expect(screen.getByText("SuperAO ДЕМО · Только симуляция")).toBeVisible();
+	expect(screen.getByText("Задачи не отправляются · Нет реальных агентов, CI и проверок")).toBeVisible();
+	expect(screen.getAllByTestId("board-session-card")).toHaveLength(100);
+	const state = screen.getByLabelText("Статус хоста");
+	fireEvent.change(state, { target: { value: "Offline" } });
+	expect(screen.getAllByTestId("board-session-card")).toHaveLength(25);
 });

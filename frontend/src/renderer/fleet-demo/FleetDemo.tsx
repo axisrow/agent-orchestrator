@@ -7,21 +7,24 @@ import {
 } from "@aoagents/product-ui";
 import { useEffect, useState } from "react";
 import { fleetAt, hosts, hostsAt, hostStates, projects } from "./fleet";
+import { demoFormat, demoLocale, demoMessages } from "./messages";
 
 const lights = { Active: "bg-success", Idle: "bg-amber-400", Offline: "bg-red-400" };
 const columns = boardKanbanColumnOrder.map((column) => getKanbanColumnView(column));
 const control = "rounded-md border border-border-strong bg-surface px-3 py-1.5 hover:bg-interactive-hover";
-const cardLabels = {
-	formatTime: (timestamp: string) => timestamp.slice(11, 19),
-	updatedAt: (timestamp: string) => `Simulation clock · ${timestamp.slice(11, 19)}`,
-	intakeIssue: (id: string) => id,
-	pr: {
-		short: "PR",
-		states: { open: "Open", draft: "Draft", closed: "Closed", merged: "Merged" },
-	},
-};
-
-export function FleetDemo() {
+export function FleetDemo({ language = navigator.language }: { language?: string }) {
+	const locale = demoLocale(language);
+	const labels = demoMessages(locale);
+	const stateLabel = { Active: labels.active, Idle: labels.idle, Offline: labels.offline };
+	const cardLabels = {
+		formatTime: (timestamp: string) => timestamp.slice(11, 19),
+		updatedAt: (timestamp: string) => demoFormat(labels.clock, { time: timestamp.slice(11, 19) }),
+		intakeIssue: (id: string) => id,
+		pr: {
+			short: "PR",
+			states: { open: labels.open, draft: labels.draft, closed: labels.closed, merged: labels.merged },
+		},
+	};
 	const [replay, setReplay] = useState(0);
 	const [tick, setTick] = useState(0);
 	const [paused, setPaused] = useState(false);
@@ -88,73 +91,73 @@ export function FleetDemo() {
 	}
 
 	return (
-		<main className="flex h-screen flex-col bg-background text-xs text-foreground">
+		<main lang={locale} className="flex h-screen flex-col bg-background text-xs text-foreground">
 			<header className="flex shrink-0 flex-wrap items-center justify-between gap-2 bg-amber-300 px-5 py-2 text-sm text-black">
-				<strong>SuperAO DEMO · Simulated data only</strong>
-				<span>No tasks sent · No live agents, CI or verification</span>
+				<strong>{labels.banner}</strong>
+				<span>{labels.disclaimer}</span>
 			</header>
 			<div className="flex flex-wrap items-center gap-3 border-b border-border-strong px-4 py-2">
-				<strong>Simulated hosts</strong>
+				<strong>{labels.simHosts}</strong>
 				{hostsAt(tick, seed).map(({ name, state }) => (
 					<button
 						key={name}
-						aria-label={`${name} ${state}`}
+						aria-label={`${name} ${stateLabel[state]}`}
 						aria-pressed={host === name}
 						className={`${control} flex items-center gap-2 aria-pressed:ring-2 aria-pressed:ring-amber-300`}
 						onClick={() => setHost(host === name ? "" : name)}
 					>
 						<span className={`size-2 rounded-full ${lights[state]}`} />
 						{name}
-						<span className="text-muted-foreground">{state}</span>
+						<span className="text-muted-foreground">{stateLabel[state]}</span>
 					</button>
 				))}
 				<select
 					className={control + " ml-auto"}
-					aria-label="Host status"
+					aria-label={labels.hostStatus}
 					value={state}
 					onChange={(e) => setState(e.target.value)}
 				>
-					<option value="">All host states</option>
+					<option value="">{labels.allHostStates}</option>
 					{hostStates.map((name) => (
-						<option key={name}>{name}</option>
+						<option key={name} value={name}>{stateLabel[name]}</option>
 					))}
 				</select>
 			</div>
 			<div className="flex flex-wrap items-center gap-2 border-b border-border-strong px-4 py-3">
 				<strong className="mr-2 text-sm">
-					{visible.length} / {fleet.length} workers
+					{demoFormat(labels.workers, { visible: visible.length, total: fleet.length })}
 				</strong>
 				<select
 					className={control}
-					aria-label="Group by"
+					aria-label={labels.groupBy}
 					value={group}
 					onChange={(e) => setGroup(e.target.value as typeof group)}
 				>
-					<option value="status">By status</option>
-					<option value="host">By host</option>
-					<option value="project">By project</option>
+					<option value="status">{labels.byStatus}</option>
+					<option value="host">{labels.byHost}</option>
+					<option value="project">{labels.byProject}</option>
 				</select>
 				<select
 					className={control}
-					aria-label="Project"
+					aria-label={labels.project}
 					value={project}
 					onChange={(e) => setProject(e.target.value)}
 				>
-					<option value="">All projects</option>
+					<option value="">{labels.allProjects}</option>
 					{projects.map((name) => (
 						<option key={name}>{name}</option>
 					))}
 				</select>
-				<select className={control} aria-label="Host" value={host} onChange={(e) => setHost(e.target.value)}>
-					<option value="">All hosts</option>
+				<select className={control} aria-label={labels.host} value={host} onChange={(e) => setHost(e.target.value)}>
+					<option value="">{labels.allHosts}</option>
 					{hosts.map((name) => (
 						<option key={name}>{name}</option>
 					))}
 				</select>
-				<span className="ml-auto mr-2 tabular-nums">Step {tick}</span>
+				<span className="ml-auto mr-2 tabular-nums">{demoFormat(labels.step, { n: tick })}</span>
 				<select
 					className={control}
-					aria-label="Seed"
+					aria-label={labels.seed}
 					value={seed}
 					onChange={(e) => {
 						setSeed(Number(e.target.value));
@@ -163,32 +166,32 @@ export function FleetDemo() {
 				>
 					{[1, 2, 3].map((n) => (
 						<option key={n} value={n}>
-							Seed {n}
+							{demoFormat(labels.seedValue, { n })}
 						</option>
 					))}
 				</select>
 				<select
 					className={control}
-					aria-label="Step duration"
+					aria-label={labels.stepDuration}
 					value={seconds}
 					onChange={(e) => setSeconds(Number(e.target.value))}
 				>
 					{[1, 2, 5].map((n) => (
 						<option key={n} value={n}>
-							{n}s / step
+							{demoFormat(labels.duration, { n })}
 						</option>
 					))}
 				</select>
 				<button className={control} onClick={() => setPaused(!paused)}>
-					{paused ? "Resume" : "Pause"}
+					{paused ? labels.resume : labels.pause}
 				</button>
 				<button className={control} onClick={reset}>
-					Reset
+					{labels.reset}
 				</button>
 			</div>
 			<div className={paused ? "min-h-0 flex-1 [&_*]:[animation-play-state:paused]" : "min-h-0 flex-1"}>
 				{!visible.length ? (
-					<p className="p-6">No workers match these filters.</p>
+					<p className="p-6">{labels.noWorkers}</p>
 				) : group === "status" ? (
 					<SessionsBoardGridView
 						key={replay}
@@ -218,16 +221,16 @@ export function FleetDemo() {
 				)}
 			</div>
 			<footer className="flex shrink-0 flex-wrap items-center gap-3 border-t border-border-strong bg-surface px-5 py-4">
-				<strong>Simulated events</strong>
+				<strong>{labels.events}</strong>
 				{worker ? (
 					<>
 						<span className="font-mono">
-							{worker.id} · {worker.project} · {worker.host} ({worker.hostState})
+							{worker.id} · {worker.project} · {worker.host} ({stateLabel[worker.hostState]})
 						</span>
 						<span>{worker.events.join(" → ")}</span>
 					</>
 				) : (
-					"Select a worker to inspect its current cycle."
+					labels.inspectWorker
 				)}
 			</footer>
 		</main>
