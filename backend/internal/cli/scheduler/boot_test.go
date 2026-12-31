@@ -87,6 +87,19 @@ func TestPlanBootRejectsUnsafeInputBeforeLookup(t *testing.T) {
 	}
 }
 
+func TestLocalPathDriveLetter(t *testing.T) {
+	for _, drive := range "AZaz" {
+		if !localPath(string(drive) + `:\Tools`) {
+			t.Errorf("rejected valid drive %q", drive)
+		}
+	}
+	for _, drive := range "@[`{" {
+		if localPath(string(drive) + `:\Tools`) {
+			t.Errorf("accepted invalid drive %q", drive)
+		}
+	}
+}
+
 func TestPlanBootPreservesForeignOrUnknownTask(t *testing.T) {
 	req := bootRequest()
 	if p, err := PlanBoot(t.Context(), &req, nil); p != nil || err == nil {

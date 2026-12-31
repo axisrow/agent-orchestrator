@@ -103,7 +103,7 @@ func localPath(path string) bool {
 		return false
 	}
 	drive := path[0]
-	if !(drive >= 'A' && drive <= 'Z' || drive >= 'a' && drive <= 'z') {
+	if (drive < 'A' || drive > 'Z') && (drive < 'a' || drive > 'z') {
 		return false
 	}
 	if strings.ContainsAny(path[3:], "\x00\r\n\t\"%!:;/<>|?*") {
