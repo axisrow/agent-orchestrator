@@ -68,3 +68,48 @@ func TestWorkerProgressBudgetAfterClockRollback(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkerProgressTerminalBudgetAfterClockRollback(t *testing.T) {
+	start := time.Unix(100, 0).UTC()
+	deadline := start.Add(45 * time.Minute)
+	waitAt := deadline.Add(-time.Minute)
+	checkAt := deadline.Add(time.Minute)
+	for _, tc := range []struct {
+		name          string
+		checkpoint    ProgressEvent
+		checkpointAt  time.Time
+		terminal      ProgressEvent
+		terminalAt    time.Time
+		wantState     string
+		wantRemaining int64
+	}{
+		{"failure-after-notice", ProgressEvent{Overdue: "finish"}, deadline, ProgressEvent{Stage: "finish", Failure: "test failed"}, start.Add(time.Minute), "failed", 0},
+		{"confirmation-after-notice", ProgressEvent{Overdue: "finish"}, deadline, ProgressEvent{Stage: "finish", Result: "verified"}, start.Add(time.Minute), "completed", 0},
+		{"confirmation-after-wait", ProgressEvent{Stage: "finish", WaitingFor: "fixture", CheckAt: &checkAt}, waitAt, ProgressEvent{Stage: "finish", Result: "verified"}, start.Add(time.Minute), "completed", 60},
+		{"failure-after-wait", ProgressEvent{Stage: "finish", WaitingFor: "fixture", CheckAt: &checkAt}, waitAt, ProgressEvent{Stage: "finish", Failure: "test failed"}, start.Add(time.Minute), "failed", 60},
+		{"normal-finish", ProgressEvent{Stage: "finish", WaitingFor: "fixture", CheckAt: &checkAt}, waitAt, ProgressEvent{Stage: "finish", Result: "verified"}, deadline.Add(time.Minute), "completed", -60},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := []ReportRecord{
+				{State: ReportCheckpoint, Note: ProgressEvent{Plan: []ProgressStage{{"finish", 2700}}}.Note(), CreatedAt: start},
+				{State: ReportCheckpoint, Note: tc.checkpoint.Note(), CreatedAt: tc.checkpointAt},
+				// Rejected future event must not affect budget or effective finish.
+				{State: ReportCheckpoint, Note: ProgressNotice("wrong stage"), CreatedAt: deadline.Add(time.Hour)},
+				{State: ReportCheckpoint, Note: tc.terminal.Note(), CreatedAt: tc.terminalAt},
+			}
+			p := ReplayProgress(rows)
+			for _, now := range []time.Time{start, deadline, deadline.Add(4 * time.Hour)} {
+				got, due := p.At(now)
+				if got.RemainingSeconds == nil {
+					t.Fatalf("missing remaining budget: %+v", got)
+				}
+				if got.State != tc.wantState || due || *got.RemainingSeconds != tc.wantRemaining {
+					t.Fatalf("now %s: state=%s due=%t remaining=%d; want state=%s remaining=%d; effective finish=%s", now, got.State, due, *got.RemainingSeconds, tc.wantState, tc.wantRemaining, p.budget.FinishedAt)
+				}
+				if tc.terminal.Result != "" && (got.LastResult != tc.terminal.Result || got.VerifiedAt == nil || !got.VerifiedAt.Equal(tc.terminalAt)) {
+					t.Fatalf("changed actual evidence timestamp: %+v", got)
+				}
+			}
+		})
+	}
+}

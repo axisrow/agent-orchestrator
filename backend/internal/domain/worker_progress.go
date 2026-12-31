@@ -139,14 +139,12 @@ func (p *WorkerProgress) Apply(e ProgressEvent, at time.Time) error {
 		p.WaitingFor, p.CheckAt = "", nil
 		if p.index == len(p.plan) {
 			p.Stage, p.Deadline = "", nil
-			p.budget.FinishedAt = at
 		} else {
 			p.advance()
 		}
 	case strings.TrimSpace(e.Failure) != "":
 		p.Failure = e.Failure
 		p.WaitingFor, p.CheckAt = "", nil
-		p.budget.FinishedAt = at
 	case strings.TrimSpace(e.WaitingFor) != "" && e.CheckAt != nil && e.CheckAt.After(at):
 		p.WaitingFor, p.CheckAt = e.WaitingFor, e.CheckAt
 	case e.Overdue == p.Stage && !at.Before(*p.Deadline):
@@ -156,6 +154,11 @@ func (p *WorkerProgress) Apply(e ProgressEvent, at time.Time) error {
 	}
 	if at.After(p.lastCheckpointAt) {
 		p.lastCheckpointAt = at
+	}
+	// Freeze terminal budgets at the latest accepted checkpoint, not a
+	// rolled-back wall clock. Keep the actual evidence timestamp unchanged.
+	if p.Failure != "" || p.Stage == "" {
+		p.budget.FinishedAt = p.lastCheckpointAt
 	}
 	return nil
 }
