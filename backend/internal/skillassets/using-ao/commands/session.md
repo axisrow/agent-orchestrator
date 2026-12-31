@@ -132,6 +132,18 @@ ao session kill mer-3
 
 ---
 
+### ao session interrupt
+
+Request a stop of the current active turn without terminating, archiving or cleaning the session/workspace. TUI supports the currently declared Claude Code and Codex interrupt keys; unsupported harnesses, idle or already stopped turns, and detected unsent drafts are refused. Chat sessions use the existing cancellation contract.
+
+```bash
+ao session interrupt <id> [--project <project>]
+```
+
+This is a request, not proof that the turn ended. Inspect the session again before sending another prompt. If the agent ignores the request, report the blocker; do not automatically kill it or start duplicate work.
+
+---
+
 ### ao session rename
 
 Rename a worker session. The project orchestrator cannot be renamed, including by itself; the daemon refuses with `ORCHESTRATOR_RENAME_UNSUPPORTED`.

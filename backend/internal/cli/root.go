@@ -73,6 +73,10 @@ func ExitCode(err error) int {
 	if err == nil {
 		return 0
 	}
+	var taskErr taskCommandError
+	if errors.As(err, &taskErr) {
+		return taskErr.code
+	}
 	var ue usageError
 	if errors.As(err, &ue) {
 		return 2
@@ -249,6 +253,7 @@ func NewRootCommand(deps Deps) *cobra.Command {
 	root.AddCommand(newDoctorCommand(ctx))
 	root.AddCommand(newAgentCommand(ctx))
 	root.AddCommand(newSpawnCommand(ctx))
+	root.AddCommand(newTaskCommand(ctx))
 	root.AddCommand(newSendCommand(ctx))
 	root.AddCommand(newReportCommand(ctx))
 	root.AddCommand(newProgressCommand(ctx))

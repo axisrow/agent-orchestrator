@@ -390,27 +390,38 @@ func (r *Runtime) IsAlive(ctx context.Context, handle ports.RuntimeHandle) (bool
 // IsChildAlive reads the child status, unlike IsAlive which also returns true
 // for a host retaining scrollback after exit. Unresolved hosts remain unknown.
 func (r *Runtime) IsChildAlive(ctx context.Context, handle ports.RuntimeHandle) (bool, error) {
+	status, err := r.childStatus(ctx, handle)
+	return status.Alive, err
+}
+
+// IsStartedChildAlive refuses a deferred shell whose host reports alive but
+// has no child PID yet. Attaching that shell would start it.
+func (r *Runtime) IsStartedChildAlive(ctx context.Context, handle ports.RuntimeHandle) (bool, error) {
+	status, err := r.childStatus(ctx, handle)
+	return status.Alive && status.PID > 0, err
+}
+func (r *Runtime) childStatus(ctx context.Context, handle ports.RuntimeHandle) (StatusPayload, error) {
 	sess, err := r.resolveWithEvidence(ctx, handle.ID)
 	if err != nil {
-		return false, err
+		return StatusPayload{}, err
 	}
 	if sess == nil {
-		return false, nil
+		return StatusPayload{}, nil
 	}
 	if sess.addr == unresolvedHostAddress {
 		if sess.pid <= 0 || r.pidIsAlive(sess.pid) {
-			return false, fmt.Errorf("conpty: child status unavailable for unresolved pty-host pid %d: %w", sess.pid, ports.ErrRuntimeProbeInconclusive)
+			return StatusPayload{}, fmt.Errorf("conpty: child status unavailable for unresolved pty-host pid %d: %w", sess.pid, ports.ErrRuntimeProbeInconclusive)
 		}
-		return false, nil
+		return StatusPayload{}, nil
 	}
 	status, hostAlive, err := clientStatusContext(ctx, sess.addr)
 	if err != nil || !hostAlive {
-		return false, err
+		return StatusPayload{}, err
 	}
 	if !status.Alive && status.ExitCode == nil {
-		return false, fmt.Errorf("conpty: child status lacks exit evidence: %w", ports.ErrRuntimeProbeInconclusive)
+		return StatusPayload{}, fmt.Errorf("conpty: child status lacks exit evidence: %w", ports.ErrRuntimeProbeInconclusive)
 	}
-	return status.Alive, nil
+	return status, nil
 }
 
 // IsUnsupervisedReviewerAlive uses the PTY host's child status for legacy

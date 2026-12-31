@@ -49,6 +49,7 @@ function toAgentSwitchSummary(agentSwitch: components["schemas"]["AgentSwitch"])
 function toPullRequestFacts(pr: components["schemas"]["SessionPRFacts"]): PullRequestFacts {
 	return {
 		url: pr.url,
+		kanbanColumn: pr.kanbanColumn,
 		number: pr.number,
 		state: pr.state as PRState,
 		ci: pr.ci,
@@ -124,6 +125,10 @@ export function toWorkspaceSession(
 		turnFailure: statusReadiness === "ready" ? session.turnFailure : undefined,
 		displayStatus: session.displayStatus || undefined,
 		statusReadiness,
+		stackMergeGateUrl: session.stackMergeGateUrl,
+		qaWaitUnavailable: session.qaWaitUnavailable,
+		watchedCI: session.watchedCI,
+		qaWait: session.qaWait,
 		provisionState: session.provisionState,
 		provisionError: session.provisionError || undefined,
 		provisionSteps: session.provisionSteps?.map((step) => ({

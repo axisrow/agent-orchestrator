@@ -605,11 +605,34 @@ func (r SessionRecord) LaunchClaimed() bool {
 		r.Metadata.ProviderConversationID != "" || r.Metadata.ControllerGeneration != ""
 }
 
+// WatchedCI describes checks for one explicitly watched Actions run.
+type WatchedCI struct {
+	URL     string    `json:"url"`
+	PRURL   string    `json:"prUrl"`
+	HeadSHA string    `json:"headSha"`
+	Name    string    `json:"name"`
+	Since   time.Time `json:"since"`
+	State   string    `json:"state" enum:"pending,passing,failing,cancelled"`
+}
+
+// QAWait identifies a required acceptance pass running against a current PR head.
+type QAWait struct {
+	PRURL       string    `json:"prUrl"`
+	RunID       string    `json:"runId"`
+	QASessionID SessionID `json:"qaSessionId"`
+	PRNumber    int       `json:"prNumber"`
+	StartedAt   time.Time `json:"startedAt"`
+}
+
 // Session is the read-model returned across the API boundary: a SessionRecord
 // plus derived display facts. None of Status, SCMStatus, or KanbanColumn is
 // persisted.
 type Session struct {
 	SessionRecord
+	WatchedCI         *WatchedCI `json:"watchedCI,omitempty"`
+	StackMergeGateURL string     `json:"stackMergeGateUrl,omitempty"`
+	QAWaitUnavailable bool       `json:"qaWaitUnavailable,omitempty"`
+	QAWait            *QAWait    `json:"qaWait,omitempty"`
 	// WorkspaceCleanup is a durable teardown fact for the current generation.
 	WorkspaceCleanup WorkspaceDisposition `json:"workspaceCleanup,omitempty" enum:"pending,removed,preserved_dirty,failed,not_applicable"`
 	// StatusReadiness describes startup verification, never a persisted status.
@@ -617,9 +640,15 @@ type Session struct {
 	StatusReadiness string `json:"statusReadiness" enum:"checking,ready,unavailable"`
 	// ChatProviderPreserved is a live-controller observation, never stored.
 	// False also covers recovery/unknown ownership; callers must not infer safety.
-	ChatProviderPreserved bool          `json:"chatProviderPreserved"`
-	Status                SessionStatus `json:"status" enum:"working,pr_open,draft,ci_failed,waiting_for_ci,review_pending,merge_blocked,changes_requested,commented,approved,mergeable,merged,needs_input,exited,idle,terminated,no_signal,unknown_error"`
-	SCMStatus             SessionStatus `json:"scmStatus,omitempty" enum:"pr_open,draft,ci_failed,review_pending,merge_blocked,changes_requested,commented,approved,mergeable,merged"`
+	ChatProviderPreserved bool `json:"chatProviderPreserved"`
+	// LastTurnError is the latest failed Chat turn's provider error, derived at read time.
+	// Any newer non-withdrawn turn clears it. An unreadable turn is unknown, not success.
+	LastTurnError string        `json:"lastTurnError,omitempty" description:"Error of the session's latest Chat turn when that turn failed; absent once a newer turn starts. Best effort: also absent when the turn could not be read, so its absence does not prove the latest turn succeeded."`
+	Status        SessionStatus `json:"status" enum:"working,pr_open,draft,ci_failed,waiting_for_ci,review_pending,merge_blocked,changes_requested,commented,approved,mergeable,merged,needs_input,exited,idle,terminated,no_signal,unknown_error"`
+	SCMStatus     SessionStatus `json:"scmStatus,omitempty" enum:"pr_open,draft,ci_failed,review_pending,merge_blocked,changes_requested,commented,approved,mergeable,merged"`
+	// QuotaResetState describes the reset clock for a current usage-limit stop.
+	// Elapsed time alone never confirms capacity or starts a new turn.
+	QuotaResetState string `json:"quotaResetState,omitempty" enum:"unknown,scheduled,elapsed_unconfirmed"`
 	// KanbanColumn is where the session sits in its delivery lifecycle and
 	// which loop is turning it: an AO-driven one (validating) or the
 	// review-feedback loop whose next turn is a person's (needs_review). It is

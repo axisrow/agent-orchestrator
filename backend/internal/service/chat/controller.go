@@ -201,7 +201,7 @@ type Controller struct {
 	now                    Clock
 	onAccountChanged       func(domain.SessionID, string, domain.AgentHarness)
 	prChanged              func(domain.SessionID)
-	prCreated              func(domain.SessionID, []string)
+	prCreated              func(context.Context, domain.SessionID, []string) error
 	onCodexCapacityChanged func(domain.SessionID, string, ports.CodexCapacityObservation)
 
 	// sendMu serializes command dispatch so only one operation mutates the
@@ -367,7 +367,7 @@ func newController(
 	now Clock,
 	onAccountChanged func(domain.SessionID, string, domain.AgentHarness),
 	prChanged func(domain.SessionID),
-	prCreated func(domain.SessionID, []string),
+	prCreated func(context.Context, domain.SessionID, []string) error,
 	onCodexCapacityChanged func(domain.SessionID, string, ports.CodexCapacityObservation),
 	reader SnapshotReader,
 ) *Controller {
@@ -1589,7 +1589,18 @@ func (c *Controller) Capabilities() ports.ChatCapabilities {
 func (c *Controller) Send(ctx context.Context, msg ports.ChatUserMessage) (domain.ConversationTurn, error) {
 	c.sendMu.Lock()
 	defer c.sendMu.Unlock()
-	return c.sendLocked(ctx, msg, true)
+
+	if msg.RequireIdle {
+		if c.State() != ports.ChatControllerReady || c.busy() {
+			return domain.ConversationTurn{}, ErrTurnRunning
+		}
+		if _, err := c.store.NextQueuedTurn(ctx, c.conversation.ID); err == nil {
+			return domain.ConversationTurn{}, ErrTurnRunning
+		} else if !errors.Is(err, domain.ErrNoQueuedTurn) {
+			return domain.ConversationTurn{}, fmt.Errorf("check queued turns: %w", err)
+		}
+	}
+	return c.sendLocked(ctx, msg, !msg.RequireIdle)
 }
 
 func (c *Controller) sendLocked(
@@ -3350,7 +3361,9 @@ func (c *Controller) apply(ctx context.Context, event ports.ChatEvent) error {
 			// finished: replayed history would re-claim PRs from long ago.
 			if c.prCreated != nil && c.reviewID == "" && ctx.Value(nativeHistoryImportKey{}) == nil {
 				if urls := commandDetailCreatedPRs(event.Detail); len(urls) > 0 {
-					c.prCreated(c.sessionID, urls)
+					if err := c.prCreated(ctx, c.sessionID, urls); err != nil {
+						return err
+					}
 				}
 			}
 		}

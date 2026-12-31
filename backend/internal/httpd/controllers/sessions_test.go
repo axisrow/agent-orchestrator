@@ -41,10 +41,12 @@ import (
 	reviewsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/review"
 	sessionsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/session"
 	sessionmanager "github.com/aoagents/agent-orchestrator/backend/internal/session_manager"
+	"github.com/aoagents/agent-orchestrator/backend/internal/sessionartifacts"
 	"github.com/aoagents/agent-orchestrator/backend/pkg/contract"
 )
 
 type fakeSessionService struct {
+	archiveProof               *domain.ArchiveWorkspace
 	cleanupPending             bool
 	artifactsDeleted           []domain.SessionID
 	deleteArtifactsErr         error
@@ -725,6 +727,10 @@ func (f *fakeSessionService) StageAttachments(
 	}
 	f.staged = attachments
 	return f.stagedPaths, nil
+}
+
+func (f *fakeSessionService) ReadArchiveWorkspace(_ context.Context, _ domain.SessionID) (*domain.ArchiveWorkspace, error) {
+	return f.archiveProof, nil
 }
 
 func (f *fakeSessionService) ListWorkspaceFiles(ctx context.Context, id domain.SessionID) (sessionsvc.WorkspaceFiles, error) {
@@ -4029,6 +4035,21 @@ func TestSessionsAPI_KillLeavesPreviewTeardownToSessionLifecycle(t *testing.T) {
 	}
 }
 
+func TestSessionsAPI_ArchiveGitSnapshot(t *testing.T) {
+	svc := newFakeSessionService()
+	svc.archiveProof = &domain.ArchiveWorkspace{HeadSHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Branch: "worker-branch", Dirty: true}
+	srv := newSessionTestServer(t, svc)
+	body, status, _ := doRequest(t, srv, http.MethodGet, "/api/v1/sessions/ao-1/workspace/archive-proof", "")
+	if status != http.StatusOK {
+		t.Fatalf("GET archive proof = %d: %s", status, body)
+	}
+	var got controllers.ArchiveWorkspaceResponse
+	mustJSON(t, body, &got)
+	if got.SessionID != "ao-1" || got.ArchiveGit == nil || *got.ArchiveGit != *svc.archiveProof {
+		t.Fatalf("archive proof: %+v", got)
+	}
+}
+
 func TestSessionsAPI_ListWorkspaceFiles(t *testing.T) {
 	svc := newFakeSessionService()
 	svc.workspaceFiles = sessionsvc.WorkspaceFiles{
@@ -5673,5 +5694,72 @@ func TestSessionsAPI_KillReportsAcceptedCleanup(t *testing.T) {
 	}
 	if status != http.StatusOK || !result.CleanupPending || result.Freed || !svc.sessions["ao-1"].IsTerminated {
 		t.Fatalf("accepted cleanup response = %d %s", status, body)
+	}
+}
+
+func TestSessionsAPI_SetPreviewListedMarkdownReport(t *testing.T) {
+	svc := newFakeSessionService()
+	s := svc.sessions["ao-1"]
+	s.Metadata.WorkspacePath = t.TempDir()
+	dir := t.TempDir()
+	s.Metadata.ArtifactDir = dir
+	const report = "план 1.md"
+	target := filepath.Join(dir, report)
+	if err := os.WriteFile(target, []byte("# Synthetic report"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	files, err := sessionartifacts.List(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.ArtifactFiles = files
+	svc.sessions["ao-1"] = s
+	srv := newSessionTestServer(t, svc)
+	outside := filepath.Join(t.TempDir(), report)
+	for _, name := range []string{outside, filepath.Join(dir, "unlisted.md")} {
+		if err := os.WriteFile(name, []byte("unlisted"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	post := func(name string, workspaceOnly bool) ([]byte, int) {
+		t.Helper()
+		body, status, _ := doRequest(t, srv, http.MethodPost, "/api/v1/sessions/ao-1/preview",
+			`{"url":`+strconv.Quote(name)+`,"requireWorkspaceFile":`+strconv.FormatBool(workspaceOnly)+`}`)
+		return body, status
+	}
+	body, status := post(target, false)
+	want, err := previewutil.ArtifactFileURL(srv.URL, s.ID, report)
+	if err != nil || status != http.StatusOK || svc.sessions["ao-1"].Metadata.PreviewURL != want {
+		t.Fatalf("preview = %d %s, want %q (%v)", status, body, want, err)
+	}
+	u, err := url.Parse(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rendered, status, headers := doPreviewOriginRequest(t, srv, want, u.RequestURI())
+	if status != http.StatusOK || !strings.HasPrefix(headers.Get("Content-Type"), "text/html") || !bytes.Contains(rendered, []byte("Synthetic report")) {
+		t.Fatalf("report = %d %s", status, rendered)
+	}
+	for _, denied := range []string{filepath.Join(dir, "unlisted.md"), dir + "/sub/../" + report} {
+		if b, code := post(denied, false); code != http.StatusForbidden || !bytes.Contains(b, []byte("PREVIEW_FILE_OUTSIDE_WORKSPACE")) {
+			t.Fatalf("denied %q = %d %s", denied, code, b)
+		}
+	}
+	if b, code := post(target, true); code != http.StatusForbidden {
+		t.Fatalf("workspace-only = %d %s", code, b)
+	}
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	if b, code := post(target, false); code != http.StatusNotFound || !bytes.Contains(b, []byte("PREVIEW_FILE_NOT_FOUND")) {
+		t.Fatalf("missing report = %d %s", code, b)
+	}
+	if err := os.Symlink(outside, target); err == nil {
+		if b, code := post(target, false); code != http.StatusNotFound {
+			t.Fatalf("escaping link = %d %s", code, b)
+		}
+	}
+	if got := svc.sessions["ao-1"].Metadata.PreviewURL; got != want {
+		t.Fatalf("denial changed preview to %q", got)
 	}
 }

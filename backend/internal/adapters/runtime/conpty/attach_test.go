@@ -177,3 +177,29 @@ func TestAttachUnknownSession(t *testing.T) {
 func nameHandle(id string) ports.RuntimeHandle {
 	return ports.RuntimeHandle{ID: id}
 }
+
+func TestAttachPassiveReplaysWithoutChangingPty(t *testing.T) {
+	f := startServe(t, 304)
+	defer f.cancel()
+	f.ring.Append([]byte("QA fixture marker\n"))
+	rt := runtimeForFixture("shell", f)
+	stream, err := rt.AttachPassive(t.Context(), nameHandle("shell"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	if out := readUntil(t, stream, "QA fixture marker", time.Second); !bytes.Contains([]byte(out), []byte("QA fixture marker")) {
+		t.Fatalf("missing replay: %q", out)
+	}
+	if n, err := stream.Write([]byte("forbidden")); err == nil || n != 0 {
+		t.Fatal("passive input allowed")
+	}
+	if err := stream.Resize(50, 150); err == nil {
+		t.Fatal("passive resize allowed")
+	}
+	f.pty.resizeMu.Lock()
+	defer f.pty.resizeMu.Unlock()
+	if len(f.pty.resizes) != 0 {
+		t.Fatalf("actual PTY resized: %v", f.pty.resizes)
+	}
+}

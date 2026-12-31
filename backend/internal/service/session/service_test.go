@@ -65,7 +65,10 @@ func (f *fakeAgentReadiness) RecheckAgent(agentID string) {
 	f.rechecks = append(f.rechecks, agentID)
 }
 
+func (f *fakeStore) ListRunningQARuns(context.Context) ([]domain.QARun, error) { return f.qaRuns, nil }
+
 type fakeStore struct {
+	qaRuns              []domain.QARun
 	cleanupFacts        map[domain.SessionID]domain.SessionCleanupRecord
 	sessions            map[domain.SessionID]domain.SessionRecord
 	getSessionErr       error
@@ -176,6 +179,83 @@ func TestInterruptedChatSessionShowsInterruptedOnTheBoard(t *testing.T) {
 	sess, err := svc.Get(context.Background(), "mer-1")
 	if err != nil || sess.DisplayStatus != "Interrupted" {
 		t.Fatalf("get displayStatus = %q, %v; want Interrupted", sess.DisplayStatus, err)
+	}
+}
+
+// failedTurnStore adds the optional failed-latest-turn read to the fake store.
+type failedTurnStore struct {
+	*fakeStore
+	failed map[domain.SessionID]string
+	err    error
+}
+
+func (f failedTurnStore) ListFailedLatestTurns(_ context.Context, ids []domain.SessionID) (map[domain.SessionID]string, error) {
+	if f.err != nil {
+		return f.failed, f.err
+	}
+	out := map[domain.SessionID]string{}
+	for _, id := range ids {
+		if message, ok := f.failed[id]; ok {
+			out[id] = message
+		}
+	}
+	return out, nil
+}
+
+// A session whose latest Chat turn failed still reads idle; LastTurnError
+// carries the reason on both list and get.
+func TestSessionReadsCarryTheLatestTurnError(t *testing.T) {
+	st := newFakeStore()
+	for _, id := range []domain.SessionID{"mer-1", "mer-2", "mer-3"} {
+		st.sessions[id] = domain.SessionRecord{
+			ID: id, ProjectID: "mer", Mode: domain.SessionModeChat,
+			Activity: domain.Activity{State: domain.ActivityIdle},
+		}
+	}
+	st.sessions["mer-4"] = domain.SessionRecord{ID: "mer-4", ProjectID: "mer", Mode: domain.SessionModeTUI, Activity: domain.Activity{State: domain.ActivityIdle}}
+	svc := &Service{store: failedTurnStore{fakeStore: st, failed: map[domain.SessionID]string{
+		"mer-1": "model_not_found: 'model-x' is not supported",
+		"mer-3": "",
+		"mer-4": "stale Chat error",
+	}}}
+
+	list, err := svc.List(context.Background(), ListFilter{ProjectID: "mer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[domain.SessionID]string{
+		"mer-1": "model_not_found: 'model-x' is not supported",
+		"mer-2": "",
+		"mer-3": "the agent's turn failed without an error message",
+		"mer-4": "",
+	}
+	for _, sess := range list {
+		if sess.LastTurnError != want[sess.ID] {
+			t.Fatalf("list %s lastTurnError = %q, want %q", sess.ID, sess.LastTurnError, want[sess.ID])
+		}
+	}
+	sess, err := svc.Get(context.Background(), "mer-1")
+	if err != nil || sess.LastTurnError != want["mer-1"] {
+		t.Fatalf("get lastTurnError = %q, %v", sess.LastTurnError, err)
+	}
+	terminal, err := svc.Get(context.Background(), "mer-4")
+	if err != nil || terminal.LastTurnError != "" {
+		t.Fatalf("terminal must omit historical Chat error: %q, %v", terminal.LastTurnError, err)
+	}
+}
+
+func TestLatestFailedTurnReadFailureRemainsUnknown(t *testing.T) {
+	st := newFakeStore()
+	st.sessions["mer-1"] = domain.SessionRecord{ID: "mer-1", ProjectID: "mer", Mode: domain.SessionModeChat, Activity: domain.Activity{State: domain.ActivityIdle}}
+	svc := &Service{store: failedTurnStore{fakeStore: st, failed: map[domain.SessionID]string{"mer-1": "stale error"}, err: errors.New("read failed")}}
+	ctx := context.Background()
+	list, err := svc.List(ctx, ListFilter{ProjectID: "mer"})
+	if err != nil || len(list) != 1 || list[0].LastTurnError != "" {
+		t.Fatalf("best effort list must omit unknown error: %+v %v", list, err)
+	}
+	val, err := svc.Get(ctx, "mer-1")
+	if err != nil || val.LastTurnError != "" {
+		t.Fatalf("best effort get must omit unknown error: %+v %v", val, err)
 	}
 }
 
@@ -1075,6 +1155,113 @@ func TestListWorkspaceFilesReturnsTrackedAndUntrackedStatus(t *testing.T) {
 	}
 	if byPath["README.md"].Additions == 0 || byPath["README.md"].Deletions == 0 {
 		t.Fatalf("README counts = +%d -%d, want non-zero diff counts", byPath["README.md"].Additions, byPath["README.md"].Deletions)
+	}
+}
+
+// #577: the proof uses actual Git state rather than cached file inventory.
+func TestArchiveGitSnapshotRefusesHiddenTrackedChanges(t *testing.T) {
+	for _, flag := range []string{"assume-unchanged", "skip-worktree"} {
+		t.Run(flag, func(t *testing.T) {
+			repo := newWorkspaceRepo(t)
+			ctx := context.Background()
+			runGit(t, repo, "remote", "add", "origin", "https://github.com/acme/widgets.git")
+			if proof := archiveGitSnapshot(ctx, repo); proof == nil || proof.Dirty {
+				t.Fatalf("ordinary clean repository must be verifiable: %+v", proof)
+			}
+			runGit(t, repo, "update-index", "--"+flag, "README.md")
+			writeWorkspaceFile(t, repo, "README.md", "hidden local change\n")
+			status, err := gitWorkspaceOutput(ctx, repo, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+			if err != nil || status != "" {
+				t.Fatalf("fixture must hide the modified tracked file: %q, %v", status, err)
+			}
+			indexBefore, err := gitWorkspaceOutput(ctx, repo, "ls-files", "-v", "-z")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if proof := archiveGitSnapshot(ctx, repo); proof != nil {
+				t.Fatalf("index flag makes local content unverifiable, got %+v", proof)
+			}
+			indexAfter, err := gitWorkspaceOutput(ctx, repo, "ls-files", "-v", "-z")
+			if err != nil || indexAfter != indexBefore {
+				t.Fatalf("read-only proof changed index flags: %q -> %q (%v)", indexBefore, indexAfter, err)
+			}
+			runGit(t, repo, "update-index", "--no-"+flag, "README.md")
+			if proof := archiveGitSnapshot(ctx, repo); proof == nil || !proof.Dirty {
+				t.Fatalf("after unsetting flag, tracked change must be dirty: %+v", proof)
+			}
+		})
+	}
+}
+
+func TestArchiveGitSnapshotTracksRealLocalChanges(t *testing.T) {
+	repo := newWorkspaceRepo(t)
+	ctx := context.Background()
+	st := newFakeStore()
+	runGit(t, repo, "remote", "add", "origin", "https://user:credential@github.com/acme/widgets.git")
+	st.projects["proj"] = domain.ProjectRecord{ID: "proj", Kind: domain.ProjectKindSingleRepo, RepoOriginURL: "git@github.com:acme/widgets.git"}
+	st.sessions["ao-1"] = domain.SessionRecord{ID: "ao-1", ProjectID: "proj", Metadata: domain.SessionMetadata{WorkspacePath: repo}}
+	svc := &Service{store: st}
+	read := func() *domain.ArchiveWorkspace {
+		t.Helper()
+		proof, err := svc.ReadArchiveWorkspace(ctx, "ao-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return proof
+	}
+	clean := read()
+	if clean == nil || clean.Dirty || clean.HeadSHA == "" || clean.Branch == "" || clean.OriginRepository != "github://github.com/acme/widgets" {
+		t.Fatalf("clean Git proof: %+v", clean)
+	}
+	const ownPR = "https://github.com/acme/widgets/pull/42"
+	const foreignPR = "https://github.com/foreign/widgets/pull/42"
+	st.prs["ao-1"] = []domain.PullRequest{{URL: foreignPR, Merged: true, HeadSHA: clean.HeadSHA, SourceBranch: clean.Branch, StateChangedAt: time.Now()}}
+	if proof := read(); proof == nil || proof.VerifiedPRURL != "" {
+		t.Fatalf("foreign merged PR must not prove result: %+v", proof)
+	}
+	st.prs["ao-1"][0].URL = ownPR
+	if proof := read(); proof == nil || proof.VerifiedPRURL != ownPR {
+		t.Fatalf("registered origin PR proof: %+v", proof)
+	}
+	project := st.projects["proj"]
+	project.Config.CanonicalRepoURL = "https://github.com/upstream/widgets"
+	st.projects["proj"] = project
+	const upstreamPR = "https://github.com/upstream/widgets/pull/42"
+	st.prs["ao-1"][0].URL = upstreamPR
+	if proof := read(); proof == nil || proof.VerifiedPRURL != upstreamPR {
+		t.Fatalf("configured canonical repository PR proof: %+v", proof)
+	}
+	runGit(t, repo, "remote", "set-url", "origin", "https://github.com/foreign/widgets.git")
+	if proof := read(); proof != nil {
+		t.Fatalf("foreign worktree origin: %+v", proof)
+	}
+	runGit(t, repo, "remote", "remove", "origin")
+	if proof := read(); proof != nil {
+		t.Fatalf("missing registered workspace origin: %+v", proof)
+	}
+	runGit(t, repo, "remote", "add", "origin", "git@github.com:acme/widgets.git")
+	writeWorkspaceFile(t, repo, "README.md", "modified\n")
+	if dirty := read(); dirty == nil || !dirty.Dirty || dirty.HeadSHA != clean.HeadSHA {
+		t.Fatalf("tracked changes: %+v", dirty)
+	}
+	runGit(t, repo, "add", "README.md")
+	if staged := read(); staged == nil || !staged.Dirty || staged.HeadSHA != clean.HeadSHA {
+		t.Fatalf("staged changes: %+v", staged)
+	}
+	runGit(t, repo, "commit", "-m", "unique commit")
+	if committed := read(); committed == nil || committed.Dirty || committed.HeadSHA == clean.HeadSHA {
+		t.Fatalf("new local head: %+v", committed)
+	}
+	writeWorkspaceFile(t, repo, "new-file.txt", "untracked\n")
+	if proof := read(); proof == nil || !proof.Dirty {
+		t.Fatalf("untracked-only changes: %+v", proof)
+	}
+	st.projects["proj"] = domain.ProjectRecord{ID: "proj", Kind: domain.ProjectKindWorkspace}
+	if proof := read(); proof != nil {
+		t.Fatalf("multi-repo cannot claim complete proof: %+v", proof)
+	}
+	if proof := archiveGitSnapshot(ctx, t.TempDir()); proof != nil {
+		t.Fatalf("missing repo: %+v", proof)
 	}
 }
 
@@ -6333,7 +6520,7 @@ func TestToSessionWithFactsRemapsTransferredAliasReviewRuns(t *testing.T) {
 		CreatedAt: rec.UpdatedAt,
 	}}
 
-	sess := (&Service{store: st, clock: func() time.Time { return rec.UpdatedAt.Add(2 * time.Minute) }}).toSessionWithFacts(context.Background(), rec, st.prFacts[rec.ID], st.reviewRuns[rec.ID], false, "", nil)
+	sess := (&Service{store: st, clock: func() time.Time { return rec.UpdatedAt.Add(2 * time.Minute) }}).toSessionWithFacts(context.Background(), rec, st.prFacts[rec.ID], st.reviewRuns[rec.ID], false, "", nil, false)
 	if sess.KanbanColumn != "validating" {
 		t.Fatalf("column = %q, want validating", sess.KanbanColumn)
 	}
@@ -6388,7 +6575,7 @@ func TestToSessionWithFactsCanonicalAliasRunSupersedesOlderAliasRun(t *testing.T
 		},
 	}
 
-	sess := (&Service{store: st, clock: func() time.Time { return rec.UpdatedAt.Add(2 * time.Minute) }}).toSessionWithFacts(context.Background(), rec, st.prFacts[rec.ID], st.reviewRuns[rec.ID], false, "", nil)
+	sess := (&Service{store: st, clock: func() time.Time { return rec.UpdatedAt.Add(2 * time.Minute) }}).toSessionWithFacts(context.Background(), rec, st.prFacts[rec.ID], st.reviewRuns[rec.ID], false, "", nil, false)
 	if sess.KanbanColumn != "needs_review" {
 		t.Fatalf("column = %q, want needs_review", sess.KanbanColumn)
 	}
@@ -6781,5 +6968,61 @@ func TestResumeAgentMapsRelaunchFailureToConflict(t *testing.T) {
 	_, _ = svc.ResumeAgent(context.Background(), "mer-1")
 	if len(sink.events) != 2 {
 		t.Fatalf("a client that left mid-relaunch is not a failure to count; events = %#v", sink.events)
+	}
+}
+
+func TestRequiredQAWaitFollowsWorkerAndHead(t *testing.T) {
+	st := newFakeStore()
+	st.sessions["worker"] = domain.SessionRecord{ID: "worker", Kind: domain.KindWorker, ProjectID: "project", Activity: domain.Activity{State: domain.ActivityIdle}}
+	st.projects["project"] = domain.ProjectRecord{Config: domain.ProjectConfig{QAMode: "manual"}}
+	st.prFacts["worker"] = []domain.PRFacts{{URL: "other", Number: 1, HeadSHA: "a"}, {URL: "target", Number: 2, HeadSHA: "b"}}
+	run := domain.QARun{ID: "qa-1", SessionID: "worker", QASessionID: "tester", PRURL: "target", TargetSHA: "b", Status: domain.ReviewRunRunning, CreatedAt: time.Now().UTC()}
+	svc := &Service{store: st}
+	check := func(want bool) {
+		t.Helper()
+		rows, err := svc.List(context.Background(), ListFilter{ProjectID: "project"})
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("rows=%d err=%v", len(rows), err)
+		}
+		one, err := svc.Get(context.Background(), "worker")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range []domain.Session{rows[0], one} {
+			wait := row.QAWait
+			if (wait != nil) != want || wait != nil && (wait.PRURL != run.PRURL || wait.RunID != run.ID || wait.QASessionID != "tester" || wait.PRNumber != 2 || !wait.StartedAt.Equal(run.CreatedAt)) {
+				t.Fatalf("wait=%+v want=%v", wait, want)
+			}
+		}
+	}
+	st.qaRuns = []domain.QARun{run}
+	check(true)
+	st.qaRuns = nil
+	check(false)
+	st.qaRuns = []domain.QARun{run}
+	st.qaRuns[0].SessionID = "another"
+	check(false)
+	st.qaRuns[0] = run
+	st.prFacts["worker"][1].HeadSHA = "new"
+	check(false)
+	st.prFacts["worker"][1].HeadSHA = "b"
+	st.projects["project"] = domain.ProjectRecord{}
+	check(false)
+}
+
+func TestSessionListKeepsEachPRLane(t *testing.T) {
+	st := newFakeStore()
+	st.sessions["worker"] = domain.SessionRecord{ID: "worker", Kind: domain.KindWorker, ProjectID: "project", AutoInjectCI: true}
+	st.prFacts["worker"] = []domain.PRFacts{
+		{URL: "a", Number: 7, CI: domain.CIFailing, Mergeability: domain.MergeUnstable},
+		{URL: "b", Number: 8, CI: domain.CIPassing, Mergeability: domain.MergeMergeable},
+	}
+	rows, err := (&Service{store: st}).List(context.Background(), ListFilter{ProjectID: "project"})
+	if err != nil || len(rows) != 1 || len(rows[0].PRs) != 2 {
+		t.Fatalf("rows=%v err=%v", rows, err)
+	}
+	row := rows[0]
+	if row.KanbanColumn != domain.KanbanReady || row.PRs[0].KanbanColumn != domain.KanbanValidating || row.PRs[1].KanbanColumn != domain.KanbanReady {
+		t.Fatalf("session=%s PRs=%+v", row.KanbanColumn, row.PRs)
 	}
 }

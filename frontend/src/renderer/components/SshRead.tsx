@@ -24,6 +24,7 @@ export function SshForm() {
 	const navigate = useNavigate();
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState(false);
+	const [host, setHost] = useState("127.0.0.1");
 	useEffect(() => () => cancelSshRead(), []);
 	async function submit(event: FormEvent<HTMLFormElement>) {
 		event.preventDefault();
@@ -31,7 +32,11 @@ export function SshForm() {
 		const fields = new FormData(event.currentTarget);
 		setBusy(true);
 		setError(false);
-		const data = await readSsh({ host: String(fields.get("host")), port: Number(fields.get("port")), user: String(fields.get("user")) });
+		const address = String(fields.get("host"));
+		const profile = fields.get("sshProfile") === "windows-pilot" ? "windows-pilot" : "pilot";
+		const data = await readSsh({ host: address, port: Number(fields.get("port")), user: String(fields.get("user")),
+			...(address === "127.0.0.1" ? {} : { profile }),
+		});
 		if (data === undefined) return;
 		setBusy(false);
 		if (!data) setError(true);
@@ -41,10 +46,15 @@ export function SshForm() {
 		<form className="grid gap-3 text-sm" onSubmit={submit}>
 			<p className="text-muted-foreground">{t("home.sshHint")}</p>
 			<div className="grid grid-cols-[1fr_6rem] gap-3">
-				<label>{t("remote.host")}<Input name="host" defaultValue="127.0.0.1" required pattern="127[.]0[.]0[.]1" disabled={busy} /></label>
+				<label>{t("remote.host")}<Input name="host" value={host} onChange={event => setHost(event.target.value)} required maxLength={253} disabled={busy} /></label>
 				<label>{t("home.sshPort")}<Input name="port" type="number" defaultValue="22" min={1} max={65535} required disabled={busy} /></label>
 			</div>
 			<label>{t("home.sshUser")}<Input name="user" required autoComplete="off" maxLength={32} disabled={busy} /></label>
+			{host !== "127.0.0.1" && <fieldset className="flex flex-wrap gap-3" disabled={busy}>
+				<legend className="mb-1">{t("home.sshHostOs")}</legend>
+				<label className="flex items-center gap-2"><input type="radio" name="sshProfile" value="pilot" defaultChecked />{t("home.sshHostUnix")}</label>
+				<label className="flex items-center gap-2"><input type="radio" name="sshProfile" value="windows-pilot" />{t("home.sshHostWindows")}</label>
+			</fieldset>}
 			{error && <p role="alert">{t("home.sshFailed")}</p>}
 			<Button type="submit" className="justify-self-start" disabled={busy}>{busy ? t("common.loading") : t("cloudCredential.connect")}</Button>
 		</form>
@@ -67,22 +77,22 @@ export function SshSidebar() {
 	);
 }
 
-function SshTerminal({ target, session, manual }: { target: SshTarget; session: string; manual: boolean }) {
+function SshTerminal({ target, session, manual, shell = false }: { target: SshTarget; session: string; manual: boolean; shell?: boolean }) {
 	const { t } = useTranslation();
 	const bridge = window.ao?.sshTerminal;
 	if (!bridge) return <p className="p-6" role="alert">{t("home.sshTerminalUnavailable")}</p>;
-	return <SshAttachment target={target} session={session} manual={manual} bridge={bridge} refused={t("home.sshTerminalUnavailable")}
+	return <SshAttachment target={target} session={session} manual={manual} shell={shell} bridge={bridge} refused={t("home.sshTerminalUnavailable")}
 		unreachable={t("home.sshTerminalUnreachable")} />;
 }
 
-function SshAttachment({ target, session, manual, bridge, refused, unreachable }: {
-	target: SshTarget; session: string; manual: boolean; bridge: SshTerminalBridge; refused: string; unreachable: string;
+function SshAttachment({ target, session, manual, shell, bridge, refused, unreachable }: {
+	target: SshTarget; session: string; manual: boolean; shell: boolean; bridge: SshTerminalBridge; refused: string; unreachable: string;
 }) {
 	const { t } = useTranslation();
 	const theme = useResolvedTheme();
 	const createMux = useCallback(() => createTerminalMux(
-		"ssh", sshTerminalSocket(bridge, target, session, refused, unreachable, manual) as unknown as typeof WebSocket,
-	), [bridge, target, session, manual, refused, unreachable]);
+		"ssh", sshTerminalSocket(bridge, target, session, refused, unreachable, manual, shell) as unknown as typeof WebSocket,
+	), [bridge, target, session, manual, shell, refused, unreachable]);
 	const { attach, state, error } = useTerminalSession(undefined, {
 		daemonReady: true, readOnly: !manual, shellTerminalHandleId: session, createMux,
 		// SSH, the host and its daemon all answer before the pane opens.
@@ -145,6 +155,7 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 	const sessions = snapshot.sessions.filter(s => !project || s.projectId === project);
 	const manual = !session && !!manualWorker;
 	const worker = session ?? manualWorker;
+	const shell = !manual && !project && !!snapshot.shells?.some(s => s.id === worker);
 	const taskProject = snapshot.taskProject && (!project || project === snapshot.taskProject) ? snapshot.taskProject : undefined;
 	async function startTask() {
 		if (taskPending.current || !taskProject || !window.ao?.sshTask || !current) return;
@@ -174,7 +185,7 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 	}
 	if (worker) {
 		// Only a session of the verified snapshot opens; the host resolves the rest.
-		if (!sessions.some(s => s.id === worker && (!manual || s.manual))) return failed;
+		if (!shell && !sessions.some(s => s.id === worker && (!manual || s.manual))) return failed;
 		return (
 			<main className="flex h-full w-full flex-col">
 				<div className="flex items-center gap-3 border-b px-4 py-2 text-sm">
@@ -182,10 +193,10 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 						setManualWorker(undefined);
 						void navigate(destination(hostId, project));
 					}}>{t("home.sshTerminalBack")}</Button>
-					<span className="truncate font-mono text-xs">{target.user}@{target.host}:{target.port} · {worker}</span>
+					<span className="truncate font-mono text-xs">{target.user}@{target.host}:{target.port} · {shell ? t("home.sshQaShell") : worker}</span>
 					<span className="ml-auto text-muted-foreground">{manual ? t("home.sshManual") : t("home.sshTerminalHint")}</span>
 				</div>
-				<SshTerminal key={JSON.stringify([target, worker, manual])} target={target} session={worker} manual={manual} />
+				<SshTerminal key={JSON.stringify([target, worker, manual])} target={target} session={worker} manual={manual} shell={shell} />
 			</main>
 		);
 	}
@@ -209,6 +220,12 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 			{settings && snapshot.endpointAgent && !busy && <LazyChunkBoundary>
 				<Suspense fallback={<p>{t("common.loading")}</p>}><SshEndpointAccount connection={current} /></Suspense>
 			</LazyChunkBoundary>}
+			{!project && snapshot.shells?.map(s => <div key={s.id} className="flex items-center gap-3">
+				<span className="flex-1">{t("home.sshQaShell")}</span>
+				<Button size="sm" variant="outline" onClick={() => void navigate({
+					to: "/ssh/$sshHost", params: { sshHost: hostId }, search: { project: undefined, session: s.id },
+				})}>{t("home.sshTerminal")}</Button>
+			</div>)}
 			<h2 className="font-medium">{t("command.group.projects")} ({snapshot.projects.length})</h2>
 			{snapshot.projects.map(p => <button key={p.id} className="block w-full break-all rounded-lg border p-3 text-left hover:bg-muted"
 				onClick={() => void navigate(destination(hostId, p.id))}>{p.name} · {p.id}</button>)}
