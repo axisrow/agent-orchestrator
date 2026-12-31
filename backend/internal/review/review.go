@@ -20,6 +20,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/pkg/agentcreds"
@@ -34,6 +35,7 @@ var (
 	ErrConflict = errors.New("review: conflict")
 
 	ErrReviewAlreadyRunning = fmt.Errorf("%w: review already running", ErrConflict)
+	ErrStalledRunChanged    = fmt.Errorf("%w: stalled review changed; refresh before retrying", ErrConflict)
 	ErrHeadAlreadyReviewed  = fmt.Errorf("%w: head already reviewed", ErrConflict)
 	// ErrPROwnedElsewhere means a named PR belongs to another active session,
 	// which a review trigger never takes over.
@@ -77,6 +79,7 @@ type Store interface {
 	ListReviewsBySession(ctx stdctx.Context, id domain.SessionID) ([]domain.Review, error)
 	ClearReviewerHandleByHarness(ctx stdctx.Context, id domain.SessionID, harness domain.ReviewerHarness) error
 	InsertReviewRun(ctx stdctx.Context, r domain.ReviewRun) error
+	FailUnstartedReviewRun(ctx stdctx.Context, id, body string, waitSince time.Time) (bool, error)
 	UpdateReviewRunResult(ctx stdctx.Context, id string, status domain.ReviewRunStatus, verdict domain.ReviewVerdict, body, findingsJSON, githubReviewID string, autoInjectReview bool) (bool, error)
 	UpdateReviewAgentSessionID(ctx stdctx.Context, id, agentSessionID string) (bool, error)
 	SupersedeStaleRunningReviewRuns(ctx stdctx.Context, sessionID domain.SessionID, prURL, targetSHA, body string) (int64, error)
@@ -109,6 +112,7 @@ type Projects interface {
 
 // Deps wires the engine.
 type Deps struct {
+	Logger *slog.Logger
 	// HarnessUse, when set, is held across each reviewer launch.
 	HarnessUse HarnessUseGate
 	Store      Store
@@ -123,6 +127,10 @@ type Deps struct {
 	// pin resolves against. Nil means none are configured.
 	ProviderEntries func(ctx stdctx.Context) []agentcreds.GatewayEntry
 
+	// CheckStandaloneSandbox probes OS support. The supervisor always confines
+	// standalone launches, even when a test supplies a fake host probe.
+	CheckStandaloneSandbox func(stdctx.Context, string) error
+
 	// Clock and NewID are injectable for deterministic tests.
 	Clock func() time.Time
 	NewID func() string
@@ -130,6 +138,7 @@ type Deps struct {
 
 // Engine is the core code-review engine.
 type Engine struct {
+	logger     *slog.Logger
 	harnessUse HarnessUseGate
 	store      Store
 	sessions   Sessions
@@ -139,10 +148,13 @@ type Engine struct {
 	clock      func() time.Time
 	newID      func() string
 
+	independentPrefix string
+
 	chatRecoveryDone <-chan struct{}
 
 	// providerEntries supplies the stored gateway entries (see Deps.ProviderEntries).
-	providerEntries func(ctx stdctx.Context) []agentcreds.GatewayEntry
+	providerEntries        func(ctx stdctx.Context) []agentcreds.GatewayEntry
+	checkStandaloneSandbox func(stdctx.Context, string) error
 
 	// triggerMu guards triggerLocks; triggerLocks holds one mutex per worker
 	// session so concurrent Trigger calls for the same worker serialise (see
@@ -151,10 +163,19 @@ type Engine struct {
 	triggerLocks map[domain.SessionID]*sync.Mutex
 }
 
+// SetIndependentAutomaticRepository is called during daemon composition,
+// before auto-review starts. Manual session triggers remain available.
+func (e *Engine) SetIndependentAutomaticRepository(repo string) {
+	e.independentPrefix = "https://github.com/" + strings.ToLower(repo) + "/pull/"
+}
+
 const autoReviewFailedRetryLimit = 3
 
 // New wires an Engine from its dependencies, defaulting the clock and id source.
 func New(d Deps) *Engine {
+	if d.Logger == nil {
+		d.Logger = slog.Default()
+	}
 	clock := d.Clock
 	if clock == nil {
 		clock = func() time.Time { return time.Now().UTC() }
@@ -163,7 +184,11 @@ func New(d Deps) *Engine {
 	if newID == nil {
 		newID = uuid.NewString
 	}
+	if d.CheckStandaloneSandbox == nil {
+		d.CheckStandaloneSandbox = agentlaunch.CheckStandaloneSandbox
+	}
 	return &Engine{
+		logger:       d.Logger,
 		store:        d.Store,
 		harnessUse:   d.HarnessUse,
 		sessions:     d.Sessions,
@@ -176,7 +201,8 @@ func New(d Deps) *Engine {
 
 		chatRecoveryDone: d.ChatRecoveryDone,
 
-		providerEntries: d.ProviderEntries,
+		providerEntries:        d.ProviderEntries,
+		checkStandaloneSandbox: d.CheckStandaloneSandbox,
 	}
 }
 
@@ -300,6 +326,8 @@ type TriggerOptions struct {
 	// a silent reuse: ErrReviewAlreadyRunning when a pass is already running on
 	// a PR head, ErrHeadAlreadyReviewed when every head already has a review.
 	RejectReviewedHead bool
+	// StalledRunID pins a confirmed, targeted rerun to the failure the user saw.
+	StalledRunID string
 	// Rerun reviews every open PR head again even when it already has a review,
 	// and lets a different reviewer run alongside one that is still running.
 	// The same reviewer is never started twice on one head at the same time:
@@ -425,6 +453,18 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		return TriggerResult{}, err
 	}
 
+	if opts.StalledRunID != "" {
+		if source != domain.ReviewTriggerManual || !opts.Rerun || opts.RejectReviewedHead || strings.TrimSpace(opts.PRURL) == "" {
+			return TriggerResult{}, fmt.Errorf("%w: stalled retry requires a manual rerun of one PR", ErrInvalid)
+		}
+		// Under the worker trigger lock, check all harnesses before any reviewer
+		// changes. A new head, active pass or later verdict invalidates consent.
+		current := Plan(prs, runs)
+		if len(current) != 1 || !current[0].Stalled || current[0].LatestRun.ID != opts.StalledRunID {
+			return TriggerResult{}, ErrStalledRunChanged
+		}
+	}
+
 	if err := overrideConfig.Validate(); err != nil {
 		return TriggerResult{}, fmt.Errorf("%w: reviewer config: %w", ErrInvalid, err)
 	}
@@ -498,10 +538,14 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 			return TriggerResult{}, err
 		}
 	}
-	hadRunningReviewer := reviewRunsContainRunningForHarness(runs, harness)
+	hadRunningReviewer := HasRunningRun(runs, harness)
 	reviews := Plan(prs, runs)
 	if source == domain.ReviewTriggerAuto || opts.Rerun {
-		reviews = Plan(prs, reviewRunsForHarness(runs, harness))
+		planner := Plan
+		if source == domain.ReviewTriggerAuto {
+			planner = PlanAuto
+		}
+		reviews = planner(prs, reviewRunsForHarness(runs, harness))
 		// Automatic sweeps may discover another eligible PR while this harness is
 		// already reviewing one. Reconciliation above has proved the reviewer
 		// terminal is still alive, so do not append work to its active batch. A
@@ -544,6 +588,9 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	var restarted []domain.ReviewRun
 	batchID := ""
 	for _, reviewState := range reviews {
+		if source == domain.ReviewTriggerAuto && e.independentPrefix != "" && strings.HasPrefix(strings.ToLower(reviewState.PRURL), e.independentPrefix) {
+			continue
+		}
 		// A PR that is already up to date has nothing due — unless the caller asked
 		// for a different reviewer than the one that produced that verdict. Picking
 		// another agent is precisely a request for a second opinion on this commit,
@@ -848,6 +895,10 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	for i := range created {
 		created[i].ReviewID = reviewRow.ID
 	}
+	// A successful handoff covers the queue. There is no per-head pickup acknowledgement.
+	for _, run := range queueRuns {
+		e.logger.InfoContext(ctx, "review queue dispatched", "run_id", run.ID, "session", workerID, "batch", run.BatchID)
+	}
 	triggerRuns := append([]domain.ReviewRun{}, created...)
 	triggerRuns = append(triggerRuns, runs...)
 	resultRun := launchRun
@@ -1102,7 +1153,9 @@ func reviewerPaneReusable(reviewRow domain.Review, hadRunningReviewer bool) bool
 	return hadRunningReviewer
 }
 
-func reviewRunsContainRunningForHarness(runs []domain.ReviewRun, harness domain.ReviewerHarness) bool {
+// HasRunningRun reports whether the harness has an active pass on any head,
+// including legacy runs with no recorded harness.
+func HasRunningRun(runs []domain.ReviewRun, harness domain.ReviewerHarness) bool {
 	for _, run := range runs {
 		if (run.Harness == harness || run.Harness == "") && run.Status == domain.ReviewRunRunning {
 			return true
@@ -1800,6 +1853,7 @@ func replaceReviewLatestRun(reviews []PRReviewState, prURL, targetSHA string, ru
 	for i := range reviews {
 		if reviews[i].PRURL == prURL && reviews[i].TargetSHA == targetSHA {
 			reviews[i].LatestRun = &run
+			reviews[i].Stalled = false
 			if run.Status == domain.ReviewRunRunning {
 				reviews[i].Status = ReviewStateRunning
 			}
@@ -2049,11 +2103,9 @@ const (
 	// reviewerBlockedTurnStalled is the failed-run reason when the reviewer
 	// stayed reported blocked without submitting (#501).
 	reviewerBlockedTurnStalled = "reviewer turn stalled on a blocked reviewer without submitting a result"
-	// reviewerRunExpired is the failed-run reason when a pass outlived the run
-	// time budget while nothing verified its turn — a never-picked-up pass on
-	// a hookless, stale-active pane (#502), not a pass a working reviewer
-	// still serves.
-	reviewerRunExpired = "review pass did not submit a result within an hour"
+	reviewerPickupExpired      = "reviewer did not acknowledge pickup within five minutes"
+	reviewPickupGrace          = 5 * time.Minute
+	reviewerRunExpired         = "review pass did not submit a result within an hour"
 )
 
 const (
@@ -2094,6 +2146,15 @@ func (e *Engine) reconcileStalledReviewerTurn(ctx stdctx.Context, review domain.
 			stalledBody = reviewerBlockedTurnStalled
 		}
 	}
+	// A confirmed task occupies this reviewer even when a later trigger
+	// adds a separate batch. A pane heartbeat alone is not pickup.
+	busy := false
+	for _, run := range runs {
+		if run.ReviewID == review.ID && run.Status == domain.ReviewRunRunning && run.StartedAt != nil {
+			busy = true
+			break
+		}
+	}
 	changed := false
 	var errs []error
 	for _, run := range runs {
@@ -2101,17 +2162,33 @@ func (e *Engine) reconcileStalledReviewerTurn(ctx stdctx.Context, review domain.
 			continue
 		}
 		body := stalledBody
-		if body == "" && stale && !run.CreatedAt.IsZero() && now.Sub(run.CreatedAt) >= reviewRunMaxDuration {
-			body = reviewerRunExpired
+		if body == "" {
+			switch {
+			case run.StartedAt == nil && !busy && !run.PickupWaitSince.IsZero() && now.Sub(run.PickupWaitSince) >= reviewPickupGrace:
+				body = reviewerPickupExpired
+			case stale && run.StartedAt != nil && now.Sub(*run.StartedAt) >= reviewRunMaxDuration:
+				body = reviewerRunExpired
+			case stale && run.StartedAt == nil && run.PickupWaitSince.IsZero() && !run.CreatedAt.IsZero() && now.Sub(run.CreatedAt) >= reviewRunMaxDuration:
+				// Legacy reviewers were never asked for an acknowledgement.
+				body = reviewerRunExpired
+			}
 		}
 		if body == "" {
 			continue
 		}
-		if _, err := e.store.UpdateReviewRunResult(ctx, run.ID, domain.ReviewRunFailed, domain.VerdictNone, body, "", "", run.AutoInjectReview); err != nil {
+		var updated bool
+		var err error
+		if run.StartedAt == nil {
+			// A pickup may have committed since the sweep took its snapshot.
+			updated, err = e.store.FailUnstartedReviewRun(ctx, run.ID, body, run.PickupWaitSince)
+		} else {
+			updated, err = e.store.UpdateReviewRunResult(ctx, run.ID, domain.ReviewRunFailed, domain.VerdictNone, body, "", "", run.AutoInjectReview)
+		}
+		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
-		changed = true
+		changed = changed || updated
 	}
 	return changed, errors.Join(errs...)
 }
@@ -2561,6 +2638,36 @@ func mergeReviewerAgentConfig(base, override domain.AgentConfig) domain.AgentCon
 	return base
 }
 
+// reviewerProviderConfig applies the same provider pin or default gateway to
+// every reviewer launch. An independent review has app scope only.
+func (e *Engine) reviewerProviderConfig(ctx stdctx.Context, config domain.AgentConfig, pin string, project domain.ProjectID) domain.AgentConfig {
+	var entries []agentcreds.GatewayEntry
+	if e.providerEntries != nil {
+		entries = e.providerEntries(ctx)
+	}
+	if project == "" {
+		var app []agentcreds.GatewayEntry
+		for _, entry := range entries {
+			if entry.Scope == agentcreds.GatewayScopeApp {
+				app = append(app, entry)
+			}
+		}
+		entries = app
+	}
+	launchEnv := agentcreds.ProviderLaunchEnv(pin, string(project), entries)
+	if len(launchEnv) != 0 {
+		env := make(map[string]string, len(config.Env)+len(launchEnv))
+		for k, v := range config.Env {
+			env[k] = v
+		}
+		for k, v := range launchEnv {
+			env[k] = v
+		}
+		config.Env = env
+	}
+	return config
+}
+
 func (e *Engine) projectReviewerSelection(
 	ctx stdctx.Context,
 	worker domain.SessionRecord,
@@ -2574,27 +2681,8 @@ func (e *Engine) projectReviewerSelection(
 		}
 	}
 	if len(cfg.Reviewers) > 0 {
-		config := cfg.Reviewers[0].AgentConfig
-		// A provider pin or the default gateway entry rides in AgentConfig.Env:
-		// the launcher merges that env into the reviewer process, same transport
-		// as the session launch path. AO no longer writes Claude settings files,
-		// so this overlay is the only channel that carries the configured
-		// gateway to a reviewer.
-		var entries []agentcreds.GatewayEntry
-		if e.providerEntries != nil {
-			entries = e.providerEntries(ctx)
-		}
-		launchEnv := agentcreds.ProviderLaunchEnv(cfg.Reviewers[0].Provider, string(worker.ProjectID), entries)
-		if len(launchEnv) > 0 {
-			env := make(map[string]string, len(config.Env)+len(launchEnv))
-			for key, value := range config.Env {
-				env[key] = value
-			}
-			for key, value := range launchEnv {
-				env[key] = value
-			}
-			config.Env = env
-		}
+		reviewer := cfg.Reviewers[0]
+		config := e.reviewerProviderConfig(ctx, reviewer.AgentConfig, reviewer.Provider, worker.ProjectID)
 		return cfg.Reviewers[0].Harness, config, false, nil
 	}
 	harness, config := cfg.DefaultWorkerReviewer()

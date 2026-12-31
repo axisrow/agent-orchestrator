@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -8,6 +9,8 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
 
 type prIdentity struct {
@@ -36,6 +39,7 @@ func newPRCommand(ctx *commandContext) *cobra.Command {
 		Use:   "pr",
 		Short: "Manage pull requests",
 	}
+	cmd.AddCommand(newPRPassportCommand(ctx))
 	cmd.AddCommand(newPRMergeCommand(ctx))
 	cmd.AddCommand(newPRResolveCommentsCommand(ctx))
 	return cmd
@@ -115,4 +119,38 @@ func normalizePRNumber(raw string) (string, error) {
 		return "", usageError{errors.New("PR number must be a positive integer")}
 	}
 	return strconv.Itoa(n), nil
+}
+
+func newPRPassportCommand(ctx *commandContext) *cobra.Command {
+	var compact bool
+	cmd := &cobra.Command{
+		Use:   "passport <pr-url>",
+		Short: "Print recorded worker and review provenance as JSON (read-only)",
+		Args:  usageArgs(cobra.ExactArgs(1)),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			host, owner, repo, n, err := cliParsePRURL(strings.TrimSpace(args[0]))
+			if err != nil {
+				return usageError{errors.New("expected a full PR or merge request URL")}
+			}
+			ref := cliPRURLFromParts(host, owner, repo, n)
+			var report json.RawMessage
+			if err := ctx.getJSON(cmd.Context(), "prs/"+strconv.Itoa(n)+"/passport?prUrl="+url.QueryEscape(ref), &report); err != nil {
+				return err
+			}
+			if compact {
+				var p domain.PRPassport
+				if err := json.Unmarshal(report, &p); err != nil {
+					return err
+				}
+				summary, err := p.Summary(n)
+				if err != nil {
+					return err
+				}
+				return writeJSON(cmd.OutOrStdout(), summary)
+			}
+			return writeJSON(cmd.OutOrStdout(), report)
+		},
+	}
+	cmd.Flags().BoolVar(&compact, "compact", false, "Print a head-bound summary without worker identifiers")
+	return cmd
 }

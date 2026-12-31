@@ -1,7 +1,6 @@
 package claudecode
 
 import (
-	"regexp"
 	"strings"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/terminalui"
@@ -41,10 +40,6 @@ func (p *Plugin) DetectTerminalActivity(output string) (domain.ActivityState, bo
 	}
 	return "", false
 }
-
-// claudeRefusedTurnCodeRe matches the HTTP status of a refused turn in the
-// banner row. Word-bounded: a longer number in the same row cannot match.
-var claudeRefusedTurnCodeRe = regexp.MustCompile(`\b429\b`)
 
 // claudeApiErrorFrameVisible reports Claude's API-error banner as the CURRENT
 // turn's last row: the window directly above the current composer's upper
@@ -96,5 +91,5 @@ func claudeApiErrorFrameVisible(output string) bool {
 	if !strings.Contains(window, "api error") {
 		return false
 	}
-	return strings.Contains(window, "resend your message") || claudeRefusedTurnCodeRe.MatchString(window)
+	return strings.Contains(window, "resend your message") || domain.ParseTurnErrorStatus(window) == 429
 }

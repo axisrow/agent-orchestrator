@@ -617,3 +617,51 @@ func waitForOutput(t *testing.T, r *Runtime, h ports.RuntimeHandle, want string,
 	}
 	return out
 }
+
+func TestStandaloneReviewTMUXIsolation(t *testing.T) {
+	bin, err := exec.LookPath("tmux")
+	if err != nil {
+		t.Skip("tmux unavailable")
+	}
+	// Keep both servers entirely separate from the developer's sockets.
+	root, err := os.MkdirTemp("/tmp", "ao-pr-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	t.Setenv("TMUX_TMPDIR", root)
+	t.Setenv("AO_GITHUB_TOKEN", "daemon-fixture")
+	t.Setenv("GH_TOKEN", "cli-fixture")
+	t.Setenv("GITHUB_TOKEN", "github-fixture")
+	const id = "review-pr-52850fe8-6b1c-41ab-afc3-0afc52bab416"
+	for _, socket := range []string{"workers", "ao-" + id} {
+		t.Cleanup(func() { _ = exec.Command(bin, "-L", socket, "kill-server").Run() })
+	}
+	if err := exec.Command(bin, "-L", "workers", "-f", os.DevNull, "new-session", "-d", "-s", "working", "sleep 30").Run(); err != nil {
+		t.Fatal(err)
+	}
+	opts := Options{Binary: bin, SocketName: "workers"}
+	r := New(opts)
+	h, err := r.Create(t.Context(), ports.RuntimeConfig{
+		SessionID: id, WorkspacePath: root,
+		Env: map[string]string{"AO_REVIEW_STANDALONE_RUN_ID": "run", "AO_SUPERVISED_PROCESS": "1", "ANTHROPIC_AUTH_TOKEN": "model-fixture"},
+		Argv: []string{"/bin/sh", "-c", `
+			test -z "$AO_GITHUB_TOKEN$GH_TOKEN$GITHUB_TOKEN" &&
+			test "$ANTHROPIC_AUTH_TOKEN" = model-fixture &&
+			! tmux show-environment -g | grep -Eq '^(AO_GITHUB_TOKEN|GH_TOKEN|GITHUB_TOKEN)=' &&
+			/bin/sh -c 'test -z "$AO_GITHUB_TOKEN$GH_TOKEN$GITHUB_TOKEN"' &&
+			echo isolated || echo leaked`},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(waitForOutput(t, r, h, "isolated", 5*time.Second), "isolated") {
+		t.Fatal("reviewer or server exposed the publication credential")
+	}
+	if err := New(opts).Destroy(t.Context(), h); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.Command(bin, "-L", "workers", "has-session", "-t", "working").Run(); err != nil {
+		t.Fatal("lost worker session")
+	}
+}

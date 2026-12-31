@@ -117,6 +117,19 @@ func TestSessionKanbanIgnoresPassesForAnEarlierHead(t *testing.T) {
 	}
 }
 
+// Raw hook-fact blobs pinning the lifecycle wire keys the Kanban parent fact
+// reads: launchId fences the launch, parentState is the parent turn's own
+// state, children say which subagents run.
+var (
+	childRunningFacts  = `{"launchId":"launch-1","parentState":"idle","children":{"child-1":{"running":true,"at":1}}}`
+	parentActiveFacts  = `{"launchId":"launch-1","parentState":"active"}`
+	earlierLaunchFacts = `{"launchId":"launch-0","parentState":"idle"}`
+	brokenFacts        = `{"launchId":"launch-1","parentState":`
+	// Valid JSON, wrong-typed child entry: the lifecycle decode rejects it as
+	// damaged, so the Kanban fact must fall back the same way.
+	wrongChildFacts = `{"launchId":"launch-1","parentState":"idle","children":{"child-1":{"running":"yes"}}}`
+)
+
 func TestSessionListDerivesDisplayStatus(t *testing.T) {
 	for _, tt := range []struct {
 		name   string
@@ -166,6 +179,177 @@ func TestSessionListDerivesDisplayStatus(t *testing.T) {
 			want: contract.DisplayFixingCI,
 		},
 		{
+			name: "an idle parent with a running claude subagent is not fixing ci",
+			record: domain.SessionRecord{
+				ID: "mer-1", ProjectID: "mer", Harness: domain.HarnessClaudeCode,
+				AutoInjectCI: true,
+				Activity:     domain.Activity{State: domain.ActivityActive},
+				Metadata: domain.SessionMetadata{
+					RuntimeLaunchID:     "launch-1",
+					ClaudeActivityFacts: childRunningFacts,
+				},
+			},
+			pr: &domain.PRFacts{
+				URL: "pr1", HeadSHA: "head1",
+				CI: domain.CIFailing,
+			},
+			want: contract.DisplayCIFailing,
+		},
+		{
+			name: "an active claude parent keeps fixing ci",
+			record: domain.SessionRecord{
+				ID: "mer-1", ProjectID: "mer", Harness: domain.HarnessClaudeCode,
+				AutoInjectCI: true,
+				Activity:     domain.Activity{State: domain.ActivityActive},
+				Metadata: domain.SessionMetadata{
+					RuntimeLaunchID:     "launch-1",
+					ClaudeActivityFacts: parentActiveFacts,
+				},
+			},
+			pr: &domain.PRFacts{
+				URL: "pr1", HeadSHA: "head1",
+				CI: domain.CIFailing,
+			},
+			want: contract.DisplayFixingCI,
+		},
+		{
+			name: "hook facts from an earlier launch do not speak for this one",
+			record: domain.SessionRecord{
+				ID: "mer-1", ProjectID: "mer", Harness: domain.HarnessClaudeCode,
+				AutoInjectCI: true,
+				Activity:     domain.Activity{State: domain.ActivityActive},
+				Metadata: domain.SessionMetadata{
+					RuntimeLaunchID:     "launch-1",
+					ClaudeActivityFacts: earlierLaunchFacts,
+				},
+			},
+			pr: &domain.PRFacts{
+				URL: "pr1", HeadSHA: "head1",
+				CI: domain.CIFailing,
+			},
+			want: contract.DisplayFixingCI,
+		},
+		{
+			name: "a damaged hook blob reads as the worker's own activity",
+			record: domain.SessionRecord{
+				ID: "mer-1", ProjectID: "mer", Harness: domain.HarnessClaudeCode,
+				AutoInjectCI: true,
+				Activity:     domain.Activity{State: domain.ActivityActive},
+				Metadata: domain.SessionMetadata{
+					RuntimeLaunchID:     "launch-1",
+					ClaudeActivityFacts: brokenFacts,
+				},
+			},
+			pr: &domain.PRFacts{
+				URL: "pr1", HeadSHA: "head1",
+				CI: domain.CIFailing,
+			},
+			want: contract.DisplayFixingCI,
+		},
+		{
+			name: "a valid json blob with a wrong-typed child field is damaged",
+			record: domain.SessionRecord{
+				ID: "mer-1", ProjectID: "mer", Harness: domain.HarnessClaudeCode,
+				AutoInjectCI: true,
+				Activity:     domain.Activity{State: domain.ActivityActive},
+				Metadata: domain.SessionMetadata{
+					RuntimeLaunchID:     "launch-1",
+					ClaudeActivityFacts: wrongChildFacts,
+				},
+			},
+			pr: &domain.PRFacts{
+				URL: "pr1", HeadSHA: "head1",
+				CI: domain.CIFailing,
+			},
+			want: contract.DisplayFixingCI,
+		},
+		{
+			name: "an idle parent with a running codex subagent is not fixing ci",
+			record: domain.SessionRecord{
+				ID: "mer-1", ProjectID: "mer", Harness: domain.HarnessCodex,
+				AutoInjectCI: true,
+				Activity:     domain.Activity{State: domain.ActivityActive},
+				Metadata: domain.SessionMetadata{
+					RuntimeLaunchID:    "launch-1",
+					CodexActivityFacts: childRunningFacts,
+				},
+			},
+			pr: &domain.PRFacts{
+				URL: "pr1", HeadSHA: "head1",
+				CI: domain.CIFailing,
+			},
+			want: contract.DisplayCIFailing,
+		},
+		{
+			name: "an active codex parent keeps fixing ci",
+			record: domain.SessionRecord{
+				ID: "mer-1", ProjectID: "mer", Harness: domain.HarnessCodex,
+				AutoInjectCI: true,
+				Activity:     domain.Activity{State: domain.ActivityActive},
+				Metadata: domain.SessionMetadata{
+					RuntimeLaunchID:    "launch-1",
+					CodexActivityFacts: parentActiveFacts,
+				},
+			},
+			pr: &domain.PRFacts{
+				URL: "pr1", HeadSHA: "head1",
+				CI: domain.CIFailing,
+			},
+			want: contract.DisplayFixingCI,
+		},
+		{
+			name: "a blocked worker outranks the loop even with a running subagent",
+			record: domain.SessionRecord{
+				ID: "mer-1", ProjectID: "mer", Harness: domain.HarnessClaudeCode,
+				AutoInjectCI: true,
+				Activity:     domain.Activity{State: domain.ActivityBlocked},
+				Metadata: domain.SessionMetadata{
+					RuntimeLaunchID:     "launch-1",
+					ClaudeActivityFacts: childRunningFacts,
+				},
+			},
+			pr: &domain.PRFacts{
+				URL: "pr1", HeadSHA: "head1",
+				CI: domain.CIFailing,
+			},
+			want: contract.DisplayBlocked,
+		},
+		{
+			name: "an exited worker outranks the loop even with a running subagent",
+			record: domain.SessionRecord{
+				ID: "mer-1", ProjectID: "mer", Harness: domain.HarnessClaudeCode,
+				AutoInjectCI: true,
+				Activity:     domain.Activity{State: domain.ActivityExited},
+				Metadata: domain.SessionMetadata{
+					RuntimeLaunchID:     "launch-1",
+					ClaudeActivityFacts: childRunningFacts,
+				},
+			},
+			pr: &domain.PRFacts{
+				URL: "pr1", HeadSHA: "head1",
+				CI: domain.CIFailing,
+			},
+			want: contract.DisplayExited,
+		},
+		{
+			name: "an idle parent with a running subagent is not addressing comments",
+			record: domain.SessionRecord{
+				ID: "mer-1", ProjectID: "mer", Harness: domain.HarnessClaudeCode,
+				AutoInjectReview: true,
+				Activity:         domain.Activity{State: domain.ActivityActive},
+				Metadata: domain.SessionMetadata{
+					RuntimeLaunchID:     "launch-1",
+					ClaudeActivityFacts: childRunningFacts,
+				},
+			},
+			pr: &domain.PRFacts{
+				URL: "pr1", HeadSHA: "head1",
+				ReviewComments:   true,
+				ExternalComments: true,
+			},
+			want: contract.DisplayCommented,
+		},
+		{
 			name:   "a merged pr reports the merge",
 			record: domain.SessionRecord{ID: "mer-1", ProjectID: "mer"},
 			pr:     &domain.PRFacts{URL: "pr1", HeadSHA: "head1", Merged: true},
@@ -188,6 +372,33 @@ func TestSessionListDerivesDisplayStatus(t *testing.T) {
 				t.Fatalf("display status = %q, want %q", got.DisplayStatus, tt.want)
 			}
 		})
+	}
+}
+
+// List must read the same launch-scoped parent facts Get reads: a running
+// subagent alone keeps the card active, but nobody is fixing CI.
+func TestSessionListSubagentOnlyActivityIsNotFixingCI(t *testing.T) {
+	st := newFakeStore()
+	st.sessions["mer-1"] = domain.SessionRecord{
+		ID: "mer-1", ProjectID: "mer", Harness: domain.HarnessClaudeCode,
+		AutoInjectCI: true,
+		Activity:     domain.Activity{State: domain.ActivityActive},
+		Metadata: domain.SessionMetadata{
+			RuntimeLaunchID:     "launch-1",
+			ClaudeActivityFacts: childRunningFacts,
+		},
+	}
+	st.pr["mer-1"] = domain.PRFacts{URL: "pr1", HeadSHA: "head1", CI: domain.CIFailing}
+
+	list, err := (&Service{store: st}).List(context.Background(), ListFilter{ProjectID: "mer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 || list[0].DisplayStatus != contract.DisplayCIFailing {
+		t.Fatalf("display status = %+v, want %q", list, contract.DisplayCIFailing)
+	}
+	if list[0].KanbanColumn != domain.KanbanValidating {
+		t.Fatalf("kanban column = %q, want %q", list[0].KanbanColumn, domain.KanbanValidating)
 	}
 }
 
