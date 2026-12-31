@@ -368,6 +368,36 @@ func TestReconciliationAfterRestartAndBoundedRecovery(t *testing.T) {
 	}
 }
 
+func TestManualReconcileRecordsChangesWithoutWakingExecutor(t *testing.T) {
+	f := setup(t)
+	f.result = defect()
+	f.postError = bot.ErrUnavailable
+	f.cmd(bot.Review)
+	f.step(true)
+	f.phase("publishing")
+
+	f.found = bot.Proof{ID: "98", ActorID: scope.ActorID, State: "CHANGES_REQUESTED", Commit: f.target.Head}
+	f.cmd("reconcile")
+	f.boot()
+	f.step(true)
+	if f.resolves != 0 || f.deliveries != 0 {
+		t.Fatalf("read-only reconciliation resolved %d executors and sent %d messages", f.resolves, f.deliveries)
+	}
+	f.boot()
+	f.step(false)
+	j := f.jobs()[0]
+	if j.Run.PublishState != domain.ReviewPublishPublished || j.Run.GithubReviewID != "98" || j.Routing != "blocked" {
+		t.Fatal(j)
+	}
+
+	f.cmd("retry delivery")
+	f.step(true)
+	f.phase("complete")
+	if f.calls != 1 || f.posts != 1 || f.retries != 0 || f.reads != 1 || f.deliveries != 1 {
+		t.Fatal(f.calls, f.posts, f.retries, f.reads, f.deliveries)
+	}
+}
+
 func TestDeliveryOnlyToOriginAndUncertainNeverResent(t *testing.T) {
 	for _, tc := range []string{"ok", "missing", "uncertain"} {
 		t.Run(tc, func(t *testing.T) {
