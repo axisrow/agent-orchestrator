@@ -850,6 +850,8 @@ type fakeAgent struct {
 	loadUpdateBatches [][]acpsdk.SessionUpdate
 	blockLoadCall     int
 	blockResume       bool
+	blockInitialize   bool
+	onInitialize      func()
 	loadStarted       chan struct{}
 	failLoadFrom      int   // LoadSession calls >= this number return failLoadErr
 	failLoadErr       error // the SDK coerces a plain error into -32603
@@ -1026,12 +1028,20 @@ func (a *fakeAgent) Authenticate(_ context.Context, params acpsdk.AuthenticateRe
 	a.mu.Unlock()
 	return acpsdk.AuthenticateResponse{}, nil
 }
-func (a *fakeAgent) Initialize(_ context.Context, params acpsdk.InitializeRequest) (acpsdk.InitializeResponse, error) {
+func (a *fakeAgent) Initialize(ctx context.Context, params acpsdk.InitializeRequest) (acpsdk.InitializeResponse, error) {
 	a.mu.Lock()
 	a.initParams = params
 	initErr := a.initErr
 	caps := a.capabilities
+	block, onInitialize := a.blockInitialize, a.onInitialize
 	a.mu.Unlock()
+	if onInitialize != nil {
+		onInitialize()
+	}
+	if block {
+		<-ctx.Done()
+		return acpsdk.InitializeResponse{}, ctx.Err()
+	}
 	if initErr != nil {
 		return acpsdk.InitializeResponse{}, initErr
 	}
@@ -5698,4 +5708,50 @@ func TestACPHistoryReplaySplitsIDLessPromptsAfterAnswers(t *testing.T) {
 	if !reflect.DeepEqual(turns, want) {
 		t.Fatalf("replayed turns = %+v, want %+v", turns, want)
 	}
+}
+
+func TestACPDriverResumeInterruptedInitialize(t *testing.T) {
+	resume := func(t *testing.T, ctx context.Context, agent *fakeAgent) error {
+		t.Helper()
+		driver := New(Config{
+			Harness:      domain.HarnessClaudeCode,
+			Capabilities: ports.ChatCapabilities{ports.ChatCapabilityStreaming: true},
+			Probe:        func(context.Context) error { return nil },
+			Launch:       func(context.Context, LaunchConfig) (Launch, error) { return Launch{Command: "fake"}, nil },
+		}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		driver.useTestProcess(fakeSpawn(agent))
+		_, err := driver.Resume(ctx, ports.ChatResumeConfig{
+			ProviderConversationID: "provider-session-1",
+			WorkspacePath:          t.TempDir(),
+		})
+		return err
+	}
+	t.Run("deadline", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		err := resume(t, ctx, &fakeAgent{blockInitialize: true})
+		if !errors.Is(err, ports.ErrChatResumeFailed) || !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ports.ErrChatDriverIncompatible) {
+			t.Fatalf("Resume error = %v, want a typed resume timeout", err)
+		}
+	})
+	t.Run("cancellation", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		err := resume(t, ctx, &fakeAgent{blockInitialize: true, onInitialize: cancel})
+		if !errors.Is(err, context.Canceled) || errors.Is(err, ports.ErrChatResumeFailed) || errors.Is(err, ports.ErrChatDriverIncompatible) || errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Resume error = %v, want cancellation without a resume failure", err)
+		}
+	})
+	t.Run("authentication refusal", func(t *testing.T) {
+		err := resume(t, context.Background(), &fakeAgent{initErr: acpsdk.NewAuthRequired(nil)})
+		if !errors.Is(err, ports.ErrChatAuthRequired) || errors.Is(err, ports.ErrChatResumeFailed) || errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Resume error = %v, want the provider's authentication refusal", err)
+		}
+	})
+	t.Run("protocol refusal", func(t *testing.T) {
+		err := resume(t, context.Background(), &fakeAgent{initErr: acpsdk.NewInvalidParams(nil)})
+		if !errors.Is(err, ports.ErrChatDriverIncompatible) || errors.Is(err, ports.ErrChatResumeFailed) || errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Resume error = %v, want the provider's protocol refusal", err)
+		}
+	})
 }

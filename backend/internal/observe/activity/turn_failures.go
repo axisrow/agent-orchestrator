@@ -242,7 +242,7 @@ func (o *TurnFailureObserver) reconcile(ctx context.Context, session domain.Turn
 	// the hook pipeline knows about; its transcript may still end in a
 	// completed turn (the ask rides on the turn's final message), and only a
 	// hook or the user may lift that state.
-	if watch.end.Completed && session.Activity.State != domain.ActivityActive {
+	if (watch.end.Completed || watch.end.FailureClass == domain.TurnFailureClassDNS) && session.Activity.State != domain.ActivityActive {
 		return
 	}
 	key := turnFailureKey{launchID: session.RuntimeLaunchID, at: watch.end.At.UnixNano()}
@@ -264,6 +264,8 @@ func (o *TurnFailureObserver) reconcile(ctx context.Context, session domain.Turn
 		event, what = TurnInterruptEvent, "was interrupted"
 	case watch.end.Completed:
 		event, what = TurnCompletionEvent, "completed"
+	case session.Harness == domain.HarnessClaudeCode && watch.end.FailureClass == domain.TurnFailureClassDNS:
+		failure = &domain.TurnFailure{At: watch.end.At, Source: domain.TurnFailureSourceTranscript, Class: domain.TurnFailureClassDNS, Status: domain.TurnDiagIdentified}
 	default:
 		failure = &domain.TurnFailure{
 			At:     watch.end.At,

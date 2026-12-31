@@ -142,18 +142,20 @@ func TestDuplicateSubmissionsKeepOneRowPerTask(t *testing.T) {
 				t.Fatalf("replay %d returned row %d as %s with plan %+v, want %s with its stored facts", round, i, item.ID, item.Plan, plan[i].ID)
 			}
 		}
-		assertDurablePlan(t, store, plan)
+		byHost := map[string]int{}
+		for _, row := range assertDurablePlan(t, store, plan) {
+			if row.Plan == nil || len(row.Plan.AllowedHosts) != 1 {
+				t.Fatalf("replay %d: stored row %s needs exactly one allowed host, got plan %+v", round, row.ID, row.Plan)
+			}
+			byHost[row.Plan.AllowedHosts[0]]++
+		}
+		if want := map[string]int{"linux-1": 51, "mac-1": 51, "win-1": 48}; !maps.Equal(byHost, want) {
+			t.Fatalf("replay %d: stored host counts %v, want %v", round, byHost, want)
+		}
 	}
 	rollup, err := store.BatchIntakeRollup(ctx, intakeBatch)
 	if err != nil || rollup != (domain.BatchIntakeRollup{Pending: 150}) {
 		t.Fatalf("rollup = %+v err=%v", rollup, err)
-	}
-	byHost := map[string]int{}
-	for _, task := range synthTasks() {
-		byHost[hostOf(task.OS).ID]++
-	}
-	if want := map[string]int{"linux-1": 51, "mac-1": 51, "win-1": 48}; !maps.Equal(byHost, want) {
-		t.Fatalf("allowed host per task %v, want %v", byHost, want)
 	}
 }
 
@@ -252,6 +254,22 @@ func TestBatchSurvivesReconnectAndStaleAttemptCannotComplete(t *testing.T) {
 	}
 
 	afterRestart := intakeNow.Add(2 * time.Minute)
+	// An expired lease is not proof of no effect: the row stays claimed
+	// until the explicitly confirmed no-effect release returns it to
+	// pending, and only then is it retried as attempt two.
+	if n, err := store.CountClaimedBatchIntakeItems(ctx); err != nil || n != 1 {
+		t.Fatalf("claimed count after reconnect = %d err=%v, want the expired lease held", n, err)
+	}
+	held, ok, err := store.GetBatchIntakeItem(ctx, claims[4].ID)
+	if err != nil || !ok || held.Status != domain.BatchIntakeClaimed || held.AttemptCount != 1 {
+		t.Fatalf("expired lease must stay claimed: %#v ok=%v err=%v", held, ok, err)
+	}
+	if released, err := store.ReleaseBatchIntakeItem(ctx, held.ID, held.AttemptCount, "lease expired without confirmed effect", afterRestart); err != nil || !released {
+		t.Fatalf("explicit no-effect release: %v %v", released, err)
+	}
+	if n, err := store.CountClaimedBatchIntakeItems(ctx); err != nil || n != 0 {
+		t.Fatalf("claimed count after explicit release = %d err=%v, want zero", n, err)
+	}
 	current, ok, err := store.ClaimNextBatchIntakeItem(ctx, afterRestart, afterRestart.Add(time.Minute))
 	if err != nil || !ok || current.ID != claims[4].ID || current.AttemptCount != 2 {
 		t.Fatalf("expired lease: ok=%v id=%s attempt=%d err=%v, want %s as attempt 2", ok, current.ID, current.AttemptCount, err, claims[4].ID)
@@ -294,5 +312,54 @@ func TestBatchSurvivesReconnectAndStaleAttemptCannotComplete(t *testing.T) {
 	rollup, err = store.BatchIntakeRollup(ctx, intakeBatch)
 	if want := (domain.BatchIntakeRollup{Pending: 145, Done: 4, Failed: 1}); err != nil || rollup != want {
 		t.Fatalf("final rollup = %+v err=%v, want %+v", rollup, err, want)
+	}
+}
+
+func TestSettledBatchIsTerminalUnderClaimAndReplay(t *testing.T) {
+	store, dir := openIntakeStore(t)
+	ctx := context.Background()
+	plan := intakePlan(synthTasks())
+	if _, err := store.EnqueueBatchIntake(ctx, plan); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+
+	at := intakeNow
+	for i := range plan {
+		at = at.Add(time.Second)
+		item, ok, err := store.ClaimNextBatchIntakeItem(ctx, at, at.Add(time.Minute))
+		if err != nil || !ok || item.ID != plan[i].ID || item.AttemptCount != 1 {
+			t.Fatalf("claim %d: ok=%v id=%s attempt=%d err=%v, want %s once in stored order", i, ok, item.ID, item.AttemptCount, err, plan[i].ID)
+		}
+		if applied, err := store.CompleteBatchIntakeItem(ctx, item.ID, item.AttemptCount, newIntakeSession(t, store), at); err != nil || !applied {
+			t.Fatalf("complete %s: applied=%v err=%v", item.ID, applied, err)
+		}
+	}
+
+	settled, err := store.ListBatchIntakeItems(ctx, intakeBatch)
+	if err != nil || len(settled) != 150 {
+		t.Fatalf("settled rows before replay: n=%d err=%v, want 150", len(settled), err)
+	}
+	if _, ok, err := store.ClaimNextBatchIntakeItem(ctx, at.Add(time.Hour), at.Add(2*time.Hour)); err != nil || ok {
+		t.Fatalf("claim of a settled batch: ok=%v err=%v, want nothing claimable", ok, err)
+	}
+	if _, err := store.EnqueueBatchIntake(ctx, plan); err != nil {
+		t.Fatalf("replay of a settled plan: %v", err)
+	}
+
+	store = reopenIntakeStore(t, store, dir)
+	rows, err := store.ListBatchIntakeItems(ctx, intakeBatch)
+	if err != nil || len(rows) != 150 {
+		t.Fatalf("rows after replay: n=%d err=%v, want 150", len(rows), err)
+	}
+	if rollup, err := store.BatchIntakeRollup(ctx, intakeBatch); err != nil || rollup != (domain.BatchIntakeRollup{Done: 150}) {
+		t.Fatalf("settled rollup after replay = %+v err=%v, want 150 done", rollup, err)
+	}
+	for i, row := range rows {
+		if !reflect.DeepEqual(row, settled[i]) {
+			t.Fatalf("row %s changed across replay and reopen: before %+v, after %+v", row.ID, settled[i], row)
+		}
+	}
+	if _, ok, err := store.ClaimNextBatchIntakeItem(ctx, at.Add(3*time.Hour), at.Add(4*time.Hour)); err != nil || ok {
+		t.Fatalf("claim after replay and reopen: ok=%v err=%v, want still nothing claimable", ok, err)
 	}
 }

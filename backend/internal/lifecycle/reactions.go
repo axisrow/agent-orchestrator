@@ -129,6 +129,7 @@ type reactionState struct {
 	// retry the store — leaving the stale "conflicting" signature on disk to
 	// suppress the nudge after a restart. Cleared once the write lands.
 	pendingRearm map[string]bool
+	replay       map[string]*reviewReplay
 	// sending holds one lock per dedup key, taken across a key's whole
 	// check-send-record span, so mu is free while a nudge is written and a
 	// send wedged on one session's pane does not hold up other sessions'.
@@ -136,7 +137,7 @@ type reactionState struct {
 }
 
 func newReactionState() reactionState {
-	return reactionState{seen: map[string]string{}, attempts: map[string]int{}, loaded: map[string]bool{}, pendingRearm: map[string]bool{}, sending: map[string]*sync.Mutex{}}
+	return reactionState{replay: map[string]*reviewReplay{}, seen: map[string]string{}, attempts: map[string]int{}, loaded: map[string]bool{}, pendingRearm: map[string]bool{}, sending: map[string]*sync.Mutex{}}
 }
 
 // lockKey takes key's send lock and returns its unlock.
@@ -156,6 +157,7 @@ func (r *reactionState) lockKey(key string) func() {
 // Keeping the schema explicit (and stable) lets the daemon restart and resume
 // the existing dedup state without re-nudging an agent.
 type reactionPayload struct {
+	Replay   *reviewReplay     `json:"reviewReplay,omitempty"`
 	Seen     map[string]string `json:"seen,omitempty"`
 	Attempts map[string]int    `json:"attempts,omitempty"`
 }
@@ -199,6 +201,13 @@ func (m *Manager) ApplyPRObservation(ctx context.Context, id domain.SessionID, o
 	// PR row before calling lifecycle, so the store already reflects this
 	// transition when sessionComplete reads it.
 	if o.Merged || o.Closed {
+		// A settled PR ends its watches silently: CI is moot for a merged or
+		// closed PR. This runs on every settled observation — the observer
+		// poll and the API merge's synthetic observation alike — so a watch
+		// cannot outlive the PR it watches.
+		if err := m.closePRSubscriptionsOnSettled(ctx, o.URL, prIdentity(o)); err != nil {
+			slog.Default().Warn("lifecycle: close PR watches on settled PR", "pr", o.URL, "err", err)
+		}
 		rec, ok, err := m.store.GetSession(ctx, id)
 		if err != nil || !ok {
 			return err
@@ -247,7 +256,7 @@ func (m *Manager) ApplyPRObservation(ctx context.Context, id domain.SessionID, o
 	// the nudge send loop (returned as rearmErr) so a persist failure here cannot
 	// discard CI/review nudges an unstable PR still queues below.
 	var rearmErr error
-	if mergeabilityClearsConflict(o.Mergeability) {
+	if mergeabilityClearsConflict(o.Mergeability, o.ProviderMergeable, o.ProviderMergeStateStatus) {
 		rearmErr = m.rearmMergeConflict(ctx, o.URL)
 	}
 	// A genuinely dead session — terminated, or its pane already exited to a
@@ -324,51 +333,12 @@ func (m *Manager) ApplyPRObservation(ctx context.Context, id domain.SessionID, o
 		if err != nil {
 			return fmt.Errorf("list persisted reviews for %s: %w", o.URL, err)
 		}
-		comments, err := m.store.ListPRComments(ctx, o.URL)
+		n, err := m.reviewCommentNudge(ctx, o)
 		if err != nil {
-			return fmt.Errorf("list persisted comments for %s: %w", o.URL, err)
+			return err
 		}
-		// The worker posts with the PR author's account, so its own replies
-		// ("Fixed in abc123") come back as review comments; never inject them.
-		// Unknown author (no PR row yet): nothing is filtered.
-		var prAuthor string
-		if pr, ok, err := m.store.GetPR(ctx, o.URL); err == nil && ok {
-			prAuthor = pr.Author
-		}
-		// This identity is delivered exclusively through its verified-origin route.
-		for i, c := range comments {
-			if m.nativeBotReview(o.URL, c.Author, c.IsBot) {
-				comments[i].AutoInjectReview = false
-			}
-		}
-		o.Comments = prCommentObservations(withoutPRAuthorReplies(comments, prAuthor))
-
-		if hasUnresolvedComments(o.Comments) {
-			// One digest per PR, not one message per comment: every nudge carries
-			// the full preamble and closing boilerplate, so N comments meant N
-			// separate walls in the agent's chat (#60). All injectable comments
-			// ride in one message, so the #5640 attempt-budget starvation (a
-			// shared slot starving later comments) cannot happen either.
-			injectable := make([]ports.PRCommentObservation, 0, len(o.Comments))
-			for _, comment := range unresolvedReviewComments(o.Comments) {
-				if comment.AutoInjectReview {
-					injectable = append(injectable, comment)
-				}
-			}
-			if len(injectable) > 0 {
-				msg := formatReviewCommentsMessage(injectable)
-				if ident != "your PR" {
-					msg = strings.Replace(msg, "your PR", ident, 1)
-				}
-				if o.URL != "" {
-					msg += "\nPR: " + domain.SanitizeControlChars(o.URL)
-				}
-				sig := reviewCommentsSignature(injectable)
-				if sig == "" {
-					sig = string(o.Review)
-				}
-				nudges = append(nudges, pendingNudge{key: "review-comments:" + o.URL, sig: sig, msg: msg, maxAttempts: reviewMaxNudge})
-			}
+		if n != nil {
+			nudges = append(nudges, *n)
 		}
 
 		if o.Review == domain.ReviewChangesRequest {
@@ -480,18 +450,30 @@ func mergeConflictKey(prURL string) string { return "merge-conflict:" + prURL }
 // establishes that a PR is no longer conflicting, which is what re-arms its
 // merge-conflict nudge (#4528).
 //
-// Only states the provider actually computed count. `unknown` is the transient
-// GitHub reports while it recomputes mergeability after a push or a retarget;
-// re-arming on it would defeat the dedup entirely, since a conflict that never
-// went away flaps unknown → conflicting and would re-nudge on every poll.
-// `blocked` is excluded on the same grounds even though it is not literally a
-// conflict: the observer synthesizes it locally from draft / failing-CI /
-// changes-requested facts (see mergeabilityFromProviderFacts), so it is reported
-// even while provider mergeability is still unknown and cannot be read as proof
-// the conflict is gone. `mergeable` and `unstable` both require a computed
-// provider rollup that ruled conflicts out first, so both are definitive.
-func mergeabilityClearsConflict(state domain.Mergeability) bool {
-	return state == domain.MergeMergeable || state == domain.MergeUnstable
+// `mergeable` and `unstable` both require a computed provider rollup that ruled
+// conflicts out. `blocked` (draft, failing CI, review_required, changes_requested,
+// branch protection) and `unknown` do not prove a conflict is gone on their own
+// because the observer synthesizes `blocked` even while the provider is still
+// recomputing mergeability (`UNKNOWN` / `checking`); they clear a conflict only
+// when the provider's raw mergeability explicitly confirms a clean merge
+// (GitHub `MERGEABLE`, GitLab `can_be_merged` / `mergeable`) (upstream #13524).
+func mergeabilityClearsConflict(state domain.Mergeability, providerMergeable, providerMergeState string) bool {
+	if state == domain.MergeConflicting {
+		return false
+	}
+	if state == domain.MergeMergeable || state == domain.MergeUnstable {
+		return true
+	}
+	return providerClearsConflict(providerMergeable) || providerClearsConflict(providerMergeState)
+}
+
+func providerClearsConflict(raw string) bool {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "MERGEABLE", "CAN_BE_MERGED":
+		return true
+	default:
+		return false
+	}
 }
 
 // rearmMergeConflict clears the merge-conflict dedup entry for prURL so a later
@@ -578,6 +560,11 @@ func (m *Manager) ApplySCMObservation(ctx context.Context, id domain.SessionID, 
 		return nil
 	}
 	if err := m.ApplyPRObservation(ctx, id, scmToPRObservation(o)); err != nil {
+		return err
+	}
+	// PR watches evaluate on the observer path, which is the only one carrying
+	// per-commit check attribution (CI and PR head SHAs).
+	if err := m.applyPRSubscriptions(ctx, o); err != nil {
 		return err
 	}
 	ready, err := m.scmObservationReadyToMerge(ctx, o)
@@ -708,18 +695,20 @@ func hasUnresolvedSCMComments(threads []ports.SCMReviewThreadObservation) bool {
 
 func scmToPRObservation(o ports.SCMObservation) ports.PRObservation {
 	pr := ports.PRObservation{
-		Fetched:      o.Fetched,
-		URL:          firstSCMNonEmpty(o.PR.URL, o.PR.HTMLURL),
-		Number:       o.PR.Number,
-		Title:        o.PR.Title,
-		SourceBranch: o.PR.SourceBranch,
-		TargetBranch: o.PR.TargetBranch,
-		Draft:        o.PR.Draft,
-		Merged:       o.PR.Merged,
-		Closed:       o.PR.Closed,
-		CI:           domain.CIState(o.CI.Summary),
-		Review:       domain.ReviewDecision(o.Review.Decision),
-		Mergeability: domain.Mergeability(o.Mergeability.State),
+		Fetched:                  o.Fetched,
+		URL:                      firstSCMNonEmpty(o.PR.URL, o.PR.HTMLURL),
+		Number:                   o.PR.Number,
+		Title:                    o.PR.Title,
+		SourceBranch:             o.PR.SourceBranch,
+		TargetBranch:             o.PR.TargetBranch,
+		Draft:                    o.PR.Draft,
+		Merged:                   o.PR.Merged,
+		Closed:                   o.PR.Closed,
+		CI:                       domain.CIState(o.CI.Summary),
+		Review:                   domain.ReviewDecision(o.Review.Decision),
+		Mergeability:             domain.Mergeability(o.Mergeability.State),
+		ProviderMergeable:        o.PR.ProviderMergeable,
+		ProviderMergeStateStatus: o.PR.ProviderMergeStateStatus,
 	}
 	if pr.CI == "" {
 		pr.CI = domain.CIUnknown
@@ -927,13 +916,114 @@ func prIdentity(o ports.PRObservation) string {
 	return id
 }
 
-func hasUnresolvedComments(comments []ports.PRCommentObservation) bool {
-	for _, c := range comments {
-		if !c.Resolved {
-			return true
+// Keep the old signature until delivery so a cancelled replay cannot
+// make the same comments look new to a different conversation.
+type reviewReplay struct {
+	Session domain.SessionID
+	Launch  string
+	Native  string
+}
+
+func (r *reviewReplay) matches(rec domain.SessionRecord) bool {
+	return rec.ID == r.Session && rec.Metadata.RuntimeLaunchID == r.Launch && rec.Metadata.AgentSessionID == r.Native
+}
+
+// Queue under the same key lock as polling so an older clear cannot
+// overwrite a newer conversation's pending replay.
+func (m *Manager) queueReviewReplay(ctx context.Context, target *reviewReplay, url, key string) (ready bool, err error) {
+	defer m.react.lockKey(key)()
+	current, ok, err := m.store.GetSession(ctx, target.Session)
+	if err != nil || !ok || !target.matches(current) || !current.AutoInjectReview || current.IsTerminated || current.Activity.State == domain.ActivityExited {
+		return false, err
+	}
+	m.react.mu.Lock()
+	defer m.react.mu.Unlock()
+	if !m.react.loaded[url] {
+		if err := m.loadPRSignaturesLocked(ctx, url); err != nil {
+			return false, err
+		}
+		m.react.loaded[url] = true
+	}
+	m.react.replay[url] = target
+	return !current.Activity.State.NeedsInput(), m.persistPRSignaturesLocked(ctx, url)
+}
+
+// Reuse the persisted review digest on native clear, without replaying CI,
+// merge conflicts, or other reactions. A suppressed delivery can retry on poll.
+func (m *Manager) replayReviewComments(ctx context.Context, rec domain.SessionRecord) error {
+	if rec.IsTerminated || rec.Activity.State == domain.ActivityExited || !rec.AutoInjectReview {
+		return nil
+	}
+	prs, err := m.store.ListPRsBySession(ctx, rec.ID)
+	if err != nil {
+		return err
+	}
+	target := &reviewReplay{Session: rec.ID, Launch: rec.Metadata.RuntimeLaunchID, Native: rec.Metadata.AgentSessionID}
+	for _, pr := range prs {
+		if pr.Merged || pr.Closed || pr.URL == "" {
+			continue
+		}
+		n, err := m.reviewCommentNudge(ctx, ports.PRObservation{URL: pr.URL, Number: pr.Number})
+		if err != nil {
+			return err
+		}
+		if n != nil {
+			ready, err := m.queueReviewReplay(ctx, target, pr.URL, n.key)
+			if err != nil {
+				return err
+			}
+			if !ready {
+				continue
+			}
+			if _, err := m.sendOnce(ctx, rec.ID, pr.URL, n.key, n.sig, n.msg, n.maxAttempts, false); err != nil {
+				return err
+			}
 		}
 	}
-	return false
+	return nil
+}
+
+func (m *Manager) reviewCommentNudge(ctx context.Context, o ports.PRObservation) (*pendingNudge, error) {
+	comments, err := m.store.ListPRComments(ctx, o.URL)
+	if err != nil {
+		return nil, fmt.Errorf("list persisted comments for %s: %w", o.URL, err)
+	}
+	// The worker posts with the PR author's account, so its own replies
+	// ("Fixed in abc123") come back as review comments; never inject them.
+	// Unknown author (no PR row yet): nothing is filtered.
+	var prAuthor string
+	if pr, ok, err := m.store.GetPR(ctx, o.URL); err == nil && ok {
+		prAuthor = pr.Author
+	}
+	// This identity is delivered exclusively through its verified-origin route.
+	for i, c := range comments {
+		if m.nativeBotReview(o.URL, c.Author, c.IsBot) {
+			comments[i].AutoInjectReview = false
+		}
+	}
+	o.Comments = prCommentObservations(withoutPRAuthorReplies(comments, prAuthor))
+
+	var injectable []ports.PRCommentObservation
+	for _, comment := range unresolvedReviewComments(o.Comments) {
+		if comment.AutoInjectReview {
+			injectable = append(injectable, comment)
+		}
+	}
+	if len(injectable) == 0 {
+		return nil, nil
+	}
+	msg := formatReviewCommentsMessage(injectable)
+	if ident := prIdentity(o); ident != "your PR" {
+		msg = strings.Replace(msg, "your PR", ident, 1)
+	}
+	if o.URL != "" {
+		msg += "\nPR: " + domain.SanitizeControlChars(o.URL)
+	}
+	sig := reviewCommentsSignature(injectable)
+	if sig == "" {
+		sig = string(o.Review)
+	}
+	return &pendingNudge{key: "review-comments:" + o.URL, sig: sig, msg: msg, maxAttempts: reviewMaxNudge}, nil
 }
 
 func failedPRChecks(checks []ports.PRCheckObservation) []ports.PRCheckObservation {
@@ -1122,7 +1212,13 @@ func (m *Manager) sendOnce(ctx context.Context, id domain.SessionID, prURL, key,
 	if err != nil {
 		return sendOnceAccounted, err
 	}
-	if !due {
+	var replay *reviewReplay
+	if key == "review-comments:"+prURL {
+		m.react.mu.Lock()
+		replay = m.react.replay[prURL]
+		m.react.mu.Unlock()
+	}
+	if !due && replay == nil {
 		if seen {
 			slog.Default().Debug("lifecycle: pr nudge suppressed by signature", "session", id, "pr", prURL, "key", key, "sig_len", len(sig))
 		}
@@ -1143,11 +1239,23 @@ func (m *Manager) sendOnce(ctx context.Context, id domain.SessionID, prURL, key,
 		if !found {
 			return sendOnceSuppressed, nil
 		}
+		if replay != nil {
+			if !replay.matches(rec) {
+				m.react.mu.Lock()
+				defer m.react.mu.Unlock()
+				delete(m.react.replay, prURL)
+				return sendOnceSuppressed, m.persistPRSignaturesLocked(ctx, prURL)
+			}
+			attempts = 0
+		}
 		if !rec.AutoInjectReview {
 			// Settle the key as seen so re-enabling AutoInjectReview later does
 			// not retro-inject suppressed feedback in bulk.
 			m.react.mu.Lock()
 			defer m.react.mu.Unlock()
+			if replay != nil {
+				delete(m.react.replay, prURL)
+			}
 			m.react.seen[key] = sig
 			if prURL != "" {
 				if err := m.persistPRSignaturesLocked(ctx, prURL); err != nil {
@@ -1167,7 +1275,11 @@ func (m *Manager) sendOnce(ctx context.Context, id domain.SessionID, prURL, key,
 	// the write was attempted and stays accounted, matching the pre-guard
 	// behavior.
 	nudge := m.guard.Nudge
-	if urgent {
+	if replay != nil {
+		nudge = func(ctx context.Context, id domain.SessionID, msg string) (sessionguard.Outcome, error) {
+			return m.guard.NudgeIf(ctx, id, msg, func(current domain.SessionRecord) bool { return current.AutoInjectReview && replay.matches(current) })
+		}
+	} else if urgent {
 		// Merge-conflict and CI-failure nudges (the only urgent nudges today)
 		// must still reach a session idle at a needs-input prompt; NudgeUrgent
 		// keeps refusing while a live permission dialog is on screen — including
@@ -1199,6 +1311,9 @@ func (m *Manager) sendOnce(ctx context.Context, id domain.SessionID, prURL, key,
 	m.react.mu.Lock()
 	defer m.react.mu.Unlock()
 	m.react.seen[key] = sig
+	if replay != nil {
+		delete(m.react.replay, prURL)
+	}
 	m.react.attempts[key] = attempts + 1
 	if prURL != "" {
 		if err := m.persistPRSignaturesLocked(ctx, prURL); err != nil {
@@ -1240,6 +1355,9 @@ func (m *Manager) loadPRSignaturesLocked(ctx context.Context, prURL string) erro
 	// the worst case from a swallow is re-firing a nudge once.
 	var p reactionPayload
 	_ = json.Unmarshal([]byte(raw), &p)
+	if p.Replay != nil {
+		m.react.replay[prURL] = p.Replay
+	}
 	for k, v := range p.Seen {
 		if _, ok := m.react.seen[k]; !ok {
 			m.react.seen[k] = v
@@ -1258,7 +1376,7 @@ func (m *Manager) loadPRSignaturesLocked(ctx context.Context, prURL string) erro
 // hold m.react.mu. A failed persist surfaces upward so the in-memory mutation
 // (which the messenger already acted on) is not silently divergent from disk.
 func (m *Manager) persistPRSignaturesLocked(ctx context.Context, prURL string) error {
-	payload := reactionPayload{Seen: map[string]string{}, Attempts: map[string]int{}}
+	payload := reactionPayload{Replay: m.react.replay[prURL], Seen: map[string]string{}, Attempts: map[string]int{}}
 	for k, v := range m.react.seen {
 		if reactionKeyTargetsPR(k, prURL) {
 			payload.Seen[k] = v

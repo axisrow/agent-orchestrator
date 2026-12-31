@@ -183,7 +183,7 @@ func TestSessionHookFlagsRunTheAppImageLink(t *testing.T) {
 		t.Fatal(err)
 	}
 	var cmd []string
-	if err := appendSessionHookFlags(&cmd); err != nil {
+	if err := appendSessionHookFlags(&cmd, ports.PermissionModeDefault); err != nil {
 		t.Fatal(err)
 	}
 	link := filepath.Join(dataDir, "runtime", "ao-current", "ao")
@@ -196,7 +196,7 @@ func TestSessionHookFlagsRunTheAppImageLink(t *testing.T) {
 // asserted literally so accidental format drift fails loudly: Codex parses
 // these values as TOML. The absolute AO executable is load-bearing because
 // Codex invokes hooks through a login shell, which may replace PATH.
-func sessionHookFlags(t *testing.T) []string {
+func sessionHookFlags(t *testing.T, mode ports.PermissionMode) []string {
 	t.Helper()
 	executable, err := os.Executable()
 	if err != nil {
@@ -214,15 +214,19 @@ func sessionHookFlags(t *testing.T) []string {
 		executable = `'` + strings.ReplaceAll(executable, `'`, `'"'"'`) + `'`
 	}
 	prefix := executable + " hooks codex "
-	return []string{
+	flags := []string{
 		"-c", `hooks.SessionStart=[{hooks=[{type="command",command=` + codexTOMLBasicString(prefix+"session-start") + `,timeout=5}]}]`,
 		"-c", `hooks.UserPromptSubmit=[{hooks=[{type="command",command=` + codexTOMLBasicString(prefix+"user-prompt-submit") + `,timeout=5}]}]`,
-		"-c", `hooks.PermissionRequest=[{hooks=[{type="command",command=` + codexTOMLBasicString(prefix+"permission-request") + `,timeout=5}]}]`,
-		"-c", `hooks.PostToolUse=[{hooks=[{type="command",command=` + codexTOMLBasicString(prefix+"post-tool-use") + `,timeout=5}]}]`,
-		"-c", `hooks.SubagentStart=[{hooks=[{type="command",command=` + codexTOMLBasicString(prefix+"subagent-start") + `,timeout=5}]}]`,
-		"-c", `hooks.SubagentStop=[{hooks=[{type="command",command=` + codexTOMLBasicString(prefix+"subagent-stop") + `,timeout=5}]}]`,
-		"-c", `hooks.Stop=[{hooks=[{type="command",command=` + codexTOMLBasicString(prefix+"stop") + `,timeout=5}]}]`,
 	}
+	if mode != ports.PermissionModeAuto {
+		flags = append(flags, "-c", `hooks.PermissionRequest=[{hooks=[{type="command",command=`+codexTOMLBasicString(prefix+"permission-request")+`,timeout=5}]}]`)
+	}
+	return append(flags,
+		"-c", `hooks.PostToolUse=[{hooks=[{type="command",command=`+codexTOMLBasicString(prefix+"post-tool-use")+`,timeout=5}]}]`,
+		"-c", `hooks.SubagentStart=[{hooks=[{type="command",command=`+codexTOMLBasicString(prefix+"subagent-start")+`,timeout=5}]}]`,
+		"-c", `hooks.SubagentStop=[{hooks=[{type="command",command=`+codexTOMLBasicString(prefix+"subagent-stop")+`,timeout=5}]}]`,
+		"-c", `hooks.Stop=[{hooks=[{type="command",command=`+codexTOMLBasicString(prefix+"stop")+`,timeout=5}]}]`,
+	)
 }
 
 func TestExitDetectionUsesAOProcessSupervisor(t *testing.T) {
@@ -378,7 +382,7 @@ func TestGetLaunchCommandBuildsCrossPlatformArgv(t *testing.T) {
 		"-c", "notice.hide_rate_limit_model_nudge=true",
 		"--dangerously-bypass-approvals-and-sandbox",
 	}
-	want = append(want, sessionHookFlags(t)...)
+	want = append(want, sessionHookFlags(t, ports.PermissionModeDefault)...)
 	if runtime.GOOS == "windows" {
 		want = append(want, "--no-alt-screen")
 	}
@@ -432,7 +436,7 @@ func TestGetLaunchCommandWithoutWorkspaceOmitsTrustFlag(t *testing.T) {
 			t.Fatalf("command %#v contains a projects trust flag without a workspace", cmd)
 		}
 	}
-	if !containsSubsequence(cmd, sessionHookFlags(t)) {
+	if !containsSubsequence(cmd, sessionHookFlags(t, ports.PermissionModeDefault)) {
 		t.Fatalf("command %#v missing session hook flags", cmd)
 	}
 }
@@ -605,6 +609,9 @@ func TestGetLaunchCommandMapsApprovalModes(t *testing.T) {
 			if len(tt.want) > 0 && !containsSubsequence(cmd, tt.want) {
 				t.Fatalf("command %#v does not contain %#v", cmd, tt.want)
 			}
+			if !containsSubsequence(cmd, sessionHookFlags(t, tt.permission)) {
+				t.Fatalf("unexpected hooks for %q: %q", tt.permission, cmd)
+			}
 			if tt.notExpected != "" && contains(cmd, tt.notExpected) {
 				t.Fatalf("command %#v contains %q", cmd, tt.notExpected)
 			}
@@ -630,8 +637,12 @@ func TestLocalCodexTrustOnLaunchAndResume(t *testing.T) {
 					t.Errorf("%q unexpected override %q", mode, arg)
 				}
 			}
-			if !containsSubsequence(cmd, sessionHookFlags(t)) {
-				t.Fatal("missing session hooks")
+			if !containsSubsequence(cmd, sessionHookFlags(t, mode)) {
+				t.Fatalf("missing session hooks for %q", mode)
+			}
+			permissionHook := strings.Contains(strings.Join(cmd, " "), "hooks.PermissionRequest=")
+			if permissionHook != (mode != ports.PermissionModeAuto) {
+				t.Errorf("%q unexpected PermissionRequest hook presence: %v", mode, permissionHook)
 			}
 		}
 	}
@@ -889,7 +900,7 @@ func TestGetRestoreCommandReadsAgentSessionID(t *testing.T) {
 		"--ask-for-approval", "on-request",
 		"-c", `approvals_reviewer="auto_review"`,
 	}
-	want = append(want, sessionHookFlags(t)...)
+	want = append(want, sessionHookFlags(t, ports.PermissionModeAuto)...)
 	if runtime.GOOS == "windows" {
 		want = append(want, "--no-alt-screen")
 	}

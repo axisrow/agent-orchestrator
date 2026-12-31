@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
 
 const (
@@ -157,6 +159,11 @@ type Config struct {
 	// terminals to it. User shells survive across launches. The supervisor keeps
 	// this constant across daemon restarts; bare daemons mint a fresh id per boot.
 	AppRunID string
+	// HostRole is the environment this daemon explicitly serves (AO_HOST_ROLE):
+	// working (default) or qa_only. A QA-only host rejects implementation tasks
+	// before any session or agent starts. Changing it is a deliberate operator
+	// action, never a runtime fallback.
+	HostRole domain.HostRole
 	// AllowedOrigins are the browser origins granted CORS read access (see
 	// DefaultAllowedOrigins). Overridden by AO_ALLOWED_ORIGINS.
 	AllowedOrigins []string
@@ -328,6 +335,14 @@ func Load() (Config, error) {
 
 	if raw := os.Getenv("AO_AGENT"); raw != "" {
 		cfg.Agent = raw
+	}
+
+	if raw := os.Getenv("AO_HOST_ROLE"); raw != "" {
+		role := domain.HostRole(raw)
+		if !role.Valid() {
+			return Config{}, fmt.Errorf("invalid AO_HOST_ROLE %q: must be working or qa_only", raw)
+		}
+		cfg.HostRole = role
 	}
 
 	// A missing AO_APP_RUN_ID means nothing is supervising this daemon, so this

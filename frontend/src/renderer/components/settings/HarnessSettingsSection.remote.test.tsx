@@ -9,6 +9,7 @@ import { apiClient } from "../../lib/api-client";
 import { aoBridge } from "../../lib/bridge";
 import { connectHost, disconnectHost } from "../../lib/host-clients";
 import { useUiStore } from "../../stores/ui-store";
+import { useSshRead } from "../../stores/ssh-read";
 import { HarnessSettingsSection } from "./HarnessSettingsSection";
 import { TooltipProvider } from "../ui/tooltip";
 
@@ -43,6 +44,7 @@ const readiness = (installed: string[], authorized = false) => ({
 beforeEach(() => useUiStore.setState({ developerMode: true, remoteHosts: true }));
 
 afterEach(async () => {
+	useSshRead.setState({ current: null });
 	useUiStore.setState({ developerMode: false, remoteHosts: false });
 	await disconnectHost("box-a");
 	vi.unstubAllGlobals();
@@ -133,6 +135,24 @@ it("routes installer, login, readiness, terminal, and cleanup to the selected ho
 	expect(vi.mocked(apiClient.GET).mock.calls).toHaveLength(localGetCount);
 	expect(vi.mocked(apiClient.POST).mock.calls).toHaveLength(localPostCount);
 	view.unmount();
+});
+
+it("offers the selected SSH account separately and drops the form when that connection closes", async () => {
+	const target = { host: "127.0.0.1", port: 2345, user: "fixture" };
+	const snapshot = { hostId: "verified", apiVersion: 1 as const, projects: [], sessions: [], endpointAgent: "claude-code" as const };
+	useSshRead.setState({ current: { target, snapshot, checkedAt: 1 } });
+	const sshEndpoint = vi.fn().mockResolvedValue({ endpoint: { baseUrl: "https://fixture.invalid", configured: true, hasApiKey: true, credentialMode: "keychain", credentialHeld: true, authStyle: "bearer", models: ["one"], model: "one" } });
+	vi.stubGlobal("ao", { ...aoBridge, sshEndpoint });
+	const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+	const local = vi.spyOn(apiClient, "PUT");
+	render(<QueryClientProvider client={client}><TooltipProvider><HarnessSettingsSection hostId="ssh:verified:fixture:2345" /></TooltipProvider></QueryClientProvider>);
+	const field = await screen.findByLabelText("API key");
+	expect(sshEndpoint).toHaveBeenCalledWith(target, snapshot.hostId, { action: "get" });
+	await userEvent.type(field, "transient-marker");
+	act(() => useSshRead.setState({ current: null }));
+	expect(screen.queryByLabelText("API key")).toBeNull();
+	expect(sshEndpoint).toHaveBeenCalledTimes(1);
+	expect(local).not.toHaveBeenCalled();
 });
 
 it("closes a remote login terminal returned after switching away from its host", async () => {

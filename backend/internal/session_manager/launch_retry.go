@@ -196,7 +196,7 @@ func launchRetryArchiveRequested(rec domain.SessionRecord) bool {
 }
 
 func launchRetryEligible(rec domain.SessionRecord) bool {
-	if rec.IsTerminated || rec.IsTaskPreparation || rec.HibernatedAt != nil || launchRetryArchiveRequested(rec) {
+	if rec.IsTerminated || rec.IsTaskPreparation || rec.IsManualClaude() || rec.HibernatedAt != nil || launchRetryArchiveRequested(rec) {
 		return false
 	}
 	if rec.Kind != domain.KindWorker && rec.Kind != domain.KindOrchestrator {

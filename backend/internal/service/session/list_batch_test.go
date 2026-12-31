@@ -98,6 +98,7 @@ func TestListSkipsCleanupFactsWhenNoArchivedSessionIsListed(t *testing.T) {
 // or without a PR, artifact files, cleanup facts, or a stale output type.
 type listShape struct {
 	name       string
+	mode       domain.SessionMode
 	terminated bool
 	generation int64
 	facts      *domain.SessionCleanupRecord // the facts row; SessionID is filled in
@@ -138,7 +139,7 @@ func addListSession(t *testing.T, store *sqlitestore.Store, dataDir string, shap
 	t.Helper()
 	ctx := context.Background()
 	rec, err := store.CreateSession(ctx, domain.SessionRecord{
-		ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode,
+		ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode, Mode: shape.mode,
 		Activity:  domain.Activity{State: domain.ActivityIdle, LastActivityAt: listFixtureTime},
 		Metadata:  domain.SessionMetadata{Branch: "feat/x", WorkspacePath: "/ws"},
 		CreatedAt: listFixtureTime, UpdatedAt: listFixtureTime,
@@ -383,13 +384,17 @@ func TestListMatchesGetForEverySessionShape(t *testing.T) {
 // sessions it lists. Sessions whose output type needs a one-time repair are
 // left out on purpose: each repair is its own reconcile.
 func TestListIssuesTheSameStatementsForAnySessionCount(t *testing.T) {
-	measure := func(groups int) int64 {
+	measure := func(groups int, mixed bool) int64 {
 		var statements atomic.Int64
 		store, dataDir := openCountingStore(t, &statements)
 		svc := newListFixtureService(store, dataDir, &fakeOutputTypeReconciler{})
 		seq := 0
+		shapes := settledShapes()
+		if mixed {
+			shapes[0].mode = domain.SessionModeChat
+		}
 		for g := 0; g < groups; g++ {
-			for _, shape := range settledShapes() {
+			for _, shape := range shapes {
 				seq++
 				addListSession(t, store, dataDir, shape, seq)
 			}
@@ -404,13 +409,20 @@ func TestListIssuesTheSameStatementsForAnySessionCount(t *testing.T) {
 		}
 		return statements.Load()
 	}
-	small, large := measure(1), measure(8)
+	small, large := measure(1, false), measure(8, false)
 	if small != large {
 		t.Fatalf("a list of %d sessions runs %d statements and a list of %d runs %d; want the same number",
 			len(settledShapes()), small, 8*len(settledShapes()), large)
 	}
-	if large > 8 {
-		t.Fatalf("a list read runs %d statements, want at most 8", large)
+	if large > 9 {
+		t.Fatalf("a list read runs %d statements, want at most 9", large)
 	}
 	t.Logf("a list read runs %d SQL statements for %d and for %d sessions", large, len(settledShapes()), 8*len(settledShapes()))
+	// Mixed boards have one batch for pending interactions and one for failed
+	// turns, not one read per Chat session.
+	mixedSmall, mixedLarge := measure(1, true), measure(8, true)
+	if mixedSmall != large+2 || mixedLarge != mixedSmall {
+		t.Fatalf("mixed lists run %d and %d statements, want exactly two extra batches over %d", mixedSmall, mixedLarge, large)
+	}
+	t.Logf("a mixed list runs %d SQL statements for %d and for %d sessions", mixedLarge, len(settledShapes()), 8*len(settledShapes()))
 }
