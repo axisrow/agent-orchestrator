@@ -2805,6 +2805,8 @@
 	"pr.review.verdictAge": "{{age}} ago",
 	"pr.review.verdictJustNow": "Just now",
 	"pr.review.viewDetails": "View review details",
+	"workers.byProject": "프로젝트별",
+	"workers.byHost": "호스트별",
 	"inspector.workers": "워커",
 	"inspector.workersCount": "워커 ({{count}})",
 	"inspector.workersEmpty": "아직 생성된 워커가 없습니다.",

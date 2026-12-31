@@ -136,6 +136,7 @@ import { useCloudSession } from "../lib/cloud-session";
 import type { RemoteHost } from "../hooks/useRemoteHosts";
 import { sessionNavigateTarget } from "../lib/navigate-to-session";
 import { sessionUiKey } from "../lib/hosts";
+import { WorkerGroups } from "./WorkerGroups";
 import { RemoteHostsSection } from "./RemoteHostsSection";
 import { SshSidebar } from "./SshRead";
 
@@ -1047,16 +1048,26 @@ export function Sidebar({
 						open={projectsOpen}
 						onToggle={() => toggleSection("projects", projectsOpen, setProjectsOpen)}
 						trailing={
-							<CreateProjectButton
-								existingProjectPaths={existingProjectPaths}
-								remoteHosts={remoteHosts}
-								onCreateRemoteProject={onCreateRemoteProject}
-								onInitializeRemoteProject={onInitializeRemoteProject}
-								onCloneProject={onCloneProject}
-								onCreateProject={onCreateProject}
-								onInitializeProject={onInitializeProject}
-								onOpenExistingProject={openExistingProject}
-							/>
+							<span className="flex items-center gap-1">
+								<WorkerGroups
+									workspaces={workspaces}
+									remoteWorkspaces={remoteWorkspaces}
+									hosts={remoteHosts}
+									failedHostIds={remoteFailedHostIds}
+									daemonState={daemonStatus?.state}
+									localError={Boolean(workspaceError)}
+								/>
+								<CreateProjectButton
+									existingProjectPaths={existingProjectPaths}
+									remoteHosts={remoteHosts}
+									onCreateRemoteProject={onCreateRemoteProject}
+									onInitializeRemoteProject={onInitializeRemoteProject}
+									onCloneProject={onCloneProject}
+									onCreateProject={onCreateProject}
+									onInitializeProject={onInitializeProject}
+									onOpenExistingProject={openExistingProject}
+								/>
+							</span>
 						}
 					/>
 				</div>

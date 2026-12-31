@@ -2805,6 +2805,8 @@
 	"pr.review.verdictAge": "{{age}} ago",
 	"pr.review.verdictJustNow": "Just now",
 	"pr.review.viewDetails": "View review details",
+	"workers.byProject": "プロジェクト別",
+	"workers.byHost": "ホスト別",
 	"inspector.workers": "ワーカー",
 	"inspector.workersCount": "ワーカー（{{count}}）",
 	"inspector.workersEmpty": "ワーカーはまだ起動されていません。",

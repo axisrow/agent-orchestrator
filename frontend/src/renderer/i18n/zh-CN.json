@@ -2787,6 +2787,8 @@
 	"pr.review.verdictAge": "{{age}} ago",
 	"pr.review.verdictJustNow": "Just now",
 	"pr.review.viewDetails": "View review details",
+	"workers.byProject": "按项目",
+	"workers.byHost": "按主机",
 	"inspector.workers": "工作代理",
 	"inspector.workersCount": "工作代理（{{count}}）",
 	"inspector.workersEmpty": "尚未创建工作代理。",

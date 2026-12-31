@@ -3442,6 +3442,8 @@
 	"automations.customFrequency.daily": "Ежедневно",
 	"automations.customFrequency.weekly": "Еженедельно",
 	"automations.customFrequency.monthly": "Ежемесячно",
+	"workers.byProject": "По проектам",
+	"workers.byHost": "По хостам",
 	"inspector.workers": "Воркеры",
 	"inspector.workersCount": "Воркеры ({{count}})",
 	"inspector.workersEmpty": "Воркеры ещё не запускались.",
