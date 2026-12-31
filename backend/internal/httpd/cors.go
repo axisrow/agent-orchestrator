@@ -77,11 +77,11 @@ func codexAccountOriginMiddleware(allowedOrigins []string) func(http.Handler) ht
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			origin := r.Header.Get("Origin")
-			if origin != "" && isCodexAccountPath(r.URL.Path) {
+			if origin != "" && (isCodexAccountPath(r.URL.Path) || isAgentEndpointPath(r.URL.Path)) {
 				w.Header().Add("Vary", "Origin")
 				if _, ok := allowed[origin]; !ok {
 					envelope.WriteAPIError(w, r, http.StatusForbidden, "forbidden", "ORIGIN_FORBIDDEN",
-						"Origin is not allowed to access Codex account management", nil)
+						"Origin is not allowed to access account management", nil)
 					return
 				}
 			}
@@ -102,6 +102,11 @@ func exactAllowedOrigins(origins []string) map[string]struct{} {
 		allowed[origin] = struct{}{}
 	}
 	return allowed
+}
+
+func isAgentEndpointPath(path string) bool {
+	path = strings.TrimSuffix(path, "/")
+	return strings.HasPrefix(path, "/api/v1/agents/") && (strings.HasSuffix(path, "/endpoint") || strings.HasSuffix(path, "/endpoint/models"))
 }
 
 func isCodexAccountPath(path string) bool {

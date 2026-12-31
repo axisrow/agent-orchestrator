@@ -26,6 +26,11 @@ func (s *Service) authenticationWithAccount(ctx context.Context, agentID string,
 	if observation, handled := s.savedDefaultAuthentication(ctx, agentID); handled {
 		return observation, true
 	}
+	if s.endpoints != nil && agentID == string(domain.HarnessClaudeCode) {
+		if profile, err := s.endpoints.Status(agentID); err == nil && profile.Configured {
+			return successfulAuthentication(time.Now().UTC(), domain.AgentAuthenticationConfigured, domain.AgentReadinessReasonAuthConfigured, "A custom endpoint is configured on this host. Authorization is checked at launch."), true
+		}
+	}
 	return s.codexAuthenticationWithAccount(ctx, agentID, purpose)
 }
 

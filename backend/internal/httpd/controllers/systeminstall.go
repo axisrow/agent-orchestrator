@@ -102,8 +102,8 @@ func (c *SystemInstallController) startAgent(w http.ResponseWriter, r *http.Requ
 	if operation == "" {
 		operation = systeminstall.AgentOperationInstall
 	}
-	if operation != systeminstall.AgentOperationInstall && operation != systeminstall.AgentOperationReinstall && operation != systeminstall.AgentOperationUpdate {
-		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_INSTALL_OPERATION", "operation must be install, reinstall, or update", nil)
+	if operation != systeminstall.AgentOperationInstall && operation != systeminstall.AgentOperationReinstall && operation != systeminstall.AgentOperationUpdate && operation != systeminstall.AgentOperationPin && operation != systeminstall.AgentOperationUninstall {
+		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_INSTALL_OPERATION", "operation must be install, reinstall, update, pin, or uninstall", nil)
 		return
 	}
 	job, err := c.Installer.StartAgentOperation(r.Context(), target, request.Method, operation, request.ExpectedVersion)

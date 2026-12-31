@@ -16,12 +16,15 @@ var agentDocumentationURLs = map[Target]string{
 	TargetOpencodeV2: "https://opencode.ai/v2/docs",
 	TargetPi:         "https://github.com/earendil-works/pi",
 	TargetAgy:        "https://github.com/google-antigravity/antigravity-cli",
+	TargetGrok:       "https://docs.x.ai/build/overview",
 	TargetOMP:        "https://github.com/can1357/oh-my-pi",
 }
 
 func (s requestPlanner) agentMethodPlans(target Target, operation AgentOperation) []Plan {
 	var plans []Plan
 	switch target {
+	case TargetGrok:
+		return []Plan{s.grokPlan(operation)}
 	case TargetClaudeCode:
 		official := s.officialByOS(target, "https://claude.ai/install.sh", "bash", "https://claude.ai/install.ps1", agentDocumentationURLs[target])
 		if s.goos == "darwin" {

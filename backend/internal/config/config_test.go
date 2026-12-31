@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
 
 func TestLoadDefaults(t *testing.T) {
@@ -807,6 +809,43 @@ func TestLoadTelemetryRetention(t *testing.T) {
 			}
 			if cfg.Telemetry.LocalRetention != tc.want {
 				t.Fatalf("retention = %v, want %v", cfg.Telemetry.LocalRetention, tc.want)
+			}
+		})
+	}
+}
+
+// AO_HOST_ROLE is the operator's explicit environment assignment: a QA-only
+// host refuses implementation tasks at spawn. Unknown values refuse to boot
+// rather than guess.
+func TestLoadHostRole(t *testing.T) {
+	tests := []struct {
+		name    string
+		env     string
+		want    domain.HostRole
+		wantErr bool
+	}{
+		{"unset defaults to working", "", "", false},
+		{"working", "working", domain.HostRoleWorking, false},
+		{"qa_only", "qa_only", domain.HostRoleQAOnly, false},
+		{"unknown refuses to boot", "staging", "", true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.env != "" {
+				t.Setenv("AO_HOST_ROLE", tc.env)
+			}
+			cfg, err := Load()
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("Load = %+v, want an error for %q", cfg, tc.env)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if cfg.HostRole != tc.want {
+				t.Fatalf("HostRole = %q, want %q", cfg.HostRole, tc.want)
 			}
 		})
 	}

@@ -42,7 +42,7 @@ type DeliveryStore interface {
 	GetProject(context.Context, string) (domain.ProjectRecord, bool, error)
 	GetSession(context.Context, domain.SessionID) (domain.SessionRecord, bool, error)
 	ListPendingDeliveryProjects(context.Context) ([]domain.ProjectID, error)
-	ClaimPendingReportBatch(context.Context, domain.ProjectID, string, time.Time) ([]domain.ReportRecord, error)
+	ClaimPendingReportBatch(context.Context, domain.ProjectID, domain.SessionID, string, time.Time) ([]domain.ReportRecord, error)
 	AcknowledgeReportBatch(context.Context, domain.ProjectID, string, time.Time) (int, error)
 	ReleaseReportBatch(context.Context, domain.ProjectID, string, time.Time, string) (int, error)
 	FailReportBatchTerminally(ctx context.Context, projectID domain.ProjectID, token, cause, lastError string) (int, error)
@@ -58,6 +58,7 @@ type Delivery interface {
 
 // Coordinator delivers durable report batches to active orchestrators.
 type Coordinator struct {
+	progress   func(context.Context) (time.Duration, error)
 	store      DeliveryStore
 	delivery   Delivery
 	log        *slog.Logger
@@ -81,6 +82,7 @@ type Coordinator struct {
 
 // CoordinatorDeps configures durable scheduling and delivery.
 type CoordinatorDeps struct {
+	Progress   func(context.Context) (time.Duration, error)
 	Store      DeliveryStore
 	Delivery   Delivery
 	Now        func() time.Time
@@ -111,7 +113,7 @@ func NewCoordinator(d CoordinatorDeps) *Coordinator {
 	if d.Log == nil {
 		d.Log = slog.New(slog.DiscardHandler)
 	}
-	return &Coordinator{store: d.Store, delivery: d.Delivery, log: d.Log, now: d.Now, newToken: d.NewToken, retryDelay: d.RetryDelay, expiryAge: d.ExpiryAge, wake: make(chan struct{}, 1), injectedIdle: map[domain.SessionID]struct{}{}}
+	return &Coordinator{progress: d.Progress, store: d.Store, delivery: d.Delivery, log: d.Log, now: d.Now, newToken: d.NewToken, retryDelay: d.RetryDelay, expiryAge: d.ExpiryAge, wake: make(chan struct{}, 1), injectedIdle: map[domain.SessionID]struct{}{}}
 }
 
 // Wake asks the coordinator to inspect durable scheduling state.
@@ -138,6 +140,16 @@ func (c *Coordinator) run(ctx context.Context) {
 		if err != nil {
 			c.log.Warn("report: delivery cycle failed", "err", err)
 			delay = c.retryDelay
+		}
+		if c.progress != nil {
+			next, err := c.progress(ctx)
+			if err != nil {
+				c.log.Warn("report: progress check failed", "err", err)
+				next = c.retryDelay
+			}
+			if next >= 0 && (delay < 0 || next < delay) {
+				delay = next
+			}
 		}
 		if delay < 0 {
 			delay = time.Hour
@@ -232,7 +244,7 @@ func (c *Coordinator) ackBatch(ctx context.Context, projectID domain.ProjectID, 
 // expiry is the only exit for a recipient that never returns.
 func (c *Coordinator) deliverProject(ctx context.Context, projectID domain.ProjectID) (bool, error) {
 	if c.projectArchived(ctx, projectID) {
-		batch, err := c.claim(ctx, projectID)
+		batch, err := c.claim(ctx, projectID, "")
 		if err != nil || len(batch.Reports) == 0 {
 			return false, err
 		}
@@ -269,7 +281,7 @@ func (c *Coordinator) deliverProject(ctx context.Context, projectID domain.Proje
 		// every pass.
 		return true, nil
 	}
-	batch, err := c.claim(ctx, projectID)
+	batch, err := c.claim(ctx, projectID, target.ID)
 	if err != nil || len(batch.Reports) == 0 {
 		return false, err
 	}
@@ -318,6 +330,22 @@ func (c *Coordinator) deliverProject(ctx context.Context, projectID domain.Proje
 		// head of the queue (#7435) — but the attempt itself names its batch in
 		// the log.
 		c.log.Warn("report: batch delivery failed", "batch", batch.IdempotencyKey(), "project", batch.ProjectID, "target", target.ID, "attempts", batch.MaxDeliveryAttempts(), "err", err)
+		if errors.Is(err, ports.ErrReportOutcomeUnknown) {
+			// Dispatch may have succeeded. Persist the uncertainty even if
+			// cancellation interrupted the wait for acceptance (#541).
+			settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			retired, failErr := c.store.FailReportBatchTerminally(settleCtx, batch.ProjectID, batch.Token, domain.DeliveryEventInjectFailed, err.Error())
+			if failErr != nil {
+				return true, errors.Join(err, failErr)
+			}
+			// A retired batch cannot replay. The empty mailbox may hide
+			// the next turn boundary, so let a fresh report use this idle.
+			if retired > 0 {
+				delete(c.injectedIdle, target.ID)
+			}
+			return false, err
+		}
 		if errors.Is(err, ports.ErrPromptHeldQueued) {
 			// The target TUI queued the batch text instead of submitting a
 			// prompt (fork issue #205). Retrying would re-emit the same
@@ -392,9 +420,9 @@ type PreparedBatch struct {
 	Reports   []domain.ReportRecord
 }
 
-func (c *Coordinator) claim(ctx context.Context, projectID domain.ProjectID) (PreparedBatch, error) {
+func (c *Coordinator) claim(ctx context.Context, projectID domain.ProjectID, recipient domain.SessionID) (PreparedBatch, error) {
 	token := c.newToken()
-	reports, err := c.store.ClaimPendingReportBatch(ctx, projectID, token, c.now().UTC())
+	reports, err := c.store.ClaimPendingReportBatch(ctx, projectID, recipient, token, c.now().UTC())
 	for i := range reports {
 		session, found, lookupErr := c.store.GetSession(ctx, reports[i].SessionID)
 		if lookupErr == nil && found {
@@ -440,10 +468,10 @@ func (c *Coordinator) PreparePiggyback(ctx context.Context, target domain.Sessio
 	if err != nil || !ok {
 		return PreparedBatch{}, err
 	}
-	if rec.Kind != domain.KindOrchestrator || rec.IsTerminated || domain.NormalizeSessionMode(rec.Mode) != domain.SessionModeChat {
+	if rec.ID == "" || rec.Activity.State == domain.ActivityExited || rec.Kind != domain.KindOrchestrator || rec.IsTerminated || domain.NormalizeSessionMode(rec.Mode) != domain.SessionModeChat {
 		return PreparedBatch{}, nil
 	}
-	batch, err := c.claim(ctx, rec.ProjectID)
+	batch, err := c.claim(ctx, rec.ProjectID, rec.ID)
 	if err != nil || len(batch.Reports) == 0 {
 		return batch, err
 	}
@@ -556,6 +584,9 @@ func (b PreparedBatch) Render() string {
 			state = "information"
 		}
 		fmt.Fprintf(&out, "\n\n[%s] %s", state, reportSessionLink(report))
+		if report.State == domain.ReportWaiting {
+			fmt.Fprintf(&out, " (until %s, condition %s)", report.WaitUntil.UTC().Format(time.RFC3339Nano), report.WaitCondition)
+		}
 		if report.RepeatCount > 1 {
 			fmt.Fprintf(&out, " (repeated %d times)", report.RepeatCount)
 		}

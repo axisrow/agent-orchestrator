@@ -155,6 +155,7 @@ func (s *Service) canStageAlongsideManagedRelease(target Target, baseline *insta
 // opencode-v2 launcher but installs bin/opencode.
 var managedCLINames = map[Target]string{
 	TargetOpencodeV2: "opencode",
+	TargetGrok:       "grok",
 }
 
 // managedCLIName is the executable name sessions launch, taken from the
@@ -371,7 +372,12 @@ func (s *Service) runManagedInstall(ctx context.Context, plan Plan, baseline *in
 		}
 	}
 	var binRel string
-	if recipe, ok := s.officialManagedRecipeFor(plan); ok {
+	if plan.Target == TargetGrok {
+		binRel = "grok"
+		if err := s.stageGrok(ctx, dir, pin, out); err != nil {
+			return err
+		}
+	} else if recipe, ok := s.officialManagedRecipeFor(plan); ok {
 		if err := s.runOfficialManagedInstall(ctx, plan, recipe, pin, dir, env, out); err != nil {
 			return err
 		}
@@ -400,6 +406,14 @@ func (s *Service) runManagedInstall(ctx context.Context, plan Plan, baseline *in
 	if err != nil {
 		return err
 	}
+	if plan.Target == TargetGrok {
+		if version != pin {
+			return ErrUpdateVersion
+		}
+		if plan.beforeManagedActivation == nil {
+			return ErrInstallMethod
+		}
+	}
 	scheme := versionSemver
 	if pin != "" {
 		installed, okInstalled := scheme.parse(version)
@@ -410,7 +424,12 @@ func (s *Service) runManagedInstall(ctx context.Context, plan Plan, baseline *in
 	}
 	if plan.beforeManagedActivation != nil {
 		if err := plan.beforeManagedActivation(ctx); err != nil {
-			return installFailed("Could not acquire the launch gate to activate the staged release.", err)
+			return err
+		}
+	}
+	if plan.beforeStagedActivation != nil {
+		if err := plan.beforeStagedActivation(ctx, version, name); err != nil {
+			return err
 		}
 	}
 	previous := s.currentManagedRelease(targetDir)
@@ -440,24 +459,26 @@ func (s *Service) runManagedInstall(ctx context.Context, plan Plan, baseline *in
 		}
 		return installFailed(switchFailed, err)
 	}
+	// The old release is still recorded. Restore its route before releasing
+	// the launch gate if either the adapter or the release store rejects the candidate.
+	rollback := func(cause error) error {
+		if err := s.restoreManagedCurrent(context.WithoutCancel(ctx), targetDir, previous); err != nil {
+			// Keep both releases and the intent for startup reconciliation.
+			keep = true
+			return installFailed(recordFailed, errors.Join(cause, fmt.Errorf("restore the previous release: %w", err)))
+		}
+		settle()
+		return installFailed(switchFailed, cause)
+	}
+	if plan.verifyStagedActivation != nil {
+		if err := plan.verifyStagedActivation(version); err != nil {
+			return rollback(fmt.Errorf("verify staged launcher: %w", err))
+		}
+	}
 	if s.releases != nil {
-		// Still under the harness lock: every launch from here on records this
-		// release, and every earlier launch recorded the one it started from.
-		// Recorded even if the update is cancelled now, so current and the
-		// database never disagree because of the cancel.
+		// Record even if cancelled after verification so launches and the store agree.
 		if err := s.releases.SetManagedHarnessRelease(context.WithoutCancel(ctx), domain.AgentHarness(plan.Target), name, time.Now().UTC()); err != nil {
-			recordErr := fmt.Errorf("record the new release: %w", err)
-			// Launches would run the new files while recording the old
-			// release, so switch back before anything launches.
-			if rollbackErr := s.restoreManagedCurrent(context.WithoutCancel(ctx), targetDir, previous); rollbackErr != nil {
-				// current and the database disagree: the mark stays, and
-				// every release is kept until no session that may have
-				// launched meanwhile is left.
-				keep = true
-				return installFailed(recordFailed, errors.Join(recordErr, fmt.Errorf("restore the previous release: %w", rollbackErr)))
-			}
-			settle()
-			return installFailed(switchFailed, recordErr)
+			return rollback(fmt.Errorf("record the new release: %w", err))
 		}
 		settle()
 	}

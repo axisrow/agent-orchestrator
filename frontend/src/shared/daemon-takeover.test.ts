@@ -129,12 +129,10 @@ describe("browserDaemonOwnershipDecision", () => {
 		});
 	});
 
-	it("preserves persistent and headless daemon lifetime during replacement", () => {
-		expect(browserDaemonOwnershipDecision("run-2", { owner: "persistent", appRunId: "run-1" })).toEqual({
-			action: "replace",
-			keepAlive: true,
-		});
-		expect(browserDaemonOwnershipDecision("run-2", {})).toEqual({ action: "replace", keepAlive: true });
+	it.each(["persistent", "", undefined])("never takes over owner %s, even on forced recovery", (owner) => {
+		const ownership = browserDaemonOwnershipDecision("run-2", { owner, appRunId: "run-1" });
+		expect(ownership.action).toBe("view");
+		expect(shouldReplaceDaemonForStartup({ ownership, forceRequested: true })).toBe(false);
 	});
 });
 

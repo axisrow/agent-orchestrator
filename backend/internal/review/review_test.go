@@ -1,14 +1,19 @@
 package review
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/cdc"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
@@ -246,6 +251,14 @@ func (f *fakeStore) UpdateReviewAgentSessionID(_ context.Context, id, agentSessi
 	return true, nil
 }
 
+func (f *fakeStore) FailUnstartedReviewRun(ctx context.Context, id, body string, waitSince time.Time) (bool, error) {
+	run, ok, err := f.GetReviewRun(ctx, id)
+	if !ok || err != nil || run.StartedAt != nil || !run.PickupWaitSince.Equal(waitSince) {
+		return false, err
+	}
+	return f.UpdateReviewRunResult(ctx, id, domain.ReviewRunFailed, domain.VerdictNone, body, "", "", run.AutoInjectReview)
+}
+
 func (f *fakeStore) UpdateReviewRunResult(_ context.Context, id string, status domain.ReviewRunStatus, verdict domain.ReviewVerdict, body, findingsJSON, githubReviewID string, autoInjectReview bool) (bool, error) {
 	for i := range f.runs {
 		if f.runs[i].ID == id {
@@ -473,6 +486,7 @@ type fakeLauncher struct {
 	onSpawn          func(LaunchSpec)
 	onRestore        func(LaunchSpec)
 	onNotify         func(string, LaunchSpec)
+	onPreflight      func()
 	messagedHandle   string
 	messages         []string
 	messageErr       error
@@ -575,6 +589,9 @@ func (f *fakeLauncher) Destroy(ctx context.Context, handleID string) error {
 }
 func (f *fakeLauncher) Preflight(_ context.Context, _ domain.ReviewerHarness, _ string, _ ...domain.ReviewerInterfaceMode) error {
 	f.preflighted = true
+	if f.onPreflight != nil {
+		f.onPreflight()
+	}
 	return f.preflightErr
 }
 
@@ -3281,31 +3298,208 @@ func TestAutoTriggerSkipsCappedFailedHeadButRunsOtherEligiblePRs(t *testing.T) {
 }
 
 func TestAutoTriggerDoesNotAppendPRToLiveRunningReviewer(t *testing.T) {
-	pr1 := "https://github.com/o/r/pull/1"
-	pr2 := "https://github.com/o/r/pull/2"
-	store := &fakeStore{
-		review: &domain.Review{ID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode, ReviewerHandleID: "review-mer-1"},
-		runs: []domain.ReviewRun{{
-			ID: "run-1", ReviewID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode,
-			PRURL: pr1, TargetSHA: "sha1", Status: domain.ReviewRunRunning,
-		}},
+	for _, tt := range []struct {
+		name  string
+		draft bool
+		head  string
+	}{
+		{name: "ready", head: "sha1"},
+		{name: "draft current head", draft: true, head: "sha1"},
+		{name: "draft older head", draft: true, head: "new-sha"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			pr1 := "https://github.com/o/r/pull/1"
+			pr2 := "https://github.com/o/r/pull/2"
+			store := &fakeStore{
+				review: &domain.Review{ID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode, ReviewerHandleID: "review-mer-1"},
+				runs: []domain.ReviewRun{{
+					ID: "run-1", ReviewID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode,
+					PRURL: pr1, TargetSHA: "sha1", Status: domain.ReviewRunRunning,
+				}},
+			}
+			launcher := &fakeLauncher{alive: true, handle: "review-mer-1"}
+			prs := fakePRs{prs: []domain.PullRequest{
+				{URL: pr1, Number: 1, HeadSHA: tt.head, Draft: tt.draft},
+				{URL: pr2, Number: 2, HeadSHA: "sha2"},
+			}}
+			eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prs, fakeProjects{}, launcher)
+
+			res, err := triggerWithSource(context.Background(), eng, "mer-1", domain.ReviewerClaudeCode, domain.AgentConfig{}, domain.ReviewTriggerAuto)
+			if err != nil {
+				t.Fatalf("TriggerWithSource: %v", err)
+			}
+			if res.Created || len(store.runs) != 1 || store.runs[0].Status != domain.ReviewRunRunning {
+				t.Fatalf("live running reviewer accepted another PR or lost its run: result=%+v runs=%+v", res, store.runs)
+			}
+			if !launcher.aliveChecked || launcher.spawned || launcher.notified {
+				t.Fatalf("auto trigger should only check liveness: %+v", launcher)
+			}
+		})
 	}
-	launcher := &fakeLauncher{alive: true, handle: "review-mer-1"}
+}
+
+func TestAutoTriggerSkipsDraftsInMixedBatch(t *testing.T) {
+	store := &fakeStore{}
+	launcher := &fakeLauncher{handle: "review-mer-1"}
 	prs := fakePRs{prs: []domain.PullRequest{
-		{URL: pr1, Number: 1, HeadSHA: "sha1"},
-		{URL: pr2, Number: 2, HeadSHA: "sha2"},
+		{URL: "https://github.com/o/r/pull/1", Number: 1, HeadSHA: "draft-sha", Draft: true},
+		{URL: "https://github.com/o/r/pull/2", Number: 2, HeadSHA: "ready-sha"},
 	}}
 	eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prs, fakeProjects{}, launcher)
+	res, err := triggerWithSource(context.Background(), eng, "mer-1", "", domain.AgentConfig{}, domain.ReviewTriggerAuto)
+	if err != nil || !res.Created || len(res.CreatedRuns) != 1 || len(store.runs) != 1 || res.CreatedRuns[0].PRURL != prs.prs[1].URL {
+		t.Fatalf("mixed batch = %+v runs=%+v error=%v", res, store.runs, err)
+	}
+	if launcher.spawnCount != 1 || len(launcher.gotSpec.ReviewQueue) != 1 || launcher.gotSpec.ReviewQueue[0].PRURL != prs.prs[1].URL {
+		t.Fatalf("reviewer received draft work: %+v", launcher)
+	}
+}
 
-	res, err := triggerWithSource(context.Background(), eng, "mer-1", domain.ReviewerClaudeCode, domain.AgentConfig{}, domain.ReviewTriggerAuto)
-	if err != nil {
-		t.Fatalf("TriggerWithSource: %v", err)
+func TestAutoTriggerRevalidatesDraftBeforeRunCreation(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		status  domain.ReviewRunStatus
+		verdict domain.ReviewVerdict
+		harness domain.ReviewerHarness
+		config  domain.AgentConfig
+	}{
+		{name: "unreviewed"},
+		{name: "retryable failure", status: domain.ReviewRunFailed},
+		{name: "approved with changed config", status: domain.ReviewRunComplete, verdict: domain.VerdictApproved, config: domain.AgentConfig{Model: "other-model"}},
+		{name: "changes requested with changed config", status: domain.ReviewRunComplete, verdict: domain.VerdictChangesRequested, config: domain.AgentConfig{Model: "other-model"}},
+		{name: "different reviewer", status: domain.ReviewRunComplete, verdict: domain.VerdictApproved, harness: domain.ReviewerOpenCodeV2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			store := &fakeStore{}
+			if tt.status != "" {
+				store.runs = []domain.ReviewRun{{ID: "previous", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode,
+					PRURL: "https://github.com/o/r/pull/1", TargetSHA: "sha1", Status: tt.status, Verdict: tt.verdict, TriggerSource: domain.ReviewTriggerAuto}}
+			}
+			launcher := &fakeLauncher{handle: "review-mer-1"}
+			prs := prAt("sha1")
+			eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prs, fakeProjects{}, launcher)
+			// The coordinator may have seen ready; the engine must use the latest stored fact.
+			prs.prs[0].Draft = true
+			before := len(store.runs)
+			res, err := triggerWithSource(context.Background(), eng, "mer-1", tt.harness, tt.config, domain.ReviewTriggerAuto)
+			if err != nil || res.Created || len(res.CreatedRuns) != 0 || len(store.runs) != before || launcher.spawned || launcher.notified {
+				t.Fatalf("draft created automatic work: result=%+v runs=%+v launcher=%+v error=%v", res, store.runs, launcher, err)
+			}
+		})
 	}
-	if res.Created || len(store.runs) != 1 {
-		t.Fatalf("live running reviewer accepted another PR: result=%+v runs=%+v", res, store.runs)
+}
+
+func TestAutoPushDraftDoesNotCreateReviewRun(t *testing.T) {
+	store := &fakeStore{}
+	launcher := &fakeLauncher{handle: "review-mer-1"}
+	prs := prOnBranch("oldsha", "ao/mer-1/root")
+	prs.prs[0].Draft = true
+	eng := newEngineForTest(store, fakeSessions{rec: activeWorker(), ok: true}, prs, fakeProjects{}, launcher)
+	res, err := eng.TriggerWithOptions(context.Background(), "mer-1", TriggerOptions{
+		Source:        domain.ReviewTriggerAuto,
+		PushTriggered: true,
+		LocalHeads:    map[string]string{"ao/mer-1/root": "newsha"},
+	})
+	if err != nil || res.Created || len(res.CreatedRuns) != 0 || len(store.runs) != 0 || launcher.spawned || launcher.notified {
+		t.Fatalf("draft push created automatic work: result=%+v runs=%+v error=%v", res, store.runs, err)
 	}
-	if !launcher.aliveChecked || launcher.spawned || launcher.notified {
-		t.Fatalf("auto trigger should only check liveness: %+v", launcher)
+}
+
+func TestAutoTriggerDraftReadinessAndConcurrentDeduplication(t *testing.T) {
+	store := &fakeStore{}
+	launcher := &fakeLauncher{handle: "review-mer-1", alive: true}
+	prs := prAt("sha1")
+	prs.prs[0].Draft = true
+	eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prs, fakeProjects{}, launcher)
+	for _, sha := range []string{"sha1", "sha2"} {
+		prs.prs[0].HeadSHA = sha
+		res, err := triggerWithSource(context.Background(), eng, "mer-1", "", domain.AgentConfig{}, domain.ReviewTriggerAuto)
+		if err != nil || res.Created || len(store.runs) != 0 || launcher.spawned || launcher.notified {
+			t.Fatalf("draft push created work: result=%+v runs=%+v error=%v", res, store.runs, err)
+		}
+	}
+	prs.prs[0].Draft = false
+	const n = 8
+	var wg sync.WaitGroup
+	results, errs := make([]TriggerResult, n), make([]error, n)
+	for i := range results {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			results[i], errs[i] = triggerWithSource(context.Background(), eng, "mer-1", "", domain.AgentConfig{}, domain.ReviewTriggerAuto)
+		}(i)
+	}
+	wg.Wait()
+	created := 0
+	for i, res := range results {
+		if errs[i] != nil {
+			t.Fatal(errs[i])
+		}
+		if res.Created {
+			created++
+		}
+	}
+	if created != 1 || len(store.runs) != 1 || launcher.spawnCount != 1 || store.runs[0].TargetSHA != "sha2" {
+		t.Fatalf("same-SHA readiness duplicated work: created=%d runs=%+v launcher=%+v", created, store.runs, launcher)
+	}
+	store.runs[0].Status, store.runs[0].Verdict = domain.ReviewRunComplete, domain.VerdictApproved
+	prs.prs[0].Draft = true
+	for _, sha := range []string{"sha2", "sha3"} {
+		prs.prs[0].HeadSHA = sha
+		res, err := triggerWithSource(context.Background(), eng, "mer-1", "", domain.AgentConfig{}, domain.ReviewTriggerAuto)
+		if err != nil || res.Created || len(store.runs) != 1 || launcher.spawnCount != 1 || launcher.notified {
+			t.Fatalf("return to draft created work: result=%+v runs=%+v error=%v", res, store.runs, err)
+		}
+	}
+}
+
+func TestAutoTriggerReconcilesDeadDraftWithoutReplacement(t *testing.T) {
+	for _, sha := range []string{"sha1", "new-sha"} {
+		t.Run(sha, func(t *testing.T) {
+			store := &fakeStore{
+				review: &domain.Review{ID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode, ReviewerHandleID: "review-mer-1"},
+				runs: []domain.ReviewRun{{ID: "run-1", ReviewID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode,
+					PRURL: "https://github.com/o/r/pull/1", TargetSHA: "sha1", Status: domain.ReviewRunRunning}},
+			}
+			launcher := &fakeLauncher{alive: false, handle: "review-mer-1"}
+			prs := prAt(sha)
+			prs.prs[0].Draft = true
+			eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prs, fakeProjects{}, launcher)
+			res, err := triggerWithSource(context.Background(), eng, "mer-1", "", domain.AgentConfig{}, domain.ReviewTriggerAuto)
+			if err != nil || res.Created || len(store.runs) != 1 || store.runs[0].Status != domain.ReviewRunCancelled {
+				t.Fatalf("dead draft review was not reconciled: result=%+v runs=%+v error=%v", res, store.runs, err)
+			}
+			if !launcher.aliveChecked || launcher.spawned || launcher.notified {
+				t.Fatalf("dead draft review launched replacement: %+v", launcher)
+			}
+		})
+	}
+}
+
+func TestExplicitDraftReviewAndRerunRemainAvailable(t *testing.T) {
+	for _, source := range []domain.ReviewTriggerSource{domain.ReviewTriggerManual, domain.ReviewTriggerAgent} {
+		t.Run(string(source), func(t *testing.T) {
+			store := &fakeStore{}
+			launcher := &fakeLauncher{handle: "review-mer-1", alive: true}
+			prs := prAt("sha1")
+			prs.prs[0].Draft = true
+			eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prs, fakeProjects{}, launcher)
+			opts := TriggerOptions{Source: source}
+			res, err := eng.TriggerWithOptions(context.Background(), "mer-1", opts)
+			if err != nil || !res.Created || len(store.runs) != 1 {
+				t.Fatalf("explicit draft review = %+v runs=%+v error=%v", res, store.runs, err)
+			}
+			again, err := eng.TriggerWithOptions(context.Background(), "mer-1", opts)
+			if err != nil || again.Created || len(store.runs) != 1 {
+				t.Fatalf("same-head draft duplicated: %+v error=%v", again, err)
+			}
+			store.runs[0].Status, store.runs[0].Verdict = domain.ReviewRunComplete, domain.VerdictApproved
+			opts.Rerun = true
+			res, err = eng.TriggerWithOptions(context.Background(), "mer-1", opts)
+			if err != nil || !res.Created || len(store.runs) != 2 {
+				t.Fatalf("explicit draft rerun = %+v runs=%+v error=%v", res, store.runs, err)
+			}
+		})
 	}
 }
 
@@ -3606,9 +3800,10 @@ func TestListMarksRunningReviewFailedWhenReviewerExited(t *testing.T) {
 }
 
 func TestListMarksRunningReviewFailedWhenReviewerReportedExited(t *testing.T) {
-	// A user physically stopping the reviewer pane makes its supervisor report
-	// state=exited. That report is launch-fenced proof of death: the pass must
-	// go terminal without a liveness probe, or the PR card spins forever.
+	// The reviewer's supervisor reports state=exited for every process exit. That
+	// report is launch-fenced proof of death: the pass must go terminal without
+	// a liveness probe, or the PR card spins forever. It names no actor, so a
+	// crashed harness and a pane the user stopped read the same.
 	store := &fakeStore{
 		review: &domain.Review{ID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerPi, ReviewerHandleID: "review-mer-1", ReviewerActivityState: domain.ActivityExited},
 		runs: []domain.ReviewRun{{
@@ -3629,8 +3824,155 @@ func TestListMarksRunningReviewFailedWhenReviewerReportedExited(t *testing.T) {
 	if got.ReviewerActivityState != domain.ActivityExited {
 		t.Fatalf("activity = %q, want exited", got.ReviewerActivityState)
 	}
-	if len(got.Runs) != 1 || got.Runs[0].Status != domain.ReviewRunFailed || got.Runs[0].Body != reviewerStoppedByUser {
-		t.Fatalf("runs = %+v, want failed %q result", got.Runs, reviewerStoppedByUser)
+	if len(got.Runs) != 1 || got.Runs[0].Status != domain.ReviewRunFailed || got.Runs[0].Body != reviewerExitedBeforeSubmission {
+		t.Fatalf("runs = %+v, want failed %q result: an exit report is not evidence of a user stop", got.Runs, reviewerExitedBeforeSubmission)
+	}
+}
+
+// TestReviewerStopCausesStayDistinct keeps the three ways a pass ends without
+// a result apart (fork #616): only an explicit cancel names the user.
+func TestReviewerStopCausesStayDistinct(t *testing.T) {
+	ctx := context.Background()
+	seed := func() *fakeStore {
+		return &fakeStore{
+			review: &domain.Review{ID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerPi, ReviewerHandleID: "review-mer-1", ReviewerLaunchID: "launch-1"},
+			runs: []domain.ReviewRun{{
+				ID: "run-1", ReviewID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerPi,
+				PRURL: "https://github.com/o/r/pull/1", TargetSHA: "sha1", Status: domain.ReviewRunRunning,
+			}},
+		}
+	}
+
+	t.Run("explicit cancel", func(t *testing.T) {
+		store, launcher := seed(), &fakeLauncher{alive: true}
+		eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prAt("sha1"), fakeProjects{}, launcher)
+		if _, err := eng.Cancel(ctx, "mer-1"); err != nil {
+			t.Fatalf("Cancel: %v", err)
+		}
+		if !launcher.cancelled || store.runs[0].Status != domain.ReviewRunCancelled || store.runs[0].Body != "cancelled by user" {
+			t.Fatalf("cancel = launcher %+v run %+v, want cancelled by user", launcher, store.runs[0])
+		}
+	})
+
+	t.Run("launch failure", func(t *testing.T) {
+		store := seed()
+		store.runs[0].Status, store.runs[0].Body = domain.ReviewRunFailed, reviewerExitedBeforeSubmission
+		store.review.ReviewerActivityState = domain.ActivityExited
+		eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prAt("sha1"), fakeProjects{}, &fakeLauncher{spawnErr: errors.New("reviewer runtime: host unavailable")})
+		if _, err := trigger(ctx, eng, "mer-1", domain.ReviewerPi, domain.AgentConfig{}); err == nil || !strings.Contains(err.Error(), "launch reviewer: reviewer runtime: host unavailable") {
+			t.Fatalf("trigger err = %v, want the launch failure", err)
+		}
+		if store.runs[1].Status != domain.ReviewRunFailed || !strings.Contains(store.runs[1].Body, "launch reviewer:") {
+			t.Fatalf("run = %+v, want failed with the launch failure as its cause", store.runs[1])
+		}
+	})
+
+	t.Run("process exit", func(t *testing.T) {
+		store := seed()
+		store.review.ReviewerActivityState = domain.ActivityExited
+		eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prAt("sha1"), fakeProjects{}, &fakeLauncher{})
+		got, err := eng.List(ctx, "mer-1")
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		if got.Runs[0].Status != domain.ReviewRunFailed || got.Runs[0].Body != reviewerExitedBeforeSubmission {
+			t.Fatalf("run = %+v, want failed %q: an exit alone names no actor", got.Runs[0], reviewerExitedBeforeSubmission)
+		}
+	})
+}
+
+// TestRerunDoesNotInheritLateExitOfPreviousLaunch pins fork #616: until the
+// fresh spawn claims its own launch id, the row still carries the previous
+// launch's, so that launch's late exit report passes the activity fence. The
+// new pass must start on its own activity, not on the previous launch's exit.
+func TestRerunDoesNotInheritLateExitOfPreviousLaunch(t *testing.T) {
+	ctx := context.Background()
+	st := newSQLiteReviewStore(t)
+	worker := liveWorker()
+	seedReviewWorker(t, st, worker)
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := st.UpsertReview(ctx, domain.Review{
+		ID: "rev-1", SessionID: worker.ID, ProjectID: worker.ProjectID, Harness: domain.ReviewerClaudeCode,
+		ReviewerHandleID: "ptyhost-v1:review-mer-1", ReviewerLaunchID: "launch-old",
+		ReviewerActivityState: domain.ActivityExited, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("upsert exited review: %v", err)
+	}
+	if err := st.InsertReviewRun(ctx, domain.ReviewRun{
+		ID: "run-old", ReviewID: "rev-1", SessionID: worker.ID, Harness: domain.ReviewerClaudeCode,
+		PRURL: "https://github.com/o/r/pull/1", TargetSHA: "sha1", Status: domain.ReviewRunFailed, Verdict: domain.VerdictNone,
+		Body: reviewerExitedBeforeSubmission, CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("insert previous run: %v", err)
+	}
+	launcher := &fakeLauncher{handle: "ptyhost-v1:review-mer-1", onPreflight: func() {
+		updated, err := st.UpdateReviewActivity(ctx, "rev-1", domain.ActivityExited, "", "launch-old")
+		if err != nil || !updated {
+			t.Fatalf("late exit report of the previous launch: updated=%v err=%v", updated, err)
+		}
+	}}
+	eng := newEngineForTest(st, fakeSessions{rec: worker, ok: true}, prAt("sha1"), fakeProjects{}, launcher)
+
+	res, err := trigger(ctx, eng, worker.ID, "", domain.AgentConfig{})
+	if err != nil {
+		t.Fatalf("Trigger: %v", err)
+	}
+	if !res.Created || res.Run.ID == "run-old" || res.Run.Status != domain.ReviewRunRunning {
+		t.Fatalf("trigger = %+v, want a fresh running pass", res.Run)
+	}
+	got, err := eng.List(ctx, worker.ID)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if got.ReviewerActivityState == domain.ActivityExited {
+		t.Fatalf("new launch inherited the previous launch's exit: activity=%q", got.ReviewerActivityState)
+	}
+	saved, _, err := st.GetReviewRun(ctx, res.Run.ID)
+	if err != nil {
+		t.Fatalf("get new run: %v", err)
+	}
+	if saved.Status != domain.ReviewRunRunning || saved.Verdict != domain.VerdictNone {
+		t.Fatalf("new run = %+v, want still running on a fresh launch", saved)
+	}
+}
+
+// TestTriggerRollbackRestoresPreviousReviewerActivity pins the other half of
+// the fresh launch's row write: when the spawn fails, the rollback puts the
+// previous reviewer back with the activity it had before the trigger. Restored
+// as active, a reviewer that had exited is listed as a live pane with no pass
+// left to correct it.
+func TestTriggerRollbackRestoresPreviousReviewerActivity(t *testing.T) {
+	ctx := context.Background()
+	st := newSQLiteReviewStore(t)
+	worker := liveWorker()
+	seedReviewWorker(t, st, worker)
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := st.UpsertReview(ctx, domain.Review{
+		ID: "rev-1", SessionID: worker.ID, ProjectID: worker.ProjectID, Harness: domain.ReviewerClaudeCode,
+		ReviewerHandleID: "review-mer-1", ReviewerLaunchID: "launch-old",
+		ReviewerActivityState: domain.ActivityExited, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("upsert exited review: %v", err)
+	}
+	launcher := &fakeLauncher{handle: "review-mer-1", spawnErr: errors.New("reviewer runtime: host unavailable")}
+	eng := newEngineForTest(st, fakeSessions{rec: worker, ok: true}, prAt("sha1"), fakeProjects{}, launcher)
+
+	if _, err := trigger(ctx, eng, worker.ID, "", domain.AgentConfig{}); err == nil {
+		t.Fatal("Trigger succeeded although the spawn failed")
+	}
+	got, err := eng.List(ctx, worker.ID)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if got.ReviewerActivityState != domain.ActivityExited || len(got.ActiveReviewers) != 0 {
+		t.Fatalf("after the failed spawn activity=%q active=%+v, want the exited reviewer left as it was before the trigger", got.ReviewerActivityState, got.ActiveReviewers)
+	}
+	saved, ok, err := st.GetReviewBySessionAndHarness(ctx, worker.ID, domain.ReviewerClaudeCode)
+	if err != nil || !ok {
+		t.Fatalf("get rolled back review: ok=%v err=%v", ok, err)
+	}
+	if saved.ReviewerHandleID != "review-mer-1" || saved.ReviewerLaunchID != "launch-old" {
+		t.Fatalf("rolled back review = %+v, want the previous handle and launch", saved)
 	}
 }
 
@@ -3648,7 +3990,7 @@ func TestTriggerAfterUserStopStartsNewRunningRun(t *testing.T) {
 	if _, err := eng.List(context.Background(), "mer-1"); err != nil {
 		t.Fatalf("List: %v", err)
 	}
-	if store.runs[0].Status != domain.ReviewRunFailed || store.runs[0].Body != reviewerStoppedByUser {
+	if store.runs[0].Status != domain.ReviewRunFailed || store.runs[0].Body != reviewerExitedBeforeSubmission {
 		t.Fatalf("stopped run = %+v, want failed before retrigger", store.runs[0])
 	}
 	res, err := trigger(context.Background(), eng, "mer-1", "", domain.AgentConfig{})
@@ -4272,5 +4614,552 @@ func TestFreshSpawnClearsStaleHandleBeforeLaunch(t *testing.T) {
 	}
 	if store.review == nil || store.review.ReviewerHandleID != "review-mer-1" {
 		t.Fatalf("handle after spawn = %q, want the live pane handle", store.review.ReviewerHandleID)
+	}
+}
+
+// TestReconcileStalledReviewerTurn pins the stopped-turn facts: a pass served
+// by a live pane whose review turn verifiably stopped — idle or blocked past
+// the grace, or past the run time budget — fails with no verdict, while fresh
+// signals and a healthy pane keep the pass running (#501, #502).
+func TestReconcileStalledReviewerTurn(t *testing.T) {
+	base := time.Unix(1_000_000, 0).UTC()
+	runAt := func(status domain.ReviewRunStatus, createdAt time.Time) domain.ReviewRun {
+		return domain.ReviewRun{ID: "run-1", ReviewID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerCodex,
+			PRURL: "https://github.com/o/r/pull/1", TargetSHA: "sha1", Status: status, CreatedAt: createdAt}
+	}
+	queued := runAt(domain.ReviewRunRunning, base.Add(-5*time.Minute))
+	queued.PickupWaitSince = queued.CreatedAt
+	pickedUp := func(age time.Duration) domain.ReviewRun {
+		run := runAt(domain.ReviewRunRunning, base.Add(-2*time.Hour))
+		started := base.Add(-age)
+		run.StartedAt = &started
+		return run
+	}
+	cases := []struct {
+		name       string
+		state      domain.ActivityState
+		updatedAt  time.Time
+		run        domain.ReviewRun
+		wantStatus domain.ReviewRunStatus
+		wantBody   string
+	}{
+		{"idle past the grace fails the pass", domain.ActivityIdle, base.Add(-3 * time.Minute),
+			runAt(domain.ReviewRunRunning, base.Add(-time.Minute)), domain.ReviewRunFailed, reviewerIdleTurnStalled},
+		{"waiting for input past the grace fails the pass", domain.ActivityWaitingInput, base.Add(-3 * time.Minute),
+			runAt(domain.ReviewRunRunning, base.Add(-time.Minute)), domain.ReviewRunFailed, reviewerWaitingTurnStalled},
+		{"blocked past the grace fails the pass", domain.ActivityBlocked, base.Add(-3 * time.Minute),
+			runAt(domain.ReviewRunRunning, base.Add(-time.Minute)), domain.ReviewRunFailed, reviewerBlockedTurnStalled},
+		{"idle inside the grace waits", domain.ActivityIdle, base.Add(-time.Minute),
+			runAt(domain.ReviewRunRunning, base.Add(-61*time.Minute)), domain.ReviewRunRunning, ""},
+		{"fresh activity protects an old pass", domain.ActivityActive, base.Add(-30 * time.Second),
+			runAt(domain.ReviewRunRunning, base.Add(-61*time.Minute)), domain.ReviewRunRunning, ""},
+		{"stale pane without pickup", domain.ActivityActive, base.Add(-3 * time.Minute), queued, domain.ReviewRunFailed, reviewerPickupExpired},
+		{"queue age does not age a confirmed pass", domain.ActivityActive, base.Add(-3 * time.Minute), pickedUp(4 * time.Minute), domain.ReviewRunRunning, ""},
+		{"a stale pane past the budget fails the pass", domain.ActivityActive, base.Add(-3 * time.Minute),
+			pickedUp(61 * time.Minute), domain.ReviewRunFailed, reviewerRunExpired},
+		{"an exited row stays with the exited path", domain.ActivityExited, base.Add(-3 * time.Hour),
+			runAt(domain.ReviewRunRunning, base.Add(-61*time.Minute)), domain.ReviewRunRunning, ""},
+		{"a completed run is never rewritten", domain.ActivityIdle, base.Add(-3 * time.Minute),
+			runAt(domain.ReviewRunComplete, base.Add(-61*time.Minute)), domain.ReviewRunComplete, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := &fakeStore{}
+			review := domain.Review{ID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerCodex,
+				ReviewerHandleID: "h-1", ReviewerActivityState: tc.state, CreatedAt: base, UpdatedAt: tc.updatedAt}
+			if err := store.UpsertReview(ctx, review); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.InsertReviewRun(ctx, tc.run); err != nil {
+				t.Fatal(err)
+			}
+			eng := New(Deps{Store: store, Launcher: &fakeLauncher{alive: true}, Clock: func() time.Time { return base }})
+			runs, err := store.ListRunningReviewRunsBySession(ctx, "mer-1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := eng.reconcileStalledReviewerTurn(ctx, review, runs); err != nil {
+				t.Fatal(err)
+			}
+			saved, _, err := store.GetReviewRun(ctx, tc.run.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if saved.Status != tc.wantStatus || (tc.wantBody != "" && saved.Body != tc.wantBody) {
+				t.Fatalf("run status = %s body = %q, want %s %q", saved.Status, saved.Body, tc.wantStatus, tc.wantBody)
+			}
+			if saved.Verdict != domain.VerdictNone {
+				t.Fatalf("verdict = %s, want none", saved.Verdict)
+			}
+		})
+	}
+}
+
+// TestReconcileStalledReviewerTurnsSweepsSessions converges a stalled session's
+// pass from the periodic pass without touching the live pane or the healthy
+// session next to it (#501, #502).
+func TestReconcileStalledReviewerTurnsSweepsSessions(t *testing.T) {
+	ctx := context.Background()
+	base := time.Unix(1_000_000, 0).UTC()
+	store := &fakeStore{}
+	stalled := domain.Review{ID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerCodex,
+		ReviewerHandleID: "h-1", ReviewerActivityState: domain.ActivityWaitingInput, CreatedAt: base, UpdatedAt: base.Add(-5 * time.Minute)}
+	healthy := domain.Review{ID: "rev-2", SessionID: "mer-2", Harness: domain.ReviewerClaudeCode,
+		ReviewerHandleID: "h-2", ReviewerActivityState: domain.ActivityActive, CreatedAt: base, UpdatedAt: base.Add(-30 * time.Second)}
+	for _, review := range []domain.Review{stalled, healthy} {
+		if err := store.UpsertReview(ctx, review); err != nil {
+			t.Fatal(err)
+		}
+		run := domain.ReviewRun{ID: "run-" + review.ID, ReviewID: review.ID, SessionID: review.SessionID, Harness: review.Harness,
+			PRURL: "https://github.com/o/r/pull/1", TargetSHA: "sha1", Status: domain.ReviewRunRunning, CreatedAt: base.Add(-time.Minute)}
+		if err := store.InsertReviewRun(ctx, run); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store.liveHandles = []domain.ReviewerHandle{
+		{ReviewID: stalled.ID, SessionID: stalled.SessionID, Harness: stalled.Harness, HandleID: stalled.ReviewerHandleID},
+		{ReviewID: healthy.ID, SessionID: healthy.SessionID, Harness: healthy.Harness, HandleID: healthy.ReviewerHandleID},
+	}
+	launcher := &fakeLauncher{alive: true}
+	eng := New(Deps{Store: store, Launcher: launcher, Clock: func() time.Time { return base }})
+	if err := eng.ReconcileStalledReviewerTurns(ctx); err != nil {
+		t.Fatal(err)
+	}
+	failed, _, err := store.GetReviewRun(ctx, "run-rev-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failed.Status != domain.ReviewRunFailed || failed.Body != reviewerWaitingTurnStalled {
+		t.Fatalf("stalled run = %+v, want failed with the waiting-input reason", failed)
+	}
+	kept, _, err := store.GetReviewRun(ctx, "run-rev-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kept.Status != domain.ReviewRunRunning {
+		t.Fatalf("healthy run status = %s, want running", kept.Status)
+	}
+	if launcher.cancelled || launcher.destroyed {
+		t.Fatal("the reconcile must not touch a live pane")
+	}
+}
+
+// TestListFailsStalledReviewerTurn converges the stopped turn on the same lazy
+// read the PR card uses, so an open card never shows a phantom running pass.
+func TestListFailsStalledReviewerTurn(t *testing.T) {
+	ctx := context.Background()
+	base := time.Unix(1_000_000, 0).UTC()
+	store := &fakeStore{}
+	worker := liveWorker()
+	worker.ReviewerHarness = domain.ReviewerCodex
+	review := domain.Review{ID: "rev-1", SessionID: worker.ID, Harness: domain.ReviewerCodex,
+		ReviewerHandleID: "h-1", ReviewerActivityState: domain.ActivityIdle, CreatedAt: base, UpdatedAt: base.Add(-3 * time.Minute)}
+	if err := store.UpsertReview(ctx, review); err != nil {
+		t.Fatal(err)
+	}
+	run := domain.ReviewRun{ID: "run-1", ReviewID: review.ID, SessionID: worker.ID, Harness: review.Harness,
+		PRURL: "https://github.com/o/r/pull/1", TargetSHA: "sha1", Status: domain.ReviewRunRunning, CreatedAt: base.Add(-time.Minute)}
+	if err := store.InsertReviewRun(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	eng := New(Deps{Store: store, Sessions: fakeSessions{rec: worker, ok: true}, PRs: prAt("sha1"), Projects: fakeProjects{},
+		Launcher: &fakeLauncher{alive: true}, Clock: func() time.Time { return base }})
+	res, err := eng.List(ctx, worker.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Runs[0].Status != domain.ReviewRunFailed || res.Runs[0].Body != reviewerIdleTurnStalled {
+		t.Fatalf("listed run = %+v, want failed with the idle reason", res.Runs[0])
+	}
+	if res.Reviews[0].Status != ReviewStateNeedsReview {
+		t.Fatalf("review state = %s, want needs_review", res.Reviews[0].Status)
+	}
+}
+
+func TestAutoReviewPartialBatchStallsWithoutOpeningSession(t *testing.T) {
+	ctx := context.Background()
+	st := newSQLiteReviewStore(t)
+	worker := liveWorker()
+	seedReviewWorker(t, st, worker)
+	prs := fakePRs{prs: []domain.PullRequest{
+		{URL: "https://github.com/o/r/pull/1", Number: 1, HeadSHA: "sha1"},
+		{URL: "https://github.com/o/r/pull/2", Number: 2, HeadSHA: "sha2"},
+	}}
+	eng := newEngineForTest(st, fakeSessions{rec: worker, ok: true}, prs, fakeProjects{}, &fakeLauncher{handle: "review-mer-1", alive: true})
+	now := time.Now().UTC()
+	eng.clock = func() time.Time { return now }
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	eng.logger = logger
+	poller := cdc.NewPoller(st, cdc.NewBroadcaster(), cdc.PollerConfig{Logger: logger})
+	res, err := eng.TriggerWithOptions(ctx, worker.ID, TriggerOptions{Source: domain.ReviewTriggerAuto})
+	if err != nil || len(res.CreatedRuns) != 2 {
+		t.Fatalf("auto batch: %+v %v", res, err)
+	}
+	first, second := res.CreatedRuns[0], res.CreatedRuns[1]
+	reviewer, found, err := st.GetReviewBySession(ctx, worker.ID)
+	if err != nil || !found {
+		t.Fatal("missing reviewer", err)
+	}
+	if ok, err := st.StartReviewRun(ctx, second.ID, reviewer.ID, worker.ID, "old-launch"); err != nil || ok {
+		t.Fatalf("stale pickup: %v %v", ok, err)
+	}
+	for range 2 {
+		if ok, err := st.StartReviewRun(ctx, first.ID, reviewer.ID, worker.ID, reviewer.ReviewerLaunchID); err != nil || !ok {
+			t.Fatalf("pickup: %v %v", ok, err)
+		}
+	}
+	picked, _, err := st.GetReviewRun(ctx, first.ID)
+	if err != nil || picked.StartedAt == nil {
+		t.Fatalf("no pickup: %+v %v", picked, err)
+	}
+	if updated, err := st.FailUnstartedReviewRun(ctx, first.ID, reviewerPickupExpired, first.PickupWaitSince); err != nil || updated {
+		t.Fatalf("stale sweep overwrote pickup: %v %v", updated, err)
+	}
+	queued, _, err := st.GetReviewRun(ctx, second.ID)
+	if err != nil || queued.StartedAt != nil || queued.PickupWaitSince.IsZero() {
+		t.Fatalf("wrong pickup: %+v %v", queued, err)
+	}
+	if ok, err := st.UpdateReviewRunResult(ctx, first.ID, domain.ReviewRunComplete, domain.VerdictApproved, "private text", "", "", true); err != nil || !ok {
+		t.Fatalf("submit: %v %v", ok, err)
+	}
+	row, ok, err := st.GetReviewBySession(ctx, worker.ID)
+	if err != nil || !ok {
+		t.Fatalf("review: %v %v", ok, err)
+	}
+	row.ReviewerActivityState = domain.ActivityIdle
+	row.UpdatedAt = now
+	if err := st.UpsertReview(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(3 * time.Minute)
+	if err := eng.ReconcileStalledReviewerTurns(ctx); err != nil {
+		t.Fatal(err)
+	}
+	runs, err := st.ListReviewRunsBySession(ctx, worker.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	states := Plan(prs.prs, runs)
+	if states[0].Status != ReviewStateUpToDate || states[1].Status != ReviewStateNeedsReview || !states[1].Stalled || states[1].LatestRun.ID != second.ID {
+		t.Fatalf("after idle sweep: %+v", states)
+	}
+	retry, err := eng.TriggerWithOptions(ctx, worker.ID, TriggerOptions{PRURL: second.PRURL, RejectReviewedHead: true})
+	if err != nil || len(retry.CreatedRuns) != 1 || retry.CreatedRuns[0].PRURL != second.PRURL || retry.Reviews[len(retry.Reviews)-1].Stalled {
+		t.Fatalf("retry: %+v %v", retry, err)
+	}
+	if n, err := st.CancelRunningReviewRunsBySession(ctx, worker.ID, "cancelled"); err != nil || n != 1 {
+		t.Fatalf("cancel: %d %v", n, err)
+	}
+	if err := poller.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(logs.String(), "review run started") != 1 {
+		t.Fatalf("expected one pickup: %s", logs.String())
+	}
+	for _, check := range []struct {
+		run    domain.ReviewRun
+		status string
+	}{
+		{first, "complete"}, {second, "failed"}, {retry.CreatedRuns[0], "cancelled"},
+	} {
+		run := check.run
+		if !strings.Contains(logs.String(), "review queue dispatched\" run_id="+run.ID) {
+			t.Fatalf("missing dispatch for %s: %s", run.ID, logs.String())
+		}
+		for _, want := range []string{"running", check.status} {
+			entry := fmt.Sprintf("run_id=%s session=%s head=%s status=%s", run.ID, worker.ID, run.TargetSHA, want)
+			if !strings.Contains(logs.String(), entry) {
+				t.Fatalf("missing %s: %s", entry, logs.String())
+			}
+		}
+	}
+	if strings.Contains(logs.String(), "private text") || strings.Contains(logs.String(), "github.com") {
+		t.Fatal("logged private review details")
+	}
+}
+
+func TestConfirmedRetryOfStalledRerun(t *testing.T) {
+	for _, verdict := range []domain.ReviewVerdict{domain.VerdictApproved, domain.VerdictChangesRequested} {
+		t.Run(string(verdict), func(t *testing.T) {
+			ctx := context.Background()
+			prs := prAt("sha1")
+			first := domain.ReviewRun{ID: "first", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode, PRURL: prs.prs[0].URL, TargetSHA: "sha1", Status: domain.ReviewRunComplete, Verdict: verdict, CreatedAt: time.Unix(-1200, 0)}
+			stalled := first
+			started := time.Unix(-590, 0)
+			stalled.StartedAt = &started
+			stalled.ID, stalled.Status, stalled.Verdict, stalled.Body, stalled.CreatedAt = "stalled", domain.ReviewRunFailed, domain.VerdictNone, reviewerIdleTurnStalled, time.Unix(-600, 0)
+			store := &fakeStore{runs: []domain.ReviewRun{first, stalled}}
+			launcher := &fakeLauncher{handle: "review-mer-1"}
+			eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prs, fakeProjects{}, launcher)
+			if !Plan(prs.prs, store.runs)[0].Stalled {
+				t.Fatal("expected stalled rerun")
+			}
+			opts := TriggerOptions{PRURL: first.PRURL, RejectReviewedHead: true}
+			if _, err := eng.TriggerWithOptions(ctx, first.SessionID, opts); !errors.Is(err, ErrHeadAlreadyReviewed) {
+				t.Fatalf("unguarded retry: %v", err)
+			}
+			opts = TriggerOptions{PRURL: first.PRURL, Rerun: true, StalledRunID: stalled.ID}
+			res, err := eng.TriggerWithOptions(ctx, first.SessionID, opts)
+			if err != nil || len(res.CreatedRuns) != 1 {
+				t.Fatalf("retry: %v, created %d", err, len(res.CreatedRuns))
+			}
+			state := res.Reviews[0]
+			if state.Stalled || state.Status != ReviewStateRunning || state.LatestRun.ID != res.CreatedRuns[0].ID || state.LatestRun.StartedAt != nil {
+				t.Fatalf("retry inherited the previous run: %+v", state)
+			}
+			// A second confirmation from an old dialog must not re-review a new verdict.
+			if updated, err := store.UpdateReviewRunResult(ctx, res.CreatedRuns[0].ID, domain.ReviewRunComplete, verdict, "", "", "", false); err != nil || !updated {
+				t.Fatalf("submit: %v %v", updated, err)
+			}
+			if _, err := eng.TriggerWithOptions(ctx, first.SessionID, opts); !errors.Is(err, ErrStalledRunChanged) || launcher.spawnCount != 1 || len(store.runs) != 3 {
+				t.Fatalf("late verdict: %v", err)
+			}
+		})
+	}
+}
+
+// Session activity without a single confirmed task cannot hold a PR forever.
+func TestUnclaimedBatchExpiresDespitePaneHeartbeat(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	store := &fakeStore{}
+	eng := New(Deps{Store: store, Clock: func() time.Time { return now }})
+	row := domain.Review{ID: "rev", ReviewerActivityState: domain.ActivityActive, UpdatedAt: now}
+	run := domain.ReviewRun{ID: "queued", BatchID: "batch", ReviewID: row.ID, Status: domain.ReviewRunRunning, CreatedAt: now.Add(-6 * time.Minute)}
+	run.PickupWaitSince = run.CreatedAt
+	sibling := run
+	sibling.ID = "confirmed"
+	sibling.StartedAt = &now
+	store.runs = []domain.ReviewRun{run, sibling}
+	if _, err := eng.reconcileStalledReviewerTurn(ctx, row, store.runs); err != nil || store.runs[0].Status != domain.ReviewRunRunning {
+		t.Fatalf("active sibling did not protect queue: %v", err)
+	}
+	sibling.BatchID = "earlier"
+	store.runs = []domain.ReviewRun{run, sibling}
+	if _, err := eng.reconcileStalledReviewerTurn(ctx, row, store.runs); err != nil || store.runs[0].Status != domain.ReviewRunRunning {
+		t.Fatalf("earlier batch did not protect same reviewer: %v", err)
+	}
+	sibling.ReviewID = "another-reviewer"
+	store.runs = []domain.ReviewRun{run, sibling}
+	if _, err := eng.reconcileStalledReviewerTurn(ctx, row, store.runs); err != nil {
+		t.Fatal(err)
+	}
+	if store.runs[0].Status != domain.ReviewRunFailed || store.runs[0].Body != reviewerPickupExpired {
+		t.Fatalf("unclaimed run still %s", store.runs[0].Status)
+	}
+}
+
+func TestSequentialReviewPickupsDoNotShareThePaneTimer(t *testing.T) {
+	ctx := context.Background()
+	st := newSQLiteReviewStore(t)
+	worker := liveWorker()
+	seedReviewWorker(t, st, worker)
+	prs := fakePRs{prs: []domain.PullRequest{
+		{URL: "https://github.com/o/r/pull/1", Number: 1, HeadSHA: "sha1"},
+		{URL: "https://github.com/o/r/pull/2", Number: 2, HeadSHA: "sha2"},
+	}}
+	launcher := &fakeLauncher{handle: "review-mer-1", alive: true}
+	eng := newEngineForTest(st, fakeSessions{rec: worker, ok: true}, prs, fakeProjects{}, launcher)
+	// Simulate queue creation before the actual acknowledgement.
+	eng.clock = func() time.Time { return time.Now().UTC().Add(-time.Minute) }
+	res, err := eng.TriggerWithOptions(ctx, worker.ID, TriggerOptions{Source: domain.ReviewTriggerAuto})
+	if err != nil || len(res.CreatedRuns) != 2 {
+		t.Fatalf("batch: %v %+v", err, res)
+	}
+	spec := launcher.specs[0]
+	for _, task := range spec.ReviewQueue {
+		if ok, err := st.StartReviewRun(ctx, task.RunID, spec.ReviewSessionID, worker.ID, spec.LaunchID); err != nil || !ok {
+			t.Fatalf("pickup %s: %v %v", task.RunID, ok, err)
+		}
+		runs, err := st.ListReviewRunsBySession(ctx, worker.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, state := range Plan(prs.prs, runs) {
+			run := state.LatestRun
+			if run.ID == task.RunID {
+				if run.StartedAt == nil || !run.StartedAt.After(run.CreatedAt) || run.TargetSHA != task.TargetSHA {
+					t.Fatalf("wrong pickup: %+v", run)
+				}
+			} else if run.Status == domain.ReviewRunRunning && run.StartedAt != nil {
+				t.Fatalf("sibling timer started: %+v", run)
+			}
+		}
+		if ok, err := st.UpdateReviewRunResult(ctx, task.RunID, domain.ReviewRunComplete, domain.VerdictApproved, "", "", "", false); err != nil || !ok {
+			t.Fatalf("submit: %v %v", ok, err)
+		}
+		if ok, err := st.StartReviewRun(ctx, task.RunID, spec.ReviewSessionID, worker.ID, spec.LaunchID); err != nil || ok {
+			t.Fatalf("late pickup: %v %v", ok, err)
+		}
+	}
+}
+
+func pickupBatch(t *testing.T) (*Engine, *sqlite.Store, []domain.PullRequest, func(int)) {
+	t.Helper()
+	ctx := context.Background()
+	st := newSQLiteReviewStore(t)
+	worker := liveWorker()
+	seedReviewWorker(t, st, worker)
+	prs := fakePRs{prs: []domain.PullRequest{
+		{URL: "https://github.com/o/r/pull/1", Number: 1, HeadSHA: "sha1"},
+		{URL: "https://github.com/o/r/pull/2", Number: 2, HeadSHA: "sha2"},
+		{URL: "https://github.com/o/r/pull/3", Number: 3, HeadSHA: "sha3"},
+	}}
+	launcher := &fakeLauncher{handle: "review-mer-1", alive: true}
+	eng := newEngineForTest(st, fakeSessions{rec: worker, ok: true}, prs, fakeProjects{}, launcher)
+	eng.clock = func() time.Time { return time.Now().UTC().Add(-10 * time.Minute) }
+	res, err := eng.TriggerWithOptions(ctx, worker.ID, TriggerOptions{Source: domain.ReviewTriggerAuto})
+	if err != nil || len(res.CreatedRuns) != 3 {
+		t.Fatalf("batch: %v %+v", err, res)
+	}
+	spec := launcher.specs[0]
+	return eng, st, prs.prs, func(i int) {
+		t.Helper()
+		if ok, err := st.StartReviewRun(ctx, spec.ReviewQueue[i].RunID, spec.ReviewSessionID, worker.ID, spec.LaunchID); err != nil || !ok {
+			t.Fatalf("pickup %d: %v %v", i, ok, err)
+		}
+	}
+}
+
+func TestSkippedSubmitDoesNotKeepBatchAlive(t *testing.T) {
+	ctx := context.Background()
+	eng, st, prs, pickup := pickupBatch(t)
+	worker := liveWorker().ID
+	pickup(0)
+	pickup(1)
+	runs, err := st.ListReviewRunsBySession(ctx, worker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterPickup := Plan(prs, runs)
+	if !afterPickup[0].Stalled || afterPickup[0].LatestRun.Verdict != domain.VerdictNone || afterPickup[1].LatestRun.StartedAt == nil || afterPickup[2].LatestRun.StartedAt != nil {
+		t.Fatalf("after pickup B: %+v", afterPickup)
+	}
+	b := afterPickup[1].LatestRun
+	if ok, err := st.UpdateReviewRunResult(ctx, b.ID, domain.ReviewRunComplete, domain.VerdictApproved, "", "", "", false); err != nil || !ok {
+		t.Fatalf("submit B: %v %v", ok, err)
+	}
+	// A sweep from before B finished cannot consume C's new pickup window.
+	c := afterPickup[2].LatestRun
+	if changed, err := st.FailUnstartedReviewRun(ctx, c.ID, reviewerPickupExpired, c.PickupWaitSince.Add(-6*time.Minute)); err != nil || changed {
+		t.Fatalf("old pickup window expired C: changed=%v err=%v", changed, err)
+	}
+	now := time.Now().UTC().Add(6 * time.Minute)
+	eng.clock = func() time.Time { return now }
+	row, ok, err := st.GetReviewBySession(ctx, worker)
+	if err != nil || !ok {
+		t.Fatalf("review: %v %v", ok, err)
+	}
+	row.UpdatedAt = now
+	row.ReviewerActivityState = domain.ActivityActive
+	if err := st.UpsertReview(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.ReconcileStalledReviewerTurns(ctx); err != nil {
+		t.Fatal(err)
+	}
+	runs, err = st.ListReviewRunsBySession(ctx, worker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	states := Plan(prs, runs)
+	if !states[0].Stalled || states[1].Status != ReviewStateUpToDate || !states[2].Stalled || states[2].LatestRun.StartedAt != nil {
+		t.Fatalf("after fresh heartbeat: %+v", states)
+	}
+}
+
+func TestSiblingPickupAfterSweepSnapshotProtectsQueue(t *testing.T) {
+	ctx := context.Background()
+	eng, st, _, pickup := pickupBatch(t)
+	worker := liveWorker().ID
+	runs, err := st.ListRunningReviewRunsBySession(ctx, worker)
+	if err != nil || len(runs) != 3 {
+		t.Fatalf("snapshot: %v %d", err, len(runs))
+	}
+	row, ok, err := st.GetReviewBySession(ctx, worker)
+	if err != nil || !ok {
+		t.Fatalf("review: %v %v", ok, err)
+	}
+	eng.clock = func() time.Time { return time.Now().UTC().Add(6 * time.Minute) }
+	row.UpdatedAt = eng.clock()
+	row.ReviewerActivityState = domain.ActivityActive
+	pickup(0)
+	if changed, err := eng.reconcileStalledReviewerTurn(ctx, row, runs); err != nil || changed {
+		t.Fatalf("stale sweep expired a sibling: changed=%v err=%v", changed, err)
+	}
+}
+
+func TestLaterBatchWaitsForBusyReviewer(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st := sqlitetest.MustOpenAt(t, dir)
+	worker := liveWorker()
+	seedReviewWorker(t, st, worker)
+	prs := prAt("sha1")
+	launcher := &fakeLauncher{handle: "review-mer-1", alive: true}
+	eng := newEngineForTest(st, fakeSessions{rec: worker, ok: true}, &prs, fakeProjects{}, launcher)
+	now := time.Now().UTC()
+	eng.clock = func() time.Time { return now }
+	triggerOne := func() domain.ReviewRun {
+		t.Helper()
+		res, err := eng.TriggerWithOptions(ctx, worker.ID, TriggerOptions{Source: domain.ReviewTriggerManual})
+		if err != nil || len(res.CreatedRuns) != 1 {
+			t.Fatalf("trigger: %v %+v", err, res)
+		}
+		return res.CreatedRuns[0]
+	}
+	a := triggerOne()
+	launch := launcher.gotSpec.LaunchID
+	if ok, err := st.StartReviewRun(ctx, a.ID, a.ReviewID, worker.ID, launch); err != nil || !ok {
+		t.Fatalf("pickup A: %v %v", ok, err)
+	}
+	prs.prs = append(prs.prs, domain.PullRequest{URL: "https://github.com/o/r/pull/2", Number: 2, HeadSHA: "sha2"})
+	b := triggerOne()
+	if a.BatchID == b.BatchID || a.ReviewID != b.ReviewID || !launcher.notified || launcher.gotSpec.LaunchID != launch {
+		t.Fatal("expected two batches on the same live reviewer")
+	}
+	// Age the SQLite-owned timestamp without sleeping. B would have expired
+	// already if this reviewer were free.
+	db, err := sql.Open("sqlite", filepath.Join(dir, "ao.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, err := db.ExecContext(ctx, "UPDATE review_run SET pickup_wait_since = datetime('now', '-6 minutes') WHERE id = ?", b.ID); err != nil {
+		t.Fatal(err)
+	}
+	queued := func() domain.ReviewRun {
+		t.Helper()
+		run, ok, err := st.GetReviewRun(ctx, b.ID)
+		if err != nil || !ok || run.Status != domain.ReviewRunRunning || run.StartedAt != nil {
+			t.Fatalf("B no longer queued: status=%s body=%q err=%v", run.Status, run.Body, err)
+		}
+		return run
+	}
+	old := queued().PickupWaitSince
+	now = old.Add(6 * time.Minute)
+	if err := eng.ReconcileStalledReviewerTurns(ctx); err != nil {
+		t.Fatal(err)
+	}
+	queued()
+	// A stale sweep snapshot may not include the other batch's pickup.
+	if changed, err := st.FailUnstartedReviewRun(ctx, b.ID, reviewerPickupExpired, old); err != nil || changed {
+		t.Fatalf("expired B during A: %v %v", changed, err)
+	}
+	if ok, err := st.UpdateReviewRunResult(ctx, a.ID, domain.ReviewRunComplete, domain.VerdictApproved, "", "", "", false); err != nil || !ok {
+		t.Fatalf("submit A: %v %v", ok, err)
+	}
+	fresh := queued().PickupWaitSince
+	if !fresh.After(old) {
+		t.Fatal("B did not receive a fresh pickup window")
+	}
+	now = fresh.Add(4 * time.Minute)
+	if err := eng.ReconcileStalledReviewerTurns(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := st.StartReviewRun(ctx, b.ID, b.ReviewID, worker.ID, launch); err != nil || !ok {
+		t.Fatalf("pickup B: %v %v", ok, err)
 	}
 }
