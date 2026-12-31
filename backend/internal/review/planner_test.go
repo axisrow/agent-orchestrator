@@ -179,6 +179,11 @@ func TestStalledRerunPreservesCurrentHeadVerdict(t *testing.T) {
 	if !got.Stalled || got.Status != ReviewStateNeedsReview || got.LatestRun.ID != "stalled" || got.PreviousRun == nil || got.PreviousRun.Verdict != domain.VerdictChangesRequested {
 		t.Fatalf("lost merge blocker: %+v", got)
 	}
+	// A stale approval on the failed pass must not clear the blocker either.
+	runs[1].Verdict = domain.VerdictApproved
+	if got := Plan(prs, runs)[0]; !got.Stalled || got.Status != ReviewStateNeedsReview || got.PreviousRun == nil || got.PreviousRun.ID != "requested" {
+		t.Fatalf("failed approval hid request for changes: %+v", got)
+	}
 	runs = append(runs, domain.ReviewRun{ID: "approved", PRURL: "pr1", TargetSHA: "sha", Status: domain.ReviewRunComplete, Verdict: domain.VerdictApproved, CreatedAt: time.Unix(2, 0)})
 	if got := Plan(prs, runs)[0]; got.PreviousRun == nil || got.PreviousRun.ID != "approved" {
 		t.Fatalf("lost newer approval: %+v", got)
