@@ -31,7 +31,10 @@ export function SshForm() {
 		const fields = new FormData(event.currentTarget);
 		setBusy(true);
 		setError(false);
-		const data = await readSsh({ host: String(fields.get("host")), port: Number(fields.get("port")), user: String(fields.get("user")) });
+		const host = String(fields.get("host"));
+		const data = await readSsh({ host, port: Number(fields.get("port")), user: String(fields.get("user")),
+			...(host === "127.0.0.1" ? {} : { profile: "pilot" }),
+		});
 		if (data === undefined) return;
 		setBusy(false);
 		if (!data) setError(true);
@@ -41,7 +44,7 @@ export function SshForm() {
 		<form className="grid gap-3 text-sm" onSubmit={submit}>
 			<p className="text-muted-foreground">{t("home.sshHint")}</p>
 			<div className="grid grid-cols-[1fr_6rem] gap-3">
-				<label>{t("remote.host")}<Input name="host" defaultValue="127.0.0.1" required pattern="127[.]0[.]0[.]1" disabled={busy} /></label>
+				<label>{t("remote.host")}<Input name="host" defaultValue="127.0.0.1" required maxLength={253} disabled={busy} /></label>
 				<label>{t("home.sshPort")}<Input name="port" type="number" defaultValue="22" min={1} max={65535} required disabled={busy} /></label>
 			</div>
 			<label>{t("home.sshUser")}<Input name="user" required autoComplete="off" maxLength={32} disabled={busy} /></label>
