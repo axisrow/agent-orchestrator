@@ -781,6 +781,12 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 				pendingOpts.preserveLocalReviewHash = true
 			}
 			pr, checks, reviews, threads, comments = domainFromObservation(subj.session.ID, subj.session, prepared, local, pendingOpts, now)
+			if prepared.Changed.Review && opts.reviewFetched && !prepared.PR.Merged && !prepared.PR.Closed {
+				// A quiet PR can persist its last resolved thread without a
+				// provider metadata change. Keep an empty acknowledgement hash
+				// until lifecycle succeeds so restart still forces a review read.
+				pr.ReviewHash = ""
+			}
 		}
 		if err := o.store.WriteSCMObservation(ctx, pr, checks, reviews, threads, comments, reviewMode); err != nil {
 			o.logger.Error("scm observer: DB write failed", "session", subj.session.ID, "pr", pr.URL, "err", err)

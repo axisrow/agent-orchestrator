@@ -255,3 +255,38 @@ func TestPoll_UnresolvedThreadFailedRereadPreservesStoredFacts(t *testing.T) {
 		}
 	}
 }
+
+func TestPoll_ResolvedThreadUnacknowledgedBeforeRestartIsRedelivered(t *testing.T) {
+	previous := time.Unix(1_000, 0).UTC()
+	store, provider, local := quietApprovedPR(t, previous)
+	storeUnresolvedThread(store, local.URL)
+	lc := &fakeLifecycle{err: errors.New("temporary lifecycle failure")}
+	now := previous.Add(DefaultUnresolvedThreadRecheckInterval + time.Second)
+	first := newTestObserver(store, provider, lc, now)
+	if err := first.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if provider.reviewCalls != 1 || len(store.writes) == 0 || len(lc.observed) != 0 {
+		t.Fatalf("first stage: calls=%d writes=%d delivered=%d", provider.reviewCalls, len(store.writes), len(lc.observed))
+	}
+	// The real store commits the resolved rows and pending PR facts before
+	// invoking lifecycle. Load only those durable facts into a fresh observer.
+	pending := store.writes[len(store.writes)-1].pr
+	store.mu.Lock()
+	store.prs["p-1"][0].ReviewHash = pending.ReviewHash
+	store.prs["p-1"][0].ReviewObservedAt = pending.ReviewObservedAt
+	store.mu.Unlock()
+	store.threads[local.URL] = []domain.PullRequestReviewThread{{ThreadID: "t1", Resolved: true}}
+	lc.err = nil
+	second := newTestObserver(store, provider, lc, now.Add(DefaultTickInterval))
+	if err := second.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if provider.reviewCalls != 2 || len(lc.observed) != 1 {
+		t.Fatalf("after restart: reviewCalls=%d delivered=%d, want 2/1 with pending acknowledgement durable", provider.reviewCalls, len(lc.observed))
+	}
+	wantHash := reviewSemanticHash(provider.reviews[prKey(testRepo, 1)])
+	if got := store.writes[len(store.writes)-1].pr.ReviewHash; got != wantHash {
+		t.Fatalf("successful retry acknowledgement hash = %q, want %q", got, wantHash)
+	}
+}
