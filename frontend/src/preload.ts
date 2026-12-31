@@ -185,6 +185,7 @@ function isRendererQueuePurgeRequest(value: unknown): value is RendererTelemetry
 }
 
 const api = {
+	sshSnapshotReport: (): Promise<string | null> => ipcRenderer.invoke("local-ssh:report"),
 	readSshHost: ((target) => ipcRenderer.invoke("local-ssh:read", target)) as ReadSshHost,
 	sshEndpoint: ((target, hostId, request) => ipcRenderer.invoke("local-ssh:endpoint", target, hostId, request)) as SshEndpoint,
 	sshTask: ((target, hostId, projectId, requestId) => ipcRenderer.invoke("local-ssh:task", target, hostId, projectId, requestId)) as SshTask,
@@ -810,11 +811,12 @@ const api = {
 
 contextBridge.exposeInMainWorld("ao", api);
 
-export type AoBridge = Omit<typeof api, "localDocker" | "readSshHost" | "sshTerminal" | "sshEndpoint" | "sshTask" | "disconnectSsh"> & {
+export type AoBridge = Omit<typeof api, "localDocker" | "sshSnapshotReport" | "readSshHost" | "sshTerminal" | "sshEndpoint" | "sshTask" | "disconnectSsh"> & {
 	sshEndpoint?: SshEndpoint;
 	sshTask?: SshTask;
 	disconnectSsh?(): void;
 	localDocker?: LocalDocker;
+	sshSnapshotReport?(): Promise<string | null>;
 	readSshHost?: ReadSshHost;
 	sshTerminal?: SshTerminalBridge;
 };

@@ -503,3 +503,88 @@ it("refuses shell alias colliding with an agent session", async () => {
  const raw = { ...data, sessions:[{id:"qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",projectId:"p"}],shells:[{id:"qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}] };
  expect(await createSshBridge(async()=>JSON.stringify(raw)).read(windowsPilot)).toBeNull();
 });
+
+it.each([
+	[255, "ssh: connect to host qa.example.invalid port 2222: Operation timed out", "tcp", "timeout"],
+	[255, "ssh: connect to host qa.example.invalid port 2222: Connection refused", "tcp", "refused"],
+	[255, "Connection timed out during banner exchange", "banner", "timeout"],
+	[255, "Host key verification failed.", "host-key", "verification-failed"],
+	[255, "fixture@qa.example.invalid: Permission denied (publickey).", "auth", "publickey-denied"],
+	[1, "private command error", "snapshot", "command-exit"],
+	[255, "ssh: connect to host qa.example.invalid port 22: Operation timed out", "unknown", "unclassified"],
+	[255, "fixture@other.invalid: Permission denied (publickey).", "unknown", "unclassified"],
+	[255, "Host key verification failed.\n" + "x".repeat(4096), "unknown", "unclassified"],
+	[255, "", "unknown", "unclassified"],
+])("journals only safe SSH evidence for %i (%#)", async (exitCode, stderr, phase, code) => {
+	vi.stubEnv("SSH_AUTH_SOCK", "/private/agent");
+	try {
+		const invoke = vi.fn().mockResolvedValueOnce({ stdout: "private key" }).mockRejectedValueOnce({
+			code: exitCode, stderr: stderr + "\r\npassword=secret", stdout: "token", message: "/private/path",
+		});
+		const bridge = createSshBridge(undefined, invoke);
+		expect(await bridge.read(pilot)).toBeNull();
+		expect(invoke).toHaveBeenCalledTimes(2);
+		const report = bridge.report();
+		expect(report).not.toMatch(/private|token|secret|fixture|qa\.example|other\.invalid|2222|Permission denied|password|Host key/);
+		expect(JSON.parse(report)[0]).toMatchObject({ route: "direct", events: [
+			{ stage: "agent-env", result: "ok" },
+			{ stage: "ssh-keygen", result: "ok" },
+			{ stage: "ssh", result: "failed", phase, code, exitCode, durationMs: expect.any(Number) },
+		] });
+	} finally { vi.unstubAllEnvs(); }
+});
+
+it("keeps agent and trust preflight failures separate without starting SSH", async () => {
+	const invoke = vi.fn().mockRejectedValueOnce({ code: 1, stderr: "" });
+	const bridge = createSshBridge(undefined, invoke);
+	vi.stubEnv("SSH_AUTH_SOCK", "");
+	try {
+		await bridge.read(pilot);
+		vi.stubEnv("SSH_AUTH_SOCK", "/private/agent");
+		await bridge.read(pilot);
+		expect(invoke).toHaveBeenCalledTimes(1);
+		expect(invoke.mock.calls[0][0]).toBe("/usr/bin/ssh-keygen");
+		const [agent, lookup] = JSON.parse(bridge.report());
+		expect(agent.events).toMatchObject([{ phase: "agent", code: "socket-unset" }]);
+		expect(lookup.events.at(-1)).toMatchObject({ phase: "known_hosts", code: "no-match" });
+	} finally { vi.unstubAllEnvs(); }
+});
+
+it("exports snapshot recovery history only to the requesting shell without another probe", async () => {
+	const raw = JSON.stringify(data);
+	const run = vi.fn().mockResolvedValueOnce(raw).mockResolvedValueOnce("private")
+		.mockRejectedValueOnce({ code: "ETIMEDOUT", message: "private" }).mockResolvedValue(raw);
+	const bridge = createSshBridge(run);
+	const shell = fakeShell();
+	registerSshRead(shell.ipc, () => shell.sender, bridge);
+	const report = shell.handlers.get("local-ssh:report")!;
+	expect(report(shell.event({}))).toBeNull();
+	expect(report(shell.event(shell.sender, {}))).toBeNull();
+	expect(report(shell.event(), target)).toBeNull();
+	expect(report(shell.event())).toBe("[]");
+	for (const item of [target, target, target, pilot, target]) await bridge.read(item);
+	const json = report(shell.event()) as string;
+	expect(run).toHaveBeenCalledTimes(5);
+	expect(json).not.toMatch(/private|127\.0\.0\.1|fixture|demo|h_01234567|ETIMEDOUT/);
+	const [first, invalid, unknown, other, recovery] = JSON.parse(json);
+	expect(first.failingSince).toBeUndefined();
+	expect(invalid.events.at(-1)).toMatchObject({ stage: "verify-snapshot", phase: "snapshot", code: "unverified" });
+	expect(unknown.events.at(-1)).toMatchObject({ phase: "unknown", code: "unclassified" });
+	expect(other.targetId).not.toBe(first.targetId);
+	expect(other.recoveredAt).toBeUndefined();
+	expect(invalid.finishedAt).toMatch(/Z$/);
+	expect(recovery).toMatchObject({ id: 5, targetId: first.targetId, failingSince: invalid.finishedAt, recoveredAt: recovery.finishedAt });
+	expect(recovery.events.at(-1)).toMatchObject({ stage: "verify-snapshot", result: "ok" });
+});
+
+it("bounds history and drops disconnected reads", async () => {
+	const bridge = createSshBridge(async () => JSON.stringify(data));
+	const stale = bridge.read(target);
+	bridge.disconnect();
+	await stale;
+	expect(bridge.report()).toBe("[]");
+	for (let i = 0; i < 65; i++) await bridge.read(target);
+	const report = JSON.parse(bridge.report());
+	expect(report).toHaveLength(64);
+	expect(report[0].id).toBe(2);
+});

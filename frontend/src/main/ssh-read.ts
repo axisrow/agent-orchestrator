@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import type { IpcMain, IpcMainEvent, WebContents } from "electron";
 import { isQaShellId, type EndpointReply, type EndpointRequest, type HostSnapshot, type ManualClaudeTarget, type SshTarget, type SshTaskReply } from "../shared/host-snapshot";
 import { terminalReadOnlyFromEnv } from "../shared/launch-env";
+import { createSshJournal, type SshTrace } from "./ssh-journal";
 import { verifiedSnapshot } from "./verified-snapshot";
 
 const execute = promisify(execFile);
@@ -86,10 +87,12 @@ export function snapshotInvocation(target: SshTarget) {
 	};
 }
 
-export async function readViaSsh(target: SshTarget, invoke = execute) {
+export async function readViaSsh(target: SshTarget, invoke = execute, trace?: SshTrace) {
 	const { keyCheck, options, args } = snapshotInvocation(target);
 	if (!options.env.SSH_AUTH_SOCK) throw new Error("SSH agent unavailable");
+	trace?.advance("ssh-keygen");
 	await invoke("/usr/bin/ssh-keygen", keyCheck, options);
+	trace?.advance("ssh");
 	const { stdout } = await invoke("/usr/bin/ssh", args, options);
 	return stdout;
 }
@@ -202,7 +205,8 @@ async function endpointViaSsh(target: SshTarget, expectHost: string, request: En
 	return null;
 }
 
-export function createSshBridge(run = readViaSsh) {
+export function createSshBridge(run?: (target: SshTarget) => Promise<string>, invoke = execute) {
+	const journal = createSshJournal();
 	// The authenticated SSH channel establishes the first AO identity. Keep
 	// the pin across disconnects for this app process, never on disk.
 	const pins = new Map<string, string>();
@@ -216,10 +220,13 @@ export function createSshBridge(run = readViaSsh) {
 		const key = targetKey(target);
 		disconnect();
 		const connection = generation;
+		const trace = journal.begin(key, target, run ? "ssh" : "agent-env");
 		busy = true;
 		try {
 			const identityKey = pinKey(target);
-			const data = verifiedSnapshot(await run(target), pins.get(identityKey));
+			const raw = await (run ? run(target) : readViaSsh(target, invoke, trace));
+			trace.advance("verify-snapshot");
+			const data = verifiedSnapshot(raw, pins.get(identityKey));
 			if (generation !== connection) return null;
 			pins.set(identityKey, data.hostId);
 			if (!isLocalTarget(target) || terminalReadOnlyFromEnv(process.env)) {
@@ -229,8 +236,10 @@ export function createSshBridge(run = readViaSsh) {
 			}
 			if (isLocalTarget(target)) delete data.shells;
 			selected = { key, sessions: structuredClone(data.sessions), shells: structuredClone(data.shells), endpointAgent: data.endpointAgent, taskProject: data.taskProject };
+			trace.finish("ok");
 			return data;
-		} catch {
+		} catch (error) {
+			if (generation === connection) trace.finish("failed", error);
 			return null; // Do not expose stderr, agent details or arbitrary remote output.
 		} finally {
 			busy = false;
@@ -273,10 +282,10 @@ export function createSshBridge(run = readViaSsh) {
 		finally { clearTimeout(timeout); child.kill(); starting = false; }
 		return null;
 	};
-	return { read, pin, sessionFor, shellFor, endpoint, task, disconnect };
+	return { read, report: journal.report, pin, sessionFor, shellFor, endpoint, task, disconnect };
 }
 
-export function createSshReader(run = readViaSsh) {
+export function createSshReader(run?: (target: SshTarget) => Promise<string>) {
 	return createSshBridge(run).read;
 }
 
@@ -363,11 +372,13 @@ export function createSshTerminal(launch = openTerminal) {
 export function registerSshRead(
 	ipc: IpcMain,
 	shell: () => WebContents | null,
-	{ read, pin, sessionFor, shellFor, endpoint, task, disconnect }: ReturnType<typeof createSshBridge> = createSshBridge(),
+	{ read, report, pin, sessionFor, shellFor, endpoint, task, disconnect }: ReturnType<typeof createSshBridge> = createSshBridge(),
 	terminal = createSshTerminal(),
 ) {
 	const fromShell = (event: Pick<IpcMainEvent, "sender" | "senderFrame">) =>
 		event.sender === shell() && event.senderFrame === event.sender.mainFrame;
+	ipc.handle("local-ssh:report", (event, ...extra) =>
+		extra.length || !fromShell(event) ? null : report());
 	ipc.handle("local-ssh:read", (event, target, ...extra) => {
 		if (extra.length || !fromShell(event)) return null;
 		return read(target);

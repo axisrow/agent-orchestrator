@@ -27,6 +27,14 @@ Choose **Open terminal** next to a session of the verified list. Desktop opens a
 
 The first valid response over the trusted SSH channel pins the AO host ID for that user and endpoint for the Desktop process. A replacement installation at the same endpoint is rejected even after disconnect. Before restarting Desktop after a mismatch, verify the expected installation independently. Unreachable hosts, rejected authentication and invalid responses never fall back to a local project or another host.
 
+## Read the SSH snapshot journal
+
+In the Desktop shell’s developer console, run `JSON.parse(await window.ao.sshSnapshotReport())` to inspect up to 64 completed snapshot attempts. Reading the report starts no processes or connections. Disconnecting discards an in-flight read. Restarting Desktop clears the history and changes the opaque target IDs.
+
+Each attempt has a sequence number, a target ID scoped to the selected profile, account and endpoint, and UTC start and finish times. The direct route describes Desktop’s SSH configuration. The agent check only tests whether the socket variable is set. The key lookup checks for a local entry. The SSH duration includes the entire fixed snapshot command. A failure phase summarizes recognized diagnostics, with `unknown` for inconclusive SSH errors. Verification checks the returned snapshot and installation pin separately.
+
+`failingSince` records the first observed failed read in a sequence and `recoveredAt` the next verified success for that target while history is retained. These observations cannot establish continuous downtime or its cause. The journal excludes raw output, target details, terminal streams and independent API probes.
+
 ## Open Claude Code manually on an isolated QA host
 
 The host operator must explicitly enable both sides of this action. Start the isolated daemon with `AO_HOST_ROLE=qa_only`. In the restricted SSH account's forced command, set `AO_QA_CLAUDE_WORKER` to the exact worker ID for both existing commands. Keep the SSH command allowlist, host key checks and forwarding restrictions intact. Never accept this setting from a connecting client. Only grant it to a user trusted to control Claude Code in that worker's workspace.
