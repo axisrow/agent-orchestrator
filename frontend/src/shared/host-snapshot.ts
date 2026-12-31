@@ -14,6 +14,7 @@ export interface ManualClaudeTarget {
 export const isQaShellId = (id: unknown): id is string => typeof id === "string" && /^qa-shell-[a-f0-9]{64}$/.test(id);
 
 export interface HostSnapshot {
+	osFamily?: "unix" | "windows";
 	hostId: string;
 	endpointAgent?: "claude-code";
 	taskProject?: string;
@@ -33,10 +34,11 @@ export interface SshTarget {
 	port: number;
 	user: string;
 	/** Explicit read-only remote QA pilot; absent retains the local Docker bridge. */
-	profile?: "pilot" | "windows-pilot";
+	profile?: "auto" | "pilot" | "windows-pilot";
 }
 
-export type ReadSshHost = (target: SshTarget) => Promise<HostSnapshot | null>;
+export type AutoFailure = "agent" | "trust" | "auth" | "refused" | "timeout" | "unreachable" | "ssh" | "wrapper" | "snapshot" | "identity" | "platform" | "changed";
+export type ReadSshHost = (target: SshTarget) => Promise<HostSnapshot | { autoFailure: AutoFailure } | null>;
 
 export type EndpointInput = components["schemas"]["SetAgentEndpointRequest"];
 export type EndpointStatus = components["schemas"]["AgentEndpointStatus"];

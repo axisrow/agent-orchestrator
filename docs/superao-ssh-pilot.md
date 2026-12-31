@@ -2,11 +2,23 @@
 
 The existing local Docker SSH profile at `127.0.0.1` is unchanged. For a
 nonlocal IPv4 address or ASCII DNS hostname the Desktop form selects an
-explicit pilot profile. It uses the existing OpenSSH agent and trusted
+SSH pilot profile (Auto by default). It uses the existing OpenSSH agent and trusted
 `known_hosts` entry for that exact address and port; it does not add keys,
 enable forwarding, use an SSH configuration hook, or request a new credential.
 
-The only commands this profile can select are the literal
+Auto uses one fixed `"./.local/bin/superao-qa" remote-host snapshot` request
+after SSH authentication. This requires the SSH login directory to be the
+account home and the existing pilot wrapper to resolve there (including
+`.cmd` extension resolution on Windows). No PATH-based AO lookup or retry
+against another installation is attempted. The host CLI adds `osFamily`
+(`unix` or `windows`) from its own build target to the v1 snapshot.
+Desktop checks the snapshot, pins host ID and reported family across
+reconnects in this process, then uses the corresponding fixed terminal
+command below. For an older CLI without this field or an incompatible
+login shell, check Details and explicitly choose the OS. Manual selection
+cannot replace an already verified identity or family.
+
+The manual Linux / macOS profile uses the literal
 `~/.local/bin/superao-qa remote-host snapshot` and
 `~/.local/bin/superao-qa remote-host terminal`. The host operator provisions
 that wrapper separately, pointing to the intended isolated daemon's binary,

@@ -91,19 +91,25 @@ it("requires explicit SSH submission and reports failure without loading account
 });
 
 
-it("selects only the read-only pilot profile when a remote address is explicitly submitted", async () => {
+it("defaults to Auto and allows an explicit Unix retry after a missing OS", async () => {
 	const previous = window.ao;
-	const readSshHost = vi.fn(async () => null);
+	const readSshHost = vi.fn(async () => ({ autoFailure: "platform" as const }));
 	try {
 		window.ao = { ...previous!, readSshHost };
 		openSetup(false);
 		fireEvent.change(screen.getByLabelText("Host"), { target: { value: "qa.example.invalid" } });
 		fireEvent.change(screen.getByLabelText("Port"), { target: { value: "2222" } });
 		fireEvent.change(screen.getByLabelText("User"), { target: { value: "fixture" } });
+		expect(screen.getByRole("radio", { name: /Auto/ })).toBeChecked();
 		expect(readSshHost).not.toHaveBeenCalled();
 		fireEvent.click(screen.getByRole("button", { name: "Connect" }));
 		expect(await screen.findByRole("alert")).toHaveTextContent("SSH");
-		expect(readSshHost).toHaveBeenCalledExactlyOnceWith({ host: "qa.example.invalid", port: 2222, user: "fixture", profile: "pilot" });
+		expect(readSshHost).toHaveBeenCalledExactlyOnceWith({ host: "qa.example.invalid", port: 2222, user: "fixture", profile: "auto" });
+		expect(screen.getByRole("alert")).toHaveTextContent("Select the OS manually");
+		fireEvent.click(screen.getByRole("radio", { name: "Linux / macOS" }));
+		fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+		expect(readSshHost).toHaveBeenLastCalledWith({ host: "qa.example.invalid", port: 2222, user: "fixture", profile: "pilot" });
+		await screen.findByRole("alert");
 		expect(remotes.list).not.toHaveBeenCalled();
 	} finally {
 		window.ao = previous;

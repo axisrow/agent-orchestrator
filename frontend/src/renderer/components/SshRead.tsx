@@ -19,11 +19,25 @@ const destination = (hostId: string, project?: string) => ({
 	to: "/ssh/$sshHost" as const, params: { sshHost: hostId }, search: { project, session: undefined },
 });
 
+function SshFailure() {
+	const { t } = useTranslation();
+	const reason = useSshRead(s => s.autoFailure);
+	return <div role="alert">
+		{t("home.sshFailed")}
+		{reason && <details>
+			<summary>{t("daemon.showDetails")}</summary>
+			{t(`home.sshAuto.${reason}` as const)}
+			{(reason === "platform" || reason === "snapshot" || reason === "wrapper") && <> {t("home.sshChooseManually")}</>}
+		</details>}
+	</div>;
+}
+
 export function SshForm() {
 	const { t } = useTranslation();
 	const navigate = useNavigate();
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState(false);
+	const [profile, setProfile] = useState<NonNullable<SshTarget["profile"]>>("auto");
 	const [host, setHost] = useState("127.0.0.1");
 	useEffect(() => () => cancelSshRead(), []);
 	async function submit(event: FormEvent<HTMLFormElement>) {
@@ -33,7 +47,6 @@ export function SshForm() {
 		setBusy(true);
 		setError(false);
 		const address = String(fields.get("host"));
-		const profile = fields.get("sshProfile") === "windows-pilot" ? "windows-pilot" : "pilot";
 		const data = await readSsh({ host: address, port: Number(fields.get("port")), user: String(fields.get("user")),
 			...(address === "127.0.0.1" ? {} : { profile }),
 		});
@@ -52,10 +65,11 @@ export function SshForm() {
 			<label>{t("home.sshUser")}<Input name="user" required autoComplete="off" maxLength={32} disabled={busy} /></label>
 			{host !== "127.0.0.1" && <fieldset className="flex flex-wrap gap-3" disabled={busy}>
 				<legend className="mb-1">{t("home.sshHostOs")}</legend>
-				<label className="flex items-center gap-2"><input type="radio" name="sshProfile" value="pilot" defaultChecked />{t("home.sshHostUnix")}</label>
-				<label className="flex items-center gap-2"><input type="radio" name="sshProfile" value="windows-pilot" />{t("home.sshHostWindows")}</label>
+				<label className="flex items-center gap-2"><input type="radio" name="sshProfile" value="auto" checked={profile === "auto"} onChange={() => setProfile("auto")} />{t("home.sshHostAuto")}</label>
+				<label className="flex items-center gap-2"><input type="radio" name="sshProfile" value="pilot" checked={profile === "pilot"} onChange={() => setProfile("pilot")} />{t("home.sshHostUnix")}</label>
+				<label className="flex items-center gap-2"><input type="radio" name="sshProfile" value="windows-pilot" checked={profile === "windows-pilot"} onChange={() => setProfile("windows-pilot")} />{t("home.sshHostWindows")}</label>
 			</fieldset>}
-			{error && <p role="alert">{t("home.sshFailed")}</p>}
+			{error && <SshFailure />}
 			<Button type="submit" className="justify-self-start" disabled={busy}>{busy ? t("common.loading") : t("cloudCredential.connect")}</Button>
 		</form>
 	);
@@ -145,7 +159,7 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 		void navigate({ to: "/", replace: true });
 	}
 	const failed = (
-		<div className="p-6"><p role="alert">{t("home.sshFailed")}</p>
+		<div className="p-6"><SshFailure />
 			<Button onClick={() => void navigate({ to: "/", replace: true })}>{t("common.close")}</Button>
 		</div>
 	);
@@ -205,6 +219,9 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 			<h1 className="text-xl font-medium">{target.user}@{target.host}:{target.port}</h1>
 			<p className="break-all text-muted-foreground">
 				{!sessions.some(s => s.manual) && <>{t("home.sshRead")} · </>}
+				{target.profile === "auto" && <>{t("home.sshHostAuto")} · </>}
+				{(target.profile === "windows-pilot" || target.profile === "auto" && snapshot.osFamily === "windows") && <>{t("home.sshHostWindows")} · </>}
+				{(target.profile === "pilot" || target.profile === "auto" && snapshot.osFamily === "unix") && <>{t("home.sshHostUnix")} · </>}
 				{t("home.dockerApi", { version: snapshot.apiVersion })} · {hostId}
 			</p>
 			<p className="text-xs text-muted-foreground">{t("shell.updatedAt", { time: new Date(current.checkedAt).toLocaleString() })}</p>

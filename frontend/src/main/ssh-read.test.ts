@@ -333,6 +333,60 @@ it("opens a terminal only for a verified host, a session id and the shell frame"
 const pilot = { host: "qa.example.invalid", port: 2222, user: "fixture", profile: "pilot" as const };
 const windowsPilot = { ...pilot, profile: "windows-pilot" as const };
 
+const auto = { ...pilot, profile: "auto" as const };
+
+it.each([["unix", pilot], ["windows", windowsPilot]] as const)("resolves only a verified %s snapshot and pins the family across profiles", async (osFamily, expected) => {
+	const snapshot = { ...data, osFamily };
+	const changed = { ...data, osFamily: osFamily === "unix" ? "windows" : "unix" };
+	const run = vi.fn().mockResolvedValueOnce(JSON.stringify(snapshot)).mockResolvedValueOnce(JSON.stringify(snapshot))
+		.mockResolvedValueOnce(JSON.stringify(changed)).mockResolvedValueOnce(JSON.stringify(changed))
+		.mockResolvedValueOnce(JSON.stringify({ ...snapshot, hostId: data.hostId.replace("01234567", "ab123456") }));
+	const bridge = createSshBridge(run);
+	expect(bridge.terminalTarget(auto)).toBeUndefined();
+	expect(await bridge.read(auto)).toEqual(snapshot);
+	expect(bridge.terminalTarget(auto)).toEqual(expected);
+	bridge.disconnect();
+	expect(await bridge.read(auto)).toEqual(snapshot);
+	expect(await bridge.readDetailed(auto)).toEqual({ autoFailure: "changed" });
+	expect(await bridge.read(osFamily === "unix" ? windowsPilot : pilot)).toBeNull();
+	expect(await bridge.readDetailed(auto)).toEqual({ autoFailure: "identity" });
+	expect(bridge.pin(auto)).toBe(data.hostId);
+});
+
+it.each([undefined, "unknown", true])("does not infer a family or retry for %j", async osFamily => {
+	const run = vi.fn().mockResolvedValue(JSON.stringify({ ...data, osFamily, sessions: [{ id: "s1", projectId: "p" }] }));
+	const bridge = createSshBridge(run);
+	expect(await bridge.readDetailed(auto)).toEqual({ autoFailure: "platform" });
+	expect(bridge.sessionFor(auto, "s1")).toBeUndefined();
+	expect(run.mock.calls).toEqual([[auto]]);
+	expect(await bridge.read(pilot)).toMatchObject({ hostId: data.hostId });
+});
+
+it("keeps the strict snapshot invocation and never runs a second command on failure", async () => {
+	const snapshot = snapshotInvocation(auto);
+	expect(snapshot.args.slice(0, -1)).toEqual(snapshotInvocation(pilot).args.slice(0, -1));
+	expect(snapshot.args.at(-1)).toBe('"./.local/bin/superao-qa" remote-host snapshot');
+	expect(isTrustedSshTarget({ ...auto, command: "other" })).toBe(false);
+	expect(() => terminalInvocation(auto, "s1", data.hostId)).toThrow("Unresolved SSH platform");
+	const invoke = vi.fn().mockRejectedValueOnce(new Error("private"))
+		.mockResolvedValueOnce({ stdout: "trusted" }).mockRejectedValueOnce({ code: 255, stderr: "Permission denied (publickey). private" });
+	const bridge = createSshBridge(target => readViaSsh(target, invoke));
+	vi.stubEnv("SSH_AUTH_SOCK", "/fixture/agent");
+	try {
+		expect(await bridge.readDetailed(auto)).toEqual({ autoFailure: "trust" });
+		expect(invoke).toHaveBeenCalledTimes(1);
+		expect(await bridge.readDetailed(auto)).toEqual({ autoFailure: "auth" });
+		expect(invoke.mock.calls.map(call => call[0])).toEqual(["/usr/bin/ssh-keygen", "/usr/bin/ssh-keygen", "/usr/bin/ssh"]);
+		expect(bridge.pin(auto)).toBeNull();
+	} finally { vi.unstubAllEnvs(); }
+});
+
+it("rejects an incompatible snapshot before trusting its OS", async () => {
+	const bridge = createSshBridge(async () => JSON.stringify({ ...data, osFamily: "windows", apiVersion: 2 }));
+	expect(await bridge.readDetailed(auto)).toEqual({ autoFailure: "snapshot" });
+	expect(bridge.pin(auto)).toBeNull();
+});
+
 it("uses fixed Windows cmd wrapper only, with the same strict agent-only SSH contract", () => {
 	expect(isTrustedSshTarget(windowsPilot)).toBe(true);
 	expect(isLocalTarget(windowsPilot)).toBe(false);

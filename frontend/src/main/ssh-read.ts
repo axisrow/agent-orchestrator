@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import type { IpcMain, IpcMainEvent, WebContents } from "electron";
-import { isQaShellId, type EndpointReply, type EndpointRequest, type HostSnapshot, type ManualClaudeTarget, type SshTarget, type SshTaskReply } from "../shared/host-snapshot";
+import { isQaShellId, type AutoFailure, type ReadSshHost, type EndpointReply, type EndpointRequest, type HostSnapshot, type ManualClaudeTarget, type SshTarget, type SshTaskReply } from "../shared/host-snapshot";
 import { terminalReadOnlyFromEnv } from "../shared/launch-env";
 import { verifiedSnapshot } from "./verified-snapshot";
 
@@ -35,7 +35,7 @@ export function isTrustedSshTarget(value: unknown): value is SshTarget {
 		|| !Number.isInteger(port) || port < 1 || port > 65535
 		|| !["host", "user", "port"].every(key => keys.includes(key))) return false;
 	return host === "127.0.0.1" ? keys.length === 3 && profile === undefined
-		: keys.length === 4 && keys.includes("profile") && (profile === "pilot" || profile === "windows-pilot") && validHost(host);
+		: keys.length === 4 && keys.includes("profile") && (profile === "auto" || profile === "pilot" || profile === "windows-pilot") && validHost(host);
 }
 
 export function isLocalTarget(value: unknown): value is SshTarget {
@@ -49,6 +49,11 @@ const targetKey = (target: SshTarget) => `${target.profile ?? "local"}:${pinKey(
 // selects its own daemon on the host; the renderer never supplies a path.
 function remoteCommand(target: SshTarget, operation: SshOperation) {
 	if (!isTrustedSshTarget(target) || (!isLocalTarget(target) && operation !== "snapshot" && operation !== "terminal")) throw new Error("Untrusted SSH target");
+	if (target.profile === "auto") {
+		if (operation !== "snapshot") throw new Error("Unresolved SSH platform");
+		// Both pilot wrappers live under the SSH login directory. cmd resolves .cmd.
+		return '"./.local/bin/superao-qa" remote-host snapshot';
+	}
 	if (target.profile === "windows-pilot") {
 		return `cmd.exe /d /c call "%USERPROFILE%\\.local\\bin\\superao-qa.cmd" remote-host ${operation}`;
 	}
@@ -86,10 +91,30 @@ export function snapshotInvocation(target: SshTarget) {
 	};
 }
 
+// Only return fixed categories. Never forward stderr or the remote command.
+function autoFailure(error: unknown): AutoFailure {
+	const { code, stderr, killed, message } = error as { code?: number; stderr?: string; killed?: boolean; message?: string } ?? {};
+	if (message === "SSH agent unavailable") return "agent";
+	if (message === "SSH trust check failed") return "trust";
+	if (killed) return "timeout";
+	if (code !== 255) return typeof code === "number" ? "wrapper" : "ssh";
+	if (/Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED/i.test(stderr ?? "")) return "trust";
+	if (/Permission denied|sign_and_send_pubkey/i.test(stderr ?? "")) return "auth";
+	if (/Connection refused/i.test(stderr ?? "")) return "refused";
+	if (/timed out/i.test(stderr ?? "")) return "timeout";
+	if (/Could not resolve hostname|No route to host|Network is unreachable/i.test(stderr ?? "")) return "unreachable";
+	return "ssh";
+}
+
 export async function readViaSsh(target: SshTarget, invoke = execute) {
 	const { keyCheck, options, args } = snapshotInvocation(target);
 	if (!options.env.SSH_AUTH_SOCK) throw new Error("SSH agent unavailable");
-	await invoke("/usr/bin/ssh-keygen", keyCheck, options);
+	try {
+		await invoke("/usr/bin/ssh-keygen", keyCheck, options);
+	} catch (error) {
+		if (target.profile === "auto") throw new Error("SSH trust check failed");
+		throw error;
+	}
 	const { stdout } = await invoke("/usr/bin/ssh", args, options);
 	return stdout;
 }
@@ -205,23 +230,33 @@ async function endpointViaSsh(target: SshTarget, expectHost: string, request: En
 export function createSshBridge(run = readViaSsh) {
 	// The authenticated SSH channel establishes the first AO identity. Keep
 	// the pin across disconnects for this app process, never on disk.
-	const pins = new Map<string, string>();
+	const pins = new Map<string, Pick<HostSnapshot, "hostId" | "osFamily">>();
 	let selected: { key: string; sessions: HostSnapshot["sessions"]; shells?: HostSnapshot["shells"]; endpointAgent?: string; taskProject?: string } | undefined;
 	let generation = 0;
 	const disconnect = () => { generation++; selected = undefined; };
-	const pin = (target: unknown) => (isTrustedSshTarget(target) ? pins.get(pinKey(target)) ?? null : null);
+	const pin = (target: unknown) => (isTrustedSshTarget(target) ? pins.get(pinKey(target))?.hostId ?? null : null);
 	let busy = false;
-	const read = async (target: unknown) => {
+	const readDetailed = async (target: unknown): ReturnType<ReadSshHost> => {
 		if (busy || !isTrustedSshTarget(target)) return null;
 		const key = targetKey(target);
 		disconnect();
 		const connection = generation;
 		busy = true;
+		let failure: AutoFailure | undefined;
 		try {
 			const identityKey = pinKey(target);
-			const data = verifiedSnapshot(await run(target), pins.get(identityKey));
+			const previous = pins.get(identityKey);
+			const raw = await run(target);
 			if (generation !== connection) return null;
-			pins.set(identityKey, data.hostId);
+			failure = "snapshot";
+			const data = verifiedSnapshot(raw);
+			if (previous && previous.hostId !== data.hostId) return target.profile === "auto" ? { autoFailure: "identity" } : null;
+			if (target.profile && previous?.osFamily && previous.osFamily !== data.osFamily) return target.profile === "auto" ? { autoFailure: "changed" } : null;
+			// A manual retry after an old snapshot must still reach the same installation.
+			pins.set(identityKey, { hostId: data.hostId, osFamily: data.osFamily });
+			if (target.profile === "auto" && !data.osFamily) return { autoFailure: "platform" };
+			if (data.osFamily && (target.profile === "pilot" && data.osFamily !== "unix" ||
+				target.profile === "windows-pilot" && data.osFamily !== "windows")) return null;
 			if (!isLocalTarget(target) || terminalReadOnlyFromEnv(process.env)) {
 				delete data.endpointAgent;
 				delete data.taskProject;
@@ -230,11 +265,15 @@ export function createSshBridge(run = readViaSsh) {
 			if (isLocalTarget(target)) delete data.shells;
 			selected = { key, sessions: structuredClone(data.sessions), shells: structuredClone(data.shells), endpointAgent: data.endpointAgent, taskProject: data.taskProject };
 			return data;
-		} catch {
-			return null; // Do not expose stderr, agent details or arbitrary remote output.
+		} catch (error) {
+			return target.profile === "auto" ? { autoFailure: failure ?? autoFailure(error) } : null;
 		} finally {
 			busy = false;
 		}
+	};
+	const read = async (target: unknown) => {
+		const result = await readDetailed(target);
+		return result && "autoFailure" in result ? null : result;
 	};
 	const sessionFor = (target: SshTarget, worker: string) =>
 		selected?.key === targetKey(target) ? selected.sessions.find(s => s.id === worker) : undefined;
@@ -273,7 +312,13 @@ export function createSshBridge(run = readViaSsh) {
 		finally { clearTimeout(timeout); child.kill(); starting = false; }
 		return null;
 	};
-	return { read, pin, sessionFor, shellFor, endpoint, task, disconnect };
+	const terminalTarget = (target: SshTarget): SshTarget | undefined => {
+		if (target.profile !== "auto") return target;
+		const family = pins.get(pinKey(target))?.osFamily;
+		if (!family) return undefined;
+		return { ...target, profile: family === "windows" ? "windows-pilot" : "pilot" };
+	};
+	return { read, readDetailed, terminalTarget, pin, sessionFor, shellFor, endpoint, task, disconnect };
 }
 
 export function createSshReader(run = readViaSsh) {
@@ -363,14 +408,14 @@ export function createSshTerminal(launch = openTerminal) {
 export function registerSshRead(
 	ipc: IpcMain,
 	shell: () => WebContents | null,
-	{ read, pin, sessionFor, shellFor, endpoint, task, disconnect }: ReturnType<typeof createSshBridge> = createSshBridge(),
+	{ readDetailed, terminalTarget, pin, sessionFor, shellFor, endpoint, task, disconnect }: ReturnType<typeof createSshBridge> = createSshBridge(),
 	terminal = createSshTerminal(),
 ) {
 	const fromShell = (event: Pick<IpcMainEvent, "sender" | "senderFrame">) =>
 		event.sender === shell() && event.senderFrame === event.sender.mainFrame;
 	ipc.handle("local-ssh:read", (event, target, ...extra) => {
 		if (extra.length || !fromShell(event)) return null;
-		return read(target);
+		return readDetailed(target);
 	});
 	ipc.on("local-ssh:disconnect", (event) => {
 		if (fromShell(event)) disconnect();
@@ -390,7 +435,9 @@ export function registerSshRead(
 		if (shell ? !shellFor(target, session) : !selected || (mode === "manual") !== !!selected.manual) return null;
 		const manual = selected?.manual;
 		let id = 0;
-		const call = terminalInvocation(target, session, expectHost, manual, shell);
+		const resolved = terminalTarget(target);
+		if (!resolved) return null;
+		const call = terminalInvocation(resolved, session, expectHost, manual, shell);
 		// Consume the launch action once. Reconnects can only attach to the
 		// generation returned by this host, even if the SSH stream drops.
 		if (manual) manual.start = false;
