@@ -289,7 +289,8 @@ describe("OverviewPage", () => {
 		expect(panel.getByText("23%")).toBeVisible();
 		expect(panel.getByText("1 GB / 8 GB")).toBeVisible();
 		expect(panel.getByText("Available slots").nextElementSibling).toHaveTextContent("Unknown");
-		expect(panel.queryByRole("button")).toBeNull();
+		expect(panel.getAllByRole("button")).toEqual([panel.getByRole("button", { name: "Connect to a remote host" })]);
+		expect(screen.queryByRole("dialog")).toBeNull();
 	});
 
 	it("keeps incomplete inventory and an unmeasured first CPU sample unknown", () => {
