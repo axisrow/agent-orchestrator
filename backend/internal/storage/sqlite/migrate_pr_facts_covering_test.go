@@ -51,6 +51,18 @@ func TestMigrationPRFactsCoveringIndexes(t *testing.T) {
 	current := migrationVersion(t, "pr_facts_covering_indexes.sql")
 	db := openMigratedDatabaseCopy(t, old)
 	ctx := t.Context()
+	// The current generated read also references the later review-thread
+	// view. Overlay that exact schema on the historical index fixture, but
+	// leave the migration ledger at old so the real index Up/Down/Up is
+	// still the only change measured below.
+	body, err := migrationsFS.ReadFile("migrations/20261226175438159_pr_review_thread_outdated.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	upSQL, _ := splitMigrationSQL(string(body))
+	if _, err := db.ExecContext(ctx, upSQL); err != nil {
+		t.Fatalf("install current PR facts view on historical fixture: %v", err)
+	}
 	for _, query := range []string{
 		`INSERT INTO projects (id, path, registered_at) VALUES ('proj', '/synthetic/project', CURRENT_TIMESTAMP)`,
 		`INSERT INTO sessions (id, project_id, num, activity_last_at, created_at, updated_at)
