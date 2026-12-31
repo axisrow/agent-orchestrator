@@ -570,3 +570,28 @@ func TestSessionsAPI_PostToolUseReconcilesPushWatch(t *testing.T) {
 		t.Fatalf("push watch calls = %d, want 1 (stop must not reconcile)", pushWatch.calls)
 	}
 }
+
+type ciWatchRecorder struct {
+	*fakeSessionService
+	called chan string
+}
+
+func (s *ciWatchRecorder) RecordCIWatch(_ context.Context, id domain.SessionID, launch, native, url string, _ time.Time) {
+	s.called <- string(id) + " " + launch + " " + native + " " + url
+}
+
+func TestBackgroundCIWatchOnlyForInteractiveParentHook(t *testing.T) {
+	svc := &ciWatchRecorder{newFakeSessionService(), make(chan string, 4)}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	srv := httptest.NewServer(httpd.NewRouterWithControl(config.Config{}, log, nil, httpd.APIDeps{Sessions: svc, Activity: &fakeActivityRecorder{}}, httpd.ControlDeps{}))
+	t.Cleanup(srv.Close)
+	for _, extra := range []string{`,"subagentId":"child"`, `,"entrypoint":"sdk-cli"`, ""} {
+		body, status, _ := doRequest(t, srv, "POST", "/api/v1/sessions/ao-1/activity", `{"state":"active","event":"post-tool-use","toolName":"Bash","toolUseId":"t1","launchId":"l1","agentSessionId":"native","ciWatchUrl":"https://github.com/acme/app/actions/runs/123"`+extra+`}`)
+		if status != http.StatusOK {
+			t.Fatalf("activity %d %s", status, body)
+		}
+	}
+	if len(svc.called) != 1 || <-svc.called != "ao-1 l1 native https://github.com/acme/app/actions/runs/123" {
+		t.Fatal("wrong watch attribution")
+	}
+}

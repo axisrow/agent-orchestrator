@@ -1313,3 +1313,23 @@ func TestSetupCallsHaveNoClientTimeout(t *testing.T) {
 		})
 	}
 }
+
+func TestSessionDNSDiagnosisKeepsActivityAndPRSeparate(t *testing.T) {
+	sess := sessionDTO{ID: "s", Harness: "claude-code", Activity: sessionActivity{State: "idle"}, Status: "pr_open", StatusReadiness: "ready"}
+	if err := json.Unmarshal([]byte(`{"turnFailure":{"class":"enotfound","status":"identified","at":"2026-12-25T05:00:00Z","source":"transcript"}}`), &sess); err != nil {
+		t.Fatal(err)
+	}
+	entry := sessionListEntries([]sessionDTO{sess}, nil)[0]
+	if entry.TurnFailure == nil || entry.TurnFailure.Class != "enotfound" || entry.Status != "pr_open" || entry.Activity != "idle" || sessionActivityLabel(sess) != "Needs attention (ENOTFOUND)" {
+		t.Fatalf("session diagnostic was hidden or changed PR/activity: %+v", entry)
+	}
+	sess.IsTerminated = true
+	if sessionActivityLabel(sess) != "idle" {
+		t.Fatal("terminated session displayed a live diagnosis")
+	}
+	sess.IsTerminated = false
+	sess.StatusReadiness = "checking"
+	if sessionActivityLabel(sess) != "idle" {
+		t.Fatal("unconfirmed state displayed a live diagnosis")
+	}
+}

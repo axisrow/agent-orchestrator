@@ -2689,3 +2689,60 @@ func TestRuntime_ServerPID(t *testing.T) {
 		}
 	})
 }
+
+func TestStandaloneReviewPrivateServer(t *testing.T) {
+	const id = "review-pr-52850fe8-6b1c-41ab-afc3-0afc52bab416"
+	t.Setenv("AO_TMUX_SOCKET_NAME", "workers")
+	r, commands := newTestRuntime(0)
+	dir := t.TempDir()
+	commands.outputs = [][]byte{nil, []byte(dir)}
+	h, err := r.Create(t.Context(), ports.RuntimeConfig{
+		SessionID: id, WorkspacePath: dir, Argv: []string{"ao", "agent-process", "supervise"},
+		Env: map[string]string{"AO_REVIEW_STANDALONE_RUN_ID": "run", "GH_TOKEN": "publish-fixture", "ANTHROPIC_AUTH_TOKEN": "model-fixture"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.ID != id {
+		t.Fatal("unexpected handle")
+	}
+	for _, call := range commands.calls {
+		if len(call.args) < 3 || call.args[0] != "-L" || call.args[1] != "ao-"+id {
+			t.Fatal("review used a shared tmux server")
+		}
+		if strings.Contains(strings.Join(call.args, " "), "-fixture") || strings.Contains(strings.Join(call.env, " "), "publish-fixture") {
+			t.Fatal("credential in tmux argv or publication token in launch environment")
+		}
+	}
+	first := commands.calls[0]
+	if !strings.Contains(strings.Join(first.env, " "), "ANTHROPIC_AUTH_TOKEN=model-fixture") || !strings.Contains(strings.Join(first.args, " "), "-f /dev/null") {
+		t.Fatal("expected model auth and no user tmux startup config")
+	}
+	// A restarted daemon must still find this terminal for cleanup.
+	recovered, probe := newTestRuntime(0)
+	if err := recovered.Destroy(t.Context(), h); err != nil {
+		t.Fatal(err)
+	}
+	for _, call := range probe.calls {
+		if len(call.args) < 3 || call.args[1] != "ao-"+id {
+			t.Fatal("recovery reached the worker server")
+		}
+	}
+}
+
+func TestStandaloneReviewExecRunnerCredentials(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "tmux")
+	if err := os.WriteFile(bin, []byte(`#!/bin/sh
+test -z "$AO_GITHUB_TOKEN$GH_TOKEN$GITHUB_TOKEN" &&
+test "$GIT_DIR" = /dev/null &&
+test "$ANTHROPIC_AUTH_TOKEN" = model-fixture
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AO_GITHUB_TOKEN", "publish-fixture")
+	t.Setenv("GITHUB_TOKEN", "github-fixture")
+	_, err := (execRunner{}).Run(t.Context(), []string{"GH_TOKEN=gh-fixture", "ANTHROPIC_AUTH_TOKEN=model-fixture"}, bin, "-L", "ao-review-pr-52850fe8-6b1c-41ab-afc3-0afc52bab416", "new-session")
+	if err != nil {
+		t.Fatal("review tmux inherited SCM access or lost model auth")
+	}
+}

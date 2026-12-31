@@ -14,6 +14,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/config"
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/runfile"
 	"github.com/aoagents/agent-orchestrator/backend/internal/stateaudit"
 	"github.com/aoagents/agent-orchestrator/backend/internal/tmuxbin"
@@ -35,6 +36,8 @@ type sessionAuditDTO struct {
 	IsTerminated   bool            `json:"isTerminated"`
 	ProvisionState string          `json:"provisionState"`
 	TerminalHandle string          `json:"terminalHandleId"`
+
+	TurnFailure *domain.TurnFailure `json:"turnFailure"`
 }
 
 type sessionAuditListResponse struct {
@@ -61,9 +64,24 @@ func newSessionAuditCommand(ctx *commandContext) *cobra.Command {
 }
 
 func (c *commandContext) auditSessions(ctx context.Context, cmd *cobra.Command, opts sessionAuditOptions) error {
-	cfg, err := config.Load()
+	src, err := c.auditSources()
 	if err != nil {
 		return err
+	}
+	report, err := stateaudit.Run(ctx, src)
+	if err != nil {
+		return err
+	}
+	if opts.json {
+		return writeJSON(cmd.OutOrStdout(), report)
+	}
+	return writeSessionAudit(cmd.OutOrStdout(), report)
+}
+
+func (c *commandContext) auditSources() (stateaudit.Sources, error) {
+	cfg, err := config.Load()
+	if err != nil {
+		return stateaudit.Sources{}, err
 	}
 	socket, socketKnown := auditTmuxSocket(cfg.RunFilePath)
 	collector := &stateaudit.Collector{
@@ -74,19 +92,12 @@ func (c *commandContext) auditSessions(ctx context.Context, cmd *cobra.Command, 
 		Tmux:            c.auditTmux,
 		Now:             c.deps.Now,
 	}
-	report, err := stateaudit.Run(ctx, stateaudit.Sources{
+	return stateaudit.Sources{
 		Sessions:  c.auditSessionSnapshot,
 		Terminals: collector.Terminals,
 		Read:      collector.Read,
 		Now:       c.deps.Now,
-	})
-	if err != nil {
-		return err
-	}
-	if opts.json {
-		return writeJSON(cmd.OutOrStdout(), report)
-	}
-	return writeSessionAudit(cmd.OutOrStdout(), report)
+	}, nil
 }
 
 // auditTmuxSocket says which tmux server the daemon runs its tmux-backed
@@ -115,6 +126,7 @@ func (c *commandContext) auditSessionSnapshot(ctx context.Context) ([]stateaudit
 	for _, s := range list.Sessions {
 		out = append(out, stateaudit.Session{
 			ID:             s.ID,
+			TurnFailure:    s.TurnFailure,
 			ProjectID:      s.ProjectID,
 			Kind:           s.Kind,
 			Mode:           s.Mode,

@@ -94,6 +94,11 @@ func (m *Manager) refreshStaleTerminal(ctx context.Context, store staleTerminalS
 	if !terminalRefreshIdentityVerified(current) {
 		return nil
 	}
+	// A background version move must meet the same Codex history check as
+	// a stop requested by the idle installer.
+	if current.Harness == domain.HarnessCodex && !m.terminalResumesNatively(operationCtx, current) {
+		return nil
+	}
 	// Hold the harness like any launch, so an update cannot replace the binary
 	// while the new process starts.
 	releaseHarness, err := m.beginHarnessUse(current.Harness)
@@ -166,7 +171,7 @@ func (m *Manager) terminalIdleForRestart(ctx context.Context, rec domain.Session
 // terminalRestartEligible is the durable-fact and viewer check, read before
 // and again after the input gate closes.
 func (m *Manager) terminalRestartEligible(rec domain.SessionRecord, minIdle time.Duration) bool {
-	if domain.NormalizeSessionMode(rec.Mode) != domain.SessionModeTUI || rec.IsTerminated || launchRetryArchiveRequested(rec) || rec.Kind == domain.KindOrchestrator ||
+	if domain.NormalizeSessionMode(rec.Mode) != domain.SessionModeTUI || rec.IsTerminated || rec.IsManualClaude() || launchRetryArchiveRequested(rec) || rec.Kind == domain.KindOrchestrator ||
 		!m.terminalVersionRefreshSupported(rec.Harness) || rec.StaleBinary == nil || rec.StaleBinary.SwitchFailedAt != nil ||
 		rec.Activity.State != domain.ActivityIdle || rec.Activity.LastActivityAt.Add(minIdle).After(m.clock()) {
 		return false

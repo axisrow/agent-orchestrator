@@ -701,6 +701,18 @@ func (f *fakeSessionService) ClaimPR(_ context.Context, id domain.SessionID, ref
 	return sessionsvc.ClaimPRResult{PRs: prs, TakenOverFrom: []domain.SessionID{}, BranchChanged: true}, nil
 }
 
+func (f *fakeSessionService) CreatePRSubscription(context.Context, domain.SessionID, sessionsvc.CreatePRSubscriptionInput) (sessionsvc.CreatePRSubscriptionResult, error) {
+	return sessionsvc.CreatePRSubscriptionResult{}, apierr.Conflict("BACKGROUND_CI_DISABLED", "Background CI is disabled on this machine. Keep waiting in the foreground if a result is required.", nil)
+}
+
+func (f *fakeSessionService) ListPRSubscriptions(context.Context, domain.SessionID) ([]domain.PRSubscription, error) {
+	return nil, nil
+}
+
+func (f *fakeSessionService) CancelPRSubscription(context.Context, domain.SessionID, string) (domain.PRSubscription, error) {
+	return domain.PRSubscription{}, apierr.NotFound("PR_SUBSCRIPTION_NOT_FOUND", "Unknown PR subscription")
+}
+
 func (f *fakeSessionService) StageAttachments(
 	_ context.Context,
 	id domain.SessionID,
