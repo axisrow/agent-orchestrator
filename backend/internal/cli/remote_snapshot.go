@@ -38,8 +38,9 @@ type localSnapshot struct {
 	localIdentity
 	snapshotProjects
 	snapshotSessions
-	EndpointAgent string `json:"endpointAgent,omitempty"`
-	TaskProject   string `json:"taskProject,omitempty"`
+	Shells        []snapshotShell `json:"shells,omitempty"`
+	EndpointAgent string          `json:"endpointAgent,omitempty"`
+	TaskProject   string          `json:"taskProject,omitempty"`
 }
 
 func newRemoteSnapshotCommand(c *commandContext) *cobra.Command {
@@ -78,6 +79,9 @@ func readLocalSnapshot(ctx context.Context, expected string, read func(context.C
 		expected = identity.HostID
 		result.localIdentity = identity
 		if path == "" {
+			if sshShellAvailable(ctx, expected, read) {
+				result.Shells = []snapshotShell{{ID: sshShellAlias(expected)}}
+			}
 			break
 		}
 		headers := map[string]string{"X-AO-Expected-Host-ID": expected}
