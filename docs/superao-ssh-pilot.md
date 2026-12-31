@@ -84,13 +84,17 @@ shell or a terminal containing credentials or personal output. Set
 `AO_QA_SHELL_HANDLE` in the trusted wrapper to that exact handle; leave it
 unset to disable shell viewing. The wrapper's command allowlist is unchanged.
 The daemon independently verifies the durable record is a nontransient,
-unscoped user shell and the child has actually started and remains live.
+unscoped user shell and the native child has actually started and remains live.
+The pilot does not attach tmux panes: attaching a tmux viewer can affect its
+grid. Only the native PTY host's zero-grid replay is allowed.
 
 Prepare a harmless deterministic output marker on the isolated fixture
 locally; it must not contain credentials or private paths. The verified snapshot
 contains only a host-and-handle-derived opaque alias (not the runtime handle,
 working directory or title). The Desktop lists one QA shell, opens its existing
-mux as a secondary viewer, and accepts no input. Refresh and reconnect use
+mux as a passive observer, and accepts no input or grid changes, even when
+no primary viewer remains. Existing primary grid notifications may be rendered
+without resizing the runtime. Refresh and reconnect use
 the same alias; changing the wrapper handle invalidates an old selection.
 The internal loopback-only projection and mux are disabled on working hosts
 and cannot be reached through the authenticated LAN listener. A denied or

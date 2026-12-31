@@ -61,11 +61,11 @@ func sshShellMux(mgr *terminal.Manager, deps APIDeps) http.HandlerFunc {
 		}
 		defer func() { _ = c.CloseNow() }()
 		c.SetReadLimit(terminalMuxReadLimit)
-		mgr.Serve(r.Context(), &readOnlyShellConn{terminalMuxConn: terminalMuxConn{c: c}, handle: handle})
+		mgr.ServePassive(r.Context(), &readOnlyShellConn{terminalMuxConn: terminalMuxConn{c: c}, handle: handle}, handle)
 	}
 }
 
-// Reuse the terminal manager, but put a secondary-viewer fence in its transport.
+// Reuse the terminal manager, but put a passive-viewer fence in its transport.
 // No input or arbitrary terminal id reaches the manager, even if a local caller
 // constructs a malformed or malicious WebSocket frame.
 type readOnlyShellConn struct {
@@ -99,12 +99,9 @@ func (c *readOnlyShellConn) ReadJSON(ctx context.Context, v any) error {
 					continue
 				}
 				c.opened = true
-				allowed = sshShellFrame{Ch: "terminal", Type: "open", ID: c.handle, Role: "secondary", Cols: min(frame.Cols, 2000), Rows: min(frame.Rows, 2000)}
+				allowed = sshShellFrame{Ch: "terminal", Type: "open", ID: c.handle, Role: "secondary"}
 			case "resize":
-				if !c.opened {
-					continue
-				}
-				allowed = sshShellFrame{Ch: "terminal", Type: "resize", ID: c.handle, Cols: min(frame.Cols, 2000), Rows: min(frame.Rows, 2000)}
+				continue
 			case "close":
 				if !c.opened {
 					continue

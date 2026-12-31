@@ -406,6 +406,11 @@ func (f *fakeBackend) IsStartedChildAlive(_ context.Context, handle ports.Runtim
 	return f.childAlive, f.childErr
 }
 
+func (f *fakeBackend) AttachPassive(_ context.Context, handle ports.RuntimeHandle) (ports.Stream, error) {
+	f.record("passive-attach", handle)
+	return nil, nil
+}
+
 func TestHybridRoutesStartedShellChild(t *testing.T) {
 	legacy := &fakeBackend{childAlive: true}
 	direct := &fakeBackend{childAlive: false}
@@ -413,10 +418,24 @@ func TestHybridRoutesStartedShellChild(t *testing.T) {
 	if got, err := rt.IsStartedChildAlive(t.Context(), ports.RuntimeHandle{ID: DirectHandleID("shellterm-1234567890abcdef")}); err != nil || got {
 		t.Fatalf("direct %v %v", got, err)
 	}
-	if got, err := rt.IsStartedChildAlive(t.Context(), ports.RuntimeHandle{ID: "shellterm-1234567890abcdef"}); err != nil || !got {
+	if got, err := rt.IsStartedChildAlive(t.Context(), ports.RuntimeHandle{ID: "shellterm-1234567890abcdef"}); err == nil || got {
 		t.Fatalf("legacy %v %v", got, err)
 	}
-	if len(direct.handles) != 1 || direct.handles[0].ID != "shellterm-1234567890abcdef" || len(legacy.handles) != 1 {
+	if len(direct.handles) != 1 || direct.handles[0].ID != "shellterm-1234567890abcdef" || len(legacy.handles) != 0 {
 		t.Fatal("incorrect routing")
+	}
+}
+
+func TestHybridPassiveAttachNeverFallsBackToTmux(t *testing.T) {
+	legacy, direct := &fakeBackend{}, &fakeBackend{}
+	rt := newHybridRuntime(legacy, direct, nil, "fixture")
+	if _, err := rt.AttachPassive(t.Context(), ports.RuntimeHandle{ID: "shellterm-1234567890abcdef"}); err == nil {
+		t.Fatal("tmux attach allowed")
+	}
+	if _, err := rt.AttachPassive(t.Context(), ports.RuntimeHandle{ID: DirectHandleID("shellterm-1234567890abcdef")}); err != nil {
+		t.Fatal(err)
+	}
+	if len(legacy.calls) != 0 || len(direct.calls) != 1 || direct.calls[0] != "passive-attach" {
+		t.Fatalf("wrong routing: %v %v", legacy.calls, direct.calls)
 	}
 }

@@ -283,6 +283,13 @@ type SupervisedProcessInspector interface {
 	IsSupervisedProcessAlive(ctx context.Context, handle RuntimeHandle, ref SupervisedProcessRef) (bool, error)
 }
 
+// PassiveTerminalAttacher opens output replay without changing the existing
+// PTY grid or starting a deferred shell. A runtime without this guarantee is
+// not eligible for the read-only SSH shell pilot.
+type PassiveTerminalAttacher interface {
+	AttachPassive(ctx context.Context, handle RuntimeHandle) (Stream, error)
+}
+
 // RuntimeStartedChildInspector proves an existing shell child is started and
 // alive, without attaching. Deferred PTY hosts may be alive before their child
 // starts; ordinary liveness alone does not establish this read-only boundary.

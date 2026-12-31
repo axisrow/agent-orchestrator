@@ -8,6 +8,7 @@ package conpty
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
@@ -16,6 +17,35 @@ import (
 )
 
 var _ ports.Attacher = (*Runtime)(nil)
+
+// AttachPassive registers an already-started native PTY viewer at 0x0:
+// the host replays output but ignores zero-size frames for the actual grid.
+func (r *Runtime) AttachPassive(ctx context.Context, handle ports.RuntimeHandle) (ports.Stream, error) {
+	started, err := r.IsStartedChildAlive(ctx, handle)
+	if err != nil {
+		return nil, err
+	}
+	if !started {
+		return nil, ports.ErrRuntimeProbeInconclusive
+	}
+	stream, err := r.Attach(ctx, handle, 0, 0)
+	if err != nil {
+		return nil, err
+	}
+	return passiveStream{Stream: stream}, nil
+}
+
+// A passive stream cannot write or resize even if a future caller forgets its
+// view-only contract. The initial zero-size registration above is necessary
+// for replay and does not change the PTY grid.
+type passiveStream struct{ ports.Stream }
+
+func (passiveStream) Write([]byte) (int, error) {
+	return 0, errors.New("passive terminal: input refused")
+}
+func (passiveStream) Resize(uint16, uint16) error {
+	return errors.New("passive terminal: resize refused")
+}
 
 // Attach opens a fresh attach Stream for the session by dialing its loopback
 // pty-host. rows/cols size the host's PTY from birth when known (a MsgResize is

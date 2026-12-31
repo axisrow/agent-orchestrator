@@ -101,12 +101,27 @@ func (r *hybridRuntime) IsChildAlive(ctx context.Context, handle ports.RuntimeHa
 }
 
 func (r *hybridRuntime) IsStartedChildAlive(ctx context.Context, handle ports.RuntimeHandle) (bool, error) {
+	if !IsDirectHandle(handle.ID) {
+		return false, ports.ErrRuntimeProbeInconclusive
+	}
 	backend, raw := r.route(handle)
 	inspector, ok := backend.(ports.RuntimeStartedChildInspector)
 	if !ok {
 		return false, ports.ErrRuntimeProbeInconclusive
 	}
 	return inspector.IsStartedChildAlive(ctx, raw)
+}
+
+func (r *hybridRuntime) AttachPassive(ctx context.Context, handle ports.RuntimeHandle) (ports.Stream, error) {
+	if !IsDirectHandle(handle.ID) {
+		return nil, ports.ErrRuntimeProbeInconclusive
+	}
+	backend, raw := r.route(handle)
+	attacher, ok := backend.(ports.PassiveTerminalAttacher)
+	if !ok {
+		return nil, ports.ErrRuntimeProbeInconclusive
+	}
+	return attacher.AttachPassive(ctx, raw)
 }
 
 func (r *hybridRuntime) IsUnsupervisedReviewerAlive(ctx context.Context, handle ports.RuntimeHandle) (bool, error) {

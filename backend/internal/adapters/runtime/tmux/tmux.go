@@ -715,12 +715,6 @@ func (r *Runtime) ServerPID(ctx context.Context) (int, bool) {
 	return pid, true
 }
 
-// IsStartedChildAlive uses tmux's existing child probe: tmux creates its
-// pane child immediately (the native deferred-start option is not used here).
-func (r *Runtime) IsStartedChildAlive(ctx context.Context, handle ports.RuntimeHandle) (bool, error) {
-	return r.IsChildAlive(ctx, handle)
-}
-
 // IsChildAlive also detects exited panes retained by tmux's remain-on-exit.
 func (r *Runtime) IsChildAlive(ctx context.Context, handle ports.RuntimeHandle) (bool, error) {
 	alive, err := r.IsAlive(ctx, handle)

@@ -195,6 +195,9 @@ func (f *fakeShellRuntime) IsChildAlive(ctx context.Context, handle ports.Runtim
 	return f.IsAlive(ctx, handle)
 }
 
+func (f *fakeShellRuntime) AttachPassive(context.Context, ports.RuntimeHandle) (ports.Stream, error) {
+	return nil, errors.New("probe must never attach")
+}
 func (f *fakeShellRuntime) IsStartedChildAlive(ctx context.Context, handle ports.RuntimeHandle) (bool, error) {
 	if f.childNotStarted {
 		return false, nil

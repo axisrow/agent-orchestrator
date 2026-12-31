@@ -13,10 +13,17 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/config"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/controllers"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/terminal"
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 )
+
+type passiveMuxOriginSource struct{ muxOriginSource }
+
+func (s *passiveMuxOriginSource) AttachPassive(ctx context.Context, h ports.RuntimeHandle) (ports.Stream, error) {
+	return s.Attach(ctx, h, 0, 0)
+}
 
 const testSSHShell = "shellterm-1234567890abcdef"
 
@@ -30,7 +37,7 @@ func (s *sshShellFixture) CanViewSSHShell(_ context.Context, handle string) bool
 }
 
 func TestSSHShellProbeAndMuxHostFence(t *testing.T) {
-	source := &muxOriginSource{}
+	source := &passiveMuxOriginSource{}
 	mgr := terminal.NewManager(source, nil, discardLogger())
 	defer mgr.Close()
 	svc := &sshShellFixture{}
@@ -134,6 +141,7 @@ func TestSSHShellReadOnlyTransport(t *testing.T) {
 		`{"ch":"sessions","type":"subscribe"}`,
 		`{"ch":"terminal","type":"open","id":"` + testSSHShell + `","role":"primary","cols":65000,"rows":24,"force":true,"data":"private"}`,
 		`{"ch":"terminal","type":"data","id":"` + testSSHShell + `","data":"forbidden"}`,
+		`{"ch":"terminal","type":"resize","id":"` + testSSHShell + `","cols":55,"rows":24,"force":true}`,
 		`{"ch":"system","type":"ping","data":"private"}`,
 	}
 	for _, raw := range frames {
@@ -143,7 +151,7 @@ func TestSSHShellReadOnlyTransport(t *testing.T) {
 	}
 	select {
 	case result := <-got:
-		if len(result) != 2 || result[0]["role"] != "secondary" || result[0]["cols"] != float64(2000) || result[0]["force"] != nil || result[0]["data"] != nil || result[1]["type"] != "ping" || result[1]["data"] != nil {
+		if len(result) != 2 || result[0]["role"] != "secondary" || result[0]["cols"] != nil || result[0]["force"] != nil || result[0]["data"] != nil || result[1]["type"] != "ping" || result[1]["data"] != nil {
 			t.Fatalf("unsafe frames: %#v", result)
 		}
 	case <-ctx.Done():

@@ -807,6 +807,9 @@ func (s *Service) CanViewSSHShell(ctx context.Context, handle string) bool {
 	if err != nil || !found || rec.HandleID != handle || rec.Transient || rec.ProjectID != "" || rec.SessionID != "" {
 		return false
 	}
+	if _, ok := s.runtime.(ports.PassiveTerminalAttacher); !ok {
+		return false
+	}
 	inspector, ok := s.runtime.(ports.RuntimeStartedChildInspector)
 	if !ok {
 		return false
