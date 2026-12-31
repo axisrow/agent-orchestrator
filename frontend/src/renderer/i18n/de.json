@@ -305,6 +305,8 @@
 	"home.sshPort": "Port",
 	"home.sshUser": "Benutzer",
 	"home.sshHostOs": "Betriebssystem des Remote-Hosts",
+	"home.sshHostUnix": "Linux / macOS",
+	"home.sshHostWindows": "Windows",
 	"home.sshHint": "SSH · Lokaler Docker (127.0.0.1) oder vertrauenswürdiger Remote-QA-Testhost (nur Lesen). Vertrauenswürdiger Hostschlüssel und SSH-Agent erforderlich.",
 	"home.sshFailed": "Port, Benutzer, vertrauenswürdigen Hostschlüssel, SSH-Agenten und AO-Unterstützung für snapshot prüfen.",
 	"home.sshRead": "SSH · Nur lesen",

@@ -342,6 +342,8 @@
 	"home.sshPort": "Порт",
 	"home.sshUser": "Пользователь",
 	"home.sshHostOs": "ОС удаленного хоста",
+	"home.sshHostUnix": "Linux / macOS",
+	"home.sshHostWindows": "Windows",
 	"home.sshHint": "SSH · Локальный Docker (127.0.0.1) или доверенный удаленный QA-стенд (только чтение). Нужны доверенный ключ хоста и SSH-агент.",
 	"home.sshFailed": "Не удалось проверить хост. Проверьте порт, пользователя, доверенный ключ хоста, SSH-агент и поддержку snapshot в AO.",
 	"home.sshRead": "SSH · Только чтение",

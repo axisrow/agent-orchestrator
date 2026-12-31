@@ -52,8 +52,8 @@ export function SshForm() {
 			<label>{t("home.sshUser")}<Input name="user" required autoComplete="off" maxLength={32} disabled={busy} /></label>
 			{host !== "127.0.0.1" && <fieldset className="flex flex-wrap gap-3" disabled={busy}>
 				<legend className="mb-1">{t("home.sshHostOs")}</legend>
-				<label className="flex items-center gap-2"><input type="radio" name="sshProfile" value="pilot" defaultChecked />Linux / macOS</label>
-				<label className="flex items-center gap-2"><input type="radio" name="sshProfile" value="windows-pilot" />Windows</label>
+				<label className="flex items-center gap-2"><input type="radio" name="sshProfile" value="pilot" defaultChecked />{t("home.sshHostUnix")}</label>
+				<label className="flex items-center gap-2"><input type="radio" name="sshProfile" value="windows-pilot" />{t("home.sshHostWindows")}</label>
 			</fieldset>}
 			{error && <p role="alert">{t("home.sshFailed")}</p>}
 			<Button type="submit" className="justify-self-start" disabled={busy}>{busy ? t("common.loading") : t("cloudCredential.connect")}</Button>
