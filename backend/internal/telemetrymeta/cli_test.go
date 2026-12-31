@@ -86,6 +86,12 @@ func TestCLIActorTypeKeepsConservativeFallback(t *testing.T) {
 		{actorType: "system", commandPath: "ao spawn", want: "system"},
 		{commandPath: "ao daemon", want: "system"},
 		{commandPath: "ao spawn", want: "user"},
+		{commandPath: "ao task", want: "user"},
+		{commandPath: "ao task start", want: "user"},
+		{commandPath: "ao task status", want: "user"},
+		{commandPath: "ao task wait", want: "user"},
+		{actorType: "agent", commandPath: "ao task start", want: "agent"},
+		{actorType: "system", commandPath: "ao task wait", want: "system"},
 		{commandPath: "ao surprise", want: "system"},
 	} {
 		if got := CLIActorType(tc.actorType, tc.commandPath); got != tc.want {
