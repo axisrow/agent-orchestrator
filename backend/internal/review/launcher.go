@@ -29,9 +29,8 @@ const reviewerTaskMessagePrefix = "Read and follow the AO review task in `"
 // EnvRunFile points reviewer-local AO CLI calls at the live daemon run-file.
 const EnvRunFile = "AO_RUN_FILE"
 
-// EnvAOCommandWarning records why AO could not guarantee a reviewer-local `ao`
-// command. Review launch remains best-effort so provider reviews can still be
-// posted and later reconciled, but this makes the degraded path diagnosable.
+// EnvAOCommandWarning records a failed login-shell re-pin when the launch
+// environment already has a pinned AO command.
 const EnvAOCommandWarning = "AO_REVIEW_AO_COMMAND_WARNING"
 
 // Launcher spawns, re-notifies, and probes a reviewer over a worker's worktree.
@@ -573,7 +572,10 @@ func (l *agentLauncher) startReviewerChat(ctx context.Context, spec LaunchSpec, 
 	if spec.DeferInitialMessage {
 		prompt = ""
 	}
-	env := l.runtimeEnv(ctx, spec, nil, nil)
+	env, err := l.runtimeEnv(ctx, spec, nil, nil)
+	if err != nil {
+		return LaunchResult{}, err
+	}
 	if err := l.applyEndpoint(ctx, spec, env); err != nil {
 		return LaunchResult{}, err
 	}
@@ -628,7 +630,10 @@ func (l *agentLauncher) launchReviewerTerminalWithMode(ctx context.Context, spec
 			return LaunchResult{}, fmt.Errorf("reviewer command: %w", err)
 		}
 	}
-	env := l.runtimeEnv(ctx, spec, cmd.Argv, cmd.Env)
+	env, err := l.runtimeEnv(ctx, spec, cmd.Argv, cmd.Env)
+	if err != nil {
+		return LaunchResult{}, err
+	}
 	if err := l.applyEndpoint(ctx, spec, env); err != nil {
 		return LaunchResult{}, err
 	}
@@ -761,7 +766,7 @@ func outputContainsAny(output string, patterns []string) bool {
 	return false
 }
 
-func (l *agentLauncher) runtimeEnv(ctx context.Context, spec LaunchSpec, argv []string, base map[string]string) map[string]string {
+func (l *agentLauncher) runtimeEnv(ctx context.Context, spec LaunchSpec, argv []string, base map[string]string) (map[string]string, error) {
 	env := agentlaunch.MergeEnv(spec.ProjectEnv, base)
 	// Reviewer panes get the same HOME invariant as session spawns: the pane
 	// exports only what this map carries, so a foreign daemon HOME must not
@@ -809,7 +814,9 @@ func (l *agentLauncher) runtimeEnv(ctx context.Context, spec LaunchSpec, argv []
 		env["PATH"] = prependPathDir(shimDir, env["PATH"])
 		pinnedDir = shimDir
 	} else {
-		env[EnvAOCommandWarning] = fmt.Sprintf("PATH pin failed: %v; AO shim fallback failed: %v", err, shimErr)
+		// Only AO can publish the result. Never rely on an ambient ao from
+		// the project PATH when both daemon-owned command paths failed.
+		return nil, fmt.Errorf("reviewer requires ao review submit: PATH pin failed: %w; AO shim fallback failed: %w", err, shimErr)
 	}
 	sessionmanager.AugmentRuntimePATHForLaunchBinary(ctx, env, argv, exec.LookPath, pinnedDir)
 	if pinnedDir != "" {
@@ -828,7 +835,7 @@ func (l *agentLauncher) runtimeEnv(ctx context.Context, spec LaunchSpec, argv []
 			}
 		}
 	}
-	return env
+	return env, nil
 }
 
 func (l *agentLauncher) ensureAOShimDir() (string, error) {

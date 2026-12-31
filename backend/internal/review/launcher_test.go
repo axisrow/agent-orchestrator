@@ -185,7 +185,7 @@ func TestLauncherSpawnCreatesAOShimWhenExecutableIsNotNamedAO(t *testing.T) {
 	}
 }
 
-func TestLauncherSpawnWarnsWhenPATHPinAndShimFail(t *testing.T) {
+func TestLauncherSpawnBlocksWhenPATHPinAndShimFail(t *testing.T) {
 	reviewer := &fakeReviewer{env: map[string]string{"PATH": "/reviewer/bin"}}
 	rt := &fakeRuntime{}
 	calls := 0
@@ -202,18 +202,28 @@ func TestLauncherSpawnWarnsWhenPATHPinAndShimFail(t *testing.T) {
 		}),
 	)
 
-	if _, err := l.Spawn(context.Background(), launchSpec()); err != nil {
-		t.Fatalf("Spawn: %v", err)
+	_, err := l.Spawn(context.Background(), launchSpec())
+	if err == nil || !strings.Contains(err.Error(), "ao review submit") || !strings.Contains(err.Error(), "PATH pin failed") || !strings.Contains(err.Error(), "AO shim fallback failed") || !strings.Contains(err.Error(), "executable unavailable") {
+		t.Fatalf("Spawn error = %v, want submit blocker with both failures", err)
 	}
-	if !rt.created {
-		t.Fatal("runtime.Create was not called")
+	if rt.created || len(rt.destroyedHandles) != 0 {
+		t.Fatalf("runtime changed before submit was available: created=%v destroyed=%v", rt.created, rt.destroyedHandles)
 	}
-	if rt.createCfg.Env["PATH"] != "/reviewer/bin" {
-		t.Fatalf("PATH = %q, want original reviewer PATH", rt.createCfg.Env["PATH"])
-	}
-	warning := rt.createCfg.Env[EnvAOCommandWarning]
-	if !strings.Contains(warning, "PATH pin failed") || !strings.Contains(warning, "AO shim fallback failed") || !strings.Contains(warning, "executable unavailable") {
-		t.Fatalf("%s = %q, want combined PATH/shim warning", EnvAOCommandWarning, warning)
+}
+
+func TestTriggerBlocksChatWhenSubmitCommandUnavailable(t *testing.T) {
+	store := newSQLiteReviewStore(t)
+	worker := liveWorker()
+	seedReviewWorker(t, store, worker)
+	var started ReviewerChatStart
+	chat := sqliteReviewChatController{store: store, started: &started}
+	launcher := NewLauncher(singleReviewerResolver{reviewer: chatReviewAdapter{}}, &fakeRuntime{}, t.TempDir(),
+		WithReviewerChat(chat), WithExecutable(func() (string, error) { return "", errors.New("executable unavailable") }))
+	eng := newEngineForTest(store, fakeSessions{rec: worker, ok: true}, prAt("sha1"), fakeProjects{}, launcher)
+
+	_, err := trigger(context.Background(), eng, worker.ID, domain.ReviewerCodex, domain.AgentConfig{})
+	if err == nil || !strings.Contains(err.Error(), "ao review submit") || started.BatchID != "" {
+		t.Fatalf("Trigger error = %v, started batch = %q, want submit blocker before chat start", err, started.BatchID)
 	}
 }
 
