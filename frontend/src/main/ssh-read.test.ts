@@ -466,3 +466,40 @@ it("never opens the remote SSH process without its existing trusted key and agen
 		expect(invoke).not.toHaveBeenCalled();
 	} finally { vi.unstubAllEnvs(); }
 });
+
+it("admits only a pinned explicit QA shell and never sends input or a runtime handle", async () => {
+ const ipc = fakeShell();
+ const child = fakeSsh();
+ const launch = vi.fn(() => child.process);
+ const raw = { ...data, shells: [{ id: "qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", handle: "private", workingDir: "private" }] };
+ const bridge = createSshBridge(async () => JSON.stringify(raw));
+ registerSshRead(ipc.ipc, () => ipc.sender, bridge, createSshTerminal(launch));
+ const open = ipc.handlers.get("local-ssh:terminal")!;
+ expect(await open(ipc.event(), windowsPilot, "qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "shell")).toBeNull();
+ expect(await bridge.read(windowsPilot)).toEqual({ ...data, shells: [{ id: "qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }] });
+ expect(await open(ipc.event(), windowsPilot, "qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")).toBeNull();
+ expect(await open(ipc.event(), windowsPilot, "foreign", "shell")).toBeNull();
+ expect(await open(ipc.event(), target, "qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "shell")).toBeNull();
+ expect(await open(ipc.event(), windowsPilot, "qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "shell")).toBe(1);
+ expect(child.input).toEqual([JSON.stringify({ shell: "qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", expectHost: data.hostId }) + "\n"]);
+ const send = ipc.listeners.get("local-ssh:terminal:send")!;
+ send(ipc.event(),1,'{"ch":"terminal","id":"qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","type":"data","data":"bad"}');
+ send(ipc.event(),1,'{"ch":"terminal","id":"foreign","type":"open"}');
+ send(ipc.event(),1,'{"ch":"terminal","id":"qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","type":"open","cols":80,"rows":24,"role":"primary","force":true}');
+ await settled();
+ expect(child.input.slice(1)).toEqual(['{"ch":"terminal","id":"qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","type":"open","cols":80,"rows":24}\n']);
+ bridge.disconnect();
+ expect(await open(ipc.event(), windowsPilot, "qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "shell")).toBeNull();
+});
+
+it.each([
+ [{ id: "foreign" }],
+ [{ id: "qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, { id: "qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }],
+ null,
+])("refuses forged or malformed shell snapshot %j", async shells => {
+ expect(await createSshBridge(async () => JSON.stringify({ ...data, shells })).read(windowsPilot)).toBeNull();
+});
+it("refuses shell alias colliding with an agent session", async () => {
+ const raw = { ...data, sessions:[{id:"qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",projectId:"p"}],shells:[{id:"qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}] };
+ expect(await createSshBridge(async()=>JSON.stringify(raw)).read(windowsPilot)).toBeNull();
+});

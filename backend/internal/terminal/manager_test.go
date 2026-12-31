@@ -770,3 +770,91 @@ func TestLargestGridFallsBackToSecondaryWhenNoPrimaryHasASize(t *testing.T) {
 		t.Fatalf("largestGrid once the desktop measures = %dx%d, want 151x38", cols, rows)
 	}
 }
+
+func TestPassiveShellObserverNeverChangesGridOrInput(t *testing.T) {
+	passivePTY, primaryPTY := newFakePTY(), newFakePTY()
+	sp := &fakeSpawner{ptys: []*fakePTY{passivePTY, primaryPTY}}
+	src := &fakeSource{alive: true, spawner: sp}
+	mgr := NewManager(src, nil, testLogger(), WithHeartbeat(0))
+	defer mgr.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	observer, primary := newFakeConn(), newFakeConn()
+	go mgr.ServePassive(ctx, observer, "t1")
+	observer.in <- clientMsg{Ch: chTerminal, ID: "other", Type: msgOpen, Cols: 200, Rows: 80}
+	observer.in <- clientMsg{Ch: chTerminal, ID: "t1", Type: msgOpen, Cols: 200, Rows: 80}
+	recv(t, observer, chTerminal, msgOpened, time.Second)
+	passivePTY.push([]byte("marker"))
+	if got := recv(t, observer, chTerminal, msgData, time.Second); got.Data != base64.StdEncoding.EncodeToString([]byte("marker")) {
+		t.Fatalf("marker not visible: %q", got.Data)
+	}
+	observer.in <- clientMsg{Ch: chTerminal, ID: "t1", Type: msgData, Data: "aW5wdXQ="}
+	observer.in <- clientMsg{Ch: chTerminal, ID: "t1", Type: msgResize, Cols: 300, Rows: 90, Force: true}
+	observer.in <- clientMsg{Ch: chSystem, Type: msgPing}
+	recv(t, observer, chSystem, msgPong, time.Second)
+	if sizes := sp.spawnSizes(); len(sizes) != 1 || sizes[0] != [2]uint16{0, 0} {
+		t.Fatalf("passive spawn sizes %v", sizes)
+	}
+	if len(passivePTY.resizeCalls()) != 0 || len(passivePTY.writtenBytes()) != 0 || mgr.TerminalOnScreen("t1") {
+		t.Fatal("sole observer changed terminal")
+	}
+	go mgr.Serve(ctx, primary)
+	primary.in <- clientMsg{Ch: chTerminal, ID: "t1", Type: msgOpen, Cols: 120, Rows: 40}
+	if r := recv(t, primary, chTerminal, msgResize, time.Second); r.Cols != 120 || r.Rows != 40 {
+		t.Fatal("primary grid changed")
+	}
+	recv(t, primary, chTerminal, msgOpened, time.Second)
+	if r := recv(t, observer, chTerminal, msgResize, time.Second); r.Cols != 120 || r.Rows != 40 {
+		t.Fatal("observer not notified")
+	}
+	if len(passivePTY.resizeCalls()) != 0 {
+		t.Fatal("observer was resized by primary")
+	}
+	primary.in <- clientMsg{Ch: chTerminal, ID: "t1", Type: msgClose}
+	primary.in <- clientMsg{Ch: chSystem, Type: msgPing}
+	recv(t, primary, chSystem, msgPong, time.Second)
+	observer.in <- clientMsg{Ch: chTerminal, ID: "t1", Type: msgResize, Cols: 400, Rows: 100, Force: true}
+	observer.in <- clientMsg{Ch: chSystem, Type: msgPing}
+	recv(t, observer, chSystem, msgPong, time.Second)
+	if len(passivePTY.resizeCalls()) != 0 || len(passivePTY.writtenBytes()) != 0 || mgr.TerminalOnScreen("t1") {
+		t.Fatal("observer took over after primary left")
+	}
+	passivePTY.push([]byte("still visible"))
+	if got := recv(t, observer, chTerminal, msgData, time.Second); got.Data != base64.StdEncoding.EncodeToString([]byte("still visible")) {
+		t.Fatalf("marker after primary exit not visible: %q", got.Data)
+	}
+}
+
+func TestPassiveShellJoiningPrimaryDoesNotResizeObserver(t *testing.T) {
+	primaryPTY, observerPTY := newFakePTY(), newFakePTY()
+	sp := &fakeSpawner{ptys: []*fakePTY{primaryPTY, observerPTY}}
+	mgr := NewManager(&fakeSource{alive: true, spawner: sp}, nil, testLogger(), WithHeartbeat(0))
+	defer mgr.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	primary, observer := newFakeConn(), newFakeConn()
+	go mgr.Serve(ctx, primary)
+	primary.in <- clientMsg{Ch: chTerminal, ID: "t1", Type: msgOpen, Cols: 120, Rows: 40}
+	recv(t, primary, chTerminal, msgResize, time.Second)
+	recv(t, primary, chTerminal, msgOpened, time.Second)
+	go mgr.ServePassive(ctx, observer, "t1")
+	observer.in <- clientMsg{Ch: chTerminal, ID: "t1", Type: msgOpen, Cols: 60, Rows: 24}
+	if r := recv(t, observer, chTerminal, msgResize, time.Second); r.Cols != 120 || r.Rows != 40 {
+		t.Fatal("observer missing current grid")
+	}
+	recv(t, observer, chTerminal, msgOpened, time.Second)
+	if sizes := sp.spawnSizes(); len(sizes) != 2 || sizes[1] != [2]uint16{0, 0} {
+		t.Fatalf("observer attach grid %v", sizes)
+	}
+	if len(observerPTY.resizeCalls()) != 0 {
+		t.Fatal("joining observer resized runtime")
+	}
+	primary.in <- clientMsg{Ch: chTerminal, ID: "t1", Type: msgResize, Cols: 100, Rows: 35}
+	recv(t, primary, chTerminal, msgResize, time.Second)
+	if r := recv(t, observer, chTerminal, msgResize, time.Second); r.Cols != 100 || r.Rows != 35 {
+		t.Fatal("observer missing new grid")
+	}
+	if len(observerPTY.resizeCalls()) != 0 {
+		t.Fatal("primary resize propagated to observer stream")
+	}
+}
