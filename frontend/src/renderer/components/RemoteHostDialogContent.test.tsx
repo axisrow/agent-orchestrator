@@ -109,3 +109,23 @@ it("selects only the read-only pilot profile when a remote address is explicitly
 		window.ao = previous;
 	}
 });
+
+it("selects the fixed Windows read-only pilot only when Windows is explicitly selected", async () => {
+	const previous = window.ao;
+	const readSshHost = vi.fn(async () => null);
+	try {
+		window.ao = { ...previous!, readSshHost };
+		openSetup(false);
+		fireEvent.change(screen.getByLabelText("Host"), { target: { value: "qa.example.invalid" } });
+		fireEvent.change(screen.getByLabelText("Port"), { target: { value: "2222" } });
+		fireEvent.change(screen.getByLabelText("User"), { target: { value: "fixture" } });
+		fireEvent.click(screen.getByRole("radio", { name: "Windows" }));
+		expect(readSshHost).not.toHaveBeenCalled();
+		fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+		expect(await screen.findByRole("alert")).toHaveTextContent("SSH");
+		expect(readSshHost).toHaveBeenCalledExactlyOnceWith({ host: "qa.example.invalid", port: 2222, user: "fixture", profile: "windows-pilot" });
+		expect(remotes.list).not.toHaveBeenCalled();
+	} finally {
+		window.ao = previous;
+	}
+});

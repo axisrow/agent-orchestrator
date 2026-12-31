@@ -304,6 +304,7 @@
 	"home.connectRemote": "Conectar a um host remoto",
 	"home.sshPort": "Porta",
 	"home.sshUser": "Usuário",
+	"home.sshHostOs": "SO do host remoto",
 	"home.sshHint": "SSH · Docker local (127.0.0.1) ou piloto de QA remoto confiável (somente leitura). Requer uma chave de host confiável e um agente SSH.",
 	"home.sshFailed": "Confira a porta, o usuário, a chave confiável do host, o agente SSH e o suporte a snapshot no AO.",
 	"home.sshRead": "SSH · Somente leitura",

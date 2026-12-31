@@ -24,6 +24,7 @@ export function SshForm() {
 	const navigate = useNavigate();
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState(false);
+	const [host, setHost] = useState("127.0.0.1");
 	useEffect(() => () => cancelSshRead(), []);
 	async function submit(event: FormEvent<HTMLFormElement>) {
 		event.preventDefault();
@@ -31,9 +32,10 @@ export function SshForm() {
 		const fields = new FormData(event.currentTarget);
 		setBusy(true);
 		setError(false);
-		const host = String(fields.get("host"));
-		const data = await readSsh({ host, port: Number(fields.get("port")), user: String(fields.get("user")),
-			...(host === "127.0.0.1" ? {} : { profile: "pilot" }),
+		const address = String(fields.get("host"));
+		const profile = fields.get("sshProfile") === "windows-pilot" ? "windows-pilot" : "pilot";
+		const data = await readSsh({ host: address, port: Number(fields.get("port")), user: String(fields.get("user")),
+			...(address === "127.0.0.1" ? {} : { profile }),
 		});
 		if (data === undefined) return;
 		setBusy(false);
@@ -44,10 +46,15 @@ export function SshForm() {
 		<form className="grid gap-3 text-sm" onSubmit={submit}>
 			<p className="text-muted-foreground">{t("home.sshHint")}</p>
 			<div className="grid grid-cols-[1fr_6rem] gap-3">
-				<label>{t("remote.host")}<Input name="host" defaultValue="127.0.0.1" required maxLength={253} disabled={busy} /></label>
+				<label>{t("remote.host")}<Input name="host" value={host} onChange={event => setHost(event.target.value)} required maxLength={253} disabled={busy} /></label>
 				<label>{t("home.sshPort")}<Input name="port" type="number" defaultValue="22" min={1} max={65535} required disabled={busy} /></label>
 			</div>
 			<label>{t("home.sshUser")}<Input name="user" required autoComplete="off" maxLength={32} disabled={busy} /></label>
+			{host !== "127.0.0.1" && <fieldset className="flex flex-wrap gap-3" disabled={busy}>
+				<legend className="mb-1">{t("home.sshHostOs")}</legend>
+				<label className="flex items-center gap-2"><input type="radio" name="sshProfile" value="pilot" defaultChecked />Linux / macOS</label>
+				<label className="flex items-center gap-2"><input type="radio" name="sshProfile" value="windows-pilot" />Windows</label>
+			</fieldset>}
 			{error && <p role="alert">{t("home.sshFailed")}</p>}
 			<Button type="submit" className="justify-self-start" disabled={busy}>{busy ? t("common.loading") : t("cloudCredential.connect")}</Button>
 		</form>

@@ -304,6 +304,7 @@
 	"home.connectRemote": "连接到远程主机",
 	"home.sshPort": "端口",
 	"home.sshUser": "用户",
+	"home.sshHostOs": "远程主机操作系统",
 	"home.sshHint": "SSH · 本地 Docker (127.0.0.1) 或受信任的远程 QA 试点（只读）。需要受信任的主机密钥和 SSH 代理。",
 	"home.sshFailed": "请检查端口、用户、受信任的主机密钥、SSH 代理以及 AO 是否支持 snapshot。",
 	"home.sshRead": "SSH · 只读",

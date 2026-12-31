@@ -30,7 +30,7 @@ export interface SshTarget {
 	port: number;
 	user: string;
 	/** Explicit read-only remote QA pilot; absent retains the local Docker bridge. */
-	profile?: "pilot";
+	profile?: "pilot" | "windows-pilot";
 }
 
 export type ReadSshHost = (target: SshTarget) => Promise<HostSnapshot | null>;

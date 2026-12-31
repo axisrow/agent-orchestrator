@@ -331,6 +331,34 @@ it("opens a terminal only for a verified host, a session id and the shell frame"
 
 
 const pilot = { host: "qa.example.invalid", port: 2222, user: "fixture", profile: "pilot" as const };
+const windowsPilot = { ...pilot, profile: "windows-pilot" as const };
+
+it("uses fixed Windows cmd wrapper only, with the same strict agent-only SSH contract", () => {
+	expect(isTrustedSshTarget(windowsPilot)).toBe(true);
+	expect(isLocalTarget(windowsPilot)).toBe(false);
+	const snapshot = snapshotInvocation(windowsPilot);
+	expect(snapshot.args.at(-1)).toBe('cmd.exe /d /c call "%USERPROFILE%\\.local\\bin\\superao-qa.cmd" remote-host snapshot');
+	expect(snapshot.args).toEqual(expect.arrayContaining(["-F", "/dev/null", "-T", "BatchMode=yes", "StrictHostKeyChecking=yes", "UpdateHostKeys=no", "IdentityFile=none", "ClearAllForwardings=yes", "PreferredAuthentications=publickey"]));
+	expect(snapshot.options.shell).toBe(false);
+	const terminal = terminalInvocation(windowsPilot, "s1", data.hostId);
+	expect(terminal.args.at(-1)).toBe('cmd.exe /d /c call "%USERPROFILE%\\.local\\bin\\superao-qa.cmd" remote-host terminal');
+	expect(terminal.readOnlySession).toBe("s1");
+	expect(() => terminalInvocation(windowsPilot, "s1", data.hostId, {worker: "s1", generation: "old", start: true})).toThrow("Read-only SSH pilot");
+	expect(isTrustedSshTarget({ ...windowsPilot, command: "other" })).toBe(false);
+	expect(isTrustedSshTarget({ ...windowsPilot, host: "127.0.0.1" })).toBe(false);
+});
+
+it("pins the same remote AO identity across platform profile changes", async () => {
+	const read = vi.fn().mockResolvedValueOnce(JSON.stringify(data))
+		.mockResolvedValueOnce(JSON.stringify({ ...data, hostId: data.hostId.replace("01234567", "ab123456") }))
+		.mockResolvedValueOnce(JSON.stringify(data));
+	const bridge = createSshBridge(read);
+	expect(await bridge.read(pilot)).toEqual(data);
+	bridge.disconnect();
+	expect(await bridge.read(windowsPilot)).toBeNull();
+	expect(bridge.pin(windowsPilot)).toBe(data.hostId);
+	expect(await bridge.read(windowsPilot)).toEqual(data);
+});
 
 it.each(["qa.example.invalid", "host-1", "192.0.2.10"])("uses only the fixed pilot wrapper with strict SSH trust (%s)", host => {
 	const target = { ...pilot, host };
@@ -382,7 +410,7 @@ it("never falls back to local AO and pins the same remote pilot identity across 
 	expect(run.mock.calls).toEqual([[pilot], [pilot], [pilot]]);
 });
 
-it("strips remote endpoint, task and manual capabilities, refusing forged requests and terminal input", async () => {
+it.each([pilot, windowsPilot])("strips remote endpoint, task and manual capabilities, refusing forged requests and terminal input (%j)", async pilot => {
 	const shell = fakeShell();
 	const ssh = fakeSsh();
 	const launch = vi.fn(() => ssh.process);

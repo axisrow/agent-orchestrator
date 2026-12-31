@@ -304,6 +304,7 @@
 	"home.connectRemote": "リモートホストに接続",
 	"home.sshPort": "ポート",
 	"home.sshUser": "ユーザー",
+	"home.sshHostOs": "リモートホストのOS",
 	"home.sshHint": "SSH · ローカル Docker (127.0.0.1) または信頼済みのリモート QA パイロット（読み取り専用）。信頼済みホスト鍵と SSH エージェントが必要です。",
 	"home.sshFailed": "ポート、ユーザー、信頼済みホスト鍵、SSH エージェント、AO の snapshot 対応を確認してください。",
 	"home.sshRead": "SSH · 読み取り専用",

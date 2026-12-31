@@ -304,6 +304,7 @@
 	"home.connectRemote": "Se connecter à un hôte distant",
 	"home.sshPort": "Port",
 	"home.sshUser": "Utilisateur",
+	"home.sshHostOs": "Système du serveur distant",
 	"home.sshHint": "SSH · Docker local (127.0.0.1) ou pilote QA distant approuvé (lecture seule). Clé d’hôte approuvée et agent SSH requis.",
 	"home.sshFailed": "Vérifiez le port, l’utilisateur, la clé d’hôte approuvée, l’agent SSH et la prise en charge de snapshot par AO.",
 	"home.sshRead": "SSH · Lecture seule",

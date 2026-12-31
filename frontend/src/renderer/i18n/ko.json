@@ -304,6 +304,7 @@
 	"home.connectRemote": "원격 호스트에 연결",
 	"home.sshPort": "포트",
 	"home.sshUser": "사용자",
+	"home.sshHostOs": "원격 호스트 OS",
 	"home.sshHint": "SSH · 로컬 Docker(127.0.0.1) 또는 신뢰하는 원격 QA 파일럿(읽기 전용). 신뢰하는 호스트 키와 SSH 에이전트가 필요합니다.",
 	"home.sshFailed": "포트, 사용자, 신뢰하는 호스트 키, SSH 에이전트 및 AO snapshot 지원을 확인하세요.",
 	"home.sshRead": "SSH · 읽기 전용",

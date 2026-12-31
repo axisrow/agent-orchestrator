@@ -266,6 +266,7 @@
 	"home.connectRemote": "Connect to a remote host",
 	"home.sshPort": "Port",
 	"home.sshUser": "User",
+	"home.sshHostOs": "Remote host OS",
 	"home.sshHint": "SSH · Local Docker (127.0.0.1) or trusted remote QA pilot (read-only). Both require a trusted host key and SSH agent.",
 	"home.sshFailed": "SSH could not verify this host. Check the port, user, trusted host key, SSH agent and AO snapshot support.",
 	"home.sshRead": "SSH · Read only",

@@ -35,19 +35,23 @@ export function isTrustedSshTarget(value: unknown): value is SshTarget {
 		|| !Number.isInteger(port) || port < 1 || port > 65535
 		|| !["host", "user", "port"].every(key => keys.includes(key))) return false;
 	return host === "127.0.0.1" ? keys.length === 3 && profile === undefined
-		: keys.length === 4 && keys.includes("profile") && profile === "pilot" && validHost(host);
+		: keys.length === 4 && keys.includes("profile") && (profile === "pilot" || profile === "windows-pilot") && validHost(host);
 }
 
 export function isLocalTarget(value: unknown): value is SshTarget {
 	return isTrustedSshTarget(value) && value.host === "127.0.0.1";
 }
 
-const targetKey = ({ host, port, user, profile }: SshTarget) => `${profile ?? "local"}:${user}@${host}:${port}`;
+const pinKey = ({ host, port, user }: SshTarget) => `${user}@${host}:${port}`;
+const targetKey = (target: SshTarget) => `${target.profile ?? "local"}:${pinKey(target)}`;
 
-// Both command profiles are immutable literals. The remote pilot's wrapper
+// All command profiles are immutable literals. The remote pilot's wrapper
 // selects its own daemon on the host; the renderer never supplies a path.
 function remoteCommand(target: SshTarget, operation: SshOperation) {
 	if (!isTrustedSshTarget(target) || (!isLocalTarget(target) && operation !== "snapshot" && operation !== "terminal")) throw new Error("Untrusted SSH target");
+	if (target.profile === "windows-pilot") {
+		return `cmd.exe /d /c call "%USERPROFILE%\\.local\\bin\\superao-qa.cmd" remote-host ${operation}`;
+	}
 	return `${isLocalTarget(target) ? "ao" : "~/.local/bin/superao-qa"} remote-host ${operation}`;
 }
 
@@ -102,7 +106,7 @@ type TerminalProcess = {
 export function terminalInvocation(target: SshTarget, session: string, expectHost: string, manual?: ManualClaudeTarget) {
 	if (manual && !isLocalTarget(target)) throw new Error("Read-only SSH pilot");
 	return { ...streamInvocation(target, "terminal", manual ? { manual, expectHost } : { session, expectHost }),
-		...(target.profile === "pilot" ? { readOnlySession: session } : {}),
+		...(!isLocalTarget(target) ? { readOnlySession: session } : {}),
 	};
 }
 
@@ -204,7 +208,7 @@ export function createSshBridge(run = readViaSsh) {
 	let selected: { key: string; sessions: HostSnapshot["sessions"]; endpointAgent?: string; taskProject?: string } | undefined;
 	let generation = 0;
 	const disconnect = () => { generation++; selected = undefined; };
-	const pin = (target: unknown) => (isTrustedSshTarget(target) ? pins.get(targetKey(target)) ?? null : null);
+	const pin = (target: unknown) => (isTrustedSshTarget(target) ? pins.get(pinKey(target)) ?? null : null);
 	let busy = false;
 	const read = async (target: unknown) => {
 		if (busy || !isTrustedSshTarget(target)) return null;
@@ -213,9 +217,10 @@ export function createSshBridge(run = readViaSsh) {
 		const connection = generation;
 		busy = true;
 		try {
-			const data = verifiedSnapshot(await run(target), pins.get(key));
+			const identityKey = pinKey(target);
+			const data = verifiedSnapshot(await run(target), pins.get(identityKey));
 			if (generation !== connection) return null;
-			pins.set(key, data.hostId);
+			pins.set(identityKey, data.hostId);
 			if (!isLocalTarget(target) || terminalReadOnlyFromEnv(process.env)) {
 				delete data.endpointAgent;
 				delete data.taskProject;
