@@ -100,3 +100,57 @@ func TestClaimCreatedPRsAttachesEachWithoutTakingOver(t *testing.T) {
 		t.Fatalf("session branch = %q, err=%v, want it unchanged", rec.Metadata.Branch, err)
 	}
 }
+
+func TestCreatedPRClaimWaitsForMatchingObservation(t *testing.T) {
+	ctx := context.Background()
+	st := sqlitetest.MustOpen(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := st.UpsertProject(ctx, domain.ProjectRecord{ID: "p", Path: t.TempDir(), RepoOriginURL: "https://github.com/acme/repo", RegisteredAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := st.CreateSession(ctx, domain.SessionRecord{ProjectID: "p", Kind: domain.KindWorker, Harness: domain.HarnessFake, Metadata: domain.SessionMetadata{WorkspacePath: t.TempDir()}, CreatedAt: now, UpdatedAt: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const url = "https://github.com/acme/repo/pull/42"
+	scm := &fakeSCM{obs: ports.SCMObservation{Fetched: true, Provider: "github", Host: "github.com", Repo: "acme/repo"}}
+	svc := NewWithDeps(Deps{Store: st, SCM: scm})
+	svc.SetGitHubRepositoryResolver(&fakeGitHubRepos{repos: map[string]ports.GitHubRepository{
+		"acme/repo":    {ID: 1},
+		"acme/other":   {ID: 2},
+		"acme/renamed": {ID: 1},
+	}})
+	svc.runBackground = func(func()) {} // Leave the receipt for the recovery sweep.
+	if err := svc.ClaimCreatedPRs(ctx, rec.ID, []string{url}); err != nil {
+		t.Fatal(err)
+	}
+	for _, pr := range []ports.SCMPRObservation{
+		{Number: 43, URL: url},
+		{Number: 42, URL: "https://github.com/acme/repo/pull/43"},
+		{Number: 42, URL: "https://github.com/acme/other/pull/42"},
+	} {
+		scm.obs.PR = pr
+		if err := svc.RecoverCreatedPRClaims(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if owned, err := st.ListPRsBySession(ctx, rec.ID); err != nil || len(owned) != 0 {
+			t.Fatalf("mismatched observation claimed: %+v, err=%v", owned, err)
+		}
+		if pending, err := st.ListCreatedPRClaims(ctx); err != nil || len(pending) != 1 || pending[0].URL != url {
+			t.Fatalf("receipt lost: %v, err=%v", pending, err)
+		}
+	}
+	// A verified repository rename still identifies the original PR.
+	const renamed = "https://github.com/acme/renamed/pull/42"
+	scm.obs.Repo = "acme/renamed"
+	scm.obs.PR = ports.SCMPRObservation{Number: 42, URL: renamed}
+	if err := svc.RecoverCreatedPRClaims(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if owned, err := st.ListPRsBySession(ctx, rec.ID); err != nil || len(owned) != 1 || owned[0].URL != renamed {
+		t.Fatalf("matching observation: %v, err=%v", owned, err)
+	}
+	if pending, err := st.ListCreatedPRClaims(ctx); err != nil || len(pending) != 0 {
+		t.Fatalf("receipt not settled: %v, err=%v", pending, err)
+	}
+}

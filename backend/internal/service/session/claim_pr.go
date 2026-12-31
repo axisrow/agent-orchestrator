@@ -130,6 +130,17 @@ func (s *Service) claimPR(ctx context.Context, id domain.SessionID, rec domain.S
 	if obs.PR.URL == "" {
 		obs.PR.URL = prURL
 	}
+	if opts.OpenedBySession {
+		// A receipt only proves the requested PR. Keep it pending on an
+		// inconsistent read, even when the other PR is already closed.
+		observedURL, observedNumber, err := normalizePRRef(obs.PR.URL, "")
+		if err != nil || observedNumber != number || obs.PR.Number != number {
+			return ClaimPRResult{}, ErrSCMUnavailable
+		}
+		if !strings.EqualFold(observedURL, prURL) && !s.sameRenamedGitHubRepo(ctx, observedURL, "https://"+repo.Host+"/"+repo.Repo) {
+			return ClaimPRResult{}, ErrSCMUnavailable
+		}
+	}
 	// Draft PRs are still open work: workers must be able to claim them without
 	// first marking the PR ready for review. Only terminal states are rejected;
 	// the draft fact itself is preserved on the persisted PR row below.
