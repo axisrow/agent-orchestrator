@@ -6,7 +6,11 @@ import { openSwitchAgentDialog } from "./support/open-switch-agent-menu";
 const projectId = "chat-agent-switch";
 const sessionId = "chat-switch-worker";
 
+// A cold webServer compiles the chat surface inside this wait; a fixed window races that compile.
+const chatReadyTimeout = 60_000;
+
 test("chat session without an agent terminal exposes the switch-agent dialog @T0", async ({ page }) => {
+	test.setTimeout(chatReadyTimeout + 30_000);
 	await page.emulateMedia({ reducedMotion: "reduce" });
 	await installFakeAgent(page, {
 		projectId,
@@ -90,6 +94,6 @@ test("chat session without an agent terminal exposes the switch-agent dialog @T0
 
 	await page.goto(`/#/projects/${projectId}/sessions/${sessionId}`);
 	// A cold dev server on a slow runner keeps the "Orchestrator is starting" splash up past the default 5s.
-	await expect(page.getByRole("region", { name: "Chat" })).toBeVisible({ timeout: 15000 });
+	await expect(page.getByRole("region", { name: "Chat" })).toBeVisible({ timeout: chatReadyTimeout });
 	await openSwitchAgentDialog(page);
 });

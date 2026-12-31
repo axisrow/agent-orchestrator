@@ -66,7 +66,7 @@ func (c *commandContext) sendAndWait(cmd *cobra.Command, opts sendOptions, timeo
 	}
 	for _, turn := range before.Turns {
 		if turn.State == "running" || turn.State == "queued" {
-			return errors.New("Chat session already has work; message was not sent")
+			return errors.New("chat session already has work; message was not sent")
 		}
 	}
 	message := opts.message

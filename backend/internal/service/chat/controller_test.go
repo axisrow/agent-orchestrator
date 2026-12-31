@@ -4292,6 +4292,44 @@ func TestSetTurnSettingsPersistsModelBeforeRouting(t *testing.T) {
 	}
 }
 
+func TestSetTurnSettingsPersistsEffortBeforeRouting(t *testing.T) {
+	st := openStore(t)
+	ctx := context.Background()
+	var (
+		logMu sync.Mutex
+		log   []string
+	)
+	svc := chatsvc.New(chatsvc.Options{
+		Store: st, Sessions: st,
+		Drivers: fakeRegistry{driver: fakeDriver{conv: newFakeConversation()}},
+		Log:     slog.New(slog.DiscardHandler),
+		NewID:   func() string { return "persist-effort-id" },
+		// Production wires this to the session manager, which writes the effort
+		// onto the session's durable metadata before the next turn routes.
+		OnEffortChanged: func(id domain.SessionID, effort string) {
+			logMu.Lock()
+			defer logMu.Unlock()
+			log = append(log, string(id)+":"+effort)
+		},
+	})
+	t.Cleanup(func() { _ = svc.Stop(ctx, testSession) })
+	if _, err := svc.Start(ctx, chatsvc.StartConfig{
+		SessionID: testSession, ProjectID: testProject, Harness: domain.HarnessCodex,
+		WorkspacePath: t.TempDir(),
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	for _, effort := range []string{"high", "high", ""} {
+		if _, err := svc.SetTurnSettings(ctx, testSession, domain.ConversationSettings{ReasoningEffort: effort}); err != nil {
+			t.Fatalf("SetTurnSettings (%q): %v", effort, err)
+		}
+	}
+	want := []string{string(testSession) + ":high", string(testSession) + ":"}
+	if !reflect.DeepEqual(log, want) {
+		t.Fatalf("effort persistence log = %v, want %v", log, want)
+	}
+}
+
 type failConversationReadStore struct {
 	*sqlite.Store
 	reads int

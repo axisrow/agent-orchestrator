@@ -14,13 +14,16 @@ import { AgentAccountsPanel } from "../AgentAccountsSection";
 import { SettingsOptionMenu } from "../SettingsOptionMenu";
 import type { HarnessDetails } from "./describe-harness";
 import { HarnessAuthTerminalPanel } from "./HarnessAuthTerminalPanel";
+import { CustomEndpointMethod } from "./CustomEndpointMethod";
 import { HarnessDetailGroup, HarnessDetailRow, HarnessTimestamp } from "./harness-ui";
 
 const ACTION_CLASS = "h-8 min-w-20 px-3 focus-visible:ring-2 focus-visible:ring-ring";
 
 /** Install, update and login each own one row. While a job or login runs,
 	* the row that started it shows progress instead. */
-export function HarnessAccountTab({ details, hostId, authWorkflowActive, copied, updateError, diagnosticsExpanded, onToggleDiagnostics, onCopyDiagnostics, onInstall, onSelectMethod, onCopyCommand, onUpdate, onLogin, onLogout, onVerify, onCloseAuth, onRetryAuth, onTerminalState, onViewSessions }: {
+export function HarnessAccountTab({ details, hostId, showEndpoint, onShowEndpoint, authWorkflowActive, copied, updateError, diagnosticsExpanded, onToggleDiagnostics, onCopyDiagnostics, onInstall, onSelectMethod, onCopyCommand, onUpdate, onLogin, onLogout, onVerify, onCloseAuth, onRetryAuth, onTerminalState, onViewSessions }: {
+	showEndpoint: boolean;
+	onShowEndpoint: (open: boolean) => void;
 	details: HarnessDetails;
 	hostId?: string;
 	/** A login or logout terminal is open for any harness. */
@@ -55,6 +58,8 @@ export function HarnessAccountTab({ details, hostId, authWorkflowActive, copied,
 	// and Codex. A saved account new tasks start on is listed even without it:
 	// readiness then speaks for that account, not for the CLI's own login.
 	const accountsPreview = useUiStore((state) => state.developerMode);
+	const canConfigure = !hostId && isInstalled && details.agentId === "claude-code" && !window.ao?.launch?.terminalReadOnly;
+	const chooseLogin = canConfigure ? () => onShowEndpoint(true) : onLogin;
 	const accountProvider = (accountsPreview || followsSavedAccount(details.readinessAgent)) && !hostId && isInstalled ? agentAccountProviderFor(details.agentId) : null;
 	// Progress reads as a solid state, not a greyed-out action.
 	const progressAction = <span role="status"><Button type="button" size="sm" variant="secondary" className={cn(ACTION_CLASS, "disabled:opacity-100")} aria-busy="true" disabled><LoaderCircle className="animate-spin" aria-hidden="true" />{details.progressLabel}</Button></span>;
@@ -91,10 +96,10 @@ export function HarnessAccountTab({ details, hostId, authWorkflowActive, copied,
 		) : null;
 	const accountAction = authBusy ? authBusyAction
 		: details.busy ? null
-		: details.needsLogin ? <Button type="button" data-harness-primary-action="" data-terminal-focus-handoff="true" size="sm" className={ACTION_CLASS} disabled={!authPlan?.available || authWorkflowActive} onClick={onLogin}>
+		: details.needsLogin ? <Button type="button" data-harness-primary-action="" data-terminal-focus-handoff="true" size="sm" className={ACTION_CLASS} disabled={!authPlan?.available || authWorkflowActive} onClick={chooseLogin}>
 			{t(details.isDocumentationAction ? "settings.harness.viewDocumentation" : details.isSetupAction ? "settings.harness.setup" : details.authState?.error ? "settings.harness.retryLogin" : "settings.harness.login")}
 		</Button>
-		: details.canRelogin ? <Button type="button" data-terminal-focus-handoff="true" size="sm" variant="outline" className={ACTION_CLASS} disabled={authWorkflowActive} onClick={onLogin}>
+		: details.canRelogin ? <Button type="button" data-terminal-focus-handoff="true" size="sm" variant="outline" className={ACTION_CLASS} disabled={authWorkflowActive} onClick={chooseLogin}>
 			{t(details.isDocumentationAction ? "settings.harness.viewDocumentation" : details.isSetupAction ? "settings.harness.openSetup" : "settings.harness.loginAgain")}
 		</Button> : null;
 	return <div className="flex flex-col gap-6">
@@ -132,9 +137,15 @@ export function HarnessAccountTab({ details, hostId, authWorkflowActive, copied,
 		{accountProvider ? <AgentAccountsPanel provider={accountProvider} cliLogin={{
 			disabled: authBusy || authWorkflowActive || details.busy || !authPlan?.available || authPlan.action === "instructions",
 			canLogout: Boolean(authPlan?.logoutCommand),
-			onSignIn: onLogin,
+			onSignIn: chooseLogin,
 			onLogout,
 		}} /> : null}
+		{canConfigure && !authWorkflowActive && !details.busy && <div className="space-y-3">
+			<Button type="button" size="sm" variant="outline" aria-expanded={showEndpoint} onClick={() => onShowEndpoint(!showEndpoint)}>
+				{t(showEndpoint ? "common.close" : "endpoint.custom")}
+			</Button>
+			{showEndpoint && <CustomEndpointMethod onLogin={authPlan?.available ? onLogin : undefined} />}
+		</div>}
 		{authPlan?.action === "instructions" && authPlan.documentationUrl ? <div><Button type="button" size="sm" variant="outline" onClick={() => void aoBridge.app.openExternal(authPlan.documentationUrl)}><BookOpen aria-hidden="true" />{t("settings.harness.instructions")}</Button></div> : null}
 		{rowAuthWorkflow ? <HarnessAuthTerminalPanel
 			workflow={rowAuthWorkflow}

@@ -51,6 +51,8 @@ export type PRCardPresentation = {
 		label: string;
 		/** Only when the verdict says something the status rows above do not. */
 		detail?: string;
+		/** The verdict is still being reached, so its glyph shows live progress; a reached verdict stays still. */
+		breathe?: boolean;
 		tone: PRDisplayTone;
 	};
 };

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -432,5 +433,57 @@ func TestUpdateArtifactFileLeavesTheOriginalIntactWhenTheWriteFails(t *testing.T
 	}
 	if got, _ := os.ReadFile(filepath.Join(plans, "notes.md")); string(got) != "# notes" {
 		t.Fatalf("notes.md = %q, want the original", got)
+	}
+}
+
+func TestDeleteArtifactFileVersionFailure(t *testing.T) {
+	for _, concurrent := range []bool{false, true} {
+		t.Run("concurrent="+strconv.FormatBool(concurrent), func(t *testing.T) {
+			srv, fake, dir := artifactVersionServer(t)
+			file := filepath.Join(dir, "plan.md")
+			fake.deleteHook = func() error {
+				if concurrent {
+					if err := os.WriteFile(file, []byte("new report"), 0o600); err != nil {
+						return err
+					}
+				}
+				if !concurrent {
+					return os.ErrNotExist
+				}
+				return errors.New("version store unavailable")
+			}
+			if status := deleteArtifactFile(t, srv, "plan.md"); status != http.StatusInternalServerError {
+				t.Fatalf("status = %d", status)
+			}
+			if len(fake.versions) != 2 {
+				t.Fatal("lost version references")
+			}
+			status, body := artifactVersionCall(t, http.MethodGet, srv.URL+"/api/v1/sessions/ao-1/artifact-versions/2?path=plan.md", nil)
+			var snapshot struct {
+				Content string `json:"content"`
+			}
+			if err := json.Unmarshal(body, &snapshot); err != nil || status != http.StatusOK || snapshot.Content != "v2 agent" {
+				t.Fatalf("version link after failed delete: status=%d body=%s", status, body)
+			}
+			original := file
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if concurrent {
+				if got, err := os.ReadFile(file); err != nil || string(got) != "new report" {
+					t.Fatalf("concurrent report = %q, %v", got, err)
+				}
+				if len(entries) != 2 {
+					t.Fatalf("expected recoverable original alongside new report: %v", entries)
+				}
+				original = filepath.Join(dir, entries[0].Name())
+			} else if len(entries) != 1 {
+				t.Fatalf("unexpected pending files: %v", entries)
+			}
+			if got, err := os.ReadFile(original); err != nil || string(got) != "v2 agent" {
+				t.Fatalf("original = %q, %v", got, err)
+			}
+		})
 	}
 }

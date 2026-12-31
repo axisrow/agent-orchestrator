@@ -1,6 +1,10 @@
+import { act, render, waitFor } from "@testing-library/react";
+import { Outlet, RouterProvider, createMemoryHistory, createRootRoute, createRoute, createRouter } from "@tanstack/react-router";
+import { createElement } from "react";
 import { describe, expect, it } from "vitest";
-import { projectLandingSessionId, projectNavigateTarget, sessionNavigateTarget } from "./navigate-to-session";
+import { projectLandingSessionId, projectNavigateTarget, sessionNavigateTarget, useNavigateToSession } from "./navigate-to-session";
 import type { WorkspaceSession } from "../types/workspace";
+import { useUiStore } from "../stores/ui-store";
 
 function session(overrides: Partial<WorkspaceSession> & { id: string }): WorkspaceSession {
 	return { kind: "worker", updatedAt: "2026-01-01T00:00:00Z", ...overrides } as WorkspaceSession;
@@ -16,6 +20,47 @@ describe("sessionNavigateTarget", () => {
 			to: "/host/$hostId/project/$projectId/session/$sessionId",
 			params: { hostId: "machine-a", projectId: "project-1", sessionId: "session-1" },
 		});
+	});
+});
+
+describe("useNavigateToSession", () => {
+	// The router context only reaches route components, so the hook is read
+	// from inside a route rather than from a wrapper.
+	function renderNavigationHook() {
+		let navigateToSession: ReturnType<typeof useNavigateToSession> | undefined;
+		const rootRoute = createRootRoute({ component: () => createElement(Outlet) });
+		const indexRoute = createRoute({
+			getParentRoute: () => rootRoute,
+			path: "/",
+			component: function Harness() {
+				navigateToSession = useNavigateToSession();
+				return null;
+			},
+		});
+		const router = createRouter({ routeTree: rootRoute.addChildren([indexRoute]), history: createMemoryHistory({ initialEntries: ["/"] }) });
+		render(createElement(RouterProvider, { router }));
+		return {
+			router,
+			hook: async () => {
+				await waitFor(() => expect(navigateToSession).toBeTypeOf("function"));
+				return navigateToSession!;
+			},
+		};
+	}
+
+	it("does not route to a session that has no project", async () => {
+		const { router, hook } = renderNavigationHook();
+		const navigate = await hook();
+
+		useUiStore.setState({ globalToast: null, globalToasts: [], globalToastSequence: 0 });
+		act(() => navigate(undefined, "standalone-1"));
+		expect(router.state.location.href).toBe("/");
+		expect(useUiStore.getState().globalToasts.map((toast) => toast.title)).toContain(
+			"Session standalone-1 has no project and cannot be opened here",
+		);
+
+		act(() => navigate("project-1", "session-1"));
+		await waitFor(() => expect(router.state.location.pathname).toBe("/projects/project-1/sessions/session-1"));
 	});
 });
 

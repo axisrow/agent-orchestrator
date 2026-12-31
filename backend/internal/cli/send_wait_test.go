@@ -33,9 +33,9 @@ func TestSend_WaitJSON(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				const path = "/api/v1/sessions/demo-1/conversation"
 				switch {
-				case r.Method == "GET" && r.URL.Path == path && r.URL.Query().Get("limit") == "1":
+				case r.Method == http.MethodGet && r.URL.Path == path && r.URL.Query().Get("limit") == "1":
 					fmt.Fprintf(w, `{"mode":%q,"controller":%q,"supportsRequireIdle":%t,"turns":[{"id":"old","state":"completed"}]}`, tc.mode, tc.controller, !tc.oldDaemon)
-				case r.Method == "POST" && r.URL.Path == path+"/messages":
+				case r.Method == http.MethodPost && r.URL.Path == path+"/messages":
 					posts.Add(1)
 					var req sendWaitAPIRequest
 					if json.NewDecoder(r.Body).Decode(&req) != nil || req.Text != "hello" || req.ClientMessageID == "" || !req.RequireIdle {
@@ -48,7 +48,7 @@ func TestSend_WaitJSON(t *testing.T) {
 					}
 					w.WriteHeader(http.StatusAccepted)
 					fmt.Fprint(w, `{"turnId":"new","state":"running"}`)
-				case r.Method == "GET" && r.URL.Path == path && r.URL.Query().Get("limit") == "200":
+				case r.Method == http.MethodGet && r.URL.Path == path && r.URL.Query().Get("limit") == "200":
 					providerError := ""
 					if tc.turnState == "failed" {
 						providerError = "429 quota"

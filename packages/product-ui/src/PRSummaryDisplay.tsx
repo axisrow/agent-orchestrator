@@ -34,7 +34,7 @@ export type CountNounLabel = (count: number, noun: PRNoun) => string;
  */
 export function PRStatusGlyph({ breathe, dotClassName }: { breathe?: boolean; dotClassName?: string }) {
 	if (breathe) {
-		return <LoaderCircleIcon aria-hidden="true" className="size-icon-xs shrink-0 animate-spin" />;
+		return <LoaderCircleIcon aria-hidden="true" className="size-icon-xs shrink-0 motion-safe:animate-spin" />;
 	}
 	return <span aria-hidden="true" className={cn("size-dot-sm shrink-0 rounded-full bg-current", dotClassName)} />;
 }
@@ -254,7 +254,7 @@ export function PRCardStatusSummary({
 					<div className="flex min-w-0 items-center justify-between gap-3">
 						<div className="min-w-0">
 							<div className={cn("flex items-center gap-2 text-xs font-medium leading-4", toneClass[presentation.readiness.tone])}>
-								<span aria-hidden="true" className="size-dot-sm shrink-0 rounded-full bg-current" />
+								<PRStatusGlyph breathe={presentation.readiness.breathe} />
 								{presentation.readiness.label}
 							</div>
 							{presentation.readiness.detail ? (

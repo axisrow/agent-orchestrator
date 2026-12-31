@@ -174,6 +174,9 @@ func officialChannelFits(kind officialSourceKind, layout string) bool {
 // installedBaseline is the harness binary as it was before an update, used to
 // confirm the update changed the copy sessions actually run.
 type installedBaseline struct {
+	// verified means the current probe succeeded; a remembered version from
+	// a broken executable is not safe to serve during background staging.
+	verified bool
 	path     string
 	version  string
 	latest   string
@@ -214,7 +217,7 @@ func (s *Service) confirmInstalledOwner(ctx context.Context, target Target, plan
 			return nil, fmt.Errorf("%w: the %s that AO runs (%s) was not installed with %s; update it manually with the tool that installed it", ErrInstallOwner, target, verified.ResolvedPath, installMethodLabel(plan.Method))
 		}
 		version, _ := scheme.find(verified.Output)
-		baseline = &installedBaseline{path: verified.ResolvedPath, version: version.display, scheme: scheme}
+		baseline = &installedBaseline{verified: true, path: verified.ResolvedPath, version: version.display, scheme: scheme}
 	}
 	s.mu.Lock()
 	if advisory, ok := s.updateAdvisories[target]; ok && advisory.Status == UpdateStatusBehindLatest {

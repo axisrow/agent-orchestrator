@@ -1,0 +1,301 @@
+//go:build !windows
+
+package e2e
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/controllers"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
+)
+
+// External OpenCode ACP is a deterministic offline double, never a model call.
+func TestFakeQAACP(t *testing.T) {
+	if os.Getenv("AO_E2E_FAKE_QA_ACP") != "1" {
+		return
+	}
+	scanner := bufio.NewScanner(os.Stdin)
+	scanner.Buffer(make([]byte, 8192), 8<<20)
+	var cwd string
+	for scanner.Scan() {
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params struct {
+				Cwd string `json:"cwd"`
+			} `json:"params"`
+		}
+		if json.Unmarshal(scanner.Bytes(), &req) != nil {
+			continue
+		}
+		if req.Method == "session/new" {
+			cwd = req.Params.Cwd
+		}
+		switch req.Method {
+		case "initialize":
+			fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}},"authMethods":[]}}`+"\n", req.ID)
+		case "session/new", "session/load", "session/resume":
+			fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fake-qa-provider"}}`+"\n", req.ID)
+		case "session/prompt":
+			f, err := os.OpenFile(os.Getenv("AO_E2E_QA_CALLS"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+			if err != nil {
+				os.Exit(3)
+			}
+			fmt.Fprintln(f, cwd, string(scanner.Bytes()))
+			f.Close()
+			msg := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-qa-provider","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"QA synthetic fixture"}}}}`
+			if strings.Contains(filepath.ToSlash(cwd), "/background-tasks/") {
+				msg = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-qa-provider","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\"title\":\"QA fixture\",\"slug\":\"qa-fixture\"}"}}}}`
+			}
+			fmt.Fprintln(os.Stdout, msg)
+			fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}`+"\n", req.ID)
+		default:
+			if len(req.ID) > 0 {
+				fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%s,"result":{}}`+"\n", req.ID)
+			}
+		}
+	}
+	os.Exit(0)
+}
+
+func TestQARealDaemonOffline(t *testing.T) {
+	// This is a new HOME with no credentials, a fake ACP binary, blocked outbound
+	// HTTP and local Git remotes only. No real model or SCM request is needed.
+	home, binDir := t.TempDir(), t.TempDir()
+	testBin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, "data"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, "cache"))
+	for _, kv := range os.Environ() {
+		key := strings.SplitN(kv, "=", 2)[0]
+		u := strings.ToUpper(key)
+		if strings.Contains(u, "TOKEN") || strings.Contains(u, "API_KEY") || strings.Contains(u, "APIKEY") || strings.Contains(u, "PASSWORD") || strings.Contains(u, "SECRET") || strings.HasPrefix(u, "ANTHROPIC_") || strings.HasPrefix(u, "OPENAI_") || strings.HasPrefix(u, "GITHUB_") || strings.HasPrefix(u, "GH_") || strings.HasPrefix(u, "AO_") {
+			t.Setenv(key, "")
+		}
+	}
+	for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
+		t.Setenv(key, "http://127.0.0.1:1")
+	}
+	t.Setenv("NO_PROXY", "localhost,127.0.0.1")
+	t.Setenv("no_proxy", "localhost,127.0.0.1")
+	t.Setenv("AO_HARNESS_UPDATE_CHECKS", "off")
+	for _, key := range []string{"AO_UPDATE_WHILE_RUNNING", "AO_UPDATE_WHEN_IDLE", "AO_VERSION_REFRESH", "AO_TUI_VERSION_REFRESH", "AO_MANAGED_HARNESS_INSTALLS"} {
+		t.Setenv(key, "off")
+	}
+	t.Setenv("AO_TELEMETRY_REMOTE", "off")
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_TERMINAL_PROMPT", "0")
+	t.Setenv("OPENCODE_DATA_DIR", t.TempDir())
+	t.Setenv("OPENCODE_CONFIG_CONTENT", "")
+	t.Setenv("AO_E2E_TEST_BINARY", testBin)
+	t.Setenv("AO_E2E_FAKE_QA_ACP", "1")
+	callsPath := filepath.Join(t.TempDir(), "qa-provider.log")
+	t.Setenv("AO_E2E_QA_CALLS", callsPath)
+	shim := "#!/bin/sh\ncase \"$1\" in\n  acp) exec \"$AO_E2E_TEST_BINARY\" -test.run='^TestFakeQAACP$' ;;\n  auth) printf '0 credentials\\n' ;;\n  --version) printf '2.0.0\\n' ;;\n  *) exit 2 ;;\nesac\n"
+	if err := os.WriteFile(filepath.Join(binDir, "opencode"), []byte(shim), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"gh", "glab", "codex", "claude", "gemini", "pi", "agy", "omp", "deepseek", "mimo"} {
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte("#!/bin/sh\nexit 91\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	dataDir := t.TempDir()
+	d := startDaemon(t, dataDir)
+	defer func() {
+		if t.Failed() {
+			t.Logf("test daemon log tail:\n%s", d.tailLog())
+		}
+	}()
+	d.mustCall("PATCH", "/settings/session-interface", http.StatusOK, map[string]any{"defaultSessionMode": "chat"}, nil)
+	ctx := context.Background()
+	// The actual daemon and actual launcher own session creation. The store is
+	// only used to inject the unavailable external SCM/review facts.
+	st, err := sqlite.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	runGit := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=qa-test", "GIT_AUTHOR_EMAIL=qa@example.invalid", "GIT_COMMITTER_NAME=qa-test", "GIT_COMMITTER_EMAIL=qa@example.invalid")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	type fixture struct {
+		worker                  domain.SessionRecord
+		project, pr, base, head string
+	}
+	makeFixture := func(mode string) fixture {
+		t.Helper()
+		project := seedProject(t, d, "qa-"+mode)
+		d.mustCall("PUT", "/projects/"+project+"/config", http.StatusOK, map[string]any{"config": map[string]any{"qaMode": mode, "worker": map[string]any{"agent": "opencode-v2"}, "orchestrator": map[string]any{"agent": "opencode-v2"}}}, nil)
+		impl := spawn(t, d, map[string]any{"projectId": project, "kind": "worker", "harness": "opencode-v2", "mode": "chat", "prompt": "Synthetic implementation fixture"})
+		worker, ok, err := st.GetSession(ctx, domain.SessionID(impl.Session.ID))
+		if err != nil || !ok {
+			t.Fatalf("worker read: %v %v", ok, err)
+		}
+		if worker.Metadata.WorkspacePath == "" {
+			t.Fatalf("worker workspace missing: %s", worker.ID)
+		}
+		ws := worker.Metadata.WorkspacePath
+		base := runGit(ws, "rev-parse", "HEAD")
+		if err := os.WriteFile(filepath.Join(ws, "qa-fixture.txt"), []byte("synthetic acceptance fixture\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(ws, "add", "qa-fixture.txt")
+		runGit(ws, "commit", "-m", "test fixture only")
+		head := runGit(ws, "rev-parse", "HEAD")
+		url := "https://github.com/example-invalid/qa-fixture/pull/1"
+		if mode == "auto" {
+			url = "https://github.com/example-invalid/qa-fixture/pull/2"
+		}
+		now := time.Now().UTC()
+		pr := domain.PullRequest{URL: url, SessionID: worker.ID, Number: 1, Title: "Synthetic local QA test", HeadSHA: head, BaseSHA: base, SourceBranch: worker.Metadata.Branch, TargetBranch: "main"}
+		if err := st.WriteSCMObservation(ctx, pr, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
+			t.Fatal(err)
+		}
+		rv := domain.Review{ID: "qa-review-" + string(worker.ID), SessionID: worker.ID, ProjectID: worker.ProjectID, Harness: domain.ReviewerClaudeCode, CreatedAt: now, UpdatedAt: now}
+		if err := st.UpsertReview(ctx, rv); err != nil {
+			t.Fatal(err)
+		}
+		rr := domain.ReviewRun{ID: "approved-" + string(worker.ID), ReviewID: rv.ID, SessionID: worker.ID, Harness: domain.ReviewerClaudeCode, PRURL: url, TargetSHA: head, Status: domain.ReviewRunComplete, Verdict: domain.VerdictApproved, CreatedAt: now}
+		if err := st.InsertReviewRun(ctx, rr); err != nil {
+			t.Fatal(err)
+		}
+		return fixture{worker, project, url, base, head}
+	}
+	cli := func(workingDir, report string, args ...string) (string, error) {
+		cmd := exec.Command(buildDaemon(t), args...)
+		cmd.Dir = workingDir
+		cmd.Env = append(os.Environ(), "AO_DATA_DIR="+d.dataDir, "AO_RUN_FILE="+filepath.Join(d.dataDir, "running.json"), fmt.Sprintf("AO_PORT=%d", d.port))
+		cmd.Stdin = strings.NewReader(report)
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	list := func(f fixture) controllers.ListQAResponse {
+		t.Helper()
+		var res controllers.ListQAResponse
+		d.mustCall("GET", "/sessions/"+string(f.worker.ID)+"/qa", http.StatusOK, nil, &res)
+		return res
+	}
+	checkLinked := func(f fixture, expectedHead string) domain.QARun {
+		t.Helper()
+		res := list(f)
+		if len(res.Runs) != 1 || res.Runs[0].TargetSHA != expectedHead || res.Runs[0].QASessionID == "" {
+			t.Fatalf("missing single exact run/link: %+v\n%s", res, d.tailLog())
+		}
+		qa, ok, err := st.GetSession(ctx, res.Runs[0].QASessionID)
+		if err != nil || !ok || qa.ID == f.worker.ID || !qa.ReviewOnly || qa.AutoReviewEnabled || qa.Metadata.WorkspacePath == "" || qa.Metadata.WorkspacePath == f.worker.Metadata.WorkspacePath {
+			t.Fatalf("invalid QA worker record: %+v %v %v", qa, ok, err)
+		}
+		deadline := time.Now().Add(20 * time.Second)
+		for time.Now().Before(deadline) {
+			data, _ := os.ReadFile(callsPath)
+			if strings.Contains(string(data), qa.Metadata.WorkspacePath) && strings.Contains(string(data), res.Runs[0].ID) && strings.Contains(string(data), expectedHead) {
+				t.Logf("actual QA ACP prompt and worktree: %s at %s", qa.ID, expectedHead)
+				return res.Runs[0]
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		t.Fatalf("QA provider never received exact prompt: %s\n%s", qa.ID, d.tailLog())
+		return domain.QARun{}
+	}
+	manual := makeFixture("manual")
+	if res := list(manual); len(res.Runs) != 0 || res.Mode != "manual" {
+		t.Fatalf("manual fixture unexpectedly started: %+v", res)
+	}
+	out, err := cli(manual.worker.Metadata.WorkspacePath, "", "qa", "trigger", string(manual.worker.ID))
+	if err != nil || !strings.Contains(out, "started QA pass") {
+		t.Fatalf("real CLI trigger: %v\n%s\n%s", err, out, d.tailLog())
+	}
+	mrun := checkLinked(manual, manual.head)
+	out, err = cli(manual.worker.Metadata.WorkspacePath, "", "qa", "trigger", string(manual.worker.ID))
+	if err != nil || !strings.Contains(out, "already holds") {
+		t.Fatalf("duplicate CLI trigger: %v %s", err, out)
+	}
+	checkLinked(manual, manual.head)
+	qa, _, _ := st.GetSession(ctx, mrun.QASessionID)
+	ws := qa.Metadata.WorkspacePath
+	runGit(ws, "checkout", "--detach", manual.base)
+	report := `[{"title":"fixture","action":"read qa-fixture.txt","expected":"synthetic acceptance fixture","actual":"synthetic acceptance fixture","evidence":"local file content verified","outcome":"passed"}]`
+	args := []string{"qa", "submit", string(manual.worker.ID), "--run", mrun.ID, "--pr", manual.pr, "--sha", manual.head, "--report", "-"}
+	out, err = cli(ws, report, args...)
+	if err == nil || !strings.Contains(out, "submit from the exact commit") {
+		t.Fatalf("wrong SHA accepted: %v %s", err, out)
+	}
+	runGit(ws, "checkout", "--detach", manual.head)
+	content, err := os.ReadFile(filepath.Join(ws, "qa-fixture.txt"))
+	if err != nil || string(content) != "synthetic acceptance fixture\n" {
+		t.Fatalf("actual fixture read %q %v", content, err)
+	}
+	out, err = cli(ws, report, args...)
+	if err != nil || !strings.Contains(out, "recorded passed QA result") {
+		t.Fatalf("exact SHA submission failed: %v %s", err, out)
+	}
+	if res := list(manual); len(res.Runs) != 1 || res.Runs[0].Verdict != domain.QAVerdictPassed {
+		t.Fatalf("PASS not durable: %+v", res)
+	}
+	t.Log("manual spawn, exact SHA reject/accept, duplicate pass: PASS")
+	auto := makeFixture("auto")
+	// Coordinator cadence is one minute; a started launch receives its own
+	// ordinary 60-second daemon request budget rather than subtracting the sweep
+	// wait. Distinguish no auto trigger, a failed launch, and a stuck launch.
+	deadline := time.Now().Add(75 * time.Second)
+	var seen string
+	for time.Now().Before(deadline) {
+		res := list(auto)
+		if len(res.Runs) > 0 {
+			r := res.Runs[0]
+			if seen == "" {
+				seen = r.ID
+				deadline = r.CreatedAt.Add(60 * time.Second)
+				t.Logf("auto coordinator reserved pass %s at %s", r.ID, r.CreatedAt)
+			}
+			if r.QASessionID != "" || r.Status != domain.ReviewRunRunning {
+				break
+			}
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	arun := checkLinked(auto, auto.head)
+	if arun.TriggerSource != domain.ReviewTriggerAuto {
+		t.Fatalf("auto trigger source %s", arun.TriggerSource)
+	}
+	t.Log("auto launch exactly one by real coordinator: PASS")
+	// Restart only this test daemon (killAllSessions avoids orphaned test provider
+	// processes). The completed manual report is durable; the active auto run must
+	// either remain linked or reconcile to a failure, never spawn a duplicate.
+	d.killAllSessions()
+	d.stop()
+	d = startDaemon(t, dataDir)
+	if res := list(manual); len(res.Runs) != 1 || res.Runs[0].Verdict != domain.QAVerdictPassed {
+		t.Fatalf("PASS lost on daemon restart: %+v", res)
+	}
+	if res := list(auto); len(res.Runs) != 1 || res.Runs[0].ID != arun.ID {
+		t.Fatalf("auto run duplicated on restart: %+v", res)
+	}
+	t.Log("completed PASS persists across restart; auto run identity not duplicated: PASS")
+}

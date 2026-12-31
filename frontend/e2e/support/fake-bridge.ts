@@ -61,6 +61,7 @@ export async function installFakeBridge(page: Page, opts: FakeBridgeOptions = {}
 					launch: {
 						rightPanelExpanded: false,
 						linksExternal: true,
+						terminalReadOnly: false,
 					},
 					app: {
 						getVersion: async () => version,
@@ -387,6 +388,8 @@ export type FakeWorker = {
 };
 
 export type FakeAgentOptions = {
+	emptyWorkspace?: boolean;
+	superLaunch?: "fresh" | "existing";
 	version?: string;
 	daemonPort?: number;
 	projectId?: string;
@@ -464,11 +467,12 @@ export async function installFakeAgent(page: Page, opts: FakeAgentOptions = {}):
 	const platform = opts.platform ?? null;
 	const workers = opts.workers ?? [];
 	const expandProject = opts.expandProject ?? false;
+	const { emptyWorkspace, superLaunch } = opts;
 	// Renderer reload does not create a new daemon session incarnation.
 	const nowIso = new Date().toISOString();
 
 	await page.addInitScript(
-		({ version, daemonPort, projectId, projectName, platform, workers, nowIso, expandProject }) => {
+		({ version, daemonPort, projectId, projectName, platform, workers, nowIso, expandProject, emptyWorkspace, superLaunch }) => {
 			try {
 				if (expandProject) {
 					const key = "ao.sidebar.expanded-projects";
@@ -576,7 +580,7 @@ export async function installFakeAgent(page: Page, opts: FakeAgentOptions = {}):
 			const state = {
 				browserError: null as string | null,
 				eventSources: [] as FakeEventSourceLike[],
-				workspaces: [project],
+				workspaces: emptyWorkspace ? [] : [project],
 				replay: {
 					phase: "idle" as "idle" | "connecting" | "replaying",
 					source: undefined as FakeEventSourceLike | undefined,
@@ -907,8 +911,10 @@ export async function installFakeAgent(page: Page, opts: FakeAgentOptions = {}):
 			});
 			const ao = {
 					launch: {
+						...(superLaunch ? { superAO: true, firstRun: superLaunch === "fresh" } : {}),
 						rightPanelExpanded: false,
 						linksExternal: true,
+						terminalReadOnly: false,
 					},
 					app: {
 						getVersion: async () => version,
@@ -1183,6 +1189,6 @@ export async function installFakeAgent(page: Page, opts: FakeAgentOptions = {}):
 			} satisfies AoBridge;
 			(window as unknown as { ao: unknown }).ao = ao;
 		},
-		{ version, daemonPort, projectId, projectName, platform, workers, nowIso, expandProject },
+		{ version, daemonPort, projectId, projectName, platform, workers, nowIso, expandProject, emptyWorkspace, superLaunch },
 	);
 }

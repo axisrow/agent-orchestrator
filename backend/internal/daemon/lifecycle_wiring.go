@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +27,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/artifactversions"
 	"github.com/aoagents/agent-orchestrator/backend/internal/config"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/harnessendpoint"
 	"github.com/aoagents/agent-orchestrator/backend/internal/lifecycle"
 	activityobserver "github.com/aoagents/agent-orchestrator/backend/internal/observe/activity"
 	artifactsobserver "github.com/aoagents/agent-orchestrator/backend/internal/observe/artifacts"
@@ -82,6 +85,13 @@ func startLifecycle(ctx context.Context, dataDir string, store *sqlite.Store, ru
 		lifecycle.WithActiveSteering(activeTurnSteering(agents)),
 		lifecycle.WithStartupSignalGate(startupSignalGatesInput(agents)),
 		lifecycle.WithUrgentNudgeGate(urgentNudgeWaitingInputSafe(agents)),
+		// The one read-only diagnostic of an unclassified terminal failure
+		// (fork issue #498) reads the same turn journal the failed-turn
+		// observer polls.
+		lifecycle.WithTurnEndDiagnostics(turnEndDiagnostics(agents)),
+		// A quota-interrupted turn resumes on evidence the daemon already
+		// holds (fork issue #678).
+		lifecycle.WithQuotaVerifier(lifecycle.NewSiblingQuotaEvidence(store, time.Now)),
 		lifecycle.WithDataDir(dataDir),
 	)
 	lcm := lifecycle.New(store, messenger, append(options, extra...)...)
@@ -117,6 +127,23 @@ func startupSignalGatesInput(agents ports.AgentResolver) func(domain.AgentHarnes
 		}
 		signaler, ok := agent.(ports.StartupInputReadinessSignaler)
 		return ok && signaler.FirstSignalProvesInputReady()
+	}
+}
+
+// turnEndDiagnostics resolves the harness's turn-journal detector for the
+// unclassified-failure diagnostic (fork issue #498). Unresolvable harnesses
+// leave the diagnostic unverified rather than invented.
+func turnEndDiagnostics(agents ports.AgentResolver) func(domain.AgentHarness) (ports.TranscriptTurnEndDetector, bool) {
+	return func(harness domain.AgentHarness) (ports.TranscriptTurnEndDetector, bool) {
+		if agents == nil {
+			return nil, false
+		}
+		agent, ok := agents.Agent(harness)
+		if !ok {
+			return nil, false
+		}
+		detector, ok := agent.(ports.TranscriptTurnEndDetector)
+		return detector, ok
 	}
 }
 
@@ -212,6 +239,7 @@ func (l *lifecycleStack) Stop() {
 // and Reconcile on the next boot adopts them, preserving session IDs. Re-adding
 // the method here is a visible, reviewable interface change.
 type sessionLifecycle interface {
+	OpenManualClaude(ctx context.Context, id domain.SessionID, generation string, start bool) (ports.FencedRuntimeRef, error)
 	Reconcile(ctx context.Context) error
 	ReconcileStartupSafety(ctx context.Context) error
 	ReconnectAwakeAgent(ctx context.Context, target domain.AwakeAgentTarget) error
@@ -282,6 +310,9 @@ type sessionLifecycle interface {
 	// session's durable metadata before the next prompt routes. A later TUI
 	// rebuild reads it back so ChatUI model changes survive the handoff.
 	PersistChatModel(ctx context.Context, id domain.SessionID, model string) error
+	// PersistChatEffort records the effort the user picked in ChatUI onto the
+	// session's durable metadata, including clearing an override.
+	PersistChatEffort(ctx context.Context, id domain.SessionID, effort string) error
 }
 
 // sessionLifecycleMessenger adapts sessionLifecycle to ports.AgentMessenger so
@@ -295,6 +326,21 @@ type sessionLifecycleMessenger struct {
 
 func (m sessionLifecycleMessenger) Send(ctx context.Context, id domain.SessionID, message string) error {
 	return m.sessionLifecycle.Send(ctx, id, message, nil)
+}
+
+// quotaHeadSource reads a session's workspace through its own adapter. Local
+// git only: nothing is fetched, so a session interrupted offline is still
+// checked against the commit it is at.
+func quotaHeadSource(ws ports.WorkspaceObserver) lifecycle.QuotaHeadSource {
+	return func(ctx context.Context, rec domain.SessionRecord) (ports.WorkspaceObservation, error) {
+		return ws.ObserveWorkspace(ctx, ports.WorkspaceInfo{
+			Path:      rec.Metadata.WorkspacePath,
+			Branch:    rec.Metadata.Branch,
+			SessionID: rec.ID,
+			ProjectID: rec.ProjectID,
+			RepoPath:  rec.Metadata.WorkspaceRepoPath,
+		})
+	}
 }
 
 // telemetryEmitsSpawned reports whether the ao.session.spawned carrier event can
@@ -318,7 +364,7 @@ func telemetryEmitsSpawned(cfg config.Config) bool {
 // (issue #2685). The returned service is mounted at httpd APIDeps.Sessions.
 // It also returns the manager so the caller can wire Reconcile into the boot
 // sequence.
-func startSession(ctx context.Context, cfg config.Config, runtime runtimeselect.Runtime, store *sqlite.Store, lcm *lifecycle.Manager, artifactVersions *artifactversions.Capturer, messenger ports.AgentMessenger, telemetry ports.EventSink, notifications notificationSink, agents ports.AgentResolver, agentReadiness ports.AgentReadinessProvider, previewLifecycle sessionmanager.PreviewLifecycle, browserLifecycle sessionmanager.BrowserLifecycle, browserCapabilities sessionmanager.BrowserCapabilityIssuer, chat sessionmanager.ChatLauncher, reviewerRecoveryDone <-chan struct{}, defaults sessionmanager.SessionModeDefaults, tracker ports.Tracker, codexOperationGate ports.CodexOperationGate, reviewers *reviewer.Resolver, scmHTTP *http.Client, log *slog.Logger) (*sessionsvc.Service, reviewsvc.Manager, sessionLifecycle, error) {
+func startSession(ctx context.Context, cfg config.Config, hostID string, endpoints *harnessendpoint.Store, runtime runtimeselect.Runtime, store *sqlite.Store, lcm *lifecycle.Manager, artifactVersions *artifactversions.Capturer, messenger ports.AgentMessenger, telemetry ports.EventSink, notifications notificationSink, agents ports.AgentResolver, agentReadiness ports.AgentReadinessProvider, previewLifecycle sessionmanager.PreviewLifecycle, browserLifecycle sessionmanager.BrowserLifecycle, browserCapabilities sessionmanager.BrowserCapabilityIssuer, chat sessionmanager.ChatLauncher, reviewerRecoveryDone <-chan struct{}, defaults sessionmanager.SessionModeDefaults, tracker ports.Tracker, codexOperationGate ports.CodexOperationGate, reviewers *reviewer.Resolver, scmHTTP *http.Client, log *slog.Logger) (*sessionsvc.Service, reviewsvc.Manager, sessionLifecycle, error) {
 	gitWS, err := gitworktree.New(gitworktree.Options{
 		// Per-session worktrees live under the data dir, so a single AO_DATA_DIR
 		// override moves all durable per-user state together.
@@ -368,6 +414,7 @@ func startSession(ctx context.Context, cfg config.Config, runtime runtimeselect.
 		// The gateway-entry list must reach every launch path: without it a
 		// pinless role never resolves the default gateway (entries live in the
 		// Claude settings files). See TestWiring_StartSessionLaunchCarriesStoredGatewayEntry.
+		Endpoints:       endpoints,
 		ProviderEntries: providerEntryLookup(store),
 		// UserConfig supplies global prompt overrides; unset config falls through
 		// to project overrides or hardcoded defaults.
@@ -399,9 +446,12 @@ func startSession(ctx context.Context, cfg config.Config, runtime runtimeselect.
 		// coverage; partial callbacks cannot prove that silence is abnormal.
 		SignalCapable:        activitydispatch.FullySupportsHarness,
 		OutputTypeReconciler: lcm,
+		Endpoints:            endpoints,
 		ProviderEntries:      providerEntryLookup(store),
 		ArtifactDeleter:      artifactVersions,
 		TurnStallAfter:       cfg.TurnStallAfter,
+		HostID:               hostID,
+		HostRole:             cfg.HostRole,
 	})
 	// Triggering a review spawns a reviewer over the worker's worktree, resolved
 	// from the reviewer registry (distinct from the worker agent set). The
@@ -418,6 +468,7 @@ func startSession(ctx context.Context, cfg config.Config, runtime runtimeselect.
 		codexProxy = settings.CodexProxyURL
 	}
 	reviewEngine := reviewcore.New(reviewcore.Deps{
+		Logger: log,
 		// The manager's installer gate is bound after the installer is built.
 		HarnessUse: mgr,
 		Store:      store,
@@ -425,6 +476,7 @@ func startSession(ctx context.Context, cfg config.Config, runtime runtimeselect.
 		PRs:        store,
 		Projects:   store,
 		Launcher: reviewcore.NewLauncher(reviewers, runtime, cfg.DataDir,
+			reviewcore.WithEndpoints(endpoints),
 			reviewcore.WithCodexProxy(codexProxy),
 			reviewcore.WithRunFilePath(cfg.RunFilePath),
 			reviewcore.WithAgentAuth(reviewerAgentAuth{readiness: agentReadiness}),
@@ -441,7 +493,12 @@ func startSession(ctx context.Context, cfg config.Config, runtime runtimeselect.
 		reviewsvc.WithCodexAccountOperationGate(codexOperationGate),
 	}
 	if scmProvider != nil {
+		capacity, err := strconv.Atoi(os.Getenv("AO_STANDALONE_REVIEW_CAPACITY"))
+		if err != nil || capacity < 1 {
+			capacity = 2
+		}
 		reviewOpts = append(reviewOpts,
+			reviewsvc.WithStandalone(ctx, store, scmProvider, cfg.DataDir, min(capacity, 32)),
 			reviewsvc.WithReviewRequester(scmProvider),
 			reviewsvc.WithReviewResolver(scmProvider),
 			reviewsvc.WithReviewPublisher(scmProvider),
@@ -451,6 +508,12 @@ func startSession(ctx context.Context, cfg config.Config, runtime runtimeselect.
 	reviewSvc := reviewsvc.New(reviewEngine, store, reviewOpts...)
 	mgr.SetReviewerTerminator(reviewSvc)
 	lcm.SetReviewerTeardown(reviewSvc) // #5948: lifecycle terminal writes also tear down the reviewer pane
+	lcm.SetQuotaHeadSource(quotaHeadSource(ws))
+	lcm.SetSemanticResumer(mgr)
+	lcm.SetStaleReviewRetirer(func(ctx context.Context, id domain.SessionID) error {
+		_, err := reviewSvc.Cancel(ctx, id)
+		return err
+	})
 	return sessionSvc, reviewSvc, mgr, nil
 }
 
@@ -482,14 +545,20 @@ func (m runtimeMessenger) Send(ctx context.Context, id domain.SessionID, message
 	}
 	handleID := rec.Metadata.RuntimeHandleID
 	if handleID == "" {
-		return fmt.Errorf("session %s: %w", id, sessionmanager.ErrIncompleteHandle)
+		return fmt.Errorf("session %s: before runtime write (missing runtime handle): %w", id, sessionmanager.ErrIncompleteHandle)
 	}
 	if m.trace != nil {
 		if delivery, ok := domain.CoordinationDeliveryID(message); ok {
 			m.trace(prompttrace.Event{At: time.Now(), Phase: prompttrace.Attempt, Session: string(id), Runtime: rec.Metadata.RuntimeLaunchID, Delivery: delivery})
 		}
 	}
-	return m.runtime.SendMessage(ctx, ports.RuntimeHandle{ID: handleID}, message)
+	err = m.runtime.SendMessage(ctx, ports.RuntimeHandle{ID: handleID}, message)
+	if err != nil && !errors.Is(err, ports.ErrMessageNotWritten) {
+		if _, report := domain.ReportDeliveryID(message); report {
+			return fmt.Errorf("%w: runtime write to %s: %w", ports.ErrReportOutcomeUnknown, id, err)
+		}
+	}
+	return err
 }
 
 // newSessionMessenger assembles the per-daemon agent messenger. For now, ao

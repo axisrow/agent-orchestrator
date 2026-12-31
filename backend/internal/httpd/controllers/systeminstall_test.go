@@ -408,3 +408,18 @@ func TestSystemInstallController_ServiceError(t *testing.T) {
 		t.Fatalf("body leaked internal service error: %s", body)
 	}
 }
+
+func TestGrokModuleLifecycleRoute(t *testing.T) {
+	installer := &fakeInstaller{}
+	srv := httptest.NewServer(httpd.NewRouterWithControl(config.Config{}, slog.New(slog.NewTextHandler(io.Discard, nil)), nil, httpd.APIDeps{Installer: installer}, httpd.ControlDeps{}))
+	defer srv.Close()
+	for op, body := range map[systeminstall.AgentOperation]string{
+		systeminstall.AgentOperationPin:       `{"operation":"pin","expectedVersion":"1.0.115"}`,
+		systeminstall.AgentOperationUninstall: `{"operation":"uninstall"}`,
+	} {
+		_, status, _ := doRequest(t, srv, http.MethodPost, "/api/v1/agents/grok/install", body)
+		if status != http.StatusAccepted || installer.lastTarget != systeminstall.TargetGrok || installer.lastOperation != op {
+			t.Fatalf("%s status %d", op, status)
+		}
+	}
+}

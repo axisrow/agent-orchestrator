@@ -1,11 +1,13 @@
 import { createContext, useContext } from "react";
 import type { components } from "../../api/schema";
+import type { RemoteHost } from "../hooks/useRemoteHosts";
 import type { useDaemonStatus } from "../hooks/useDaemonStatus";
 
 // Shared state the persistent _shell layout owns and route content reads. The
 // daemon status effect (IPC poll + event transport) must run exactly once, so
 // it lives in the shell and is handed down here rather than re-run per route.
 export type ShellContextValue = {
+	remoteHosts?: readonly RemoteHost[];
 	daemonStatus: ReturnType<typeof useDaemonStatus>;
 	workspaceStartupState: "loading" | "ready" | "error";
 	createProject: (input: {

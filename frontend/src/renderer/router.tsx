@@ -1,9 +1,12 @@
-import { createHashHistory, createRouter, ErrorComponent, useRouterState } from "@tanstack/react-router";
+import { createHashHistory, createRouter, ErrorComponent, useRouter, useRouterState } from "@tanstack/react-router";
 import type { ErrorComponentProps } from "@tanstack/react-router";
+import { useTranslation } from "react-i18next";
+import { useEffect } from "react";
 import { isCancelledError } from "@tanstack/react-query";
 import type { QueryClient } from "@tanstack/react-query";
 import { DaemonStartupLoader } from "./components/DaemonStartupLoader";
 import { routeTree } from "./routeTree.gen";
+import { reportNavigationFailure } from "./lib/navigation-failure";
 
 export function AppPendingFallback() {
 	const isInitialLoad = useRouterState({ select: (state) => state.resolvedLocation === undefined });
@@ -19,6 +22,30 @@ export function RouteErrorFallback({ error }: ErrorComponentProps) {
 		return null;
 	}
 	return <ErrorComponent error={error} />;
+}
+
+// An unmatched address can render outside the shell, so supply both exits here.
+export function RouteUnavailable() {
+	const router = useRouter();
+	const { t } = useTranslation();
+	const pathname = useRouterState({ select: (state) => state.location.pathname });
+	useEffect(() => {
+		// Legacy projectless links can reach us with the empty segment collapsed.
+		const projectless = /^\/projects\/+sessions\/[^/]+\/?$/.test(pathname)
+			|| /^\/host\/[^/]+\/project\/+session\/[^/]+\/?$/.test(pathname);
+		reportNavigationFailure(projectless
+			? { source: "deep-link", route: "session", reason: "missing-project" }
+			: { source: "deep-link", route: "unknown", reason: "unsupported-route" });
+	}, [pathname]);
+	return (
+		<main className="grid h-full place-content-center gap-4 text-center">
+			<h1 role="alert">{t("route.unavailable")}</h1>
+			<div className="flex justify-center gap-4">
+				<button type="button" disabled={!router.history.canGoBack()} onClick={() => router.history.back()}>{t("titlebar.goBack")}</button>
+				<button type="button" onClick={() => void router.navigate({ to: "/", replace: true })}>{t("shell.goHome")}</button>
+			</div>
+		</main>
+	);
 }
 
 // Hash history is required for Electron's file:// renderer origin — browser
@@ -38,6 +65,7 @@ export function createAppRouter(queryClient: QueryClient) {
 		defaultPendingMs: 0,
 		// A cancelled query losing the teardown race must not blank the window.
 		defaultErrorComponent: RouteErrorFallback,
+		defaultNotFoundComponent: RouteUnavailable,
 		// The router's default keeps a shown pending component up for at least
 		// 500ms. With pendingMs 0 it always shows, so every launch and reload
 		// held the startup screen for half a second after the data had arrived.

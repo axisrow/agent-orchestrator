@@ -57,7 +57,9 @@ export function SystemRequirementsChecklist({
 					<RequirementGlyph requirement={requirement} />
 					<div className="min-w-0">
 						<p className="text-control font-medium text-foreground">{requirementDisplayLabel(requirement, t)}</p>
-						{requirementDetailText(requirement, t) ? (
+						{requirement.id === "harness" && !requirement.satisfied && !requirement.required ? (
+								<p className="text-caption leading-snug text-muted-foreground">{t("superSetup.unavailable")}</p>
+							) : requirementDetailText(requirement, t) ? (
 							<p className="text-caption leading-snug text-muted-foreground">{requirementDetailText(requirement, t)}</p>
 						) : null}
 					</div>

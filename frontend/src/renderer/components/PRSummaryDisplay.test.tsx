@@ -112,7 +112,7 @@ describe("PRSummaryParts", () => {
 			"href",
 			"https://github.com/acme/repo/pull/7/checks",
 		);
-		expect(container.querySelector(".animate-spin")).toBeInTheDocument();
+		expect(container.querySelector(".motion-safe\\:animate-spin")).toBeInTheDocument();
 		expect(container.querySelector(".text-status-validating")).toBeInTheDocument();
 		expect(container.querySelector(".text-error")).not.toBeInTheDocument();
 	});
@@ -166,7 +166,8 @@ describe("PRSummaryParts", () => {
 
 		expect(screen.getAllByText("Merge conflict")).toHaveLength(1);
 		expect(screen.getByText("Checks passing")).toBeInTheDocument();
-		expect(screen.getByText("Review status")).toBeInTheDocument();
+		// The review row carries the verdict in words, not a column label.
+		expect(screen.getByText("Approved")).toBeInTheDocument();
 		expect(screen.getByText("Not mergeable yet")).toBeInTheDocument();
 		expect(
 			screen.queryByText("One approval is sufficient, but the merge conflict still blocks this PR."),

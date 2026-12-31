@@ -97,6 +97,13 @@ func (s *Service) ClaimPR(ctx context.Context, id domain.SessionID, ref string, 
 	if err := project.Config.ValidateCanonicalRepository(project.RepoOriginURL); err != nil {
 		return ClaimPRResult{}, apierr.Invalid("INVALID_PROJECT_CONFIG", err.Error(), nil)
 	}
+	return s.claimPR(ctx, id, rec, project, ref, opts)
+}
+
+// claimPR claims for a session whose row, role and project are already checked.
+// A spawn calls it before the session has a workspace: the claim is what
+// reserves the PR while nothing else is built yet.
+func (s *Service) claimPR(ctx context.Context, id domain.SessionID, rec domain.SessionRecord, project domain.ProjectRecord, ref string, opts ClaimPROptions) (ClaimPRResult, error) {
 	claimOrigin := firstNonEmpty(project.Config.CanonicalRepoURL, project.RepoOriginURL)
 	prURL, number, err := normalizePRRef(ref, claimOrigin)
 	if err != nil {
@@ -479,7 +486,7 @@ func claimRowsFromSCM(sessionID domain.SessionID, obs ports.SCMObservation, revi
 	}
 	comments := make([]domain.PullRequestComment, 0, commentCount)
 	for _, th := range obs.Review.Threads {
-		threads = append(threads, domain.PullRequestReviewThread{ThreadID: th.ID, Path: th.Path, Line: th.Line, Resolved: th.Resolved, IsBot: th.IsBot, UpdatedAt: now})
+		threads = append(threads, domain.PullRequestReviewThread{ThreadID: th.ID, Path: th.Path, Line: th.Line, Outdated: th.Outdated, Resolved: th.Resolved, IsBot: th.IsBot, UpdatedAt: now})
 		for _, c := range th.Comments {
 			comments = append(comments, domain.PullRequestComment{ThreadID: th.ID, ReviewID: c.ReviewID, ID: c.ID, Author: c.Author, File: th.Path, Line: th.Line, Body: c.Body, URL: c.URL, Resolved: th.Resolved, IsBot: c.IsBot, CreatedAt: now, AutoInjectReview: sessionRecord.AutoInjectReview})
 		}
@@ -492,36 +499,13 @@ func sessionmanagerAPIError(code, message string) error {
 }
 
 func (s *Service) listPRFacts(ctx context.Context, id domain.SessionID) ([]domain.PRFacts, error) {
-	prs, err := s.store.ListPRsBySession(ctx, id)
+	prs, err := s.store.ListPRFactsForSession(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	groups := groupPullRequestAliases(prs)
-	facts := make([]domain.PRFacts, 0, len(groups))
-	for _, group := range groups {
-		var comments []domain.PullRequestComment
-		for _, pr := range group.aliases {
-			prComments, err := s.store.ListPRComments(ctx, pr.URL)
-			if err != nil {
-				return nil, err
-			}
-			comments = append(comments, prComments...)
-		}
-		facts = append(facts, pullRequestFacts(group.primary, comments))
-	}
+	facts := deduplicatePRFacts(prs)
 	sortPRFacts(facts)
 	return facts, nil
-}
-
-func pullRequestFacts(pr domain.PullRequest, comments []domain.PullRequestComment) domain.PRFacts {
-	unresolved := false
-	for _, c := range comments {
-		if !c.Resolved {
-			unresolved = true
-			break
-		}
-	}
-	return domain.PRFacts{URL: pr.URL, Number: pr.Number, Draft: pr.Draft, Merged: pr.Merged, Closed: pr.Closed, CI: pr.CI, Review: pr.Review, Mergeability: pr.Mergeability, ReviewComments: unresolved, SourceBranch: pr.SourceBranch, TargetBranch: pr.TargetBranch, HeadSHA: pr.HeadSHA, UpdatedAt: pr.UpdatedAt}
 }
 
 func sortPRFacts(prs []domain.PRFacts) {
@@ -617,8 +601,8 @@ func parsePRURL(raw string) (host, owner, name string, number int, err error) {
 	host = u.Host
 	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
 
-	// GitHub: /owner/repo/pull/N → 4 parts, parts[2] == "pull"
-	if providerKey(host) == "github" && len(parts) == 4 && parts[2] == "pull" {
+	// GitHub PR pages share the /owner/repo/pull/N prefix.
+	if providerKey(host) == "github" && len(parts) >= 4 && parts[2] == "pull" {
 		n, parseErr := strconv.Atoi(parts[3])
 		if parseErr != nil || n <= 0 {
 			return "", "", "", 0, ErrInvalidPRRef

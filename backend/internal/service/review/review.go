@@ -36,6 +36,7 @@ var (
 	ErrNotFound             = reviewcore.ErrNotFound
 	ErrConflict             = reviewcore.ErrConflict
 	ErrReviewAlreadyRunning = reviewcore.ErrReviewAlreadyRunning
+	ErrStalledRunChanged    = reviewcore.ErrStalledRunChanged
 	ErrHeadAlreadyReviewed  = reviewcore.ErrHeadAlreadyReviewed
 	ErrPROwnedElsewhere     = reviewcore.ErrPROwnedElsewhere
 	ErrAgentBinaryNotFound  = ports.ErrAgentBinaryNotFound
@@ -70,6 +71,7 @@ func reviewErrorKind(err error) string {
 type Manager interface {
 	RecoverChatReviewers(ctx context.Context) error
 	SweepDaemonRestartOrphans(ctx context.Context) error
+	ReconcileStalledReviewerTurns(ctx context.Context) error
 	TriggerRequested(ctx context.Context, workerID domain.SessionID, req TriggerRequest) (TriggerOutcome, error)
 	RequestRereview(ctx context.Context, workerID domain.SessionID, prURL, reviewer string) error
 	ResolveReviewComment(ctx context.Context, workerID domain.SessionID, prURL, commentURL string) error
@@ -90,6 +92,10 @@ type Manager interface {
 	// automatic recovery (fork issue #407): it reconciles — and retries within
 	// a persisted budget — the publications whose outcome was left unknown.
 	RecoverUncertainPublications(ctx context.Context) error
+	// RedeliverUndeliveredReviewRuns is the daemon-startup pass of the
+	// undelivered-verdict retry (fork issue #539): it delivers every terminal
+	// verdict its worker still has not received, approve included.
+	RedeliverUndeliveredReviewRuns(ctx context.Context) error
 	List(ctx context.Context, workerID domain.SessionID) (reviewcore.SessionReviews, error)
 	// SendMessageToReviewer types a free-form message into the terminal reviewer
 	// pane named by ref (the reviewerHandleId from `ao review ls --json`). It is
@@ -105,8 +111,10 @@ type Reducer interface {
 
 // Service is the API-facing review service. It delegates to the core engine.
 type Service struct {
-	engine *reviewcore.Engine
-	store  Store
+	independent *botBinding
+	standalone  *standaloneQueue
+	engine      *reviewcore.Engine
+	store       Store
 	// publishMu serializes provider publication attempts so concurrent or
 	// repeated identical submissions observe each other's outcome instead of
 	// creating duplicate reviews.
@@ -123,6 +131,14 @@ type Service struct {
 	// publicationRetryDelay is the backoff before an automatic publication
 	// recovery pass; defaulted in New, shortened only by tests.
 	publicationRetryDelay time.Duration
+	// deliveryRetryDelay is the interval between passes of the
+	// undelivered-verdict retry (fork issue #539); defaulted in New, shortened
+	// only by tests.
+	deliveryRetryDelay time.Duration
+	// deliveryRetryMu guards the single self-arming retry timer: arming from a
+	// submission and from a retry pass must not stack passes.
+	deliveryRetryMu    sync.Mutex
+	deliveryRetryTimer *time.Timer
 	// engineTrigger indirects the engine's source-tagged trigger so the
 	// instrumented path can be exercised without standing up a full engine and
 	// its eighteen-method store. Defaulted in New; only tests replace it.
@@ -149,9 +165,17 @@ func (s *Service) SweepDaemonRestartOrphans(ctx context.Context) error {
 	return s.engine.SweepDaemonRestartOrphans(ctx)
 }
 
+// ReconcileStalledReviewerTurns ends running review passes whose reviewer turn
+// has verifiably stopped — a quota-blocked or idle pane past its grace, or a
+// pass past the run time budget — without touching any pane.
+func (s *Service) ReconcileStalledReviewerTurns(ctx context.Context) error {
+	return s.engine.ReconcileStalledReviewerTurns(ctx)
+}
+
 // Store is the review_run persistence surface owned by the service submit path.
 type Store interface {
 	GetReviewByID(ctx context.Context, id string) (domain.Review, bool, error)
+	StartReviewRun(context.Context, string, string, domain.SessionID, string) (bool, error)
 	UpdateReviewActivity(ctx context.Context, id string, state domain.ActivityState, agentSessionID, launchID string) (bool, error)
 	GetReviewRun(ctx context.Context, id string) (domain.ReviewRun, bool, error)
 	GetSession(ctx context.Context, id domain.SessionID) (domain.SessionRecord, bool, error)
@@ -167,6 +191,10 @@ type Store interface {
 	// pass. Runs past their POST budget stay listed for reconciliation and
 	// reason-refresh; the budget gate denies the POST.
 	ListReviewRunsForPublicationRecovery(ctx context.Context) ([]domain.ReviewRun, error)
+	// ListReviewRunsForDelivery returns the completed runs whose verdict no
+	// worker nudge has reached yet — the work list of the retry pass for
+	// undelivered terminal verdicts (fork issue #539).
+	ListReviewRunsForDelivery(ctx context.Context) ([]domain.ReviewRun, error)
 	MarkReviewRunDelivered(ctx context.Context, id string, deliveredAt time.Time) (bool, error)
 	ListPRsBySession(ctx context.Context, id domain.SessionID) ([]domain.PullRequest, error)
 	ListPRReviews(ctx context.Context, prURL string) ([]domain.PullRequestReview, error)
@@ -214,6 +242,12 @@ func WithPRRefresher(r PRRefresher) Option {
 // WithPublicationRetryDelay overrides the automatic recovery backoff for tests.
 func WithPublicationRetryDelay(d time.Duration) Option {
 	return func(s *Service) { s.publicationRetryDelay = d }
+}
+
+// WithDeliveryRetryDelay overrides the undelivered-verdict retry interval for
+// tests.
+func WithDeliveryRetryDelay(d time.Duration) Option {
+	return func(s *Service) { s.deliveryRetryDelay = d }
 }
 
 // WithClock overrides the service clock for tests.
@@ -293,6 +327,7 @@ func New(engine *reviewcore.Engine, store Store, opts ...Option) *Service {
 		store:                 store,
 		clock:                 func() time.Time { return time.Now().UTC() },
 		publicationRetryDelay: autoPublicationRetryDelay,
+		deliveryRetryDelay:    deliveryRetryDelay,
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -520,6 +555,7 @@ type TriggerRequest struct {
 	// AO does not track it yet.
 	PRURL              string
 	RejectReviewedHead bool
+	StalledRunID       string
 	Rerun              bool
 	// EnableAutoInject turns on the worker session's review auto-inject once a
 	// pass has started, so the reviewer's PR review comments reach the worker.
@@ -559,6 +595,7 @@ func (s *Service) TriggerRequested(ctx context.Context, workerID domain.SessionI
 		InterfaceMode:           req.InterfaceMode,
 		PRURL:                   strings.TrimSpace(req.PRURL),
 		RejectReviewedHead:      req.RejectReviewedHead,
+		StalledRunID:            req.StalledRunID,
 		Rerun:                   req.Rerun,
 		BranchPRLookupFoundNone: branchLookupFoundNone,
 	})
@@ -838,6 +875,8 @@ func (s *Service) acquireReviewerCodexAdmission(ctx context.Context, workerID do
 
 // ActivitySignal is reviewer-owned hook metadata.
 type ActivitySignal struct {
+	RunID          string
+	WorkerID       domain.SessionID
 	Event          string
 	State          domain.ActivityState
 	AgentSessionID string
@@ -855,6 +894,19 @@ func (s *Service) ApplyReviewActivitySignal(ctx context.Context, reviewSessionID
 		return err
 	} else if !ok {
 		return fmt.Errorf("%w: review session %q", ErrNotFound, reviewSessionID)
+	}
+	if signal.RunID != "" {
+		if signal.Event != "review-started" || signal.State != domain.ActivityActive || signal.LaunchID == "" || signal.WorkerID != review.SessionID {
+			return fmt.Errorf("%w: invalid review pickup", ErrInvalid)
+		}
+		ok, err := s.store.StartReviewRun(ctx, signal.RunID, reviewSessionID, signal.WorkerID, signal.LaunchID)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("%w: inactive run or stale reviewer launch", ErrNotFound)
+		}
+		return nil
 	}
 	if signal.AgentSessionID == "" && signal.State == "" {
 		return nil
@@ -1012,19 +1064,8 @@ func (s *Service) submitOne(ctx context.Context, workerID domain.SessionID, revi
 	if runID == "" {
 		return domain.ReviewRun{}, false, fmt.Errorf("%w: review run id is required", ErrInvalid)
 	}
-	if !verdict.Valid() {
-		return domain.ReviewRun{}, false, fmt.Errorf("%w: verdict must be %q or %q", ErrInvalid, domain.VerdictApproved, domain.VerdictChangesRequested)
-	}
-	if verdict == domain.VerdictChangesRequested && body == "" {
-		return domain.ReviewRun{}, false, fmt.Errorf("%w: a changes_requested review requires a body", ErrInvalid)
-	}
-	for _, finding := range findings {
-		if finding.Path == "" || finding.Body == "" || finding.Line <= 0 {
-			return domain.ReviewRun{}, false, fmt.Errorf("%w: each inline finding requires a path, a positive line, and a single-line body", ErrInvalid)
-		}
-		if strings.ContainsAny(finding.Body, "\n\r") {
-			return domain.ReviewRun{}, false, fmt.Errorf("%w: inline finding bodies must be single-line; multi-line prose belongs in the review body", ErrInvalid)
-		}
+	if err := validateVerdict(verdict, body, findings); err != nil {
+		return domain.ReviewRun{}, false, err
 	}
 	findingsJSON, err := json.Marshal(findings)
 	if err != nil {
@@ -1045,57 +1086,75 @@ func (s *Service) submitOne(ctx context.Context, workerID domain.SessionID, revi
 	}
 
 	fresh := false
-	switch run.Status {
-	case domain.ReviewRunRunning:
-		session, found, err := s.store.GetSession(ctx, workerID)
-		if err != nil {
-			return domain.ReviewRun{}, false, err
-		}
-		if !found {
-			return domain.ReviewRun{}, false, fmt.Errorf("%w: worker session %q", ErrNotFound, workerID)
-		}
-		// A fresh result must carry something publishable: GitHub rejects a
-		// review with an empty body and no comments.
-		if body == "" && len(findings) == 0 {
-			return domain.ReviewRun{}, false, fmt.Errorf("%w: a review requires a body or at least one inline finding", ErrInvalid)
-		}
-		updated, err := s.store.UpdateReviewRunResult(ctx, run.ID, domain.ReviewRunComplete, verdict, body, string(findingsJSON), "", session.AutoInjectReview)
-		if err != nil {
-			return domain.ReviewRun{}, false, err
-		}
-		if !updated {
+	// One re-read after a lost transition: concurrent identical submissions of
+	// one run race this CAS, and the loser must fall through to the same
+	// idempotent acceptance a late reader gets — not report the run superseded.
+classifyRun:
+	for retry := 0; ; retry++ {
+		switch run.Status {
+		case domain.ReviewRunRunning:
+			session, found, err := s.store.GetSession(ctx, workerID)
+			if err != nil {
+				return domain.ReviewRun{}, false, err
+			}
+			if !found {
+				return domain.ReviewRun{}, false, fmt.Errorf("%w: worker session %q", ErrNotFound, workerID)
+			}
+			// A fresh result must carry something publishable: GitHub rejects a
+			// review with an empty body and no comments.
+			if body == "" && len(findings) == 0 {
+				return domain.ReviewRun{}, false, fmt.Errorf("%w: a review requires a body or at least one inline finding", ErrInvalid)
+			}
+			updated, err := s.store.UpdateReviewRunResult(ctx, run.ID, domain.ReviewRunComplete, verdict, body, string(findingsJSON), "", session.AutoInjectReview)
+			if err != nil {
+				return domain.ReviewRun{}, false, err
+			}
+			if !updated {
+				if retry > 0 {
+					return domain.ReviewRun{}, false, fmt.Errorf("%w: review run %q is not running", errRunSuperseded, runID)
+				}
+				reread, ok, err := s.store.GetReviewRun(ctx, runID)
+				if err != nil {
+					return domain.ReviewRun{}, false, err
+				}
+				if !ok {
+					return domain.ReviewRun{}, false, fmt.Errorf("%w: review run %q", ErrNotFound, runID)
+				}
+				run = reread
+				continue classifyRun
+			}
+			run.Status = domain.ReviewRunComplete
+			run.Verdict = verdict
+			run.Body = body
+			run.Findings = findings
+			run.GithubReviewID = ""
+			run.GithubReviewState = ""
+			run.AutoInjectReview = session.AutoInjectReview
+			fresh = true
+		case domain.ReviewRunComplete:
+			if run.Verdict != verdict {
+				return domain.ReviewRun{}, false, fmt.Errorf("%w: review run %q already recorded verdict %q", ErrInvalid, runID, run.Verdict)
+			}
+			if body != "" && body != run.Body {
+				return domain.ReviewRun{}, false, fmt.Errorf("%w: review run %q already recorded a different body", ErrInvalid, runID)
+			}
+			if !findingsEqual(run.Findings, findings) {
+				return domain.ReviewRun{}, false, fmt.Errorf("%w: review run %q already recorded different inline findings", ErrInvalid, runID)
+			}
+		case domain.ReviewRunDelivered:
+			if run.Verdict != verdict {
+				return domain.ReviewRun{}, false, fmt.Errorf("%w: review run %q already recorded verdict %q", ErrInvalid, runID, run.Verdict)
+			}
+			if body != "" && body != run.Body {
+				return domain.ReviewRun{}, false, fmt.Errorf("%w: review run %q already recorded a different body", ErrInvalid, runID)
+			}
+			if !findingsEqual(run.Findings, findings) {
+				return domain.ReviewRun{}, false, fmt.Errorf("%w: review run %q already recorded different inline findings", ErrInvalid, runID)
+			}
+		default:
 			return domain.ReviewRun{}, false, fmt.Errorf("%w: review run %q is not running", errRunSuperseded, runID)
 		}
-		run.Status = domain.ReviewRunComplete
-		run.Verdict = verdict
-		run.Body = body
-		run.Findings = findings
-		run.GithubReviewID = ""
-		run.GithubReviewState = ""
-		run.AutoInjectReview = session.AutoInjectReview
-		fresh = true
-	case domain.ReviewRunComplete:
-		if run.Verdict != verdict {
-			return domain.ReviewRun{}, false, fmt.Errorf("%w: review run %q already recorded verdict %q", ErrInvalid, runID, run.Verdict)
-		}
-		if body != "" && body != run.Body {
-			return domain.ReviewRun{}, false, fmt.Errorf("%w: review run %q already recorded a different body", ErrInvalid, runID)
-		}
-		if !findingsEqual(run.Findings, findings) {
-			return domain.ReviewRun{}, false, fmt.Errorf("%w: review run %q already recorded different inline findings", ErrInvalid, runID)
-		}
-	case domain.ReviewRunDelivered:
-		if run.Verdict != verdict {
-			return domain.ReviewRun{}, false, fmt.Errorf("%w: review run %q already recorded verdict %q", ErrInvalid, runID, run.Verdict)
-		}
-		if body != "" && body != run.Body {
-			return domain.ReviewRun{}, false, fmt.Errorf("%w: review run %q already recorded a different body", ErrInvalid, runID)
-		}
-		if !findingsEqual(run.Findings, findings) {
-			return domain.ReviewRun{}, false, fmt.Errorf("%w: review run %q already recorded different inline findings", ErrInvalid, runID)
-		}
-	default:
-		return domain.ReviewRun{}, false, fmt.Errorf("%w: review run %q is not running", errRunSuperseded, runID)
+		break
 	}
 	s.emitReviewNotification(ctx, run)
 	return run, fresh, nil
@@ -1160,17 +1219,21 @@ func (s *Service) RetryPublication(ctx context.Context, workerID domain.SessionI
 	if run.PublishState == domain.ReviewPublishPublished {
 		return run, nil
 	}
-	// Facts AO held when the run finished may be hours stale; refresh the PR
-	// so head validation below compares against the provider's current head.
-	// A failed refresh keeps the stored facts, matching the trigger path.
-	if s.prRefresher != nil {
+	// Stored facts can be stale. A marker still proves an existing publication
+	// when the provider cannot confirm that a new POST is safe.
+	var refreshErr error
+	if s.prRefresher == nil {
+		refreshErr = errors.New("pull request refresher unavailable")
+	} else {
 		refreshCtx, cancel := context.WithTimeout(ctx, prRefreshTimeout)
-		if err := s.prRefresher.RefreshPR(refreshCtx, workerID, run.PRURL); err != nil {
-			slog.Default().WarnContext(ctx, "review publication retry: refresh PR failed; using stored facts", "session", workerID, "run", runID, "err", err)
-		}
+		refreshErr = s.prRefresher.RefreshPR(refreshCtx, workerID, run.PRURL)
 		cancel()
 	}
-	s.publishOne(ctx, workerID, &run, publishExplicit, "")
+	if refreshErr != nil {
+		s.publishOne(ctx, workerID, &run, publishReconcile, fmt.Sprintf("pull request metadata could not be confirmed (%v); retry `ao review publish --session %s --run %s` when the provider is available", refreshErr, workerID, run.ID))
+	} else {
+		s.publishOne(ctx, workerID, &run, publishExplicit, "")
+	}
 	published, _, err := s.store.GetReviewRun(ctx, runID)
 	if err != nil {
 		return run, nil
@@ -1308,6 +1371,12 @@ func (s *Service) publishOne(ctx context.Context, workerID domain.SessionID, run
 		// An unconfirmed uncertain outcome stays reported: recovery only ever
 		// upgrades to published on proof, never reposts blindly.
 		return false
+	default:
+		// Pending and failed runs skip lookup, but still require a fresh PR.
+		if mode == publishReconcile {
+			s.recordPublishState(ctx, run, domain.ReviewPublishFailed, "", "", unconfirmedReason)
+			return false
+		}
 	}
 	if mode == publishAuto && run.PublishAttempts >= maxPublicationAttempts {
 		s.recordPublishState(ctx, run, domain.ReviewPublishUncertain, "", "", exhaustedPublicationError(workerID, run))
@@ -1326,6 +1395,15 @@ func (s *Service) publishOne(ctx context.Context, workerID domain.SessionID, run
 	// A newer PR head means the verdict is about code that is no longer on the
 	// PR, so publishing it there would look like an approval of the wrong
 	// change; the run is failed with the reason instead.
+	if (mode == publishExplicit || mode == publishAuto) && strings.TrimSpace(pr.HeadSHA) == "" {
+		// Only an unresolved POST belongs in the startup recovery sweep.
+		state := domain.ReviewPublishFailed
+		if run.PublishState == domain.ReviewPublishPublishing || run.PublishState == domain.ReviewPublishUncertain {
+			state = domain.ReviewPublishUncertain
+		}
+		s.recordPublishState(ctx, run, state, "", "", "pull request head is unknown; retry publication when the provider reports the current commit")
+		return false
+	}
 	if pr.HeadSHA != "" && pr.HeadSHA != run.TargetSHA {
 		s.recordPublishState(ctx, run, domain.ReviewPublishFailed, "", "", fmt.Sprintf("pull request head %.12s has moved past the reviewed commit %.12s; rerun the review instead of publishing a stale verdict", pr.HeadSHA, run.TargetSHA))
 		return false
@@ -1351,6 +1429,12 @@ func (s *Service) publishOne(ctx context.Context, workerID domain.SessionID, run
 		return false
 	}
 	run.PublishAttempts = attempts
+	return publishVerdict(ctx, s.publisher, ref, run, s.recordPublishState)
+}
+
+// publishVerdict submits a session review with the self-review fallback.
+// The caller durably records intent first.
+func publishVerdict(ctx context.Context, publisher ports.SCMReviewPublisher, ref ports.SCMPRRef, run *domain.ReviewRun, record func(context.Context, *domain.ReviewRun, domain.ReviewRunPublishState, string, domain.GithubReviewState, string)) bool {
 	comments := make([]ports.SCMReviewComment, 0, len(run.Findings))
 	for _, finding := range run.Findings {
 		comments = append(comments, ports.SCMReviewComment{Path: finding.Path, Line: finding.Line, Body: finding.Body})
@@ -1362,7 +1446,7 @@ func (s *Service) publishOne(ctx context.Context, workerID domain.SessionID, run
 	// state are recorded — the loss of the verdict state stays visible in
 	// review_run instead of degrading silently.
 	event := contract.ReviewEventForVerdict(run.Verdict)
-	result, err := s.publisher.PublishReview(ctx, ports.SCMReviewPublishRequest{PR: ref, CommitSHA: run.TargetSHA, Event: event, Body: run.Body + "\n\n" + reviewPublishMarker(run), Comments: comments})
+	result, err := publisher.PublishReview(ctx, ports.SCMReviewPublishRequest{PR: ref, CommitSHA: run.TargetSHA, Event: event, Body: run.Body + "\n\n" + reviewPublishMarker(run), Comments: comments})
 	if err != nil {
 		// An unknown-outcome failure (transport outage, 5xx — the adapter
 		// classifies them) or a cancelled call means the review may or may not
@@ -1372,26 +1456,26 @@ func (s *Service) publishOne(ctx context.Context, workerID domain.SessionID, run
 			// Fork issue #407: this is the timeout whose outcome the automatic
 			// recovery exists for — report it and arm one bounded background
 			// pass (the true return is what schedules it).
-			s.recordPublishState(ctx, run, domain.ReviewPublishUncertain, "", "", fmt.Sprintf("publication outcome unknown: %v", err))
+			record(ctx, run, domain.ReviewPublishUncertain, "", "", fmt.Sprintf("publication outcome unknown: %v", err))
 			return true
 		}
 		if event != "COMMENT" {
 			reason := fmt.Sprintf("published as COMMENT: provider rejected %s (%v)", event, err)
 			slog.Default().WarnContext(ctx, "review verdict event rejected; publishing as COMMENT", "run", run.ID, "event", event, "err", err)
-			fallback, fallbackErr := s.publisher.PublishReview(ctx, ports.SCMReviewPublishRequest{PR: ref, CommitSHA: run.TargetSHA, Event: "COMMENT", Body: run.Body + "\n\n" + reviewPublishMarker(run), Comments: comments})
+			fallback, fallbackErr := publisher.PublishReview(ctx, ports.SCMReviewPublishRequest{PR: ref, CommitSHA: run.TargetSHA, Event: "COMMENT", Body: run.Body + "\n\n" + reviewPublishMarker(run), Comments: comments})
 			switch {
 			case fallbackErr == nil:
-				s.recordPublishState(ctx, run, domain.ReviewPublishPublished, fallback.ReviewID, githubStateFromPublication(fallback, "COMMENT"), reason)
+				record(ctx, run, domain.ReviewPublishPublished, fallback.ReviewID, githubStateFromPublication(fallback, "COMMENT"), reason)
 			case publishOutcomeUnknown(fallbackErr):
 				// The fallback may have landed; record uncertainty rather than
 				// failing, so recovery reconciles against the provider.
-				s.recordPublishState(ctx, run, domain.ReviewPublishUncertain, "", "", fmt.Sprintf("COMMENT fallback outcome unknown: %v", fallbackErr))
+				record(ctx, run, domain.ReviewPublishUncertain, "", "", fmt.Sprintf("COMMENT fallback outcome unknown: %v", fallbackErr))
 				return true
 			default:
 				if len(comments) == 0 {
 					// The body-only attempt below is identical to the COMMENT
 					// fallback just rejected: nothing left to try.
-					s.recordPublishState(ctx, run, domain.ReviewPublishFailed, "", "", err.Error())
+					record(ctx, run, domain.ReviewPublishFailed, "", "", err.Error())
 					return false
 				}
 				// Issue #221: with findings attached, the fallback can fail for
@@ -1405,27 +1489,27 @@ func (s *Service) publishOne(ctx context.Context, workerID domain.SessionID, run
 				// so this attempt cannot duplicate anything.
 				reason := fmt.Sprintf("published as body-only COMMENT: provider rejected %s (%v) and the inline comments (%v)", event, err, fallbackErr)
 				slog.Default().WarnContext(ctx, "review inline comments rejected; publishing findings as body text", "run", run.ID, "event", event, "err", err, "fallbackErr", fallbackErr)
-				bodyOnly, lastErr := s.publisher.PublishReview(ctx, ports.SCMReviewPublishRequest{PR: ref, CommitSHA: run.TargetSHA, Event: "COMMENT", Body: run.Body + "\n\n" + renderFindingsAsText(run.Findings) + "\n\n" + reviewPublishMarker(run)})
+				bodyOnly, lastErr := publisher.PublishReview(ctx, ports.SCMReviewPublishRequest{PR: ref, CommitSHA: run.TargetSHA, Event: "COMMENT", Body: run.Body + "\n\n" + renderFindingsAsText(run.Findings) + "\n\n" + reviewPublishMarker(run)})
 				switch {
 				case lastErr == nil:
-					s.recordPublishState(ctx, run, domain.ReviewPublishPublished, bodyOnly.ReviewID, githubStateFromPublication(bodyOnly, "COMMENT"), reason)
+					record(ctx, run, domain.ReviewPublishPublished, bodyOnly.ReviewID, githubStateFromPublication(bodyOnly, "COMMENT"), reason)
 				case publishOutcomeUnknown(lastErr):
 					// The body-only attempt may have landed; same uncertainty
 					// contract as the COMMENT fallback above.
-					s.recordPublishState(ctx, run, domain.ReviewPublishUncertain, "", "", fmt.Sprintf("body-only COMMENT outcome unknown: %v", lastErr))
+					record(ctx, run, domain.ReviewPublishUncertain, "", "", fmt.Sprintf("body-only COMMENT outcome unknown: %v", lastErr))
 					return true
 				default:
 					// Report the verdict-event rejection: it is the cause the run
 					// was published for, and no review exists to reconcile.
-					s.recordPublishState(ctx, run, domain.ReviewPublishFailed, "", "", err.Error())
+					record(ctx, run, domain.ReviewPublishFailed, "", "", err.Error())
 				}
 			}
 			return false
 		}
-		s.recordPublishState(ctx, run, domain.ReviewPublishFailed, "", "", err.Error())
+		record(ctx, run, domain.ReviewPublishFailed, "", "", err.Error())
 		return false
 	}
-	s.recordPublishState(ctx, run, domain.ReviewPublishPublished, result.ReviewID, githubStateFromPublication(result, event), "")
+	record(ctx, run, domain.ReviewPublishPublished, result.ReviewID, githubStateFromPublication(result, event), "")
 	return false
 }
 
@@ -1472,10 +1556,14 @@ func reviewPublishMarker(run *domain.ReviewRun) string {
 func renderFindingsAsText(findings []domain.ReviewFinding) string {
 	var b strings.Builder
 	b.WriteString("**Inline findings (the provider rejected inline anchors; kept as text):**")
-	for _, finding := range findings {
-		fmt.Fprintf(&b, "\n- `%s:%d` — %s", finding.Path, finding.Line, finding.Body)
-	}
+	writeFindings(&b, findings)
 	return b.String()
+}
+
+func writeFindings(b *strings.Builder, findings []domain.ReviewFinding) {
+	for _, finding := range findings {
+		fmt.Fprintf(b, "\n- `%s:%d` — %s", finding.Path, finding.Line, finding.Body)
+	}
 }
 
 // findPublishedReview asks the provider whether this run's publication already
@@ -1566,6 +1654,10 @@ func (s *Service) deliverSubmitted(ctx context.Context, workerID domain.SessionI
 		return nil, err
 	}
 	if outcome != lifecycle.ReviewDeliverySent {
+		// The nudge did not reach the worker (busy, awaiting the user, or the
+		// send failed): the verdict stays owed, so arm the retry pass (fork
+		// issue #539) instead of dropping it with the submission.
+		s.armDeliveryRetry()
 		return nil, nil
 	}
 	deliveredAt := s.clock()
@@ -1668,4 +1760,22 @@ func (s *Service) SendMessageToReviewer(ctx context.Context, ref, message string
 // ArchiveReviewer retires the reviewer surface while preserving its history.
 func (s *Service) ArchiveReviewer(ctx context.Context, workerID domain.SessionID) error {
 	return s.engine.ArchiveReviewer(ctx, workerID)
+}
+
+func validateVerdict(verdict domain.ReviewVerdict, body string, findings []domain.ReviewFinding) error {
+	if !verdict.Valid() {
+		return fmt.Errorf("%w: verdict must be %q or %q", ErrInvalid, domain.VerdictApproved, domain.VerdictChangesRequested)
+	}
+	if verdict == domain.VerdictChangesRequested && body == "" {
+		return fmt.Errorf("%w: a changes_requested review requires a body", ErrInvalid)
+	}
+	for _, finding := range findings {
+		if finding.Path == "" || finding.Body == "" || finding.Line <= 0 {
+			return fmt.Errorf("%w: each inline finding requires a path, a positive line, and a single-line body", ErrInvalid)
+		}
+		if strings.ContainsAny(finding.Body, "\n\r") {
+			return fmt.Errorf("%w: inline finding bodies must be single-line; multi-line prose belongs in the review body", ErrInvalid)
+		}
+	}
+	return nil
 }

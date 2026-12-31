@@ -2,6 +2,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { useCallback } from "react";
 import { LOCAL_HOST, type HostId } from "./hosts";
 import { newestActiveOrchestrator, newestOrchestrator, sessionIsActive, sortedWorkerSessions, type WorkspaceSession } from "../types/workspace";
+import { useUiStore } from "../stores/ui-store";
 
 export type SessionNavigateTarget =
 	| { to: "/projects/$projectId/sessions/$sessionId"; params: { projectId: string; sessionId: string } }
@@ -24,13 +25,15 @@ export function projectLandingSessionId(sessions: WorkspaceSession[]): string | 
 	return newestActiveOrchestrator(sessions)?.id ?? newestOrchestrator(sessions)?.id ?? sortedWorkerSessions(sessions.filter(sessionIsActive))[0]?.id;
 }
 
-export function sessionNavigateTarget(projectId: string | undefined, sessionId: string, host: HostId = LOCAL_HOST): SessionNavigateTarget {
+// A session is addressed through its project. There is no route for a session
+// without one: an empty segment builds an address nothing matches (fork #406).
+export function sessionNavigateTarget(projectId: string, sessionId: string, host: HostId = LOCAL_HOST): SessionNavigateTarget {
 	if (host !== LOCAL_HOST) {
-		return { to: "/host/$hostId/project/$projectId/session/$sessionId", params: { hostId: host, projectId: projectId ?? "", sessionId } };
+		return { to: "/host/$hostId/project/$projectId/session/$sessionId", params: { hostId: host, projectId, sessionId } };
 	}
 	return {
 		to: "/projects/$projectId/sessions/$sessionId",
-		params: { projectId: projectId ?? "", sessionId },
+		params: { projectId, sessionId },
 	};
 }
 
@@ -39,6 +42,17 @@ export function useNavigateToSession(): (projectId: string | undefined, sessionI
 	return useCallback(
 		(projectId: string | undefined, sessionId: string, host: HostId = LOCAL_HOST) => {
 			if (!sessionId) return;
+			// Every caller passes through here (bell, tray, artifacts), so the
+			// message lives in the hook: no project, no page to open (fork #406).
+			if (!projectId) {
+				useUiStore.getState().showGlobalToast(`Session ${sessionId} has no project and cannot be opened here`, undefined, {
+					tone: "error",
+					placement: "top-center",
+					dismissible: true,
+					dedupeKey: `session:no-project:${sessionId}`,
+				});
+				return;
+			}
 			void navigate(sessionNavigateTarget(projectId, sessionId, host));
 		},
 		[navigate],

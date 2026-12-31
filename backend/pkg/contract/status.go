@@ -42,8 +42,18 @@ const (
 	StatusNeedsInput   SessionStatus = "needs_input"
 	StatusExited       SessionStatus = "exited"
 	StatusIdle         SessionStatus = "idle"
-	StatusTerminated   SessionStatus = "terminated"
-	StatusNoSignal     SessionStatus = "no_signal"
+	// StatusWaitingCI marks a session whose worker ended its turn while a
+	// watched exact-head check is still pending: neither active coding
+	// activity nor unassigned idle. It is a waiting state, so it never
+	// replaces actionable review facts — failing CI, a changes request, or
+	// unresolved comments still show their own statuses.
+	StatusWaitingCI  SessionStatus = "waiting_for_ci"
+	StatusTerminated SessionStatus = "terminated"
+	StatusNoSignal   SessionStatus = "no_signal"
+	// StatusUnknownError marks a confirmed terminal-turn failure no classifier
+	// recognized (fork issue #498): shown instead of a clean idle until a
+	// later turn clears it.
+	StatusUnknownError SessionStatus = "unknown_error"
 )
 
 // SessionFacts are the durable-agnostic facts used to derive session status.
@@ -53,6 +63,10 @@ type SessionFacts struct {
 	HasSignal      bool
 	SignalExpected bool
 	IsTerminated   bool
+	// TurnFailureAt is when the current turn's unclassified failure was
+	// recorded, zero when there is none. Visible only while no later activity
+	// signal has moved the session past it (fork issue #498).
+	TurnFailureAt time.Time
 }
 
 // CIState is the aggregate CI state of a pull request.
@@ -115,6 +129,10 @@ type PRFacts struct {
 	// (the PR card's prCanMerge never fires under it), so the session status
 	// must not read as ready to merge either -- see issue #335.
 	ReviewRunRunning bool
+	// WatchingCI reports an active session watch on this PR's exact head.
+	// While the head's checks are pending the session is waiting for CI, not
+	// idle; actionable review facts still outrank the wait.
+	WatchingCI bool
 }
 
 // StackPosition is the derived position of a pull request in its stack.
@@ -153,8 +171,21 @@ func DeriveStatus(
 	if silentPastGrace(session, now, noSignalGrace) {
 		return StatusNoSignal
 	}
+	// A recorded unclassified failure stays visible until a later activity
+	// signal moves past it (fork issue #498). The failing signal itself stamps
+	// LastActivityAt with the failure's time, so the small window only absorbs
+	// rounding; any verified later turn — or a fresh prompt — hides the stale
+	// failure and the session reads idle again.
+	if !session.TurnFailureAt.IsZero() &&
+		!session.LastActivityAt.After(session.TurnFailureAt.Add(turnFailureFreshWindow)) {
+		return StatusUnknownError
+	}
 	return StatusIdle
 }
+
+// turnFailureFreshWindow mirrors domain.TurnFailureFreshWindow: the contract
+// keeps its own copy so neither package depends on the other.
+const turnFailureFreshWindow = 2 * time.Second
 
 // silentPastGrace reports whether a session that should be reporting hook
 // activity has never reported and has been quiet longer than the grace period.
@@ -266,15 +297,42 @@ func statusSeverity(status SessionStatus) int {
 		return 6
 	case StatusMergeable:
 		return 7
-	default:
+	case StatusWaitingCI:
 		return 8
+	default:
+		return 9
 	}
+}
+
+// prCIWaitUnblocked reports that the pipeline would show a neutral phrase for
+// this PR, so the wait can speak instead. Merge conflicts need a fix, not a
+// wait; everything else a person owes feedback through keeps its own phrase
+// unless the draft reading already folded it away.
+func prCIWaitUnblocked(pr PRFacts) bool {
+	if pr.Mergeability == MergeConflicting {
+		return false
+	}
+	if pr.Draft {
+		return true
+	}
+	return pr.Review != ReviewChangesRequest && pr.Review != ReviewRequired &&
+		!pr.ReviewComments && !pr.ReviewRunRunning
 }
 
 func prPipelineStatus(pr PRFacts) SessionStatus {
 	switch {
 	case pr.CI == CIFailing:
 		return StatusCIFailed
+	// A watched head whose checks are still pending is a waiting state, not a
+	// verdict: it reads as "waiting for CI" instead of the neutral pipeline
+	// statuses (draft, open, ready) that hide the wait. It yields to every
+	// explicit fact phrase the pipeline would otherwise show -- failing checks,
+	// a standing changes request, unresolved comments, a required review, a
+	// running AO review pass, merge conflicts -- except inside the draft
+	// reading, which already folds those provider facts into one phrase; there
+	// the pending checks are the live fact on top of it.
+	case pr.CI == CIPending && pr.WatchingCI && prCIWaitUnblocked(pr):
+		return StatusWaitingCI
 	case pr.Draft:
 		return StatusDraft
 	// Reserve StatusChangesRequested for the provider's own formal decision.

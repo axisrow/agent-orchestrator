@@ -7,6 +7,7 @@ export const aoBridge: AoBridge =
 		launch: {
 			rightPanelExpanded: false,
 			linksExternal: true,
+			terminalReadOnly: false,
 		},
 		app: {
 			getVersion: async () => "0.0.0-preview",

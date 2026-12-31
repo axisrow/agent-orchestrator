@@ -102,4 +102,10 @@ type ActivitySignal struct {
 	// the public hook endpoint): lifecycle rejects a Chat signal without the
 	// current generation, as well as one received after a handoff or replacement.
 	ControllerGeneration string
+	// TurnFailure carries the sanitized fact of an unclassified terminal-turn
+	// failure (fork issue #498), from the hook endpoint (source hook) or the
+	// turn-failure observer's journal read (source transcript, diagnostic
+	// already done). Nil on every other signal; it never carries raw provider
+	// text.
+	TurnFailure *domain.TurnFailure
 }

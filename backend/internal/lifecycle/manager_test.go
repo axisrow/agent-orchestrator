@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -23,13 +25,15 @@ import (
 var ctx = context.Background()
 
 type fakeStore struct {
-	sessions   map[domain.SessionID]domain.SessionRecord
-	projects   map[string]domain.ProjectRecord
-	prs        map[domain.SessionID][]domain.PullRequest
-	reviews    map[string][]domain.PullRequestReview
-	comments   map[string][]domain.PullRequestComment
-	prPolicies map[string]bool
-	signatures map[string]string
+	sessions       map[domain.SessionID]domain.SessionRecord
+	getSessionErrs map[domain.SessionID]error
+	projects       map[string]domain.ProjectRecord
+	prs            map[domain.SessionID][]domain.PullRequest
+	reviews        map[string][]domain.PullRequestReview
+	comments       map[string][]domain.PullRequestComment
+	prPolicies     map[string]bool
+	signatures     map[string]string
+	subs           map[string]domain.PRSubscription
 
 	listPRsErr        error
 	listReviewsErr    error
@@ -41,17 +45,22 @@ type fakeStore struct {
 
 func newFakeStore() *fakeStore {
 	return &fakeStore{
-		sessions:   map[domain.SessionID]domain.SessionRecord{},
-		projects:   map[string]domain.ProjectRecord{},
-		prs:        map[domain.SessionID][]domain.PullRequest{},
-		reviews:    map[string][]domain.PullRequestReview{},
-		comments:   map[string][]domain.PullRequestComment{},
-		prPolicies: map[string]bool{},
-		signatures: map[string]string{},
+		sessions:       map[domain.SessionID]domain.SessionRecord{},
+		getSessionErrs: map[domain.SessionID]error{},
+		projects:       map[string]domain.ProjectRecord{},
+		prs:            map[domain.SessionID][]domain.PullRequest{},
+		reviews:        map[string][]domain.PullRequestReview{},
+		comments:       map[string][]domain.PullRequestComment{},
+		prPolicies:     map[string]bool{},
+		signatures:     map[string]string{},
+		subs:           map[string]domain.PRSubscription{},
 	}
 }
 
 func (f *fakeStore) GetSession(_ context.Context, id domain.SessionID) (domain.SessionRecord, bool, error) {
+	if err := f.getSessionErrs[id]; err != nil {
+		return domain.SessionRecord{}, false, err
+	}
 	r, ok := f.sessions[id]
 	return r, ok, nil
 }
@@ -2635,6 +2644,133 @@ func TestMarkTerminatedRetriesFinalizationAfterSameLaunchRevisionChange(t *testi
 	}
 }
 
+// unlaunched seeds a row that no start has committed to.
+func unlaunched(id domain.SessionID) domain.SessionRecord {
+	rec := working(id)
+	rec.Activity = domain.Activity{State: domain.ActivityIdle, LastActivityAt: time.Now()}
+	rec.FirstSignalAt = time.Time{}
+	return rec
+}
+
+func TestMarkTerminatedIfUnlaunchedStandsDownWhenAStartCommitsAfterTheRead(t *testing.T) {
+	for name, commit := range map[string]domain.SessionMetadata{
+		"runtime handle":        {RuntimeHandleID: "relaunched", RuntimeLaunchID: "launch-2"},
+		"controller generation": {ControllerGeneration: "generation-2"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, st, _ := newManager()
+			st.sessions["mer-1"] = unlaunched("mer-1")
+			// The start commits after the first read and before the write.
+			finalizer := &fakeUsageFinalizer{store: st}
+			finalizer.onFinalize = func(id domain.SessionID, _ string, _ int64) error {
+				return m.MarkSpawned(ctx, id, commit)
+			}
+			m.SetUsageFinalizer(finalizer)
+
+			terminated, err := m.MarkTerminatedIfUnlaunched(ctx, "mer-1")
+			if terminated || err != nil {
+				t.Fatalf("MarkTerminatedIfUnlaunched() = %t, %v; want it to stand down", terminated, err)
+			}
+			if got := st.sessions["mer-1"]; got.IsTerminated {
+				t.Fatalf("a start that committed after the read was terminated: %+v", got)
+			}
+		})
+	}
+}
+
+func TestMarkTerminatedIfUnlaunchedOnlyTerminatesARowNoStartCommittedTo(t *testing.T) {
+	neverStarted := unlaunched("mer-1")
+	alreadyTerminated := neverStarted
+	alreadyTerminated.IsTerminated = true
+	claimed := neverStarted
+	claimed.Metadata.RuntimeHandleID = "live"
+
+	for name, tc := range map[string]struct {
+		row        domain.SessionRecord
+		terminated bool
+	}{
+		"never started":      {row: neverStarted, terminated: true},
+		"already terminated": {row: alreadyTerminated},
+		"claimed":            {row: claimed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, st, _ := newManager()
+			st.sessions[tc.row.ID] = tc.row
+
+			terminated, err := m.MarkTerminatedIfUnlaunched(ctx, tc.row.ID)
+			if terminated != tc.terminated || err != nil {
+				t.Fatalf("MarkTerminatedIfUnlaunched() = %t, %v, want %t, nil", terminated, err, tc.terminated)
+			}
+			wantRowTerminated := tc.terminated || tc.row.IsTerminated
+			got := st.sessions[tc.row.ID]
+			if got.IsTerminated != wantRowTerminated || got.Metadata != tc.row.Metadata {
+				t.Fatalf("row terminated = %t, metadata kept = %t; want %t, true", got.IsTerminated, got.Metadata == tc.row.Metadata, wantRowTerminated)
+			}
+		})
+	}
+}
+
+// parkedWriteStore holds the lifecycle manager's first row write inside the
+// lifecycle lock until the test releases it, and persists provisioning state.
+type parkedWriteStore struct {
+	*fakeStore
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (s *parkedWriteStore) UpdateSession(ctx context.Context, rec domain.SessionRecord) error {
+	s.once.Do(func() {
+		close(s.entered)
+		<-s.release
+	})
+	return s.fakeStore.UpdateSession(ctx, rec)
+}
+
+func (s *parkedWriteStore) SetSessionProvisionState(_ context.Context, id domain.SessionID, state domain.SessionProvisionState, _ string, _ time.Time) (bool, error) {
+	rec := s.sessions[id]
+	rec.ProvisionState = state
+	s.sessions[id] = rec
+	return true, nil
+}
+
+func TestWriteSessionRowWaitsForATerminationBeingDecided(t *testing.T) {
+	st := &parkedWriteStore{fakeStore: newFakeStore(), entered: make(chan struct{}), release: make(chan struct{})}
+	st.sessions["mer-1"] = unlaunched("mer-1")
+	m := New(st, &fakeMessenger{})
+
+	terminated := make(chan error, 1)
+	go func() {
+		_, err := m.MarkTerminatedIfUnlaunched(ctx, "mer-1")
+		terminated <- err
+	}()
+	<-st.entered
+
+	provisioned := make(chan error, 1)
+	go func() {
+		provisioned <- m.WriteSessionRow(ctx, func(ctx context.Context) error {
+			_, err := st.SetSessionProvisionState(ctx, "mer-1", domain.SessionProvisionProvisioning, "", time.Now())
+			return err
+		})
+	}()
+	select {
+	case err := <-provisioned:
+		t.Fatalf("a start's provisioning write landed inside the termination's write: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(st.release)
+	if err := <-terminated; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-provisioned; err != nil {
+		t.Fatal(err)
+	}
+	got := st.sessions["mer-1"]
+	if !got.IsTerminated || got.ProvisionState != domain.SessionProvisionProvisioning {
+		t.Fatalf("row terminated = %t, provision state = %q; want the termination and, after it, the provisioning write", got.IsTerminated, got.ProvisionState)
+	}
+}
+
 func TestMarkSpawnedStoresRuntimeMetadata(t *testing.T) {
 	m, st, _ := newManager()
 	st.sessions["mer-1"] = working("mer-1")
@@ -3492,29 +3628,47 @@ func TestPRObservation_MergeConflictNudgesAgent(t *testing.T) {
 // never cleared. A PR rebased clean and then made conflicting again by a
 // base-branch advance was silently swallowed as a duplicate.
 func TestPRObservation_MergeConflictReArmsAfterConflictClears(t *testing.T) {
-	// Every state that definitively rules a conflict out must re-arm; `blocked`
-	// is deliberately excluded because the observer synthesizes it from
-	// draft/CI/review facts even while provider mergeability is unknown.
-	for _, clear := range []domain.Mergeability{domain.MergeMergeable, domain.MergeUnstable} {
-		t.Run(string(clear), func(t *testing.T) {
+	cases := []struct {
+		name               string
+		state              domain.Mergeability
+		providerMergeable  string
+		providerMergeState string
+	}{
+		{name: string(domain.MergeMergeable), state: domain.MergeMergeable},
+		{name: string(domain.MergeUnstable), state: domain.MergeUnstable},
+		{name: "blocked_github_mergeable", state: domain.MergeBlocked, providerMergeable: "MERGEABLE", providerMergeState: "BLOCKED"},
+		{name: "blocked_gitlab_can_be_merged", state: domain.MergeBlocked, providerMergeable: "can_be_merged", providerMergeState: "not_approved"},
+		{name: "blocked_gitlab_detailed_mergeable", state: domain.MergeBlocked, providerMergeState: "mergeable"},
+		{name: "unknown_github_behind_mergeable", state: domain.MergeUnknown, providerMergeable: "MERGEABLE", providerMergeState: "BEHIND"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
 			m, st, msg := newManager()
 			st.sessions["mer-1"] = working("mer-1")
-			apply := func(state domain.Mergeability) {
+			apply := func(o ports.PRObservation) {
 				t.Helper()
-				if err := m.ApplyPRObservation(ctx, "mer-1", ports.PRObservation{Fetched: true, URL: "pr1", Mergeability: state}); err != nil {
+				if err := m.ApplyPRObservation(ctx, "mer-1", o); err != nil {
 					t.Fatal(err)
 				}
 			}
+			cleared := ports.PRObservation{
+				Fetched:                  true,
+				URL:                      "pr1",
+				Mergeability:             tc.state,
+				ProviderMergeable:        tc.providerMergeable,
+				ProviderMergeStateStatus: tc.providerMergeState,
+			}
+			conflicting := ports.PRObservation{Fetched: true, URL: "pr1", Mergeability: domain.MergeConflicting}
 
-			apply(clear)
-			apply(domain.MergeConflicting)
+			apply(cleared)
+			apply(conflicting)
 			if len(msg.msgs) != 1 {
 				t.Fatalf("first conflict should nudge once, got %v", msg.msgs)
 			}
-			apply(clear)
-			apply(domain.MergeConflicting)
+			apply(cleared)
+			apply(conflicting)
 			if len(msg.msgs) != 2 {
-				t.Fatalf("conflict returning after %s should nudge again, got %d nudges: %v", clear, len(msg.msgs), msg.msgs)
+				t.Fatalf("conflict returning after %s should nudge again, got %d nudges: %v", tc.name, len(msg.msgs), msg.msgs)
 			}
 		})
 	}
@@ -3541,17 +3695,38 @@ func TestPRObservation_ConsecutiveMergeConflictsStayDeduplicated(t *testing.T) {
 // retarget. Treating unknown as "conflict resolved" would re-nudge on every
 // unknown → conflicting flap of a conflict that never went away.
 func TestPRObservation_UnknownMergeabilityDoesNotReArm(t *testing.T) {
-	for _, transient := range []domain.Mergeability{domain.MergeUnknown, domain.MergeBlocked, ""} {
-		t.Run(string(transient), func(t *testing.T) {
+	cases := []struct {
+		name               string
+		state              domain.Mergeability
+		providerMergeable  string
+		providerMergeState string
+	}{
+		{name: "unknown", state: domain.MergeUnknown},
+		{name: "blocked_without_provider_signal", state: domain.MergeBlocked},
+		{name: "blocked_github_unknown", state: domain.MergeBlocked, providerMergeable: "UNKNOWN", providerMergeState: "BLOCKED"},
+		{name: "blocked_gitlab_checking", state: domain.MergeBlocked, providerMergeable: "checking", providerMergeState: "checking"},
+		{name: "conflicting_even_with_stale_mergeable", state: domain.MergeConflicting, providerMergeable: "MERGEABLE", providerMergeState: "DIRTY"},
+		{name: "empty", state: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
 			m, st, msg := newManager()
 			st.sessions["mer-1"] = working("mer-1")
-			for _, state := range []domain.Mergeability{domain.MergeConflicting, transient, domain.MergeConflicting} {
-				if err := m.ApplyPRObservation(ctx, "mer-1", ports.PRObservation{Fetched: true, URL: "pr1", Mergeability: state}); err != nil {
+			conflicting := ports.PRObservation{Fetched: true, URL: "pr1", Mergeability: domain.MergeConflicting}
+			middle := ports.PRObservation{
+				Fetched:                  true,
+				URL:                      "pr1",
+				Mergeability:             tc.state,
+				ProviderMergeable:        tc.providerMergeable,
+				ProviderMergeStateStatus: tc.providerMergeState,
+			}
+			for _, obs := range []ports.PRObservation{conflicting, middle, conflicting} {
+				if err := m.ApplyPRObservation(ctx, "mer-1", obs); err != nil {
 					t.Fatal(err)
 				}
 			}
 			if len(msg.msgs) != 1 {
-				t.Fatalf("%q must not re-arm the conflict nudge, got %d nudges: %v", transient, len(msg.msgs), msg.msgs)
+				t.Fatalf("%q must not re-arm the conflict nudge, got %d nudges: %v", tc.name, len(msg.msgs), msg.msgs)
 			}
 		})
 	}
@@ -6540,6 +6715,171 @@ func TestActivity_LatePromptDoesNotUndoALaterStop(t *testing.T) {
 			}
 			if tc.wantState == domain.ActivityIdle && !got.Activity.LastActivityAt.Equal(base.Add(38*time.Second)) {
 				t.Fatalf("idle since %s, want the last Stop at 38s", got.Activity.LastActivityAt.Sub(base))
+			}
+		})
+	}
+}
+
+func TestRuntimeObservation_ConfirmedDeathKeepsArtifactLinks(t *testing.T) {
+	m, st, _ := newManagerWithContainerReaper(&fakeLifecycleContainerReaper{}, &fakeProjectConfigLoader{})
+	rec := working("mer-1")
+	rec.Activity.LastActivityAt = time.Now().Add(-2 * time.Minute)
+	rec.Metadata.ArtifactDir = t.TempDir()
+	st.sessions[rec.ID] = rec
+	files := map[string]string{"report.md": "![chart](chart.png)", "chart.png": "chart"}
+	for path, body := range files {
+		if err := os.WriteFile(filepath.Join(rec.Metadata.ArtifactDir, path), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.ApplyRuntimeObservation(ctx, rec.ID, ports.RuntimeFacts{Runtime: ports.ProbeDead, Workload: ports.ProbeFailed}); err != nil {
+		t.Fatal(err)
+	}
+	archived := st.sessions[rec.ID]
+	if !archived.IsTerminated || archived.Metadata.ArtifactDir != rec.Metadata.ArtifactDir {
+		t.Fatalf("terminated=%v dir=%q", archived.IsTerminated, archived.Metadata.ArtifactDir)
+	}
+	for path, want := range files {
+		data, err := os.ReadFile(filepath.Join(archived.Metadata.ArtifactDir, path))
+		if err != nil || string(data) != want {
+			t.Fatalf("%s = %q, %v", path, data, err)
+		}
+	}
+}
+
+func TestReviewDigestAfterNativeClear(t *testing.T) {
+	m, st, msg := newManager()
+	const prURL = "https://github.com/axisrow/agent-orchestrator/pull/42"
+	m.SetIndependentReviewBot("axisrow/agent-orchestrator", "test-app")
+	rec := working("mer-1")
+	rec.Activity.State = domain.ActivityIdle
+	rec.Metadata.RuntimeLaunchID = "launch"
+	rec.Metadata.AgentSessionID = "old"
+	st.sessions[rec.ID] = rec
+	st.prs[rec.ID] = []domain.PullRequest{{URL: prURL, SessionID: rec.ID, Number: 7}}
+	st.comments[prURL] = []domain.PullRequestComment{
+		{ID: "1", ThreadID: "T1", Body: "first", AutoInjectReview: true},
+		{ID: "2", ThreadID: "T2", Body: "second", AutoInjectReview: true},
+		{ID: "3", ThreadID: "T3", Body: "closed", Resolved: true, AutoInjectReview: true},
+		{ID: "4", ThreadID: "T4", Body: "opted out"},
+		{ID: "5", ThreadID: "T5", Body: "verified bot route only", Author: "test-app[bot]", IsBot: true, AutoInjectReview: true},
+	}
+	poll := func() {
+		if err := m.ApplyPRObservation(ctx, rec.ID, ports.PRObservation{Fetched: true, URL: prURL}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	poll()
+	if len(msg.msgs) != 1 || strings.Contains(msg.msgs[0], "T5") {
+		t.Fatal(msg.msgs)
+	}
+	msg.msgs = nil
+	start := func(source, native string) {
+		t.Helper()
+		if err := m.ApplyActivitySignal(ctx, rec.ID, ports.ActivitySignal{Event: "session-start", HookSource: source, LaunchID: "launch", AgentSessionID: native, Timestamp: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start("resume", "resumed")
+	if len(msg.msgs) != 0 {
+		t.Fatal("replayed comments on resume")
+	}
+	start("clear", "fresh")
+	start("clear", "fresh")
+	if len(msg.msgs) != 1 || !strings.Contains(msg.msgs[0], "Thread ID: T1") || !strings.Contains(msg.msgs[0], "Thread ID: T2") || strings.Contains(msg.msgs[0], "T3") || strings.Contains(msg.msgs[0], "T4") || strings.Contains(msg.msgs[0], "T5") {
+		t.Fatalf("fresh conversation: %v", msg.msgs)
+	}
+	poll()
+	if len(msg.msgs) != 1 {
+		t.Fatalf("duplicate: %v", msg.msgs)
+	}
+	current := st.sessions[rec.ID]
+	current.AutoInjectReview = false
+	st.sessions[rec.ID] = current
+	start("clear", "disabled")
+	if len(msg.msgs) != 1 {
+		t.Fatalf("ignored disabled review injection: %v", msg.msgs)
+	}
+}
+
+type replayInputLease func()
+
+func (f replayInputLease) AcquireSessionInput(domain.SessionID) (func(), bool) {
+	f()
+	return func() {}, true
+}
+
+func TestReviewDigestAfterBlockedClear(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		state  domain.ActivityState
+		cancel string
+	}{
+		{"waiting", domain.ActivityWaitingInput, ""},
+		{"blocked", domain.ActivityBlocked, ""},
+		{"changed conversation", domain.ActivityBlocked, "native"},
+		{"changed launch", domain.ActivityBlocked, "launch"},
+		{"changed during admission", domain.ActivityBlocked, "admission"},
+		{"disabled", domain.ActivityWaitingInput, "policy"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, st, msg := newManager()
+			rec := working("mer-1")
+			rec.Metadata.RuntimeLaunchID = "launch"
+			rec.Metadata.AgentSessionID = "old"
+			st.sessions[rec.ID] = rec
+			st.prs[rec.ID] = []domain.PullRequest{{URL: "pr1", SessionID: rec.ID, Number: 7}}
+			st.comments["pr1"] = []domain.PullRequestComment{{ID: "1", ThreadID: "T1", Body: "fix", AutoInjectReview: true}}
+			poll := func() {
+				t.Helper()
+				if err := m.ApplyPRObservation(ctx, rec.ID, ports.PRObservation{Fetched: true, URL: "pr1"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			poll()
+			if len(msg.msgs) != 1 {
+				t.Fatal("missing initial digest")
+			}
+			msg.msgs = nil
+			rec.Activity.State = tc.state
+			st.sessions[rec.ID] = rec
+			if err := m.ApplyActivitySignal(ctx, rec.ID, ports.ActivitySignal{Event: "session-start", HookSource: "clear", LaunchID: "launch", AgentSessionID: "fresh", Timestamp: time.Now()}); err != nil {
+				t.Fatal(err)
+			}
+			poll()
+			if len(msg.msgs) != 0 {
+				t.Fatalf("sent while blocked: %v", msg.msgs)
+			}
+			// Reload the persisted reaction state before the first eligible poll.
+			m = New(st, msg)
+			rec = st.sessions[rec.ID]
+			rec.Activity.State = domain.ActivityIdle
+			switch tc.cancel {
+			case "native":
+				rec.Metadata.AgentSessionID = "other"
+			case "launch":
+				rec.Metadata.RuntimeLaunchID = "replacement"
+			case "admission":
+				m.guard.SetInputLease(replayInputLease(func() {
+					next := st.sessions[rec.ID]
+					next.Metadata.AgentSessionID = "replacement"
+					st.sessions[rec.ID] = next
+				}))
+			case "policy":
+				rec.AutoInjectReview = false
+			}
+			st.sessions[rec.ID] = rec
+			poll()
+			rec = st.sessions[rec.ID]
+			rec.AutoInjectReview = true
+			st.sessions[rec.ID] = rec
+			poll()
+			if tc.cancel != "" {
+				if len(msg.msgs) != 0 {
+					t.Fatalf("replayed stale digest: %v", msg.msgs)
+				}
+			} else if len(msg.msgs) != 1 || !strings.Contains(msg.msgs[0], "Thread ID: T1") {
+				t.Fatalf("after unblock: %v", msg.msgs)
 			}
 		})
 	}

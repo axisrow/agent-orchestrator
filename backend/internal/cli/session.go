@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
 
 type sessionOptions struct {
@@ -46,11 +48,15 @@ type sessionRenameRequest struct {
 }
 
 type sessionDTO struct {
+	TurnFailure *domain.TurnFailure `json:"turnFailure,omitempty"`
+
 	ID           string          `json:"id"`
 	ProjectID    string          `json:"projectId"`
 	IssueID      string          `json:"issueId,omitempty"`
 	Kind         string          `json:"kind"`
 	Harness      string          `json:"harness,omitempty"`
+	Model        string          `json:"model,omitempty"`
+	Effort       string          `json:"effort,omitempty"`
 	DisplayName  string          `json:"displayName,omitempty"`
 	Activity     sessionActivity `json:"activity"`
 	IsTerminated bool            `json:"isTerminated"`
@@ -62,6 +68,15 @@ type sessionDTO struct {
 	// foreign PRs; ordinary sessions omit it.
 	ReviewOnly bool           `json:"reviewOnly,omitempty"`
 	PRs        []sessionPRDTO `json:"prs"`
+
+	// StatusReadiness is the daemon's verdict on Status and Activity: ready,
+	// checking or unavailable.
+	StatusReadiness string `json:"statusReadiness,omitempty"`
+	ProvisionState  string `json:"provisionState,omitempty"`
+	// LastUserMessageAt is when the session last received a person's direction.
+	LastUserMessageAt *time.Time `json:"lastUserMessageAt,omitempty"`
+	// TerminalHandleID is the runtime terminal this session's pane attaches to.
+	TerminalHandleID string `json:"terminalHandleId,omitempty"`
 }
 
 type sessionActivity struct {
@@ -170,6 +185,8 @@ type claimPRResponse struct {
 }
 
 type sessionListEntry struct {
+	TurnFailure *domain.TurnFailure `json:"turnFailure,omitempty"`
+
 	ID             string          `json:"id"`
 	ProjectID      string          `json:"projectId"`
 	Role           string          `json:"role"`
@@ -178,6 +195,8 @@ type sessionListEntry struct {
 	Activity       string          `json:"activity,omitempty"`
 	IssueID        string          `json:"issueId,omitempty"`
 	Harness        string          `json:"harness,omitempty"`
+	Model          string          `json:"model,omitempty"`
+	Effort         string          `json:"effort,omitempty"`
 	Branch         string          `json:"branch,omitempty"`
 	PRs            []sessionListPR `json:"prs"`
 	IsTerminated   bool            `json:"isTerminated"`
@@ -208,6 +227,7 @@ func newSessionCommand(ctx *commandContext) *cobra.Command {
 	}
 	cmd.AddCommand(newSessionListCommand(ctx))
 	cmd.AddCommand(newSessionTopCommand(ctx))
+	cmd.AddCommand(newSessionAuditCommand(ctx))
 	cmd.AddCommand(newSessionGetCommand(ctx))
 	cmd.AddCommand(newSessionKillCommand(ctx))
 	cmd.AddCommand(newSessionRestoreCommand(ctx))
@@ -216,6 +236,7 @@ func newSessionCommand(ctx *commandContext) *cobra.Command {
 	cmd.AddCommand(newSessionResumeAgentCommand(ctx))
 	cmd.AddCommand(newSessionRenameCommand(ctx))
 	cmd.AddCommand(newSessionCleanupCommand(ctx))
+	cmd.AddCommand(newSessionArchiveCommand(ctx))
 	cmd.AddCommand(newSessionClaimPRCommand(ctx))
 	cmd.AddCommand(newSessionSwitchAgentCommand(ctx))
 	cmd.AddCommand(newSessionAgentSwitchCommand(ctx))
@@ -921,8 +942,11 @@ func sessionListEntries(sessions []sessionDTO, summaries map[string][]sessionPRS
 			DisplayName:    sess.DisplayName,
 			Status:         sess.Status,
 			Activity:       sess.Activity.State,
+			TurnFailure:    sess.TurnFailure,
 			IssueID:        sess.IssueID,
 			Harness:        sess.Harness,
+			Model:          sess.Model,
+			Effort:         sess.Effort,
 			Branch:         sess.Branch,
 			PRs:            listPRsForSession(sess, summaries[sess.ID]),
 			IsTerminated:   sess.IsTerminated,
@@ -978,6 +1002,17 @@ func cleanupLabel(sess sessionDTO, scopedProject string) string {
 	return sess.ID
 }
 
+// sessionActivityLabel shows a diagnosis without pretending a retry is scheduled.
+func sessionActivityLabel(s sessionDTO) string {
+	if f := s.TurnFailure; !s.IsTerminated && s.Harness == string(domain.HarnessClaudeCode) &&
+		(s.StatusReadiness == "" || s.StatusReadiness == "ready") && s.Activity.State == "idle" &&
+		f != nil && f.Class == domain.TurnFailureClassDNS && f.Status == domain.TurnDiagIdentified &&
+		f.Code == 0 && f.Reason == "" {
+		return "Needs attention (ENOTFOUND)"
+	}
+	return s.Activity.State
+}
+
 func writeSessionList(cmd *cobra.Command, sessions []sessionDTO, summaries map[string][]sessionPRSummaryDTO, hiddenTerminatedCount, hiddenOrchestratorCount int, now time.Time) error {
 	out := cmd.OutOrStdout()
 	if len(sessions) == 0 {
@@ -998,12 +1033,12 @@ func writeSessionList(cmd *cobra.Command, sessions []sessionDTO, summaries map[s
 				if _, err := fmt.Fprintf(table, "%s:\n", currentProject); err != nil {
 					return err
 				}
-				if _, err := fmt.Fprintln(table, "  SESSION\tROLE\tBRANCH\tPR\tCI\tREVIEW\tTHREADS\tACTIVITY\tAGE"); err != nil {
+				if _, err := fmt.Fprintln(table, "  SESSION\tROLE\tHARNESS\tMODEL\tEFFORT\tBRANCH\tPR\tCI\tREVIEW\tTHREADS\tACTIVITY\tAGE"); err != nil {
 					return err
 				}
 			}
 			pr, ci, review, threads := sessionPRColumns(sess, summaries[sess.ID])
-			if _, err := fmt.Fprintf(table, "  %s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", sess.ID, sessionRole(sess), emptyDash(sess.Branch), pr, ci, review, threads, emptyDash(sess.Activity.State), sessionAge(now, sess.Activity.LastActivityAt)); err != nil {
+			if _, err := fmt.Fprintf(table, "  %s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", sess.ID, sessionRole(sess), emptyDash(sess.Harness), emptyDash(sess.Model), emptyDash(sess.Effort), emptyDash(sess.Branch), pr, ci, review, threads, emptyDash(sessionActivityLabel(sess)), sessionAge(now, sess.Activity.LastActivityAt)); err != nil {
 				return err
 			}
 		}
@@ -1072,8 +1107,10 @@ func writeSessionDetails(cmd *cobra.Command, sess sessionDTO) error {
 		{"name", sess.DisplayName},
 		{"role", sessionRole(sess)},
 		{"status", sess.Status},
-		{"activity", sess.Activity.State},
+		{"activity", sessionActivityLabel(sess)},
 		{"harness", sess.Harness},
+		{"model", sess.Model},
+		{"effort", sess.Effort},
 		{"issue", sess.IssueID},
 		{"branch", sess.Branch},
 		{"terminated", fmt.Sprintf("%t", sess.IsTerminated)},
