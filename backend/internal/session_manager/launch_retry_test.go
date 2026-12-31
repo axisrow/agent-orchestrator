@@ -684,3 +684,55 @@ func TestAutoRestartStableRecovery(t *testing.T) {
 		}
 	})
 }
+
+func TestAutoRestartManualResumeInvalidatesOldCountdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, st, _ := newChatManager(t, &recordingLauncher{})
+		queue := deferredBackground(m)
+		rec := seededExitedSession(t, st)
+		starts := 0
+		m.launchRetryResume = func(_ context.Context, id domain.SessionID, attempt int) (RestoreResult, error) {
+			starts++
+			if attempt != starts {
+				t.Fatalf("resume %d used attempt %d", starts, attempt)
+			}
+			current := st.sessions[id]
+			current.Metadata.ControllerGeneration = fmt.Sprintf("exit-%d", starts)
+			current.Activity.LastActivityAt = m.clock()
+			st.sessions[id] = current
+			return RestoreResult{Session: current}, nil
+		}
+
+		// A manual resume clears the episode during backoff. Its worker
+		// exits too, and the next sweep reserves a fresh attempt one.
+		if err := m.AutoRestartLaunches(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.clearLaunchRetry(t.Context(), rec.ID); err != nil {
+			t.Fatal(err)
+		}
+		rec.Metadata.ControllerGeneration = "manual"
+		st.sessions[rec.ID] = rec
+		if err := m.AutoRestartLaunches(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if len(*queue) != 2 {
+			t.Fatalf("queued=%d, want old and new countdowns", len(*queue))
+		}
+		old := (*queue)[0]
+		*queue = (*queue)[1:]
+		old()
+		time.Sleep(launchRetryBackoff[0])
+		if err := m.AutoRestartLaunches(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if starts != 0 || len(*queue) != 1 {
+			t.Fatalf("obsolete countdown: starts=%d queued=%d, want 0 and 1", starts, len(*queue))
+		}
+		drainDeferred(queue)
+		state := st.sessions[rec.ID].ProvisionAttempts
+		if starts != launchRetryLimit || state == nil || !state.Done || state.Attempts != launchRetryLimit {
+			t.Fatalf("starts=%d state=%+v, want one exhausted episode", starts, state)
+		}
+	})
+}

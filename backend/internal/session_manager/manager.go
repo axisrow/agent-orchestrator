@@ -555,7 +555,7 @@ type Manager struct {
 	// this set only de-duplicates scheduling across the failure hook and the
 	// sweep, and dies with the daemon (the sweep re-arms from the row).
 	launchRetryMu      sync.Mutex
-	launchRetryPending map[domain.SessionID]bool
+	launchRetryPending map[domain.SessionID]*launchRetryClaim
 	// launchRetryResume replaces the supervisor's resume call. Nil in
 	// production; tests stub it to drive the state machine deterministically.
 	launchRetryResume func(ctx context.Context, id domain.SessionID, attempt int) (RestoreResult, error)
@@ -1099,7 +1099,7 @@ func New(d Deps) *Manager {
 		taskPreparations:               make(map[domain.TaskPreparationToken]*taskPreparation),
 		taskNamingSlots:                make(chan struct{}, 4),
 		asyncChatSpawns:                make(map[domain.SessionID]*asyncChatSpawnRun),
-		launchRetryPending:             make(map[domain.SessionID]bool),
+		launchRetryPending:             make(map[domain.SessionID]*launchRetryClaim),
 		relaunchFailures:               make(map[domain.SessionID]struct{}),
 		taskPreparationTTL:             defaultTaskPreparationTTL,
 		openTranscriptFile:             os.Open,
