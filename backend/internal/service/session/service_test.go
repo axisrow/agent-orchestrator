@@ -65,7 +65,10 @@ func (f *fakeAgentReadiness) RecheckAgent(agentID string) {
 	f.rechecks = append(f.rechecks, agentID)
 }
 
+func (f *fakeStore) ListRunningQARuns(context.Context) ([]domain.QARun, error) { return f.qaRuns, nil }
+
 type fakeStore struct {
+	qaRuns              []domain.QARun
 	cleanupFacts        map[domain.SessionID]domain.SessionCleanupRecord
 	sessions            map[domain.SessionID]domain.SessionRecord
 	getSessionErr       error
@@ -4896,12 +4899,15 @@ func TestClaimRowsFromSCMSnapshotsSessionReviewPolicy(t *testing.T) {
 		PR: ports.SCMPRObservation{URL: "https://github.com/acme/repo/pull/7", Number: 7},
 		Review: ports.SCMReviewObservation{
 			Reviews: []ports.SCMReviewSummaryObservation{{ID: "r1", State: string(domain.ReviewChangesRequest), Body: "review body"}},
-			Threads: []ports.SCMReviewThreadObservation{{ID: "t1", IsBot: true, Comments: []ports.SCMReviewCommentObservation{{ID: "c1", Author: "human", IsBot: false, Body: "inline comment"}}}},
+			Threads: []ports.SCMReviewThreadObservation{{ID: "t1", Outdated: true, IsBot: true, Comments: []ports.SCMReviewCommentObservation{{ID: "c1", Author: "human", IsBot: false, Body: "inline comment"}}}},
 		},
 	}
 	for _, autoInject := range []bool{false, true} {
 		t.Run(fmt.Sprintf("auto_inject_%t", autoInject), func(t *testing.T) {
-			_, _, reviews, _, comments := claimRowsFromSCM("mer-1", obs, ports.ReviewWriteReplace, now, domain.SessionRecord{AutoInjectReview: autoInject})
+			_, _, reviews, threads, comments := claimRowsFromSCM("mer-1", obs, ports.ReviewWriteReplace, now, domain.SessionRecord{AutoInjectReview: autoInject})
+			if len(threads) != 1 || !threads[0].Outdated || threads[0].Resolved {
+				t.Fatalf("outdated thread: %+v", threads)
+			}
 			if len(reviews) != 1 || reviews[0].AutoInjectReview != autoInject {
 				t.Fatalf("reviews = %+v, want policy %t", reviews, autoInject)
 			}
@@ -5516,13 +5522,12 @@ func TestListPRsOrdersActiveBeforeClosedThenUpdatedDesc(t *testing.T) {
 	st := newFakeStore()
 	st.sessions["mer-1"] = domain.SessionRecord{ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker}
 	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
-	st.pr = map[domain.SessionID]domain.PRFacts{}
-	stList := &multiPRFakeStore{fakeStore: st, prs: []domain.PullRequest{
-		{URL: "closed-new", SessionID: "mer-1", Number: 1, Closed: true, UpdatedAt: now.Add(2 * time.Hour)},
-		{URL: "open-old", SessionID: "mer-1", Number: 2, UpdatedAt: now},
-		{URL: "open-new", SessionID: "mer-1", Number: 3, UpdatedAt: now.Add(time.Hour)},
-	}}
-	got, err := (&Service{store: stList}).ListPRs(context.Background(), "mer-1")
+	st.prFacts["mer-1"] = []domain.PRFacts{
+		{URL: "closed-new", Number: 1, Closed: true, UpdatedAt: now.Add(2 * time.Hour)},
+		{URL: "open-old", Number: 2, UpdatedAt: now},
+		{URL: "open-new", Number: 3, UpdatedAt: now.Add(time.Hour)},
+	}
+	got, err := (&Service{store: st}).ListPRs(context.Background(), "mer-1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -6331,7 +6336,7 @@ func TestToSessionWithFactsRemapsTransferredAliasReviewRuns(t *testing.T) {
 		CreatedAt: rec.UpdatedAt,
 	}}
 
-	sess := (&Service{store: st, clock: func() time.Time { return rec.UpdatedAt.Add(2 * time.Minute) }}).toSessionWithFacts(context.Background(), rec, st.prFacts[rec.ID], st.reviewRuns[rec.ID], false, "", nil)
+	sess := (&Service{store: st, clock: func() time.Time { return rec.UpdatedAt.Add(2 * time.Minute) }}).toSessionWithFacts(context.Background(), rec, st.prFacts[rec.ID], st.reviewRuns[rec.ID], false, "", nil, false)
 	if sess.KanbanColumn != "validating" {
 		t.Fatalf("column = %q, want validating", sess.KanbanColumn)
 	}
@@ -6386,7 +6391,7 @@ func TestToSessionWithFactsCanonicalAliasRunSupersedesOlderAliasRun(t *testing.T
 		},
 	}
 
-	sess := (&Service{store: st, clock: func() time.Time { return rec.UpdatedAt.Add(2 * time.Minute) }}).toSessionWithFacts(context.Background(), rec, st.prFacts[rec.ID], st.reviewRuns[rec.ID], false, "", nil)
+	sess := (&Service{store: st, clock: func() time.Time { return rec.UpdatedAt.Add(2 * time.Minute) }}).toSessionWithFacts(context.Background(), rec, st.prFacts[rec.ID], st.reviewRuns[rec.ID], false, "", nil, false)
 	if sess.KanbanColumn != "needs_review" {
 		t.Fatalf("column = %q, want needs_review", sess.KanbanColumn)
 	}
@@ -6779,5 +6784,61 @@ func TestResumeAgentMapsRelaunchFailureToConflict(t *testing.T) {
 	_, _ = svc.ResumeAgent(context.Background(), "mer-1")
 	if len(sink.events) != 2 {
 		t.Fatalf("a client that left mid-relaunch is not a failure to count; events = %#v", sink.events)
+	}
+}
+
+func TestRequiredQAWaitFollowsWorkerAndHead(t *testing.T) {
+	st := newFakeStore()
+	st.sessions["worker"] = domain.SessionRecord{ID: "worker", Kind: domain.KindWorker, ProjectID: "project", Activity: domain.Activity{State: domain.ActivityIdle}}
+	st.projects["project"] = domain.ProjectRecord{Config: domain.ProjectConfig{QAMode: "manual"}}
+	st.prFacts["worker"] = []domain.PRFacts{{URL: "other", Number: 1, HeadSHA: "a"}, {URL: "target", Number: 2, HeadSHA: "b"}}
+	run := domain.QARun{ID: "qa-1", SessionID: "worker", QASessionID: "tester", PRURL: "target", TargetSHA: "b", Status: domain.ReviewRunRunning, CreatedAt: time.Now().UTC()}
+	svc := &Service{store: st}
+	check := func(want bool) {
+		t.Helper()
+		rows, err := svc.List(context.Background(), ListFilter{ProjectID: "project"})
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("rows=%d err=%v", len(rows), err)
+		}
+		one, err := svc.Get(context.Background(), "worker")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range []domain.Session{rows[0], one} {
+			wait := row.QAWait
+			if (wait != nil) != want || wait != nil && (wait.PRURL != run.PRURL || wait.RunID != run.ID || wait.QASessionID != "tester" || wait.PRNumber != 2 || !wait.StartedAt.Equal(run.CreatedAt)) {
+				t.Fatalf("wait=%+v want=%v", wait, want)
+			}
+		}
+	}
+	st.qaRuns = []domain.QARun{run}
+	check(true)
+	st.qaRuns = nil
+	check(false)
+	st.qaRuns = []domain.QARun{run}
+	st.qaRuns[0].SessionID = "another"
+	check(false)
+	st.qaRuns[0] = run
+	st.prFacts["worker"][1].HeadSHA = "new"
+	check(false)
+	st.prFacts["worker"][1].HeadSHA = "b"
+	st.projects["project"] = domain.ProjectRecord{}
+	check(false)
+}
+
+func TestSessionListKeepsEachPRLane(t *testing.T) {
+	st := newFakeStore()
+	st.sessions["worker"] = domain.SessionRecord{ID: "worker", Kind: domain.KindWorker, ProjectID: "project", AutoInjectCI: true}
+	st.prFacts["worker"] = []domain.PRFacts{
+		{URL: "a", Number: 7, CI: domain.CIFailing, Mergeability: domain.MergeUnstable},
+		{URL: "b", Number: 8, CI: domain.CIPassing, Mergeability: domain.MergeMergeable},
+	}
+	rows, err := (&Service{store: st}).List(context.Background(), ListFilter{ProjectID: "project"})
+	if err != nil || len(rows) != 1 || len(rows[0].PRs) != 2 {
+		t.Fatalf("rows=%v err=%v", rows, err)
+	}
+	row := rows[0]
+	if row.KanbanColumn != domain.KanbanReady || row.PRs[0].KanbanColumn != domain.KanbanValidating || row.PRs[1].KanbanColumn != domain.KanbanReady {
+		t.Fatalf("session=%s PRs=%+v", row.KanbanColumn, row.PRs)
 	}
 }

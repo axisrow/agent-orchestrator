@@ -330,6 +330,13 @@ type AgentInterfaceHandoffHistoryProbe interface {
 	) (bool, error)
 }
 
+// AgentUpdateHistoryProbe checks whether a running terminal's persisted
+// history is readable and belongs to the launch before an update stops it.
+// An inconclusive check must keep the worker running.
+type AgentUpdateHistoryProbe interface {
+	NativeHistoryReadyForUpdate(ctx context.Context, session SessionRef, nativeConversationID string, env map[string]string) (bool, error)
+}
+
 // AgentInterfaceHandoffStorageBridge is an OPTIONAL capability for adapters
 // whose native conversation files live in interface-specific storage roots.
 // Session Manager calls it only after the source controller is stopped.
@@ -561,6 +568,8 @@ type TerminalActivityDetector interface {
 type TurnEnd struct {
 	At      time.Time
 	Message string
+	// FailureClass is a sanitized adapter-verified diagnostic; never provider text.
+	FailureClass string
 	// Interrupted marks a turn the user interrupted (Esc) rather than one
 	// that ended on an error.
 	Interrupted bool
@@ -582,6 +591,12 @@ type TranscriptTurnEndDetector interface {
 	// later turn has started. ok is false while the newest turn is still
 	// running, and for a transcript that is missing or not the harness's own.
 	LastTurnEnd(ctx context.Context, transcriptPath string) (end TurnEnd, ok bool, err error)
+}
+
+// TerminalRefusalDetector extracts sanitized refusal evidence from the same
+// frame that proved waiting_input. It must never return terminal text.
+type TerminalRefusalDetector interface {
+	TerminalRefusal(output string, observedAt time.Time) *domain.TurnFailure
 }
 
 // TerminalActivityOptions lets an adapter declare how the shared observer

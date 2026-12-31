@@ -28,11 +28,15 @@ import (
 // loopback API, it is not cryptographic proof of worker authorship. Reports do
 // not mutate or derive authoritative session status.
 type CreateReportRequest struct {
-	SessionID string                `json:"sessionId"`
-	State     string                `json:"state,omitempty" enum:"checkpoint,needs_input,stuck,done"`
-	Note      string                `json:"note,omitempty" maxLength:"1000"`
-	Message   string                `json:"message,omitempty" maxLength:"1000"`
-	Outputs   []ReportOutputRequest `json:"outputs,omitempty"`
+	SessionID     string `json:"sessionId"`
+	State         string `json:"state,omitempty" enum:"checkpoint,needs_input,stuck,done,blocked,waiting"`
+	WaitFor       string `json:"waitFor,omitempty"`
+	WaitCondition string `json:"waitCondition,omitempty"`
+	RequestID     string `json:"requestId,omitempty" maxLength:"128"`
+
+	Note    string                `json:"note,omitempty" maxLength:"1000"`
+	Message string                `json:"message,omitempty" maxLength:"1000"`
+	Outputs []ReportOutputRequest `json:"outputs,omitempty"`
 }
 
 // ReportOutputRequest is one ordered structured output reference.
@@ -58,6 +62,9 @@ type ReportOutputResponse struct {
 // ReportResponse is one persisted worker claim. Delivery fields surface the
 // outbox state for the fork's developer-mode board indicator.
 type ReportResponse struct {
+	WaitCondition      string                 `json:"waitCondition,omitempty"`
+	WaitUntil          *time.Time             `json:"waitUntil,omitempty"`
+	WaitExpired        bool                   `json:"waitExpired,omitempty"`
 	RecipientSessionID string                 `json:"recipientSessionId,omitempty"`
 	ID                 string                 `json:"id"`
 	SessionID          string                 `json:"sessionId"`
@@ -1376,6 +1383,7 @@ type DelegateTaskResponse struct {
 
 // SessionPRFacts is the pull-request read shape returned under session PR routes.
 type SessionPRFacts struct {
+	KanbanColumn   domain.KanbanColumn   `json:"kanbanColumn,omitempty" enum:"validating,needs_review,ready"`
 	URL            string                `json:"url"`
 	Number         int                   `json:"number"`
 	State          string                `json:"state" enum:"draft,open,merged,closed"`
@@ -1727,6 +1735,7 @@ type CancelPRSubscriptionResponse struct {
 // state-only semantics.
 // AgentSessionID may arrive without State on metadata-only SessionStart hooks.
 type SetActivityRequest struct {
+	CIWatchURL                   string                              `json:"ciWatchUrl,omitempty" maxLength:"256" description:"GitHub Actions run explicitly watched by a background shell. Never a command or its output."`
 	ObservedAt                   time.Time                           `json:"observedAt,omitempty" description:"Time the local hook process observed the event, before delivery to the daemon."`
 	State                        string                              `json:"state,omitempty" enum:"active,idle,waiting_input,blocked,exited" description:"Agent activity state reported by an agent hook. Optional for metadata-only hooks."`
 	Event                        string                              `json:"event,omitempty" description:"AO hook sub-command that produced this state (e.g. post-tool-use)."`
@@ -2893,7 +2902,11 @@ func (r *SetChatViewRequest) UnmarshalJSON(data []byte) error {
 
 // SendConversationMessageRequest is a message for a Chat session's agent.
 type SendConversationMessageRequest struct {
-	Text string `json:"text"`
+	// RequireIdle refuses delivery instead of queueing behind another turn.
+	RequireIdle bool `json:"requireIdle,omitempty"`
+	// SenderSessionID identifies an automation sender for idle-only delivery.
+	SenderSessionID string `json:"senderSessionId,omitempty"`
+	Text            string `json:"text"`
 	// ClientMessageID makes delivery idempotent. A retry carrying the same value
 	// must not produce a second provider turn.
 	ClientMessageID string                                `json:"clientMessageId,omitempty"`
@@ -3288,7 +3301,8 @@ type ConversationActivityResponse struct {
 
 // ConversationSnapshotResponse is the durable read model a client bootstraps from.
 type ConversationSnapshotResponse struct {
-	ContinueTurnID string `json:"continueTurnId"`
+	SupportsRequireIdle bool   `json:"supportsRequireIdle,omitempty"`
+	ContinueTurnID      string `json:"continueTurnId"`
 	// SupportsExcerpts advertises daemon-owned source verification separately from
 	// provider capabilities. Older daemons silently ignore the excerpts input.
 	SupportsExcerpts           bool   `json:"supportsExcerpts,omitempty"`

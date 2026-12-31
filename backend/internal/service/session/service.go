@@ -40,6 +40,7 @@ type Store interface {
 	ListSessions(ctx context.Context, project domain.ProjectID) ([]domain.SessionRecord, error)
 	ListAllSessions(ctx context.Context) ([]domain.SessionRecord, error)
 	GetActiveAgentSwitch(ctx context.Context, sessionID domain.SessionID) (domain.AgentSwitch, bool, error)
+	ListRunningQARuns(ctx context.Context) ([]domain.QARun, error)
 	ListActiveAgentSwitches(ctx context.Context) ([]domain.AgentSwitch, error)
 	RenameSession(ctx context.Context, id domain.SessionID, displayName string, updatedAt time.Time) (bool, error)
 	RenameSessionIfDisplayName(ctx context.Context, id domain.SessionID, currentDisplayName, displayName string, updatedAt time.Time) (bool, error)
@@ -229,6 +230,7 @@ type outputTypeReconciler interface {
 // session operations to the internal sessionmanager.Manager and owns read-model
 // assembly, including user-facing display status derivation.
 type Service struct {
+	ciWatches ciWatchCache
 	manager   commander
 	store     Store
 	prClaimer ports.PRClaimer
@@ -476,6 +478,9 @@ func (s *Service) Spawn(ctx context.Context, cfg ports.SpawnConfig) (domain.Sess
 // of a refused request finds nothing to replay, so it cannot create a
 // duplicate either.
 func (s *Service) guardRoute(cfg ports.SpawnConfig) error {
+	if cfg.ManualClaude && (s.hostRole.WithDefault() != domain.HostRoleQAOnly || cfg.TaskRole != domain.TaskRoleQA || cfg.TargetHostID == "" || cfg.ProjectID == "" || cfg.Kind != domain.KindWorker || cfg.Harness != domain.HarnessClaudeCode || cfg.RequestedMode != domain.SessionModeTUI || cfg.Prompt != "") {
+		return apierr.Invalid("MANUAL_TASK_REFUSED", "A manual Claude Code task requires an explicitly addressed QA project", nil)
+	}
 	if !cfg.TaskRole.Valid() {
 		return apierr.Invalid("TASK_ROLE_INVALID", fmt.Sprintf("unknown taskRole %q: must be implementation or qa", string(cfg.TaskRole)), nil)
 	}
@@ -1549,17 +1554,19 @@ func (s *Service) List(ctx context.Context, filter ListFilter) ([]domain.Session
 		}
 	}
 	watchedPRs := s.watchedPRURLsForSessions(ctx, ids)
+	awaitingUser := s.sessionsAwaitingUser(ctx, filtered)
 	out := make([]domain.Session, 0, len(filtered))
 	for _, rec := range filtered {
 		facts, found := cleanupBySession[rec.ID]
-		sess := s.toSessionWithFacts(ctx, rec, prsBySession[rec.ID], runsBySession[rec.ID], interrupted[rec.ID], currentWorkspaceCleanup(rec, facts, found), watchedPRs[rec.ID])
-		stalled, silentForMs, inflight := deriveTurnStall(rec, conversationLife[rec.ID], s.now(), s.turnStallAfter)
+		sess := s.toSessionWithFacts(ctx, rec, prsBySession[rec.ID], runsBySession[rec.ID], interrupted[rec.ID], currentWorkspaceCleanup(rec, facts, found), watchedPRs[rec.ID], awaitingUser[rec.ID])
+		stalled, silentForMs, inflight := deriveTurnStall(sess.SessionRecord, conversationLife[rec.ID], s.now(), s.turnStallAfter)
 		applyTurnStall(&sess, stalled, silentForMs, inflight)
 		if agentSwitch, ok := activeBySession[rec.ID]; ok {
 			sess.ActiveAgentSwitch = &agentSwitch
 		}
 		out = append(out, sess)
 	}
+	s.attachQAWaits(ctx, out)
 	if s.statusRecoveryRevision() != recoveryRevision {
 		for i := range out {
 			out[i].StatusReadiness = "checking"
@@ -1652,7 +1659,7 @@ func (s *Service) Get(ctx context.Context, id domain.SessionID) (domain.Session,
 	return sess, nil
 }
 
-func (s *Service) toSessionWithFacts(ctx context.Context, rec domain.SessionRecord, prs []domain.PRFacts, runs []domain.CurrentHeadReviewRun, interrupted bool, cleanup domain.WorkspaceDisposition, watchedPRs map[string]bool) domain.Session {
+func (s *Service) toSessionWithFacts(ctx context.Context, rec domain.SessionRecord, prs []domain.PRFacts, runs []domain.CurrentHeadReviewRun, interrupted bool, cleanup domain.WorkspaceDisposition, watchedPRs map[string]bool, awaitingUser bool) domain.Session {
 	markWatchedPRs(prs, watchedPRs)
 	// A row created before artifact_dir existed carries it as '' (the
 	// migration's default) even though session_manager always prompts the
@@ -1704,16 +1711,20 @@ func (s *Service) toSessionWithFacts(ctx context.Context, rec domain.SessionReco
 	// the no-signal rule, and two reads could put them either side of its grace
 	// period and have the card contradict its own status.
 	now := s.now()
+	recorded := rec
+	if awaitingUser && canAwaitUser(rec) {
+		rec.Activity.State = domain.ActivityWaitingInput
+	}
 	// rec.OutputType is the persisted column (lifecycle.Manager.
 	// ReconcileSessionOutputType is the sole writer); it is deliberately not
 	// recomputed here so the API and Kanban see the same durable
 	// classification rather than a value that can differ read to read.
-	presentation := deriveKanbanPresentation(rec, prs, runs, interrupted, now, s.harnessSignals(rec.Harness))
+	presentation, prs := deriveKanbanPresentation(rec, prs, runs, interrupted, now, s.harnessSignals(rec.Harness))
 	readiness := "ready"
 	if recovery, ok := s.manager.(interface {
 		SessionStatusReadiness(domain.SessionRecord) string
 	}); ok {
-		readiness = recovery.SessionStatusReadiness(rec)
+		readiness = recovery.SessionStatusReadiness(recorded)
 	}
 	return domain.Session{
 		SessionRecord:    rec,
@@ -1721,13 +1732,16 @@ func (s *Service) toSessionWithFacts(ctx context.Context, rec domain.SessionReco
 		StatusReadiness:  readiness,
 		ChatProviderPreserved: rec.Mode == domain.SessionModeChat && !rec.IsTerminated &&
 			s.chatProviderPreserved != nil && s.chatProviderPreserved(rec.ID),
-		Status:           deriveStatus(rec, prs, runs, now, s.harnessSignals(rec.Harness)),
-		SCMStatus:        deriveSCMStatus(prs, runs),
-		KanbanColumn:     presentation.Column,
-		DisplayStatus:    presentation.DisplayStatus,
-		TerminalHandleID: rec.Metadata.RuntimeHandleID,
-		ArtifactFiles:    artifactFiles,
-		PRs:              prs,
+		Status:            deriveStatus(rec, prs, runs, now, s.harnessSignals(rec.Harness)),
+		SCMStatus:         deriveSCMStatus(prs, runs),
+		QuotaResetState:   deriveQuotaResetState(recorded, now),
+		StackMergeGateURL: stackMergeGate(prs, runs),
+		WatchedCI:         s.watchedCI(ctx, rec, prs),
+		KanbanColumn:      presentation.Column,
+		DisplayStatus:     presentation.DisplayStatus,
+		TerminalHandleID:  rec.Metadata.RuntimeHandleID,
+		ArtifactFiles:     artifactFiles,
+		PRs:               prs,
 	}
 }
 
@@ -2094,10 +2108,13 @@ func (s *Service) toSession(ctx context.Context, rec domain.SessionRecord) (doma
 		return domain.Session{}, fmt.Errorf("conversation liveness %s: %w", rec.ID, err)
 	}
 	watched := s.watchedPRURLsForSessions(ctx, []domain.SessionID{rec.ID})
-	sess := s.toSessionWithFacts(ctx, rec, prs, runs, interrupted[rec.ID], cleanup, watched[rec.ID])
-	stalled, silentForMs, inflight := deriveTurnStall(rec, conversationLife[rec.ID], s.now(), s.turnStallAfter)
+	awaitingUser := s.sessionsAwaitingUser(ctx, []domain.SessionRecord{rec})
+	sess := s.toSessionWithFacts(ctx, rec, prs, runs, interrupted[rec.ID], cleanup, watched[rec.ID], awaitingUser[rec.ID])
+	stalled, silentForMs, inflight := deriveTurnStall(sess.SessionRecord, conversationLife[rec.ID], s.now(), s.turnStallAfter)
 	applyTurnStall(&sess, stalled, silentForMs, inflight)
-	return sess, nil
+	single := []domain.Session{sess}
+	s.attachQAWaits(ctx, single)
+	return single[0], nil
 }
 
 // applyTurnStall lands the derived stall facts on the read model: the silence

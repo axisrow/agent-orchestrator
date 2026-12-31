@@ -14,6 +14,7 @@ export interface ManualClaudeTarget {
 export interface HostSnapshot {
 	hostId: string;
 	endpointAgent?: "claude-code";
+	taskProject?: string;
 	apiVersion: 1;
 	projects: { id: string; name: string }[];
 	sessions: { id: string; projectId: string; manual?: ManualClaudeTarget }[];
@@ -28,6 +29,8 @@ export interface SshTarget {
 	host: string;
 	port: number;
 	user: string;
+	/** Explicit read-only remote QA pilot; absent retains the local Docker bridge. */
+	profile?: "pilot" | "windows-pilot";
 }
 
 export type ReadSshHost = (target: SshTarget) => Promise<HostSnapshot | null>;
@@ -37,6 +40,8 @@ export type EndpointStatus = components["schemas"]["AgentEndpointStatus"];
 export type EndpointRequest = { action: "get" } | { action: "clear" } | { action: "save" | "models"; body: EndpointInput };
 export type EndpointReply = { endpoint: EndpointStatus } | { models: string[] } | { code: string; requestId?: string };
 export type SshEndpoint = (target: SshTarget, hostId: string, request: EndpointRequest) => Promise<EndpointReply | null>;
+export type SshTaskReply = { sessionId: string } | { code: string };
+export type SshTask = (target: SshTarget, hostId: string, projectId: string, requestId: string) => Promise<SshTaskReply | null>;
 
 // One opened bridge carries one session's terminal frames in both directions.
 export interface SshTerminalBridge {

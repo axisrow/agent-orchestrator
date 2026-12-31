@@ -12,6 +12,7 @@ import (
 // PRFacts is the per-session PR snapshot the status derivation reads from the
 // pr table.
 type PRFacts struct {
+	KanbanColumn   KanbanColumn `json:"-"` // Derived per PR on session reads.
 	URL            string
 	Number         int
 	Draft          bool
@@ -162,6 +163,7 @@ func IsActionableReviewComment(resolved, isBot bool, file string, line int) bool
 
 // PullRequestReviewThread is one normalized review thread for a pull request.
 type PullRequestReviewThread struct {
+	Outdated     bool
 	ThreadID     string
 	Path         string
 	Line         int

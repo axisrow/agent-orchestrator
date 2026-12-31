@@ -21,6 +21,7 @@ const (
 // Config controls activity reconciliation polling.
 type Config struct {
 	Tick        time.Duration
+	StartDelay  time.Duration
 	StaleAfter  time.Duration
 	OutputLines int
 	// StaleActiveTo bounds how long a durable active state may persist with
@@ -50,6 +51,7 @@ type Observer struct {
 	runtime       outputReader
 	agents        ports.AgentResolver
 	tick          time.Duration
+	startDelay    time.Duration
 	staleAfter    time.Duration
 	outputLines   int
 	staleActiveTo time.Duration
@@ -65,6 +67,7 @@ func New(sessions sessionSource, sink activitySink, runtime outputReader, agents
 		runtime:       runtime,
 		agents:        agents,
 		tick:          cfg.Tick,
+		startDelay:    cfg.StartDelay,
 		staleAfter:    cfg.StaleAfter,
 		outputLines:   cfg.OutputLines,
 		staleActiveTo: cfg.StaleActiveTo,
@@ -99,7 +102,7 @@ func New(sessions sessionSource, sink activitySink, runtime outputReader, agents
 
 // Start runs polling until the context is canceled.
 func (o *Observer) Start(ctx context.Context) <-chan struct{} {
-	return observe.StartPollLoop(ctx, o.tick, o.Poll, o.logger, "activity observer")
+	return observe.StartStaggeredPollLoop(ctx, o.tick, o.startDelay, o.Poll, o.logger, "activity observer")
 }
 
 // Poll performs one activity reconciliation pass.
@@ -181,8 +184,12 @@ func (o *Observer) reconcileTerminal(ctx context.Context, session domain.Session
 	if nativeDecisionCards && session.Activity.State == domain.ActivityBlocked && (state == domain.ActivityActive || state == domain.ActivityIdle) {
 		event = "permission-resolved"
 	}
+	var failure *domain.TurnFailure
 	if state == domain.ActivityWaitingInput {
 		event = "terminal-waiting-input"
+		if reader, ok := agent.(ports.TerminalRefusalDetector); ok && session.Metadata.TurnFailure == nil {
+			failure = reader.TerminalRefusal(output, now)
+		}
 	}
 	err = o.sink.ApplyActivitySignal(ctx, session.ID, ports.ActivitySignal{
 		Valid:            true,
@@ -190,6 +197,7 @@ func (o *Observer) reconcileTerminal(ctx context.Context, session domain.Session
 		Timestamp:        now,
 		ExpectedRevision: &session.Revision,
 		Event:            event,
+		TurnFailure:      failure,
 		LaunchID:         session.Metadata.RuntimeLaunchID,
 	})
 	if err != nil {

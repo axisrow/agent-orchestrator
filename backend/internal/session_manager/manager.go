@@ -29,6 +29,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/orphanreap"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	aoprocess "github.com/aoagents/agent-orchestrator/backend/internal/process"
+	"github.com/aoagents/agent-orchestrator/backend/internal/prompttrace"
 	"github.com/aoagents/agent-orchestrator/backend/internal/sessionartifacts"
 	"github.com/aoagents/agent-orchestrator/backend/internal/sessionguard"
 	"github.com/aoagents/agent-orchestrator/backend/internal/skillassets"
@@ -525,6 +526,7 @@ type Manager struct {
 	taskPreparationsMu          sync.Mutex
 	taskPreparations            map[domain.TaskPreparationToken]*taskPreparation
 	taskNamingSlots             chan struct{}
+	taskNamingBurst             taskNamingBurst
 	taskPreparationTTL          time.Duration
 	// Snapshot before the listener binds; background cleanup must never reclaim
 	// a preparation opened in this daemon after the listener is live.
@@ -1179,6 +1181,7 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 	if err != nil {
 		return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn: %w", err)
 	}
+	m.taskNamingBurst.noteSpawn()
 	ctx, cancelBudget := ports.ExtendSpawnRequestBudget(ctx, postCreateBudget(0, project.Config.PostCreate))
 	defer cancelBudget()
 	standalone := cfg.ProjectID == ""
@@ -1439,6 +1442,9 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 		}
 		return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnPrompt, err)
 	}
+	if cfg.ManualClaude {
+		prompt = "" // The owner types the first turn in the native terminal.
+	}
 	promptBytes := len(prompt)
 	systemPromptBytes := len(systemPrompt)
 	systemPromptFile, err := m.prepareSystemPromptFile(id, cfg.Harness, systemPrompt)
@@ -1669,7 +1675,7 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 	}
 	m.augmentAgentRuntimeEnv(agent, env)
 	pinRuntimePermissionEnv(env, adapterConfig.Permissions)
-	if validator, ok := agent.(ports.AgentLaunchAuthValidator); ok {
+	if validator, ok := agent.(ports.AgentLaunchAuthValidator); ok && !cfg.ManualClaude {
 		status, authErr := validator.ValidateLaunchAuth(ctx, ws.Path, env)
 		if authErr != nil {
 			m.logger.Debug("spawn: launch authentication probe inconclusive; continuing",
@@ -1704,6 +1710,9 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 		return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnPromptDelivery, err)
 	}
 	afterStartPrompt := prompt
+	if cfg.ManualClaude {
+		delivery = ports.PromptDeliveryInCommand
+	}
 	if delivery == ports.PromptDeliveryAfterStart {
 		afterStartPrompt, err = buildAfterStartPrompt(ctx, agent, launchCfg)
 		if err != nil {
@@ -1726,7 +1735,13 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 		return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn %s: %w", id, err)
 	}
 	m.augmentRuntimePATHForLaunchBinary(ctx, env, argv)
-	argv, launchID, err := m.superviseAgentProcess(agent, id, env, argv)
+	var launchID string
+	if cfg.ManualClaude {
+		launchID = domain.ManualClaudeLaunchPrefix + m.newLaunchID()
+		argv, err = m.wrapAgentProcessWithLaunchID(agent, id, env, argv, launchID, true)
+	} else {
+		argv, launchID, err = m.superviseAgentProcess(agent, id, env, argv)
+	}
 	if err != nil {
 		m.rollbackSeedSpawnWorkspace(ctx, rec, ws, workspaceProject, true, false)
 		return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnSupervisor, err)
@@ -1748,10 +1763,11 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 	defer releaseCodexAdmission()
 	timings.mark("launchPrep")
 	handle, err := m.runtime.Create(ctx, ports.RuntimeConfig{
-		SessionID:     id,
-		WorkspacePath: ws.Path,
-		Argv:          argv,
-		Env:           env,
+		SessionID:               id,
+		WorkspacePath:           ws.Path,
+		Argv:                    argv,
+		Env:                     env,
+		ExitOnCommandCompletion: cfg.ManualClaude,
 	})
 	timings.mark("runtime")
 	if err != nil {
@@ -5645,6 +5661,10 @@ func (m *Manager) send(ctx context.Context, id domain.SessionID, message, client
 // sendRelaunching is send, and reports whether the delivery brought an exited
 // agent back before landing.
 func (m *Manager) sendRelaunching(ctx context.Context, id domain.SessionID, message, clientMessageID string, options ports.MessageDeliveryOptions) (relaunched bool, err error) {
+	// A session sender takes precedence over a contradictory human flag.
+	if options.SenderSessionID != "" {
+		options.AuthoredByUser = false
+	}
 	// A controller transition deliberately has a short interval with no writer.
 	// Queue internal/lifecycle sends durably instead of racing either controller
 	// or dropping coordination work; the transition worker drains this outbox
@@ -5668,12 +5688,18 @@ func (m *Manager) sendRelaunching(ctx context.Context, id domain.SessionID, mess
 	}
 
 	deliveryID := ""
-	if _, coordination := domain.CoordinationDeliveryID(message); !coordination && !options.AuthoredByUser && strings.TrimSpace(message) != "" {
+	// A sender session supplies new content, even if it quotes an old
+	// delivery. Only internal sends can already carry the transport envelope.
+	_, coordination := domain.CoordinationDeliveryID(message)
+	if (options.SenderSessionID != "" || !coordination) && !options.AuthoredByUser && strings.TrimSpace(message) != "" {
 		deliveryID = clientMessageID
 		if deliveryID == "" {
 			deliveryID = "session-send:" + m.newLaunchID()
 		}
 		message = domain.WrapSessionDelivery(deliveryID, message)
+		if options.SenderSessionID != "" {
+			m.recordPromptDelivery(id, deliveryID, prompttrace.SessionSend, options.SenderSessionID)
+		}
 	}
 	if options.InteractionAt.IsZero() {
 		options.InteractionAt = m.clock()
@@ -6917,7 +6943,12 @@ func (m *Manager) cleanupArtifactDir(id domain.SessionID) {
 	if dir == "" {
 		return
 	}
-	if err := os.RemoveAll(dir); err != nil {
+	// Spawn rollback owns only the empty reservation. A report or even
+	// an unlisted entry makes this directory ineligible for cleanup.
+	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
+		return
+	}
+	if err := os.Remove(dir); err != nil && !os.IsNotExist(err) {
 		m.logger.Warn("artifact dir cleanup failed", "session", id, "path", dir, "err", err)
 	}
 }

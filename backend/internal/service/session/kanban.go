@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"time"
 
@@ -64,13 +65,16 @@ func deriveKanbanPresentation(
 	interrupted bool,
 	now time.Time,
 	signalCapable bool,
-) contract.KanbanPresentation {
-	return contract.DeriveKanbanPresentation(
-		toContractKanbanSessionFacts(rec, interrupted, signalCapable),
-		toContractKanbanPRFacts(prs, runs),
-		now,
-		noSignalGrace,
-	)
+) (contract.KanbanPresentation, []domain.PRFacts) {
+	session := toContractKanbanSessionFacts(rec, interrupted, signalCapable)
+	facts := toContractKanbanPRFacts(prs, runs)
+	// Keep the store snapshot intact. Each link needs its own stage even
+	// when another PR wins the session's board placement.
+	rows := slices.Clone(prs)
+	for i, pr := range facts {
+		rows[i].KanbanColumn = contract.DerivePRKanbanColumn(session, pr)
+	}
+	return contract.DeriveKanbanPresentation(session, facts, now, noSignalGrace), rows
 }
 
 // toContractKanbanSessionFacts reads rec.OutputType, the persisted column
