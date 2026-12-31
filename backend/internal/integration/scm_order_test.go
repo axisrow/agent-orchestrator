@@ -73,6 +73,15 @@ func TestSCMObserverOlderSameHeadDoesNotRefreshReadiness(t *testing.T) {
 		t.Errorf("expected both rejected polls to remain pending: %+v", failures)
 	}
 
+	// The slow review refresh is now due, but the full PR/CI refresh is
+	// still backing off. Do not treat cached PR facts as fresh or clear the
+	// pending readiness failure just because the review endpoint responds.
+	now = now.Add(time.Second)
+	checkRejected(green)
+	if failures := observer.ReadinessFailures([]string{url}); failures[url].Attempts != 2 {
+		t.Errorf("review-only fallback cleared readiness: %+v", failures)
+	}
+
 	// Identical green facts are legitimate once the provider catches up.
 	now = now.Add(time.Minute)
 	green.PR.UpdatedAtProvider = now

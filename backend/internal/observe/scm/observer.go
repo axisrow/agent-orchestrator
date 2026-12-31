@@ -703,7 +703,7 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 		}
 		local := subj.known
 		if staleSameHeadSnapshot(local, obs) {
-			o.recordReadinessFailure(local.URL, now, errors.New("cannot confirm freshness of same-head PR snapshot"))
+			o.recordReadinessFailure(local.URL, now, errStaleSameHeadSnapshot)
 			markRepoRefreshFailed(subj.repo)
 			// Keep the candidate pending. Exclude it from review-only refresh
 			// too, or that fallback could mark the cached PR fresh.
@@ -915,6 +915,8 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 	}
 	return nil
 }
+
+var errStaleSameHeadSnapshot = errors.New("cannot confirm freshness of same-head PR snapshot")
 
 // Once an open head has a provider timestamp, an older or undated
 // snapshot cannot supersede it. Checks can change without moving the PR
@@ -1298,10 +1300,11 @@ func (o *Observer) logProviderRequest(stage, repository string, startedAt time.T
 // It lives only in memory: a daemon restart re-derives readiness from the
 // provider, so durability would buy nothing.
 type readinessFailure struct {
-	attempts     int
-	lastError    string
-	lastFailedAt time.Time
-	nextRetryAt  time.Time
+	attempts      int
+	lastError     string
+	lastFailedAt  time.Time
+	nextRetryAt   time.Time
+	staleSameHead bool
 }
 
 // readinessBackoff returns the retry delay after the nth consecutive failure.
@@ -1329,6 +1332,9 @@ func (o *Observer) recordReadinessFailure(prURL string, now time.Time, err error
 	if f == nil {
 		f = &readinessFailure{}
 		o.readinessFailures[prURL] = f
+	}
+	if errors.Is(err, errStaleSameHeadSnapshot) {
+		f.staleSameHead = true
 	}
 	if f.lastFailedAt.Equal(now) {
 		f.lastError = err.Error()
@@ -1366,6 +1372,15 @@ func (o *Observer) readinessBackoffActive(prURL string, now time.Time) bool {
 	defer o.readinessMu.Unlock()
 	f := o.readinessFailures[prURL]
 	return f != nil && now.Before(f.nextRetryAt) && !f.lastFailedAt.Equal(now)
+}
+
+// staleSnapshotPending keeps review-only fallback from clearing a rejected
+// same-head snapshot before a fresh provider snapshot has been obtained.
+func (o *Observer) staleSnapshotPending(prURL string) bool {
+	o.readinessMu.Lock()
+	defer o.readinessMu.Unlock()
+	f := o.readinessFailures[prURL]
+	return f != nil && f.staleSameHead
 }
 
 // ReadinessFailures reports the PRs whose readiness pipeline keeps failing,
@@ -2173,6 +2188,10 @@ func (o *Observer) refreshReviews(ctx context.Context, subjects map[string]*subj
 		}
 		pkey := keyForTrackedPR(s.known, s.repo)
 		obs, hasObs := observations[pkey]
+		if !hasObs && o.staleSnapshotPending(s.known.URL) {
+			// A review-only observation cannot re-establish failed PR/CI readiness.
+			continue
+		}
 		decision := string(s.known.Review)
 		if hasObs && obs.Review.Decision != "" {
 			decision = obs.Review.Decision
