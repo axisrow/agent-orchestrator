@@ -458,3 +458,23 @@ func TestSetRunFilePathEmptyClearsOverride(t *testing.T) {
 		t.Fatalf("expected default HOME-based registry at %s: %v", regPath, err)
 	}
 }
+
+// TestUnpinnedTestProcessCannotTouchDefaultRegistryPath pins the fail-closed
+// guard: a test binary that never called SetRunFilePath and never redirected
+// HOME must be refused the default ~/.ao resolution, so a future test that
+// forgets its isolation helper cannot silently read or overwrite the live
+// registry (the 2026-12-22 incident). Deliberately no setupHome and no
+// withRunFilePath here: HOME and overrideDir are exactly as the go test
+// process started.
+func TestUnpinnedTestProcessCannotTouchDefaultRegistryPath(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skipf("os.UserHomeDir unavailable in this environment: %v", err)
+	}
+	if err := Register(context.Background(), Entry{SessionID: "s1", PtyHostPID: 1234, PipePath: "127.0.0.1:50000", RegisteredAt: nowRFC3339()}); err == nil {
+		t.Fatalf("unpinned Register in a test binary = nil error; it would have written %s", filepath.Join(home, ".ao", "windows-pty-hosts.json"))
+	}
+	if _, err := registryFile(); err == nil {
+		t.Fatalf("unpinned registryFile() in a test binary = nil error, want refusal of %s", filepath.Join(home, ".ao", "windows-pty-hosts.json"))
+	}
+}

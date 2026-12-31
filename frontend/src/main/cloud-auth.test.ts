@@ -2,6 +2,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { app } from "electron";
 
 const ACCESS_TOKEN = `header.${Buffer.from(
   JSON.stringify({ exp: 4_102_444_800, sid: "session_123" }),
@@ -71,6 +72,7 @@ import {
   handleCloudDeepLink,
   installCloudIPC,
   readAuthStore,
+  registerCloudProtocol,
   showCloudSignInFailure,
   signOutCloud,
   writeAuthStore,
@@ -106,6 +108,34 @@ describe("native WorkOS authentication", () => {
   afterEach(async () => {
     vi.restoreAllMocks();
     await rm(dataDir, { recursive: true, force: true });
+  });
+
+  it("preserves packaged registration but never claims or releases the protocol in QA Preview", () => {
+    registerCloudProtocol();
+    expect(app.setAsDefaultProtocolClient).toHaveBeenCalledWith("ao-app");
+    vi.clearAllMocks();
+    vi.stubGlobal("__AO_QA_PREVIEW__", true);
+    try {
+      registerCloudProtocol();
+      expect(app.setAsDefaultProtocolClient).not.toHaveBeenCalled();
+      expect(app.isDefaultProtocolClient).not.toHaveBeenCalled();
+      expect(app.removeAsDefaultProtocolClient).not.toHaveBeenCalled();
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it("fails closed in QA Preview before authentication, callback exchange or store decryption", async () => {
+    vi.stubGlobal("__AO_QA_PREVIEW__", true);
+    try {
+      await expect(beginCloudSignIn(dataDir)).rejects.toThrow("disabled in this local QA Preview");
+      await expect(handleCloudDeepLink("ao-app://callback?code=code_123&state=state_123", dataDir)).resolves.toBeNull();
+      await expect(getCloudSession(dataDir)).resolves.toBeNull();
+      await expect(getCloudSessionCached(dataDir)).resolves.toBeNull();
+      await expect(getCloudAccessToken(dataDir)).resolves.toBeNull();
+      expect(mocks.getAuthorizationUrlWithPKCE).not.toHaveBeenCalled();
+      expect(mocks.authenticateWithCode).not.toHaveBeenCalled();
+      expect(mocks.openExternal).not.toHaveBeenCalled();
+      expect(mocks.decryptString).not.toHaveBeenCalled();
+    } finally { vi.unstubAllGlobals(); }
   });
 
   it("starts PKCE and exchanges the callback without an AO website", async () => {

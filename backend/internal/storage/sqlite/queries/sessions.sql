@@ -9,7 +9,7 @@ SELECT COUNT(*) > 0 FROM sessions WHERE id = ?;
 
 -- name: InsertSession :exec
 INSERT INTO sessions (
-    id, project_id, num, issue_id, kind, harness, reviewer_harness, reviewer_agent_config, auto_review_enabled, review_only, display_name,
+    id, project_id, num, issue_id, kind, harness, reviewer_harness, reviewer_agent_config, auto_review_enabled, review_only, task_role, display_name,
     activity_state, activity_last_at, first_signal_at, is_terminated,
     branch, workspace_path, workspace_repo_path, diff_base_sha, diff_base_ref, runtime_handle_id,
     runtime_launch_id, agent_session_id, agent_session_id_launch_id, native_identity_observed_at, prompt,
@@ -25,7 +25,7 @@ INSERT INTO sessions (
     provision_state, provision_error, is_task_preparation, automation_run_id, automation_launch_completed,
     client_request_id, client_request_hash
 ) VALUES (
-    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
@@ -63,6 +63,11 @@ WHERE id = ?;
 -- name: UpdateSessionModel :execrows
 UPDATE sessions
 SET model = sqlc.arg(model)
+WHERE id = sqlc.arg(id);
+
+-- name: UpdateSessionEffort :execrows
+UPDATE sessions
+SET effort = sqlc.arg(effort)
 WHERE id = sqlc.arg(id);
 
 -- name: SetSessionHibernated :execrows
@@ -289,7 +294,7 @@ SELECT id, project_id, num, issue_id, kind, harness,
     latest_user_prompt, latest_user_prompt_at, latest_interaction_at, latest_assistant_update, latest_assistant_update_at,
     conversation_checkpoint_state, conversation_checkpoint_generation, conversation_checkpoint_native_id,
     conversation_checkpoint_unsettled, conversation_checkpoint_turn_id, native_checkpoint_evidence,
-    native_transcript_path, auto_inject_review, auto_inject_ci, auto_review_enabled, review_only, model, effort, session_permissions,
+    native_transcript_path, auto_inject_review, auto_inject_ci, auto_review_enabled, review_only, task_role, model, effort, session_permissions,
     requested_output,
     provision_state, provision_error, provision_steps, provision_attempts, branch_naming, temporary_branch, is_task_preparation, automation_run_id, automation_launch_completed,
     provider_base_url, provider_model, claude_activity_facts, codex_activity_facts,
@@ -311,7 +316,7 @@ SELECT id, project_id, num, issue_id, kind, harness,
     latest_user_prompt, latest_user_prompt_at, latest_interaction_at, latest_assistant_update, latest_assistant_update_at,
     conversation_checkpoint_state, conversation_checkpoint_generation, conversation_checkpoint_native_id,
     conversation_checkpoint_unsettled, conversation_checkpoint_turn_id, native_checkpoint_evidence,
-    native_transcript_path, auto_inject_review, auto_inject_ci, auto_review_enabled, review_only, model, effort, session_permissions,
+    native_transcript_path, auto_inject_review, auto_inject_ci, auto_review_enabled, review_only, task_role, model, effort, session_permissions,
     requested_output,
     provision_state, provision_error, provision_steps, provision_attempts, branch_naming, temporary_branch, is_task_preparation, automation_run_id, automation_launch_completed,
     provider_base_url, provider_model, claude_activity_facts, codex_activity_facts,
@@ -333,7 +338,7 @@ SELECT id, project_id, num, issue_id, kind, harness,
     latest_user_prompt, latest_user_prompt_at, latest_interaction_at, latest_assistant_update, latest_assistant_update_at,
     conversation_checkpoint_state, conversation_checkpoint_generation, conversation_checkpoint_native_id,
     conversation_checkpoint_unsettled, conversation_checkpoint_turn_id, native_checkpoint_evidence,
-    native_transcript_path, auto_inject_review, auto_inject_ci, auto_review_enabled, review_only, model, effort, session_permissions,
+    native_transcript_path, auto_inject_review, auto_inject_ci, auto_review_enabled, review_only, task_role, model, effort, session_permissions,
     requested_output,
     provision_state, provision_error, provision_steps, provision_attempts, branch_naming, temporary_branch, is_task_preparation, automation_run_id, automation_launch_completed,
     provider_base_url, provider_model, claude_activity_facts, codex_activity_facts,
@@ -355,7 +360,7 @@ SELECT id, project_id, num, issue_id, kind, harness,
     latest_user_prompt, latest_user_prompt_at, latest_interaction_at, latest_assistant_update, latest_assistant_update_at,
     conversation_checkpoint_state, conversation_checkpoint_generation, conversation_checkpoint_native_id,
     conversation_checkpoint_unsettled, conversation_checkpoint_turn_id, native_checkpoint_evidence,
-    native_transcript_path, auto_inject_review, auto_inject_ci, auto_review_enabled, review_only, model, effort, session_permissions,
+    native_transcript_path, auto_inject_review, auto_inject_ci, auto_review_enabled, review_only, task_role, model, effort, session_permissions,
     requested_output,
     provision_state, provision_error, provision_steps, provision_attempts, branch_naming, temporary_branch, is_task_preparation, automation_run_id, automation_launch_completed,
     provider_base_url, provider_model, claude_activity_facts, codex_activity_facts,
@@ -534,7 +539,19 @@ UPDATE sessions SET
     provision_attempts = sqlc.arg(provision_attempts),
     updated_at = sqlc.arg(updated_at)
 WHERE id = sqlc.arg(id)
-  AND (provision_attempts IS NOT NULL OR sqlc.arg(provision_attempts) IS NOT NULL);
+  AND (provision_attempts IS NOT NULL OR sqlc.arg(provision_attempts) IS NOT NULL)
+  AND (sqlc.arg(preserve_archive_request) = 0 OR COALESCE(json_extract(provision_attempts, '$.archiveRequested'), 0) = 0);
+
+-- name: RequestSessionLaunchRetryArchive :execrows
+-- Preserve the retry budget and close the episode without claiming the
+-- session is terminated. Later automatic writes may not erase this intent.
+UPDATE sessions SET
+    provision_attempts = json_set(json_remove(COALESCE(provision_attempts,
+        json_object('attempts', 0, 'limit', sqlc.arg(retry_limit))), '$.nextRetryAt'),
+        '$.done', json('true'), '$.archiveRequested', json('true')),
+    updated_at = sqlc.arg(updated_at)
+WHERE id = sqlc.arg(id)
+    AND COALESCE(json_extract(provision_attempts, '$.archiveRequested'), 0) = 0;
 
 -- name: ListLaunchRetryCandidates :many
 -- Sessions the launch-retry sweep may have to restart: not terminated, not a
@@ -546,6 +563,7 @@ SELECT id FROM sessions
 WHERE is_terminated = 0 AND is_task_preparation = 0 AND hibernated_at IS NULL
     AND kind IN ('worker', 'orchestrator')
     AND session_mode IN ('chat', 'tui')
+    AND COALESCE(json_extract(provision_attempts, '$.archiveRequested'), 0) = 0
     AND (provision_state = 'failed'
         OR (activity_state = 'exited'
             AND NOT (COALESCE(runtime_launch_id, '') <> ''

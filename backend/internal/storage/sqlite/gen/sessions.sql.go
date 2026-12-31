@@ -221,7 +221,7 @@ SELECT id, project_id, num, issue_id, kind, harness,
     latest_user_prompt, latest_user_prompt_at, latest_interaction_at, latest_assistant_update, latest_assistant_update_at,
     conversation_checkpoint_state, conversation_checkpoint_generation, conversation_checkpoint_native_id,
     conversation_checkpoint_unsettled, conversation_checkpoint_turn_id, native_checkpoint_evidence,
-    native_transcript_path, auto_inject_review, auto_inject_ci, auto_review_enabled, review_only, model, effort, session_permissions,
+    native_transcript_path, auto_inject_review, auto_inject_ci, auto_review_enabled, review_only, task_role, model, effort, session_permissions,
     requested_output,
     provision_state, provision_error, provision_steps, provision_attempts, branch_naming, temporary_branch, is_task_preparation, automation_run_id, automation_launch_completed,
     provider_base_url, provider_model, claude_activity_facts, codex_activity_facts,
@@ -287,6 +287,7 @@ type GetSessionRow struct {
 	AutoInjectCI                     bool
 	AutoReviewEnabled                bool
 	ReviewOnly                       bool
+	TaskRole                         domain.TaskRole
 	Model                            string
 	Effort                           string
 	SessionPermissions               string
@@ -374,6 +375,7 @@ func (q *Queries) GetSession(ctx context.Context, id domain.SessionID) (GetSessi
 		&i.AutoInjectCI,
 		&i.AutoReviewEnabled,
 		&i.ReviewOnly,
+		&i.TaskRole,
 		&i.Model,
 		&i.Effort,
 		&i.SessionPermissions,
@@ -417,7 +419,7 @@ SELECT id, project_id, num, issue_id, kind, harness,
     latest_user_prompt, latest_user_prompt_at, latest_interaction_at, latest_assistant_update, latest_assistant_update_at,
     conversation_checkpoint_state, conversation_checkpoint_generation, conversation_checkpoint_native_id,
     conversation_checkpoint_unsettled, conversation_checkpoint_turn_id, native_checkpoint_evidence,
-    native_transcript_path, auto_inject_review, auto_inject_ci, auto_review_enabled, review_only, model, effort, session_permissions,
+    native_transcript_path, auto_inject_review, auto_inject_ci, auto_review_enabled, review_only, task_role, model, effort, session_permissions,
     requested_output,
     provision_state, provision_error, provision_steps, provision_attempts, branch_naming, temporary_branch, is_task_preparation, automation_run_id, automation_launch_completed,
     provider_base_url, provider_model, claude_activity_facts, codex_activity_facts,
@@ -483,6 +485,7 @@ type GetSessionByAutomationRunIDRow struct {
 	AutoInjectCI                     bool
 	AutoReviewEnabled                bool
 	ReviewOnly                       bool
+	TaskRole                         domain.TaskRole
 	Model                            string
 	Effort                           string
 	SessionPermissions               string
@@ -570,6 +573,7 @@ func (q *Queries) GetSessionByAutomationRunID(ctx context.Context, automationRun
 		&i.AutoInjectCI,
 		&i.AutoReviewEnabled,
 		&i.ReviewOnly,
+		&i.TaskRole,
 		&i.Model,
 		&i.Effort,
 		&i.SessionPermissions,
@@ -602,7 +606,7 @@ func (q *Queries) GetSessionByAutomationRunID(ctx context.Context, automationRun
 
 const insertSession = `-- name: InsertSession :exec
 INSERT INTO sessions (
-    id, project_id, num, issue_id, kind, harness, reviewer_harness, reviewer_agent_config, auto_review_enabled, review_only, display_name,
+    id, project_id, num, issue_id, kind, harness, reviewer_harness, reviewer_agent_config, auto_review_enabled, review_only, task_role, display_name,
     activity_state, activity_last_at, first_signal_at, is_terminated,
     branch, workspace_path, workspace_repo_path, diff_base_sha, diff_base_ref, runtime_handle_id,
     runtime_launch_id, agent_session_id, agent_session_id_launch_id, native_identity_observed_at, prompt,
@@ -618,7 +622,7 @@ INSERT INTO sessions (
     provision_state, provision_error, is_task_preparation, automation_run_id, automation_launch_completed,
     client_request_id, client_request_hash
 ) VALUES (
-    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
@@ -639,6 +643,7 @@ type InsertSessionParams struct {
 	ReviewerAgentConfig              string
 	AutoReviewEnabled                bool
 	ReviewOnly                       bool
+	TaskRole                         domain.TaskRole
 	DisplayName                      string
 	ActivityState                    domain.ActivityState
 	ActivityLastAt                   time.Time
@@ -707,6 +712,7 @@ func (q *Queries) InsertSession(ctx context.Context, arg InsertSessionParams) er
 		arg.ReviewerAgentConfig,
 		arg.AutoReviewEnabled,
 		arg.ReviewOnly,
+		arg.TaskRole,
 		arg.DisplayName,
 		arg.ActivityState,
 		arg.ActivityLastAt,
@@ -778,7 +784,7 @@ SELECT id, project_id, num, issue_id, kind, harness,
     latest_user_prompt, latest_user_prompt_at, latest_interaction_at, latest_assistant_update, latest_assistant_update_at,
     conversation_checkpoint_state, conversation_checkpoint_generation, conversation_checkpoint_native_id,
     conversation_checkpoint_unsettled, conversation_checkpoint_turn_id, native_checkpoint_evidence,
-    native_transcript_path, auto_inject_review, auto_inject_ci, auto_review_enabled, review_only, model, effort, session_permissions,
+    native_transcript_path, auto_inject_review, auto_inject_ci, auto_review_enabled, review_only, task_role, model, effort, session_permissions,
     requested_output,
     provision_state, provision_error, provision_steps, provision_attempts, branch_naming, temporary_branch, is_task_preparation, automation_run_id, automation_launch_completed,
     provider_base_url, provider_model, claude_activity_facts, codex_activity_facts,
@@ -844,6 +850,7 @@ type ListAllSessionsRow struct {
 	AutoInjectCI                     bool
 	AutoReviewEnabled                bool
 	ReviewOnly                       bool
+	TaskRole                         domain.TaskRole
 	Model                            string
 	Effort                           string
 	SessionPermissions               string
@@ -937,6 +944,7 @@ func (q *Queries) ListAllSessions(ctx context.Context) ([]ListAllSessionsRow, er
 			&i.AutoInjectCI,
 			&i.AutoReviewEnabled,
 			&i.ReviewOnly,
+			&i.TaskRole,
 			&i.Model,
 			&i.Effort,
 			&i.SessionPermissions,
@@ -1015,6 +1023,7 @@ SELECT id FROM sessions
 WHERE is_terminated = 0 AND is_task_preparation = 0 AND hibernated_at IS NULL
     AND kind IN ('worker', 'orchestrator')
     AND session_mode IN ('chat', 'tui')
+    AND COALESCE(json_extract(provision_attempts, '$.archiveRequested'), 0) = 0
     AND (provision_state = 'failed'
         OR (activity_state = 'exited'
             AND NOT (COALESCE(runtime_launch_id, '') <> ''
@@ -1105,7 +1114,7 @@ SELECT id, project_id, num, issue_id, kind, harness,
     latest_user_prompt, latest_user_prompt_at, latest_interaction_at, latest_assistant_update, latest_assistant_update_at,
     conversation_checkpoint_state, conversation_checkpoint_generation, conversation_checkpoint_native_id,
     conversation_checkpoint_unsettled, conversation_checkpoint_turn_id, native_checkpoint_evidence,
-    native_transcript_path, auto_inject_review, auto_inject_ci, auto_review_enabled, review_only, model, effort, session_permissions,
+    native_transcript_path, auto_inject_review, auto_inject_ci, auto_review_enabled, review_only, task_role, model, effort, session_permissions,
     requested_output,
     provision_state, provision_error, provision_steps, provision_attempts, branch_naming, temporary_branch, is_task_preparation, automation_run_id, automation_launch_completed,
     provider_base_url, provider_model, claude_activity_facts, codex_activity_facts,
@@ -1171,6 +1180,7 @@ type ListSessionsByProjectRow struct {
 	AutoInjectCI                     bool
 	AutoReviewEnabled                bool
 	ReviewOnly                       bool
+	TaskRole                         domain.TaskRole
 	Model                            string
 	Effort                           string
 	SessionPermissions               string
@@ -1264,6 +1274,7 @@ func (q *Queries) ListSessionsByProject(ctx context.Context, projectID *domain.P
 			&i.AutoInjectCI,
 			&i.AutoReviewEnabled,
 			&i.ReviewOnly,
+			&i.TaskRole,
 			&i.Model,
 			&i.Effort,
 			&i.SessionPermissions,
@@ -1694,6 +1705,32 @@ func (q *Queries) ReplaceUnpersistedChatProvider(ctx context.Context, arg Replac
 	return result.RowsAffected()
 }
 
+const requestSessionLaunchRetryArchive = `-- name: RequestSessionLaunchRetryArchive :execrows
+UPDATE sessions SET
+    provision_attempts = json_set(json_remove(COALESCE(provision_attempts,
+        json_object('attempts', 0, 'limit', ?1)), '$.nextRetryAt'),
+        '$.done', json('true'), '$.archiveRequested', json('true')),
+    updated_at = ?2
+WHERE id = ?3
+    AND COALESCE(json_extract(provision_attempts, '$.archiveRequested'), 0) = 0
+`
+
+type RequestSessionLaunchRetryArchiveParams struct {
+	RetryLimit interface{}
+	UpdatedAt  time.Time
+	ID         domain.SessionID
+}
+
+// Preserve the retry budget and close the episode without claiming the
+// session is terminated. Later automatic writes may not erase this intent.
+func (q *Queries) RequestSessionLaunchRetryArchive(ctx context.Context, arg RequestSessionLaunchRetryArchiveParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, requestSessionLaunchRetryArchive, arg.RetryLimit, arg.UpdatedAt, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const restoreSessionControllerEpoch = `-- name: RestoreSessionControllerEpoch :execrows
 UPDATE sessions
 SET session_mode = ?1,
@@ -1920,12 +1957,14 @@ UPDATE sessions SET
     updated_at = ?2
 WHERE id = ?3
   AND (provision_attempts IS NOT NULL OR ?1 IS NOT NULL)
+  AND (?4 = 0 OR COALESCE(json_extract(provision_attempts, '$.archiveRequested'), 0) = 0)
 `
 
 type SetSessionProvisionAttemptsParams struct {
-	ProvisionAttempts sql.NullString
-	UpdatedAt         time.Time
-	ID                domain.SessionID
+	ProvisionAttempts      sql.NullString
+	UpdatedAt              time.Time
+	ID                     domain.SessionID
+	PreserveArchiveRequest interface{}
 }
 
 // Publish the launch-retry supervisor's visible attempt state. As narrow as
@@ -1935,7 +1974,12 @@ type SetSessionProvisionAttemptsParams struct {
 // resume path can call it unconditionally without touching updated_at (and
 // with it the CDC session_updated event) on sessions that never retried.
 func (q *Queries) SetSessionProvisionAttempts(ctx context.Context, arg SetSessionProvisionAttemptsParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, setSessionProvisionAttempts, arg.ProvisionAttempts, arg.UpdatedAt, arg.ID)
+	result, err := q.db.ExecContext(ctx, setSessionProvisionAttempts,
+		arg.ProvisionAttempts,
+		arg.UpdatedAt,
+		arg.ID,
+		arg.PreserveArchiveRequest,
+	)
 	if err != nil {
 		return 0, err
 	}
@@ -2388,6 +2432,25 @@ type UpdateSessionArtifactOutputParams struct {
 // names them.
 func (q *Queries) UpdateSessionArtifactOutput(ctx context.Context, arg UpdateSessionArtifactOutputParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, updateSessionArtifactOutput, arg.ArtifactDir, arg.SessionOutputType, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const updateSessionEffort = `-- name: UpdateSessionEffort :execrows
+UPDATE sessions
+SET effort = ?1
+WHERE id = ?2
+`
+
+type UpdateSessionEffortParams struct {
+	Effort string
+	ID     domain.SessionID
+}
+
+func (q *Queries) UpdateSessionEffort(ctx context.Context, arg UpdateSessionEffortParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, updateSessionEffort, arg.Effort, arg.ID)
 	if err != nil {
 		return 0, err
 	}

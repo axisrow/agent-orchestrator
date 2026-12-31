@@ -257,7 +257,7 @@ describe("prCardPresentation", () => {
 	it.each(priorityCases)("renders the priority stack for %s", (_name, overrides, readiness) => {
 		const presentation = prCardPresentation(summary(overrides));
 		expect(presentation.statusRows?.map((status) => status.label)).toEqual(
-			readiness === "Mergeable" ? ["Checks passing", "Review status"] : overrides.mergeability?.state === "conflicting" ? ["Merge conflict", "Checks passing", "Review status"] : ["Checks failing", "Review status"],
+			readiness === "Mergeable" ? ["Checks passing", "Approved"] : overrides.mergeability?.state === "conflicting" ? ["Merge conflict", "Checks passing", "Approved"] : ["Checks failing", "Approved"],
 		);
 		expect(presentation.readiness?.label).toBe(readiness);
 		// The rows already state the conflict, checks, and approval, so the
@@ -340,6 +340,26 @@ describe("prCardPresentation", () => {
 
 		expect(presentation.readiness?.label).toBe("Checking merge readiness");
 		expect(presentation.readiness?.detail).toBe("Waiting for the latest checks and review state.");
+	});
+
+	// Only a verdict still being reached shows live progress (issue #387). A
+	// reached verdict, a failed readiness check and a stale snapshot stay still
+	// (#170, #306, #403).
+	const readinessBreatheCases: Array<[string, Partial<SessionPRSummary>, string, boolean]> = [
+		["checks running", { ci: { autoInjectCI: true, state: "pending", failingChecks: [] }, mergeability: { state: "unknown", reasons: [], prUrl: "https://github.com/acme/repo/pull/7" } }, "Checking merge readiness", true],
+		["checks loading", { ci: { autoInjectCI: true, state: "unknown", failingChecks: [] } }, "Checking merge readiness", true],
+		["checks passed and approved, mergeability still unknown", { mergeability: { state: "unknown", reasons: [], prUrl: "https://github.com/acme/repo/pull/7" } }, "Checking merge readiness", true],
+		["mergeable", {}, "Mergeable", false],
+		["review required", { review: { decision: "review_required", hasUnresolvedHumanComments: false, unresolvedBy: [] } }, "Not mergeable yet", false],
+		["checks failing", { ci: { autoInjectCI: true, state: "failing", failingChecks: [] } }, "Not mergeable yet", false],
+		["readiness check failed", { ci: { autoInjectCI: true, state: "unknown", failingChecks: [] }, mergeability: { state: "unknown", reasons: [], prUrl: "https://github.com/acme/repo/pull/7" }, readinessCheck: { attempts: 3, lastError: "connection reset by peer", lastFailedAt: new Date(Date.now() - 30_000).toISOString(), nextRetryAt: new Date(Date.now() + 45_000).toISOString() } }, "Readiness check failed", false],
+		["stale facts", { ci: { autoInjectCI: true, state: "pending", failingChecks: [] }, mergeability: { state: "unknown", reasons: [], prUrl: "https://github.com/acme/repo/pull/7" }, lastSeenAt: new Date(Date.now() - 41 * 60_000).toISOString() }, "Facts 41m old", false],
+	];
+	it.each(readinessBreatheCases)("shows live progress on the readiness line only while it is being reached: %s", (_name, overrides, label, breathe) => {
+		const presentation = prCardPresentation(summary(overrides));
+
+		expect(presentation.readiness?.label).toBe(label);
+		expect(Boolean(presentation.readiness?.breathe)).toBe(breathe);
 	});
 
 	it("shows an explicit readiness-check failure with the reason and retry schedule (issue #306)", () => {
@@ -628,6 +648,138 @@ describe("prCardPresentation", () => {
 	});
 });
 
+// A draft reads as blocked to the provider whatever else is true, so its card
+// used to stop at the "Merge blocked" headline (issue #503): no review
+// verdict, no checks, no verdict line naming what actually stands between it
+// and a merge.
+describe("prCardPresentation for a draft", () => {
+	const draft = (overrides: Partial<SessionPRSummary> = {}): Partial<SessionPRSummary> => ({
+		state: "draft",
+		mergeability: { state: "blocked", reasons: ["draft"], prUrl: "https://github.com/acme/repo/pull/7", conflictFiles: [] },
+		...overrides,
+	});
+	const adaApproval = {
+		reviews: [{
+			autoInjectReview: false,
+			reviewUrl: "https://github.com/acme/repo/pull/7#pullrequestreview-1",
+			reviewerId: "ada",
+			submittedAt: new Date(Date.now() - 7_200_000).toISOString(),
+			verdict: "approved" as const,
+		}],
+	};
+
+	it("names the verdict and the checks, and says the draft alone blocks", () => {
+		const presentation = prCardPresentation(
+			summary(draft({ review: { decision: "approved", hasUnresolvedHumanComments: false, unresolvedBy: [], ...adaApproval } })),
+		);
+
+		expect(presentation.statusRows?.map((row) => row.label)).toEqual(["Checks passing", "Approved by ada"]);
+		const reviewRow = presentation.statusRows?.find((row) => row.key === "review");
+		expect(reviewRow).toMatchObject({
+			tone: "success",
+			detail: "2h ago",
+			href: "https://github.com/acme/repo/pull/7#pullrequestreview-1",
+		});
+		expect(presentation.readiness).toMatchObject({ label: "Draft is the only blocker", tone: "neutral" });
+		expect(presentation.readiness?.detail).toBe("Approved — mark it ready for review to merge.");
+		// Nothing else blocks, so the rows say it all and no failure is claimed.
+		expect(presentation.primary).toMatchObject({ key: "merge", label: "Merge blocked", tone: "warning" });
+	});
+
+	it("keeps a waiting review a blocker of its own", () => {
+		const presentation = prCardPresentation(
+			summary(draft({ review: { decision: "review_required", hasUnresolvedHumanComments: false, unresolvedBy: [] } })),
+		);
+
+		expect(presentation.statusRows?.find((row) => row.key === "review")).toMatchObject({
+			label: "Review status",
+			detail: "Required review not submitted",
+		});
+		expect(presentation.readiness?.label).toBe("Not mergeable yet");
+	});
+
+	it("keeps waiting for unread checks instead of calling the draft the only blocker", () => {
+		const presentation = prCardPresentation(
+			summary(draft({ ci: { autoInjectCI: true, state: "unknown", failingChecks: [] } })),
+		);
+
+		expect(presentation.readiness).toMatchObject({ label: "Checking merge readiness", tone: "neutral" });
+	});
+
+	it("reads a head nothing checks as blocked by the draft alone", () => {
+		const presentation = prCardPresentation(
+			summary(draft({
+				ci: { autoInjectCI: true, state: "none", failingChecks: [] },
+				review: { decision: "approved", hasUnresolvedHumanComments: false, unresolvedBy: [] },
+			})),
+		);
+
+		expect(presentation.readiness).toMatchObject({ label: "Draft is the only blocker", tone: "neutral" });
+	});
+
+	// The provider's reason list is the authority on "only": a draft that also
+	// reports behind_base (GitHub BEHIND, GitLab need_rebase), ci_failing or
+	// discussions_unresolved keeps the plain verdict, matching the merge row
+	// that links that reason.
+	it("keeps another provider reason beside the draft a blocker of its own", () => {
+		const presentation = prCardPresentation(
+			summary(draft({
+				mergeability: {
+					state: "blocked",
+					reasons: ["draft", "behind_base"],
+					prUrl: "https://github.com/acme/repo/pull/7",
+					conflictFiles: [],
+				},
+			})),
+		);
+
+		expect(presentation.readiness).toMatchObject({ label: "Not mergeable yet", tone: "error" });
+	});
+
+	it("shows requested changes as a blocker beside the draft", () => {
+		const presentation = prCardPresentation(
+			summary(draft({
+				review: {
+					decision: "changes_requested",
+					hasUnresolvedHumanComments: false,
+					unresolvedBy: [],
+					reviews: [{
+						autoInjectReview: false,
+						reviewerId: "grace",
+						submittedAt: new Date(Date.now() - 86_400_000).toISOString(),
+						verdict: "changes_requested" as const,
+					}],
+				},
+			})),
+		);
+
+		expect(presentation.statusRows?.find((row) => row.key === "review")).toMatchObject({
+			label: "Changes requested by grace",
+			tone: "warning",
+			detail: "1d ago",
+		});
+		expect(presentation.readiness).toMatchObject({ label: "Not mergeable yet", tone: "error" });
+	});
+
+	it("reads a reviewer's newest verdict, so an approval after requested changes counts alone", () => {
+		const presentation = prCardPresentation(
+			summary(draft({
+				review: {
+					decision: "approved",
+					hasUnresolvedHumanComments: false,
+					unresolvedBy: [],
+					reviews: [
+						{ autoInjectReview: false, reviewerId: "grace", submittedAt: new Date(Date.now() - 86_400_000).toISOString(), verdict: "changes_requested" as const },
+						{ autoInjectReview: false, reviewerId: "grace", submittedAt: new Date(Date.now() - 3_600_000).toISOString(), verdict: "approved" as const },
+					],
+				},
+			})),
+		);
+
+		expect(presentation.statusRows?.map((row) => row.label)).toEqual(["Checks passing", "Approved by grace"]);
+	});
+});
+
 describe("prCardPresentation AO review verdict", () => {
 	const aoRun = (overrides: Partial<ReviewRunFacts> = {}): ReviewRunFacts => ({
 		autoInjectReview: true,
@@ -661,6 +813,65 @@ describe("prCardPresentation AO review verdict", () => {
 	const aoRow = (presentation: ReturnType<typeof prCardPresentation>) =>
 		presentation.statusRows?.find((row) => row.key === "ao_review");
 
+	describe("draft with no provider review or checks required", () => {
+		const pr = summary({
+			state: "draft",
+			...noReviewRequired,
+			ci: { autoInjectCI: true, state: "none", failingChecks: [] },
+			mergeability: { state: "blocked", reasons: ["draft"], prUrl: aoRun().prUrl, conflictFiles: [] },
+		});
+
+		it.each(["failed", "cancelled"])("distinguishes a %s retry from a running review after requested changes", (status) => {
+			const card = prCardPresentation(pr, aoReview({
+				status: "needs_review",
+				latestRun: aoRun({ status, verdict: "", publishState: "pending" }),
+				previousRun: aoRun({ id: "old", targetSha: "def456", verdict: "changes_requested" }),
+			}));
+			expect(aoRow(card)).toMatchObject({ label: `AO review: ${status}`, breathe: false });
+			expect(card.readiness).toMatchObject({
+				label: "Not mergeable yet",
+				detail: "AO review requested changes. A re-review must approve the latest commit before this PR can merge.",
+			});
+		});
+
+		it.each([
+			aoReview({ status: "running", latestRun: aoRun({ status: "running", verdict: "" }) }),
+			aoReview({ status: "changes_requested", latestRun: aoRun({ verdict: "changes_requested" }) }),
+			aoReview({ latestRun: aoRun({ targetSha: "def456" }) }),
+			aoReview({ status: "needs_review", previousRun: aoRun({ targetSha: "def456" }) }),
+			aoReview({ status: "needs_review", latestRun: aoRun({ status: "failed", verdict: "" }) }),
+			aoReview({ latestRun: aoRun({ targetSha: "" }) }),
+		])("withholds draft-only readiness for $status without exact approval", (ao) => {
+			const { readiness } = prCardPresentation(pr, ao);
+			expect(readiness?.label).not.toBe("Draft is the only blocker");
+			expect(readiness?.detail ?? "").not.toMatch(/^Approved/);
+		});
+
+		it("keeps the stalled draft retry and preceding change request visible", () => {
+			const ao = aoReview({
+				status: "needs_review",
+				stalled: true,
+				latestRun: aoRun({ status: "failed", verdict: "" }),
+				previousRun: aoRun({ id: "old", targetSha: "def456", verdict: "changes_requested" }),
+			});
+			const card = prCardPresentation(pr, ao);
+			expect(aoRow(card)).toMatchObject({ label: "AO review: stalled", tone: "warning", breathe: false });
+			expect(card.readiness).toMatchObject({ label: "Not mergeable yet" });
+			expect(prCanMerge(pr, ao)).toBe(false);
+		});
+
+		it("credits exact-head AO approval without inventing approval when AO is inactive", () => {
+			const card = prCardPresentation(pr, aoReview({ latestRun: aoRun({ targetSha: "ABC123" }) }));
+			expect(card.readiness?.label).toBe("Draft is the only blocker");
+			expect(card.readiness?.detail).toMatch(/^Approved/);
+			for (const ao of [undefined, aoReview({ status: "ineligible" }), aoReview({ status: "needs_review" })]) {
+				const { readiness } = prCardPresentation(pr, ao);
+				expect(readiness?.label).toBe("Draft is the only blocker");
+				expect(readiness?.detail).toBeUndefined();
+			}
+		});
+	});
+
 	it("shows the GitHub requirement and the AO verdict as two independent rows", () => {
 		// "No review required" (GitHub) and "AO review: approved" are separate
 		// facts: the card must show both, never collapse them into one.
@@ -687,13 +898,16 @@ describe("prCardPresentation AO review verdict", () => {
 		expect(aoRow(presentation)).toMatchObject({ label: "AO review: changes requested", tone: "warning" });
 	});
 
-	it("renders a running pass with a breathing neutral row", () => {
+	it("waits for pickup and times only the confirmed head", () => {
+		const queued = aoRow(prCardPresentation(summary(), aoReview({ status: "running", latestRun: aoRun({ status: "running", verdict: "" }) })));
+		expect(queued).toMatchObject({ label: "AO review: queued", breathe: false });
+		expect(queued?.since).toBeUndefined();
 		const presentation = prCardPresentation(
 			summary(),
-			aoReview({ status: "running", latestRun: aoRun({ status: "running", verdict: "" }) }),
+			aoReview({ status: "running", latestRun: aoRun({ status: "running", verdict: "", startedAt: "2026-06-15T00:00:30Z" }) }),
 		);
-		expect(aoRow(presentation)).toMatchObject({ label: "AO review: running", tone: "neutral", breathe: true, since: "2026-06-15T00:00:00Z" });
-		const switched = prCardPresentation(summary(), aoReview({ status: "running", latestRun: aoRun({ status: "running", createdAt: "2026-06-15T00:01:00Z" }) }));
+		expect(aoRow(presentation)).toMatchObject({ label: "AO review: running", tone: "neutral", breathe: true, since: "2026-06-15T00:00:30Z" });
+		const switched = prCardPresentation(summary(), aoReview({ status: "running", latestRun: aoRun({ status: "running", startedAt: "2026-06-15T00:01:00Z" }) }));
 		expect(aoRow(switched)?.since).toBe("2026-06-15T00:01:00Z");
 		expect(aoRow(prCardPresentation(summary(), aoReview({ status: "running" })))?.timeUnavailable).toBe("Time unavailable");
 		expect(aoRow(prCardPresentation(summary(), aoReview({ latestRun: aoRun() })))?.since).toBeUndefined();
@@ -732,7 +946,92 @@ describe("prCardPresentation AO review verdict", () => {
 				previousRun: aoRun({ id: "run-0", verdict: "changes_requested" }),
 			}),
 		);
-		expect(aoRow(presentation)).toMatchObject({ label: "AO review outdated", detail: "AO review: changes requested" });
+		// The stale verdict holds the merge gate (issue #514), so it is no passive row.
+		expect(aoRow(presentation)).toMatchObject({ label: "AO review outdated", detail: "AO review: changes requested", tone: "warning" });
+	});
+
+	// Issue #514: AO requested changes, the worker pushed a fix, and nothing has
+	// reviewed the new head. The provider is satisfied (no checks, no review rule,
+	// mergeable, no open threads), so the AO verdict is the only fact left that
+	// can hold the merge, and it must until AO approves the head that is there now.
+	describe("Merge gate after AO requested changes", () => {
+		const pr = summary({
+			headSha: "def456",
+			ci: { autoInjectCI: true, state: "none", failingChecks: [] },
+			...noReviewRequired,
+		});
+		const delivered = (id: string, targetSha: string, verdict: ReviewRunFacts["verdict"]) =>
+			aoRun({ id, targetSha, verdict, status: "delivered", publishState: "published" });
+		const changesRequested = delivered("run-old", "abc123", "changes_requested");
+		const card = (ao: PRReviewState) => prCardPresentation(pr, ao);
+
+		it("shows a stalled auto pass without a clock and preserves independent merge blockers", () => {
+			const latestRun = aoRun({ targetSha: "def456", status: "failed", triggerSource: "auto", verdict: "" });
+			const ao = aoReview({ status: "needs_review", targetSha: "def456", stalled: true, latestRun });
+			expect(aoRow(card(ao))).toMatchObject({ label: "AO review: stalled", tone: "warning", breathe: false });
+			expect(aoRow(card(ao))?.since).toBeUndefined();
+			expect(prCanMerge(pr, ao)).toBe(true);
+			expect(prCanMerge(pr, { ...ao, previousRun: changesRequested })).toBe(false);
+			expect(aoRow(card({ ...ao, latestRun: { ...latestRun, targetSha: "old" } }))).toBeUndefined();
+		});
+
+		it("keeps a same-head request blocking after a stalled rerun until approval", () => {
+			const latestRun = aoRun({ id: "retry", targetSha: "def456", status: "failed", verdict: "", startedAt: "2026-06-15T00:01:00Z" });
+			const previousRun = delivered("request", "def456", "changes_requested");
+			const ao = aoReview({ status: "needs_review", targetSha: "def456", stalled: true, latestRun, previousRun });
+			expect(aoRow(card(ao))).toMatchObject({ label: "AO review: stalled", breathe: false });
+			expect(aoRow(card(ao))?.since).toBeUndefined();
+			expect(prCanMerge(pr, ao)).toBe(false);
+			expect(prCanMerge({ ...pr, headSha: "next" }, ao)).toBe(false);
+			expect(prCanMerge(pr, { ...ao, previousRun: delivered("approved", "def456", "approved") })).toBe(true);
+		});
+
+		it("stays closed on a new head no review has run against, and says why", () => {
+			const ao = aoReview({ status: "needs_review", targetSha: "def456", previousRun: changesRequested });
+			expect(prCanMerge(pr, ao)).toBe(false);
+			expect(card(ao).primary).toMatchObject({ label: "Merge blocked", tone: "warning" });
+			expect(card(ao).readiness).toMatchObject({
+				label: "Not mergeable yet",
+				detail: "AO review requested changes. A re-review must approve the latest commit before this PR can merge.",
+			});
+			expect(aoRow(card(ao))).toMatchObject({ label: "AO review outdated", tone: "warning" });
+		});
+
+		it.each(["failed", "cancelled"])("keeps the hold across a third head after a %s retry without a verdict", (status) => {
+			const ao = aoReview({
+				status: "needs_review",
+				targetSha: "bbb222",
+				latestRun: aoRun({ targetSha: "bbb222", status, verdict: "" }),
+				previousRun: changesRequested,
+			});
+			expect(prCanMerge(pr, ao)).toBe(false);
+			expect(card(ao).primary.label).toBe("Merge blocked");
+			expect(aoRow(card(ao))).toMatchObject({ detail: "AO review: changes requested", tone: "warning" });
+			const draft = prCardPresentation({
+				...pr, state: "draft",
+				mergeability: { ...pr.mergeability, state: "blocked", reasons: ["draft"] },
+			}, ao);
+			for (const presentation of [card(ao), draft]) {
+				expect(presentation.readiness).toMatchObject({
+					label: "Not mergeable yet",
+					detail: "AO review requested changes. A re-review must approve the latest commit before this PR can merge.",
+				});
+			}
+		});
+
+		it("stays closed on the head that got the verdict, open threads or not", () => {
+			const ao = aoReview({ status: "changes_requested", targetSha: "def456", latestRun: delivered("run-new", "def456", "changes_requested") });
+			expect(prCanMerge(pr, ao)).toBe(false);
+			// Right after a push the reviews query still shows the old head as current.
+			expect(prCanMerge(pr, aoReview({ status: "changes_requested", targetSha: "abc123", latestRun: changesRequested }))).toBe(false);
+		});
+
+		it("opens once AO approves the current head", () => {
+			const ao = aoReview({ status: "up_to_date", targetSha: "def456", latestRun: delivered("run-new", "def456", "approved"), previousRun: changesRequested });
+			expect(prCanMerge(pr, ao)).toBe(true);
+			expect(card(ao).primary).toMatchObject({ label: "Ready to merge" });
+			expect(card(ao).readiness).toMatchObject({ label: "Mergeable", tone: "success" });
+		});
 	});
 
 	it("omits the AO row when the session has no review-run data", () => {

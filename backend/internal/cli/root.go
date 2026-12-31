@@ -251,6 +251,7 @@ func NewRootCommand(deps Deps) *cobra.Command {
 	root.AddCommand(newSpawnCommand(ctx))
 	root.AddCommand(newSendCommand(ctx))
 	root.AddCommand(newReportCommand(ctx))
+	root.AddCommand(newProgressCommand(ctx))
 	root.AddCommand(newPreviewCommand(ctx))
 	root.AddCommand(newRenderCommand(ctx))
 	root.AddCommand(newMCPCommand(ctx))
@@ -277,6 +278,8 @@ func NewRootCommand(deps Deps) *cobra.Command {
 	// insertions into this list (see docs/adr/0002-user-scope-config.md).
 	root.AddCommand(newUserConfigCommand(ctx))
 	root.AddCommand(newPsCommand(ctx))
+	root.AddCommand(newQACommand(ctx))
+	root.AddCommand(newQuotaCommand(ctx))
 
 	return root
 }

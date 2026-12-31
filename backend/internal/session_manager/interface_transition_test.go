@@ -674,6 +674,25 @@ func (l *sqliteTransitionLifecycle) MarkTerminated(
 	rec.IsTerminated = true
 	return l.store.UpdateSession(ctx, rec)
 }
+func (l *sqliteTransitionLifecycle) MarkTerminatedIfUnlaunched(
+	ctx context.Context,
+	id domain.SessionID,
+) (bool, error) {
+	rec, ok, err := l.store.GetSession(ctx, id)
+	if err != nil || !ok {
+		if err != nil {
+			return false, err
+		}
+		return false, ErrNotFound
+	}
+	if rec.IsTerminated || rec.LaunchClaimed() {
+		return false, nil
+	}
+	return true, l.MarkTerminated(ctx, id)
+}
+func (l *sqliteTransitionLifecycle) WriteSessionRow(ctx context.Context, write func(context.Context) error) error {
+	return write(ctx)
+}
 
 func (c *historyPolicyTransitionChat) StartChat(ctx context.Context, cfg ChatStart) (ChatStarted, error) {
 	c.policies = append(c.policies, cfg.HistoryPolicy)
@@ -3408,5 +3427,246 @@ func TestInterfaceTransitionAgyFailsWhenSourceDatabaseMissing(t *testing.T) {
 	}
 	if status.ReasonCode != "NATIVE_SESSION_MISSING" {
 		t.Fatalf("status.ReasonCode = %q, want NATIVE_SESSION_MISSING", status.ReasonCode)
+	}
+}
+
+func TestTransitionMessageRetryAfterTUIRestart(t *testing.T) {
+	ctx := t.Context()
+	manager, store, _, _, _ := newTransitionManager(t, domain.SessionModeTUI)
+	now := time.Now()
+	transition := domain.SessionInterfaceTransition{
+		ID: "transition-completed", SessionID: "session-1",
+		SourceMode: domain.SessionModeChat, TargetMode: domain.SessionModeTUI,
+		Policy: domain.SessionInterfaceTransitionDrain, Phase: domain.SessionInterfaceTransitionCompleted,
+		CreatedAt: now, UpdatedAt: now, CompletedAt: now,
+	}
+	store.transitions[transition.ID] = transition
+	enqueue := func(key string) {
+		t.Helper()
+		if err := store.EnqueueSessionInterfaceTransitionMessage(ctx, transition.ID, key, "review is ready", now, ports.MessageDeliveryOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	enqueue("interface-transition:482")
+	store.markMessageErr = errors.New("temporary acknowledgement failure")
+	if err := manager.deliverAllTransitionMessages(ctx); !errors.Is(err, store.markMessageErr) {
+		t.Fatalf("first delivery: %v", err)
+	}
+	writes := nonEmptyWrites(store.messenger.msgs)
+	if len(writes) != 1 || sessionDeliveryIDOf(writes[0]) != "interface-transition:482" {
+		t.Fatalf("first delivery writes = %v", writes)
+	}
+
+	// Model a prompt-submit and its matching Stop. The TUI is idle again
+	// and the coordination checkpoint survives the daemon restart.
+	rec := store.sessions[transition.SessionID]
+	rec.Metadata.ConversationCheckpointState = domain.ConversationCheckpointCoordination
+	rec.Metadata.ConversationCheckpointGeneration = rec.Metadata.RuntimeLaunchID
+	rec.Metadata.ConversationCheckpointNativeID = rec.Metadata.AgentSessionID
+	rec.Metadata.ConversationCheckpointTurnID = sessionDeliveryIDOf(writes[0])
+	enqueue("interface-transition:483")
+	restarted, restored, _, _, _ := newTransitionManager(t, domain.SessionModeTUI)
+	restored.sessions[transition.SessionID] = rec
+	restored.transitions[transition.ID] = transition
+	restored.messages = store.messages
+	if err := restarted.deliverAllTransitionMessages(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := nonEmptyWrites(restored.messenger.msgs); len(got) != 1 || sessionDeliveryIDOf(got[0]) != "interface-transition:483" {
+		t.Fatalf("after restart only the new message should be written, got %v", got)
+	}
+	if pending, err := restored.ListPendingSessionInterfaceTransitionMessages(ctx, transition.ID); err != nil || len(pending) != 0 {
+		t.Fatalf("pending after retry = %+v err=%v", pending, err)
+	}
+}
+
+// A matching delivery ID alone is not evidence that the current launch accepted
+// the prompt. Missing or stale generation evidence must not retire an outbox row.
+func TestTransitionRetryRequiresCurrentLaunchAcceptance(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		launch     string
+		checkpoint string
+		user       bool
+		wantWrites int
+	}{
+		{name: "matching", launch: "current", checkpoint: "current", wantWrites: 0},
+		{name: "empty", launch: "", checkpoint: "", wantWrites: 1},
+		{name: "mismatch", launch: "current", checkpoint: "previous", wantWrites: 1},
+		{name: "user-authored", launch: "current", checkpoint: "current", user: true, wantWrites: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			manager, store, _, _, _ := newTransitionManager(t, domain.SessionModeTUI)
+			const key, message = "interface-transition:482", "review is ready"
+			now := time.Now()
+			transition := domain.SessionInterfaceTransition{
+				ID: "transition-completed", SessionID: "session-1",
+				SourceMode: domain.SessionModeChat, TargetMode: domain.SessionModeTUI,
+				Policy: domain.SessionInterfaceTransitionDrain, Phase: domain.SessionInterfaceTransitionCompleted,
+				CreatedAt: now, UpdatedAt: now, CompletedAt: now,
+			}
+			store.transitions[transition.ID] = transition
+			rec := store.sessions[transition.SessionID]
+			rec.Metadata.RuntimeLaunchID = tc.launch
+			rec.Metadata.ConversationCheckpointState = domain.ConversationCheckpointCoordination
+			rec.Metadata.ConversationCheckpointGeneration = tc.checkpoint
+			rec.Metadata.ConversationCheckpointNativeID = rec.Metadata.AgentSessionID
+			rec.Metadata.ConversationCheckpointTurnID = key
+			store.sessions[transition.SessionID] = rec
+			if err := store.EnqueueSessionInterfaceTransitionMessage(ctx, transition.ID, key, message, now, ports.MessageDeliveryOptions{AuthoredByUser: tc.user}); err != nil {
+				t.Fatal(err)
+			}
+			if err := manager.deliverTransitionMessages(ctx, transition); err != nil {
+				t.Fatal(err)
+			}
+			got := nonEmptyWrites(store.messenger.msgs)
+			if len(got) != tc.wantWrites {
+				t.Fatalf("writes = %v, want %d", got, tc.wantWrites)
+			}
+			if tc.wantWrites == 1 {
+				if tc.user {
+					if got[0] != message {
+						t.Fatalf("user message = %q", got[0])
+					}
+				} else if sessionDeliveryIDOf(got[0]) != key {
+					t.Fatalf("retry lost the delivery ID: %v", got)
+				}
+			}
+			if pending, err := store.ListPendingSessionInterfaceTransitionMessages(ctx, transition.ID); err != nil || len(pending) != 0 {
+				t.Fatalf("pending after retry = %+v err=%v", pending, err)
+			}
+		})
+	}
+}
+
+func TestTransitionAcceptanceSurvivesCheckpointReplacement(t *testing.T) {
+	for _, scenario := range []string{"cleared", "overwritten"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx, dir := t.Context(), t.TempDir()
+			now := time.Now().UTC().Add(-time.Minute)
+			st, err := sqlite.Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if st != nil {
+					_ = st.Close()
+				}
+			}()
+			if err := st.UpsertProject(ctx, domain.ProjectRecord{ID: "proj", Path: "/repo", RegisteredAt: now}); err != nil {
+				t.Fatal(err)
+			}
+			_, seed, _, _, _ := newTransitionManager(t, domain.SessionModeTUI)
+			rec := seed.sessions["session-1"]
+			rec.CreatedAt, rec.UpdatedAt, rec.FirstSignalAt, rec.Activity.LastActivityAt = now, now, now, now
+			rec, err = st.CreateSession(ctx, rec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tr, created, err := st.CreateSessionInterfaceTransition(ctx, domain.SessionInterfaceTransition{
+				ID: "transition", SessionID: rec.ID, SourceMode: domain.SessionModeChat, TargetMode: domain.SessionModeTUI,
+				Policy: domain.SessionInterfaceTransitionDrain, HistoryPolicy: domain.SessionInterfaceTransitionHistoryStrict,
+				Phase: domain.SessionInterfaceTransitionCompleted, CreatedAt: now, UpdatedAt: now,
+			})
+			if err != nil || !created {
+				t.Fatalf("transition: %v %v", created, err)
+			}
+			const first, next = "interface-transition:482", "interface-transition:483"
+			for _, key := range []string{first, next} {
+				if err := st.EnqueueSessionInterfaceTransitionMessage(ctx, tr.ID, key, "same text", now, ports.MessageDeliveryOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Interrupt the dispatcher between the first paste and its explicit ack.
+			makeManager := func(msg *fakeMessenger) *Manager {
+				return New(Deps{Runtime: &fakeRuntime{}, Agents: singleAgent{agent: transitionAgent{}}, Store: st, Messenger: msg, Lifecycle: lifecycle.New(st, nil)})
+			}
+			manager := makeManager(seed.messenger)
+			if err := manager.send(ctx, rec.ID, "same text", first, ports.MessageDeliveryOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			writes := nonEmptyWrites(seed.messenger.msgs)
+			if len(writes) != 1 || sessionDeliveryIDOf(writes[0]) != first {
+				t.Fatalf("first paste: %v", writes)
+			}
+			lcm := lifecycle.New(st, nil)
+			apply := func(signal ports.ActivitySignal) {
+				t.Helper()
+				now = now.Add(time.Second)
+				signal.Valid, signal.Timestamp = true, now
+				signal.LaunchID, signal.AgentSessionID = rec.Metadata.RuntimeLaunchID, rec.Metadata.AgentSessionID
+				if err := lcm.ApplyActivitySignal(ctx, rec.ID, signal); err != nil {
+					t.Fatal(err)
+				}
+			}
+			apply(ports.ActivitySignal{Event: "user-prompt-submit", State: domain.ActivityActive, CoordinationID: first, ConversationCheckpointOrigin: domain.ConversationCheckpointOriginCoordination})
+			apply(ports.ActivitySignal{Event: "stop", State: domain.ActivityIdle, LatestAssistantUpdate: "answered"})
+			current, ok, err := st.GetSession(ctx, rec.ID)
+			if err != nil || !ok || !semanticMessageAccepted(current, first) || current.Activity.State != domain.ActivityIdle {
+				t.Fatalf("missing acceptance after Stop: %v", err)
+			}
+			// A stale projection for the second delivery must leave it pending.
+			stale := current
+			stale.Metadata.ConversationCheckpointTurnID = next
+			if applied, err := st.UpdateSessionFromActivitySignal(ctx, stale, current.Revision-1); err != nil || applied {
+				t.Fatalf("stale projection: applied=%v err=%v", applied, err)
+			}
+			if scenario == "cleared" {
+				if changed, err := st.RecordSessionLatestUserPrompt(ctx, rec.ID, "new input", time.Now().Add(time.Second)); err != nil || !changed {
+					t.Fatalf("clear: %v %v", changed, err)
+				}
+			} else {
+				apply(ports.ActivitySignal{Event: "user-prompt-submit", State: domain.ActivityActive, CoordinationID: "session-send:other", ConversationCheckpointOrigin: domain.ConversationCheckpointOriginCoordination})
+				apply(ports.ActivitySignal{Event: "stop", State: domain.ActivityIdle})
+			}
+			if err := st.Close(); err != nil {
+				t.Fatal(err)
+			}
+			st, err = sqlite.Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			current, ok, err = st.GetSession(ctx, rec.ID)
+			if err != nil || !ok || semanticMessageAccepted(current, first) {
+				t.Fatalf("checkpoint not replaced: %v", err)
+			}
+			restored := &fakeMessenger{}
+			restarted := makeManager(restored)
+			if err := restarted.deliverAllTransitionMessages(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if got := nonEmptyWrites(restored.msgs); len(got) != 1 || sessionDeliveryIDOf(got[0]) != next {
+				t.Fatalf("expected only unaccepted message after restart, got %v", got)
+			}
+		})
+	}
+}
+
+// acceptedDuringDrainStore models the previous paste's delayed hook arriving
+// after the retry took its snapshot but before the TUI became ready again.
+type acceptedDuringDrainStore struct{ *transitionStore }
+
+func (s acceptedDuringDrainStore) ListPendingSessionInterfaceTransitionMessages(ctx context.Context, id string) ([]domain.SessionInterfaceTransitionMessage, error) {
+	rows, err := s.transitionStore.ListPendingSessionInterfaceTransitionMessages(ctx, id)
+	if err == nil && len(rows) > 0 {
+		err = s.MarkSessionInterfaceTransitionMessageDelivered(ctx, rows[0].ID, time.Now())
+	}
+	return rows, err
+}
+
+func TestTransitionRetryRechecksPendingAfterReadiness(t *testing.T) {
+	m, st, _, _, _ := newTransitionManager(t, domain.SessionModeTUI)
+	m.store = acceptedDuringDrainStore{st}
+	tr := domain.SessionInterfaceTransition{ID: "completed", SessionID: "session-1", Phase: domain.SessionInterfaceTransitionCompleted}
+	if err := st.EnqueueSessionInterfaceTransitionMessage(t.Context(), tr.ID, "interface-transition:482", "already answered", time.Now(), ports.MessageDeliveryOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.deliverTransitionMessages(t.Context(), tr); err != nil {
+		t.Fatal(err)
+	}
+	if got := nonEmptyWrites(st.messenger.msgs); len(got) != 0 {
+		t.Fatalf("replayed settled row: %v", got)
 	}
 }

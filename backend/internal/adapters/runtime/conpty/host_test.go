@@ -930,6 +930,27 @@ func TestShutdownViaCtxCancel(t *testing.T) {
 	}
 }
 
+// TestShutdownCompletesBeforeServeReturns is the upstream #12917 regression:
+// when the listener is closed externally, Accept returns on its own — no ctx
+// cancel, no child exit — and run() must not return until shutdown has fully
+// finished. Before the fix, run() returned with shutdown never started, so
+// the PTY stayed undisposed and the caller could re-dial a half-live port.
+func TestShutdownCompletesBeforeServeReturns(t *testing.T) {
+	f := startServe(t, 111)
+
+	f.ln.Close()
+
+	f.waitDone(t)
+
+	// No polling: shutdown must already be complete when run() returns.
+	f.pty.closeMu.Lock()
+	closed := f.pty.closed
+	f.pty.closeMu.Unlock()
+	if !closed {
+		t.Fatal("run() returned before shutdown disposed the PTY")
+	}
+}
+
 // TestIdleExitNoClientsAfterChildExitShutsDown is the #5948 regression: a
 // host whose child has exited and that no client ever re-attaches to must
 // shut itself down instead of serving scrollback forever after a daemon

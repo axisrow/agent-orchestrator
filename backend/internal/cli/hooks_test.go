@@ -91,6 +91,7 @@ func TestClaudeSessionStartForwardsHookSource(t *testing.T) {
 	for _, tc := range []struct {
 		agent, payload, want string
 	}{
+		{"claude-code", `{"session_id":"native","source":"clear"}`, "clear"},
 		{"claude-code", `{"session_id":"native","source":"resume"}`, "resume"},
 		{"claude-code", `{"session_id":"native","source":"compact"}`, "compact"},
 		{"claude-code", `{"session_id":"native"}`, ""},
@@ -709,6 +710,8 @@ func TestHooks_ClaudeStopFailurePassesSafeFields(t *testing.T) {
 	writeRunFileFor(t, cfg, srv)
 
 	// An unseen 429 variant: class api_error, status stated in the details.
+	// A 429 refused the turn whatever its reason wording, so it pauses for the
+	// user (waiting_input, fork issue #496); the free text still never crosses.
 	payload := `{"session_id":"native-3","hook_event_name":"StopFailure","error":"api_error","error_details":"upstream rejected the request: status 429 (req_91af)"}`
 	_, _, err := executeCLI(t, Deps{
 		In:           strings.NewReader(payload),
@@ -721,8 +724,8 @@ func TestHooks_ClaudeStopFailurePassesSafeFields(t *testing.T) {
 	if err := json.Unmarshal([]byte(capture.body), &req); err != nil {
 		t.Fatal(err)
 	}
-	if req.State != "idle" || req.Event != "stop-failure" {
-		t.Fatalf("request = %#v, want idle stop-failure", req)
+	if req.State != "waiting_input" || req.Event != "stop-failure" {
+		t.Fatalf("request = %#v, want waiting_input stop-failure", req)
 	}
 	if req.ErrorClass != "api_error" || req.ErrorStatus != 429 {
 		t.Fatalf("safe fields = %q/%d, want api_error/429", req.ErrorClass, req.ErrorStatus)
@@ -756,6 +759,74 @@ func TestHooks_ClaudeStopFailureWithoutCauseKeepsFieldsEmpty(t *testing.T) {
 	}
 	if req.ErrorClass != "" || req.ErrorStatus != 0 {
 		t.Fatalf("safe fields = %q/%d, want both empty", req.ErrorClass, req.ErrorStatus)
+	}
+}
+
+// A refused turn carries its structured cause across the CLI→daemon boundary
+// (fork issue #496): the provider code, what it means, and — only for a usage
+// window — the reset time the provider stated. The masked samples of the
+// issue, offline; no request id and no provider text ever crosses.
+func TestHooks_ClaudeStopFailurePassesRefusalCause(t *testing.T) {
+	observedAt := time.Date(2026, 12, 25, 5, 0, 0, 0, time.UTC)
+	const prefix = "API Error: Request rejected (429) · "
+	cases := []struct {
+		name       string
+		details    string
+		wantReason string
+		wantCode   int
+		wantReset  time.Time
+	}{
+		{"request rate limit states no reset",
+			prefix + `[1302][Rate limit reached for requests][req_91af]`,
+			"rate_limit", 1302, time.Time{}},
+		{"usage window states its reset",
+			prefix + `[1308][Usage limit reached for 5 hour. Your limit will reset at 7am (UTC)][req_91af]`,
+			"usage_limit", 1308, observedAt.Add(2 * time.Hour)},
+		{"model not on plan offers no reset",
+			prefix + `[1311][Your current subscription plan does not yet include access to model-x][req_91af]`,
+			"model_unavailable", 1311, time.Time{}},
+		{"direct HTTP usage window", `HTTP 429 / [1308] Usage limit reached for 5 hour. Your limit will reset at 7am (UTC)[req_91af]`, "usage_limit", 1308, observedAt.Add(2 * time.Hour)},
+		{"unrecognized 429 names no reason", prefix, "", 0, time.Time{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AO_SESSION_ID", "ao-7")
+			cfg := setConfigEnv(t)
+			srv, capture := activityServer(t, http.StatusOK, `{"ok":true}`)
+			writeRunFileFor(t, cfg, srv)
+
+			payload := `{"session_id":"native-4","hook_event_name":"StopFailure","error":"api_error","error_details":"` + tc.details + `"}`
+			_, _, err := executeCLI(t, Deps{
+				In:           strings.NewReader(payload),
+				ProcessAlive: func(int) bool { return true },
+				Now:          func() time.Time { return observedAt },
+			}, "hooks", "claude-code", "stop-failure")
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			var req setActivityAPIRequest
+			if err := json.Unmarshal([]byte(capture.body), &req); err != nil {
+				t.Fatal(err)
+			}
+			if req.State != "waiting_input" || req.Event != "stop-failure" || req.ErrorStatus != 429 {
+				t.Fatalf("request = %#v, want a refused waiting_input stop-failure", req)
+			}
+			if req.ErrorReason != tc.wantReason || req.ErrorProviderCode != tc.wantCode {
+				t.Fatalf("refusal = %q/%d, want %q/%d", req.ErrorReason, req.ErrorProviderCode, tc.wantReason, tc.wantCode)
+			}
+			var reset time.Time
+			if req.ErrorResetAt != nil {
+				reset = *req.ErrorResetAt
+			}
+			if !reset.Equal(tc.wantReset) {
+				t.Fatalf("reset = %v, want %v", reset, tc.wantReset)
+			}
+			for _, leak := range []string{"req_91af", "Rate limit", "Usage limit", "subscription plan"} {
+				if strings.Contains(capture.body, leak) {
+					t.Fatalf("provider text %q crossed the hook boundary: %s", leak, capture.body)
+				}
+			}
+		})
 	}
 }
 
@@ -2212,6 +2283,9 @@ func TestHooks_ReviewerPermissionRequestAnswersInsteadOfBlocking(t *testing.T) {
 		payload string
 		want    string
 	}{
+		{"review pickup", `{"tool_name":"Bash","tool_input":{"command":"ao review submit --session worker-7 --run run-1 --started --review-session rev-1 --launch launch-1"}}`, "allow"},
+		{"other worker pickup", `{"tool_name":"Bash","tool_input":{"command":"ao review submit --session worker-9 --run run-1 --started --review-session rev-1 --launch launch-1"}}`, "deny"},
+		{"incomplete pickup", `{"tool_name":"Bash","tool_input":{"command":"ao review submit --session worker-7 --run run-1 --started"}}`, "deny"},
 		{"ao review submit pipe", `{"tool_name":"Bash","tool_input":{"command":"printf '%s' ` + submitMarkdown + ` | ao review submit --session worker-7 --run run-1 --verdict approved --body -"}}`, "allow"},
 		{"submit with inline findings", `{"tool_name":"Bash","tool_input":{"command":"printf '%s' ` + submitMarkdown + ` | ao review submit --session worker-7 --run run-1 --verdict changes_requested --body - --comment-path src/auth.go --comment-line 42 --comment-body ` + findingBody + ` --comment-path src/x.go --comment-line 7 --comment-body 'second finding'"}}`, "allow"},
 		{"gh api review post is no longer allowed", `{"tool_name":"Bash","tool_input":{"command":"printf '%s' '{ \"event\": \"COMMENT\", \"body\": \"ok\" }' | gh api --method POST repos/acme/app/pulls/12/reviews --input - --jq '.id'"}}`, "deny"},
@@ -2340,5 +2414,54 @@ func TestClaudeHookArtifactNudgeFailsOpen(t *testing.T) {
 	}, "hooks", "claude-code", "pre-tool-use")
 	if err != nil || stdout != "" {
 		t.Fatalf("stdout=%q err=%v", stdout, err)
+	}
+}
+
+func TestHooksBackgroundCIWatch(t *testing.T) {
+	t.Setenv("AO_SESSION_ID", "ao-7")
+	t.Setenv("AO_RUNTIME_LAUNCH_ID", "launch-3")
+	cfg := setConfigEnv(t)
+	srv, capture := activityServer(t, http.StatusOK, `{"ok":true}`)
+	writeRunFileFor(t, cfg, srv)
+	for _, tc := range []struct{ command, task, want string }{
+		{"gh run watch 123 -R acme/app --exit-status", "bg-1", "https://github.com/acme/app/actions/runs/123"},
+		{"echo gh run watch 123 -R acme/app", "bg-1", ""},
+		{"gh run watch 123 -R acme/app", "", ""},
+		{"gh run watch 123 -R acme/app; echo secret", "bg-1", ""},
+	} {
+		input := `{"session_id":"native","tool_name":"Bash","tool_use_id":"tool-1","tool_input":{"command":"` + tc.command + `","run_in_background":true},"tool_response":{"backgroundTaskId":"` + tc.task + `","stdout":"private"}}`
+		_, _, err := executeCLI(t, Deps{In: strings.NewReader(input), ProcessAlive: func(int) bool { return true }}, "hooks", "claude-code", "post-tool-use")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body setActivityAPIRequest
+		if err := json.Unmarshal([]byte(capture.body), &body); err != nil {
+			t.Fatal(err)
+		}
+		if body.State != "active" || body.AgentSessionID != "native" || body.LaunchID != "launch-3" || body.ToolUseID != "tool-1" {
+			t.Fatal("missing interactive hook identity")
+		}
+		if body.CIWatchURL != tc.want || strings.Contains(capture.body, "private") || strings.Contains(capture.body, "bg-1") {
+			t.Fatalf("watch=%q want %q or leaked payload", body.CIWatchURL, tc.want)
+		}
+	}
+}
+
+func TestClaudeDNSHookCause(t *testing.T) {
+	const banner = "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)"
+	for _, tc := range []struct{ details, class, want string }{
+		{banner, "api_error", "enotfound"},
+		{"quoted: " + banner, "api_error", "api_error"},
+		{banner + " elsewhere", "api_error", "api_error"},
+		{banner, "invalid_model", "invalid_model"},
+	} {
+		payload, err := json.Marshal(map[string]string{"error": tc.class, "error_details": tc.details})
+		if err != nil {
+			t.Fatal(err)
+		}
+		class, code, refusal := hookStopFailureCause(payload, time.Now())
+		if class != tc.want || code != 0 || refusal.Reason != "" {
+			t.Fatalf("class=%q code=%d refusal=%+v, want %q", class, code, refusal, tc.want)
+		}
 	}
 }

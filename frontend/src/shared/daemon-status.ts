@@ -18,6 +18,7 @@ export type DaemonFailureCode =
 export type DaemonStatus = {
 	state: "starting" | "ready" | "stopped" | "error";
 	port?: number;
+	owner?: string;
 	pid?: number;
 	executablePath?: string;
 	workingDirectory?: string;

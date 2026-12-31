@@ -25,6 +25,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/attachmentstore"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/harnessendpoint"
 	"github.com/aoagents/agent-orchestrator/backend/internal/orphanreap"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	aoprocess "github.com/aoagents/agent-orchestrator/backend/internal/process"
@@ -286,6 +287,8 @@ type lifecycleRecorder interface {
 	ActivateChatAgentSwitchTarget(ctx context.Context, activation domain.AgentSwitchChatTargetActivation) (bool, error)
 	ApplyActivitySignal(ctx context.Context, id domain.SessionID, signal ports.ActivitySignal) error
 	MarkTerminated(ctx context.Context, id domain.SessionID) error
+	MarkTerminatedIfUnlaunched(ctx context.Context, id domain.SessionID) (terminated bool, err error)
+	WriteSessionRow(ctx context.Context, write func(context.Context) error) error
 }
 
 // ShellTerminalCloser gates a session's scoped shell terminals around every
@@ -384,6 +387,7 @@ type Store interface {
 	CommitClientRequestSession(ctx context.Context, id domain.SessionID) error
 	UpdateSession(ctx context.Context, rec domain.SessionRecord) error
 	UpdateSessionModel(ctx context.Context, id domain.SessionID, model string) (bool, error)
+	UpdateSessionEffort(ctx context.Context, id domain.SessionID, effort string) (bool, error)
 	RenameSessionIfDisplayName(ctx context.Context, id domain.SessionID, currentDisplayName, displayName string, updatedAt time.Time) (bool, error)
 	// UpdateSessionArtifactOutput is the only write that changes artifact_dir
 	// and session_output_type on an existing row; UpdateSession leaves them
@@ -420,6 +424,8 @@ type Store interface {
 	// visible attempt state; nil clears it. Best effort like the other narrow
 	// provision writes.
 	SetSessionProvisionAttempts(ctx context.Context, id domain.SessionID, attempts *domain.SessionProvisionAttempts, now time.Time) error
+	SetSessionProvisionAttemptsUnlessArchived(ctx context.Context, id domain.SessionID, attempts *domain.SessionProvisionAttempts, now time.Time) (bool, error)
+	RequestSessionLaunchRetryArchive(ctx context.Context, id domain.SessionID, retryLimit int, now time.Time) error
 	// ListLaunchRetryCandidates names the session ids the launch-retry sweep
 	// considers: failed starts and agents that exited without a deliberate
 	// release. Eligibility is re-checked against the full record in Go.
@@ -457,6 +463,7 @@ type Manager struct {
 	daemonRunID string
 	// providerEntries supplies the stored gateway entries (see Deps.ProviderEntries).
 	providerEntries func(ctx context.Context) []agentcreds.GatewayEntry
+	endpoints       *harnessendpoint.Store
 	agentReadiness  ports.AgentReadinessProvider
 	// messenger is a sessionguard.Guard wrapping the raw messenger, so every
 	// pane write is guarded (re-read state, refuse a blocked session) without
@@ -518,6 +525,7 @@ type Manager struct {
 	taskPreparationsMu          sync.Mutex
 	taskPreparations            map[domain.TaskPreparationToken]*taskPreparation
 	taskNamingSlots             chan struct{}
+	taskNamingBurst             taskNamingBurst
 	taskPreparationTTL          time.Duration
 	// Snapshot before the listener binds; background cleanup must never reclaim
 	// a preparation opened in this daemon after the listener is live.
@@ -539,7 +547,7 @@ type Manager struct {
 	launchRetryPending map[domain.SessionID]bool
 	// launchRetryResume replaces the supervisor's resume call. Nil in
 	// production; tests stub it to drive the state machine deterministically.
-	launchRetryResume func(ctx context.Context, id domain.SessionID, attempt int) error
+	launchRetryResume func(ctx context.Context, id domain.SessionID, attempt int) (RestoreResult, error)
 	// killTeardown bounds Kill's detached teardown. Zero means
 	// killTeardownBudget; tests shrink it to prove what survives its expiry.
 	killTeardown time.Duration
@@ -1003,6 +1011,7 @@ type Deps struct {
 	// provider pin — or, pinless, the default gateway entry — against. Nil means
 	// none are configured and launches fall through to the settings chain.
 	ProviderEntries func(ctx context.Context) []agentcreds.GatewayEntry
+	Endpoints       *harnessendpoint.Store
 	// UserConfig supplies global prompt overrides from the user-config singleton.
 	// Nil preserves the historical hardcoded baseline.
 	UserConfig UserConfigSource
@@ -1078,6 +1087,7 @@ func New(d Deps) *Manager {
 		logger:          d.Logger,
 		userConfig:      d.UserConfig,
 		providerEntries: d.ProviderEntries,
+		endpoints:       d.Endpoints,
 		workspaceGates:  make(map[domain.ProjectID]*sync.Mutex),
 	}
 	if m.clock == nil {
@@ -1170,6 +1180,7 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 	if err != nil {
 		return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn: %w", err)
 	}
+	m.taskNamingBurst.noteSpawn()
 	ctx, cancelBudget := ports.ExtendSpawnRequestBudget(ctx, postCreateBudget(0, project.Config.PostCreate))
 	defer cancelBudget()
 	standalone := cfg.ProjectID == ""
@@ -1329,6 +1340,13 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 	timings.set("async", asyncChat)
 	timings.mark("resolve")
 
+	resolvedSelection := agentConfig
+	if mode == domain.SessionModeChat {
+		resolvedSelection = cfg.AgentConfig
+	} else {
+		resolvedSelection.Model = resolvedModelForMetadata(cfg.Harness, agentConfig, adapterConfig)
+	}
+
 	var prep *taskPreparation
 	if cfg.AutomationRunID == nil && cfg.Branch == "" {
 		prep = m.claimTaskPreparation(cfg.TaskPreparation, cfg.ProjectID)
@@ -1338,10 +1356,8 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 		rec = prep.record
 	} else {
 		seed := seedRecord(cfg, project.Config, m.userConfigForSeed(ctx), m.clock())
-		if mode == domain.SessionModeChat {
-			seed.Metadata.Model = cfg.AgentConfig.Model
-			seed.Metadata.Effort = cfg.AgentConfig.Effort
-		}
+		seed.Metadata.Model = resolvedSelection.Model
+		seed.Metadata.Effort = resolvedSelection.Effort
 		// Visible from its first row: without this, a view that opens the session
 		// before beginAsyncChatSpawn reads a ready session with no controller.
 		if asyncChat {
@@ -1376,6 +1392,18 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 	}
 	id := rec.ID
 	timings.set("sessionID", id)
+	if cfg.Admit != nil {
+		if err := cfg.Admit(ctx, rec); err != nil {
+			if prep != nil {
+				cleanupCtx, cancel := spawnRollbackContext(ctx)
+				m.discardClaimedTaskPreparation(cleanupCtx, prep)
+				cancel()
+			} else {
+				m.rollbackSpawnSeedRow(ctx, id)
+			}
+			return domain.SessionRecord{}, 0, 0, err
+		}
+	}
 	if m.agentAccounts != nil {
 		if err := m.agentAccounts.BindSession(ctx, id, cfg.Harness, cfg.AgentAccountID); err != nil {
 			if prep != nil {
@@ -1413,6 +1441,9 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 		}
 		return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnPrompt, err)
 	}
+	if cfg.ManualClaude {
+		prompt = "" // The owner types the first turn in the native terminal.
+	}
 	promptBytes := len(prompt)
 	systemPromptBytes := len(systemPrompt)
 	systemPromptFile, err := m.prepareSystemPromptFile(id, cfg.Harness, systemPrompt)
@@ -1443,10 +1474,8 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 		seed := seedRecord(cfg, project.Config, m.userConfigForSeed(ctx), m.clock())
 		seed.ID = id
 		seed.Metadata.ArtifactDir = artifactDir
-		if mode == domain.SessionModeChat {
-			seed.Metadata.Model = cfg.AgentConfig.Model
-			seed.Metadata.Effort = cfg.AgentConfig.Effort
-		}
+		seed.Metadata.Model = resolvedSelection.Model
+		seed.Metadata.Effort = resolvedSelection.Effort
 		if asyncChat {
 			seed.ProvisionState = domain.SessionProvisionProvisioning
 		}
@@ -1639,14 +1668,17 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 		m.rollbackSeedSpawnWorkspace(ctx, rec, ws, workspaceProject, true, false)
 		return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnBrowser, err)
 	}
-	m.applyRoleProviderPin(ctx, env, project.ID, cfg.Kind, project.Config)
+	if err := m.applyLaunchProvider(ctx, env, project, cfg.Kind, cfg.Harness, adapterConfig); err != nil {
+		m.rollbackSeedSpawnWorkspace(ctx, rec, ws, workspaceProject, true, false)
+		return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnPrepare, err)
+	}
 	m.augmentAgentRuntimeEnv(agent, env)
 	pinRuntimePermissionEnv(env, adapterConfig.Permissions)
-	if validator, ok := agent.(ports.AgentLaunchAuthValidator); ok {
+	if validator, ok := agent.(ports.AgentLaunchAuthValidator); ok && !cfg.ManualClaude {
 		status, authErr := validator.ValidateLaunchAuth(ctx, ws.Path, env)
 		if authErr != nil {
 			m.logger.Debug("spawn: launch authentication probe inconclusive; continuing",
-				"sessionID", id, "harness", cfg.Harness, "error", agentlaunch.RedactValues(authErr.Error(), project.Config.Env))
+				"sessionID", id, "harness", cfg.Harness, "error", agentlaunch.RedactValues(authErr.Error(), env))
 		} else if status == ports.AgentAuthStatusUnauthorized {
 			m.rollbackSeedSpawnWorkspace(ctx, rec, ws, workspaceProject, true, false)
 			return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn %s: %w", id, ports.ErrAgentAuthRequired)
@@ -1677,6 +1709,9 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 		return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnPromptDelivery, err)
 	}
 	afterStartPrompt := prompt
+	if cfg.ManualClaude {
+		delivery = ports.PromptDeliveryInCommand
+	}
 	if delivery == ports.PromptDeliveryAfterStart {
 		afterStartPrompt, err = buildAfterStartPrompt(ctx, agent, launchCfg)
 		if err != nil {
@@ -1699,7 +1734,13 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 		return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn %s: %w", id, err)
 	}
 	m.augmentRuntimePATHForLaunchBinary(ctx, env, argv)
-	argv, launchID, err := m.superviseAgentProcess(agent, id, env, argv)
+	var launchID string
+	if cfg.ManualClaude {
+		launchID = domain.ManualClaudeLaunchPrefix + m.newLaunchID()
+		argv, err = m.wrapAgentProcessWithLaunchID(agent, id, env, argv, launchID, true)
+	} else {
+		argv, launchID, err = m.superviseAgentProcess(agent, id, env, argv)
+	}
 	if err != nil {
 		m.rollbackSeedSpawnWorkspace(ctx, rec, ws, workspaceProject, true, false)
 		return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnSupervisor, err)
@@ -1721,15 +1762,16 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 	defer releaseCodexAdmission()
 	timings.mark("launchPrep")
 	handle, err := m.runtime.Create(ctx, ports.RuntimeConfig{
-		SessionID:     id,
-		WorkspacePath: ws.Path,
-		Argv:          argv,
-		Env:           env,
+		SessionID:               id,
+		WorkspacePath:           ws.Path,
+		Argv:                    argv,
+		Env:                     env,
+		ExitOnCommandCompletion: cfg.ManualClaude,
 	})
 	timings.mark("runtime")
 	if err != nil {
 		m.rollbackSeedSpawnWorkspace(ctx, rec, ws, workspaceProject, true, false)
-		return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrRuntimeCreate, agentlaunch.RedactError(err, project.Config.Env))
+		return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrRuntimeCreate, agentlaunch.RedactError(err, env))
 	}
 
 	metadata := domain.SessionMetadata{
@@ -1881,9 +1923,17 @@ func (m *Manager) resolveAgentConfig(ctx context.Context, cfg ports.SpawnConfig,
 	// Validate against the saved catalog first so a launch does not wait on a
 	// live model discovery. Rediscover only when the saved catalog cannot answer:
 	// it failed, is stale or updating, or lacks the requested model or effort.
-	catalog, err := m.modelCatalog.Models(ctx, string(cfg.Harness), string(cfg.ProjectID), false)
+	scope := string(cfg.ProjectID)
+	if m.endpoints != nil && cfg.Harness == domain.HarnessClaudeCode && scope != "" {
+		if profile, err := m.endpoints.Status(string(cfg.Harness)); err != nil {
+			return ports.AgentConfig{}, err
+		} else if profile.Configured {
+			scope += "@role:" + string(cfg.Kind)
+		}
+	}
+	catalog, err := m.modelCatalog.Models(ctx, string(cfg.Harness), scope, false)
 	if err != nil || !savedCatalogCovers(catalog, modelID, resolved.Effort) {
-		catalog, err = m.modelCatalog.Models(ctx, string(cfg.Harness), string(cfg.ProjectID), true)
+		catalog, err = m.modelCatalog.Models(ctx, string(cfg.Harness), scope, true)
 	}
 	if err != nil {
 		if modelChangedWithoutExplicitEffort {
@@ -2407,6 +2457,10 @@ func (m *Manager) destroySpawnWorkspace(ctx context.Context, ws ports.WorkspaceI
 
 var spawnRollbackBudget = 30 * time.Second
 
+// spawnRollbackRetryDelay starts the backoff between background attempts to
+// park a failed spawn whose rollback write did not land.
+var spawnRollbackRetryDelay = time.Second
+
 func spawnRollbackContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -2687,8 +2741,47 @@ func (m *Manager) markSpawnFailedTerminated(ctx context.Context, id domain.Sessi
 	// (#296's leftover row). Log so that failure is diagnosable.
 	if err := m.lcm.MarkTerminated(ctx, id); err != nil {
 		m.logger.Warn("spawn rollback: mark seed row terminated failed", "session", id, "err", err)
+		m.retrySpawnFailedTerminated(id, err)
 	}
 	m.cleanupSystemPromptDir(id)
+}
+
+// retrySpawnFailedTerminated parks a failed spawn in the background until the
+// write lands: the rollback budget can expire on a stalled store, and nothing
+// else revisits a row the rollback left un-terminated.
+func (m *Manager) retrySpawnFailedTerminated(id domain.SessionID, cause error) {
+	bg := m.backgroundContext
+	if bg == nil {
+		bg = context.Background()
+	}
+	if m.logger != nil {
+		m.logger.Warn("spawn rollback: parking failed spawn as terminated failed; retrying in the background", "sessionID", id, "error", cause)
+	}
+	// Read here, not in the goroutine: tests swap both while a retry is pending.
+	delay, budget := spawnRollbackRetryDelay, spawnRollbackBudget
+	go func() {
+		for ; ; delay = min(2*delay, budget) {
+			if sleepContext(bg, delay) != nil {
+				return
+			}
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(bg), budget)
+			err := m.parkUnlaunchedSpawn(ctx, id)
+			cancel()
+			if err == nil {
+				return
+			}
+		}
+	}()
+}
+
+// parkUnlaunchedSpawn retries parking a failed spawn's row unless a later
+// start has taken the row over or there is nothing left to park.
+func (m *Manager) parkUnlaunchedSpawn(ctx context.Context, id domain.SessionID) error {
+	parked, err := m.lcm.MarkTerminatedIfUnlaunched(ctx, id)
+	if err == nil && !parked && m.logger != nil {
+		m.logger.Info("spawn rollback: nothing left to park; the session is terminal, gone, or a later start owns it", "sessionID", id)
+	}
+	return err
 }
 
 // markSpawnFailedTerminatedWithoutWorkspace parks a spawn failure after the
@@ -2884,6 +2977,12 @@ func (m *Manager) kill(ctx context.Context, id domain.SessionID, backgroundClean
 		return KillResult{}, fmt.Errorf("kill %s: interface transition: %w", id, err)
 	} else if active {
 		return KillResult{}, fmt.Errorf("kill %s: %w", id, ErrInterfaceTransitionInProgress)
+	}
+	// Accept the archive's retry fence durably under the kill operation before
+	// the next fallible read, without declaring the runtime stopped. If this
+	// write fails the archive is unaccepted; return the error without teardown.
+	if err := m.store.RequestSessionLaunchRetryArchive(ctx, id, launchRetryLimit, m.clock()); err != nil {
+		return KillResult{}, fmt.Errorf("kill %s: archive retry fence: %w", id, err)
 	}
 	rec, ok, err := m.store.GetSession(ctx, id)
 	if err != nil {
@@ -3255,15 +3354,26 @@ func (m *Manager) RestoreWithMode(ctx context.Context, id domain.SessionID) (res
 	if err != nil {
 		return RestoreResult{}, fmt.Errorf("restore %s: %w", id, err)
 	}
+	releaseHarness = sync.OnceFunc(releaseHarness)
 	defer releaseHarness()
 	if !rec.IsTerminated {
 		return RestoreResult{}, fmt.Errorf("restore %s: %w", id, ErrNotRestorable)
 	}
-	meta := rec.Metadata
 	project, err := m.loadProject(ctx, rec.ProjectID)
 	if err != nil {
 		return RestoreResult{}, fmt.Errorf("restore %s: %w", id, err)
 	}
+	// Check before clearing retry state or touching the workspace. Direct
+	// session reads can outlive the project's active registration.
+	if rec.ProjectID != "" && (project.ID == "" || !project.ArchivedAt.IsZero()) {
+		return RestoreResult{}, fmt.Errorf("restore %s: project %q is archived or missing: %w", id, rec.ProjectID, ErrProjectNotResolvable)
+	}
+	if launchRetryArchiveRequested(rec) {
+		if err := m.clearLaunchRetry(ctx, id); err != nil {
+			return RestoreResult{}, fmt.Errorf("restore %s: clear archive retry fence: %w", id, err)
+		}
+	}
+	meta := rec.Metadata
 	// Mirror Kill's incomplete-handle guard: a session whose spawn failed before
 	// the workspace landed has neither WorkspacePath nor Branch, and there is
 	// nothing meaningful to restore from. Surface this as a typed 409 instead of
@@ -3284,13 +3394,18 @@ func (m *Manager) RestoreWithMode(ctx context.Context, id domain.SessionID) (res
 	if err != nil {
 		return RestoreResult{}, fmt.Errorf("restore %s: workspace: %w", id, err)
 	}
-	return m.relaunchRestoredSession(ctx, rec, project, ws)
+	return m.relaunchRestoredSession(ctx, rec, project, ws, releaseHarness)
 }
 
-func (m *Manager) relaunchRestoredSession(ctx context.Context, rec domain.SessionRecord, project domain.ProjectRecord, ws ports.WorkspaceInfo) (RestoreResult, error) {
+func (m *Manager) relaunchRestoredSession(ctx context.Context, rec domain.SessionRecord, project domain.ProjectRecord, ws ports.WorkspaceInfo, releaseHarness func()) (RestoreResult, error) {
 	result, err := m.relaunchSession(ctx, "restore", rec, project, ws, nil)
 	if err != nil {
 		return RestoreResult{}, err
+	}
+	// The worker launch is committed; a same-harness reviewer must acquire
+	// its own lease without keeping a pending activation waiting on ours.
+	if releaseHarness != nil {
+		releaseHarness()
 	}
 	if rec.Kind == domain.KindWorker {
 		if restoredReviewer, err := m.restoreReviewer(ctx, rec.ID); err != nil {
@@ -3306,6 +3421,16 @@ func (m *Manager) relaunchRestoredSession(ctx context.Context, rec domain.Sessio
 // terminal identity, and provider-native conversation remain available for an
 // exact ResumeAgentWithMode call.
 func (m *Manager) ExitAgent(ctx context.Context, id domain.SessionID) (domain.SessionRecord, error) {
+	return m.exitAgent(ctx, id, nil)
+}
+
+// ExitAgentForProviderSwitch fences the stop to the controller whose provider
+// was compared. A manual launch may have replaced it before we took the gate.
+func (m *Manager) ExitAgentForProviderSwitch(ctx context.Context, id domain.SessionID, expected domain.SessionControllerOwner) (domain.SessionRecord, error) {
+	return m.exitAgent(ctx, id, &expected)
+}
+
+func (m *Manager) exitAgent(ctx context.Context, id domain.SessionID, expected *domain.SessionControllerOwner) (domain.SessionRecord, error) {
 	if err := m.beginAgentOperation(ctx, id, agentOperationExit); err != nil {
 		if errors.Is(err, errAgentOperationInProgress) {
 			err = ErrAgentExitInProgress
@@ -3325,6 +3450,12 @@ func (m *Manager) ExitAgent(ctx context.Context, id domain.SessionID) (domain.Se
 	}
 	if !ok {
 		return domain.SessionRecord{}, fmt.Errorf("exit agent %s: %w", id, ErrNotFound)
+	}
+	if expected != nil && (rec.IsManualClaude() || rec.ControllerOwner() != *expected) {
+		return domain.SessionRecord{}, fmt.Errorf("exit agent %s: provider switch cannot stop this controller", id)
+	}
+	if err := m.clearInterruptedRecovery(id); err != nil {
+		return domain.SessionRecord{}, err
 	}
 	if rec.IsTerminated {
 		return domain.SessionRecord{}, fmt.Errorf("exit agent %s: %w", id, ErrTerminated)
@@ -3487,7 +3618,7 @@ func (m *Manager) WakeHibernatedChat(ctx context.Context, id domain.SessionID) e
 		if rec.HibernatedAt == nil && m.chat != nil && m.chat.HasLiveChatController(id) {
 			return nil
 		}
-		_, err = m.ResumeAgentWithMode(ctx, id)
+		_, err = m.resumeAgentWithOperation(ctx, id, false, "resume agent", false)
 		if errors.Is(err, ErrResumeInProgress) {
 			m.agentOpMu.Lock()
 			operation = m.agentOperations[id]
@@ -3505,28 +3636,21 @@ func (m *Manager) WakeHibernatedChat(ctx context.Context, id domain.SessionID) e
 // identity and never changes the durable terminated flag as an intermediate
 // step.
 func (m *Manager) ResumeAgentWithMode(ctx context.Context, id domain.SessionID) (result RestoreResult, err error) {
-	// A manual resume takes the episode over: drop any pending automatic
-	// attempt, and on success start the attempt counter fresh.
-	m.clearLaunchRetry(ctx, id)
-	result, err = m.resumeAgentWithOperation(ctx, id, false, "resume agent")
-	if err == nil {
-		m.clearLaunchRetry(ctx, id)
-	}
-	return result, err
+	return m.resumeAgentWithOperation(ctx, id, false, "resume agent", true)
 }
 
 // ResumeAgentForProviderSwitch relaunches an agent exited by a provider or
 // account switch. It exists so the restored telemetry names the real trigger
 // instead of "manual".
 func (m *Manager) ResumeAgentForProviderSwitch(ctx context.Context, id domain.SessionID) (result RestoreResult, err error) {
-	return m.resumeAgentWithOperation(ctx, id, false, "agent switch")
+	return m.resumeAgentWithOperation(ctx, id, false, "agent switch", false)
 }
 
 // resumeAgentWithOperation preserves strict native-history intent for automatic
 // retries, including update stops that have no stale-binary failure marker.
 // operation labels the relaunch for failure logs and the restored telemetry
 // trigger (see restoreTrigger).
-func (m *Manager) resumeAgentWithOperation(ctx context.Context, id domain.SessionID, requireNativeHistory bool, operation string) (result RestoreResult, err error) {
+func (m *Manager) resumeAgentWithOperation(ctx context.Context, id domain.SessionID, requireNativeHistory bool, operation string, explicitResume bool) (result RestoreResult, err error) {
 	defer func() {
 		if err == nil {
 			m.clearRelaunchFailure(id)
@@ -3554,6 +3678,12 @@ func (m *Manager) resumeAgentWithOperation(ctx context.Context, id domain.Sessio
 	if !ok {
 		return RestoreResult{}, fmt.Errorf("resume agent %s: %w", id, ErrNotFound)
 	}
+	if operation == "startup crash recovery" && !m.interruptedRecovery(rec) {
+		return RestoreResult{}, ErrAgentNotExited
+	}
+	if rec.IsManualClaude() && !explicitResume {
+		return RestoreResult{}, ports.ErrAgentAuthRequired
+	}
 	if rec.HibernatedAt != nil && m.persistentHostReconcileDone != nil {
 		select {
 		case <-m.persistentHostReconcileDone:
@@ -3578,6 +3708,23 @@ func (m *Manager) resumeAgentWithOperation(ctx context.Context, id domain.Sessio
 	}()
 	if rec.IsTerminated {
 		return RestoreResult{}, fmt.Errorf("resume agent %s: %w", id, ErrTerminated)
+	}
+	if launchRetryArchiveRequested(rec) && !explicitResume {
+		// A queued send, view wake, or version move is not an explicit Resume
+		// action and must not silently cancel the accepted archive.
+		return RestoreResult{}, fmt.Errorf("resume agent %s: archive requested: %w", id, context.Canceled)
+	}
+	if operation == "resume agent" {
+		// Clear under the resume operation, not before admission: otherwise a
+		// rejected manual resume could remove an in-flight archive's fence.
+		if explicitResume {
+			if err := m.clearInterruptedRecovery(id); err != nil {
+				return RestoreResult{}, fmt.Errorf("resume agent %s: clear startup recovery intent: %w", id, err)
+			}
+		}
+		if err := m.clearLaunchRetry(ctx, id); err != nil {
+			return RestoreResult{}, fmt.Errorf("resume agent %s: clear retry state: %w", id, err)
+		}
 	}
 	if rec.ProvisionState.IsProvisioning() {
 		return RestoreResult{}, fmt.Errorf("resume agent %s: %w", id, ErrResumeInProgress)
@@ -3809,6 +3956,7 @@ func (m *Manager) relaunchSessionWithPolicy(
 }
 
 func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, operation string, rec domain.SessionRecord, project domain.ProjectRecord, ws ports.WorkspaceInfo, restartHandle *ports.RuntimeHandle, forceFresh, requireNativeHistory bool, reservedGeneration string, historyPolicy domain.SessionInterfaceTransitionHistoryPolicy) (RestoreResult, error) {
+	manual := operation == manualClaudeOperation
 	// Relaunch dispatches from the currently committed persisted mode, never from
 	// a caller hint. The interface-transition coordinator changes that fact only
 	// after stopping the old controller, then reuses this ordinary restore path.
@@ -3849,14 +3997,25 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 	if err != nil {
 		return RestoreResult{}, relaunchFailed("browser capability", fmt.Errorf("%s %s: browser capability: %w", operation, rec.ID, err))
 	}
-	m.applyRoleProviderPin(ctx, env, project.ID, rec.Kind, project.Config)
+	savedPrompt := rec.Metadata.Prompt
+	if manual {
+		// Rotate capabilities against the original owner before clearing the
+		// launch copy. A manual start must never resume or replay a prior task.
+		rec.Metadata.Prompt = ""
+		rec.Metadata.AgentSessionID = ""
+		// Start at today's defaults, without replaying the previous task's flags.
+		agentConfig.Model, agentConfig.Effort = "", ""
+	}
+	if err := m.applyLaunchProvider(ctx, env, project, rec.Kind, rec.Harness, agentConfig); err != nil {
+		return RestoreResult{}, relaunchFailed("provider profile", err)
+	}
 	m.augmentAgentRuntimeEnv(agent, env)
 	pinRuntimePermissionEnv(env, agentConfig.Permissions)
-	if validator, ok := agent.(ports.AgentLaunchAuthValidator); ok {
+	if validator, ok := agent.(ports.AgentLaunchAuthValidator); ok && !manual {
 		status, authErr := validator.ValidateLaunchAuth(ctx, ws.Path, env)
 		if authErr != nil {
 			m.logger.Debug("restore: launch authentication probe inconclusive; continuing",
-				"sessionID", rec.ID, "harness", rec.Harness, "error", authErr)
+				"sessionID", rec.ID, "harness", rec.Harness, "error", agentlaunch.RedactError(authErr, env))
 		} else if status == ports.AgentAuthStatusUnauthorized {
 			return RestoreResult{}, fmt.Errorf("%s %s: %w", operation, rec.ID, ports.ErrAgentAuthRequired)
 		}
@@ -3971,10 +4130,11 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 	}
 	defer releaseCodexAdmission()
 	runtimeCfg := ports.RuntimeConfig{
-		SessionID:     rec.ID,
-		WorkspacePath: ws.Path,
-		Argv:          argv,
-		Env:           env,
+		SessionID:               rec.ID,
+		WorkspacePath:           ws.Path,
+		Argv:                    argv,
+		Env:                     env,
+		ExitOnCommandCompletion: manual,
 	}
 	var handle ports.RuntimeHandle
 	if restartHandle == nil {
@@ -3984,7 +4144,7 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 	}
 	if err != nil {
 		m.cleanupSystemPromptDir(rec.ID)
-		return RestoreResult{}, relaunchFailed("runtime", fmt.Errorf("%s %s: runtime: %w", operation, rec.ID, agentlaunch.RedactError(err, project.Config.Env)))
+		return RestoreResult{}, relaunchFailed("runtime", fmt.Errorf("%s %s: runtime: %w", operation, rec.ID, agentlaunch.RedactError(err, env)))
 	}
 	// The fresh binding supersedes any pre-boot pty-host tree of this session
 	// (fork issue #115): reap it here, best-effort, without failing the launch.
@@ -3992,9 +4152,9 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 	// A runtime accepting Restart only proves that its supervisor was created.
 	// Keep the previous launch (and stale/release references) until the exact
 	// resumed child is observable. A failed native resume remains recoverable.
-	if requireNativeHistory && !forceFresh {
+	if manual || (requireNativeHistory && !forceFresh) {
 		var startErr error
-		if rec.StaleBinary != nil {
+		if rec.StaleBinary != nil && !manual {
 			startErr = m.verifyRefreshedTerminal(ctx, handle, rec.ID, launchID)
 		} else {
 			alive, err := m.waitForTargetGeneration(ctx, handle, rec.ID, domain.AgentGenerationID(launchID))
@@ -4026,7 +4186,7 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 		RuntimeHandleID:           handle.ID,
 		RuntimeLaunchID:           launchID,
 		AgentSessionID:            rec.Metadata.AgentSessionID,
-		Prompt:                    rec.Metadata.Prompt,
+		Prompt:                    savedPrompt,
 		BrowserCapabilityVerifier: rec.Metadata.BrowserCapabilityVerifier,
 	}
 	metadata.ProviderBaseURL, metadata.ProviderModel = stampSessionProvider(ctx, ws.Path, env)
@@ -4055,7 +4215,7 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 			return RestoreResult{}, relaunchFailed("native initialization", fmt.Errorf("%s %s: native initialization: %w", operation, rec.ID, errors.Join(err, cleanupErr)))
 		}
 	}
-	if delivery == ports.PromptDeliveryAfterStart || initialization != nil {
+	if !manual && (delivery == ports.PromptDeliveryAfterStart || initialization != nil) {
 		if mode == RestoreModeNative {
 			afterStartPrompt = "" // restore native state without replaying a user turn
 		}
@@ -4122,6 +4282,19 @@ func (m *Manager) PersistChatModel(ctx context.Context, id domain.SessionID, mod
 	}
 	if !updated {
 		return fmt.Errorf("persist chat model %s: %w", id, ErrNotFound)
+	}
+	return nil
+}
+
+// PersistChatEffort keeps the session's durable selection in sync with the
+// effort chosen for the next Chat turn, including clearing the override.
+func (m *Manager) PersistChatEffort(ctx context.Context, id domain.SessionID, effort string) error {
+	updated, err := m.store.UpdateSessionEffort(ctx, id, strings.TrimSpace(effort))
+	if err != nil {
+		return fmt.Errorf("persist chat effort %s: %w", id, err)
+	}
+	if !updated {
+		return fmt.Errorf("persist chat effort %s: %w", id, ErrNotFound)
 	}
 	return nil
 }
@@ -4289,6 +4462,10 @@ func (m *Manager) reconcileLive(ctx context.Context, rec domain.SessionRecord) e
 			}
 		}
 	}
+	if rec.IsManualClaude() {
+		// The human must explicitly request a new manual process after exit.
+		return nil
+	}
 	// Legacy Scratch sessions were intentionally one-shot. Standalone sessions
 	// also use the plain-directory workspace adapter, but unlike Scratch they
 	// are durable and must be relaunched after the daemon restarts.
@@ -4304,7 +4481,7 @@ func (m *Manager) reconcileLive(ctx context.Context, rec domain.SessionRecord) e
 		ws, restoreErr = m.restoreSessionWorkspace(ctx, project, rec)
 	}
 	if restoreErr == nil {
-		_, relaunchErr := m.relaunchRestoredSession(ctx, rec, project, ws)
+		_, relaunchErr := m.relaunchRestoredSession(ctx, rec, project, ws, nil)
 		if relaunchErr == nil {
 			return nil
 		}
@@ -4716,7 +4893,7 @@ func (m *Manager) RestoreAll(ctx context.Context) error {
 		return fmt.Errorf("restore-all: list sessions: %w", err)
 	}
 	for _, rec := range recs {
-		if !rec.IsTerminated {
+		if !rec.IsTerminated || launchRetryArchiveRequested(rec) {
 			continue
 		}
 		m.restoreAllSession(ctx, rec)
@@ -4845,7 +5022,7 @@ func (m *Manager) restoreAllSession(ctx context.Context, rec domain.SessionRecor
 	}
 
 	// Step 3: relaunch the agent in the restored workspace.
-	if _, err := m.relaunchRestoredSession(ctx, rec, project, ws); err != nil {
+	if _, err := m.relaunchRestoredSession(ctx, rec, project, ws, nil); err != nil {
 		switch {
 		case errors.Is(err, ErrNotResumable):
 			// A promptless, unresumable worker is intentionally left terminated:
@@ -5338,7 +5515,7 @@ func (m *Manager) SendWithOptions(ctx context.Context, id domain.SessionID, mess
 func (m *Manager) SendSemantic(ctx context.Context, id domain.SessionID, message, clientMessageID string) error {
 	rec, ok, err := m.store.GetSession(ctx, id)
 	if err != nil {
-		return err
+		return errors.Join(ports.ErrSemanticNotSent, err)
 	}
 	if !ok {
 		return ErrNotFound
@@ -5356,6 +5533,14 @@ func (m *Manager) SendSemantic(ctx context.Context, id domain.SessionID, message
 	if semanticMessageAccepted(rec, clientMessageID) {
 		return nil
 	}
+	// A rendered question the durable record does not show yet (the provider
+	// hook that flips blocked can lag) must hold an automatic report before the
+	// write, not after: the refusal stays a clean no-write error, the batch
+	// returns to the mailbox unread, and the paste's trailing Enter never
+	// answers the decision on the user's behalf (upstream #13682).
+	if m.surfaceShowsDecision(ctx, rec) {
+		return fmt.Errorf("send %s: %w", id, ErrAwaitingDecision)
+	}
 	// A surface already holding queued input would queue this batch too — the
 	// pane write would append a copy that never becomes a prompt and never
 	// credits its correlation id (fork issue #205). Refuse before writing.
@@ -5366,6 +5551,11 @@ func (m *Manager) SendSemantic(ctx context.Context, id domain.SessionID, message
 	if err := m.send(ctx, id, wrapped, clientMessageID, ports.MessageDeliveryOptions{}); err != nil {
 		return err
 	}
+	// The TUI may already have the report. Preserve the underlying error
+	// while distinguishing this phase from a pre-dispatch refusal.
+	unknown := func(cause error) error {
+		return fmt.Errorf("%w: awaiting acceptance from %s: %w", ports.ErrReportOutcomeUnknown, id, cause)
+	}
 	deadline := time.NewTimer(10 * time.Second)
 	defer deadline.Stop()
 	ticker := time.NewTicker(m.sendConfirm.pollInterval)
@@ -5373,17 +5563,17 @@ func (m *Manager) SendSemantic(ctx context.Context, id domain.SessionID, message
 	for {
 		current, found, readErr := m.store.GetSession(ctx, id)
 		if readErr != nil {
-			return readErr
+			return unknown(readErr)
 		}
 		if !found || current.IsTerminated || current.Activity.State == domain.ActivityExited {
-			return ErrTerminated
+			return unknown(ErrTerminated)
 		}
 		if semanticMessageAccepted(current, clientMessageID) {
 			return nil
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return unknown(ctx.Err())
 		case <-deadline.C:
 			// A queue that caught the write mid-turn shows the same
 			// "not observed" deadline as a swallowed paste, but retrying it
@@ -5392,7 +5582,7 @@ func (m *Manager) SendSemantic(ctx context.Context, id domain.SessionID, message
 			if m.promptHeldQueued(ctx, current) {
 				return fmt.Errorf("%w: prompt submission was not observed; flush the queue (ctrl+x ctrl+s in the session)", ports.ErrPromptHeldQueued)
 			}
-			return fmt.Errorf("%w: prompt submission was not observed", ErrSemanticAcceptanceUnsupported)
+			return unknown(fmt.Errorf("%w: prompt submission was not observed", ErrSemanticAcceptanceUnsupported))
 		case <-ticker.C:
 		}
 	}
@@ -5437,10 +5627,7 @@ func (m *Manager) harnessSemanticAcceptance(harness domain.AgentHarness) bool {
 }
 
 func semanticMessageAccepted(rec domain.SessionRecord, clientMessageID string) bool {
-	return clientMessageID != "" &&
-		rec.Metadata.ConversationCheckpointState == domain.ConversationCheckpointCoordination &&
-		rec.Metadata.ConversationCheckpointGeneration == rec.Metadata.RuntimeLaunchID &&
-		rec.Metadata.ConversationCheckpointTurnID == clientMessageID
+	return clientMessageID != "" && rec.AcceptedCoordinationID() == clientMessageID
 }
 
 // InterruptTUI requests cancellation through the session's owned runtime.
@@ -5534,7 +5721,7 @@ func (m *Manager) sendRelaunching(ctx context.Context, id domain.SessionID, mess
 	// quarantined it against an unverified runtime, and only a relaunch that
 	// proves the identity again (the strip's Resume) lifts the quarantine.
 	if outcome == sessionguard.SuppressedExited && !options.SkipAgentRelaunch && !m.relaunchRecentlyFailed(id) {
-		if _, resumeErr := m.ResumeAgentWithMode(ctx, id); resumeErr != nil {
+		if _, resumeErr := m.resumeAgentWithOperation(ctx, id, false, "resume agent", false); resumeErr != nil {
 			// Another concurrent send may have resumed it first; the agent is
 			// back either way, so deliver. Every other resume failure is a
 			// typed condition (terminated, resume in progress, transition)
@@ -5756,6 +5943,16 @@ func (m *Manager) confirmActiveWithNudge(ctx context.Context, id domain.SessionI
 		// per-poll check inside waitForActive cannot cover; a store failure
 		// inside the guard fails closed (no Enter on an unknown state).
 		if m.confirmationStopRequested(ctx, id, attempt, stop) {
+			return
+		}
+		// The durable record can still read idle while the rendered surface
+		// already shows the question (a lagging provider hook), so the screen
+		// is checked at the same boundary the guard re-reads the record: an
+		// Enter-only retry there would answer the decision (upstream #13682).
+		// A failed or missing read keeps the nudge; the guard's own just-in-time
+		// check still refuses a write it cannot prove safe.
+		if rec, found, readErr := m.store.GetSession(ctx, id); readErr == nil && found && m.surfaceShowsDecision(ctx, rec) {
+			m.logger.Info("send: surface shows a pending decision; skipping Enter nudge", "sessionID", id, "attempt", attempt)
 			return
 		}
 		nudgeOutcome, nudgeErr := nudge(ctx)
@@ -6292,10 +6489,10 @@ func seedRecord(cfg ports.SpawnConfig, projectConfig domain.ProjectConfig, userC
 		// Resolved before this point and persisted here. There is no UPDATE
 		// statement that can change it afterwards.
 		Mode:              domain.NormalizeSessionMode(cfg.RequestedMode),
-		Metadata:          domain.SessionMetadata{Permissions: permissions},
+		Metadata:          domain.SessionMetadata{Permissions: permissions, TaskRole: cfg.TaskRole},
 		RequestedOutput:   cfg.RequestedOutput,
 		OutputType:        domain.SessionOutputNone,
-		AutoReviewEnabled: projectConfig.AutoReview || cfg.ReviewOnly,
+		AutoReviewEnabled: (projectConfig.AutoReview || cfg.ReviewOnly) && !cfg.AutoReviewOff,
 		// The merge-completion lifecycle default: project default over the
 		// user-scope default over hardcoded false (fork #285). Seeded once here;
 		// the per-session toggle (SetTerminateOnPRMerge) stays authoritative
@@ -6735,7 +6932,12 @@ func (m *Manager) cleanupArtifactDir(id domain.SessionID) {
 	if dir == "" {
 		return
 	}
-	if err := os.RemoveAll(dir); err != nil {
+	// Spawn rollback owns only the empty reservation. A report or even
+	// an unlisted entry makes this directory ineligible for cleanup.
+	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
+		return
+	}
+	if err := os.Remove(dir); err != nil && !os.IsNotExist(err) {
 		m.logger.Warn("artifact dir cleanup failed", "session", id, "path", dir, "err", err)
 	}
 }
@@ -7525,6 +7727,9 @@ func (m *Manager) waitForPromptReadiness(ctx context.Context, agent ports.Agent,
 	callerDeadline, hasCallerDeadline := ctx.Deadline()
 	if hints.InitialDelay > 0 {
 		if hasCallerDeadline && time.Until(callerDeadline)-promptDeliveryDeadlineReserve <= hints.InitialDelay {
+			if len(hints.BlockingPatterns) > 0 {
+				return context.DeadlineExceeded
+			}
 			m.logger.Warn("prompt readiness skipped to preserve caller deadline for fallback delivery",
 				"sessionID", cfg.SessionID,
 				"kind", string(cfg.Kind),
@@ -7550,6 +7755,9 @@ func (m *Manager) waitForPromptReadiness(ctx context.Context, agent ports.Agent,
 
 	waitTimeout, hasReadinessBudget := promptReadinessWaitTimeout(hints.Timeout, callerDeadline, hasCallerDeadline)
 	if !hasReadinessBudget {
+		if len(hints.BlockingPatterns) > 0 {
+			return context.DeadlineExceeded
+		}
 		m.logger.Warn("prompt readiness skipped to preserve caller deadline for fallback delivery",
 			"sessionID", cfg.SessionID,
 			"kind", string(cfg.Kind),
@@ -7565,6 +7773,9 @@ func (m *Manager) waitForPromptReadiness(ctx context.Context, agent ports.Agent,
 
 	for {
 		output, err := m.runtime.GetOutput(ctx, handle, lines)
+		if err == nil && len(hints.BlockingPatterns) > 0 && promptOutputContainsWrapped(output, hints.BlockingPatterns) {
+			return fmt.Errorf("agent requires explicit folder trust before prompt delivery")
+		}
 		if err == nil && promptOutputContains(output, hints.Patterns) {
 			return nil
 		}
@@ -7572,6 +7783,9 @@ func (m *Manager) waitForPromptReadiness(ctx context.Context, agent ports.Agent,
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-deadline.C:
+			if len(hints.BlockingPatterns) > 0 {
+				return fmt.Errorf("agent did not confirm prompt readiness")
+			}
 			// Prompt readiness is best-effort: a missing terminal marker must not
 			// block spawn forever or be treated as confirmed readiness. Fall back
 			// to delivering the prompt and make the degraded path observable.
@@ -7604,6 +7818,31 @@ func promptReadinessWaitTimeout(configured time.Duration, callerDeadline time.Ti
 // output ring, so a styled prompt such as Kimi's "│ >" arrives with a colour
 // code inside it and never matched until the readiness wait timed out.
 var promptOutputEscape = regexp.MustCompile(`\x1b(?:\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|\][^\x07]*(?:\x07|\x1b\\))`)
+
+// Adapted from OrchestratorInc/agent-orchestrator 3fe8abb (Apache-2.0).
+// promptOutputContainsWrapped matches blocking patterns even when a narrow
+// pane wraps a dialog heading across lines, possibly between box-drawing
+// borders: escapes are stripped, borders become spaces, and every whitespace
+// run (including line breaks) collapses to one space on both sides.
+func promptOutputContainsWrapped(output string, patterns []string) bool {
+	screen := foldPromptText(promptOutputEscape.ReplaceAllString(output, ""))
+	for _, pattern := range patterns {
+		if folded := foldPromptText(pattern); folded != "" && strings.Contains(screen, folded) {
+			return true
+		}
+	}
+	return false
+}
+
+func foldPromptText(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if r >= 0x2500 && r <= 0x257f { // Box Drawing block: dialog borders.
+			return ' '
+		}
+		return r
+	}, s)
+	return strings.Join(strings.Fields(s), " ")
+}
 
 func promptOutputContains(output string, patterns []string) bool {
 	plain := promptOutputEscape.ReplaceAllString(output, "")

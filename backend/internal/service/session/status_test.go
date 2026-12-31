@@ -169,6 +169,62 @@ func TestDeriveStatusActivityPrecedence(t *testing.T) {
 	}
 }
 
+// A turn stopped by a quota error is a pause on the user, not a finished turn
+// (fork issue #528). The state reaches the store through the limit StopFailure
+// hook (#475) or through the terminal backstop, and here it must outrank the
+// PR's own status: a background CI run finishing on the PR is not a new model
+// turn, and only a real new turn of the same session lifts the stop.
+func TestDeriveStatusQuotaStopOutranksPRUntilNewTurn(t *testing.T) {
+	stopped := statusRec(domain.ActivityWaitingInput, false)
+	tests := []struct {
+		name string
+		rec  domain.SessionRecord
+		pr   []domain.PRFacts
+		want domain.SessionStatus
+	}{
+		{"stopped worker, CI still running on the PR", stopped, statusPR(domain.PRFacts{CI: domain.CIPending}), domain.StatusNeedsInput},
+		{"stopped worker, CI finished in the background", stopped, statusPR(domain.PRFacts{CI: domain.CIPassing, Mergeability: domain.MergeMergeable}), domain.StatusNeedsInput},
+		{"real new turn started", statusRec(domain.ActivityActive, false), statusPR(domain.PRFacts{CI: domain.CIPassing, Mergeability: domain.MergeMergeable}), domain.StatusWorking},
+		{"new turn finished, PR status is honest again", statusRec(domain.ActivityIdle, false), statusPR(domain.PRFacts{CI: domain.CIPassing, Mergeability: domain.MergeMergeable}), domain.StatusMergeable},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := deriveStatus(tt.rec, tt.pr, nil, statusNow, true); got != tt.want {
+				t.Fatalf("got %q want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// A refused turn (fork issue #496) is a pause on the user, never an unknown
+// error: while it waits the status is needs_input with the cause on the
+// record, and a recognized refusal that lands on idle still reads idle. An
+// unrecognized 429 keeps the unclassified-failure status of fork issue #498.
+func TestDeriveStatusRefusedTurnIsNoUnknownError(t *testing.T) {
+	failedAt := statusNow.Add(-time.Second)
+	for _, tc := range []struct {
+		reason string
+		want   domain.SessionStatus
+	}{
+		{domain.TurnRefusalRateLimit, domain.StatusIdle},
+		{domain.TurnRefusalUsageLimit, domain.StatusIdle},
+		{domain.TurnRefusalModelUnavailable, domain.StatusIdle},
+		{domain.TurnRefusalUnknown, domain.StatusUnknownError},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			rec := statusRec(domain.ActivityIdle, false)
+			rec.Metadata.TurnFailure = &domain.TurnFailure{At: failedAt, Code: 429, Reason: tc.reason}
+			if got := deriveStatus(rec, nil, nil, statusNow, true); got != tc.want {
+				t.Fatalf("status for the refusal on idle = %q, want %q", got, tc.want)
+			}
+			rec.Activity.State = domain.ActivityWaitingInput
+			if got := deriveStatus(rec, nil, nil, statusNow, true); got != domain.StatusNeedsInput {
+				t.Fatalf("status for the waiting refusal = %q, want needs_input", got)
+			}
+		})
+	}
+}
+
 func TestDeriveSCMStatusRemainsAvailableWhileAgentIsActive(t *testing.T) {
 	tests := []struct {
 		name string
@@ -305,11 +361,57 @@ func TestDeriveStatusMapsAddressedChangesRequest(t *testing.T) {
 		t.Fatalf("deriveSCMStatus(addressed changes request) = %q, want %q", got, domain.StatusMergeBlocked)
 	}
 
-	presentation := deriveKanbanPresentation(statusRec(domain.ActivityIdle, false), pr, nil, false, statusNow, true)
+	presentation, _ := deriveKanbanPresentation(statusRec(domain.ActivityIdle, false), pr, nil, false, statusNow, true)
 	if presentation.Column != domain.KanbanNeedsReview {
 		t.Fatalf("kanban column = %q, want %q", presentation.Column, domain.KanbanNeedsReview)
 	}
 	if presentation.DisplayStatus != contract.DisplayNeedsHumanReview {
 		t.Fatalf("display status = %q, want %q", presentation.DisplayStatus, contract.DisplayNeedsHumanReview)
+	}
+}
+
+func TestSessionQuotaResetState(t *testing.T) {
+	rec := statusRec(domain.ActivityWaitingInput, false)
+	rec.Harness = domain.HarnessClaudeCode
+	reset := statusNow.Add(time.Hour)
+	failure := domain.TurnFailure{At: statusNow, Source: domain.TurnFailureSourceHook, Code: 429, ProviderCode: 1308, Reason: domain.TurnRefusalUsageLimit, ResetAt: &reset, Status: domain.TurnDiagIdentified}
+	rec.Metadata.TurnFailure = &failure
+	now := statusNow
+	svc := Service{clock: func() time.Time { return now }}
+	read := func(want string) domain.Session {
+		t.Helper()
+		got := svc.toSessionWithFacts(t.Context(), rec, statusPR(domain.PRFacts{CI: domain.CIPassing, Mergeability: domain.MergeMergeable}), nil, false, "", nil)
+		if got.QuotaResetState != want {
+			t.Errorf("quotaResetState=%q want %q", got.QuotaResetState, want)
+		}
+		return got
+	}
+	read("scheduled")
+	for _, at := range []time.Time{reset, reset.Add(time.Hour)} {
+		now = at
+		got := read("elapsed_unconfirmed")
+		f := got.Metadata.TurnFailure
+		if got.Status != domain.StatusNeedsInput || got.SCMStatus != domain.StatusMergeable ||
+			f == nil || f.ProviderCode != 1308 || f.Reason != domain.TurnRefusalUsageLimit ||
+			f.ResetAt == nil || !f.ResetAt.Equal(reset) {
+			t.Errorf("worker=%s PR=%s failure=%+v", got.Status, got.SCMStatus, got.Metadata.TurnFailure)
+		}
+	}
+	invalid := statusNow.Add(-time.Hour)
+	failure.ResetAt = &invalid
+	read("unknown")
+	failure.Source = domain.TurnFailureSourceScreen
+	failure.ResetAt = nil
+	read("unknown")
+	failure.Reason = domain.TurnRefusalRateLimit
+	read("")
+	failure.Reason = domain.TurnRefusalUsageLimit
+	rec.IsTerminated = true
+	read("")
+	rec.IsTerminated = false
+	rec.Activity.State = domain.ActivityActive
+	rec.Metadata.TurnFailure = nil
+	if got := read(""); got.Status != domain.StatusWorking {
+		t.Errorf("new turn=%s", got.Status)
 	}
 }

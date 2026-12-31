@@ -283,7 +283,7 @@ func (m *Manager) completeAsyncChatSpawn(ctx context.Context, in asyncChatSpawn)
 	// A completed start ends any launch-retry episode: the counter clears, so
 	// a later exit begins a fresh budget. Written only on success, after the
 	// start is fully up.
-	_ = m.store.SetSessionProvisionAttempts(ctx, id, nil, m.clock())
+	_, _ = m.store.SetSessionProvisionAttemptsUnlessArchived(ctx, id, nil, m.clock())
 	progress.complete(ctx, domain.SessionProvisionStepAgent)
 	// Only a start that succeeded gets a generated branch name.
 	namingHandedOff = true
@@ -539,7 +539,10 @@ func (m *Manager) setProvisionState(
 	state domain.SessionProvisionState,
 	message string,
 ) (domain.SessionRecord, error) {
-	if _, err := m.store.SetSessionProvisionState(ctx, id, state, message, m.clock()); err != nil {
+	if err := m.lcm.WriteSessionRow(ctx, func(ctx context.Context) error {
+		_, err := m.store.SetSessionProvisionState(ctx, id, state, message, m.clock())
+		return err
+	}); err != nil {
 		return domain.SessionRecord{}, err
 	}
 	return m.getRecord(ctx, id)

@@ -146,6 +146,7 @@ Orchestrator chooses a project in this order: `--project`, `AO_PROJECT_ID`, the 
 | `ao session respawn <id>` | Start the controller again in that session (alias: `resume-agent`). |
 | `ao session rename <id> <name>` | Change its display name. The project orchestrator cannot be renamed. |
 | `ao session cleanup` | Reclaim eligible terminated workspaces; supports `--dry-run`. |
+| `ao session archive --dry-run` | List which idle workers with no open pull request are eligible for automatic archiving, with the reason each other one is skipped. Reads only; archives nothing. |
 | `ao session claim-pr [<session-id>] <pr-ref>` | Attach an existing PR; omitting the session uses `AO_SESSION_ID`. |
 | `ao session switch-agent <id> <target-harness>` | Switch a compatible session to another harness. |
 | `ao session agent-switch ls <session-id>` | Inspect agent-switch attempts. |

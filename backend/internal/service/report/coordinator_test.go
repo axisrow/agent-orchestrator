@@ -67,14 +67,18 @@ func TestCoordinatorDrainsUnreadIntoOneBatchImmediately(t *testing.T) {
 // Pull semantics leave a temporarily recipient-less project unread — absence
 // claims nothing and never terminalizes — while other projects drain in the
 // same pass, and delivery resumes once a replacement orchestrator is back.
+// The unread rows carry the readable no-recipient reason meanwhile (fork
+// issue #541), and the first real claim clears it again.
 func TestCoordinatorNoOrchestratorLeavesUnreadWithoutStarvingOthers(t *testing.T) {
 	now := time.Date(2026, 9, 14, 11, 0, 0, 0, time.UTC)
 	store := newCoordinatorStore(now)
-	store.add(reportAt("need", "worker", now, now, "decision"))
+	need := reportAt("need", "worker", now, now, "decision")
+	need.RecipientSessionID = "returning"
+	store.add(need)
 	other := reportAt("other", "worker2", now, now, "other project")
 	other.ProjectID = "q"
-	store.add(other)
 	store.sessions = []domain.SessionRecord{{ID: "orch-q", ProjectID: "q", Kind: domain.KindOrchestrator, Mode: domain.SessionModeChat, Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: now}}}
+	store.add(other)
 	delivery := &coordinatorDelivery{}
 	c := NewCoordinator(CoordinatorDeps{Store: store, Delivery: delivery, Now: func() time.Time { return now }, RetryDelay: 42 * time.Second})
 	ctx := context.Background()
@@ -85,20 +89,25 @@ func TestCoordinatorNoOrchestratorLeavesUnreadWithoutStarvingOthers(t *testing.T
 	if len(delivery.submissions) != 1 || delivery.submissions[0].target != "orch-q" {
 		t.Fatalf("starved submissions = %#v", delivery.submissions)
 	}
-	if rec := store.reports[0]; rec.DeliveryState != domain.ReportPending || rec.DeliveryAttempts != 0 || rec.LastError != "" {
-		t.Fatalf("absent-recipient record = %+v, want untouched unread", rec)
+	if rec := store.reports[0]; rec.DeliveryState != domain.ReportPending || rec.DeliveryAttempts != 0 ||
+		rec.LastError != "project has no active orchestrator" {
+		t.Fatalf("absent-recipient record = %+v, want unread with the no-recipient reason", rec)
 	}
 
-	// The orchestrator returns and the mailbox drains at the next pass.
-	store.sessions = append(store.sessions, domain.SessionRecord{ID: "replacement", ProjectID: "p", Kind: domain.KindOrchestrator, Mode: domain.SessionModeChat, CreatedAt: now.Add(time.Second), Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: now}})
+	// The orchestrator returns and the mailbox drains at the next pass; the
+	// claim clears the no-recipient label it never had to survive.
+	store.sessions = append(store.sessions, domain.SessionRecord{ID: "returning", ProjectID: "p", Kind: domain.KindOrchestrator, Mode: domain.SessionModeChat, CreatedAt: now.Add(time.Second), Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: now}})
 	if _, err := c.RunDue(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if len(delivery.submissions) != 2 || delivery.submissions[1].target != "replacement" {
+	if len(delivery.submissions) != 2 || delivery.submissions[1].target != "returning" {
 		t.Fatalf("resumed submissions = %#v", delivery.submissions)
 	}
 	if store.acked != 2 {
 		t.Fatalf("acked = %d, want 2", store.acked)
+	}
+	if rec := store.reports[0]; rec.DeliveryState != domain.ReportAcknowledged || rec.LastError != "" {
+		t.Fatalf("delivered record = %+v, want acknowledged with the label cleared", rec)
 	}
 }
 
@@ -738,6 +747,13 @@ func reportAt(id string, worker domain.SessionID, created, available time.Time, 
 }
 
 func (s *coordinatorStore) add(records ...domain.ReportRecord) {
+	for i := range records {
+		for _, session := range s.sessions {
+			if session.ProjectID == records[i].ProjectID && session.Kind == domain.KindOrchestrator {
+				records[i].RecipientSessionID = session.ID
+			}
+		}
+	}
 	s.reports = append(s.reports, records...)
 }
 func (s *coordinatorStore) ListSessions(_ context.Context, projectID domain.ProjectID) ([]domain.SessionRecord, error) {
@@ -783,12 +799,12 @@ func (s *coordinatorStore) ListPendingDeliveryProjects(context.Context) ([]domai
 	return out, nil
 }
 
-func (s *coordinatorStore) ClaimPendingReportBatch(_ context.Context, project domain.ProjectID, token string, at time.Time) ([]domain.ReportRecord, error) {
+func (s *coordinatorStore) ClaimPendingReportBatch(_ context.Context, project domain.ProjectID, recipient domain.SessionID, token string, at time.Time) ([]domain.ReportRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	batchID := ""
 	for i := range s.reports {
-		if s.reports[i].ProjectID == project && s.reports[i].DeliveryState == domain.ReportPending {
+		if s.reports[i].ProjectID == project && (recipient == "" || s.reports[i].RecipientSessionID == recipient) && s.reports[i].DeliveryState == domain.ReportPending {
 			batchID = s.reports[i].DeliveryBatchID
 			if batchID == "" {
 				batchID = "report-batch:" + s.reports[i].ID
@@ -798,13 +814,14 @@ func (s *coordinatorStore) ClaimPendingReportBatch(_ context.Context, project do
 	}
 	var claimed []domain.ReportRecord
 	for i := range s.reports {
-		if s.reports[i].ProjectID == project && s.reports[i].DeliveryState == domain.ReportPending {
+		if s.reports[i].ProjectID == project && (recipient == "" || s.reports[i].RecipientSessionID == recipient) && s.reports[i].DeliveryState == domain.ReportPending {
 			if s.reports[i].DeliveryBatchID != "" && s.reports[i].DeliveryBatchID != batchID {
 				continue
 			}
 			s.reports[i].DeliveryBatchID = batchID
 			s.reports[i].DeliveryAttempts++
 			s.reports[i].DeliveryState, s.reports[i].ClaimToken, s.reports[i].ClaimedAt = domain.ReportClaimed, token, at
+			s.reports[i].LastError = ""
 			claimed = append(claimed, s.reports[i])
 		}
 	}
@@ -880,6 +897,21 @@ func (s *coordinatorStore) ExpireStaleReportDeliveries(_ context.Context, cutoff
 	return count, nil
 }
 
+// MarkPendingReportsRecipientless mirrors the store: unread rows take the
+// reason without a claim, and a repeat stamp with the same reason is a no-op.
+func (s *coordinatorStore) MarkPendingReportsRecipientless(_ context.Context, project domain.ProjectID, reason string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	count := 0
+	for i := range s.reports {
+		if s.reports[i].ProjectID == project && s.reports[i].DeliveryState == domain.ReportPending && s.reports[i].LastError != reason {
+			s.reports[i].LastError = reason
+			count++
+		}
+	}
+	return count, nil
+}
+
 func sortReports(records []domain.ReportRecord) {
 	for i := 1; i < len(records); i++ {
 		for j := i; j > 0 && (records[j].AvailableAt.Before(records[j-1].AvailableAt) || (records[j].AvailableAt.Equal(records[j-1].AvailableAt) && records[j].ID < records[j-1].ID)); j-- {
@@ -907,4 +939,62 @@ func (d *coordinatorDelivery) Submit(_ context.Context, target domain.SessionID,
 func (d *coordinatorDelivery) Interrupt(_ context.Context, target domain.SessionID) error {
 	d.interrupts = append(d.interrupts, target)
 	return nil
+}
+
+func TestCoordinatorUnknownOutcomeSurvivesRestartWithoutReplay(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	store := newCoordinatorStore(now)
+	store.sessions = []domain.SessionRecord{{ID: "orch", ProjectID: "p", Kind: domain.KindOrchestrator, Mode: domain.SessionModeTUI, Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: now}}}
+	store.add(reportAt("uncertain", "worker", now, now, "saved context"))
+	delivery := &coordinatorDelivery{submitErr: fmt.Errorf("%w: awaiting acceptance from orch: %w", ports.ErrReportOutcomeUnknown, context.DeadlineExceeded)}
+	deps := CoordinatorDeps{Store: store, Delivery: delivery, Now: func() time.Time { return now }}
+	ctx := context.Background()
+	if _, err := NewCoordinator(deps).RunDue(ctx); !errors.Is(err, ports.ErrReportOutcomeUnknown) {
+		t.Fatalf("expected unknown outcome, got %v", err)
+	}
+	now = now.Add(2 * time.Hour)
+	store.requeue()
+	if _, err := NewCoordinator(deps).RunDue(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rec := store.reports[0]
+	if len(delivery.submissions) != 1 || rec.DeliveryState != domain.ReportStale || rec.DeliveryAttempts != 1 ||
+		rec.LastError != delivery.submitErr.Error() || rec.Note != "saved context" || rec.SessionID != "worker" {
+		t.Fatalf("submissions=%d record=%+v", len(delivery.submissions), rec)
+	}
+}
+
+func TestCoordinatorUnknownOutcomeDoesNotBlockNextReport(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	store := newCoordinatorStore(now)
+	store.sessions = []domain.SessionRecord{{ID: "orch", ProjectID: "p", Kind: domain.KindOrchestrator, Mode: domain.SessionModeTUI, Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: now}}}
+	store.add(reportAt("a", "worker", now, now, "first"))
+	delivery := &coordinatorDelivery{submitErr: ports.ErrReportOutcomeUnknown}
+	c := NewCoordinator(CoordinatorDeps{Store: store, Delivery: delivery, Now: func() time.Time { return now }})
+	ctx := context.Background()
+	if _, err := c.RunDue(ctx); !errors.Is(err, ports.ErrReportOutcomeUnknown) {
+		t.Fatalf("first submit: %v", err)
+	}
+
+	// The mailbox is empty while the orchestrator works, so the drain
+	// cannot observe the turn boundary before the next report arrives.
+	store.sessions[0].Activity.State = domain.ActivityActive
+	if delay, err := c.RunDue(ctx); err != nil || delay >= 0 {
+		t.Fatalf("empty mailbox: delay=%v err=%v", delay, err)
+	}
+	now = now.Add(time.Minute)
+	store.sessions[0].Activity = domain.Activity{State: domain.ActivityIdle, LastActivityAt: now}
+	store.add(reportAt("b", "worker", now, now, "second"))
+	delivery.submitErr = nil
+	if _, err := c.RunDue(ctx); err != nil {
+		t.Fatal(err)
+	}
+	a, b := store.reports[0], store.reports[1]
+	if a.DeliveryState != domain.ReportStale || a.DeliveryAttempts != 1 ||
+		b.DeliveryState != domain.ReportAcknowledged || b.DeliveryAttempts != 1 {
+		t.Fatalf("A=%s (%d attempts), B=%s (%d attempts)", a.DeliveryState, a.DeliveryAttempts, b.DeliveryState, b.DeliveryAttempts)
+	}
+	if len(delivery.submissions) != 2 || delivery.submissions[1].target != "orch" || delivery.submissions[1].key != "report-batch:b" {
+		t.Fatalf("unexpected submissions: %+v", delivery.submissions)
+	}
 }

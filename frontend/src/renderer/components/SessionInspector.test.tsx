@@ -711,6 +711,105 @@ describe("SessionInspector PR section", () => {
     ).toBeInTheDocument();
   });
 
+  it("marks a GitHub draft ready only on click and sends the displayed head", async () => {
+    const url = "https://github.com/acme/repo/pull/8";
+    const headSha = "a".repeat(40);
+    const summary = prSummary(8, "draft", {
+      url, headSha,
+      mergeability: { state: "blocked", reasons: ["draft"], prUrl: url, conflictFiles: [] },
+    });
+    const respond = commonGetsResponder();
+    getMock.mockImplementation(async (path: string) => path === "/api/v1/sessions/{sessionId}/pr"
+      ? { data: { prs: [summary], linkedPrs: [] } }
+      : respond(path));
+    postMock.mockImplementation(async () => ({ response: { status: 204 } }));
+    renderWithQuery(
+      <SessionInspector session={session([pr(8, "draft", { url, mergeability: "blocked" })])} />,
+      undefined,
+      (client) => seedPRSummaries(client, [summary]),
+    );
+    const button = await screen.findByRole("button", { name: "Ready for review" });
+    expect(postCallsFor("/api/v1/prs/{id}/ready")).toHaveLength(0);
+    fireEvent.click(button);
+    await waitFor(() => expect(postMock).toHaveBeenCalledWith("/api/v1/prs/{id}/ready", {
+      params: { path: { id: "8" } },
+      body: { prUrl: url, expectedHeadSha: headSha },
+    }));
+    expect(postCallsFor("/api/v1/prs/{id}/merge")).toHaveLength(0);
+  });
+
+  it("does not offer Ready for review on GitLab, open, or unpinned cards", () => {
+    const summaries = [
+      prSummary(8, "draft", { provider: "gitlab", url: "https://gitlab.com/acme/repo/-/merge_requests/8", headSha: "a".repeat(40) }),
+      prSummary(9, "open", { headSha: "b".repeat(40) }),
+      prSummary(10, "draft", { headSha: "" }),
+    ];
+    renderWithQuery(
+      <SessionInspector session={session(summaries.map(({ number, state, url }) => pr(number, state, { url })))} />,
+      undefined,
+      (client) => seedPRSummaries(client, summaries),
+    );
+    expect(screen.queryByRole("button", { name: "Ready for review" })).not.toBeInTheDocument();
+  });
+
+  // Issue #503: a draft reads as "Merge blocked · draft" to the provider
+  // whatever else is true, and the card used to stop there — an approved,
+  // green draft was indistinguishable from one nobody had looked at.
+  it("tells an approved draft from an unseen one: verdict, checks, and the draft as the only blocker", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const respond = commonGetsResponder();
+    const summary = prSummary(8, "draft", {
+      review: {
+        decision: "approved",
+        hasUnresolvedHumanComments: false,
+        unresolvedBy: [],
+        reviews: [{
+          autoInjectReview: false,
+          reviewUrl: "https://github.com/acme/repo/pull/8#pullrequestreview-2",
+          reviewerId: "ada",
+          submittedAt: new Date(Date.now() - 7_200_000).toISOString(),
+          verdict: "approved",
+        }],
+      },
+      mergeability: {
+        state: "blocked",
+        reasons: ["draft"],
+        prUrl: "https://github.com/acme/repo/pull/8",
+        conflictFiles: [],
+      },
+    });
+    getMock.mockImplementation(async (path: string) => path === "/api/v1/sessions/{sessionId}/pr"
+      ? { data: { prs: [summary], linkedPrs: [] } }
+      : respond(path));
+    // The workspace list agrees with the summaries, so the facts-convergence
+    // effect (#336) has nothing to reconcile during the test.
+    const fact = pr(8, "draft", { mergeability: "blocked" });
+    const workspaces: WorkspaceSummary[] = [{
+      id: "ws-1",
+      name: "my-app",
+      kind: "single_repo",
+      path: "/repo",
+      sessions: [session([fact])],
+    }];
+    renderWithQuery(<SessionInspector session={session([fact])} />, workspaces);
+    // Let the reads a mount starts land before asserting.
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+    const card = prSection("Pull request");
+    // The compact card renders the fact rows and the verdict line; the
+    // "Merge blocked · draft" headline stays at the presentation level, which
+    // the pr-display unit tests pin.
+    expect(card.getByText("Draft is the only blocker")).toBeInTheDocument();
+    expect(card.getByText("Checks passing")).toBeInTheDocument();
+    expect(card.getByText("2h ago")).toBeInTheDocument();
+    expect(card.getByRole("link", { name: /Approved by ada/ })).toHaveAttribute(
+      "href",
+      "https://github.com/acme/repo/pull/8#pullrequestreview-2",
+    );
+    // A draft is not mergeable from the card: the owner marks it ready first.
+    expect(card.queryByRole("button", { name: /Merge/ })).not.toBeInTheDocument();
+  });
+
   // Issue #403's live case on the real card: a card left open while the
   // provider went away kept its green verdict and Merge button on facts that
   // had gone stale underneath it, because nothing re-rendered it. The card
@@ -1084,6 +1183,82 @@ describe("SessionInspector PR section", () => {
       },
     );
     expect(screen.queryByRole("button", { name: "Merge PR #7" })).not.toBeInTheDocument();
+  });
+
+  // Issue #514: AO requested changes, the worker pushed a fix, and the provider
+  // is satisfied (no checks, no review rule, no open threads). The verdict no
+  // review has lifted yet keeps the card's Merge down until AO approves the new
+  // head, and the card says what lifts it.
+  const renderAfterPushedFix = (ao: Record<string, unknown>) => {
+    const respond = commonGetsResponder([], "reviewer-pane", [ao]);
+    const fact = pr(7, "open", { ci: "none", review: "none" });
+    const summary = prSummary(7, "open", {
+      url: fact.url,
+      headSha: "def456",
+      ci: { autoInjectCI: true, state: "none", failingChecks: [] },
+    });
+    // Keep the fresh SHA through the mount refetch while the AO query lags.
+    getMock.mockImplementation(async (path: string) => path === "/api/v1/sessions/{sessionId}/pr"
+      ? { data: { prs: [summary], linkedPrs: [] } }
+      : respond(path));
+    renderWithQuery(<SessionInspector session={session([fact])} />, undefined, (client) => {
+      seedPRSummaries(client, [summary]);
+    });
+  };
+  const changesRequestedOnOldHead = {
+    ...approvedReview,
+    id: "run-old",
+    prUrl: "https://example.com/pr/7",
+    status: "delivered",
+    verdict: "changes_requested",
+    targetSha: "abc123",
+  };
+
+  it("shows a failed draft re-review and the remaining AO hold in the PR card", async () => {
+    const ao = reviewState(7, "needs_review", "def456");
+    mockCommonGets([], "", [{
+      ...ao,
+      previousRun: changesRequestedOnOldHead,
+      latestRun: { ...approvedReview, prUrl: ao.prUrl, targetSha: ao.targetSha, status: "failed", verdict: "", publishState: "pending" },
+    }]);
+    renderWithQuery(<SessionInspector session={session([pr(7, "draft")])} />, undefined, (client) => {
+      seedPRSummaries(client, [prSummary(7, "draft", {
+        url: ao.prUrl,
+        headSha: ao.targetSha,
+        ci: { autoInjectCI: true, state: "none", failingChecks: [] },
+        mergeability: { state: "blocked", reasons: ["draft"], prUrl: ao.prUrl, conflictFiles: [] },
+      })]);
+    });
+
+    const card = prSection("Pull request");
+    expect(await card.findByText("AO review: failed")).toBeInTheDocument();
+    expect(card.getByText(/A re-review must approve the latest commit/)).toBeInTheDocument();
+    expect(card.queryByText(/Draft is the only blocker|Approved —|AO review: running/)).not.toBeInTheDocument();
+  });
+
+  it.each(["unreviewed", "failed", "cancelled"])("does not offer Merge after a push with an outstanding AO hold (%s)", async (status) => {
+    const ao = reviewState(7, "needs_review", status === "unreviewed" ? "def456" : "bbb222");
+    renderAfterPushedFix({
+      ...ao,
+      previousRun: changesRequestedOnOldHead,
+      latestRun: status === "unreviewed" ? undefined : {
+        ...approvedReview, prUrl: ao.prUrl, targetSha: ao.targetSha, status, verdict: "",
+      },
+    });
+
+    expect(
+      await screen.findByText("AO review requested changes. A re-review must approve the latest commit before this PR can merge."),
+    ).toBeInTheDocument();
+    const section = prSection("Pull request");
+    expect(section.getByText("Not mergeable yet")).toBeInTheDocument();
+    expect(section.queryByRole("button", { name: "Merge PR #7" })).not.toBeInTheDocument();
+  });
+
+  it("offers Merge once AO approves the new head", async () => {
+    renderAfterPushedFix({ ...reviewState(7, "up_to_date", "def456"), previousRun: changesRequestedOnOldHead });
+
+    expect(await screen.findByRole("button", { name: "Merge PR #7" })).toBeEnabled();
+    expect(screen.queryByText("Not mergeable yet")).not.toBeInTheDocument();
   });
 
   it("uses the state chip as the single merged-state indicator", () => {
@@ -2418,6 +2593,49 @@ describe("SessionInspector summary reviews", () => {
     await waitFor(() => expect(postMock).toHaveBeenCalledWith("/api/v1/sessions/{sessionId}/reviews/trigger", expect.anything()));
     expect(onOpenReviewerChat).not.toHaveBeenCalled();
     expect(onOpenReviewerTerminal).not.toHaveBeenCalled();
+  });
+
+  it("retries only the stalled PR while automatic review is enabled", async () => {
+    mockCommonGets([], "", [
+      { ...reviewState(3, "needs_review", "abc123"), stalled: true,
+        latestRun: { ...approvedReview, triggerSource: "auto", status: "failed", verdict: "" } },
+      reviewState(4, "up_to_date"),
+    ]);
+    postMock.mockResolvedValue({ response: { status: 201 }, data: { reviews: [], runs: [] } });
+    renderWithQuery(
+      <SessionInspector session={session([pr(3, "open"), pr(4, "open")], { autoReviewEnabled: true })} />,
+    );
+    await openReviewsSection();
+    await userEvent.click(await screen.findByRole("button", { name: "Re-run review #3" }));
+    await waitFor(() => expect(postMock).toHaveBeenCalledWith(
+      "/api/v1/sessions/{sessionId}/reviews/trigger",
+      expect.objectContaining({ body: { prUrl: approvedReview.prUrl, rejectReviewedHead: true } }),
+    ));
+  });
+
+  it.each(["approved", "changes_requested"])("confirms a stalled rerun after %s only for that PR", async (verdict) => {
+    const stalled = { ...approvedReview, id: "failed-2", status: "failed", verdict: "" };
+    const reviews = [
+      { ...reviewState(3, "needs_review", "abc123"), stalled: true, latestRun: stalled },
+      reviewState(4, "up_to_date"),
+    ];
+    const respond = commonGetsResponder();
+    getMock.mockImplementation(async (path: string) => {
+      if (path === "/api/v1/sessions/{sessionId}/reviews") {
+        return { data: { reviewerHandleId: "", reviews, runs: [{ ...approvedReview, verdict }, stalled] } };
+      }
+      return respond(path);
+    });
+    postMock.mockResolvedValue({ response: { status: 201 }, data: { reviews: [], runs: [] } });
+    renderWithQuery(<SessionInspector session={session([pr(3, "open"), pr(4, "open")], { autoReviewEnabled: true })} />);
+    await openReviewsSection();
+    await userEvent.click(await screen.findByRole("button", { name: "Re-run review #3" }));
+    expect(postMock).not.toHaveBeenCalledWith("/api/v1/sessions/{sessionId}/reviews/trigger", expect.anything());
+    await userEvent.click(await screen.findByRole("button", { name: "Re-review commit" }));
+    await waitFor(() => expect(postMock).toHaveBeenCalledWith(
+      "/api/v1/sessions/{sessionId}/reviews/trigger",
+      expect.objectContaining({ body: { prUrl: stalled.prUrl, rerun: true, stalledRunId: stalled.id } }),
+    ));
   });
 
   it("lets the daemon select the reviewer interface", async () => {

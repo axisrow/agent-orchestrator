@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"testing"
 )
 
 // Entry is one registered pty-host process.
@@ -70,10 +71,28 @@ func SetRunFilePath(path string) {
 	overrideDir = filepath.Dir(path)
 }
 
+// defaultHomeAtInit is the home directory the process resolved at startup,
+// before any test could redirect it with t.Setenv. A test binary still
+// resolving this same home has neither pinned SetRunFilePath nor redirected
+// HOME, so the default path would be the real ~/.ao/windows-pty-hosts.json —
+// the silent path that once let a unit test overwrite the live registry
+// (2026-12-22). Tests must fail closed instead.
+var defaultHomeAtInit = defaultHomeDir()
+
+func defaultHomeDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return home
+}
+
 // registryFile resolves the pty-host registry path: overrideDir joined with
 // the registry filename when set via SetRunFilePath, otherwise
 // ~/.ao/windows-pty-hosts.json via os.UserHomeDir() so t.Setenv("HOME", dir)
-// in tests redirects reads/writes to a temp dir.
+// in tests redirects reads/writes to a temp dir. In a test binary the default
+// resolution is refused unless HOME was redirected: an unpinned test would
+// otherwise silently read or overwrite the live ~/.ao registry.
 func registryFile() (string, error) {
 	if overrideDir != "" {
 		return filepath.Join(overrideDir, "windows-pty-hosts.json"), nil
@@ -81,6 +100,9 @@ func registryFile() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
+	}
+	if testing.Testing() && home == defaultHomeAtInit {
+		return "", errors.New("pty registry default path refused in a test binary: redirect HOME with t.Setenv or pin SetRunFilePath before touching the registry")
 	}
 	return filepath.Join(home, ".ao", "windows-pty-hosts.json"), nil
 }

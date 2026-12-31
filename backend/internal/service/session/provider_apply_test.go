@@ -7,7 +7,16 @@ import (
 	"testing"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	sessionmanager "github.com/aoagents/agent-orchestrator/backend/internal/session_manager"
 )
+
+func (f *fakeCommander) ExitAgentForProviderSwitch(ctx context.Context, id domain.SessionID, _ domain.SessionControllerOwner) (domain.SessionRecord, error) {
+	return f.ExitAgent(ctx, id)
+}
+
+func (f *fakeCommander) ResumeAgentForProviderSwitch(ctx context.Context, id domain.SessionID) (sessionmanager.RestoreResult, error) {
+	return f.ResumeAgentWithMode(ctx, id)
+}
 
 // providerApplyFixture wires a session service over fakes with an injected
 // stamp resolver so staleness never touches the developer's ~/.claude.
@@ -167,6 +176,48 @@ func TestApplyProviderSwitchRelaunchesStaleSession(t *testing.T) {
 	}
 	if len(f.commander.resumed) != 1 || f.commander.resumed[0] != "mer-1" {
 		t.Fatalf("expected resume, got %v", f.commander.resumed)
+	}
+}
+
+func TestApplyProviderSwitchPreservesManualClaude(t *testing.T) {
+	for _, scope := range []string{"all stale", "explicit IDs"} {
+		t.Run(scope, func(t *testing.T) {
+			f := newProviderApplyFixture()
+			old := providerStamp{baseURL: "https://previous.invalid"}
+			manual := f.session("mer-1", "/ws/manual", old)
+			manual.Metadata.RuntimeLaunchID = domain.ManualClaudeLaunchPrefix + "fixture"
+			f.store.sessions[manual.ID] = manual
+			worker := f.session("mer-2", "/ws/worker", old)
+			for _, rec := range []domain.SessionRecord{manual, worker} {
+				f.resolved[rec.Metadata.WorkspacePath] = providerStamp{baseURL: "https://next.invalid"}
+			}
+
+			stale, err := f.svc.ProviderStaleness(t.Context())
+			if err != nil || len(stale) != 1 || stale[0].SessionID != worker.ID {
+				t.Errorf("expected only the ordinary worker to be stale, got %+v, %v", stale, err)
+			}
+			var ids []domain.SessionID
+			if scope == "explicit IDs" {
+				ids = []domain.SessionID{manual.ID, worker.ID}
+			}
+			results, err := f.svc.ApplyProviderSwitch(t.Context(), ids)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(f.commander.exited) != 1 || f.commander.exited[0] != worker.ID ||
+				len(f.commander.resumed) != 1 || f.commander.resumed[0] != worker.ID {
+				t.Errorf("only the ordinary worker may restart, exit=%v resume=%v", f.commander.exited, f.commander.resumed)
+			}
+			if ids != nil {
+				if len(results) != 2 || results[0].SessionID != manual.ID || results[0].State != providerApplySkipped {
+					t.Fatalf("explicit manual target must be skipped, got %+v", results)
+				}
+				results = results[1:]
+			}
+			if len(results) != 1 || results[0].SessionID != worker.ID || results[0].State != providerApplyApplied {
+				t.Fatalf("expected one ordinary worker applied, got %+v", results)
+			}
+		})
 	}
 }
 
