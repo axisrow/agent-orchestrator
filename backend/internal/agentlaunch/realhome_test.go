@@ -97,8 +97,8 @@ func TestShouldRepairForeignHomeRequiresIsolatedQAIdentity(t *testing.T) {
 
 	tests := []struct {
 		name, current, explicit, account string
-		wantRepair                      bool
-		wantErr                         bool
+		wantRepair                       bool
+		wantErr                          bool
 	}{
 		{name: "valid isolated preview", current: qa, explicit: qa, account: account},
 		{name: "ordinary foreign HOME keeps the #248 repair", current: qa, account: account, wantRepair: true},
