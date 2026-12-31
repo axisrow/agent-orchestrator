@@ -309,6 +309,40 @@ func TestQuotaStopQuotedAPIErrorIsNotEvidence(t *testing.T) {
 	}
 }
 
+func TestMaya650WrappedQuoteMustNotBecomeQuotaStop(t *testing.T) {
+	plugin := &Plugin{}
+	const usage = "HTTP 429 / [1308] Usage limit reached"
+	for _, banner := range []string{
+		"⏺ Example:\n " + usage,
+		"⏺ Example:\n HTTP 429 / [1302] Rate limit reached",
+		"⏺ Example:\n Other text\n " + usage,
+	} {
+		t.Run(banner, func(t *testing.T) {
+			output := claudeLimitStopScreen(banner, "❯\n")
+			if got, ok := plugin.DetectTerminalActivity(output); !ok || got != domain.ActivityIdle {
+				t.Errorf("wrapped quote classified as %q, ok=%t", got, ok)
+			}
+			if f := plugin.TerminalRefusal(output, time.Unix(100, 0)); f != nil {
+				t.Errorf("wrapped quote stored a quota stop: %+v", f)
+			}
+		})
+	}
+	for _, banner := range []string{
+		usage, "⏺ " + usage, "⏺ API Error:\n " + usage,
+		"❯ previous prompt\n " + usage,
+	} {
+		t.Run(banner, func(t *testing.T) {
+			output := claudeLimitStopScreen(banner, "❯\n")
+			if got, ok := plugin.DetectTerminalActivity(output); !ok || got != domain.ActivityWaitingInput {
+				t.Errorf("provider banner classified as %q, ok=%t", got, ok)
+			}
+			if f := plugin.TerminalRefusal(output, time.Unix(100, 0)); f == nil || f.ProviderCode != 1308 || f.ResetAt != nil {
+				t.Errorf("missing sanitized quota stop: %+v", f)
+			}
+		})
+	}
+}
+
 func TestQuotaStopNewerResponseBoundsScreen(t *testing.T) {
 	plugin := &Plugin{}
 	const old = "HTTP 429 / [1308] Usage limit reached"

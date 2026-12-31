@@ -105,15 +105,25 @@ func claudeAPIErrorFrame(output string) string {
 		// A newer HTTP response bounds the frame even without Claude's
 		// API Error prefix. Require a provider banner to park the turn.
 		if claudeHTTPStatusRe.MatchString(window) {
+			above := previousClaudeSurfaceLine(lines, status)
+			// A bare HTTP row can continue a wrapped API Error header.
+			// Resolve that boundary before accepting a provider-looking row.
+			if above >= 0 && !strings.HasPrefix(row, "⏺") {
+				preceding := strings.TrimSpace(lines[above])
+				if claudeAPIHeaderRe.MatchString(preceding) {
+					status = above
+					continue
+				}
+				// An indented row after response text can be a wrapped example,
+				// not a new provider banner. Fail closed unless the preceding
+				// row is a turn boundary, or the HTTP row has its own marker.
+				if strings.TrimLeft(lines[status], " \t") != lines[status] &&
+					!strings.HasPrefix(preceding, "❯") && !claudeHorizontalRule(preceding) {
+					return ""
+				}
+			}
 			if domain.IsDirectUsageLimit(window) || claudeRateStopRe.MatchString(window) {
 				return window
-			}
-			// A bare HTTP row can continue a wrapped API Error header.
-			// Never cross a response marker or pull in an older banner.
-			above := previousClaudeSurfaceLine(lines, status)
-			if above >= 0 && !strings.HasPrefix(row, "⏺") && claudeAPIHeaderRe.MatchString(strings.TrimSpace(lines[above])) {
-				status = above
-				continue
 			}
 			return ""
 		}
