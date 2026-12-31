@@ -706,6 +706,7 @@ func (c *ConversationsController) snapshot(w http.ResponseWriter, r *http.Reques
 	// Excerpt verification is owned by AO, independently of provider capabilities.
 	// Older daemons ignore this request field, so clients must negotiate support.
 	response.SupportsExcerpts = true
+	response.SupportsRequireIdle = true
 	envelope.WriteJSON(w, http.StatusOK, response)
 }
 
@@ -758,14 +759,27 @@ func (c *ConversationsController) send(w http.ResponseWriter, r *http.Request) {
 			Revision: excerpt.Revision, Text: excerpt.Text,
 		})
 	}
+	origin := domain.MessageOriginHuman
+	sender := ""
+	if req.RequireIdle && strings.TrimSpace(req.SenderSessionID) != "" {
+		origin = domain.MessageOriginAutomation
+		sender = strings.TrimSpace(req.SenderSessionID)
+	}
 	turn, err := c.Svc.Send(r.Context(), domain.SessionID(chi.URLParam(r, "sessionId")), ports.ChatUserMessage{
+		RequireIdle:     req.RequireIdle,
 		Text:            text,
 		Content:         content,
 		Excerpts:        excerpts,
 		ClientMessageID: req.ClientMessageID,
-		Origin:          domain.MessageOriginHuman,
+		Origin:          origin,
+		SenderSessionID: sender,
 		Continuation:    req.Continuation,
 	})
+	if req.RequireIdle && errors.Is(err, chatsvc.ErrTurnRunning) {
+		envelope.WriteAPIError(w, r, http.StatusConflict, "conflict", "CHAT_SEND_BUSY",
+			"The chat already has work; the message was not sent", nil)
+		return
+	}
 	if err != nil {
 		writeConversationErrorWithCode(w, r, err, "CHAT_DELIVERY_FAILED", "Chat delivery failed")
 		return
