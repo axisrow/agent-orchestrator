@@ -2070,6 +2070,11 @@ export function SessionView({ sessionId, cloudOrgId, projectId, hostId }: Sessio
 							className="relative z-chrome flex h-inspector-tabs w-full shrink-0 overflow-hidden"
 							data-testid="session-topbar-host"
 						/>
+						{!terminated && visibleTerminalKind === "worker" && !fileTabs.activePath && session?.workerWaits?.map((wait) => (
+							<div className="shrink-0 px-3 py-1 text-xs text-muted-foreground" key={wait.id} role="status">
+								{wait.description} · {wait.unblocker}
+							</div>
+						))}
 						{!terminated && visibleTerminalKind === "worker" && !fileTabs.activePath && session?.turnFailure?.code === 429 && (
 							<TurnRefusalStatus failure={session.turnFailure} />
 						)}

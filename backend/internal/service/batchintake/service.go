@@ -1,11 +1,9 @@
 // Package batchintake is the daemon-owned entry for durable batch spawn
 // intake: it accepts a validated plan, acknowledges it from the durable store,
 // and drains the queue one task at a time through the existing session spawn
-// boundary. A claim that has produced a session occupies the single dispatch
-// slot until the session reports its durable terminal fact; done is only that
-// fact, never the spawn acknowledgement. It owns no schedule of its own; every
-// pass is driven by an explicit Kick from the API entry or a Recover after
-// daemon restart.
+// boundary. A paused worker retains its claim while independent work can
+// proceed. Only a durable done report settles a claim. Enqueue, wait changes,
+// reports and restart recovery wake the drain.
 package batchintake
 
 import (
@@ -35,6 +33,7 @@ const (
 // spawn ack and never a bare terminated flag.
 type SessionStore interface {
 	GetSession(context.Context, domain.SessionID) (domain.SessionRecord, bool, error)
+	ListPendingInteractions(context.Context, []domain.SessionID) (map[domain.SessionID][]domain.WorkerWait, error)
 	ListReportsBySession(context.Context, domain.SessionID) ([]domain.ReportRecord, error)
 }
 
@@ -47,7 +46,7 @@ type Store interface {
 	EnqueueBatchIntake(context.Context, []domain.BatchIntakeItem) ([]domain.BatchIntakeItem, error)
 	GetBatchIntakeItem(context.Context, domain.BatchIntakeItemID) (domain.BatchIntakeItem, bool, error)
 	GetBatchIntakeItemByClientRequest(context.Context, string) (domain.BatchIntakeItem, bool, error)
-	ClaimNextBatchIntakeItem(context.Context, time.Time, time.Time) (domain.BatchIntakeItem, bool, error)
+	ClaimNextBatchIntakeItem(context.Context, time.Time, time.Time, ...domain.BatchIntakeItemID) (domain.BatchIntakeItem, bool, error)
 	MarkBatchIntakeItemStarted(context.Context, domain.BatchIntakeItemID, int64, domain.SessionID, time.Time) (bool, error)
 	CompleteBatchIntakeItem(context.Context, domain.BatchIntakeItemID, int64, domain.SessionID, time.Time) (bool, error)
 	FailBatchIntakeItem(context.Context, domain.BatchIntakeItemID, int64, string, time.Time) (bool, error)
@@ -64,10 +63,11 @@ type Spawner interface {
 
 // Deps wires the service to durable storage and the session spawn boundary.
 type Deps struct {
-	Store   Store
-	Spawner Spawner
-	NewID   func() string
-	Logger  *slog.Logger
+	DeliveryWaits func(context.Context, domain.SessionRecord) ([]domain.WorkerWait, error)
+	Store         Store
+	Spawner       Spawner
+	NewID         func() string
+	Logger        *slog.Logger
 	// HostID is this daemon's stable identity; HostRole the environment it
 	// explicitly serves. An item whose plan names authorized hosts that
 	// exclude this host, or implementation work on a QA-only host, stays
@@ -79,12 +79,13 @@ type Deps struct {
 
 // Service is the batch intake entrypoint.
 type Service struct {
-	store    Store
-	spawner  Spawner
-	newID    func() string
-	log      *slog.Logger
-	hostID   string
-	hostRole domain.HostRole
+	deliveryWaits func(context.Context, domain.SessionRecord) ([]domain.WorkerWait, error)
+	store         Store
+	spawner       Spawner
+	newID         func() string
+	log           *slog.Logger
+	hostID        string
+	hostRole      domain.HostRole
 
 	kick chan struct{}
 }
@@ -97,13 +98,14 @@ func New(ctx context.Context, deps Deps) *Service {
 		newID = randomID
 	}
 	s := &Service{
-		store:    deps.Store,
-		spawner:  deps.Spawner,
-		newID:    newID,
-		log:      deps.Logger,
-		hostID:   deps.HostID,
-		hostRole: deps.HostRole,
-		kick:     make(chan struct{}, 1),
+		deliveryWaits: deps.DeliveryWaits,
+		store:         deps.Store,
+		spawner:       deps.Spawner,
+		newID:         newID,
+		log:           deps.Logger,
+		hostID:        deps.HostID,
+		hostRole:      deps.HostRole,
+		kick:          make(chan struct{}, 1),
 	}
 	go s.loop(ctx)
 	return s
@@ -240,10 +242,10 @@ func (s *Service) loop(ctx context.Context) {
 
 // drainPass runs while work can progress: it resolves the running slot's
 // outcome from durable session facts, and claims and dispatches the next item
-// only while the single dispatch slot is free. A blocked dependency holds the
-// pass — the dependent item and every later item wait for the confirmed
-// outcome.
+// while no non-waiting worker occupies the dispatch slot. A paused
+// worker keeps its lease and resources. Only a done report settles it.
 func (s *Service) drainPass(ctx context.Context) {
+	var skipped []domain.BatchIntakeItemID
 	for ctx.Err() == nil {
 		now := time.Now().UTC()
 		running, err := s.store.ListClaimedBatchIntakeItemsWithSession(ctx)
@@ -251,13 +253,9 @@ func (s *Service) drainPass(ctx context.Context) {
 			s.warn("batch intake slot read failed", "err", err)
 			return
 		}
-		if len(running) > 0 {
-			// The single slot is held by one task's claim. Its success is the
-			// linked session's persisted done report; a session that is merely
-			// live, idle, or terminated keeps the slot held. A missing session
-			// is an unknown outcome — never done, released for a safe
-			// re-dispatch under the same client request id.
-			item := running[0]
+		busy := false
+		var reserved []reservation
+		for _, item := range running {
 			reports, err := s.store.ListReportsBySession(ctx, *item.SessionID)
 			if err != nil {
 				s.warn("batch intake report read failed", "item", string(item.ID), "err", err)
@@ -277,17 +275,30 @@ func (s *Service) drainPass(ctx context.Context) {
 				}
 				continue
 			}
-			if _, ok, err := s.store.GetSession(ctx, *item.SessionID); err != nil {
-				s.warn("batch intake session read failed", "item", string(item.ID), "err", err)
-				return
-			} else if !ok {
-				_, _ = s.store.ReleaseBatchIntakeItem(ctx, item.ID, item.AttemptCount,
-					"linked session missing; re-dispatch will replay the client request id", now)
+			rec, ok, err := s.store.GetSession(ctx, *item.SessionID)
+			if err != nil {
+				s.warn("batch intake session read failed", "err", err)
 				return
 			}
+			if !ok {
+				_, _ = s.store.ReleaseBatchIntakeItem(ctx, item.ID, item.AttemptCount, "linked session missing; re-dispatch will replay the client request id", now)
+				return
+			}
+			if !s.paused(ctx, rec) {
+				busy = true
+				continue
+			}
+			held, ok, err := s.store.GetBatchIntakeItem(ctx, item.ID)
+			if err != nil || !ok {
+				return
+			}
+			wait, _ := rec.ActivityWait()
+			reserved = append(reserved, reservation{plan: held.Plan, quota: wait.Reason == domain.SessionWaitQuota})
+		}
+		if busy {
 			return
 		}
-		item, ok, err := s.store.ClaimNextBatchIntakeItem(ctx, now, now.Add(spawnLease))
+		item, ok, err := s.store.ClaimNextBatchIntakeItem(ctx, now, now.Add(spawnLease), skipped...)
 		if err != nil {
 			s.warn("batch intake claim failed", "err", err)
 			return
@@ -295,23 +306,76 @@ func (s *Service) drainPass(ctx context.Context) {
 		if !ok {
 			return
 		}
-		if reason, hold := s.routingHold(item); hold {
-			// Held before dispatch: nothing is spawned, so the release fencing
-			// on attempt_count is exact and the item stays first in line with
-			// its reason. The pass stops — the hold is not retryable here, and
-			// the next kick re-checks whatever the operator changed.
-			_, _ = s.store.ReleaseBatchIntakeItem(ctx, item.ID, item.AttemptCount, reason, now)
-			return
+		reason, hold := s.routingHold(item)
+		if !hold && !s.dependenciesConfirmed(item) {
+			reason = "waiting on unconfirmed dependency"
 		}
-		if !s.dependenciesConfirmed(item) {
-			_, _ = s.store.ReleaseBatchIntakeItem(ctx, item.ID, item.AttemptCount,
-				"waiting on unconfirmed dependency", now)
-			return
+		if reason == "" && resourceHeld(item.Plan, reserved) {
+			reason = "waiting on a reserved worker resource"
+		}
+		if reason != "" {
+			released, err := s.store.ReleaseBatchIntakeItem(ctx, item.ID, item.AttemptCount, reason, now)
+			if err != nil || !released || s.hostRole.WithDefault() == domain.HostRoleQAOnly {
+				return
+			}
+			skipped = append(skipped, item.ID)
+			continue
 		}
 		if !s.dispatch(ctx, item, now) {
 			return
 		}
 	}
+}
+
+// Never infer a pause from a quiet process, a PR label or a failed read.
+func (s *Service) paused(ctx context.Context, rec domain.SessionRecord) bool {
+	if rec.IsTerminated || rec.HibernatedAt != nil || rec.Kind != domain.KindWorker {
+		return false
+	}
+	if rec.Activity.State == domain.ActivityIdle && s.deliveryWaits != nil {
+		waits, err := s.deliveryWaits(ctx, rec)
+		if err == nil && len(waits) > 0 {
+			return true
+		}
+	}
+	if rec.Mode == domain.SessionModeChat {
+		if rec.Activity.State != domain.ActivityActive && rec.Activity.State != domain.ActivityIdle {
+			return false
+		}
+		pending, err := s.store.ListPendingInteractions(ctx, []domain.SessionID{rec.ID})
+		return err == nil && len(pending[rec.ID]) != 0
+	}
+	_, ok := rec.ActivityWait()
+	return ok
+}
+
+type reservation struct {
+	plan  *domain.BatchIntakePlanFacts
+	quota bool
+}
+
+// A quota pause does not prove that the same provider account can launch.
+// Missing scope cannot establish a different account.
+func resourceHeld(next *domain.BatchIntakePlanFacts, held []reservation) bool {
+	for _, r := range held {
+		h := r.plan
+		if r.quota && (h == nil || next == nil || h.Account == "" || next.Account == "" || h.Account == next.Account && h.Provider == next.Provider) {
+			return true
+		}
+		if h != nil && h.UnknownOutcome || next != nil && next.UnknownOutcome {
+			return true
+		}
+
+		if h == nil || next == nil {
+			continue
+		}
+		if (h.Heavy && next.Heavy) ||
+			(h.Worktree != "" && h.Worktree == next.Worktree) ||
+			(h.Repository == next.Repository && h.SpawnIssue != "" && h.SpawnIssue == next.SpawnIssue) {
+			return true
+		}
+	}
+	return false
 }
 
 // routingHold reports why an item must not dispatch on this host. A QA-only

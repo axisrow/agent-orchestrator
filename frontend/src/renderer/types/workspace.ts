@@ -169,6 +169,7 @@ export type WorkspaceSession = {
 	 * Absent from a daemon too old to send one, which keeps the label
 	 * {@link status} already produced.
 	 */
+	workerWaits?: components["schemas"]["WorkerWait"][];
 	turnFailure?: components["schemas"]["DomainTurnFailure"];
 	displayStatus?: string;
 	stackMergeGateUrl?: string;

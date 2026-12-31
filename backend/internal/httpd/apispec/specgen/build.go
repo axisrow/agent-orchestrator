@@ -429,6 +429,7 @@ var schemaNames = map[string]string{ //nolint:gosec // Public OpenAPI type names
 	"ControllersClaimPRResponse":                          "ClaimPRResponse",
 	"ControllersClaimPRRequest":                           "ClaimPRRequest",
 	"DomainWatchedCI":                                     "WatchedCI",
+	"DomainWorkerWait":                                    "WorkerWait",
 	"DomainQAWait":                                        "QAWait",
 	"ControllersCreatePRSubscriptionRequest":              "CreatePRSubscriptionRequest",
 	"ControllersCreatePRSubscriptionResponse":             "CreatePRSubscriptionResponse",

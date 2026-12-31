@@ -487,7 +487,7 @@ func TestBatchIntakeDependencyHoldsWithoutPRFact(t *testing.T) {
 	store, svc, spawner, _ := newTestService(t)
 	reports := newTestReportService(t, store, svc)
 	ctx := context.Background()
-	items := plan("batch-h", 2)
+	items := plan("batch-h", 3)
 	items[1].Plan = &domain.BatchIntakePlanFacts{Needs: []domain.TaskDependency{
 		{TaskID: "batch-h-item-1", Requires: domain.CriterionPRMerged},
 	}}
@@ -495,16 +495,17 @@ func TestBatchIntakeDependencyHoldsWithoutPRFact(t *testing.T) {
 	if _, err := svc.Enqueue(ctx, "batch-h", items); err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
-	waitForRollup(t, svc, "batch-h", domain.BatchIntakeRollup{Claimed: 1, Pending: 1})
+	waitForRollup(t, svc, "batch-h", domain.BatchIntakeRollup{Claimed: 1, Pending: 2})
 	waitForLinkedClaim(t, svc, "batch-h")
 
 	reportDone(t, reports, *mustSessionID(t, svc, "batch-h", "batch-h-item-1"))
-	waitForRollup(t, svc, "batch-h", domain.BatchIntakeRollup{Done: 1, Pending: 1})
-	time.Sleep(150 * time.Millisecond)
-	if got := len(spawner.spawns()); got != 1 {
+	waitForRollup(t, svc, "batch-h", domain.BatchIntakeRollup{Done: 1, Claimed: 1, Pending: 1})
+	waitForLinkedClaim(t, svc, "batch-h")
+	mustSessionID(t, svc, "batch-h", "batch-h-item-3")
+	if got := len(spawner.spawns()); got != 2 {
 		t.Fatalf("held dependency started without a PR merge fact: %d spawns", got)
 	}
-	waitForRollup(t, svc, "batch-h", domain.BatchIntakeRollup{Done: 1, Pending: 1})
+	waitForRollup(t, svc, "batch-h", domain.BatchIntakeRollup{Done: 1, Claimed: 1, Pending: 1})
 }
 
 // flakyLinkStore injects one durable-link failure while keeping the real
@@ -683,8 +684,10 @@ func waitForHoldReason(t *testing.T, svc *batchintake.Service, batchID, itemID s
 		if err != nil {
 			t.Fatalf("Status: %v", err)
 		}
-		if items[0].ID == domain.BatchIntakeItemID(itemID) && items[0].Status == domain.BatchIntakePending && items[0].ErrorMessage != "" {
-			return items[0]
+		for _, item := range items {
+			if item.ID == domain.BatchIntakeItemID(itemID) && item.Status == domain.BatchIntakePending && item.ErrorMessage != "" {
+				return item
+			}
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("item %s was never held with a reason; items=%#v", itemID, items)
@@ -755,4 +758,70 @@ func TestBatchIntakeQAOnlyHostHoldsEveryItem(t *testing.T) {
 	if len(spawner.spawns()) != 0 {
 		t.Fatalf("QA-only host dispatched %d spawn(s)", len(spawner.spawns()))
 	}
+}
+
+func TestBatchIntakeWaitingWorkerKeepsClaimWhileIndependentWorkDrains(t *testing.T) {
+	store, svc, spawner, _ := newTestService(t)
+	reports := newTestReportService(t, store, svc)
+	ctx := t.Context()
+	items := plan("wait", 20)
+	for i := range items {
+		items[i].ID = domain.BatchIntakeItemID(string(rune('A' + i)))
+	}
+	items[1].Plan = &domain.BatchIntakePlanFacts{Worktree: "held"}
+	if _, err := svc.Enqueue(ctx, "wait", items); err != nil {
+		t.Fatal(err)
+	}
+	waitForLinkedClaim(t, svc, "wait")
+	reportDone(t, reports, *mustSessionID(t, svc, "wait", "A"))
+	waitForRollup(t, svc, "wait", domain.BatchIntakeRollup{Done: 1, Claimed: 1, Pending: 18})
+	waitForLinkedClaim(t, svc, "wait")
+	b := *mustSessionID(t, svc, "wait", "B")
+	rec, ok, err := store.GetSession(ctx, b)
+	if !ok || err != nil {
+		t.Fatal(err)
+	}
+	rec.Activity.State = domain.ActivityBlocked
+	if err := store.UpdateSession(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	// Also verify that neither a dependent nor a conflicting task can run.
+	held := plan("held", 2)
+	held[0].ID = "BA"
+	held[0].Plan = &domain.BatchIntakePlanFacts{Needs: []domain.TaskDependency{{TaskID: "B", Requires: domain.CriterionPRMerged}}}
+	held[1].ID = "BB"
+	held[1].Plan = &domain.BatchIntakePlanFacts{Worktree: "held"}
+
+	if _, err := svc.Enqueue(ctx, "held", held); err != nil {
+		t.Fatal(err)
+	}
+	for i := 2; i < len(items); i++ {
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			row, ok, err := store.GetBatchIntakeItem(ctx, items[i].ID)
+			if err != nil || !ok {
+				t.Fatal(err)
+			}
+			if row.SessionID != nil {
+				reportDone(t, reports, *row.SessionID)
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("independent item %s never started", row.ID)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	waitForRollup(t, svc, "wait", domain.BatchIntakeRollup{Done: 19, Claimed: 1})
+	row, ok, err := store.GetBatchIntakeItem(ctx, "B")
+	if !ok || err != nil || row.SessionID == nil || *row.SessionID != b || row.AttemptCount != 1 || row.Status != domain.BatchIntakeClaimed {
+		t.Fatalf("lost B: %+v %v", row, err)
+	}
+	if len(spawner.spawns()) != 20 {
+		t.Fatalf("spawned %d", len(spawner.spawns()))
+	}
+	if waitForHoldReason(t, svc, "held", "BA").ErrorMessage != "waiting on unconfirmed dependency" || waitForHoldReason(t, svc, "held", "BB").ErrorMessage != "waiting on a reserved worker resource" {
+		t.Fatal("missing hold reasons")
+	}
+	waitForRollup(t, svc, "held", domain.BatchIntakeRollup{Pending: 2})
 }

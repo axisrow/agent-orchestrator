@@ -5442,6 +5442,7 @@ export interface components {
             /** Format: date-time */
             updatedAt: string;
             watchedCI?: components["schemas"]["WatchedCI"];
+            workerWaits?: components["schemas"]["WorkerWait"][];
             /** @enum {string} */
             workspaceCleanup?: "pending" | "removed" | "preserved_dirty" | "failed" | "not_applicable";
         };
@@ -6498,6 +6499,7 @@ export interface components {
             title: string;
             /** @enum {string} */
             type: "needs_input" | "ready_to_merge" | "pr_merged" | "pr_closed_unmerged" | "review_completed" | "review_changes_requested" | "orphan_workers" | "stuck_delivery" | "delivery_died";
+            workerWait?: components["schemas"]["WorkerWait"];
         };
         NotificationTarget: {
             /** @enum {string} */
@@ -8030,6 +8032,18 @@ export interface components {
             /** @enum {string} */
             state: "pending" | "passing" | "failing" | "cancelled";
             url: string;
+        };
+        WorkerWait: {
+            description: string;
+            id: string;
+            /** @enum {string} */
+            reason: "approval" | "user_input" | "instruction" | "quota" | "unknown" | "ci" | "reviewer" | "dependency";
+            /** Format: date-time */
+            startedAt: string;
+            /** @enum {string} */
+            state: "pending" | "resolved";
+            /** @enum {string} */
+            unblocker: "owner" | "system" | "reviewer" | "unknown";
         };
         WorkspaceCommitSummary: {
             author: string;
