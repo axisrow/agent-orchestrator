@@ -193,3 +193,29 @@ func TestClaudeRefusalRequiresCurrentAPIError(t *testing.T) {
 		}
 	}
 }
+
+func TestClaudeDNSBoundaryRequiresExactMarkedError(t *testing.T) {
+	const banner = "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)"
+	record := `{"type":"assistant","isApiErrorMessage":true,"error":"api_error","timestamp":"2026-12-25T05:00:00Z","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"` + banner + `"}]}}`
+	for _, positive := range []string{record, strings.Replace(record, `"error":"api_error",`, "", 1), strings.Replace(record, "end_turn", "stop_sequence", 1)} {
+		end, ok := lastClaudeTurnEnd([]byte(positive))
+		if !ok || end.Completed || end.Interrupted || end.FailureClass != "enotfound" || end.Message != "" {
+			t.Fatalf("boundary not diagnosed safely: %+v", end)
+		}
+	}
+	for name, negative := range map[string]string{
+		"ordinary quotation": strings.Replace(record, `"isApiErrorMessage":true`, `"isApiErrorMessage":false`, 1),
+		"wrong class":        strings.Replace(record, `"api_error"`, `"invalid_model"`, 1),
+		"bad class":          strings.Replace(record, `"api_error"`, `{}`, 1),
+		"prefix":             strings.Replace(record, banner, "quoted: "+banner, 1),
+		"suffix":             strings.Replace(record, banner, banner+" [id]", 1),
+		"multi-block":        strings.Replace(record, `}]}`, `},{"type":"text","text":"more"}]}`, 1),
+		"sidechain":          strings.Replace(record, `"type":"assistant"`, `"type":"assistant","isSidechain":true`, 1),
+		"later user":         record + "\n" + transcriptPrompt,
+	} {
+		end, _ := lastClaudeTurnEnd([]byte(negative))
+		if end.FailureClass != "" {
+			t.Errorf("%s: false diagnosis %+v", name, end)
+		}
+	}
+}

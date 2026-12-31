@@ -313,6 +313,15 @@ var turnErrorBareRe = regexp.MustCompile(`(?:^|[\s(:=])(429|529)(?:$|[\s),:;·]|
 // A request identifier can itself be numeric or contain a colon and a status-like suffix.
 var turnRequestIDRe = regexp.MustCompile(`(?i)\brequest[-_ ]?id\s*[:=]\s*\S+`)
 
+// TurnFailureClassDNS is the recognized Claude API DNS failure class.
+const TurnFailureClassDNS = "enotfound"
+
+// IsClaudeDNSFailure matches only the provider's complete DNS diagnosis on a
+// caller-verified API error boundary, never quoted or partial error text.
+func IsClaudeDNSFailure(details string) bool {
+	return strings.TrimSpace(details) == "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)"
+}
+
 // ParseTurnErrorStatus extracts a provider status code from a failure's own
 // error details. It reads only explicit statements — a status/code/http
 // prefix, or a bare provider rate-limit code — never free text, quoted error

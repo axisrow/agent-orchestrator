@@ -121,6 +121,17 @@ func (m *Manager) foldTurnFailure(ctx context.Context, checkpoint *domain.Sessio
 		checkpoint.TurnFailure = &incoming
 		return true
 	}
+	if rec.Harness == domain.HarnessClaudeCode && incoming.Class == domain.TurnFailureClassDNS && incoming.Code == 0 && incoming.Reason == "" {
+		// The exact hook or transcript diagnosis needs no second journal read.
+		// It authorizes no network probe or dispatch. Preserve a spent quota
+		// continuation's durable receipt until a new human turn or success.
+		incoming.Status = domain.TurnDiagIdentified
+		if existing != nil && existing.Reconcile != nil {
+			incoming.Reconcile = existing.Reconcile
+		}
+		checkpoint.TurnFailure = &incoming
+		return true
+	}
 	path := strings.TrimSpace(s.TranscriptPath)
 	if path == "" {
 		path = strings.TrimSpace(checkpoint.NativeTranscriptPath)
@@ -130,7 +141,7 @@ func (m *Manager) foldTurnFailure(ctx context.Context, checkpoint *domain.Sessio
 	return true
 }
 
-// keepTurnFailureFacts mirrors a refused turn's failure record into the
+// keepTurnFailureFacts mirrors a refused turn or a recognized DNS diagnosis into the
 // harness's hook-fact blob. Every checkpoint is rebuilt from the stored
 // record, and the activity projection already persists that blob, so the
 // record — with the cause — survives it (fork issue #496). An unclassified
@@ -146,7 +157,8 @@ func keepTurnFailureFacts(harness domain.AgentHarness, checkpoint *domain.Sessio
 		return false
 	}
 	failure := checkpoint.TurnFailure
-	if failure != nil && failure.Reason == "" {
+	if failure != nil && failure.Reason == "" &&
+		(harness != domain.HarnessClaudeCode || failure.Class != domain.TurnFailureClassDNS || failure.Status != domain.TurnDiagIdentified || failure.Code != 0) {
 		failure = nil
 	}
 	var facts subagentActivityFacts

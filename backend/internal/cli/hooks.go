@@ -424,7 +424,16 @@ func hookStopFailureCause(payload []byte, now time.Time) (string, int, domain.Tu
 	}
 	_ = json.Unmarshal(payload, &p)
 	refusal := domain.ParseTurnRefusal(p.ErrorDetails, p.Error, now)
-	return domain.SanitizeTurnFailureClass(p.Error), domain.ParseTurnErrorStatus(p.ErrorDetails), refusal
+	class := domain.SanitizeTurnFailureClass(p.Error)
+	// The diagnostic token needs the full provider wording, not a quoted
+	// banner or an arbitrary error-class token.
+	if class == domain.TurnFailureClassDNS {
+		class = "api_error"
+	}
+	if class == "api_error" && domain.IsClaudeDNSFailure(p.ErrorDetails) {
+		class = domain.TurnFailureClassDNS
+	}
+	return class, domain.ParseTurnErrorStatus(p.ErrorDetails), refusal
 }
 
 // hookUsageMetadata extracts provider-native usage metadata. It deliberately

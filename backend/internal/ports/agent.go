@@ -568,6 +568,8 @@ type TerminalActivityDetector interface {
 type TurnEnd struct {
 	At      time.Time
 	Message string
+	// FailureClass is a sanitized adapter-verified diagnostic; never provider text.
+	FailureClass string
 	// Interrupted marks a turn the user interrupted (Esc) rather than one
 	// that ended on an error.
 	Interrupted bool

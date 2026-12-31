@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
 
 type sessionOptions struct {
@@ -46,6 +48,8 @@ type sessionRenameRequest struct {
 }
 
 type sessionDTO struct {
+	TurnFailure *domain.TurnFailure `json:"turnFailure,omitempty"`
+
 	ID           string          `json:"id"`
 	ProjectID    string          `json:"projectId"`
 	IssueID      string          `json:"issueId,omitempty"`
@@ -181,6 +185,8 @@ type claimPRResponse struct {
 }
 
 type sessionListEntry struct {
+	TurnFailure *domain.TurnFailure `json:"turnFailure,omitempty"`
+
 	ID             string          `json:"id"`
 	ProjectID      string          `json:"projectId"`
 	Role           string          `json:"role"`
@@ -936,6 +942,7 @@ func sessionListEntries(sessions []sessionDTO, summaries map[string][]sessionPRS
 			DisplayName:    sess.DisplayName,
 			Status:         sess.Status,
 			Activity:       sess.Activity.State,
+			TurnFailure:    sess.TurnFailure,
 			IssueID:        sess.IssueID,
 			Harness:        sess.Harness,
 			Model:          sess.Model,
@@ -995,6 +1002,17 @@ func cleanupLabel(sess sessionDTO, scopedProject string) string {
 	return sess.ID
 }
 
+// sessionActivityLabel shows a diagnosis without pretending a retry is scheduled.
+func sessionActivityLabel(s sessionDTO) string {
+	if f := s.TurnFailure; !s.IsTerminated && s.Harness == string(domain.HarnessClaudeCode) &&
+		(s.StatusReadiness == "" || s.StatusReadiness == "ready") && s.Activity.State == "idle" &&
+		f != nil && f.Class == domain.TurnFailureClassDNS && f.Status == domain.TurnDiagIdentified &&
+		f.Code == 0 && f.Reason == "" {
+		return "Needs attention (ENOTFOUND)"
+	}
+	return s.Activity.State
+}
+
 func writeSessionList(cmd *cobra.Command, sessions []sessionDTO, summaries map[string][]sessionPRSummaryDTO, hiddenTerminatedCount, hiddenOrchestratorCount int, now time.Time) error {
 	out := cmd.OutOrStdout()
 	if len(sessions) == 0 {
@@ -1020,7 +1038,7 @@ func writeSessionList(cmd *cobra.Command, sessions []sessionDTO, summaries map[s
 				}
 			}
 			pr, ci, review, threads := sessionPRColumns(sess, summaries[sess.ID])
-			if _, err := fmt.Fprintf(table, "  %s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", sess.ID, sessionRole(sess), emptyDash(sess.Harness), emptyDash(sess.Model), emptyDash(sess.Effort), emptyDash(sess.Branch), pr, ci, review, threads, emptyDash(sess.Activity.State), sessionAge(now, sess.Activity.LastActivityAt)); err != nil {
+			if _, err := fmt.Fprintf(table, "  %s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", sess.ID, sessionRole(sess), emptyDash(sess.Harness), emptyDash(sess.Model), emptyDash(sess.Effort), emptyDash(sess.Branch), pr, ci, review, threads, emptyDash(sessionActivityLabel(sess)), sessionAge(now, sess.Activity.LastActivityAt)); err != nil {
 				return err
 			}
 		}
@@ -1089,7 +1107,7 @@ func writeSessionDetails(cmd *cobra.Command, sess sessionDTO) error {
 		{"name", sess.DisplayName},
 		{"role", sessionRole(sess)},
 		{"status", sess.Status},
-		{"activity", sess.Activity.State},
+		{"activity", sessionActivityLabel(sess)},
 		{"harness", sess.Harness},
 		{"model", sess.Model},
 		{"effort", sess.Effort},

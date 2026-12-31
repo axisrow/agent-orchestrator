@@ -642,3 +642,28 @@ func TestClaudeQuotaTelemetryDoesNotCountContinuationACK(t *testing.T) {
 	}
 	checkEvents(failedAt, nextAt)
 }
+
+func TestTurnFailureDNSDoesNotLosePriorQuotaReceipt(t *testing.T) {
+	base := time.Now().UTC().Truncate(time.Second)
+	detector := &fakeTurnEndDetector{ok: true}
+	m, st, _ := newManager(WithTurnEndDiagnostics(func(domain.AgentHarness) (ports.TranscriptTurnEndDetector, bool) { return detector, true }))
+	rec := turnFailureSession(st, "mer-1", base)
+	rec.Harness = domain.HarnessClaudeCode
+	receipt := &domain.TurnReconcile{At: base, Outcome: domain.TurnReconcileResumed, DeliveryID: "previous", AcceptedAt: &base}
+	rec.Metadata.TurnFailure = &domain.TurnFailure{At: base, Class: "rate_limit", Reason: domain.TurnRefusalRateLimit, Code: 429, Reconcile: receipt}
+	st.sessions["mer-1"] = rec
+	if err := m.ApplyActivitySignal(ctx, "mer-1", unknownFailureSignal(base.Add(time.Second), 0, "enotfound")); err != nil {
+		t.Fatal(err)
+	}
+	got := recordedFailure(t, m, st, "mer-1")
+	if got == nil || got.Class != "enotfound" || got.Status != domain.TurnDiagIdentified || got.Code != 0 || got.Reason != "" || got.Reconcile == nil || got.Reconcile.DeliveryID != receipt.DeliveryID || got.Reconcile.AcceptedAt == nil || detector.calls != 0 {
+		t.Fatalf("diagnosis lost prior receipt or ran probe: %+v calls=%d", got, detector.calls)
+	}
+	stored, _, _ := st.GetSession(ctx, "mer-1")
+	if quotaInterrupted(stored, got) {
+		t.Fatal("DNS became a quota-resume candidate")
+	}
+	if !strings.Contains(stored.Metadata.ClaudeActivityFacts, `"class":"enotfound"`) {
+		t.Fatal("diagnosis did not persist")
+	}
+}

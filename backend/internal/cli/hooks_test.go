@@ -2446,3 +2446,22 @@ func TestHooksBackgroundCIWatch(t *testing.T) {
 		}
 	}
 }
+
+func TestClaudeDNSHookCause(t *testing.T) {
+	const banner = "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)"
+	for _, tc := range []struct{ details, class, want string }{
+		{banner, "api_error", "enotfound"},
+		{"quoted: " + banner, "api_error", "api_error"},
+		{banner + " elsewhere", "api_error", "api_error"},
+		{banner, "invalid_model", "invalid_model"},
+	} {
+		payload, err := json.Marshal(map[string]string{"error": tc.class, "error_details": tc.details})
+		if err != nil {
+			t.Fatal(err)
+		}
+		class, code, refusal := hookStopFailureCause(payload, time.Now())
+		if class != tc.want || code != 0 || refusal.Reason != "" {
+			t.Fatalf("class=%q code=%d refusal=%+v, want %q", class, code, refusal, tc.want)
+		}
+	}
+}
