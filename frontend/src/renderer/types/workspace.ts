@@ -169,12 +169,12 @@ export type WorkspaceSession = {
 	 * Absent from a daemon too old to send one, which keeps the label
 	 * {@link status} already produced.
 	 */
+	turnFailure?: components["schemas"]["DomainTurnFailure"];
 	displayStatus?: string;
 	stackMergeGateUrl?: string;
 	qaWaitUnavailable?: boolean;
 	watchedCI?: components["schemas"]["WatchedCI"];
 	qaWait?: components["schemas"]["QAWait"];
-	turnFailure?: components["schemas"]["DomainTurnFailure"];
 	statusReadiness?: "checking" | "ready" | "unavailable";
 	/**
 	 * How far this session's start-up got. A Chat spawn answers as soon as the

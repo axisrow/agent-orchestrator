@@ -26,7 +26,7 @@ type ciWatchCache struct {
 }
 
 var actionsRun = regexp.MustCompile(`^https://github\.com/([a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+)/actions/runs/[1-9][0-9]{0,19}$`)
-var actionsJob = regexp.MustCompile(`^/job/[1-9][0-9]*$`)
+var actionsJob = regexp.MustCompile(`^/job/[1-9]\d*$`)
 
 // RecordCIWatch binds the shell's reported run to a stored, running check
 // on exactly one current worker PR. No provider call is made on the hook path.

@@ -167,6 +167,12 @@ type SessionMetadata struct {
 	// Permissions pins the resolved launch policy independently of future project defaults.
 	Permissions PermissionMode `json:"permissions,omitempty"`
 
+	// TaskRole records the spawn-time task role (implementation default, qa)
+	// durably. ports.SpawnConfig.TaskRole is not persisted anywhere else, and
+	// issue duplicate admission needs to tell a QA session row from a
+	// development holder after a restart. Spawn-fixed: no UPDATE path changes it.
+	TaskRole TaskRole `json:"-"`
+
 	Branch            string `json:"branch,omitempty"`
 	WorkspacePath     string `json:"workspacePath,omitempty"`
 	WorkspaceRepoPath string `json:"workspaceRepoPath,omitempty"`
@@ -488,6 +494,17 @@ type SessionProvisionAttempts struct {
 	ArchiveRequested bool `json:"archiveRequested,omitempty"`
 }
 
+// AcceptedCoordinationID returns the delivery witnessed by the current
+// launch's checkpoint, or an empty string when there is no such evidence.
+func (s SessionRecord) AcceptedCoordinationID() string {
+	if s.Metadata.RuntimeLaunchID != "" &&
+		s.Metadata.ConversationCheckpointState == ConversationCheckpointCoordination &&
+		s.Metadata.ConversationCheckpointGeneration == s.Metadata.RuntimeLaunchID {
+		return s.Metadata.ConversationCheckpointTurnID
+	}
+	return ""
+}
+
 // EligibleForChatHibernation is the cheap durable-fact filter. The chat service
 // still checks live provider work and view leases under its controller gate.
 func (s SessionRecord) EligibleForChatHibernation() bool {
@@ -535,6 +552,14 @@ func (s SessionProvisionState) IsProvisioning() bool {
 
 // IsStandalone reports whether the session has no registered project owner.
 func (s SessionRecord) IsStandalone() bool { return s.ProjectID == "" }
+
+// ManualClaudeLaunchPrefix marks daemon-issued, keyboard-only generations.
+const ManualClaudeLaunchPrefix = "manual-claude-"
+
+// IsManualClaude is a delivery restriction, never proof of runtime ownership.
+func (s SessionRecord) IsManualClaude() bool {
+	return strings.HasPrefix(s.Metadata.RuntimeLaunchID, ManualClaudeLaunchPrefix)
+}
 
 // RuntimeReleased reports that AO ended the current terminal launch on purpose
 // and kept the session stopped. That launch's runtime is gone by design, so its
@@ -616,7 +641,7 @@ type Session struct {
 	// ChatProviderPreserved is a live-controller observation, never stored.
 	// False also covers recovery/unknown ownership; callers must not infer safety.
 	ChatProviderPreserved bool          `json:"chatProviderPreserved"`
-	Status                SessionStatus `json:"status" enum:"working,pr_open,draft,ci_failed,review_pending,merge_blocked,changes_requested,commented,approved,mergeable,merged,needs_input,exited,idle,terminated,no_signal,unknown_error"`
+	Status                SessionStatus `json:"status" enum:"working,pr_open,draft,ci_failed,waiting_for_ci,review_pending,merge_blocked,changes_requested,commented,approved,mergeable,merged,needs_input,exited,idle,terminated,no_signal,unknown_error"`
 	SCMStatus             SessionStatus `json:"scmStatus,omitempty" enum:"pr_open,draft,ci_failed,review_pending,merge_blocked,changes_requested,commented,approved,mergeable,merged"`
 	// KanbanColumn is where the session sits in its delivery lifecycle and
 	// which loop is turning it: an AO-driven one (validating) or the
@@ -627,7 +652,7 @@ type Session struct {
 	// important current fact about the session at the stage it sits in. It is
 	// derived after the column, from the facts that column reads, and ships in
 	// renderable form so clients print it without a mapping table of their own.
-	DisplayStatus DisplayStatus `json:"displayStatus" enum:"Working,Blocked,Exited,No signal,Interrupted,Awaiting PR,Fixing CI failures,Addressing comments,Needs review,Review scheduled,Reviewing,Review failed,Review pending,Draft,CI failing,Commented,Changes requested,Needs human review,Mergeable,Approved,Merged,Closed without merge,Terminated"`
+	DisplayStatus DisplayStatus `json:"displayStatus" enum:"Working,Blocked,Exited,No signal,Interrupted,Awaiting PR,Fixing CI failures,Addressing comments,Needs review,Review scheduled,Reviewing,Review failed,Review pending,Draft,Waiting for CI,CI failing,Commented,Changes requested,Needs human review,Mergeable,Approved,Merged,Closed without merge,Terminated"`
 	// TurnStalled reports whether the session's in-progress turn has gone
 	// quiet: the activity state is active, but no sign of life — a
 	// conversation write, a hook fact, or an activity transition — has been

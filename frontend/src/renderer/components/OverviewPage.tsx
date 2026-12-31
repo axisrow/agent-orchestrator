@@ -1,9 +1,12 @@
+import { OverviewHosts } from "./OverviewHosts";
+import { StandaloneReviews } from "./StandaloneReviews";
 import { useMemo, useState, type ReactNode } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useTranslation } from "react-i18next";
 import { Archive, ChevronRight, Folder, FolderOpen, GitPullRequest, Loader2, PanelRightOpen, Trash2, TriangleAlert, X } from "lucide-react";
 import { getKanbanColumnView, sessionLifecycleState, sessionLifecycleStateView } from "@aoagents/product-ui";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { ReportHistory } from "./ReportHistory";
 import { OverviewOrphans, OverviewResources } from "./OverviewResources";
 import { OrchestratorIcon } from "./icons";
 import { NavRowHighlight } from "./NavRowHighlight";
@@ -334,6 +337,7 @@ export function OverviewPage() {
 	}).length;
 	const terminateSingle = terminateTargets.length === 1;
 
+	const showHosts = !workspacesQuery.isError && !workspacesQuery.isLoading && workspacesQuery.data?.length === 0;
 	return (
 		<div className="flex min-h-0 flex-1 flex-col bg-background">
 			{/* The screen's one scroll container, on the sidebar's own list pattern.
@@ -343,9 +347,9 @@ export function OverviewPage() {
 				filter titlebar and each project band header stick inside it; the
 				resource strip is an ordinary scrolling row. */}
 			<main className="scrollbar-none min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain">
-				<header className="overview-sticky-titlebar workspace-topbar-container center-panel-titlebar sticky top-0 z-20 flex h-toolbar items-center justify-between gap-3 border-b border-border-strong bg-background pr-2">
+				{(!showHosts || showPageTitle) && <header className="overview-sticky-titlebar workspace-topbar-container center-panel-titlebar sticky top-0 z-20 flex h-toolbar items-center justify-between gap-3 border-b border-border-strong bg-background pr-2">
 					<h1 className={showPageTitle ? "text-base font-semibold" : "sr-only"}>{t("overview.title")}</h1>
-					<div className="flex shrink-0 items-center gap-2">
+					{!showHosts && <div className="flex shrink-0 items-center gap-2">
 						{selectedSessions.length > 0 && (
 							<div className="flex items-center gap-1" data-testid="overview-bulk-bar">
 								<span className="text-xs text-muted-foreground">{t("overview.selectedCount", { count: selectedSessions.length })}</span>
@@ -420,10 +424,12 @@ export function OverviewPage() {
 							{ value: "all", label: t("overview.filterAll") },
 							...STAGE_FILTERS.map((column) => ({ value: column, label: stageLabel(column) })),
 						])}
-					</div>
-				</header>
-				<OverviewResources />
-				{!workspacesQuery.isLoading && !workspacesQuery.isError && (
+					</div>}
+				</header>}
+				{showHosts && <OverviewHosts inventory={inventoryQuery.isError ? null : inventoryQuery.data} />}
+				<StandaloneReviews />
+				{!showHosts && <OverviewResources />}
+				{!showHosts && !workspacesQuery.isLoading && !workspacesQuery.isError && (
 					<div data-testid="overview-worker-counts" className="flex flex-wrap gap-x-4 px-4 pt-2 text-xs tabular-nums text-muted-foreground">
 						<span data-testid="overview-running-count">{t("overview.runningCount", { count: counts.running })}</span>
 						<span>{t("overview.waiting")} ({counts.waiting})</span>
@@ -445,9 +451,7 @@ export function OverviewPage() {
 							<Skeleton className="h-9 w-full" />
 							<Skeleton className="h-9 w-2/3" />
 						</div>
-					) : workspaces.length === 0 ? (
-						<p className="p-4 text-heading-sm text-muted-foreground">{t("overview.empty")}</p>
-					) : (
+					) : workspaces.length === 0 ? null : (
 						<div>
 							{orphanTrees.length > 0 && (
 								<div className="mb-2">
@@ -642,6 +646,7 @@ function ProjectGroup({
 				>
 					{project.name}
 				</button>
+				{project.kind !== "cloud" && <ReportHistory project={project} />}
 				{undelivered > 0 && (
 					<BadgeCount count={undelivered} label={t("overview.undeliveredCount", { count: undelivered })} />
 				)}

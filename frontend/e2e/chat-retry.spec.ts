@@ -102,6 +102,8 @@ async function installRetryConversation(page: Page, running: boolean) {
 		await route.fulfill({ status: 404, json: { error: { code: "NOT_FOUND", message: "not found" } } });
 	});
 	await page.goto(`/#/projects/fake-proj/sessions/${sessionId}`);
+	// Wait for the chat shell to mount before measuring conversation readiness.
+	await expect(page.getByRole("region", { name: "Chat" })).toBeVisible({ timeout: 20_000 });
 	await expect(page.getByRole("log", { name: "Conversation" })).toBeVisible();
 }
 

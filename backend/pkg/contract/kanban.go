@@ -41,11 +41,16 @@ type KanbanSessionFacts struct {
 	// interrupted, the same state the timeline shows. That is usually the
 	// person pressing Stop, but an account switch can settle a turn the same
 	// way. It only speaks while the worker is idle: a new turn supersedes it.
-	Interrupted       bool
-	HasArtifactOutput bool
-	AutoReview        bool
-	AutoInjectReview  bool
-	AutoInjectCI      bool
+	Interrupted bool
+	// OnlySubagentsActive reports that Activity is active because of the
+	// session's subagents while its own worker is idle. Phrases crediting the
+	// session's own work -- fixing CI, addressing comments -- stay off while
+	// only subagents run.
+	OnlySubagentsActive bool
+	HasArtifactOutput   bool
+	AutoReview          bool
+	AutoInjectReview    bool
+	AutoInjectCI        bool
 	// HumanPromptAt is when a person last prompted the worker. Messages from
 	// other sessions (an orchestrator's wrap-up note, a report) and passive
 	// changes such as PR polls, CI results, previews and artifact writes never
@@ -101,6 +106,8 @@ type KanbanPRFacts struct {
 	Review       ReviewDecision
 	Mergeability Mergeability
 	UpdatedAt    time.Time
+	// WatchingCI reports an active session watch on this PR's exact head.
+	WatchingCI bool
 	// SettledAt is when the PR merged or closed: the time its current
 	// lifecycle state began. Zero while it is open, or when that time is
 	// unknown.
@@ -264,6 +271,10 @@ const (
 	DisplayCommented        DisplayStatus = "Commented"
 	DisplayChangesRequested DisplayStatus = "Changes requested"
 	DisplayNeedsHumanReview DisplayStatus = "Needs human review"
+	// DisplayWaitingForCI marks an idle worker whose watched exact-head check
+	// is still pending: neither working nor done. It never replaces the
+	// actionable review phrases.
+	DisplayWaitingForCI DisplayStatus = "Waiting for CI"
 	// Ready.
 	DisplayMergeable DisplayStatus = "Mergeable"
 	DisplayApproved  DisplayStatus = "Approved"
@@ -355,7 +366,7 @@ func displayStatusInColumn(
 	case KanbanNeedsReview:
 		return inReviewDisplayStatus(session, pr, now, noSignalGrace)
 	case KanbanReady:
-		return readyDisplayStatus(pr)
+		return readyDisplayStatus(session, pr)
 	default:
 		return buildingDisplayStatus(session, now, noSignalGrace)
 	}
@@ -383,10 +394,12 @@ func buildingDisplayStatus(session KanbanSessionFacts, now time.Time, noSignalGr
 // validatingDisplayStatus reports the AO-driven loop turning the PR. A worker
 // that needs a person outranks the loop it was running, and the work AO is
 // doing outranks the review pass that asked for it. Crediting AO's auto-fix
-// loops requires the worker to actually be active right now: a stale
-// AutoInjectCI/AutoInjectReview flag on an idle worker falls through to the
+// loops requires the session's own worker to actually be active right now: a
+// stale AutoInjectCI/AutoInjectReview flag on an idle worker -- or one whose
+// running subagents alone keep the card active -- falls through to the
 // plain CI/review-facts reading instead of claiming work nobody is doing.
 func validatingDisplayStatus(session KanbanSessionFacts, pr KanbanPRFacts, now time.Time, noSignalGrace time.Duration) DisplayStatus {
+	workerActive := session.Activity == ActivityActive && !session.OnlySubagentsActive
 	switch {
 	case session.Activity == ActivityBlocked || session.Activity == ActivityWaitingInput:
 		return DisplayBlocked
@@ -394,11 +407,11 @@ func validatingDisplayStatus(session KanbanSessionFacts, pr KanbanPRFacts, now t
 		return DisplayExited
 	case silentPastGrace(session.SessionFacts, now, noSignalGrace):
 		return DisplayNoSignal
-	case pr.CI == CIFailing && session.AutoInjectCI && session.Activity == ActivityActive:
+	case pr.CI == CIFailing && session.AutoInjectCI && workerActive:
 		return DisplayFixingCI
 	case pr.CI == CIFailing:
 		return DisplayCIFailing
-	case changesRequestedOn(pr) && session.AutoInjectReview && session.Activity == ActivityActive:
+	case changesRequestedOn(pr) && session.AutoInjectReview && workerActive:
 		return DisplayAddressingComments
 	case pr.ReviewRun.ChangesRequested:
 		return DisplayNeedsReview
@@ -410,6 +423,8 @@ func validatingDisplayStatus(session KanbanSessionFacts, pr KanbanPRFacts, now t
 		return DisplayReviewFailed
 	case pr.ReviewRun.Cancelled:
 		return DisplayReviewPending
+	case waitingOnWatchedCI(session, pr):
+		return DisplayWaitingForCI
 	case pr.Draft:
 		return DisplayDraft
 	default:
@@ -448,10 +463,12 @@ func interruptedWhileIdle(session KanbanSessionFacts) bool {
 // here, matching validatingDisplayStatus's shape, so this function reports the
 // AO-policy phrase correctly on its own rather than depending on a rule
 // enforced in a different function for its correctness. A dead or idle worker
-// outranks all of it: crediting AO's auto-fix loop requires the worker to
-// actually be active right now, and a stale flag on an idle worker falls
+// outranks all of it: crediting AO's auto-fix loop requires the session's own
+// worker to actually be active right now, and a stale flag on an idle worker
+// -- or one whose running subagents alone keep the card active -- falls
 // through to the plain CI/review-facts reading below.
 func inReviewDisplayStatus(session KanbanSessionFacts, pr KanbanPRFacts, now time.Time, noSignalGrace time.Duration) DisplayStatus {
+	workerActive := session.Activity == ActivityActive && !session.OnlySubagentsActive
 	switch {
 	case session.Activity == ActivityBlocked || session.Activity == ActivityWaitingInput:
 		return DisplayBlocked
@@ -459,14 +476,14 @@ func inReviewDisplayStatus(session KanbanSessionFacts, pr KanbanPRFacts, now tim
 		return DisplayExited
 	case silentPastGrace(session.SessionFacts, now, noSignalGrace):
 		return DisplayNoSignal
-	case pr.CI == CIFailing && session.AutoInjectCI && session.Activity == ActivityActive:
+	case pr.CI == CIFailing && session.AutoInjectCI && workerActive:
 		return DisplayFixingCI
 	case pr.CI == CIFailing:
 		return DisplayCIFailing
-	case pr.ExternalReview.Comments && session.AutoInjectReview && session.Activity == ActivityActive:
+	case pr.ExternalReview.Comments && session.AutoInjectReview && workerActive:
 		return DisplayAddressingComments
 	case pr.ExternalReview.ChangesRequested && !pr.ExternalReview.ChangesRequestedAddressed &&
-		session.AutoInjectReview && session.Activity == ActivityActive:
+		session.AutoInjectReview && workerActive:
 		return DisplayAddressingComments
 	// An UNANSWERED changes request keeps its red phrase. An answered one
 	// (ChangesRequestedAddressed: every review thread resolved, or a turn
@@ -479,6 +496,8 @@ func inReviewDisplayStatus(session KanbanSessionFacts, pr KanbanPRFacts, now tim
 		return DisplayChangesRequested
 	case pr.ExternalReview.Comments:
 		return DisplayCommented
+	case waitingOnWatchedCI(session, pr):
+		return DisplayWaitingForCI
 	default:
 		return DisplayNeedsHumanReview
 	}
@@ -490,15 +509,43 @@ func changesRequestedOn(pr KanbanPRFacts) bool {
 	return pr.ReviewRun.ChangesRequested || pr.ExternalReview.ChangesRequested
 }
 
+// waitingOnWatchedCI reports an idle worker whose watched exact-head check is
+// still pending. The display functions order their cases so every phrase they
+// render -- fixing CI, addressing comments, a standing changes request, live
+// comments, a review pass -- keeps its place ahead of the wait, and the
+// remaining review facts align with the session-status pipeline: a required
+// review, a standing changes request, unresolved comments, a running AO
+// review pass, and merge conflicts each outrank the wait. Only the draft
+// reading folds those provider facts into one phrase, so there the pending
+// checks -- the live fact on top of it -- speak instead.
+func waitingOnWatchedCI(session KanbanSessionFacts, pr KanbanPRFacts) bool {
+	if session.Activity != ActivityIdle || pr.CI != CIPending || !pr.WatchingCI {
+		return false
+	}
+	if pr.Mergeability == MergeConflicting {
+		return false
+	}
+	if pr.Draft {
+		return true
+	}
+	return pr.Review != ReviewChangesRequest && pr.Review != ReviewRequired &&
+		!pr.ExternalReview.Comments && !pr.ExternalReview.ChangesRequested &&
+		!pr.ReviewRun.Running && !pr.ReviewRun.ChangesRequested
+}
+
 // readyDisplayStatus reports how the PR landed, or what is left between an
 // approval and the merge button. Merged and closed come first: they are what
 // happened to the PR, and no merge-readiness reading can override them.
-func readyDisplayStatus(pr KanbanPRFacts) DisplayStatus {
+func readyDisplayStatus(session KanbanSessionFacts, pr KanbanPRFacts) DisplayStatus {
 	switch {
 	case pr.Merged:
 		return DisplayMerged
 	case pr.Closed:
 		return DisplayClosed
+	// Pending checks on a watched head are not success: the PR is not
+	// mergeable yet, it is waiting on them.
+	case waitingOnWatchedCI(session, pr):
+		return DisplayWaitingForCI
 	case pr.Mergeability == MergeMergeable:
 		return DisplayMergeable
 	case pr.CI == CIFailing:
