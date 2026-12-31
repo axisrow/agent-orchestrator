@@ -3506,7 +3506,14 @@ func TestExplicitReviewSkipsDraftAndConflictingPRs(t *testing.T) {
 				eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prs, fakeProjects{}, launcher)
 				opts := TriggerOptions{Source: source, Rerun: true}
 				res, err := eng.TriggerWithOptions(context.Background(), "mer-1", opts)
-				if err != nil || res.Created || len(store.runs) != 0 || launcher.spawned || launcher.notified {
+				var wantErr error
+				if source == domain.ReviewTriggerAgent {
+					wantErr = ErrInvalid
+				}
+				if !errors.Is(err, wantErr) {
+					t.Fatalf("rerun error = %v, want %v", err, wantErr)
+				}
+				if res.Created || len(res.CreatedRuns) != 0 || len(store.runs) != 0 || launcher.spawned || launcher.notified {
 					t.Fatalf("explicit review started for ineligible PR: result=%+v runs=%+v launcher=%+v error=%v", res, store.runs, launcher, err)
 				}
 			})
