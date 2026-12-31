@@ -1658,6 +1658,8 @@
 	"session.refusal.modelUnavailable": "Modelo no disponible en este plan",
 	"session.refusal.unknown": "Causa no reconocida",
 	"session.refusal.reset": "Restablecimiento a las {{time}}",
+	"route.unavailable": "Página no disponible",
+	"session.unavailable": "Sesión no disponible",
 	"session.notFound": "Sesión no encontrada. Puede que se haya limpiado: elige otra en la barra lateral.",
 	"session.projectUnavailable": "El proyecto está archivado o no está disponible. No se puede restaurar la sesión.",
 	"session.actionsMenu": "Acciones de sesión",

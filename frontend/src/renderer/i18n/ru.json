@@ -2155,6 +2155,8 @@
 	"session.refusal.modelUnavailable": "Модель недоступна на этом тарифе",
 	"session.refusal.unknown": "Причина не распознана",
 	"session.refusal.reset": "Время сброса — {{time}}",
+	"route.unavailable": "Страница недоступна",
+	"session.unavailable": "Сессия недоступна",
 	"session.notFound": "Сессия не найдена. Возможно, она была очищена — выберите другую на боковой панели.",
 	"session.projectUnavailable": "Проект в архиве или недоступен. Восстановить сессию нельзя.",
 	"session.noLongerShared": "Этот сеанс больше не открыт для вас. Выберите другой на боковой панели.",

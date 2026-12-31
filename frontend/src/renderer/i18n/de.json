@@ -1635,6 +1635,8 @@
 	"session.refusal.modelUnavailable": "Modell in diesem Tarif nicht verfügbar",
 	"session.refusal.unknown": "Ursache nicht erkannt",
 	"session.refusal.reset": "Zurücksetzung um {{time}}",
+	"route.unavailable": "Seite nicht verfügbar",
+	"session.unavailable": "Sitzung nicht verfügbar",
 	"session.notFound": "Sitzung nicht gefunden. Sie wurde möglicherweise bereinigt — wählen Sie eine andere in der Seitenleiste.",
 	"session.projectUnavailable": "Dieses Projekt ist archiviert oder nicht verfügbar. Die Sitzung kann nicht wiederhergestellt werden.",
 	"session.actionsMenu": "Sitzungsaktionen",

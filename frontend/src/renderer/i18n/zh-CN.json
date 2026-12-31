@@ -1619,6 +1619,8 @@
 	"session.refusal.modelUnavailable": "当前套餐不支持此模型",
 	"session.refusal.unknown": "未识别原因",
 	"session.refusal.reset": "重置时间 {{time}}",
+	"route.unavailable": "页面不可用",
+	"session.unavailable": "会话不可用",
 	"session.notFound": "找不到会话。它可能已被清理——请从侧边栏选择另一个会话。",
 	"session.projectUnavailable": "此项目已归档或不可用，无法恢复会话。",
 	"session.actionsMenu": "会话操作",

@@ -1635,6 +1635,8 @@
 	"session.refusal.modelUnavailable": "このプランではこのモデルを利用できません",
 	"session.refusal.unknown": "原因を特定できません",
 	"session.refusal.reset": "リセット日時 {{time}}",
+	"route.unavailable": "ページを利用できません",
+	"session.unavailable": "セッションを利用できません",
 	"session.notFound": "セッションが見つかりません。クリーンアップされた可能性があります — サイドバーから別のセッションを選んでください。",
 	"session.projectUnavailable": "プロジェクトがアーカイブされているか、利用できないため、セッションを復元できません。",
 	"session.actionsMenu": "セッション操作",

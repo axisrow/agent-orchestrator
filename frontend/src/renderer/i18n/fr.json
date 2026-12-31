@@ -1658,6 +1658,8 @@
 	"session.refusal.modelUnavailable": "Modèle indisponible avec ce forfait",
 	"session.refusal.unknown": "Cause non reconnue",
 	"session.refusal.reset": "Réinitialisation à {{time}}",
+	"route.unavailable": "Page indisponible",
+	"session.unavailable": "Session indisponible",
 	"session.notFound": "Session introuvable. Elle a peut-être été nettoyée — choisissez-en une autre dans la barre latérale.",
 	"session.projectUnavailable": "Ce projet est archivé ou indisponible. Impossible de restaurer la session.",
 	"session.actionsMenu": "Actions de session",
