@@ -266,7 +266,7 @@ func (b botReader) commandAllowed(ctx context.Context, e bot.Event) (bool, error
 	if err = b.get(ctx, "/collaborators/"+c.User.Login+"/permission", &auth); err != nil {
 		return false, err
 	}
-	return auth.User.ID == e.SenderID && (auth.Permission == "write" || auth.Permission == "admin"), nil
+	return bot.HasWritePermission(e.SenderID, auth.User.ID, auth.Permission), nil
 }
 
 func (a *ReviewApp) Call(ctx context.Context, q bot.Request) (out bot.Response, err error) {
