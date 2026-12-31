@@ -5553,6 +5553,17 @@ describe("SessionView", () => {
 		}
 	});
 
+	it.each(["out/unregistered.md", "../outside.md"])("refuses an artifact request without a matching registered record: %s", (path) => {
+		act(() => useUiStore.getState().requestWorkspaceFileOpen("sess-1", path, undefined, "artifact"));
+
+		render(<SessionView sessionId="sess-1" />);
+
+		expect(useUiStore.getState().inspectorSessions["sess-1"]?.view).toBe("summary");
+		expect(useUiStore.getState().workspaceFileOpenRequest).toBeNull();
+		expect(useUiStore.getState().globalToasts.at(-1)?.title).toContain(path);
+		expect(screen.queryByText(`selected ${path}`)).not.toBeInTheDocument();
+	});
+
 	it("opens a requested HTML artifact in the Browser panel", async () => {
 		const worker = workspaces[0].sessions[0];
 		const previewUrl = "http://ao-preview-artifact.abc.localhost:3001/report.html";
