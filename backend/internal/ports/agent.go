@@ -266,6 +266,14 @@ type AgentBinaryResolutionInvalidator interface {
 	InvalidateBinaryResolution()
 }
 
+// AgentVersionResolver confirms the resolved executable and its supported launch mode.
+type AgentVersionResolver interface {
+	InstalledVersion(ctx context.Context) (path, version string, err error)
+}
+
+// ErrAgentIncompatible identifies a present binary that cannot safely be launched.
+var ErrAgentIncompatible = errors.New("incompatible agent executable")
+
 // AgentBinaryPresenceResolver is an optional startup-only refinement for an
 // adapter whose normal binary resolution performs additional validation. It
 // must only inspect local executable paths; it must not start the agent CLI.
@@ -320,6 +328,13 @@ type AgentInterfaceHandoffHistoryProbe interface {
 		nativeConversationID string,
 		env map[string]string,
 	) (bool, error)
+}
+
+// AgentUpdateHistoryProbe checks whether a running terminal's persisted
+// history is readable and belongs to the launch before an update stops it.
+// An inconclusive check must keep the worker running.
+type AgentUpdateHistoryProbe interface {
+	NativeHistoryReadyForUpdate(ctx context.Context, session SessionRef, nativeConversationID string, env map[string]string) (bool, error)
 }
 
 // AgentInterfaceHandoffStorageBridge is an OPTIONAL capability for adapters
@@ -551,11 +566,10 @@ type TerminalActivityDetector interface {
 // harness finished normally, Interrupted one the user stopped (Esc), and a
 // turn that ended on an error is neither — its Message, when present, says why.
 type TurnEnd struct {
-	// Failure holds a sanitized transcript diagnosis when the adapter can
-	// classify a marked error without passing provider text to the observer.
-	Failure *domain.TurnFailure
 	At      time.Time
 	Message string
+	// FailureClass is a sanitized adapter-verified diagnostic; never provider text.
+	FailureClass string
 	// Interrupted marks a turn the user interrupted (Esc) rather than one
 	// that ended on an error.
 	Interrupted bool
@@ -631,11 +645,12 @@ type WaitingTerminalActivityDetector interface {
 // TerminalActivityDetector, in which case AO waits for an authoritative idle
 // detection. A non-positive timeout always preserves immediate delivery.
 type PromptReadinessHints struct {
-	InitialDelay time.Duration
-	Patterns     []string
-	PollInterval time.Duration
-	Timeout      time.Duration
-	Lines        int
+	InitialDelay     time.Duration
+	Patterns         []string
+	BlockingPatterns []string // Never inject prompts into matching dialogs.
+	PollInterval     time.Duration
+	Timeout          time.Duration
+	Lines            int
 }
 
 // AgentResolver maps a session's harness onto the Agent adapter that drives it,

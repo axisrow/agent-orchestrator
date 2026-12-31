@@ -798,3 +798,23 @@ func TestProviderModelsDoesNotClaimConfiguredFoundryDeployments(t *testing.T) {
 		t.Fatalf("models/error = %+v/%v, want unsupported Foundry discovery", models, err)
 	}
 }
+
+func TestStandaloneReviewAuthProbeCredentials(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fixture")
+	}
+	t.Setenv("AO_GITHUB_TOKEN", "publish-fixture")
+	t.Setenv("GH_CONFIG_DIR", "/ambient-fixture")
+	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "model-fixture")
+	bin := filepath.Join(t.TempDir(), "claude")
+	if err := os.WriteFile(bin, []byte(`#!/bin/sh
+test -z "$AO_GITHUB_TOKEN$GH_TOKEN$GITHUB_TOKEN" &&
+test "$GH_CONFIG_DIR" = /dev/null && test "$GIT_CONFIG_GLOBAL" = /dev/null &&
+test "$CLAUDE_CODE_OAUTH_TOKEN" = model-fixture
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := claudeAuthCommand(t.Context(), bin, "", map[string]string{"GH_TOKEN": "overlay-fixture"}); err != nil {
+		t.Fatal("SCM sources were accessible or model auth was lost")
+	}
+}

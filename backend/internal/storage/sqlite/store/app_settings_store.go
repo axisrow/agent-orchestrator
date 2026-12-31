@@ -34,7 +34,11 @@ type AppSettings struct {
 	// Empty keeps the standard ProxyFromEnvironment behavior.
 	ScmProxyURL   string
 	CodexProxyURL string
-	UpdatedAt     time.Time
+	// BackgroundCI gates PR event subscriptions: the daemon refuses to create
+	// a watch while it is off, so an opt-in-free machine keeps today's
+	// behavior. Existing watches keep running after the switch turns off.
+	BackgroundCI bool
+	UpdatedAt    time.Time
 }
 
 // GetAppSettings reads the preference row.
@@ -56,6 +60,7 @@ func (s *Store) GetAppSettings(ctx context.Context) (AppSettings, error) {
 		VersionRefresh:     row.VersionRefresh,
 		ScmProxyURL:        row.ScmProxyURL,
 		CodexProxyURL:      row.CodexProxyURL,
+		BackgroundCI:       row.BackgroundCI,
 		UpdatedAt:          row.UpdatedAt,
 	}, nil
 }
@@ -124,6 +129,19 @@ func (s *Store) SetCodexProxyURL(ctx context.Context, url string, now time.Time)
 		UpdatedAt:     now,
 	}); err != nil {
 		return fmt.Errorf("set codex proxy url: %w", err)
+	}
+	return nil
+}
+
+// SetBackgroundCI persists the PR event subscription gate.
+func (s *Store) SetBackgroundCI(ctx context.Context, enabled bool, now time.Time) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if err := s.qw.SetBackgroundCI(ctx, gen.SetBackgroundCIParams{
+		BackgroundCI: enabled,
+		UpdatedAt:    now,
+	}); err != nil {
+		return fmt.Errorf("set background ci: %w", err)
 	}
 	return nil
 }

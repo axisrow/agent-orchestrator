@@ -171,32 +171,51 @@ func TestIsLocalCommandMetadata(t *testing.T) {
 	}
 }
 
-func TestClaudeTranscriptAPIErrorBoundaries(t *testing.T) {
-	banner := "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)"
-	reply := strings.Replace(transcriptCompleted, "done", banner, 1)
-	marked := strings.Replace(reply, `"type":"assistant"`, `"type":"assistant","isApiErrorMessage":true`, 1)
-	for _, tc := range []struct {
-		name, records    string
-		ended, completed bool
-		class            string
-	}{
-		{"ordinary quote", reply, true, true, ""},
-		{"no error class", marked, true, false, "enotfound"},
-		{"conflicting class", strings.Replace(marked, `"isApiErrorMessage"`, `"error":"authentication_error","isApiErrorMessage"`, 1), true, false, ""},
-		{"sidechain", strings.Replace(marked, `"isSidechain":false`, `"isSidechain":true`, 1), false, false, ""},
-		{"later prompt", marked + "\n" + transcriptPrompt, false, false, ""},
-		{"later work", marked + "\n" + transcriptAssistant, false, false, ""},
-		{"later success", marked + "\n" + transcriptCompleted, true, true, ""},
-		{"undated", strings.Replace(marked, "2026-10-19T04:32:34.621Z", "", 1), false, false, ""},
+func TestClaudeRefusalRequiresCurrentAPIError(t *testing.T) {
+	const banner = "API Error: Request rejected (429) · [1302][Rate limit reached for requests]"
+	quoted := strings.Replace(transcriptCompleted, "done", banner, 1)
+	end, ok := lastClaudeTurnEnd([]byte(quoted))
+	if !ok || !end.Completed || end.Message != "" {
+		t.Fatalf("quoted banner must remain a completed reply: %+v", end)
+	}
+	refused := `{"type":"assistant","isApiErrorMessage":true,"timestamp":"2026-12-25T05:00:00Z","message":{"stop_reason":"stop_sequence","content":[{"type":"text","text":"` + banner + `"}]}}`
+	for name, record := range map[string]string{
+		"later prompt":   refused + "\n" + transcriptPrompt,
+		"sidechain":      strings.Replace(refused, `"type":"assistant"`, `"type":"assistant","isSidechain":true`, 1),
+		"unbracketed ID": strings.Replace(refused, "(429)", "(500) · request-id: masked-429-id", 1),
+		"numeric ID":     strings.Replace(refused, "(429)", "(500) · request-id: 429", 1),
+		"colon ID":       strings.Replace(refused, "(429)", "(500) · request-id: masked:429", 1),
+		"non-429":        strings.Replace(refused, "(429)", "(500) [masked-429-id]", 1),
+		"no timestamp":   strings.Replace(refused, "2026-12-25T05:00:00Z", "", 1),
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			end, ok := lastClaudeTurnEnd([]byte(tc.records))
-			if ok != tc.ended || end.Completed != tc.completed || end.Message != "" || (end.Failure != nil) != (ok && !tc.completed) {
-				t.Fatalf("unexpected boundary %+v ok=%v", end, ok)
-			}
-			if f := end.Failure; f != nil && f.Class != tc.class {
-				t.Fatalf("wrong class: %+v", f)
-			}
-		})
+		if end, ok := lastClaudeTurnEnd([]byte(record)); ok {
+			t.Errorf("%s: unexpected boundary %+v", name, end)
+		}
+	}
+}
+
+func TestClaudeDNSBoundaryRequiresExactMarkedError(t *testing.T) {
+	const banner = "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)"
+	record := `{"type":"assistant","isApiErrorMessage":true,"error":"api_error","timestamp":"2026-12-25T05:00:00Z","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"` + banner + `"}]}}`
+	for _, positive := range []string{record, strings.Replace(record, `"error":"api_error",`, "", 1), strings.Replace(record, "end_turn", "stop_sequence", 1)} {
+		end, ok := lastClaudeTurnEnd([]byte(positive))
+		if !ok || end.Completed || end.Interrupted || end.FailureClass != "enotfound" || end.Message != "" {
+			t.Fatalf("boundary not diagnosed safely: %+v", end)
+		}
+	}
+	for name, negative := range map[string]string{
+		"ordinary quotation": strings.Replace(record, `"isApiErrorMessage":true`, `"isApiErrorMessage":false`, 1),
+		"wrong class":        strings.Replace(record, `"api_error"`, `"invalid_model"`, 1),
+		"bad class":          strings.Replace(record, `"api_error"`, `{}`, 1),
+		"prefix":             strings.Replace(record, banner, "quoted: "+banner, 1),
+		"suffix":             strings.Replace(record, banner, banner+" [id]", 1),
+		"multi-block":        strings.Replace(record, `}]}`, `},{"type":"text","text":"more"}]}`, 1),
+		"sidechain":          strings.Replace(record, `"type":"assistant"`, `"type":"assistant","isSidechain":true`, 1),
+		"later user":         record + "\n" + transcriptPrompt,
+	} {
+		end, _ := lastClaudeTurnEnd([]byte(negative))
+		if end.FailureClass != "" {
+			t.Errorf("%s: false diagnosis %+v", name, end)
+		}
 	}
 }

@@ -9,6 +9,9 @@ const h = vi.hoisted(() => ({
 	worktrees: [] as { sessionId: string; projectId?: string; path: string; bytes: number; terminated: boolean }[],
 	stuckBySession: new Map<string, number>(),
 	inventory: undefined as Record<string, unknown> | undefined,
+	daemonState: "ready",
+	remoteHosts: [] as { hostId: string; label: string; status: string }[],
+	cpu: undefined as { cpuMeasured: boolean; cpuPercent: number } | undefined,
 	navigate: vi.fn(),
 	toast: vi.fn(),
 	cleanupMutate: vi.fn(),
@@ -19,10 +22,20 @@ const h = vi.hoisted(() => ({
 	setInspectorView: vi.fn(),
 	setInspectorOpen: vi.fn(),
 	processKill: vi.fn(),
+	get: vi.fn(),
 }));
 
 vi.mock("@tanstack/react-router", () => ({
 	useNavigate: () => h.navigate,
+}));
+
+vi.mock("../lib/shell-context", () => ({
+	useShellMaybe: () => ({ daemonStatus: { state: h.daemonState }, remoteHosts: h.remoteHosts }),
+}));
+
+vi.mock("../hooks/useSessionMemory", () => ({
+	useSystemMemory: () => ({ data: h.cpu, isEnabled: true }),
+	formatCPU: (percent: number) => `${percent}%`,
 }));
 
 vi.mock("../hooks/useWorkspaceQuery", () => ({
@@ -76,7 +89,7 @@ vi.mock("../stores/ui-store", () => ({
 
 vi.mock("../lib/api-client", () => ({
 	apiClient: {
-		GET: vi.fn(),
+		GET: h.get,
 		POST: h.processKill,
 	},
 	apiErrorMessage: (error: unknown) => `api error: ${String(error)}`,
@@ -249,14 +262,59 @@ afterEach(() => {
 	h.processKill.mockReset();
 	h.stuckBySession = new Map();
 	h.inventory = undefined;
+	h.cpu = undefined;
+	h.remoteHosts = [];
+	h.daemonState = "ready";
 });
 
 describe("OverviewPage", () => {
+	it("shows only detected local workers and measured load alongside an offline remote", () => {
+		h.workspaces = [];
+		h.remoteHosts = [{ hostId: "test", label: "Lab machine", status: "offline" }];
+		h.cpu = { cpuMeasured: true, cpuPercent: 23 };
+		h.inventory = {
+			trees: [
+				{ state: "owned", kind: "worker", sessionId: "one" },
+				{ state: "owned", kind: "worker", sessionId: "one" },
+				{ state: "owned", kind: "orchestrator", sessionId: "two" },
+				{ state: "orphan", kind: "worker", sessionId: "three" },
+			],
+			host: { usedBytes: 2 ** 30, totalBytes: 2 ** 33 },
+		};
+		renderPage();
+		const panel = within(screen.getByRole("region", { name: "Hosts" }));
+		expect(panel.getByText("Lab machine").parentElement).toHaveTextContent("Offline");
+		expect(panel.getByText("This computer").parentElement).toHaveTextContent("Connected");
+		expect(panel.getByText("Detected workers").nextElementSibling).toHaveTextContent(/^1$/);
+		expect(panel.getByText("23%")).toBeVisible();
+		expect(panel.getByText("1 GB / 8 GB")).toBeVisible();
+		expect(panel.getByText("Available slots").nextElementSibling).toHaveTextContent("Unknown");
+		expect(panel.queryByRole("button")).toBeNull();
+	});
+
+	it("keeps incomplete inventory and an unmeasured first CPU sample unknown", () => {
+		h.workspaces = [];
+		h.cpu = { cpuMeasured: false, cpuPercent: 0 };
+		h.inventory = { trees: [{ state: "owned" }], host: { totalBytes: 100 } };
+		renderPage();
+		expect(within(screen.getByRole("region", { name: "Hosts" })).getAllByText("Unknown")).toHaveLength(4);
+	});
+
+	it("does not present cached metrics after a daemon failure", () => {
+		h.workspaces = [];
+		h.daemonState = "error";
+		h.inventory = { trees: [], host: { usedBytes: 0, totalBytes: 1024 } };
+		h.cpu = { cpuMeasured: true, cpuPercent: 10 };
+		renderPage();
+		expect(within(screen.getByRole("region", { name: "Hosts" })).getAllByText("Unknown")).toHaveLength(5);
+	});
+
 	it("groups sessions under project bands with worktree totals and a cleanup action", () => {
 		h.workspaces = workspaces();
 		h.worktrees = worktrees();
 		renderPage();
 
+		expect(screen.queryByRole("region", { name: "Hosts" })).toBeNull();
 		expect(screen.getByText("beamcraft")).toBeInTheDocument();
 		expect(screen.getByText("note-tauri")).toBeInTheDocument();
 		expect(screen.getByText("10 KB · 1 to reclaim")).toBeInTheDocument();
@@ -444,6 +502,39 @@ describe("OverviewPage", () => {
 
 		expect(screen.getByRole("button", { name: "stale review" })).toBeInTheDocument();
 		expect(screen.queryByTestId("overview-archived-count")).not.toBeInTheDocument();
+	});
+
+	it("opens saved reports without confusing retirement, uncertainty or a missing recipient with acceptance", async () => {
+		h.workspaces = workspaces().slice(0, 1);
+		const reasons = [
+			"superseded by a newer prompt to this session",
+			"source session terminated before delivery",
+			"project has no active orchestrator",
+			"report delivery outcome unknown: awaiting acceptance from orch",
+			"",
+		];
+		const reports = reasons.map((lastError, i) => ({
+			id: "rpt_" + i, sessionId: "worker-" + i, projectId: "proj-beam", createdAt: "2026-12-01T10:00:00Z",
+			deliveryState: ["stale", "stale", "pending", "stale", "acknowledged"][i],
+			recipientSessionId: i === 2 ? undefined : "original-orch",
+			deliveryAttempts: i === 2 ? undefined : 1, lastError, note: "Saved text " + i,
+		}));
+		h.get.mockResolvedValueOnce({ data: { reports } });
+		renderPage();
+		await userEvent.click(screen.getByRole("button", { name: "Worker reports" }));
+		const dialog = within(await screen.findByRole("dialog"));
+		await dialog.findByText(/No active orchestrator/);
+		expect(h.get).toHaveBeenCalledWith("/api/v1/reports", { params: { query: { projectId: "proj-beam" } } });
+		expect(dialog.getByText(/No active orchestrator/)).toHaveTextContent("Attempts 0");
+		expect(dialog.getAllByText(/Ended without confirmation/)).toHaveLength(3);
+		expect(dialog.getAllByText(/Confirmed/)).toHaveLength(1);
+		for (const [i, reason] of reasons.entries()) {
+			const summary = dialog.getByText(new RegExp("worker-" + i));
+			expect(summary).toHaveTextContent(i === 2 ? "→ —" : "→ original-orch");
+			if (reason) expect(summary).toHaveTextContent(reason);
+			await userEvent.click(summary);
+			expect(dialog.getByText("Saved text " + i)).toBeVisible();
+		}
 	});
 
 	it("shows undelivered counters from the delivery journal", () => {

@@ -168,6 +168,7 @@ export type WorkspaceSession = {
 	 * Absent from a daemon too old to send one, which keeps the label
 	 * {@link status} already produced.
 	 */
+	turnFailure?: components["schemas"]["DomainTurnFailure"];
 	displayStatus?: string;
 	statusReadiness?: "checking" | "ready" | "unavailable";
 	/**

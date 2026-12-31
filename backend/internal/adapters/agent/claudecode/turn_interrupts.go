@@ -29,8 +29,8 @@ var claudeInterruptMarkers = []string{
 	"[Request interrupted by user for tool use]",
 }
 
-// LastTurnEnd reports the newest Claude Code turn end: an Esc interrupt,
-// a marked API failure, or a
+// LastTurnEnd reports the newest Claude Code turn end: an Esc interrupt, a
+// marked API refusal (429), a recognized DNS failure, or a
 // completed turn whose Stop (or StopFailure) hook never reached AO. Claude
 // fires no hook when Esc interrupts a turn, whether it is streaming a reply,
 // running a tool or waiting at a permission prompt: not Stop, not StopFailure,
@@ -68,8 +68,9 @@ func (p *Plugin) LastTurnEnd(ctx context.Context, transcriptPath string) (ports.
 }
 
 // lastClaudeTurnEnd walks the records newest first and stops at the first
-// main-conversation user or assistant record. A marked API error takes
-// precedence over stop_reason, including a nominal end_turn.
+// main-conversation user or assistant record. An assistant record decides by
+// its stop_reason: end_turn is the completed turn, anything else (tool_use,
+// max_tokens) means the turn continued past it.
 func lastClaudeTurnEnd(records []byte) (ports.TurnEnd, bool) {
 	for len(records) > 0 {
 		records = bytes.TrimRight(records, "\n")
@@ -89,8 +90,7 @@ func lastClaudeTurnEnd(records []byte) (ports.TurnEnd, bool) {
 
 // claudeAssistantRecord classifies one transcript record as a
 // main-conversation assistant message. assistant is true when the record is
-// one. A marked failure ends the turn even if Claude writes end_turn.
-// An ordinary assistant message with any other
+// one; decided is true on a marked 429 or a normal end_turn. Any other
 // stop_reason — a tool call, a truncated reply — means the turn went on, so
 // nothing is reported about it.
 func claudeAssistantRecord(line []byte) (end ports.TurnEnd, assistant, decided bool) {
@@ -101,62 +101,48 @@ func claudeAssistantRecord(line []byte) (end ports.TurnEnd, assistant, decided b
 	var record struct {
 		Type        string          `json:"type"`
 		IsSidechain bool            `json:"isSidechain"`
-		Timestamp   string          `json:"timestamp"`
 		IsAPIError  bool            `json:"isApiErrorMessage"`
 		Error       json.RawMessage `json:"error"`
+		Timestamp   string          `json:"timestamp"`
 		Message     struct {
-			StopReason string          `json:"stop_reason"`
 			Content    json.RawMessage `json:"content"`
+			StopReason string          `json:"stop_reason"`
 		} `json:"message"`
 	}
 	if json.Unmarshal(line, &record) != nil || record.Type != "assistant" || record.IsSidechain {
 		return ports.TurnEnd{}, false, false
 	}
-	if !record.IsAPIError && record.Message.StopReason != "end_turn" {
-		return ports.TurnEnd{}, true, false
-	}
 	at, err := time.Parse(time.RFC3339Nano, record.Timestamp)
 	if err != nil {
 		return ports.TurnEnd{}, true, false
 	}
+	// Only an explicit API error record proves a refusal. A normal reply
+	// quoting the same banner is still a successful turn.
 	if record.IsAPIError {
-		var class string
-		if len(record.Error) > 0 && json.Unmarshal(record.Error, &class) != nil {
-			class = "unrecognized"
+		var blocks []struct{ Type, Text string }
+		if json.Unmarshal(record.Message.Content, &blocks) == nil {
+			// Only one exact text block on a compatible API error record
+			// can prove this DNS diagnosis. Do not retain its raw text.
+			var class string
+			if (len(record.Error) == 0 || json.Unmarshal(record.Error, &class) == nil) &&
+				(class == "" || class == "api_error") && len(blocks) == 1 &&
+				blocks[0].Type == "text" && domain.IsClaudeDNSFailure(blocks[0].Text) {
+				return ports.TurnEnd{At: at, FailureClass: domain.TurnFailureClassDNS}, true, true
+			}
+			for _, block := range blocks {
+				// A bare number inside a provider detail or request ID is
+				// not an HTTP status.
+				header, _, _ := strings.Cut(block.Text, "[")
+				if block.Type == "text" && domain.ParseTurnErrorStatus(header) == 429 {
+					return ports.TurnEnd{At: at, Message: block.Text}, true, true
+				}
+			}
 		}
-		return ports.TurnEnd{At: at, Failure: claudeTranscriptFailure(at, class, record.Message.Content)}, true, true
+	}
+	if record.Message.StopReason != "end_turn" {
+		return ports.TurnEnd{}, true, false
 	}
 	return ports.TurnEnd{At: at, Completed: true}, true, true
-}
-
-// Never cache raw error content. A marked record with ambiguous evidence
-// is still a failure, but cannot authorize network recovery.
-func claudeTranscriptFailure(at time.Time, class string, content json.RawMessage) *domain.TurnFailure {
-	f := &domain.TurnFailure{At: at, Source: domain.TurnFailureSourceTranscript, Status: domain.TurnDiagUnverified}
-	var blocks []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	}
-	if json.Unmarshal(content, &blocks) != nil || len(blocks) != 1 || blocks[0].Type != "text" || strings.TrimSpace(blocks[0].Text) == "" {
-		return f
-	}
-	text := blocks[0].Text
-	f.Status = domain.TurnDiagUnknown
-	if (class == "" || class == "api_error") && domain.IsClaudeDNSFailure(text) {
-		f.Class, f.Status = "enotfound", domain.TurnDiagIdentified
-		return f
-	}
-	header, _, _ := strings.Cut(text, "[")
-	f.Code = domain.ParseTurnErrorStatus(header)
-	if f.Code == 429 {
-		refusal := domain.ParseTurnRefusal(text, class, at)
-		f.Reason = domain.TurnRefusalReason(refusal.Reason, class, 429)
-		f.ProviderCode, f.ResetAt = refusal.ProviderCode, refusal.ResetAt
-	}
-	if f.Code != 0 {
-		f.Status = domain.TurnDiagIdentified
-	}
-	return f
 }
 
 // claudeUserRecord classifies one transcript record. user is true for a

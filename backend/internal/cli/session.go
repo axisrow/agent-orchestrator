@@ -75,6 +75,8 @@ type sessionDTO struct {
 	ProvisionState  string `json:"provisionState,omitempty"`
 	// LastUserMessageAt is when the session last received a person's direction.
 	LastUserMessageAt *time.Time `json:"lastUserMessageAt,omitempty"`
+	// TerminalHandleID is the runtime terminal this session's pane attaches to.
+	TerminalHandleID string `json:"terminalHandleId,omitempty"`
 }
 
 type sessionActivity struct {
@@ -939,8 +941,8 @@ func sessionListEntries(sessions []sessionDTO, summaries map[string][]sessionPRS
 			Role:           sessionRole(sess),
 			DisplayName:    sess.DisplayName,
 			Status:         sess.Status,
-			TurnFailure:    sess.TurnFailure,
 			Activity:       sess.Activity.State,
+			TurnFailure:    sess.TurnFailure,
 			IssueID:        sess.IssueID,
 			Harness:        sess.Harness,
 			Model:          sess.Model,
@@ -1000,15 +1002,15 @@ func cleanupLabel(sess sessionDTO, scopedProject string) string {
 	return sess.ID
 }
 
+// sessionActivityLabel shows a diagnosis without pretending a retry is scheduled.
 func sessionActivityLabel(s sessionDTO) string {
-	if f := s.TurnFailure; !s.IsTerminated && f != nil && f.NetworkState != "" && s.Activity.State == "idle" {
-		label := f.NetworkState + " (ENOTFOUND)"
-		if f.NextCheckAt != nil {
-			label += " " + f.NextCheckAt.UTC().Format(time.RFC3339)
-		}
-		return label
+	if f := s.TurnFailure; !s.IsTerminated && s.Harness == string(domain.HarnessClaudeCode) &&
+		(s.StatusReadiness == "" || s.StatusReadiness == "ready") && s.Activity.State == "idle" &&
+		f != nil && f.Class == domain.TurnFailureClassDNS && f.Status == domain.TurnDiagIdentified &&
+		f.Code == 0 && f.Reason == "" {
+		return "Needs attention (ENOTFOUND)"
 	}
-	return emptyDash(s.Activity.State)
+	return s.Activity.State
 }
 
 func writeSessionList(cmd *cobra.Command, sessions []sessionDTO, summaries map[string][]sessionPRSummaryDTO, hiddenTerminatedCount, hiddenOrchestratorCount int, now time.Time) error {
@@ -1036,7 +1038,7 @@ func writeSessionList(cmd *cobra.Command, sessions []sessionDTO, summaries map[s
 				}
 			}
 			pr, ci, review, threads := sessionPRColumns(sess, summaries[sess.ID])
-			if _, err := fmt.Fprintf(table, "  %s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", sess.ID, sessionRole(sess), emptyDash(sess.Harness), emptyDash(sess.Model), emptyDash(sess.Effort), emptyDash(sess.Branch), pr, ci, review, threads, sessionActivityLabel(sess), sessionAge(now, sess.Activity.LastActivityAt)); err != nil {
+			if _, err := fmt.Fprintf(table, "  %s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", sess.ID, sessionRole(sess), emptyDash(sess.Harness), emptyDash(sess.Model), emptyDash(sess.Effort), emptyDash(sess.Branch), pr, ci, review, threads, emptyDash(sessionActivityLabel(sess)), sessionAge(now, sess.Activity.LastActivityAt)); err != nil {
 				return err
 			}
 		}

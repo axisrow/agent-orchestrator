@@ -91,6 +91,7 @@ func TestClaudeSessionStartForwardsHookSource(t *testing.T) {
 	for _, tc := range []struct {
 		agent, payload, want string
 	}{
+		{"claude-code", `{"session_id":"native","source":"clear"}`, "clear"},
 		{"claude-code", `{"session_id":"native","source":"resume"}`, "resume"},
 		{"claude-code", `{"session_id":"native","source":"compact"}`, "compact"},
 		{"claude-code", `{"session_id":"native"}`, ""},
@@ -2280,6 +2281,9 @@ func TestHooks_ReviewerPermissionRequestAnswersInsteadOfBlocking(t *testing.T) {
 		payload string
 		want    string
 	}{
+		{"review pickup", `{"tool_name":"Bash","tool_input":{"command":"ao review submit --session worker-7 --run run-1 --started --review-session rev-1 --launch launch-1"}}`, "allow"},
+		{"other worker pickup", `{"tool_name":"Bash","tool_input":{"command":"ao review submit --session worker-9 --run run-1 --started --review-session rev-1 --launch launch-1"}}`, "deny"},
+		{"incomplete pickup", `{"tool_name":"Bash","tool_input":{"command":"ao review submit --session worker-7 --run run-1 --started"}}`, "deny"},
 		{"ao review submit pipe", `{"tool_name":"Bash","tool_input":{"command":"printf '%s' ` + submitMarkdown + ` | ao review submit --session worker-7 --run run-1 --verdict approved --body -"}}`, "allow"},
 		{"submit with inline findings", `{"tool_name":"Bash","tool_input":{"command":"printf '%s' ` + submitMarkdown + ` | ao review submit --session worker-7 --run run-1 --verdict changes_requested --body - --comment-path src/auth.go --comment-line 42 --comment-body ` + findingBody + ` --comment-path src/x.go --comment-line 7 --comment-body 'second finding'"}}`, "allow"},
 		{"gh api review post is no longer allowed", `{"tool_name":"Bash","tool_input":{"command":"printf '%s' '{ \"event\": \"COMMENT\", \"body\": \"ok\" }' | gh api --method POST repos/acme/app/pulls/12/reviews --input - --jq '.id'"}}`, "deny"},
@@ -2411,21 +2415,21 @@ func TestClaudeHookArtifactNudgeFailsOpen(t *testing.T) {
 	}
 }
 
-func TestNetworkFailureHook(t *testing.T) {
-	t.Setenv("AO_SESSION_ID", "ao-7")
-	cfg := setConfigEnv(t)
-	srv, capture := activityServer(t, http.StatusOK, `{"ok":true}`)
-	writeRunFileFor(t, cfg, srv)
-	payload := `{"session_id":"native-3","hook_event_name":"StopFailure","error":"api_error","error_details":"API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)"}`
-	_, _, err := executeCLI(t, Deps{In: strings.NewReader(payload), ProcessAlive: func(int) bool { return true }}, "hooks", "claude-code", "stop-failure")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var req setActivityAPIRequest
-	if err := json.Unmarshal([]byte(capture.body), &req); err != nil {
-		t.Fatal(err)
-	}
-	if req.ErrorClass != "enotfound" || req.State != "idle" || strings.Contains(capture.body, "reach the API") {
-		t.Fatalf("bad projection: %s", capture.body)
+func TestClaudeDNSHookCause(t *testing.T) {
+	const banner = "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)"
+	for _, tc := range []struct{ details, class, want string }{
+		{banner, "api_error", "enotfound"},
+		{"quoted: " + banner, "api_error", "api_error"},
+		{banner + " elsewhere", "api_error", "api_error"},
+		{banner, "invalid_model", "invalid_model"},
+	} {
+		payload, err := json.Marshal(map[string]string{"error": tc.class, "error_details": tc.details})
+		if err != nil {
+			t.Fatal(err)
+		}
+		class, code, refusal := hookStopFailureCause(payload, time.Now())
+		if class != tc.want || code != 0 || refusal.Reason != "" {
+			t.Fatalf("class=%q code=%d refusal=%+v, want %q", class, code, refusal, tc.want)
+		}
 	}
 }

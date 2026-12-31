@@ -40,6 +40,21 @@ func (m *Manager) foldTurnFailure(ctx context.Context, checkpoint *domain.Sessio
 	existing := checkpoint.TurnFailure
 	if turnFailureClearingEvents[s.Event] {
 		if existing != nil && !s.Timestamp.IsZero() && s.Timestamp.After(existing.At) {
+			// The auto-resume prompt is the same episode, not a new task. Its
+			// current-generation correlated ACK is the durable acceptance.
+			if s.Event == "user-prompt-submit" && s.ConversationCheckpointOrigin == domain.ConversationCheckpointOriginCoordination {
+				decision := existing.Reconcile
+				if decision != nil && decision.DeliveryID != "" && s.CoordinationID == decision.DeliveryID && s.LaunchID != "" && s.LaunchID == rec.Metadata.RuntimeLaunchID && decision.AcceptedAt == nil && (decision.Outcome == domain.TurnReconcilePending || decision.Outcome == domain.TurnReconcileResumed || decision.Outcome == domain.TurnReconcileBlocked) {
+					next, ack := *existing, *decision
+					at := s.Timestamp
+					ack.Outcome, ack.AcceptedAt, ack.Retryable, ack.Reason = domain.TurnReconcileResumed, &at, false, ""
+					next.Reconcile = &ack
+					checkpoint.TurnFailure = &next
+					return true
+				}
+				// Another internal prompt does not prove a new human task or a successful turn.
+				return false
+			}
 			checkpoint.TurnFailure = nil
 			return true
 		}
@@ -61,24 +76,30 @@ func (m *Manager) foldTurnFailure(ctx context.Context, checkpoint *domain.Sessio
 		// record and its one diagnostic stand.
 		return false
 	}
-	if existing != nil && existing.NetworkState != "" && incoming.Class == "enotfound" && incoming.Code == 0 {
-		// Hook redelivery can have a different receipt time. A new prompt or
-		// successful boundary clears the previous claim above.
-		return false
-	}
-	if rec.Harness == domain.HarnessClaudeCode && incoming.Class == "enotfound" && incoming.Code == 0 && incoming.Reason == "" && s.State == domain.ActivityIdle {
-		incoming.Status = domain.TurnDiagIdentified
-		incoming.NetworkState = "Needs attention"
-		if m.networkProvider != nil {
-			incoming.NetworkState = waitingNetwork
-		}
-		checkpoint.TurnFailure = &incoming
-		return true
-	}
 	if s.State == domain.ActivityWaitingInput {
 		incoming.Status = domain.TurnDiagIdentified
 		if incoming.Reason == "" || incoming.Reason == domain.TurnRefusalUnknown {
 			incoming.Status = domain.TurnDiagUnknown
+		}
+		// A resumed turn the provider refused again stays in its episode: the
+		// one automatic decision was spent (fork issue #678).
+		if existing != nil && existing.Reconcile != nil && existing.Reconcile.DeliveryID != "" {
+			decision := *existing.Reconcile
+			decision.Outcome = domain.TurnReconcileBlocked
+			decision.Reason = "automatic quota continuation was already attempted in this episode"
+			decision.Retryable = false
+			incoming.Reconcile = &decision
+		}
+		checkpoint.TurnFailure = &incoming
+		return true
+	}
+	if rec.Harness == domain.HarnessClaudeCode && incoming.Class == domain.TurnFailureClassDNS && incoming.Code == 0 && incoming.Reason == "" {
+		// The exact hook or transcript diagnosis needs no second journal read.
+		// It authorizes no network probe or dispatch. Preserve a spent quota
+		// continuation's durable receipt until a new human turn or success.
+		incoming.Status = domain.TurnDiagIdentified
+		if existing != nil && existing.Reconcile != nil {
+			incoming.Reconcile = existing.Reconcile
 		}
 		checkpoint.TurnFailure = &incoming
 		return true
@@ -92,9 +113,12 @@ func (m *Manager) foldTurnFailure(ctx context.Context, checkpoint *domain.Sessio
 	return true
 }
 
-// keepTurnFailureFacts mirrors refusals, network failures and Claude
-// transcript errors into the activity facts. Preserve even an unknown or
-// unverified diagnostic when the transcript is the only failure signal.
+// keepTurnFailureFacts mirrors a refused turn or a recognized DNS diagnosis into the
+// harness's hook-fact blob. Every checkpoint is rebuilt from the stored
+// record, and the activity projection already persists that blob, so the
+// record — with the cause — survives it (fork issue #496). An unclassified
+// failure stays a checkpoint fact only (fork issue #498). It reports whether
+// the blob changed.
 func keepTurnFailureFacts(harness domain.AgentHarness, checkpoint *domain.SessionMetadata) bool {
 	blob := &checkpoint.ClaudeActivityFacts
 	switch harness {
@@ -105,8 +129,8 @@ func keepTurnFailureFacts(harness domain.AgentHarness, checkpoint *domain.Sessio
 		return false
 	}
 	failure := checkpoint.TurnFailure
-	if failure != nil && failure.Reason == "" && failure.NetworkState == "" &&
-		(harness != domain.HarnessClaudeCode || failure.Source != domain.TurnFailureSourceTranscript) {
+	if failure != nil && failure.Reason == "" &&
+		!(harness == domain.HarnessClaudeCode && failure.Class == domain.TurnFailureClassDNS && failure.Status == domain.TurnDiagIdentified && failure.Code == 0) {
 		failure = nil
 	}
 	var facts subagentActivityFacts

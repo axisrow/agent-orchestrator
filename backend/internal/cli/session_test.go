@@ -1314,30 +1314,22 @@ func TestSetupCallsHaveNoClientTimeout(t *testing.T) {
 	}
 }
 
-func TestNetworkFailureList(t *testing.T) {
-	cfg := setConfigEnv(t)
-	const session = `{"id":"demo-1","projectId":"demo","kind":"worker","activity":{"state":"idle"},"status":"mergeable","turnFailure":{"class":"enotfound","status":"identified","networkState":"Waiting for Network","nextCheckAt":"2026-12-26T10:00:00Z"}}`
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/healthz":
-			_, _ = io.WriteString(w, `{"status":"ok"}`)
-		case "/api/v1/sessions/demo-1":
-			_, _ = io.WriteString(w, `{"session":`+session+`}`)
-		default:
-			_, _ = io.WriteString(w, `{"sessions":[`+session+`]}`)
-		}
-	}))
-	defer srv.Close()
-	writeRunFileFor(t, cfg, srv)
-	for _, args := range [][]string{{"session", "ls", "--json"}, {"session", "get", "demo-1", "--json"}, {"session", "get", "demo-1"}} {
-		out, stderr, err := executeCLI(t, Deps{ProcessAlive: func(int) bool { return true }}, args...)
-		if err != nil {
-			t.Fatal(err, stderr)
-		}
-		for _, want := range []string{"mergeable", "enotfound", "Waiting for Network", "2026-12-26T10:00:00Z"} {
-			if !strings.Contains(strings.ToLower(out), strings.ToLower(want)) {
-				t.Fatalf("missing %s in %s", want, out)
-			}
-		}
+func TestSessionDNSDiagnosisKeepsActivityAndPRSeparate(t *testing.T) {
+	sess := sessionDTO{ID: "s", Harness: "claude-code", Activity: sessionActivity{State: "idle"}, Status: "pr_open", StatusReadiness: "ready"}
+	if err := json.Unmarshal([]byte(`{"turnFailure":{"class":"enotfound","status":"identified","at":"2026-12-25T05:00:00Z","source":"transcript"}}`), &sess); err != nil {
+		t.Fatal(err)
+	}
+	entry := sessionListEntries([]sessionDTO{sess}, nil)[0]
+	if entry.TurnFailure == nil || entry.TurnFailure.Class != "enotfound" || entry.Status != "pr_open" || entry.Activity != "idle" || sessionActivityLabel(sess) != "Needs attention (ENOTFOUND)" {
+		t.Fatalf("session diagnostic was hidden or changed PR/activity: %+v", entry)
+	}
+	sess.IsTerminated = true
+	if sessionActivityLabel(sess) != "idle" {
+		t.Fatal("terminated session displayed a live diagnosis")
+	}
+	sess.IsTerminated = false
+	sess.StatusReadiness = "checking"
+	if sessionActivityLabel(sess) != "idle" {
+		t.Fatal("unconfirmed state displayed a live diagnosis")
 	}
 }

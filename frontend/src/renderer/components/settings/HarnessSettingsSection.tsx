@@ -6,6 +6,8 @@ import { useCloudGate } from "../../hooks/useCloudGate";
 import { useConnectedHosts } from "../../hooks/useHostConnection";
 import { labelForHost } from "../../lib/host-clients";
 import { LOCAL_HOST } from "../../lib/hosts";
+import { useSshRead } from "../../stores/ssh-read";
+import { SshEndpointAccount } from "./harness/CustomEndpointMethod";
 import type { HarnessDiagnosticsRequest } from "../../stores/ui-store";
 import { CloudHarnessContent } from "./harness/CloudHarnessContent";
 import { LocalHarnessContent } from "./harness/LocalHarnessContent";
@@ -38,9 +40,15 @@ export function HarnessSettingsSection({
 	useEffect(() => setView(initialView), [initialView]);
 	const cloudView = cloudEnabled && view === "cloud";
 	const connected = useConnectedHosts();
+	const ssh = useSshRead(s => s.current);
+	const sshOption = ssh?.snapshot.endpointAgent ? {
+		value: `ssh:${ssh.snapshot.hostId}:${ssh.target.user}:${ssh.target.port}`,
+		label: `${ssh.target.user}@${ssh.target.host}:${ssh.target.port} (SSH)`,
+	} : null;
 	const [selectedHostId, setSelectedHostId] = useState(hostId ?? LOCAL_HOST);
 	useEffect(() => setSelectedHostId(hostId ?? LOCAL_HOST), [hostId]);
-	const remoteOffline = selectedHostId !== LOCAL_HOST && !connected.includes(selectedHostId);
+	const sshSelected = selectedHostId === sshOption?.value;
+	const remoteOffline = !sshSelected && selectedHostId !== LOCAL_HOST && !connected.includes(selectedHostId);
 	// An open harness page replaces the list, so its search and filters step aside.
 	const [detailOpen, setDetailOpen] = useState(false);
 	const showToolbar = cloudView || !detailOpen;
@@ -61,14 +69,14 @@ export function HarnessSettingsSection({
 			</RadioGroup.Root> : null}
 		</div>) : null}
 	>
-		{showToolbar && !cloudView && (connected.length > 0 || remoteOffline) ? <SettingsOptionMenu
+		{showToolbar && !cloudView && (connected.length > 0 || remoteOffline || sshOption) ? <SettingsOptionMenu
 				aria-label={t("remote.host")}
 				value={selectedHostId}
-				options={[{ value: LOCAL_HOST, label: t("settings.harness.thisComputer") }, ...connected.map((id) => ({ value: id, label: labelForHost(id) ?? id })), ...(remoteOffline ? [{ value: selectedHostId, label: t("remote.hostLabel", { hostId: selectedHostId }) }] : [])]}
+				options={[{ value: LOCAL_HOST, label: t("settings.harness.thisComputer") }, ...(sshOption ? [sshOption] : []), ...connected.map((id) => ({ value: id, label: labelForHost(id) ?? id })), ...(remoteOffline ? [{ value: selectedHostId, label: t("remote.hostLabel", { hostId: selectedHostId }) }] : [])]}
 				onChange={setSelectedHostId}
 				triggerClassName="w-fit max-w-full"
 			/> : null}
-		{showToolbar && !cloudView && selectedHostId !== LOCAL_HOST && !remoteOffline ? <p className="text-xs text-muted-foreground">{t("settings.harness.remoteBrowserAuthNote")}</p> : null}
-		{cloudView ? <CloudHarnessContent focusAgentId={focusAgentId} search={search} /> : remoteOffline ? <p className="text-xs text-error" role="alert">{t("remote.hostOffline")}</p> : <LocalHarnessContent key={selectedHostId} focusAgentId={focusAgentId} hostId={selectedHostId === LOCAL_HOST ? undefined : selectedHostId} search={search} onDetailChange={setDetailOpen} startLogin={startLogin && selectedHostId === (hostId ?? LOCAL_HOST)} showDiagnostics={selectedHostId === (hostId ?? LOCAL_HOST) ? showDiagnostics : undefined} />}
+		{showToolbar && !cloudView && selectedHostId !== LOCAL_HOST && !sshSelected && !remoteOffline ? <p className="text-xs text-muted-foreground">{t("settings.harness.remoteBrowserAuthNote")}</p> : null}
+		{cloudView ? <CloudHarnessContent focusAgentId={focusAgentId} search={search} /> : sshSelected && ssh ? <SshEndpointAccount connection={ssh} /> : remoteOffline ? <p className="text-xs text-error" role="alert">{t("remote.hostOffline")}</p> : <LocalHarnessContent key={selectedHostId} focusAgentId={focusAgentId} hostId={selectedHostId === LOCAL_HOST ? undefined : selectedHostId} search={search} onDetailChange={setDetailOpen} startLogin={startLogin && selectedHostId === (hostId ?? LOCAL_HOST)} showDiagnostics={selectedHostId === (hostId ?? LOCAL_HOST) ? showDiagnostics : undefined} />}
 	</SettingsSection>;
 }
