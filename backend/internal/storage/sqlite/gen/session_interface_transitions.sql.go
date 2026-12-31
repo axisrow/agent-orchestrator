@@ -13,6 +13,29 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
 
+const acceptSessionInterfaceTransitionMessage = `-- name: AcceptSessionInterfaceTransitionMessage :exec
+UPDATE session_interface_transition_messages
+SET delivered_at = ?1
+WHERE delivered_at IS NULL AND authored_by_user = 0
+  AND client_message_id = ?2
+  AND transition_id IN (
+      SELECT id FROM session_interface_transitions
+      WHERE session_id = ?3
+        AND phase IN ('completed', 'failed', 'cancelled', 'recovery_required')
+  )
+`
+
+type AcceptSessionInterfaceTransitionMessageParams struct {
+	DeliveredAt     sql.NullTime
+	ClientMessageID string
+	SessionID       domain.SessionID
+}
+
+func (q *Queries) AcceptSessionInterfaceTransitionMessage(ctx context.Context, arg AcceptSessionInterfaceTransitionMessageParams) error {
+	_, err := q.db.ExecContext(ctx, acceptSessionInterfaceTransitionMessage, arg.DeliveredAt, arg.ClientMessageID, arg.SessionID)
+	return err
+}
+
 const acknowledgeSessionInterfaceTransitionNotice = `-- name: AcknowledgeSessionInterfaceTransitionNotice :one
 UPDATE session_interface_transitions
 SET notice_acknowledged_at = COALESCE(

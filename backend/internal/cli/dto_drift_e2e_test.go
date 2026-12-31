@@ -191,16 +191,21 @@ func (f *fakeProjectManager) DefaultPrompts(context.Context) (projectsvc.Default
 // startDriftTestDaemon stands up the real router+controllers backed by the
 // supplied fakes and points the CLI's run-file at it. The CLI discovers the
 // server purely via AO_RUN_FILE + the run-file port, so this is a genuine
-// loopback round trip through postJSON.
-func startDriftTestDaemon(t *testing.T, sessions controllers.SessionService, projects projectsvc.Manager) {
+// loopback round trip through postJSON. An optional host ID turns on the
+// identity probe.
+func startDriftTestDaemon(t *testing.T, sessions controllers.SessionService, projects projectsvc.Manager, hostID ...string) {
 	t.Helper()
 
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	router := httpd.NewRouterWithControl(config.Config{}, log, nil, httpd.APIDeps{
+	deps := httpd.APIDeps{
 		Agents:   &fakeAgentCatalog{},
 		Sessions: sessions,
 		Projects: projects,
-	}, httpd.ControlDeps{})
+	}
+	if len(hostID) > 0 {
+		deps.HostID = hostID[0]
+	}
+	router := httpd.NewRouterWithControl(config.Config{}, log, nil, deps, httpd.ControlDeps{})
 	srv := httptest.NewServer(router)
 	t.Cleanup(srv.Close)
 

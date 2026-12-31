@@ -73,7 +73,7 @@ func TestReportsAPI_ListIsReadOnlyProjection(t *testing.T) {
 	created := time.Date(2026, 9, 14, 10, 0, 0, 0, time.UTC)
 	available := created.Add(time.Hour)
 	svc := &fakeReportService{reports: []domain.ReportRecord{{
-		ID: "rpt_1", SessionID: "worker", ProjectID: "ao", State: domain.ReportDone,
+		ID: "rpt_1", SessionID: "worker", RecipientSessionID: "original", ProjectID: "ao", State: domain.ReportDone,
 		Note: "finished", CreatedAt: created, RepeatCount: 2,
 		Outputs:       []domain.ReportOutput{{Kind: domain.ReportOutputArtifact, Reference: "opaque"}},
 		DeliveryState: domain.ReportPending, DeliveryAttempts: 3, AvailableAt: available, LastError: "no active orchestrator",
@@ -82,7 +82,7 @@ func TestReportsAPI_ListIsReadOnlyProjection(t *testing.T) {
 	srv := httptest.NewServer(httpd.NewRouterWithControl(config.Config{}, log, nil, httpd.APIDeps{Reports: svc}, httpd.ControlDeps{}))
 	defer srv.Close()
 	body, status, _ := doRequest(t, srv, "GET", "/api/v1/reports?projectId=ao", "")
-	if status != http.StatusOK || !reportContainsAll(string(body), `"id":"rpt_1"`, `"sessionId":"worker"`, `"reference":"opaque"`, `"repeatCount":2`,
+	if status != http.StatusOK || !reportContainsAll(string(body), `"id":"rpt_1"`, `"sessionId":"worker"`, `"recipientSessionId":"original"`, `"reference":"opaque"`, `"repeatCount":2`,
 		`"deliveryState":"pending"`, `"deliveryAttempts":3`, `"lastError":"no active orchestrator"`) {
 		t.Fatalf("status=%d body=%s", status, body)
 	}
@@ -173,6 +173,20 @@ func TestReportsAPI_DeliveryMetrics(t *testing.T) {
 		`"staleByCause":{"expired":1,"reprompt_superseded":1}`,
 		`"allTime":{"reports":8,"acknowledged":5,"stale":0,"superseded":0,"open":0,"deliveryRatePct":62.5`,
 		`"perProject":[{"projectId":"cc","reports":5,"acknowledged":4,"stale":0,"superseded":0,"deliveryRatePct":80}]`) {
+		t.Fatalf("status=%d body=%s", status, body)
+	}
+}
+
+func TestReportsAPI_WaitDeadline(t *testing.T) {
+	svc := &fakeReportService{reports: []domain.ReportRecord{
+		{ID: "expired", State: domain.ReportWaiting, WaitCondition: "merged=https://github.com/o/r/pull/42", WaitUntil: time.Unix(1, 0).UTC()},
+		{ID: "future", State: domain.ReportWaiting, WaitCondition: "merged=https://github.com/o/r/pull/43", WaitUntil: time.Now().Add(time.Hour)},
+	}}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	srv := httptest.NewServer(httpd.NewRouterWithControl(config.Config{}, log, nil, httpd.APIDeps{Reports: svc}, httpd.ControlDeps{}))
+	defer srv.Close()
+	body, status, _ := doRequest(t, srv, "GET", "/api/v1/reports?projectId=ao", "")
+	if status != http.StatusOK || strings.Count(string(body), `"waitExpired":true`) != 1 || !reportContainsAll(string(body), `"waitUntil":"1970-01-01T00:00:01Z"`, `"waitCondition":"merged=https://github.com/o/r/pull/42"`) {
 		t.Fatalf("status=%d body=%s", status, body)
 	}
 }

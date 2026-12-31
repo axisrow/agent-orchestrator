@@ -136,11 +136,19 @@ func (m *Manager) terminalResumesNatively(ctx context.Context, rec domain.Sessio
 	if err != nil || !ok {
 		return false
 	}
-	env, _, err := m.launchRuntimeEnv(rec.ID, rec.ProjectID, rec.IssueID, project.Config.Env)
-	if err != nil {
-		return false
-	}
+	env := m.runtimeEnv(rec.ID, rec.ProjectID, rec.IssueID, project.Config.Env)
 	m.augmentAgentRuntimeEnv(agent, env)
+	// A Codex thread can be reserved before its rollout exists. Unlike an
+	// explicit restore, an update can leave the worker running and wait for
+	// positive evidence from this launch instead of guessing on a read error.
+	if rec.Harness == domain.HarnessCodex {
+		probe, ok := agent.(ports.AgentUpdateHistoryProbe)
+		if !ok || !terminalRefreshIdentityVerified(rec) {
+			return false
+		}
+		exists, err := probe.NativeHistoryReadyForUpdate(ctx, ref, rec.Metadata.AgentSessionID, env)
+		return err == nil && exists
+	}
 	return !nativeConversationMissing(ctx, agent, ref, rec.Metadata.AgentSessionID, env)
 }
 
@@ -251,7 +259,7 @@ func (m *Manager) resumeAfterUpdate(ctx context.Context, id domain.SessionID) er
 	if err != nil {
 		return err
 	}
-	if rec.IsTerminated {
+	if rec.IsTerminated || launchRetryArchiveRequested(rec) {
 		return nil
 	}
 	if domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeChat {
@@ -271,6 +279,15 @@ func (m *Manager) resumeAfterUpdate(ctx context.Context, id domain.SessionID) er
 		return err
 	}
 	defer m.endAgentOperation(id, agentOperationResume)
+	// The previous read predates operation admission. An archive could have
+	// accepted its fence while this relaunch was waiting for the operation.
+	rec, err = m.getRecord(ctx, id)
+	if err != nil {
+		return err
+	}
+	if rec.IsTerminated || launchRetryArchiveRequested(rec) {
+		return nil
+	}
 	releaseHarness, err := m.beginHarnessUse(rec.Harness)
 	if err != nil {
 		return err

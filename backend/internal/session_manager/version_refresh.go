@@ -127,6 +127,13 @@ func (m *Manager) stopStaleChat(ctx context.Context, refresher ChatVersionRefres
 	if err != nil || active {
 		return false, err
 	}
+	rec, err := m.getRecord(operationCtx, id)
+	if err != nil {
+		return false, err
+	}
+	if rec.IsTerminated || launchRetryArchiveRequested(rec) {
+		return false, nil
+	}
 	// The wake runs in the background and waits for this claim.
 	return refresher.SwitchToInstalledRelease(operationCtx, id, minIdle)
 }
@@ -238,7 +245,13 @@ func (m *Manager) RetryVersionMoves(ctx context.Context) error {
 	var errs []error
 	for _, id := range m.versionRetries.pending() {
 		rec, err := m.getRecord(ctx, id)
-		if err != nil || rec.IsTerminated {
+		// A failed read cannot prove the session is gone. Keep its place
+		// without spending a resume attempt or starting a second process.
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			errs = append(errs, err)
+			continue
+		}
+		if errors.Is(err, ErrNotFound) || rec.IsTerminated || launchRetryArchiveRequested(rec) {
 			m.versionRetries.done(id)
 			continue
 		}
@@ -264,7 +277,7 @@ func (m *Manager) RetryVersionMoves(ctx context.Context) error {
 		}
 		// Automatic terminal restarts must never replace missing native history
 		// with a fresh task, even when an update stop has no stale-binary mark.
-		if _, err := m.resumeAgentWithOperation(ctx, id, domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeTUI, "version refresh"); err != nil {
+		if _, err := m.resumeAgentWithOperation(ctx, id, domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeTUI, "version refresh", false); err != nil {
 			release()
 			errs = append(errs, fmt.Errorf("resume %s after a failed version move: %w", id, err))
 			continue

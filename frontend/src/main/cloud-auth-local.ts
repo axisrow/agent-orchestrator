@@ -12,6 +12,7 @@
 // register/login attempt; the renderer only mirrors it for UI visibility.
 
 import { app, ipcMain } from "electron";
+import { isQaPreviewBuild, QA_PREVIEW_CLOUD_DISABLED } from "./qa-preview";
 import type {
 	CloudAccount,
 	CloudOrganization,
@@ -65,6 +66,7 @@ export function localAuthAllowed(options: LocalAuthGateOptions): boolean {
 
 /** Gate against the live Electron/app + process env for a given CP URL. */
 export function localAuthAvailable(cpUrl: string): boolean {
+	if (isQaPreviewBuild()) return false;
 	return localAuthAllowed({
 		isPackaged: app.isPackaged,
 		devEnvEnabled: process.env.AO_CLOUD_LOCAL_AUTH_DEV === "1",
@@ -217,6 +219,7 @@ export async function registerLocal(
 	input: LocalRegisterInput,
 	options: LocalAuthOptions = {},
 ): Promise<CloudAccount> {
+	if (isQaPreviewBuild()) throw new Error(QA_PREVIEW_CLOUD_DISABLED);
 	const fetchImpl = options.fetchImpl ?? fetch;
 	const response = await postLocalAuth(
 		input.cpUrl,
@@ -238,6 +241,7 @@ export async function loginLocal(
 	input: LocalLoginInput,
 	options: LocalAuthOptions = {},
 ): Promise<CloudAccount> {
+	if (isQaPreviewBuild()) throw new Error(QA_PREVIEW_CLOUD_DISABLED);
 	const fetchImpl = options.fetchImpl ?? fetch;
 	const response = await postLocalAuth(
 		input.cpUrl,
@@ -257,7 +261,7 @@ export async function revokeLocalSession(
 	session: StoredSession,
 	options: LocalAuthOptions = {},
 ): Promise<void> {
-	if (!isLocalSession(session) || !session.cpBaseUrl || !session.accessToken) return;
+	if (isQaPreviewBuild() || !isLocalSession(session) || !session.cpBaseUrl || !session.accessToken) return;
 	if (!isLoopbackCpUrl(session.cpBaseUrl)) return;
 	const fetchImpl = options.fetchImpl ?? fetch;
 	try {

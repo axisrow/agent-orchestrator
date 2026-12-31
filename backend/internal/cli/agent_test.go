@@ -113,3 +113,60 @@ func TestReadinessInventoryProjectsAuthNotApplicableAsLegacyAuthorized(t *testin
 		t.Fatalf("legacy authorized projection = %#v", inv.Authorized)
 	}
 }
+
+func TestAgentInstallGrok(t *testing.T) {
+	cfg := setConfigEnv(t)
+	var requests []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		appendPrimaryRequest(&requests, r)
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/agents/grok/install" {
+			var body map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["operation"] != "pin" || body["expectedVersion"] != "1.0.115" {
+				t.Errorf("request %v %v", body, err)
+			}
+		}
+		_, _ = io.WriteString(w, `{"target":"grok","status":"succeeded"}`)
+	}))
+	defer srv.Close()
+	writeRunFileFor(t, cfg, srv)
+	for _, flags := range [][]string{{"--pin", "1.0.115"}, {"--status"}} {
+		out, _, err := executeCLI(t, Deps{ProcessAlive: func(int) bool { return true }}, append([]string{"agent", "install", "grok"}, flags...)...)
+		if err != nil || !strings.Contains(out, "succeeded") {
+			t.Fatalf("job: %s %v", out, err)
+		}
+	}
+	if _, _, err := executeCLI(t, Deps{}, "agent", "install", "../grok"); err == nil {
+		t.Fatal("invalid id accepted")
+	}
+	if !reflect.DeepEqual(requests, []string{"POST /api/v1/agents/grok/install", "GET /api/v1/agents/grok/install"}) {
+		t.Fatal(requests)
+	}
+}
+
+func TestGrokSpawnRequiresVerifiedReadiness(t *testing.T) {
+	for _, state := range []string{"not_installed", "installed", "unknown"} {
+		t.Run(state, func(t *testing.T) {
+			cfg := setConfigEnv(t)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/api/v1/projects/demo":
+					_, _ = io.WriteString(w, `{"project":{"id":"demo","name":"Demo","path":"/repo/demo"}}`)
+				case "/api/v1/agents/readiness/ensure":
+					_, _ = io.WriteString(w, readinessAgentsJSON("grok", state, "unauthorized"))
+				case "/api/v1/sessions":
+					t.Error("spawn escaped readiness")
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			writeRunFileFor(t, cfg, srv)
+			_, _, err := executeCLI(t, Deps{ProcessAlive: func(int) bool { return true }}, "spawn", "--project", "demo", "--agent", "grok", "--name", "worker")
+			if err == nil || !strings.Contains(err.Error(), "Grok Build") {
+				t.Fatalf("expected actionable block: %v", err)
+			}
+		})
+	}
+}

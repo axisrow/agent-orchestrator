@@ -1,10 +1,11 @@
 // @vitest-environment node
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
 	APP_STATE_FILE_NAME,
+	readFirstRunLaunchSync,
 	writeAppStateMarker,
 	readMigrationState,
 	updateMigration,
@@ -191,5 +192,43 @@ describe("migration marker", () => {
 		const raw = JSON.parse(await readFile(path.join(dir, APP_STATE_FILE_NAME), "utf8"));
 		expect(raw.appPath).toBe("/A.app");
 		expect(raw.migration).toEqual({ status: "failed", error: "x" });
+	});
+});
+
+describe("readFirstRunLaunchSync", () => {
+	let dir: string;
+	let dataDir: string;
+
+	beforeEach(async () => {
+		dir = await mkdtemp(path.join(os.tmpdir(), "ao-first-run-launch-"));
+		dataDir = path.join(dir, "data");
+		await mkdir(dataDir);
+	});
+
+	afterEach(async () => {
+		await rm(dir, { recursive: true, force: true });
+	});
+
+	it("is a first run with no marker and no daemon data", () => {
+		expect(readFirstRunLaunchSync(dir, dataDir)).toBe(true);
+	});
+
+	it("is not a first run with no marker when the daemon already has data", async () => {
+		await writeFile(path.join(dataDir, "ao.db"), "");
+		expect(readFirstRunLaunchSync(dir, dataDir)).toBe(false);
+	});
+
+	it("preserves settings even when a marker is missing", async () => {
+		const file = path.join(dir, "ui-settings.json");
+		await writeFile(file, '{"locale":"ru"}');
+		expect(readFirstRunLaunchSync(dir, dataDir)).toBe(false);
+		expect(await readFile(file, "utf8")).toBe('{"locale":"ru"}');
+	});
+
+	it.each(["{}", "{", '{"migration":{"status":"declined"}}'])("leaves an existing marker untouched (%s)", async (contents) => {
+		const file = path.join(dir, APP_STATE_FILE_NAME);
+		await writeFile(file, contents);
+		expect(readFirstRunLaunchSync(dir, dataDir)).toBe(false);
+		expect(await readFile(file, "utf8")).toBe(contents);
 	});
 });

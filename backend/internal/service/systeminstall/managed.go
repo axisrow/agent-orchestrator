@@ -129,11 +129,33 @@ func (s *Service) readManagedRecord(target Target) (managedRecord, bool) {
 	return record, true
 }
 
+// canStageAlongsideManagedRelease is conservative: only a verified, settled
+// managed release is eligible. First installs and unknown/partially committed
+// releases retain the original exclusive gate.
+func (s *Service) canStageAlongsideManagedRelease(target Target, baseline *installedBaseline) bool {
+	if baseline == nil || !baseline.verified || baseline.version == "" || !s.isManagedPath(baseline.path) {
+		return false
+	}
+	record, ok := s.readManagedRecord(target)
+	dir := s.managedTargetDir(target)
+	if !ok || record.Dir != s.currentManagedRelease(dir) {
+		return false
+	}
+	resolved, err := filepath.EvalSymlinks(baseline.path)
+	expected, expectedErr := filepath.EvalSymlinks(filepath.Join(dir, "versions", record.Dir, record.BinRel))
+	if err != nil || expectedErr != nil || resolved != expected {
+		return false
+	}
+	_, err = os.Stat(filepath.Join(dir, unsettledMarker))
+	return os.IsNotExist(err)
+}
+
 // managedCLINames fixes the executable a managed install puts in bin/ for
 // targets whose resolved binary has another name: OpenCode v2 resolves its own
 // opencode-v2 launcher but installs bin/opencode.
 var managedCLINames = map[Target]string{
 	TargetOpencodeV2: "opencode",
+	TargetGrok:       "grok",
 }
 
 // managedCLIName is the executable name sessions launch, taken from the
@@ -279,15 +301,18 @@ func managedInstallCommand(method, pkg, pin, dir string) (argv, env []string) {
 
 // nextManagedDir allocates the next unused release directory name (v1, v2, …).
 // Short names keep Windows paths well under MAX_PATH.
-func nextManagedDir(versionsDir string) string {
+func nextManagedDir(versionsDir string) (string, error) {
 	highest := 0
-	entries, _ := os.ReadDir(versionsDir)
+	entries, err := os.ReadDir(versionsDir)
+	if err != nil {
+		return "", fmt.Errorf("enumerate managed releases: %w", err)
+	}
 	for _, entry := range entries {
 		if n, err := strconv.Atoi(strings.TrimPrefix(entry.Name(), "v")); err == nil && strings.HasPrefix(entry.Name(), "v") && n > highest {
 			highest = n
 		}
 	}
-	return "v" + strconv.Itoa(highest+1)
+	return "v" + strconv.Itoa(highest+1), nil
 }
 
 const (
@@ -320,9 +345,15 @@ func (s *Service) runManagedInstall(ctx context.Context, plan Plan, baseline *in
 	if err := os.MkdirAll(versionsDir, 0o750); err != nil {
 		return installFailed("Could not create the install folder.", fmt.Errorf("create managed install directory: %w", err))
 	}
-	name := nextManagedDir(versionsDir)
+	name, err := nextManagedDir(versionsDir)
+	if err != nil {
+		return installFailed("Could not create the install folder.", err)
+	}
 	dir := filepath.Join(versionsDir, name)
-	if err := os.MkdirAll(dir, 0o750); err != nil {
+	// Never reuse a release directory, even if an external process creates it
+	// between enumeration and allocation. Cleanup is registered only after
+	// a successful exclusive creation, so the active release cannot be removed.
+	if err := os.Mkdir(dir, 0o750); err != nil {
 		return installFailed("Could not create the install folder.", fmt.Errorf("create release directory: %w", err))
 	}
 	keep := false
@@ -341,7 +372,12 @@ func (s *Service) runManagedInstall(ctx context.Context, plan Plan, baseline *in
 		}
 	}
 	var binRel string
-	if recipe, ok := s.officialManagedRecipeFor(plan); ok {
+	if plan.Target == TargetGrok {
+		binRel = "grok"
+		if err := s.stageGrok(ctx, dir, pin, out); err != nil {
+			return err
+		}
+	} else if recipe, ok := s.officialManagedRecipeFor(plan); ok {
 		if err := s.runOfficialManagedInstall(ctx, plan, recipe, pin, dir, env, out); err != nil {
 			return err
 		}
@@ -370,12 +406,30 @@ func (s *Service) runManagedInstall(ctx context.Context, plan Plan, baseline *in
 	if err != nil {
 		return err
 	}
+	if plan.Target == TargetGrok {
+		if version != pin {
+			return ErrUpdateVersion
+		}
+		if plan.beforeManagedActivation == nil {
+			return ErrInstallMethod
+		}
+	}
 	scheme := versionSemver
 	if pin != "" {
 		installed, okInstalled := scheme.parse(version)
 		wanted, okWanted := scheme.parse(pin)
 		if comparison, okCompare := scheme.compare(installed, wanted); okInstalled && okWanted && okCompare && comparison < 0 {
 			return installFailed(fmt.Sprintf("The new %s reports %s, not %s.", cli, version, pin), nil)
+		}
+	}
+	if plan.beforeManagedActivation != nil {
+		if err := plan.beforeManagedActivation(ctx); err != nil {
+			return err
+		}
+	}
+	if plan.beforeStagedActivation != nil {
+		if err := plan.beforeStagedActivation(ctx, version, name); err != nil {
+			return err
 		}
 	}
 	previous := s.currentManagedRelease(targetDir)
@@ -405,24 +459,26 @@ func (s *Service) runManagedInstall(ctx context.Context, plan Plan, baseline *in
 		}
 		return installFailed(switchFailed, err)
 	}
+	// The old release is still recorded. Restore its route before releasing
+	// the launch gate if either the adapter or the release store rejects the candidate.
+	rollback := func(cause error) error {
+		if err := s.restoreManagedCurrent(context.WithoutCancel(ctx), targetDir, previous); err != nil {
+			// Keep both releases and the intent for startup reconciliation.
+			keep = true
+			return installFailed(recordFailed, errors.Join(cause, fmt.Errorf("restore the previous release: %w", err)))
+		}
+		settle()
+		return installFailed(switchFailed, cause)
+	}
+	if plan.verifyStagedActivation != nil {
+		if err := plan.verifyStagedActivation(version); err != nil {
+			return rollback(fmt.Errorf("verify staged launcher: %w", err))
+		}
+	}
 	if s.releases != nil {
-		// Still under the harness lock: every launch from here on records this
-		// release, and every earlier launch recorded the one it started from.
-		// Recorded even if the update is cancelled now, so current and the
-		// database never disagree because of the cancel.
+		// Record even if cancelled after verification so launches and the store agree.
 		if err := s.releases.SetManagedHarnessRelease(context.WithoutCancel(ctx), domain.AgentHarness(plan.Target), name, time.Now().UTC()); err != nil {
-			recordErr := fmt.Errorf("record the new release: %w", err)
-			// Launches would run the new files while recording the old
-			// release, so switch back before anything launches.
-			if rollbackErr := s.restoreManagedCurrent(context.WithoutCancel(ctx), targetDir, previous); rollbackErr != nil {
-				// current and the database disagree: the mark stays, and
-				// every release is kept until no session that may have
-				// launched meanwhile is left.
-				keep = true
-				return installFailed(recordFailed, errors.Join(recordErr, fmt.Errorf("restore the previous release: %w", rollbackErr)))
-			}
-			settle()
-			return installFailed(switchFailed, recordErr)
+			return rollback(fmt.Errorf("record the new release: %w", err))
 		}
 		settle()
 	}
@@ -625,6 +681,15 @@ func (s *Service) ensureManagedLauncher(target Target, record managedRecord) err
 	return os.Rename(tmp, launcher)
 }
 
+// managedUpdateActive detects an accepted installation or update, including
+// side-by-side staging that does not hold the launch gate.
+func (s *Service) managedUpdateActive(target Target) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	job, exists := s.jobs[target]
+	return exists && activeStatus(job.Status)
+}
+
 // RemoveUnusedManagedReleases deletes every release directory that is neither
 // current (per managed.json or the current link) nor run by a live session. What a session runs is recorded per
 // launch in the database, so a daemon restart, or a Chat that reconnected to
@@ -650,8 +715,22 @@ func (s *Service) RemoveUnusedManagedReleases(ctx context.Context) {
 			continue
 		}
 		target := Target(entry.Name())
+		// An active staging job must not briefly block ordinary launches when
+		// the janitor has nothing safe to remove. Recheck under the gate in
+		// case an update was accepted between these two checks.
 		gate := s.harnessGate(domain.AgentHarness(target))
-		if !gate.TryLock() {
+		// Check admission and attempt the gate in one short critical section:
+		// an update cannot register and begin staging between the check and
+		// gate acquisition. TryLock never waits while holding mu.
+		s.mu.Lock()
+		job, exists := s.jobs[target]
+		locked := (!exists || !activeStatus(job.Status)) && gate.TryLock()
+		s.mu.Unlock()
+		if !locked {
+			continue
+		}
+		if s.managedUpdateActive(target) {
+			gate.Unlock()
 			continue
 		}
 		// Read with launches and updates held off, so neither the current

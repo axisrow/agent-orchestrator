@@ -22,8 +22,15 @@ func IsRoutineInternalCLICommand(commandPath string) bool {
 
 var routineInternalCLICommands = []string{
 	"ao status",
+	"ao progress",
+	"ao remote-host snapshot",
+	"ao remote-host terminal",
+	"ao remote-host endpoint",
+	"ao remote-host task",
 	"ao session ls",
 	"ao session top",
+	"ao session audit",
+	"ao quota list",
 	"ao session get",
 	"ao session agent-switch ls",
 	"ao session handoff",
@@ -82,6 +89,7 @@ var legacyActorlessSystemCLICommands = map[string]struct{}{
 var legacyActorlessUserCLICommands = map[string]struct{}{
 	"ao agent":                  {},
 	"ao agent ls":               {},
+	"ao agent install":          {},
 	"ao automation":             {},
 	"ao automation create":      {},
 	"ao automation delete":      {},
@@ -145,6 +153,7 @@ var legacyActorlessUserCLICommands = map[string]struct{}{
 	"ao orchestrator done":      {},
 	"ao pr":                     {},
 	"ao pr merge":               {},
+	"ao pr passport":            {},
 	"ao pr resolve-comments":    {},
 	"ao preview":                {},
 	"ao preview clear":          {},
@@ -157,7 +166,14 @@ var legacyActorlessUserCLICommands = map[string]struct{}{
 	"ao project set-config":     {},
 	// Fork-only command (ao ps), slotted alphabetically like the user-config
 	// entries below.
-	"ao ps":                  {},
+	"ao ps": {},
+	// Fork-only command (ao qa, issue #524), slotted after ao ps.
+	"ao qa":                  {},
+	"ao qa list":             {},
+	"ao qa submit":           {},
+	"ao qa trigger":          {},
+	"ao quota":               {},
+	"ao quota list":          {},
 	"ao remote-host":         {},
 	"ao remote-host status":  {},
 	"ao remote-host enable":  {},
@@ -167,7 +183,8 @@ var legacyActorlessUserCLICommands = map[string]struct{}{
 	"ao review cancel":       {},
 	"ao review ls":           {},
 	// Fork-only command (ao review pr), slotted with the review family.
-	"ao review pr": {},
+	"ao review pr":         {},
+	"ao review standalone": {},
 	// Fork-only publish-only recovery (issue #402), same family.
 	"ao review publish":      {},
 	"ao review submit":       {},

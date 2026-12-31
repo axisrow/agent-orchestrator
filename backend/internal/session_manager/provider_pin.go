@@ -4,6 +4,8 @@ import (
 	"context"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/harnessendpoint"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/pkg/agentcreds"
 )
 
@@ -21,20 +23,41 @@ func RoleProviderPin(kind domain.SessionKind, cfg domain.ProjectConfig) string {
 	return cfg.Worker.Provider
 }
 
-// applyRoleProviderPin overlays the role's provider pin onto the launch env so
-// the agent process resolves the pinned provider; a pinless role falls through
-// to the stored default gateway entry, if one is configured. With neither, the
-// launch keeps the settings-chain behavior. Callers inject before the provider
-// stamp is taken, so staleness compares like against like.
-func (m *Manager) applyRoleProviderPin(ctx context.Context, env map[string]string, projectID string, kind domain.SessionKind, cfg domain.ProjectConfig) {
-	if env == nil {
-		return
-	}
+// Resolve the provider once, before the launch auth check and provider stamp.
+// Only the per-controller launch gate may read a protected credential.
+func (m *Manager) applyLaunchProvider(ctx context.Context, env map[string]string, project domain.ProjectRecord, kind domain.SessionKind, harness domain.AgentHarness, config ports.AgentConfig) error {
+	pin := RoleProviderPin(kind, project.Config)
 	var entries []agentcreds.GatewayEntry
 	if m.providerEntries != nil {
 		entries = m.providerEntries(ctx)
 	}
-	for key, value := range agentcreds.ProviderLaunchEnv(RoleProviderPin(kind, cfg), projectID, entries) {
-		env[key] = value
+	if m.endpoints != nil && harness == domain.HarnessClaudeCode && harnessendpoint.UsesHostDefault(pin, project.ID, entries, env) {
+		model := config.Model
+		if model == "" {
+			model = env["ANTHROPIC_MODEL"]
+		}
+		overlay, err := m.endpoints.Env(ctx, string(harness), model, config.Effort)
+		if err != nil {
+			return err
+		}
+		if overlay != nil {
+			// Host-environment mode leaves exactly one credential variable
+			// inherited. An explicit empty project override would shadow it.
+			for _, key := range []string{"ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"} {
+				if _, supplied := overlay[key]; !supplied {
+					if _, overridden := env[key]; overridden {
+						return harnessendpoint.ErrHostCredentialMissing
+					}
+				}
+			}
+			for k, v := range overlay {
+				setProtectedEnv(env, k, v, envKeysCaseInsensitive)
+			}
+			return nil
+		}
 	}
+	for k, v := range agentcreds.ProviderLaunchEnv(pin, project.ID, entries) {
+		env[k] = v
+	}
+	return nil
 }

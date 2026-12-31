@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -420,5 +421,68 @@ func TestPollReturnsSessionListFailure(t *testing.T) {
 	observer := New(fakeSessions{err: want}, &fakeSink{}, &fakeRuntime{}, nil, Config{Logger: testLogger()})
 	if err := observer.Poll(context.Background()); !errors.Is(err, want) {
 		t.Fatalf("error = %v, want %v", err, want)
+	}
+}
+
+type quotaViewport struct {
+	fakeRuntime
+	screen      string
+	unavailable bool
+}
+
+func (v *quotaViewport) GetStyledOutput(context.Context, ports.RuntimeHandle, int) (string, error) {
+	if v.unavailable {
+		return "", ports.ErrStyledTerminalOutputUnavailable
+	}
+	return v.screen, nil
+}
+
+func TestQuotaStopUsesCurrentViewport(t *testing.T) {
+	for name, screen := range map[string]string{
+		"wrapped message":     strings.Replace(claudeQuotaStopScreen, "Usage limit", "Usage\n  limit", 1),
+		"wrapped HTTP status": strings.Replace(claudeQuotaStopScreen, " Request rejected (429)", "\n  HTTP 429", 1),
+	} {
+		t.Run(name, func(t *testing.T) { testQuotaStopViewport(t, screen) })
+	}
+}
+
+func testQuotaStopViewport(t *testing.T, screen string) {
+	now := time.Date(2026, 12, 22, 7, 30, 0, 0, time.UTC)
+	session := activeSession(now, domain.HarnessClaudeCode)
+	sink := &fakeSink{}
+	runtime := &quotaViewport{screen: screen, unavailable: true}
+	observer := New(fakeSessions{rows: []domain.SessionRecord{session}}, sink, runtime, fakeAgents{domain.HarnessClaudeCode: claudecode.New()}, Config{Clock: func() time.Time { return now }, Logger: testLogger()})
+	if err := observer.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(sink.signals) != 0 || runtime.calls != 0 {
+		t.Fatal("unavailable screen treated as clean or read raw history")
+	}
+	runtime.unavailable = false
+	if err := observer.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(sink.signals) != 1 || runtime.calls != 0 {
+		t.Fatalf("signals=%v raw reads=%d", sink.signals, runtime.calls)
+	}
+	if signal := sink.signals[0]; signal.State != domain.ActivityWaitingInput || signal.Event != "terminal-waiting-input" {
+		t.Fatalf("unexpected signal: %+v", signal)
+	}
+	f := sink.signals[0].TurnFailure
+	if f == nil || f.Source != domain.TurnFailureSourceScreen || f.Code != 429 || f.ProviderCode != 1308 || f.Reason != domain.TurnRefusalUsageLimit || !f.At.Equal(now) || f.ResetAt != nil {
+		t.Fatalf("unexpected screen fact: %+v", f)
+	}
+}
+
+func TestQuotaStopActiveRetryEmitsNothing(t *testing.T) {
+	now := time.Unix(500, 0).UTC()
+	sink := &fakeSink{}
+	runtime := &quotaViewport{screen: "HTTP 429 / [1308] Usage limit reached\n✻ Resending… (esc to interrupt · 2s)\n────────────────────────────────\n❯\n────────────────────────────────"}
+	observer := New(fakeSessions{rows: []domain.SessionRecord{activeSession(now, domain.HarnessClaudeCode)}}, sink, runtime, fakeAgents{domain.HarnessClaudeCode: claudecode.New()}, Config{Clock: func() time.Time { return now }, Logger: testLogger()})
+	if err := observer.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(sink.signals) != 0 {
+		t.Fatalf("active retry emitted %s, fact=%+v", sink.signals[0].State, sink.signals[0].TurnFailure)
 	}
 }

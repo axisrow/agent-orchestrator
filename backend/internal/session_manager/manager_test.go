@@ -51,6 +51,7 @@ type fakeStore struct {
 	cleanupMu                          sync.Mutex
 	cleanupFacts                       map[domain.SessionID]domain.SessionCleanupRecord
 	sessions                           map[domain.SessionID]domain.SessionRecord
+	createdRows                        []domain.SessionRecord
 	pr                                 map[domain.SessionID]domain.PRFacts
 	projects                           map[string]domain.ProjectRecord
 	conversations                      map[domain.SessionID]domain.ConversationRecord
@@ -125,6 +126,7 @@ func (f *fakeStore) CreateSession(_ context.Context, rec domain.SessionRecord) (
 		prefix = "standalone"
 	}
 	rec.ID = domain.SessionID(fmt.Sprintf("%s-%d", prefix, f.num))
+	f.createdRows = append(f.createdRows, rec)
 	f.sessions[rec.ID] = rec
 	return rec, nil
 }
@@ -244,6 +246,18 @@ func (f *fakeStore) UpdateSessionModel(_ context.Context, id domain.SessionID, m
 	f.sessions[id] = rec
 	return true, nil
 }
+func (f *fakeStore) UpdateSessionEffort(_ context.Context, id domain.SessionID, effort string) (bool, error) {
+	if f.updateSessionErr != nil {
+		return false, f.updateSessionErr
+	}
+	rec, ok := f.sessions[id]
+	if !ok {
+		return false, nil
+	}
+	rec.Metadata.Effort = effort
+	f.sessions[id] = rec
+	return true, nil
+}
 
 func (f *fakeStore) SetSessionProvisionedWorkspace(_ context.Context, id domain.SessionID, branch, workspacePath, workspaceRepoPath string, now time.Time) (bool, error) {
 	rec, ok := f.sessions[id]
@@ -342,6 +356,27 @@ func (f *fakeStore) SetSessionProvisionAttempts(_ context.Context, id domain.Ses
 	rec.UpdatedAt = now
 	f.sessions[id] = rec
 	return nil
+}
+
+func (f *fakeStore) SetSessionProvisionAttemptsUnlessArchived(ctx context.Context, id domain.SessionID, attempts *domain.SessionProvisionAttempts, now time.Time) (bool, error) {
+	rec, ok := f.sessions[id]
+	if !ok || launchRetryArchiveRequested(rec) || (attempts == nil && rec.ProvisionAttempts == nil) {
+		return false, nil
+	}
+	return true, f.SetSessionProvisionAttempts(ctx, id, attempts, now)
+}
+
+func (f *fakeStore) RequestSessionLaunchRetryArchive(ctx context.Context, id domain.SessionID, retryLimit int, now time.Time) error {
+	rec, ok := f.sessions[id]
+	if !ok || launchRetryArchiveRequested(rec) {
+		return nil
+	}
+	attempts := domain.SessionProvisionAttempts{Limit: retryLimit}
+	if rec.ProvisionAttempts != nil {
+		attempts = *rec.ProvisionAttempts
+	}
+	attempts.Done, attempts.ArchiveRequested, attempts.NextRetryAt = true, true, nil
+	return f.SetSessionProvisionAttempts(ctx, id, &attempts, now)
 }
 
 func (f *fakeStore) ListLaunchRetryCandidates(ctx context.Context) ([]domain.SessionID, error) {
@@ -2141,6 +2176,28 @@ func TestSpawnModelPersisted(t *testing.T) {
 	}
 	if stored.Metadata.Model != "spawn-model" {
 		t.Fatalf("stored metadata model = %q, want spawn-model", stored.Metadata.Model)
+	}
+}
+
+func TestSpawnTUISelectionPersistedAtRowCreation(t *testing.T) {
+	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Config: domain.ProjectConfig{
+		Worker: domain.RoleOverride{Harness: domain.HarnessCodex, AgentConfig: domain.AgentConfig{Model: "role-model", Effort: "high"}},
+	}}
+	agent := &recordingAgent{}
+	rt := &fakeRuntime{}
+	ws := &fakeWorkspace{}
+	m := New(Deps{Runtime: rt, Agents: singleAgent{agent: agent}, Workspace: ws, Store: st, Messenger: &fakeMessenger{}, Lifecycle: &fakeLCM{store: st}, LookPath: func(string) (string, error) { return "/bin/true", nil }})
+
+	rec, _, _, err := m.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, RequestedMode: domain.SessionModeTUI, Prompt: "do the work"})
+	if err != nil {
+		t.Fatalf("spawn failed: %v", err)
+	}
+	if rec.Metadata.Model != "role-model" || rec.Metadata.Effort != "high" {
+		t.Fatalf("spawn selection = %q/%q, want role-model/high", rec.Metadata.Model, rec.Metadata.Effort)
+	}
+	if len(st.createdRows) != 1 || st.createdRows[0].Metadata.Model != "role-model" || st.createdRows[0].Metadata.Effort != "high" {
+		t.Fatalf("initial rows = %+v, want one row with role-model/high", st.createdRows)
 	}
 }
 
@@ -4998,6 +5055,32 @@ func TestKill_RuntimeDestroyFailureLeavesSessionActive(t *testing.T) {
 	}
 }
 
+func TestRestoreUnavailableProject(t *testing.T) {
+	for _, state := range []string{"archived", "missing"} {
+		t.Run(state, func(t *testing.T) {
+			m, st, rt, ws := newManager()
+			seedTerminal(st, "mer-1", domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "b", AgentSessionID: "agent-x"})
+			before := st.sessions["mer-1"]
+			if state == "archived" {
+				st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer", ArchivedAt: time.Now()}
+			} else {
+				delete(st.projects, "mer")
+			}
+
+			_, err := m.RestoreWithMode(ctx, "mer-1")
+			if !errors.Is(err, ErrProjectNotResolvable) {
+				t.Fatalf("restore = %v, want ErrProjectNotResolvable", err)
+			}
+			if len(ws.restoreConfigs) != 0 || ws.createCount != 0 || ws.destroyed != 0 || rt.created != 0 {
+				t.Fatal("restore touched workspace or runtime")
+			}
+			if !reflect.DeepEqual(before, st.sessions["mer-1"]) {
+				t.Fatal("restore changed terminated session")
+			}
+		})
+	}
+}
+
 func TestRestore_ReopensTerminal(t *testing.T) {
 	m, st, rt, _ := newManager()
 	seedTerminal(st, "mer-1", domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "b", AgentSessionID: "agent-x"})
@@ -7373,6 +7456,7 @@ func TestRestore_OrchestratorRederivesSystemPrompt(t *testing.T) {
 
 func TestRestore_FallsBackToInlineWhenPromptFileUnavailable(t *testing.T) {
 	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID: "mer-1", ProjectID: "mer", Kind: domain.KindOrchestrator, Harness: domain.HarnessClaudeCode, IsTerminated: true,
 		Metadata: domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "b", AgentSessionID: "agent-x"},
@@ -7407,6 +7491,7 @@ func TestRestore_FallsBackToInlineWhenPromptFileUnavailable(t *testing.T) {
 
 func TestRestore_PromptFileFailureBlocksFileOnlyHarness(t *testing.T) {
 	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessAgy, IsTerminated: true,
 		Metadata: domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "b", AgentSessionID: "agent-x", Prompt: "do it"},
@@ -7439,6 +7524,7 @@ func TestRestore_PromptFileFailureBlocksFileOnlyHarness(t *testing.T) {
 // system prompt alongside the persisted task prompt.
 func TestRestore_FallbackLaunchCarriesSystemPrompt(t *testing.T) {
 	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID: "mer-1", ProjectID: "mer", Kind: domain.KindOrchestrator, IsTerminated: true,
 		Metadata: domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "b", Prompt: "kick off"},
@@ -7542,6 +7628,7 @@ func TestRestore_NativeAfterStartAgentResumesPassively(t *testing.T) {
 
 func TestRestore_CodexWithoutAgentSessionIDFallsBackToSavedPrompt(t *testing.T) {
 	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IsTerminated: true,
 		Metadata: domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "b", Prompt: "continue the task"},
@@ -7584,6 +7671,7 @@ func TestRestore_CodexWithoutAgentSessionIDFallsBackToSavedPrompt(t *testing.T) 
 
 func TestRestore_OpenCodeWithoutAgentSessionIDFallsBackToSavedPrompt(t *testing.T) {
 	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessOpenCodeV2, IsTerminated: true,
 		Metadata: domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "b", Prompt: "continue the task"},
@@ -7630,6 +7718,7 @@ func TestRestore_AgyAndOMPWithoutAgentSessionIDFallBackToSavedPrompt(t *testing.
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := newFakeStore()
+			st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 			st.sessions["mer-1"] = domain.SessionRecord{
 				ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, Harness: tc.harness, IsTerminated: true,
 				Metadata: domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "b", Prompt: "continue the task"},
@@ -7678,6 +7767,7 @@ func TestRestore_AgyAndOMPWithAgentSessionIDUseNativeResume(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := newFakeStore()
+			st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 			st.sessions["mer-1"] = domain.SessionRecord{
 				ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, Harness: tc.harness, IsTerminated: true,
 				Metadata: domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "b", AgentSessionID: tc.name + "-native-1", Prompt: "continue the task"},
@@ -7730,6 +7820,7 @@ func TestRestore_AgyAndOMPPromptlessWorkersWithoutAgentSessionIDNotResumable(t *
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := newFakeStore()
+			st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 			st.sessions["mer-1"] = domain.SessionRecord{
 				ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, Harness: tc.harness, IsTerminated: true,
 				Metadata: domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "b"},
@@ -7768,6 +7859,7 @@ func TestRestore_AgyAndOMPPromptlessWorkersWithoutAgentSessionIDNotResumable(t *
 
 func TestRestore_ClaudeCodeWithoutRestoreCommandFallsBackToSavedPrompt(t *testing.T) {
 	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode, IsTerminated: true,
 		Metadata: domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "b", Prompt: "continue the task"},
@@ -7811,6 +7903,7 @@ func TestRestore_ClaudeCodeWithoutRestoreCommandFallsBackToSavedPrompt(t *testin
 // every boot abandoned the orchestrator and spawned a fresh one.
 func TestRestore_PromptlessOrchestratorResumesViaAdapter(t *testing.T) {
 	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID: "mer-1", ProjectID: "mer", Kind: domain.KindOrchestrator, IsTerminated: true,
 		// No AgentSessionID, no Prompt: exactly how orchestrators are persisted.
@@ -7840,6 +7933,7 @@ func TestRestore_PromptlessOrchestratorResumesViaAdapter(t *testing.T) {
 // abandon it and mint a new one (which caused the id-increment bug).
 func TestRestore_PromptlessUnresumableRelaunchesFresh(t *testing.T) {
 	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID: "mer-1", ProjectID: "mer", Kind: domain.KindOrchestrator, IsTerminated: true,
 		// No AgentSessionID, no Prompt: exactly how an orchestrator is persisted.
@@ -7871,6 +7965,7 @@ func TestRestore_PromptlessUnresumableRelaunchesFresh(t *testing.T) {
 // (runtime.Create must NOT be called).
 func TestRestore_PromptlessWorkerNotResumable(t *testing.T) {
 	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, IsTerminated: true,
 		// No AgentSessionID, no Prompt: promptless worker with no resume handle.
@@ -7945,6 +8040,7 @@ func (a *lostDerivedConversationAgent) NativeConversationExists(
 // workspace instead of being stranded.
 func TestRestore_LostNativeConversationRelaunchesFresh(t *testing.T) {
 	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, IsTerminated: true,
 		// An id was reserved, but no prompt was saved: without the probe this
@@ -8012,6 +8108,7 @@ func TestRestore_PromptlessLostNativeConversationDeliversStandingInstructions(t 
 
 func TestRestore_LostDerivedNativeConversationRelaunchesFresh(t *testing.T) {
 	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, IsTerminated: true,
 		Metadata: domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "ao/mer-1/root"},
@@ -8042,6 +8139,7 @@ func TestRestore_LostDerivedNativeConversationRelaunchesFresh(t *testing.T) {
 // not the one from its original spawn.
 func TestRestore_WorkerPointsAtCurrentOrchestrator(t *testing.T) {
 	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 	st.sessions["mer-9"] = domain.SessionRecord{ID: "mer-9", ProjectID: "mer", Kind: domain.KindOrchestrator}
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, IsTerminated: true,
@@ -11956,6 +12054,9 @@ func TestSendSemanticTUIDoesNotAcceptPaneWrite(t *testing.T) {
 	defer cancel()
 
 	err := m.SendSemantic(ctx, "s1", "report", "report-batch:unaccepted")
+	if !errors.Is(err, ports.ErrReportOutcomeUnknown) {
+		t.Fatalf("missing post-dispatch uncertainty: %v", err)
+	}
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("SendSemantic error = %v, want context deadline", err)
 	}
@@ -13042,6 +13143,35 @@ func TestSpawn_ArtifactDirWriteFailureRollsBackSeedRowAndDir(t *testing.T) {
 	}
 }
 
+// Admission runs once the session id exists and before anything else is built,
+// so a refusal removes the seed row and leaves no workspace or runtime.
+func TestSpawn_RefusedAdmissionRemovesSeedRowAndBuildsNothing(t *testing.T) {
+	m, st, rt, ws := newManager()
+	m.dataDir = t.TempDir()
+	admitErr := errors.New("pr held by another session")
+	var seen []domain.SessionRecord
+	_, _, _, err := m.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode, Admit: func(_ context.Context, rec domain.SessionRecord) error {
+		row, ok := st.sessions[rec.ID]
+		if !ok || row.Metadata.WorkspacePath != "" {
+			t.Fatalf("admission saw %+v (stored=%v), want the bare seed row", rec, ok)
+		}
+		seen = append(seen, rec)
+		return admitErr
+	}})
+	if !errors.Is(err, admitErr) || len(seen) != 1 {
+		t.Fatalf("spawn = %v, admissions=%d, want the admission error once", err, len(seen))
+	}
+	if _, ok := st.sessions[seen[0].ID]; ok {
+		t.Fatalf("seed row %s survived a refused admission", seen[0].ID)
+	}
+	if ws.createCount != 0 || rt.created != 0 {
+		t.Fatalf("refused spawn built workspaces=%d runtimes=%d", ws.createCount, rt.created)
+	}
+	if _, statErr := os.Stat(filepath.Join(m.dataDir, "artifacts", string(seen[0].ID))); !os.IsNotExist(statErr) {
+		t.Fatalf("artifact dir left behind: stat err = %v", statErr)
+	}
+}
+
 func TestSpawn_WorkspaceCreateFailureRemovesReservedArtifactDir(t *testing.T) {
 	m, st, _, ws := newManager()
 	dataDir := t.TempDir()
@@ -13302,5 +13432,49 @@ func TestResumeAgent_RuntimeFailureNamesRelaunchStep(t *testing.T) {
 	var relaunchErr *RelaunchError
 	if !errors.As(err, &relaunchErr) || relaunchErr.Step != "runtime" {
 		t.Fatalf("resume error = %v, want RelaunchError step runtime", err)
+	}
+}
+
+func TestKillPreservesReportAndRelativeLinksAcrossWorkspaceCleanup(t *testing.T) {
+	m, st, _, ws := newManager()
+	m.dataDir = t.TempDir()
+	rec := mkLive("mer-1")
+	rec.Metadata.ArtifactDir = m.reserveArtifactDir(rec.ID)
+	st.sessions[rec.ID] = rec
+	files := map[string]string{"report.md": "![chart](chart.png)", "chart.png": "chart"}
+	for path, body := range files {
+		if err := os.WriteFile(filepath.Join(rec.Metadata.ArtifactDir, path), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := m.Kill(ctx, rec.ID); err != nil {
+		t.Fatal(err)
+	}
+	archived := st.sessions[rec.ID]
+	if !archived.IsTerminated || ws.destroyed != 1 || archived.Metadata.ArtifactDir != rec.Metadata.ArtifactDir {
+		t.Fatalf("terminated=%v destroyed=%d dir=%q", archived.IsTerminated, ws.destroyed, archived.Metadata.ArtifactDir)
+	}
+	for path, want := range files {
+		data, err := os.ReadFile(filepath.Join(archived.Metadata.ArtifactDir, path))
+		if err != nil || string(data) != want {
+			t.Fatalf("%s = %q, %v", path, data, err)
+		}
+	}
+}
+
+func TestSpawn_WorkspaceFailureCannotRemoveExistingArtifact(t *testing.T) {
+	m, _, _, ws := newManager()
+	m.dataDir = t.TempDir()
+	report := filepath.Join(m.reserveArtifactDir("mer-1"), "report.md")
+	if err := os.WriteFile(report, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ws.createErr = errors.New("create worktree failed")
+	_, _, _, err := m.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode})
+	if !errors.Is(err, ErrWorkspaceCreate) {
+		t.Fatalf("spawn = %v", err)
+	}
+	if got, err := os.ReadFile(report); err != nil || string(got) != "keep" {
+		t.Fatalf("report = %q, %v", got, err)
 	}
 }
