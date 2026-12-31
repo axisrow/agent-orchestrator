@@ -1760,10 +1760,11 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 	defer releaseCodexAdmission()
 	timings.mark("launchPrep")
 	handle, err := m.runtime.Create(ctx, ports.RuntimeConfig{
-		SessionID:     id,
-		WorkspacePath: ws.Path,
-		Argv:          argv,
-		Env:           env,
+		SessionID:               id,
+		WorkspacePath:           ws.Path,
+		Argv:                    argv,
+		Env:                     env,
+		ExitOnCommandCompletion: cfg.ManualClaude,
 	})
 	timings.mark("runtime")
 	if err != nil {
