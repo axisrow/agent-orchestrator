@@ -431,7 +431,12 @@ func startSession(ctx context.Context, cfg config.Config, hostID string, endpoin
 	if scmProvider != nil && telemetryEmitsSpawned(cfg) {
 		githubIdentity = scmProvider
 	}
+	var tariffSource sessionsvc.SpawnTariffSource
+	if os.Getenv("AO_TARIFF_POLICY") == "1" {
+		tariffSource = sessionsvc.FileTariff(cfg.DataDir, store)
+	}
 	sessionSvc := sessionsvc.NewWithDeps(sessionsvc.Deps{
+		SpawnTariff:       tariffSource,
 		Manager:           mgr,
 		Store:             store,
 		PRClaimer:         store,

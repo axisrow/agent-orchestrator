@@ -25,7 +25,6 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/systeminstall"
 	sessionmanager "github.com/aoagents/agent-orchestrator/backend/internal/session_manager"
 	"github.com/aoagents/agent-orchestrator/backend/internal/sessionartifacts"
-	"github.com/aoagents/agent-orchestrator/backend/internal/tariff"
 	"github.com/aoagents/agent-orchestrator/backend/internal/telemetrymeta"
 	"github.com/aoagents/agent-orchestrator/backend/pkg/agentcreds"
 )
@@ -233,7 +232,7 @@ type outputTypeReconciler interface {
 type Service struct {
 	tariffSource  SpawnTariffSource
 	tariffMu      sync.Mutex
-	tariffDenials map[tariff.Scope]tariff.Decision
+	tariffDenials map[denialKey]denialState
 
 	ciWatches ciWatchCache
 	manager   commander
@@ -595,7 +594,7 @@ func (s *Service) spawnWithTelemetry(ctx context.Context, cfg ports.SpawnConfig,
 	if err != nil {
 		return domain.SessionRecord{}, 0, 0, fmt.Errorf("count sessions: %w", err)
 	}
-	if err := s.admitTariff(ctx, cfg, project); err != nil {
+	if err := s.admitTariff(ctx, "spawn", "", cfg, project); err != nil {
 		return domain.SessionRecord{}, 0, 0, err
 	}
 	rec, promptBytes, systemPromptBytes, err := s.manager.Spawn(ctx, cfg)
@@ -996,6 +995,9 @@ func (s *Service) lockOrchestratorProject(projectID domain.ProjectID) func() {
 
 // Restore relaunches a terminated session and returns the API-facing read model.
 func (s *Service) Restore(ctx context.Context, id domain.SessionID) (RestoreOutcome, error) {
+	if err := s.admitRelaunch(ctx, "restore", id); err != nil {
+		return RestoreOutcome{}, err
+	}
 	res, err := s.manager.RestoreWithMode(ctx, id)
 	if err != nil {
 		if errors.Is(err, sessionmanager.ErrProjectNotResolvable) {
@@ -1034,6 +1036,9 @@ func (s *Service) ExitAgent(ctx context.Context, id domain.SessionID) (ExitAgent
 // ResumeAgent relaunches an exited agent without restoring a terminated
 // session or recreating its workspace.
 func (s *Service) ResumeAgent(ctx context.Context, id domain.SessionID) (ResumeAgentOutcome, error) {
+	if err := s.admitRelaunch(ctx, "resume", id); err != nil {
+		return ResumeAgentOutcome{}, err
+	}
 	res, err := s.manager.ResumeAgentWithMode(ctx, id)
 	if err != nil {
 		apiErr := toAPIError(err)
