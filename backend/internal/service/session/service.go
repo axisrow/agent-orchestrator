@@ -1729,6 +1729,7 @@ func (s *Service) toSessionWithFacts(ctx context.Context, rec domain.SessionReco
 			s.chatProviderPreserved != nil && s.chatProviderPreserved(rec.ID),
 		Status:            deriveStatus(rec, prs, runs, now, s.harnessSignals(rec.Harness)),
 		SCMStatus:         deriveSCMStatus(prs, runs),
+		QuotaResetState:   deriveQuotaResetState(rec, now),
 		StackMergeGateURL: stackMergeGate(prs, runs),
 		WatchedCI:         s.watchedCI(ctx, rec, prs),
 		KanbanColumn:      presentation.Column,

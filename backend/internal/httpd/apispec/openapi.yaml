@@ -15517,6 +15517,12 @@ components:
           $ref: '#/components/schemas/QAWait'
         qaWaitUnavailable:
           type: boolean
+        quotaResetState:
+          enum:
+          - unknown
+          - scheduled
+          - elapsed_unconfirmed
+          type: string
         requestedOutput:
           enum:
           - artifact

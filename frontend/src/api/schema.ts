@@ -5373,6 +5373,8 @@ export interface components {
             qaWait?: components["schemas"]["QAWait"];
             qaWaitUnavailable?: boolean;
             /** @enum {string} */
+            quotaResetState?: "unknown" | "scheduled" | "elapsed_unconfirmed";
+            /** @enum {string} */
             requestedOutput?: "artifact";
             reviewOnly?: boolean;
             reviewerConfig?: components["schemas"]["AgentConfig"];
