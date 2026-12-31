@@ -287,6 +287,25 @@ func TestQuotaStopScreenEvidence(t *testing.T) {
 	}
 }
 
+func TestQuotaStopQuotedAPIErrorIsNotEvidence(t *testing.T) {
+	plugin := &Plugin{}
+	for _, banner := range []string{
+		"⏺ Example: API Error: HTTP 429 / [1308] Usage limit reached",
+		"Documentation says API Error: Request rejected (429) · [1308][Usage limit reached]",
+		"⏺ API Error: HTTP 500 · request masked-429-id",
+	} {
+		t.Run(banner, func(t *testing.T) {
+			screen := claudeLimitStopScreen(banner, "❯\n")
+			if got, ok := plugin.DetectTerminalActivity(screen); !ok || got != domain.ActivityIdle {
+				t.Errorf("quoted example classified as %q, ok=%t", got, ok)
+			}
+			if f := plugin.TerminalRefusal(screen, time.Unix(100, 0)); f != nil {
+				t.Fatalf("quoted example stored a quota stop: %+v", f)
+			}
+		})
+	}
+}
+
 func TestQuotaStopNewerResponseBoundsScreen(t *testing.T) {
 	plugin := &Plugin{}
 	const old = "HTTP 429 / [1308] Usage limit reached"

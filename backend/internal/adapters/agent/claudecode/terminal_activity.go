@@ -49,6 +49,7 @@ var claudeRefusedTurnCodeRe = regexp.MustCompile(`\b429\b`)
 
 // Some providers show the HTTP status directly instead of Claude's API Error prefix.
 var claudeAPIHeaderRe = regexp.MustCompile(`(?i)^(?:⏺\s*)?api error:?$`)
+var claudeAPIFrameRe = regexp.MustCompile(`(?i)^(?:⏺\s*)?api error:\s*`)
 var claudeHTTPStatusRe = regexp.MustCompile(`(?i)^(?:⏺\s*)?http\s+\d{3}\b`)
 var claudeRateStopRe = regexp.MustCompile(`(?i)^(?:⏺\s*)?http\s+429\s*/\s*\[1302\]\s*rate limit reached\b`)
 
@@ -128,7 +129,7 @@ func claudeAPIErrorFrame(output string) string {
 		status = previousClaudeSurfaceLine(lines, status)
 	}
 	lower := strings.ToLower(window)
-	if strings.Contains(lower, "api error") && (strings.Contains(lower, "resend your message") || claudeRefusedTurnCodeRe.MatchString(window)) {
+	if claudeAPIFrameRe.MatchString(window) && (strings.Contains(lower, "resend your message") || domain.ParseTurnErrorStatus(window) == 429) {
 		return window
 	}
 	return ""
@@ -149,12 +150,11 @@ func (*Plugin) TerminalRefusal(output string, observedAt time.Time) *domain.Turn
 			Reason: domain.TurnRefusalUsageLimit, ProviderCode: 1308,
 		}
 	}
-	// Do not borrow a provider code from a preceding transcript row.
-	idx := strings.LastIndex(frame, "api error")
-	if idx < 0 {
+	// A quoted example is not a provider banner; do not strip a prose
+	// prefix to manufacture an authoritative API Error header.
+	if !claudeAPIFrameRe.MatchString(frame) {
 		return nil
 	}
-	frame = frame[idx:]
 	if domain.ParseTurnErrorStatus(frame) != 429 {
 		return nil
 	}
