@@ -1333,3 +1333,48 @@ func TestSessionDNSDiagnosisKeepsActivityAndPRSeparate(t *testing.T) {
 		t.Fatal("unconfirmed state displayed a live diagnosis")
 	}
 }
+
+// A provider error that arrived as a JSON body reads as its message in the
+// text view; anything that is not such a body is shown unchanged.
+func TestReadableTurnError(t *testing.T) {
+	for _, tc := range []struct{ raw, want string }{
+		{`{"type":"error","status":400,"error":{"type":"invalid_request_error","message":"The 'model-x' model is not supported.","code":"model_not_found"}}`, "The 'model-x' model is not supported. (model_not_found)"},
+		{"{\"error\":{\"message\":\"The 'model-x' model is not supported.\",\"code\":\"model_not_found\"}}\n\nChoose another model.", "The 'model-x' model is not supported. (model_not_found) Choose another model."},
+		{`{"message":"rate limited"}`, "rate limited"},
+		{`{"error":{"message":"model_not_found: bad model","code":"model_not_found"}}`, "model_not_found: bad model"},
+		{"model_not_found: 'model-x' is not supported", "model_not_found: 'model-x' is not supported"},
+		{`{"unexpected":true}`, `{"unexpected":true}`},
+		{`{not json`, `{not json`},
+		{"  spaced  ", "spaced"},
+		{"", ""},
+	} {
+		if got := readableTurnError(tc.raw); got != tc.want {
+			t.Errorf("readableTurnError(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestLatestFailedTurnActivityAndListReadModel(t *testing.T) {
+	for _, tc := range []struct {
+		state, readiness, message string
+		terminated                bool
+		want                      string
+	}{
+		{"idle", "ready", "boom", false, "turn failed"},
+		{"active", "ready", "boom", false, "active"},
+		{"exited", "ready", "boom", false, "exited"},
+		{"idle", "checking", "boom", false, "idle"},
+		{"idle", "unavailable", "boom", false, "idle"},
+		{"idle", "ready", "boom", true, "idle"},
+		{"idle", "ready", "", false, "idle"},
+	} {
+		sess := sessionDTO{LastTurnError: tc.message, StatusReadiness: tc.readiness, IsTerminated: tc.terminated}
+		sess.Activity.State = tc.state
+		if got := sessionActivityLabel(sess); got != tc.want {
+			t.Errorf("%+v: label=%q want %q", tc, got, tc.want)
+		}
+		if got := sessionListEntries([]sessionDTO{sess}, nil)[0].LastTurnError; got != tc.message {
+			t.Errorf("list lost error: %q, want %q", got, tc.message)
+		}
+	}
+}
