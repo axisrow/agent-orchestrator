@@ -361,7 +361,7 @@ func TestDeriveStatusMapsAddressedChangesRequest(t *testing.T) {
 		t.Fatalf("deriveSCMStatus(addressed changes request) = %q, want %q", got, domain.StatusMergeBlocked)
 	}
 
-	presentation := deriveKanbanPresentation(statusRec(domain.ActivityIdle, false), pr, nil, false, statusNow, true)
+	presentation, _ := deriveKanbanPresentation(statusRec(domain.ActivityIdle, false), pr, nil, false, statusNow, true)
 	if presentation.Column != domain.KanbanNeedsReview {
 		t.Fatalf("kanban column = %q, want %q", presentation.Column, domain.KanbanNeedsReview)
 	}
