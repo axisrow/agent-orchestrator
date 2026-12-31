@@ -1554,11 +1554,12 @@ func (s *Service) List(ctx context.Context, filter ListFilter) ([]domain.Session
 		}
 	}
 	watchedPRs := s.watchedPRURLsForSessions(ctx, ids)
+	awaitingUser := s.sessionsAwaitingUser(ctx, filtered)
 	out := make([]domain.Session, 0, len(filtered))
 	for _, rec := range filtered {
 		facts, found := cleanupBySession[rec.ID]
-		sess := s.toSessionWithFacts(ctx, rec, prsBySession[rec.ID], runsBySession[rec.ID], interrupted[rec.ID], currentWorkspaceCleanup(rec, facts, found), watchedPRs[rec.ID])
-		stalled, silentForMs, inflight := deriveTurnStall(rec, conversationLife[rec.ID], s.now(), s.turnStallAfter)
+		sess := s.toSessionWithFacts(ctx, rec, prsBySession[rec.ID], runsBySession[rec.ID], interrupted[rec.ID], currentWorkspaceCleanup(rec, facts, found), watchedPRs[rec.ID], awaitingUser[rec.ID])
+		stalled, silentForMs, inflight := deriveTurnStall(sess.SessionRecord, conversationLife[rec.ID], s.now(), s.turnStallAfter)
 		applyTurnStall(&sess, stalled, silentForMs, inflight)
 		if agentSwitch, ok := activeBySession[rec.ID]; ok {
 			sess.ActiveAgentSwitch = &agentSwitch
@@ -1658,7 +1659,7 @@ func (s *Service) Get(ctx context.Context, id domain.SessionID) (domain.Session,
 	return sess, nil
 }
 
-func (s *Service) toSessionWithFacts(ctx context.Context, rec domain.SessionRecord, prs []domain.PRFacts, runs []domain.CurrentHeadReviewRun, interrupted bool, cleanup domain.WorkspaceDisposition, watchedPRs map[string]bool) domain.Session {
+func (s *Service) toSessionWithFacts(ctx context.Context, rec domain.SessionRecord, prs []domain.PRFacts, runs []domain.CurrentHeadReviewRun, interrupted bool, cleanup domain.WorkspaceDisposition, watchedPRs map[string]bool, awaitingUser bool) domain.Session {
 	markWatchedPRs(prs, watchedPRs)
 	// A row created before artifact_dir existed carries it as '' (the
 	// migration's default) even though session_manager always prompts the
@@ -1710,6 +1711,10 @@ func (s *Service) toSessionWithFacts(ctx context.Context, rec domain.SessionReco
 	// the no-signal rule, and two reads could put them either side of its grace
 	// period and have the card contradict its own status.
 	now := s.now()
+	recorded := rec
+	if awaitingUser && canAwaitUser(rec) {
+		rec.Activity.State = domain.ActivityWaitingInput
+	}
 	// rec.OutputType is the persisted column (lifecycle.Manager.
 	// ReconcileSessionOutputType is the sole writer); it is deliberately not
 	// recomputed here so the API and Kanban see the same durable
@@ -1719,7 +1724,7 @@ func (s *Service) toSessionWithFacts(ctx context.Context, rec domain.SessionReco
 	if recovery, ok := s.manager.(interface {
 		SessionStatusReadiness(domain.SessionRecord) string
 	}); ok {
-		readiness = recovery.SessionStatusReadiness(rec)
+		readiness = recovery.SessionStatusReadiness(recorded)
 	}
 	return domain.Session{
 		SessionRecord:    rec,
@@ -1729,7 +1734,7 @@ func (s *Service) toSessionWithFacts(ctx context.Context, rec domain.SessionReco
 			s.chatProviderPreserved != nil && s.chatProviderPreserved(rec.ID),
 		Status:            deriveStatus(rec, prs, runs, now, s.harnessSignals(rec.Harness)),
 		SCMStatus:         deriveSCMStatus(prs, runs),
-		QuotaResetState:   deriveQuotaResetState(rec, now),
+		QuotaResetState:   deriveQuotaResetState(recorded, now),
 		StackMergeGateURL: stackMergeGate(prs, runs),
 		WatchedCI:         s.watchedCI(ctx, rec, prs),
 		KanbanColumn:      presentation.Column,
@@ -2103,8 +2108,9 @@ func (s *Service) toSession(ctx context.Context, rec domain.SessionRecord) (doma
 		return domain.Session{}, fmt.Errorf("conversation liveness %s: %w", rec.ID, err)
 	}
 	watched := s.watchedPRURLsForSessions(ctx, []domain.SessionID{rec.ID})
-	sess := s.toSessionWithFacts(ctx, rec, prs, runs, interrupted[rec.ID], cleanup, watched[rec.ID])
-	stalled, silentForMs, inflight := deriveTurnStall(rec, conversationLife[rec.ID], s.now(), s.turnStallAfter)
+	awaitingUser := s.sessionsAwaitingUser(ctx, []domain.SessionRecord{rec})
+	sess := s.toSessionWithFacts(ctx, rec, prs, runs, interrupted[rec.ID], cleanup, watched[rec.ID], awaitingUser[rec.ID])
+	stalled, silentForMs, inflight := deriveTurnStall(sess.SessionRecord, conversationLife[rec.ID], s.now(), s.turnStallAfter)
 	applyTurnStall(&sess, stalled, silentForMs, inflight)
 	single := []domain.Session{sess}
 	s.attachQAWaits(ctx, single)
