@@ -354,12 +354,13 @@ type reservation struct {
 	quota bool
 }
 
-// A quota pause does not prove that the same provider account can launch.
-// Missing scope cannot establish a different account.
+// A quota pause cannot establish independence until the launch boundary
+// binds and verifies the actual provider and account. Plan facts alone do
+// not prove either identity; dispatch currently selects only the harness.
 func resourceHeld(next *domain.BatchIntakePlanFacts, held []reservation) bool {
 	for _, r := range held {
 		h := r.plan
-		if r.quota && (h == nil || next == nil || h.Account == "" || next.Account == "" || h.Account == next.Account && h.Provider == next.Provider) {
+		if r.quota {
 			return true
 		}
 		if h != nil && h.UnknownOutcome || next != nil && next.UnknownOutcome {
