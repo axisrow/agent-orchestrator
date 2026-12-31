@@ -1040,6 +1040,8 @@ type fakeSessionLifecycle struct {
 	reapTerminatedCalled      bool
 	reconcileErr              error
 	restoreErr                error
+	interrupted               domain.SessionID
+	interruptErr              error
 }
 
 func (f *fakeSessionLifecycle) Send(context.Context, domain.SessionID, string, *ports.SpawnAttachment) error {
@@ -1048,6 +1050,11 @@ func (f *fakeSessionLifecycle) Send(context.Context, domain.SessionID, string, *
 
 func (f *fakeSessionLifecycle) Kill(_ context.Context, _ domain.SessionID) (bool, error) {
 	return false, nil
+}
+
+func (f *fakeSessionLifecycle) StopTUITurn(_ context.Context, id domain.SessionID) error {
+	f.interrupted = id
+	return f.interruptErr
 }
 
 func (f *fakeSessionLifecycle) Reconcile(_ context.Context) error {

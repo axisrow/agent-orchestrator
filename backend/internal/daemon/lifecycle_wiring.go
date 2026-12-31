@@ -279,6 +279,7 @@ type sessionLifecycle interface {
 	// notification: a fresh evidence scan and the kill, nothing else.
 	ReapOrphanWorkers(ctx context.Context) ([]string, error)
 	Kill(ctx context.Context, id domain.SessionID) (bool, error)
+	StopTUITurn(ctx context.Context, id domain.SessionID) error
 	Send(ctx context.Context, id domain.SessionID, message string, attachment *ports.SpawnAttachment) error
 	// StopAllSessionProcesses ends every live session's runtime process
 	// without terminating the session rows. Like SaveAndTeardownAll's absence
