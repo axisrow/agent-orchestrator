@@ -100,6 +100,15 @@ func (r *hybridRuntime) IsChildAlive(ctx context.Context, handle ports.RuntimeHa
 	return backend.IsChildAlive(ctx, raw)
 }
 
+func (r *hybridRuntime) IsStartedChildAlive(ctx context.Context, handle ports.RuntimeHandle) (bool, error) {
+	backend, raw := r.route(handle)
+	inspector, ok := backend.(ports.RuntimeStartedChildInspector)
+	if !ok {
+		return false, ports.ErrRuntimeProbeInconclusive
+	}
+	return inspector.IsStartedChildAlive(ctx, raw)
+}
+
 func (r *hybridRuntime) IsUnsupervisedReviewerAlive(ctx context.Context, handle ports.RuntimeHandle) (bool, error) {
 	backend, raw := r.route(handle)
 	if inspector, ok := backend.(interface {

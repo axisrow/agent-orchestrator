@@ -311,6 +311,7 @@
 	"home.sshFailed": "ポート、ユーザー、信頼済みホスト鍵、SSH エージェント、AO の snapshot 対応を確認してください。",
 	"home.sshRead": "SSH · 読み取り専用",
 	"home.sshDisconnect": "切断",
+	"home.sshQaShell": "QA ターミナル（読み取り専用）",
 	"home.sshTerminal": "ターミナルを開く",
 	"home.sshOpenClaude": "Claude Code を開く",
 	"home.sshManual": "Claude Code · 手動入力",

@@ -283,6 +283,13 @@ type SupervisedProcessInspector interface {
 	IsSupervisedProcessAlive(ctx context.Context, handle RuntimeHandle, ref SupervisedProcessRef) (bool, error)
 }
 
+// RuntimeStartedChildInspector proves an existing shell child is started and
+// alive, without attaching. Deferred PTY hosts may be alive before their child
+// starts; ordinary liveness alone does not establish this read-only boundary.
+type RuntimeStartedChildInspector interface {
+	IsStartedChildAlive(ctx context.Context, handle RuntimeHandle) (bool, error)
+}
+
 // RuntimeProcessRootInspector exposes the operating-system pids at the root of
 // a runtime's process tree (a tmux pane leader, a PTY host). Memory accounting
 // walks their descendants. It is an optional capability: a runtime without it

@@ -348,6 +348,7 @@
 	"home.sshFailed": "Не удалось проверить хост. Проверьте порт, пользователя, доверенный ключ хоста, SSH-агент и поддержку snapshot в AO.",
 	"home.sshRead": "SSH · Только чтение",
 	"home.sshDisconnect": "Отключиться",
+	"home.sshQaShell": "QA-терминал (только просмотр)",
 	"home.sshTerminal": "Открыть терминал",
 	"home.sshOpenClaude": "Открыть Claude Code",
 	"home.sshManual": "Claude Code · Ручной ввод",

@@ -71,3 +71,36 @@ This does not deploy the wrapper, create an SSH tunnel or public daemon
 listener, share credentials, register hosts across CLI and Desktop, or
 accept a live agent. Shared host discovery remains #749 follow-up; broader
 host routing and connection work remain #684 and #710.
+
+## Optional standalone QA shell viewer (#789)
+
+This is a distinct, view-only opt-in for an isolated daemon running with
+`AO_HOST_ROLE=qa_only`. It never exposes the ordinary shell-terminal list.
+Create an unscoped PowerShell fixture locally through the existing
+`POST /api/v1/shell-terminals` on that daemon, using `shell: "powershell"`
+(or the installed `pwsh` selector) and `startOnAttach: false`. Use the actual
+returned opaque `handleId`. Do not select an auth terminal, project/session
+shell or a terminal containing credentials or personal output. Set
+`AO_QA_SHELL_HANDLE` in the trusted wrapper to that exact handle; leave it
+unset to disable shell viewing. The wrapper's command allowlist is unchanged.
+The daemon independently verifies the durable record is a nontransient,
+unscoped user shell and the child has actually started and remains live.
+
+Prepare a harmless deterministic output marker on the isolated fixture
+locally; it must not contain credentials or private paths. The verified snapshot
+contains only a host-and-handle-derived opaque alias (not the runtime handle,
+working directory or title). The Desktop lists one QA shell, opens its existing
+mux as a secondary viewer, and accepts no input. Refresh and reconnect use
+the same alias; changing the wrapper handle invalidates an old selection.
+The internal loopback-only projection and mux are disabled on working hosts
+and cannot be reached through the authenticated LAN listener. A denied or
+unavailable fixture does not prevent the regular host snapshot.
+
+To accept on Windows: confirm the ordinary QA account and isolated host role,
+create the fixture locally, opt in only its exact handle in the fixed wrapper,
+connect the Mac Desktop over the pre-existing SSH trust, refresh and view the
+marker, then disconnect/reconnect and confirm the same shell. Confirm an old
+alias, foreign id, wrong host, transient auth and not-started/dead child are
+refused and that input is disabled. Remove the opt-in and close only the
+fixture locally after testing. No model or account used; interactive commands
+and launching agent sessions are outside this scope.

@@ -51,6 +51,7 @@ type fakeShellRuntime struct {
 	aliveErr        error
 	handlePrefix    string
 	childExited     bool
+	childNotStarted bool
 	childProbeErr   error
 	childProbeCh    chan struct{}
 	cueReady        bool
@@ -192,6 +193,13 @@ func (f *fakeShellRuntime) IsChildAlive(ctx context.Context, handle ports.Runtim
 		return false, nil
 	}
 	return f.IsAlive(ctx, handle)
+}
+
+func (f *fakeShellRuntime) IsStartedChildAlive(ctx context.Context, handle ports.RuntimeHandle) (bool, error) {
+	if f.childNotStarted {
+		return false, nil
+	}
+	return f.IsChildAlive(ctx, handle)
 }
 
 // fakeShellTerminalStore is an in-memory Store keyed by handle id.
@@ -2334,5 +2342,41 @@ func TestOpenCommandTerminalRenderedSkipStateOverridesStaleRawMarker(t *testing.
 	case got := <-rt.sentCh:
 		t.Fatalf("initial input sent while rendered authentication picker is open: %#v", got)
 	case <-time.After(2 * initialInputPollInterval):
+	}
+}
+
+func TestCanViewSSHShellNeverPrunesOrExposesAuth(t *testing.T) {
+	const handle = "shellterm-1234567890abcdef"
+	for _, tc := range []struct {
+		name       string
+		rec        ShellTerminalRecord
+		live       bool
+		probeErr   error
+		notStarted bool
+		ok         bool
+	}{
+		{name: "live standalone", rec: ShellTerminalRecord{HandleID: handle, WorkingDir: "private"}, live: true, ok: true},
+		{name: "transient auth", rec: ShellTerminalRecord{HandleID: handle, Transient: true}, live: true},
+		{name: "project", rec: ShellTerminalRecord{HandleID: handle, ProjectID: "p"}, live: true},
+		{name: "session", rec: ShellTerminalRecord{HandleID: handle, SessionID: "s"}, live: true},
+		{name: "not live", rec: ShellTerminalRecord{HandleID: handle}},
+		{name: "deferred", rec: ShellTerminalRecord{HandleID: handle}, live: true, notStarted: true},
+		{name: "unknown liveness", rec: ShellTerminalRecord{HandleID: handle}, live: true, probeErr: errors.New("unknown")},
+		{name: "foreign", rec: ShellTerminalRecord{HandleID: "shellterm-0000000000000000"}, live: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := newFakeShellRuntime()
+			rt.aliveByHandle[handle] = tc.live
+			rt.childProbeErr = tc.probeErr
+			rt.childNotStarted = tc.notStarted
+			store := &fakeShellTerminalStore{records: []ShellTerminalRecord{tc.rec}}
+			svc := &Service{runtime: rt, store: store}
+			if got := svc.CanViewSSHShell(t.Context(), handle); got != tc.ok {
+				t.Fatalf("got %v want %v", got, tc.ok)
+			}
+			if len(store.records) != 1 || len(rt.destroyed) != 0 || len(rt.created) != 0 {
+				t.Fatal("read-only probe changed runtime or store")
+			}
+		})
 	}
 }

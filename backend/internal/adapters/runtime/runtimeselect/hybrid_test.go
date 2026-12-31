@@ -400,3 +400,23 @@ func TestHybridRuntimeRestartCanFallBackToTmux(t *testing.T) {
 		t.Fatalf("legacy calls = %v", legacy.calls)
 	}
 }
+
+func (f *fakeBackend) IsStartedChildAlive(_ context.Context, handle ports.RuntimeHandle) (bool, error) {
+	f.record("started-child", handle)
+	return f.childAlive, f.childErr
+}
+
+func TestHybridRoutesStartedShellChild(t *testing.T) {
+	legacy := &fakeBackend{childAlive: true}
+	direct := &fakeBackend{childAlive: false}
+	rt := newHybridRuntime(legacy, direct, nil, "fixture")
+	if got, err := rt.IsStartedChildAlive(t.Context(), ports.RuntimeHandle{ID: DirectHandleID("shellterm-1234567890abcdef")}); err != nil || got {
+		t.Fatalf("direct %v %v", got, err)
+	}
+	if got, err := rt.IsStartedChildAlive(t.Context(), ports.RuntimeHandle{ID: "shellterm-1234567890abcdef"}); err != nil || !got {
+		t.Fatalf("legacy %v %v", got, err)
+	}
+	if len(direct.handles) != 1 || direct.handles[0].ID != "shellterm-1234567890abcdef" || len(legacy.handles) != 1 {
+		t.Fatal("incorrect routing")
+	}
+}
