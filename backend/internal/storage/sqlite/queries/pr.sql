@@ -280,6 +280,10 @@ SELECT
         WHERE pr_comment.pr_url = pr.url
           AND pr_comment.resolved = 0
           AND pr_comment.is_bot = 0
+          AND NOT EXISTS (
+              SELECT 1 FROM superseded_ao_comments s
+              WHERE s.pr_url = pr_comment.pr_url AND s.comment_id = pr_comment.comment_id
+          )
     ) AS review_comments
 FROM pr
 WHERE pr.session_id = ?
@@ -369,6 +373,10 @@ SELECT
         WHERE pr_comment.pr_url = pr.url
           AND pr_comment.resolved = 0
           AND pr_comment.is_bot = 0
+          AND NOT EXISTS (
+              SELECT 1 FROM superseded_ao_comments s
+              WHERE s.pr_url = pr_comment.pr_url AND s.comment_id = pr_comment.comment_id
+          )
     ) AS review_comments,
     EXISTS (
         SELECT 1
@@ -517,6 +525,10 @@ SELECT
         WHERE pr_comment.pr_url = pr.url
           AND pr_comment.resolved = 0
           AND pr_comment.is_bot = 0
+          AND NOT EXISTS (
+              SELECT 1 FROM superseded_ao_comments s
+              WHERE s.pr_url = pr_comment.pr_url AND s.comment_id = pr_comment.comment_id
+          )
     ) AS review_comments,
     EXISTS (
         SELECT 1
