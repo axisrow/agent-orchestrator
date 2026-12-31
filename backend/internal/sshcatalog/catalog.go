@@ -214,6 +214,11 @@ func (c *Catalog) resolve(selector string) (int, error) {
 			return i, nil
 		}
 	}
+	// An immutable host ID is never a label lookup. A removed host's ID
+	// must not select or contact another host with a matching display label.
+	if ValidHostID(selector) {
+		return -1, ErrUnknown
+	}
 	index := -1
 	for i, e := range c.hosts {
 		if e.Label != "" && strings.EqualFold(e.Label, selector) {

@@ -327,3 +327,43 @@ func TestSnapshotProjectionRequiresCompleteEvidence(t *testing.T) {
 		t.Fatal("returned projection aliased verifier data")
 	}
 }
+
+func TestRemovedImmutableIDNeverFallsBackToAnotherHostLabel(t *testing.T) {
+	ctx := context.Background()
+	targetB := Target{Host: "127.0.0.1", Port: 17844, User: "fixture"}
+	calls := 0
+	c, err := Open(t.TempDir(), func(_ context.Context, target Target, _ string) (Identity, error) {
+		calls++
+		id := one
+		if target == targetB {
+			id = two
+		}
+		return Identity{HostID: id, APIVersion: 1}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = c.Register(ctx, local, "A"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = c.Register(ctx, targetB, one); err != nil {
+		t.Fatal(err)
+	}
+	if err = c.Remove(one); err != nil {
+		t.Fatal(err)
+	}
+	before := calls
+	got, err := c.Refresh(ctx, one)
+	if !errors.Is(err, ErrUnknown) || calls != before {
+		t.Fatalf("stale immutable identity contacted a different host: got=%+v err=%v calls=%d->%d", got, err, before, calls)
+	}
+	if _, err := c.Get(one); !errors.Is(err, ErrUnknown) {
+		t.Fatalf("stale immutable identity resolved another host: %v", err)
+	}
+	if _, err := c.ReadSnapshot(ctx, one); !errors.Is(err, ErrUnknown) || calls != before {
+		t.Fatalf("stale immutable snapshot contacted another host: err=%v calls=%d->%d", err, before, calls)
+	}
+	if got, err := c.Refresh(ctx, two); err != nil || got.HostID != two || calls != before+1 {
+		t.Fatalf("actual immutable identity must still resolve: got=%+v err=%v calls=%d", got, err, calls)
+	}
+}
