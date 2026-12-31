@@ -194,9 +194,12 @@ func TestProgressRoundTrip(t *testing.T) {
 				}
 				return
 			}
+			checkAt := start.Add(6 * time.Minute)
 			if scenario == "failed" {
 				run("fail", "tick", "Lua crashed")
 				read("failed")
+			} else if scenario == "overdue" {
+				run("wait", "tick", "test-7", checkAt.Format(time.RFC3339))
 			}
 			now = start.Add(4 * time.Minute)
 			if _, err := svc.Create(ctx, reportsvc.CreateInput{SessionID: worker.ID, State: domain.ReportCheckpoint, Note: "child alive, frame 5000"}); err != nil {
@@ -206,7 +209,10 @@ func TestProgressRoundTrip(t *testing.T) {
 			if _, err := svc.CheckProgress(ctx); err != nil {
 				t.Fatal(err)
 			}
-			read(scenario)
+			atDeadline := read(scenario)
+			if scenario == "overdue" && (atDeadline.WaitingFor != "test-7" || atDeadline.CheckAt == nil || !atDeadline.CheckAt.Equal(checkAt)) {
+				t.Fatalf("lost active wait at stage deadline: %+v", atDeadline)
+			}
 			server.Close()
 			if err := store.Close(); err != nil {
 				t.Fatal(err)
@@ -223,6 +229,12 @@ func TestProgressRoundTrip(t *testing.T) {
 			}
 			if p := read(scenario); p.Stage != "tick" || !p.Deadline.Equal(start.Add(5*time.Minute)) {
 				t.Fatalf("stage changed after clock rollback: %+v", p)
+			}
+			if scenario == "overdue" {
+				now = checkAt
+				if p := read("overdue"); p.WaitingFor != "" || p.CheckAt != nil || p.VerifiedAt != nil {
+					t.Fatalf("expired wait after restart: %+v", p)
+				}
 			}
 			now = start.Add(48 * time.Minute)
 			if _, err := svc.CheckProgress(ctx); err != nil {
