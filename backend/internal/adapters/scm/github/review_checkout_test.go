@@ -9,8 +9,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
@@ -122,5 +124,54 @@ func TestCheckoutPermissionsLeaveSymlinkTargetsAlone(t *testing.T) {
 		if info, err := os.Stat(outside); err != nil || info.Mode().Perm()&0o200 == 0 {
 			t.Fatal("changed external file")
 		}
+	}
+}
+
+func TestReviewCheckoutCancelsFetchHelper(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX Git fixture")
+	}
+	bin, dir := t.TempDir(), t.TempDir()
+	// A transport helper inherits the output pipes even if Git itself exits.
+	const script = `#!/bin/sh
+if [ "$1" = init ]; then exit 0; fi
+if [ "$1" != fetch ]; then exit 1; fi
+sleep 4 &
+touch ../fetch-started
+wait
+`
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	source := CheckoutSource{DataDir: dir, Logger: slog.Default(), Tokens: StaticTokenSource("fixture")}
+	ref := ports.SCMPRRef{Repo: ports.SCMRepo{Provider: "github", Host: "github.com", Repo: "fork/repo", Owner: "fork", Name: "repo"}, URL: "https://github.com/fork/repo/pull/42", Number: 42}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := source.ReviewPatch(ctx, ref, strings.Repeat("a", 40), strings.Repeat("b", 40))
+		done <- err
+	}()
+	marker := filepath.Join(dir, "fetch-started")
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("fetch did not start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	start := time.Now()
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("cleanup waited for the fetch helper: %v", elapsed)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 || entries[0].Name() != "fetch-started" {
+		t.Fatalf("checkout leaked: %v %v", entries, err)
 	}
 }

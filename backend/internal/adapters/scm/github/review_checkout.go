@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
@@ -77,6 +78,9 @@ func (s CheckoutSource) verifiedPatch(ctx context.Context, ref ports.SCMPRRef, b
 	}()
 
 	if err := checkout(ctx, ref.Number, base, head, dir, remote, token); err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		return "", err
 	}
 	if permissions(root, false) != nil {
@@ -95,6 +99,9 @@ func (s CheckoutSource) verifiedPatch(ctx context.Context, ref ports.SCMPRRef, b
 func checkout(ctx context.Context, number int, base, head, dir, remote, token string) error {
 	git := func(args ...string) (string, error) {
 		cmd := process.CommandContext(ctx, "git", args...)
+		// Git transport helpers can keep the output pipes and checkout open.
+		process.ConfigureTreeCancellation(cmd)
+		cmd.WaitDelay = time.Second
 		cmd.Dir = dir
 		cmd.Env = []string{
 			"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_NOSYSTEM=1",
