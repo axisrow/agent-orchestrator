@@ -78,7 +78,7 @@ export type RunFileResolveDeps = {
 	isProcessAlive: (pid: number) => boolean;
 	probe: DaemonProber;
 	/** Foreign-daemon check (dev/bundled identity); returns a message, or null when it is ours. */
-	identityError: (probe: DaemonProbe) => string | null;
+	identityError: (probe: DaemonProbe, owner?: string) => string | null;
 };
 
 /**
@@ -100,7 +100,8 @@ export async function resolveDaemonFromRunFile(deps: RunFileResolveDeps): Promis
 	// at the wrong process — return null so the caller falls through to the port
 	// probe rather than trusting a stale handshake.
 	if (!health || health.pid !== info.pid) return null;
-	return readinessStatus(info.port, info.pid, health, probe, identityError);
+	const status = await readinessStatus(info.port, info.pid, health, probe, (ready) => identityError(ready, info.owner));
+	return { ...status, owner: info.owner || "headless" };
 }
 
 export type PortProbeResolveDeps = {
