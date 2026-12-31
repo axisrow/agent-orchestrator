@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/url"
@@ -13,6 +14,8 @@ import (
 	"unicode"
 
 	"github.com/spf13/cobra"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
 
 // The open host executes one assigned worker. The central allocator owns
@@ -28,9 +31,48 @@ type taskResult struct {
 	SuperAO    taskAcceptance `json:"superao"`
 }
 type taskAcceptance struct {
-	AssignmentID  string `json:"assignmentId,omitempty"`
-	VerifiedReady bool   `json:"verifiedReady"`
+	AssignmentID  string              `json:"assignmentId,omitempty"`
+	VerifiedReady bool                `json:"verifiedReady"`
+	Result        *taskReportedResult `json:"result,omitempty"`
 }
+
+// Independently queryable persisted evidence, not proof of artifact content
+// or acceptance. The stable report ID and output positions identify the
+// outputs in GET /reports; only a hash of the opaque reference is exported.
+type taskReportedResult struct {
+	ReportID         string                     `json:"reportId"`
+	ReportedAt       time.Time                  `json:"reportedAt"`
+	State            string                     `json:"state"`
+	DeliveryState    domain.ReportDeliveryState `json:"deliveryState"`
+	RecipientMissing bool                       `json:"recipientMissing"`
+	ArtifactOutputs  []taskArtifactOutput       `json:"artifactOutputs"`
+}
+type taskArtifactOutput struct {
+	OutputIndex     int    `json:"outputIndex"`
+	ReferenceSHA256 string `json:"referenceSha256"`
+}
+
+func taskResultFromReport(r sessionReport) *taskReportedResult {
+	if !validTerminalSession(r.ID) {
+		return nil
+	}
+	switch r.DeliveryState {
+	case domain.ReportPending, domain.ReportClaimed, domain.ReportAcknowledged, domain.ReportStale:
+	default:
+		return nil
+	}
+	out := &taskReportedResult{ReportID: r.ID, ReportedAt: r.CreatedAt, State: "reported_done", DeliveryState: r.DeliveryState, RecipientMissing: r.DeliveryState == domain.ReportPending && r.LastError == "project has no active orchestrator"}
+	for i, a := range r.Outputs {
+		if a.Kind == string(domain.ReportOutputArtifact) && strings.TrimSpace(a.Reference) != "" {
+			out.ArtifactOutputs = append(out.ArtifactOutputs, taskArtifactOutput{OutputIndex: i, ReferenceSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(a.Reference)))})
+		}
+	}
+	if len(out.ArtifactOutputs) == 0 {
+		return nil
+	}
+	return out
+}
+
 type taskCommandError struct {
 	code int
 	msg  string
@@ -46,7 +88,7 @@ type taskDelegateRequest struct {
 }
 
 func newTaskCommand(c *commandContext) *cobra.Command {
-	root := &cobra.Command{Use: "task", Short: "Execute and observe an assigned worker task", Long: "Execute a single assignment on this local host; the central allocator selects the host and issues the stable request ID. This is the worker-only upstream-compatible subset, not a local replacement for the allocator. Status done is limited to an acknowledged artifact completion report; code/PR results and independent acceptance are not established by this command."}
+	root := &cobra.Command{Use: "task", Short: "Execute and observe an assigned worker task", Long: "Execute a single assignment on this local host; the central allocator selects the host and issues the stable request ID. This is the worker-only upstream-compatible subset, not a local replacement for the allocator. Status done is limited to an acknowledged artifact completion report. JSON superao.result exposes a persisted artifact report independently of legacy delivery; code/PR results and independent acceptance are not established by this command."}
 	var project, agent, requestID, base string
 	var worker, wait, asJSON bool
 	var timeout time.Duration
@@ -193,13 +235,17 @@ func (c *commandContext) readAssignedTask(ctx context.Context, id string) (taskR
 	}
 	// Reuse the fork's existing conservative report/artifact outcome projection.
 	// Do not infer completion from an idle pane, a prompt ACK, or a PR status.
-	s.ReportedOutcome = "" // recompute from persisted reports, never trust a projected flag
-	rows := []sessionDTO{s}
-	c.addArtifactOutcomes(ctx, rows)
-	if rows[0].ReportedOutcome == "completed" {
-		r.Status = "done"
-		r.Reason = "acknowledged completion report with artifact; independent acceptance not verified"
-		return r, nil
+	if report, ok := c.readArtifactReports(ctx, []sessionDTO{s})[s.ID]; ok {
+		r.SuperAO.Result = taskResultFromReport(report)
+		if report.DeliveryState == domain.ReportAcknowledged {
+			r.Status = "done"
+			r.Reason = "acknowledged completion report with artifact; independent acceptance not verified"
+			return r, nil
+		}
+		if r.SuperAO.Result != nil {
+			r.Reason = "artifact completion report persisted; legacy delivery and independent acceptance not confirmed"
+			return r, nil
+		}
 	}
 	r.Status = "starting"
 	r.Reason = "no correlated completion or active work observed"
