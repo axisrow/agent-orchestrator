@@ -36,6 +36,34 @@ type PRReviewState struct {
 	PreviousRun *domain.ReviewRun `json:"previousRun,omitempty"`
 }
 
+// reviewIneligibility is derived only from the same current PR facts used by
+// the shared manual/automatic planner. It does not conflate CI or required
+// reviews with confirmed merge conflicts.
+type reviewIneligibility string
+
+const (
+	reviewEligible      reviewIneligibility = ""
+	reviewMissingFacts  reviewIneligibility = "missing_facts"
+	reviewClosed        reviewIneligibility = "closed"
+	reviewDraft         reviewIneligibility = "draft"
+	reviewMergeConflict reviewIneligibility = "merge_conflict"
+)
+
+func prReviewIneligibility(pr domain.PullRequest) reviewIneligibility {
+	switch {
+	case pr.URL == "" || pr.HeadSHA == "":
+		return reviewMissingFacts
+	case pr.Merged || pr.Closed:
+		return reviewClosed
+	case pr.Draft:
+		return reviewDraft
+	case pr.Mergeability == domain.MergeConflicting:
+		return reviewMergeConflict
+	default:
+		return reviewEligible
+	}
+}
+
 // Plan computes per-PR review work from the currently observed PRs and existing
 // review runs for explicit triggers and the API read model.
 func Plan(prs []domain.PullRequest, runs []domain.ReviewRun) []PRReviewState {
@@ -52,7 +80,7 @@ func Plan(prs []domain.PullRequest, runs []domain.ReviewRun) []PRReviewState {
 		if run, ok := latestCompletedRun(runs, review.PRURL, review.TargetSHA, false); ok {
 			review.PreviousRun = &run
 		}
-		if pr.URL == "" || pr.HeadSHA == "" || pr.Merged || pr.Closed || pr.Draft || pr.Mergeability == domain.MergeConflicting {
+		if prReviewIneligibility(pr) != reviewEligible {
 			review.Status = ReviewStateIneligible
 			if run, ok := latest[review.PRURL+"\x00"+review.TargetSHA]; ok {
 				review.LatestRun = &run

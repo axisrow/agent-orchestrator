@@ -3493,31 +3493,68 @@ func TestExplicitReviewSkipsDraftAndConflictingPRs(t *testing.T) {
 			name         string
 			draft        bool
 			mergeability domain.Mergeability
+			reason       string
 		}{
-			{name: "draft", draft: true},
-			{name: "conflicting", mergeability: domain.MergeConflicting},
+			{name: "draft", draft: true, reason: "is a draft; mark it Ready for review first"},
+			{name: "conflicting", mergeability: domain.MergeConflicting, reason: "has merge conflicts; resolve them and push the updated head before review"},
 		} {
-			t.Run(string(source)+"/"+state.name, func(t *testing.T) {
-				store := &fakeStore{}
-				launcher := &fakeLauncher{handle: "review-mer-1", alive: true}
-				prs := prAt("sha1")
-				prs.prs[0].Draft = state.draft
-				prs.prs[0].Mergeability = state.mergeability
-				eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prs, fakeProjects{}, launcher)
-				opts := TriggerOptions{Source: source, Rerun: true}
-				res, err := eng.TriggerWithOptions(context.Background(), "mer-1", opts)
-				var wantErr error
-				if source == domain.ReviewTriggerAgent {
-					wantErr = ErrInvalid
-				}
-				if !errors.Is(err, wantErr) {
-					t.Fatalf("rerun error = %v, want %v", err, wantErr)
-				}
-				if res.Created || len(res.CreatedRuns) != 0 || len(store.runs) != 0 || launcher.spawned || launcher.notified {
-					t.Fatalf("explicit review started for ineligible PR: result=%+v runs=%+v launcher=%+v error=%v", res, store.runs, launcher, err)
-				}
-			})
+			for _, rerun := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/rerun=%t", source, state.name, rerun), func(t *testing.T) {
+					store := &fakeStore{}
+					launcher := &fakeLauncher{handle: "review-mer-1", alive: true}
+					prs := prAt("sha1")
+					prs.prs[0].Draft = state.draft
+					prs.prs[0].Mergeability = state.mergeability
+					eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prs, fakeProjects{}, launcher)
+					opts := TriggerOptions{Source: source, Rerun: rerun}
+					res, err := eng.TriggerWithOptions(context.Background(), "mer-1", opts)
+					if !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), fmt.Sprintf("PR #%d %s", prs.prs[0].Number, state.reason)) {
+						t.Fatalf("explicit review error = %v, want actionable %q", err, state.reason)
+					}
+					if res.Created || len(res.CreatedRuns) != 0 || len(store.runs) != 0 || store.upsertCalls != 0 || launcher.spawned || launcher.notified {
+						t.Fatalf("explicit review started for ineligible PR: result=%+v runs=%+v launcher=%+v error=%v", res, store.runs, launcher, err)
+					}
+				})
+			}
 		}
+	}
+}
+
+func TestBlockedPRReviewReasonPreservesMixedEligibleBatch(t *testing.T) {
+	prs := []domain.PullRequest{
+		withDraft(planPR("pr1", 1, "sha1")),
+		withMergeability(planPR("pr2", 2, "sha2"), domain.MergeConflicting),
+	}
+	if got := blockedPRReviewReason(prs); !strings.Contains(got, "PR #1 is a draft") || !strings.Contains(got, "PR #2 has merge conflicts") {
+		t.Fatalf("blocked batch reason = %q", got)
+	}
+	prs = append(prs, withMergeability(planPR("pr3", 3, "sha3"), domain.MergeBlocked))
+	if got := blockedPRReviewReason(prs); got != "" {
+		t.Fatalf("eligible batch was blocked: %q", got)
+	}
+}
+
+func TestReviewResumesOnNewCleanHeadWithPendingCI(t *testing.T) {
+	prs := prAt("sha1")
+	prs.prs[0].Mergeability = domain.MergeConflicting
+	store := &fakeStore{runs: []domain.ReviewRun{{
+		ID: "approved-old", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode,
+		PRURL: prs.prs[0].URL, TargetSHA: "sha1", Status: domain.ReviewRunComplete,
+		Verdict: domain.VerdictApproved,
+	}}}
+	launcher := &fakeLauncher{handle: "review-mer-1"}
+	eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prs, fakeProjects{}, launcher)
+	opts := TriggerOptions{Source: domain.ReviewTriggerManual}
+	blocked, err := eng.TriggerWithOptions(context.Background(), "mer-1", opts)
+	if !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "has merge conflicts") || blocked.Created || launcher.spawned || len(store.runs) != 1 {
+		t.Fatalf("conflicting head = %+v, error=%v, runs=%+v", blocked, err, store.runs)
+	}
+	prs.prs[0].HeadSHA = "sha2"
+	prs.prs[0].Mergeability = domain.MergeMergeable
+	prs.prs[0].CI = domain.CIPending
+	started, err := eng.TriggerWithOptions(context.Background(), "mer-1", opts)
+	if err != nil || !started.Created || started.Run.TargetSHA != "sha2" || len(store.runs) != 2 || !launcher.spawned {
+		t.Fatalf("clean new head with pending CI = %+v, error=%v, runs=%+v", started, err, store.runs)
 	}
 }
 
