@@ -2,6 +2,7 @@ package lifecycle
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -87,7 +88,7 @@ func TestNetworkRecoveryAdmission(t *testing.T) {
 
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	if ok, err := m.CanReconcileNetworkFailure(cancelled, c, p); ok || err != context.Canceled {
+	if ok, err := m.CanReconcileNetworkFailure(cancelled, c, p); ok || !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled: got %v, %v", ok, err)
 	}
 	for name, change := range map[string]func(*domain.SessionRecord){
@@ -171,6 +172,11 @@ func TestNetworkRecoveryClaimSurvivesRestart(t *testing.T) {
 	}
 
 	proof.RouteReady = true
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if id, err := m.ClaimNetworkRecovery(cancelled, c, proof); id != "" || !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled claim: delivery %q, err %v", id, err)
+	}
 	delivery := claim("fresh DNS and route evidence", true)
 	claim("repeated event", false)
 	m = restartQuotaManager(t, st, d, c.SessionID)
