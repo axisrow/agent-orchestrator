@@ -1,6 +1,6 @@
 import type { SessionPRSummary } from "../hooks/useSessionScmSummary";
 import { sortedPRs, type PRState, type PullRequestFacts, type WorkspaceSession } from "../types/workspace";
-import type { PRReviewState } from "./session-reviews";
+import type { PRReviewState, ReviewRunFacts } from "./session-reviews";
 import { formatTimeTerse } from "./format-time";
 import { appI18n, type PluralMessageKey } from "../i18n";
 import type {
@@ -177,6 +177,7 @@ export function prStatusRows(pr: SessionPRSummary): PRStatusRow[] {
  */
 export function prCardPresentation(pr: SessionPRSummary, aoReview?: PRReviewState): PRCardPresentation {
 	const stale = prFactsStale(pr);
+	const aoHold = aoReviewHoldsMerge(pr, aoReview);
 	let primary: PRCardStatus;
 	if (pr.state === "merged") {
 		primary = cardStatus("lifecycle", "pr.card.merged", "success");
@@ -210,6 +211,10 @@ export function prCardPresentation(pr: SessionPRSummary, aoReview?: PRReviewStat
 		);
 	} else if (pr.state === "draft") {
 		primary = cardStatus("lifecycle", "pr.card.draft", "neutral");
+	} else if (aoHold === "changes_requested") {
+		// The provider is satisfied and only AO's standing verdict holds the merge
+		// (issue #514): the headline says so instead of "Ready to merge".
+		primary = cardStatus("merge", "pr.card.mergeBlocked", "warning");
 	} else if (pr.mergeability.state === "mergeable") {
 		primary = cardStatus("merge", "pr.card.readyToMerge", "success");
 	} else if (pr.review.decision === "approved") {
@@ -321,7 +326,7 @@ export function prCardPresentation(pr: SessionPRSummary, aoReview?: PRReviewStat
 		// on "only": behind_base, ci_failing or discussions_unresolved beside
 		// "draft" keep the plain not-mergeable verdict, matching the merge row
 		// that links those reasons. An empty list (older daemons) passes.
-		const draftOnlyBlocker = pr.state === "draft"
+		const providerOnlyBlocksDraft = pr.state === "draft"
 			&& !checkingReadiness
 			&& reviewAllowsMerge(pr.review.decision)
 			&& !pr.review.hasUnresolvedHumanComments
@@ -329,12 +334,30 @@ export function prCardPresentation(pr: SessionPRSummary, aoReview?: PRReviewStat
 			&& pr.mergeability.state !== "conflicting"
 			&& visibleMergeReasons(pr).every((reason) => reason === "draft")
 			&& (pr.ci.state === "passing" || pr.ci.state === "none");
+		if (providerOnlyBlocksDraft) {
+			// A provider decision of "none" waives a requirement, it isn't an
+			// approval. Only an existing AO hold can require a re-review.
+			const approved = aoApprovedHead(pr, aoReview);
+			const pendingVerdict = aoReview && aoReview.status !== "ineligible" && !approved
+				&& (aoReview.status !== "needs_review" || aoReview.latestRun || aoReview.previousRun);
+			if (aoHold || pendingVerdict) {
+				return { primary, supporting, statusRows, readiness: {
+					label: appI18n.t(aoHold ? "pr.merge.notMergeableYet" : "pr.card.draft"),
+					detail: aoHold === "changes_requested" ? appI18n.t("pr.merge.reasonAoChangesRequested")
+						: aoHold === "running" ? undefined : appI18n.t("inspector.review.runLatest"),
+					tone: aoHold === "changes_requested" ? "warning" : "neutral",
+				} };
+			}
+			return { primary, supporting, statusRows, readiness: {
+				label: appI18n.t("pr.merge.draftOnlyBlocker"),
+				detail: approved || pr.review.decision === "approved" ? appI18n.t("pr.merge.draftOnlyBlockerDetail") : undefined,
+				tone: "neutral",
+			} };
+		}
 		return { primary, supporting, statusRows, readiness: {
-			label: appI18n.t(draftOnlyBlocker ? "pr.merge.draftOnlyBlocker" : checkingReadiness ? "pr.merge.checkingReadiness" : mergeable ? "pr.merge.mergeable" : "pr.merge.notMergeableYet"),
-			detail: draftOnlyBlocker
-				? appI18n.t("pr.merge.draftOnlyBlockerDetail")
-				: checkingReadiness ? appI18n.t("pr.merge.checkingDetail") : mergeReadinessDetail(pr),
-			tone: draftOnlyBlocker ? "neutral" : checkingReadiness ? "neutral" : mergeable ? "success" : "error",
+			label: appI18n.t(checkingReadiness ? "pr.merge.checkingReadiness" : mergeable ? "pr.merge.mergeable" : "pr.merge.notMergeableYet"),
+			detail: checkingReadiness ? appI18n.t("pr.merge.checkingDetail") : mergeReadinessDetail(pr, aoHold === "changes_requested"),
+			tone: checkingReadiness ? "neutral" : mergeable ? "success" : "error",
 			breathe: checkingReadiness,
 		} };
 	}
@@ -366,7 +389,11 @@ function cardStatus(
 		| "pr.card.reviewStatus"
 		| "pr.card.aoReviewApproved"
 		| "pr.card.aoReviewChangesRequested"
+		| "pr.card.aoReviewFailed"
+		| "pr.card.aoReviewCancelled"
+		| "pr.card.aoReviewQueued"
 		| "pr.card.aoReviewRunning"
+		| "pr.card.aoReviewStalled"
 		| "pr.card.aoReviewOutdated"
 		| "pr.facts.stale",
 	tone: PRDisplayTone,
@@ -420,11 +447,23 @@ export function prCanMerge(pr: SessionPRSummary, aoReview?: PRReviewState): bool
 		pr.mergeability.state === "mergeable" &&
 		reviewAllowsMerge(pr.review.decision) &&
 		!pr.review.hasUnresolvedHumanComments &&
-		// An AO review pass still running against this head holds the merge gate
-		// the same way the daemon's status gate does (#335): no Ready to merge
-		// while it works, whatever the provider facts say.
-		aoReview?.status !== "running"
+		// No AO review verdict holds the merge (#335, issue #514).
+		!aoReviewHoldsMerge(pr, aoReview)
 	);
+}
+
+// An AO review pass still running against this head holds the merge gate the
+// same way the daemon's status gate does (#335): no Ready to merge while it
+// works, whatever the provider facts say. So does a changes_requested verdict
+// that no later review has lifted (issue #514): the verdict follows the PR
+// across pushes, so a head no review has run against inherits it, and a pushed
+// fix does not reopen the gate by itself.
+function aoReviewHoldsMerge(pr: SessionPRSummary, ao: PRReviewState | undefined): "running" | "changes_requested" | undefined {
+	if (ao?.status === "running") return "running";
+	if (ao?.status === "changes_requested") return "changes_requested";
+	return ao?.status === "needs_review" && outdatedAoRun(pr, ao)?.verdict === "changes_requested"
+		? "changes_requested"
+		: undefined;
 }
 
 function reviewAllowsMerge(decision: SessionPRSummary["review"]["decision"]): boolean {
@@ -500,42 +539,73 @@ function aoRunStale(pr: SessionPRSummary, targetSha: string | undefined): boolea
 	return Boolean(targetSha && pr.headSha && targetSha.toLowerCase() !== pr.headSha.toLowerCase());
 }
 
+function aoApprovedHead(pr: SessionPRSummary, ao: PRReviewState | undefined): boolean {
+	const run = ao?.latestRun;
+	return ao?.status === "up_to_date" && run?.verdict === "approved"
+		&& (run.status === "complete" || run.status === "delivered")
+		&& Boolean(pr.headSha && run.targetSha && !aoRunStale(pr, run.targetSha));
+}
+
 function aoReviewCardRow(pr: SessionPRSummary, ao: PRReviewState | undefined): PRCardStatus | undefined {
 	if (!ao) return undefined;
 	// `ao_review` keeps this row's React key and reviewDetailsAction handling
 	// distinct from the GitHub review-decision row above.
 	const latestStale = aoRunStale(pr, ao.latestRun?.targetSha);
-	if (ao.status === "running" && !latestStale) {
-		return cardStatus("ao_review", "pr.card.aoReviewRunning", "neutral", undefined, [], undefined, true, ao.latestRun?.createdAt);
+	if (ao.status === "needs_review" && ao.stalled && !latestStale) {
+		return cardStatus("ao_review", "pr.card.aoReviewStalled", "warning");
 	}
-	if (ao.status === "up_to_date" && !latestStale) {
+	if (ao.status === "running" && !latestStale) {
+		if (ao.latestRun && !ao.latestRun.startedAt) return cardStatus("ao_review", "pr.card.aoReviewQueued", "passive");
+		return cardStatus("ao_review", "pr.card.aoReviewRunning", "neutral", undefined, [], undefined, true, ao.latestRun?.startedAt ?? undefined);
+	}
+	if (pr.state === "draft" && !latestStale && ao.status === "needs_review") {
+		if (ao.latestRun?.status === "failed") return cardStatus("ao_review", "pr.card.aoReviewFailed", "warning");
+		if (ao.latestRun?.status === "cancelled") return cardStatus("ao_review", "pr.card.aoReviewCancelled", "neutral");
+	}
+	if (pr.state === "draft" ? aoApprovedHead(pr, ao) : ao.status === "up_to_date" && !latestStale) {
 		return cardStatus("ao_review", "pr.card.aoReviewApproved", "success");
 	}
 	if (ao.status === "changes_requested" && !latestStale) {
 		return cardStatus("ao_review", "pr.card.aoReviewChangesRequested", "warning");
 	}
 	// A completed verdict against an older head: show it as outdated, never as
-	// current. `previousRun` is the plan's freshest completed verdict on some
-	// other head; a locally-stale latestRun wins because it is the newer one.
-	const outdated = latestStale ? ao.latestRun : ao.previousRun;
+	// current.
+	const outdated = outdatedAoRun(pr, ao);
 	if (outdated?.verdict === "approved" || outdated?.verdict === "changes_requested") {
 		return cardStatus(
 			"ao_review",
 			"pr.card.aoReviewOutdated",
-			"passive",
+			// A stale changes_requested still holds the merge gate, so it is not
+			// a passive leftover (issue #514).
+			outdated.verdict === "changes_requested" ? "warning" : "passive",
 			appI18n.t(outdated.verdict === "approved" ? "pr.card.aoReviewApproved" : "pr.card.aoReviewChangesRequested"),
 		);
 	}
 	return undefined;
 }
 
+// A stalled rerun can retain a verdict for this same head in previousRun.
+// Otherwise a push can make latestRun stale; only a completed verdict can
+// supersede the planner’s previousRun.
+function outdatedAoRun(pr: SessionPRSummary, ao: PRReviewState): ReviewRunFacts | undefined {
+	const run = ao.latestRun;
+	if (!ao.stalled && run && aoRunStale(pr, run.targetSha)
+		&& (run.status === "complete" || run.status === "delivered")
+		&& (run.verdict === "approved" || run.verdict === "changes_requested")) {
+		return run;
+	}
+	return ao.previousRun;
+}
+
 // The status rows above the verdict already show the conflict, checks, and
 // review facts once each, so the verdict detail carries only what is not
 // visible elsewhere on the card.
-function mergeReadinessDetail(pr: SessionPRSummary): string | undefined {
+function mergeReadinessDetail(pr: SessionPRSummary, aoChangesRequested: boolean): string | undefined {
 	if (pr.mergeability.state === "conflicting") return undefined;
 	if (pr.review.hasUnresolvedHumanComments) return appI18n.t("pr.merge.reasonComments");
 	if (pr.mergeability.state !== "mergeable") return providerBlockedDetail(pr);
+	// The last thing left holding the merge: AO's verdict, and what lifts it.
+	if (aoChangesRequested) return appI18n.t("pr.merge.reasonAoChangesRequested");
 	return undefined;
 }
 

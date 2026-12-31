@@ -16,6 +16,7 @@ var plans = []Plan{
 	piLoginPlan(),
 	plan("agy", "Log in to Agy", []string{"agy"}, "Native first-run browser sign-in", "https://github.com/google-antigravity/antigravity-cli"),
 	ompLoginPlan(),
+	plan("grok", "Log in to Grok Build", []string{"grok", "--no-auto-update", "login"}, "Use Grok Build account sign-in", "https://docs.x.ai/build/overview"),
 }
 
 // piLoginPlan opens Pi's TUI and injects /login automatically; Pi has no

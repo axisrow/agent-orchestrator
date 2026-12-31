@@ -903,6 +903,16 @@ WHERE conversation_turns.conversation_id = sqlc.arg(conversation_id)
   ))
 ORDER BY conversation_turns.requested_at, conversation_turns.rowid;
 
+-- name: ListTurnsForSession :many
+-- Read-only session-level report input: every durable turn this session
+-- handled, across its conversations and branches, oldest first. Rolled-back
+-- turns stay out: the agent does not remember that work, and the report must
+-- not resurrect it.
+SELECT conversation_turns.* FROM conversation_turns
+WHERE conversation_turns.handled_by_session_id = sqlc.arg(session_id)
+  AND conversation_turns.rolled_back_at IS NULL
+ORDER BY conversation_turns.requested_at, conversation_turns.rowid;
+
 -- The latest non-discarded turn uses the same active lineage and ordering as
 -- SelectConversationTurns, independently of where late timeline items occur.
 -- name: SelectLatestConversationTurn :one
@@ -1710,6 +1720,14 @@ SELECT CAST(retry_of_turn_id AS TEXT) AS retry_of_turn_id
 FROM conversation_turns
 WHERE conversation_id = sqlc.arg(conversation_id)
   AND retry_of_turn_id IS NOT NULL;
+
+-- What prompted each turn, independent of timeline pagination: a page boundary
+-- must not erase the fact that a turn was started by a human or an event.
+-- name: SelectConversationTurnPromptOrigins :many
+SELECT DISTINCT CAST(turn_id AS TEXT) AS turn_id, origin
+FROM conversation_messages
+WHERE conversation_id = sqlc.arg(conversation_id)
+  AND turn_id IS NOT NULL AND role = 'user' AND origin IN ('human', 'automation');
 
 -- name: SelectConversationQueuedEditDelivery :one
 SELECT request_hash FROM conversation_queued_edit_deliveries

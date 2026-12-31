@@ -1097,6 +1097,22 @@ func (s *Store) ConversationForSession(
 	return conversationToDomain(row), nil
 }
 
+// ListTurnsForSession reads every durable turn the session handled, across
+// its conversations and branches, oldest first, rolled-back turns excluded.
+// Read-only report input: nothing here aggregates or writes; the same
+// turnToDomain mapping the conversation timeline uses keeps one row shape.
+func (s *Store) ListTurnsForSession(ctx context.Context, session domain.SessionID) ([]domain.ConversationTurn, error) {
+	rows, err := s.qr.ListTurnsForSession(ctx, session)
+	if err != nil {
+		return nil, fmt.Errorf("list turns for session %s: %w", session, err)
+	}
+	out := make([]domain.ConversationTurn, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, turnToDomain(row))
+	}
+	return out, nil
+}
+
 // ListInterruptedSessions reports which of the given sessions had their latest
 // Chat turn interrupted by the person. Sessions without a Chat conversation are
 // absent from the result.
@@ -2095,6 +2111,27 @@ func (s *Store) ConversationAccount(ctx context.Context, conversationID string) 
 		return nil, err
 	}
 	return conversationToDomain(row).Account, nil
+}
+
+// HasVerifiedLaunchRetryTurn reports durable provider success after a retry was
+// launched, on its exact controller generation and the current active branch.
+// Missing retry identity or time is not proof; a database error is surfaced.
+// This is an evidence read only: it does not clear account or retry state.
+func (s *Store) HasVerifiedLaunchRetryTurn(ctx context.Context, conversationID string, sessionID domain.SessionID, generation string, after time.Time) (bool, error) {
+	if sessionID == "" || strings.TrimSpace(generation) == "" || after.IsZero() {
+		return false, nil
+	}
+	turn, err := s.conversationReader(ctx).SelectVerifiedAuthenticationTurn(ctx, gen.SelectVerifiedAuthenticationTurnParams{
+		ConversationID: conversationID, Generation: generation, ProviderTurnID: "",
+		AfterAt: timeToNullTime(after),
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return turn.HandledBySessionID == sessionID && !turn.HandledByReviewID.Valid, nil
 }
 
 // ReconcileConversationAuthentication clears a demand only from durable provider
@@ -3476,6 +3513,10 @@ func (s *Store) LoadConversationSnapshotPage(
 	if err != nil {
 		return ConversationSnapshot{}, err
 	}
+	turnSources, err := s.conversationTurnSources(ctx, conversationID)
+	if err != nil {
+		return ConversationSnapshot{}, err
+	}
 
 	snapshot := ConversationSnapshot{
 		Conversation:                     conversationToDomain(conv),
@@ -3493,6 +3534,7 @@ func (s *Store) LoadConversationSnapshotPage(
 		}
 		turn := turnToDomain(row)
 		turn.HasRetryAttempt = retriedSources[turn.ID]
+		turn.Source = turnSources[turn.ID]
 		presentation.filterInactiveProviderTurn(&turn)
 		snapshot.Turns = append(snapshot.Turns, turn)
 	}
@@ -3611,6 +3653,10 @@ func (s *Store) LoadConversationSnapshot(
 	if err != nil {
 		return ConversationSnapshot{}, err
 	}
+	turnSources, err := s.conversationTurnSources(ctx, conversationID)
+	if err != nil {
+		return ConversationSnapshot{}, err
+	}
 	// Messages and activities exclude anything attached to a rolled-back turn: the
 	// agent has forgotten those, and a timeline that still showed them would be
 	// describing a conversation the agent is not in.
@@ -3635,6 +3681,7 @@ func (s *Store) LoadConversationSnapshot(
 	for _, row := range turnRows {
 		turn := turnToDomain(row)
 		turn.HasRetryAttempt = retriedSources[turn.ID]
+		turn.Source = turnSources[turn.ID]
 		presentation.filterInactiveProviderTurn(&turn)
 		snapshot.Turns = append(snapshot.Turns, turn)
 	}
@@ -3645,6 +3692,27 @@ func (s *Store) LoadConversationSnapshot(
 		snapshot.Activities = append(snapshot.Activities, activityToDomain(row))
 	}
 	return snapshot, nil
+}
+
+// conversationTurnSources attributes each turn to the durable prompt that
+// started it, independent of timeline pagination. A human prompt wins over an
+// automation one; a turn with neither stays out of the map and reads as unknown.
+func (s *Store) conversationTurnSources(ctx context.Context, conversationID string) (map[string]domain.TurnSource, error) {
+	rows, err := s.qr.SelectConversationTurnPromptOrigins(ctx, conversationID)
+	if err != nil {
+		return nil, fmt.Errorf("select conversation turn prompt origins: %w", err)
+	}
+	sources := make(map[string]domain.TurnSource, len(rows))
+	for _, row := range rows {
+		if row.Origin == domain.MessageOriginHuman {
+			sources[row.TurnID] = domain.TurnSourceHuman
+			continue
+		}
+		if sources[row.TurnID] == "" {
+			sources[row.TurnID] = domain.TurnSourceEvent
+		}
+	}
+	return sources, nil
 }
 
 func (s *Store) conversationRetriedSources(ctx context.Context, conversationID string) (map[string]bool, error) {

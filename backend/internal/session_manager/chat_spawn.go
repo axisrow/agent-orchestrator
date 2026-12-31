@@ -10,6 +10,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/harnessendpoint"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
@@ -112,6 +113,9 @@ func (m *Manager) runBackgroundTask(ctx context.Context, id domain.SessionID, sy
 }
 
 func (m *Manager) runRecordBackgroundTask(ctx context.Context, rec domain.SessionRecord, systemPrompt, prompt string, run func(context.Context, domain.AgentHarness, ports.ChatStartConfig, string) (string, error)) (string, error) {
+	if rec.IsManualClaude() {
+		return "", ports.ErrAgentAuthRequired
+	}
 	releaseHarness, err := m.beginHarnessUse(rec.Harness)
 	if err != nil {
 		return "", err
@@ -137,6 +141,25 @@ func (m *Manager) runRecordBackgroundTask(ctx context.Context, rec domain.Sessio
 		Model: rec.Metadata.Model, Effort: rec.Metadata.Effort, Permissions: backgroundTaskPermissions(rec.Harness),
 	}
 	env := m.runtimeEnv(rec.ID, rec.ProjectID, rec.IssueID, nil)
+	if m.endpoints != nil && rec.Harness == domain.HarnessClaudeCode {
+		status, err := m.endpoints.Status(string(rec.Harness))
+		if err != nil {
+			return "", err
+		}
+		if status.Configured {
+			project, err := m.loadProject(ctx, rec.ProjectID)
+			if err != nil {
+				return "", err
+			}
+			role := effectiveAgentConfig(rec.Harness, rec.Kind, project.Config)
+			if !harnessendpoint.UsesHostDefault("", project.ID, nil, mergeEnv(project.Config.Env, role.Env)) {
+				return "", ports.ErrAgentAuthRequired
+			}
+			if err := m.applyLaunchProvider(ctx, env, project, rec.Kind, rec.Harness, config); err != nil {
+				return "", err
+			}
+		}
+	}
 	if m.agents != nil {
 		if agent, found := m.agents.Agent(rec.Harness); found {
 			m.augmentAgentRuntimeEnv(agent, env)
@@ -226,7 +249,6 @@ func (m *Manager) launchChatController(ctx context.Context, in chatSpawn) (domai
 	// minted inside its per-session launch gate and is never cached for reuse.
 	// Role-level Env overlays the project's, matching the terminal launch.
 	env := m.runtimeEnv(id, in.record.ProjectID, in.record.IssueID, mergeEnv(in.project.Config.Env, agentConfig.Env))
-	m.applyRoleProviderPin(ctx, env, in.project.ID, in.cfg.Kind, in.project.Config)
 	if agent, ok := m.agents.Agent(in.cfg.Harness); ok {
 		m.augmentAgentRuntimeEnv(agent, env)
 		// Chat launches go through the same workspace preparation as terminal
@@ -244,6 +266,7 @@ func (m *Manager) launchChatController(ctx context.Context, in chatSpawn) (domai
 		controllerCommitted bool
 		completionErr       error
 	)
+	stampURL, stampModel := stampSessionProvider(ctx, in.workspace.Path, env)
 	_, err = m.chat.StartChat(ctx, ChatStart{
 		SessionID:               id,
 		ProjectID:               in.cfg.ProjectID,
@@ -266,7 +289,10 @@ func (m *Manager) launchChatController(ctx context.Context, in chatSpawn) (domai
 			if prepareErr != nil {
 				return nil, fmt.Errorf("%w: %w", ErrSpawnBrowser, prepareErr)
 			}
-			m.applyRoleProviderPin(launchCtx, launchEnv, in.project.ID, in.record.Kind, in.project.Config)
+			if err := m.applyLaunchProvider(launchCtx, launchEnv, in.project, in.record.Kind, in.cfg.Harness, agentConfig); err != nil {
+				return nil, err
+			}
+			stampURL, stampModel = stampSessionProvider(launchCtx, in.workspace.Path, launchEnv)
 			if agent, ok := m.agents.Agent(in.cfg.Harness); ok {
 				m.augmentAgentRuntimeEnv(agent, launchEnv)
 			}
@@ -292,7 +318,7 @@ func (m *Manager) launchChatController(ctx context.Context, in chatSpawn) (domai
 				Model:                     agentConfig.Model,
 				Effort:                    agentConfig.Effort,
 			}
-			metadata.ProviderBaseURL, metadata.ProviderModel = stampSessionProvider(ctx, in.workspace.Path, env)
+			metadata.ProviderBaseURL, metadata.ProviderModel = stampURL, stampModel
 			committedConversation, commitErr := m.markChatControllerSpawned(
 				ctx, id, metadata, started.Conversation, started.ProviderBoundary,
 				started.CommitProviderHistory, nil, started.LiveReconnect,
@@ -526,7 +552,6 @@ func (m *Manager) resumeChatControllerWithWorkspace(
 		return RestoreResult{}, relaunchFailed("workspace roots", fmt.Errorf("%s %s: workspace roots: %w", operation, rec.ID, err))
 	}
 	env := m.runtimeEnv(rec.ID, rec.ProjectID, rec.IssueID, mergeEnv(project.Config.Env, agentConfig.Env))
-	m.applyRoleProviderPin(ctx, env, project.ID, rec.Kind, project.Config)
 	if agent, ok := m.agents.Agent(rec.Harness); ok {
 		m.augmentAgentRuntimeEnv(agent, env)
 	}
@@ -569,6 +594,7 @@ func (m *Manager) resumeChatControllerWithWorkspace(
 		awakeTarget = &target
 	}
 	var completionErr error
+	stampURL, stampModel := rec.Metadata.ProviderBaseURL, rec.Metadata.ProviderModel
 	_, err = m.chat.StartChat(ctx, ChatStart{
 		AwakeReconnectTarget:    awakeTarget,
 		ReconnectOnly:           reconnectOnly,
@@ -593,7 +619,10 @@ func (m *Manager) resumeChatControllerWithWorkspace(
 			if prepareErr != nil {
 				return nil, prepareErr
 			}
-			m.applyRoleProviderPin(launchCtx, launchEnv, project.ID, rec.Kind, project.Config)
+			if err := m.applyLaunchProvider(launchCtx, launchEnv, project, rec.Kind, rec.Harness, agentConfig); err != nil {
+				return nil, err
+			}
+			stampURL, stampModel = stampSessionProvider(launchCtx, ws.Path, launchEnv)
 			if agent, ok := m.agents.Agent(rec.Harness); ok {
 				m.augmentAgentRuntimeEnv(agent, launchEnv)
 			}
@@ -632,7 +661,7 @@ func (m *Manager) resumeChatControllerWithWorkspace(
 			// A fresh generation per launch: events still arriving from the
 			// controller this one replaced carry the old one and are rejected.
 			metadata.ControllerGeneration = started.ControllerGeneration
-			metadata.ProviderBaseURL, metadata.ProviderModel = stampSessionProvider(ctx, ws.Path, env)
+			metadata.ProviderBaseURL, metadata.ProviderModel = stampURL, stampModel
 
 			committedConversation, commitErr := m.markChatControllerSpawned(
 				ctx, rec.ID, metadata, started.Conversation, started.ProviderBoundary,

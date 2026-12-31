@@ -1,0 +1,19 @@
+{
+	"questions": {
+		"users": "Who will use this?",
+		"behavior": "What should they be able to do first?",
+		"acceptance": "What observable check would demonstrate success?",
+		"scale": "Is this a small experiment or a substantial project?",
+		"workers": "How many workers are needed?",
+		"externalEffects": "Are external or irreversible effects required?",
+		"constraints": "What constraints or architectural limits apply?"
+	},
+	"lightweight": { "scale": "small", "workers": 1, "externalEffects": false },
+	"reuseOrder": ["fork", "upstream", "oss", "platform"],
+	"oss": {
+		"minimumStars": 1,
+		"licenses": ["MIT", "Apache-2.0"],
+		"maximumInactiveDays": 30,
+		"evidence": ["compatibility", "maintenance", "maintainers", "alternatives"]
+	}
+}

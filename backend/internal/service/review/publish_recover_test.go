@@ -330,7 +330,7 @@ func TestRestartBudgetExhaustedKeepsManualRecovery(t *testing.T) {
 		return run
 	}())
 	pub := &fakeGitHubProvider{respondFrom: 0}
-	svc := autoTestService(t, st, pub)
+	svc := autoTestServiceWithRefresher(t, st, pub, stubRefresher{})
 
 	if err := svc.RecoverUncertainPublications(context.Background()); err != nil {
 		t.Fatalf("RecoverUncertainPublications: %v", err)
@@ -369,7 +369,7 @@ func TestConcurrentRecoveryAndRetryPublishOnce(t *testing.T) {
 		return run
 	}())
 	pub := &retryGatePublisher{release: make(chan struct{}), started: make(chan struct{})}
-	svc := autoTestService(t, st, pub)
+	svc := autoTestServiceWithRefresher(t, st, pub, stubRefresher{})
 
 	errs := make(chan error, 3)
 	for i := 0; i < 2; i++ {

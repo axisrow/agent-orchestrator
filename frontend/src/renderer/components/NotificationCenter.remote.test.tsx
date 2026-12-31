@@ -21,7 +21,7 @@ const mocks = vi.hoisted(() => ({
 /**
  * Default fixtures are `needs_input`: an unresolved needs_input row holds the
  * pending-input exemption (fork issue #376) and never clears on the panel
- * opening, so the ack-routing tests build `stuck_delivery` rows — an ackable
+ * opening, so the ack-routing tests build `orphan_workers` rows — an ackable
  * decision class — while the restore-gating test keeps the needs_input
  * semantics it pins.
  */
@@ -52,7 +52,7 @@ let remoteSessionsReady = true;
 let remoteWorkspaceFailed = false;
 let remoteTerminatedA = false;
 let remoteErrorB = false;
-const ackable = (title: string) => notification(title, "stuck_delivery");
+const ackable = (title: string) => notification(title, "orphan_workers");
 const page = (item: NotificationDTO): NotificationsPage => ({
 	notifications: [item], unreadCount: 1, unresolvedCount: 1,
 });
@@ -88,7 +88,8 @@ vi.mock("../hooks/useRemoteNotifications", async (importOriginal) => ({
 		],
 	}),
 }));
-vi.mock("../hooks/useWorkspaceQuery", () => ({
+vi.mock("../hooks/useWorkspaceQuery", async (importOriginal) => ({
+	...await importOriginal<typeof import("../hooks/useWorkspaceQuery")>(),
 	useWorkspaceQuery: () => ({
 		data: [{ id: "same-project", name: "Local project", sessions: [{ id: "same-session", title: "Local session", isTerminated: false }] }],
 		isError: false, isSuccess: true, refetch: vi.fn(),
@@ -355,11 +356,16 @@ it("shows only new remote OS notifications and opens their host-qualified sessio
 	view.rerender(runtime());
 	expect(shown).toHaveBeenCalledTimes(1);
 	queryClient.setQueryData(["remote-notifications", "host-b", "unread"], remotePage([]));
+	// The OS notification outlives the unread page and precedes the first session poll.
+	const get = vi.fn().mockResolvedValue({ data: { sessions: [{ id: "new-session", projectId: "same-project" }] } });
+	mocks.clientForHost.mockReturnValueOnce({ GET: get });
 	await act(async () => click?.("remote-notification:host-b:new-notification"));
-	expect(mocks.navigate).toHaveBeenCalledWith({
+	await waitFor(() => expect(mocks.navigate).toHaveBeenCalledWith({
 		to: "/host/$hostId/project/$projectId/session/$sessionId",
 		params: { hostId: "host-b", projectId: "same-project", sessionId: "new-session" },
-	});
+	}));
+	expect(mocks.clientForHost).toHaveBeenCalledWith("host-b");
+	expect(get).toHaveBeenCalledWith("/api/v1/sessions");
 });
 
 it.each([

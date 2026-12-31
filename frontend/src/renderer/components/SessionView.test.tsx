@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render as rtlRender, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import * as navigationFailure from "../lib/navigation-failure";
 import { SessionView } from "./SessionView";
 import { appShortcutBus } from "../test/app-shortcut-bus";
 import { useFilesTopbarHost } from "./files-topbar-host";
@@ -236,7 +237,7 @@ const { workspaces, workspaceQueryState, shellTerminalsState } = vi.hoisted(() =
 		{ id: "proj-1", name: "my-app", path: "/p", type: "main", sessions: [worker, secondWorker, orchestrator] },
 		{ id: "proj-2", name: "other-app", path: "/q", type: "main", sessions: [crossProjectWorker] },
 	];
-	const workspaceQueryState: { data: WorkspaceSummary[] | undefined; isLoading: boolean; directLoading?: boolean } = {
+	const workspaceQueryState: { data: WorkspaceSummary[] | undefined; isLoading: boolean; directLoading?: boolean; directSession?: WorkspaceSession } = {
 		data: workspaces,
 		isLoading: false,
 	};
@@ -810,7 +811,7 @@ vi.mock("../hooks/useWorkspaceQuery", () => ({
 		return ({
 		data: workspaceQueryState.data
 			?.flatMap((workspace) => workspace.sessions)
-			.find((session) => session.id === sessionId),
+			.find((session) => session.id === sessionId) ?? workspaceQueryState.directSession,
 		isLoading: workspaceQueryState.directLoading ?? workspaceQueryState.isLoading,
 		});
 	},
@@ -856,6 +857,16 @@ function mockShellCreation() {
 		adoptedShellHandles.set(pending.handleId, shell.handleId);
 		view.rerender(<SessionView sessionId={sessionId} />);
 	};
+}
+
+function seedQueued(view: { client: { setQueryData: (key: readonly unknown[], data: unknown) => void } }) {
+	act(() => view.client.setQueryData(["session-reviews", "sess-1"], {
+		reviewerHandleId: "",
+		reviewerHarness: "claude-code",
+		reviews: [{ prUrl: "https://github.com/o/r/pull/1", prNumber: 1, targetSha: "sha1", status: "running" }],
+		runs: [{ id: "run-1", status: "running", prUrl: "https://github.com/o/r/pull/1", targetSha: "sha1" }],
+		activeReviewers: [{ mode: "tui", reviewId: "review-1", harness: "claude-code", handleId: "" }],
+	}));
 }
 
 function workerSession(sessionId: string): WorkspaceSession {
@@ -945,6 +956,7 @@ describe("SessionView", () => {
 		nativeFullScreenMock.mockReturnValue(false);
 		window.localStorage.clear();
 		for (const session of workspaces.flatMap((workspace) => workspace.sessions)) {
+			delete session.turnFailure;
 			delete session.activity;
 			delete session.cloud;
 			delete session.previewUrl;
@@ -961,6 +973,7 @@ describe("SessionView", () => {
 		workspaceQueryState.data = workspaces;
 		workspaceQueryState.isLoading = false;
 		workspaceQueryState.directLoading = undefined;
+		workspaceQueryState.directSession = undefined;
 		useUiStore.setState({
 			activeShellTerminalHandleId: null,
 			workspaceFileOpenRequest: null,
@@ -1054,6 +1067,36 @@ describe("SessionView", () => {
 		});
 	});
 
+	it.each([
+		[1302, "rate_limit", "Request rate limit reached", "2026-12-25T07:00:00Z", false],
+		[1308, "usage_limit", "Usage limit reached", "2026-12-25T07:00:00Z", true],
+		[1308, "usage_limit", "Usage limit reached", "invalid", false],
+		[1308, "usage_limit", "Usage limit reached", undefined, false],
+		[1311, "model_unavailable", "Model unavailable on this plan", "2026-12-25T07:00:00Z", false],
+		[undefined, undefined, "Cause not recognized", undefined, false],
+		[1999, "unrecognized", "Cause not recognized", undefined, false],
+	] as const)("shows 429 cause %s (%s), checks reset %s / %s and clears on success", (providerCode, reason, label, resetAt, showReset) => {
+		const session = workerSession("sess-1");
+		session.status = "needs_input";
+		session.turnFailure = {
+			at: "2026-12-25T05:00:00Z", source: "hook", status: reason ? "identified" : "unknown",
+			code: 429, providerCode, reason, resetAt,
+		};
+		const view = render(<SessionView sessionId="sess-1" />);
+		const status = screen.getByText(/429 ·/);
+		expect(status).toHaveTextContent(providerCode ? `429 · ${providerCode} · ${label}` : `429 · ${label}`);
+		if (showReset) {
+			const time = new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "short" }).format(Date.parse(resetAt!));
+			expect(status).toHaveTextContent(`Reset at ${time}`);
+		} else {
+			expect(status).not.toHaveTextContent("Reset at");
+		}
+		delete session.turnFailure;
+		session.status = "idle";
+		view.rerender(<SessionView sessionId="sess-1" />);
+		expect(screen.queryByText(/429 ·/)).toBeNull();
+	});
+
 	it("opens the Artifacts view for an artifact and consumes its feedback request once", async () => {
 		render(<SessionView sessionId="sess-1" />);
 
@@ -1126,6 +1169,24 @@ describe("SessionView", () => {
 		session.activity = { state: "exited", lastActivityAt: "" };
 		view.rerender(<SessionView sessionId="sess-1" />);
 		await act(async () => {});
+		expect(resumeAgentPostMock).not.toHaveBeenCalled();
+	});
+
+	it.each(["notification", "deep link", "open tab"])("blocks restore after project archival via %s", (entry) => {
+		const session = workerSession("sess-1");
+		session.isTerminated = true;
+		session.status = "terminated";
+		workspaceQueryState.directSession = session;
+		const route = () => <SessionView projectId={entry === "deep link" ? undefined : session.workspaceId} sessionId={session.id} />;
+		if (entry !== "open tab") workspaceQueryState.data = [];
+		const view = render(route());
+		if (entry === "open tab") {
+			expect(screen.getByTestId("session-detail")).toBeInTheDocument();
+			workspaceQueryState.data = [];
+			view.rerender(route());
+		}
+		expect(screen.getByText(/project is archived or unavailable/i)).toBeInTheDocument();
+		expect(screen.queryByTestId("session-detail")).not.toBeInTheDocument();
 		expect(resumeAgentPostMock).not.toHaveBeenCalled();
 	});
 
@@ -1266,13 +1327,17 @@ describe("SessionView", () => {
 	});
 
 	it("waits for the direct session lookup after the workspace list has loaded", () => {
+		const report = vi.spyOn(navigationFailure, "reportNavigationFailure");
 		workspaceQueryState.data = [];
 		workspaceQueryState.directLoading = true;
 		const view = render(<SessionView projectId="proj-1" sessionId="starting-orchestrator" />);
 		expect(screen.queryByText(/Session not found/)).not.toBeInTheDocument();
+		expect(report).not.toHaveBeenCalled();
 		workspaceQueryState.directLoading = false;
 		view.rerender(<SessionView projectId="proj-1" sessionId="starting-orchestrator" />);
 		expect(screen.getByText(/Session not found/)).toBeInTheDocument();
+		expect(report).toHaveBeenCalledWith({ source: "deep-link", route: "session", reason: "target-unavailable" });
+		report.mockRestore();
 	});
 
 	it("does not use another project's cached session as a local route fallback", () => {
@@ -4271,6 +4336,30 @@ describe("SessionView", () => {
 		expect(screen.getByTestId("chat-surface")).toBeInTheDocument();
 	});
 
+	it.each(["chat", "startup"])("hides the worker 429 during reviewer %s and restores it on return", async (tab) => {
+		const worker = workerSession("sess-1");
+		worker.mode = "chat";
+		worker.status = "needs_input";
+		worker.turnFailure = {
+			at: "2026-12-25T05:00:00Z", source: "hook", status: "identified",
+			code: 429, providerCode: 1302, reason: "rate_limit",
+		};
+		const view = render(<SessionView sessionId="sess-1" />);
+		expect(screen.getByText(/429 · 1302/)).toBeInTheDocument();
+		if (tab === "chat") {
+			fireEvent.click(screen.getByRole("button", { name: "open reviewer chat" }));
+			expect(screen.getByTestId("reviewer-chat-surface")).toHaveTextContent("review-1");
+		} else {
+			seedQueued(view);
+			await waitFor(() => expect(screen.getByTestId("reviewer-starting-tab")).toHaveTextContent("reviewer starting selected"));
+		}
+		expect(screen.queryByText(/429 · 1302/)).not.toBeInTheDocument();
+
+		fireEvent.click(screen.getByRole("button", { name: "return to chat" }));
+		expect(screen.queryByTestId("reviewer-chat-surface")).not.toBeInTheDocument();
+		expect(screen.getByText(/429 · 1302/)).toBeInTheDocument();
+	});
+
 	it("returns to worker Chat after review feedback is sent", () => {
 		const worker = workerSession("sess-1");
 		worker.mode = "chat";
@@ -6019,16 +6108,6 @@ describe("SessionView queued reviewer dismissal", () => {
 		// own terminal target back on mount.
 		act(() => useUiStore.getState().setActiveShellTerminal(null));
 		act(() => useUiStore.getState().setTerminalTab("sess-1", { terminalTarget: { kind: "worker" }, reviewerChatId: null }));
-	}
-
-	function seedQueued(view: { client: { setQueryData: (key: readonly unknown[], data: unknown) => void } }) {
-		act(() => view.client.setQueryData(["session-reviews", "sess-1"], {
-			reviewerHandleId: "",
-			reviewerHarness: "claude-code",
-			reviews: [{ prUrl: "https://github.com/o/r/pull/1", prNumber: 1, targetSha: "sha1", status: "running" }],
-			runs: [{ id: "run-1", status: "running", prUrl: "https://github.com/o/r/pull/1", targetSha: "sha1" }],
-			activeReviewers: [{ mode: "tui", reviewId: "review-1", harness: "claude-code", handleId: "" }],
-		}));
 	}
 
 	it("keeps the chat tab selected after the user explicitly leaves the queued card", async () => {

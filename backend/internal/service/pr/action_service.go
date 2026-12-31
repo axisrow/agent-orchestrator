@@ -12,6 +12,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	qacore "github.com/aoagents/agent-orchestrator/backend/internal/qa"
 )
 
 var (
@@ -22,6 +23,9 @@ var (
 type actionStore interface {
 	GetPR(ctx context.Context, url string) (domain.PullRequest, bool, error)
 	ListPublishedReviewGitHubIDsByPR(ctx context.Context, prURL string) ([]string, error)
+	GetSession(ctx context.Context, id domain.SessionID) (domain.SessionRecord, bool, error)
+	GetProject(ctx context.Context, id string) (domain.ProjectRecord, bool, error)
+	ListQARunsBySession(ctx context.Context, id domain.SessionID) ([]domain.QARun, error)
 }
 
 type resolveStore interface {
@@ -47,7 +51,7 @@ type actionLifecycle interface {
 }
 
 type mergeStateWriter interface {
-	MarkPRMerged(ctx context.Context, prURL, mergeCommitSHA string, mergedAt time.Time) error
+	MarkPRMerged(ctx context.Context, prURL string, outcome ports.SCMPRObservation, mergedAt time.Time) error
 }
 
 // mergeRefreshAttempts bounds the merge-action provider refresh: one retry
@@ -56,6 +60,9 @@ const mergeRefreshAttempts = 2
 
 // ActionDeps contains the storage and SCM boundaries used by ActionService.
 type ActionDeps struct {
+	ReadyMarker    ports.SCMReadyMarker
+	RefreshSession func(domain.SessionID)
+
 	Store        actionStore
 	ResolveStore resolveStore
 	Merger       ports.SCMMerger
@@ -90,6 +97,9 @@ const mergeRefreshBackoff = 1500 * time.Millisecond
 
 // ActionService validates current pull request state before applying mutations.
 type ActionService struct {
+	readyMarker    ports.SCMReadyMarker
+	refreshSession func(domain.SessionID)
+
 	store        actionStore
 	resolve      resolveStore
 	merger       ports.SCMMerger
@@ -135,6 +145,9 @@ func NewActionService(deps ActionDeps) *ActionService {
 		retryBackoff = mergeRefreshBackoff
 	}
 	return &ActionService{
+		readyMarker:    deps.ReadyMarker,
+		refreshSession: deps.RefreshSession,
+
 		store:        deps.Store,
 		resolve:      resolve,
 		merger:       deps.Merger,
@@ -236,6 +249,9 @@ func (s *ActionService) Merge(ctx context.Context, request MergeRequest) (MergeR
 	if !readyToMerge(fresh, review, published) {
 		return MergeResult{}, ErrPRPreconditions
 	}
+	if err := s.requirePassedQA(ctx, tracked, expectedHead); err != nil {
+		return MergeResult{}, err
+	}
 
 	out, err := s.merger.MergePullRequest(ctx, ports.SCMMergeRequest{PR: ref, ExpectedHeadSHA: expectedHead, Method: ports.SCMMergeSquash})
 	if err != nil {
@@ -252,6 +268,12 @@ func (s *ActionService) Merge(ctx context.Context, request MergeRequest) (MergeR
 			// surfacing an error the user would answer with a duplicate click.
 			if rechecked, ok := s.recheckMerged(ctx, ref); ok {
 				s.logger.Info("pr merge action found the pull request already merged after an ambiguous failure", "pr", tracked.URL, "duration", s.clock().Sub(started), "err", err)
+				// A different head was merged outside this SHA-guarded
+				// request. Record the provider outcome without crediting AO.
+				if !strings.EqualFold(rechecked.PR.HeadSHA, expectedHead) {
+					s.persistMergedOutcome(ports.WithMergeInitiator(ctx, ""), tracked, rechecked, rechecked.PR.MergeCommitSHA)
+					return MergeResult{}, ErrPRHeadChanged
+				}
 				s.persistMergedOutcome(ctx, tracked, rechecked, rechecked.PR.MergeCommitSHA)
 				s.logNonDefaultBaseMerge(ctx, repo, rechecked.PR, rechecked.PR.MergeCommitSHA)
 				result := mergedResultFromObservation(tracked, rechecked, s.clock())
@@ -282,20 +304,20 @@ func (s *ActionService) Merge(ctx context.Context, request MergeRequest) (MergeR
 // and callers must keep receiving the authoritative success.
 func (s *ActionService) persistMergedOutcome(ctx context.Context, tracked domain.PullRequest, fresh ports.SCMObservation, mergeCommitSHA string) time.Time {
 	mergedAt := s.clock().UTC()
+	fresh.PR.Draft = false
+	fresh.PR.Merged = true
+	fresh.PR.Closed = false
+	fresh.PR.State = string(domain.PRStateMerged)
+	fresh.PR.MergeCommitSHA = mergeCommitSHA
 	persisted := false
 	if s.mergeWriter != nil {
-		if err := s.mergeWriter.MarkPRMerged(ctx, tracked.URL, mergeCommitSHA, mergedAt); err != nil {
+		if err := s.mergeWriter.MarkPRMerged(ctx, tracked.URL, fresh.PR, mergedAt); err != nil {
 			s.logger.Error("pr merge succeeded but local state persistence failed", "pr", tracked.URL, "err", err)
 		} else {
 			persisted = true
 		}
 	}
 	if persisted && s.lifecycle != nil {
-		fresh.PR.Draft = false
-		fresh.PR.Merged = true
-		fresh.PR.Closed = false
-		fresh.PR.State = string(domain.PRStateMerged)
-		fresh.PR.MergeCommitSHA = mergeCommitSHA
 		fresh.ObservedAt = mergedAt
 		if err := s.lifecycle.ApplySCMObservation(ctx, tracked.SessionID, fresh); err != nil {
 			s.logger.Error("pr merge succeeded but lifecycle notification failed", "session", tracked.SessionID, "pr", tracked.URL, "err", err)
@@ -341,7 +363,8 @@ func (s *ActionService) recheckMerged(ctx context.Context, ref ports.SCMPRRef) (
 	if err != nil {
 		return ports.SCMObservation{}, false
 	}
-	if len(observations) == 1 && observations[0].Fetched && observations[0].PR.Merged {
+	if len(observations) == 1 && observations[0].Fetched && observations[0].PR.Merged &&
+		observations[0].PR.Number == ref.Number && gitSHAPattern.MatchString(observations[0].PR.HeadSHA) {
 		return observations[0], true
 	}
 	return ports.SCMObservation{}, false
@@ -416,6 +439,55 @@ func (s *ActionService) publishedReviewIDs(ctx context.Context, prURL string) (m
 		out[id] = true
 	}
 	return out, nil
+}
+
+// requirePassedQA uses the tracked PR's owning project and the freshly
+// verified merge head. An enabled QA mode requires a completed passing run
+// for this PR and commit; stale or unsuccessful QA must not authorize a merge.
+// A missing project/session mapping or a storage error cannot silently turn
+// an enabled gate off.
+func (s *ActionService) requirePassedQA(ctx context.Context, pr domain.PullRequest, head string) error {
+	if pr.SessionID == "" {
+		return nil // No associated worker, hence no project QA policy.
+	}
+	session, ok, err := s.store.GetSession(ctx, pr.SessionID)
+	if err != nil {
+		return fmt.Errorf("%w: load QA policy session: %w", ErrPRPreconditions, err)
+	}
+	if !ok {
+		return fmt.Errorf("%w: QA policy session unavailable", ErrPRPreconditions)
+	}
+	if session.ProjectID == "" {
+		return nil
+	}
+	project, ok, err := s.store.GetProject(ctx, string(session.ProjectID))
+	if err != nil {
+		return fmt.Errorf("%w: load QA policy project: %w", ErrPRPreconditions, err)
+	}
+	if !ok {
+		return fmt.Errorf("%w: QA policy project unavailable", ErrPRPreconditions)
+	}
+	switch qacore.Mode(project.Config.QAMode) {
+	case qacore.ModeAuto, qacore.ModeManual:
+	default:
+		return nil
+	}
+	runs, err := s.store.ListQARunsBySession(ctx, pr.SessionID)
+	if err != nil {
+		return fmt.Errorf("%w: load QA acceptance results: %w", ErrPRPreconditions, err)
+	}
+	// Store orders runs newest first. A blocked or failed launch can be retried;
+	// the newest run for this exact head determines readiness.
+	for _, run := range runs {
+		if run.PRURL != pr.URL || !strings.EqualFold(run.TargetSHA, head) {
+			continue
+		}
+		if run.Status == domain.ReviewRunComplete && run.Verdict == domain.QAVerdictPassed {
+			return nil
+		}
+		return fmt.Errorf("%w: QA has not passed current head (status=%s verdict=%s)", ErrPRPreconditions, run.Status, run.Verdict)
+	}
+	return fmt.Errorf("%w: QA pass required for current head", ErrPRPreconditions)
 }
 
 func readyToMerge(o ports.SCMObservation, review ports.SCMReviewObservation, publishedReviewIDs map[string]bool) bool {
@@ -652,4 +724,33 @@ func mapResolveError(err error) error {
 		return fmt.Errorf("%w: %w", ErrPRNotFound, err)
 	}
 	return fmt.Errorf("resolve review thread: %w", err)
+}
+
+// Passport resolves by URL and number together. No live refresh, mutation,
+// model inference or authorization decision belongs to this read.
+func (s *ActionService) Passport(ctx context.Context, prID, prURL string) (domain.PRPassport, error) {
+	number, err := parsePRNumber(prID)
+	if err != nil || prURL == "" {
+		return domain.PRPassport{}, ErrInvalidPR
+	}
+	reader, ok := s.store.(interface {
+		PRPassport(context.Context, string, int) (domain.PRPassport, bool, error)
+	})
+	if !ok {
+		return domain.PRPassport{}, ErrUnsupported
+	}
+	report, found, err := reader.PRPassport(ctx, prURL, number)
+	if err != nil {
+		return domain.PRPassport{}, err
+	}
+	if !found {
+		return domain.PRPassport{}, ErrPRNotFound
+	}
+	if !gitSHAPattern.MatchString(report.HeadSHA) {
+		return domain.PRPassport{}, ErrPRPreconditions
+	}
+	for i, review := range report.Reviews {
+		report.Reviews[i].MatchesHead = strings.EqualFold(review.TargetSHA, report.HeadSHA)
+	}
+	return report, nil
 }

@@ -78,8 +78,8 @@ func TestRepoResolverFailureIsCachedBriefly(t *testing.T) {
 	if _, err := r.ResolveGitHubRepository(ctx(), "acme", "widgets"); err == nil {
 		t.Fatal("expected the cached failure")
 	}
-	if n := f.callsTo(http.MethodGet, "/repos/acme/widgets"); n != 1 {
-		t.Fatalf("lookups = %d, want 1 while the failure is cached", n)
+	if n := f.callsTo(http.MethodGet, "/repos/acme/widgets"); n != 1+readRetryAttempts {
+		t.Fatalf("lookups = %d, want %d (one lookup's bounded retries, then the cached failure)", n, 1+readRetryAttempts)
 	}
 
 	failing.Store(false)

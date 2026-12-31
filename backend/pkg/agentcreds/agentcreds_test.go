@@ -46,6 +46,21 @@ func TestClassification(t *testing.T) {
 	}
 }
 
+func TestGatewayCheckNeverFollowsRedirects(t *testing.T) {
+	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("gateway probe left its pinned origin") }))
+	defer other.Close()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL, http.StatusTemporaryRedirect)
+	}))
+	defer server.Close()
+	for _, kind := range []Kind{KindAPIKey, KindAuthToken} {
+		result := New(server.Client()).Validate(t.Context(), Credential{Kind: kind, Secret: "synthetic-marker", Provider: ProviderGateway, BaseURL: server.URL})
+		if result.State != StateUnknown || result.HTTPStatus != http.StatusTemporaryRedirect {
+			t.Fatal("redirect treated as an auth verdict")
+		}
+	}
+}
+
 func TestGatewayRateLimitDoesNotProveAuthentication(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusTooManyRequests)
