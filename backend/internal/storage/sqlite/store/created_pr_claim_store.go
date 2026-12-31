@@ -12,8 +12,14 @@ import (
 // The hook may be acknowledged only after the receipt is stored. Replays are
 // idempotent and do not postpone an existing receipt.
 func (s *Store) EnqueueCreatedPRClaims(ctx context.Context, id domain.SessionID, urls []string) error {
-	q, release := s.conversationWriter(ctx)
-	defer release()
+	q, ok := ctx.Value(conversationProjectionTxKey{}).(*gen.Queries)
+	if !ok || q == nil {
+		if err := s.writeMu.LockContext(ctx); err != nil {
+			return fmt.Errorf("enqueue created PR claim: %w", err)
+		}
+		defer s.writeMu.Unlock()
+		q = s.qw
+	}
 	for _, url := range urls {
 		if err := q.EnqueueCreatedPRClaim(ctx, gen.EnqueueCreatedPRClaimParams{SessionID: string(id), PRURL: url}); err != nil {
 			return fmt.Errorf("enqueue created PR claim: %w", err)
