@@ -94,6 +94,11 @@ func (m *Manager) refreshStaleTerminal(ctx context.Context, store staleTerminalS
 	if !terminalRefreshIdentityVerified(current) {
 		return nil
 	}
+	// A background version move must meet the same Codex history check as
+	// a stop requested by the idle installer.
+	if current.Harness == domain.HarnessCodex && !m.terminalResumesNatively(operationCtx, current) {
+		return nil
+	}
 	// Hold the harness like any launch, so an update cannot replace the binary
 	// while the new process starts.
 	releaseHarness, err := m.beginHarnessUse(current.Harness)
