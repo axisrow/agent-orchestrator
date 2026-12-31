@@ -263,6 +263,7 @@ var shippedMigrations = map[int64]string{
 	20261226231746995: "20261226231746995_standalone_reviews.sql",
 	20261226234550679: "20261226234550679_review_bot_state.sql",
 	20261228110000000: "20261228110000000_batch_intake.sql",
+	20261228113901318: "20261228113901318_settled_interaction_session_cdc.sql",
 	20261229000000000: "20261229000000000_batch_intake_plan_facts.sql",
 }
 

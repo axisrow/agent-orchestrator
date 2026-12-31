@@ -212,9 +212,11 @@ func TestSessionReadsCarryTheLatestTurnError(t *testing.T) {
 			Activity: domain.Activity{State: domain.ActivityIdle},
 		}
 	}
+	st.sessions["mer-4"] = domain.SessionRecord{ID: "mer-4", ProjectID: "mer", Mode: domain.SessionModeTUI, Activity: domain.Activity{State: domain.ActivityIdle}}
 	svc := &Service{store: failedTurnStore{fakeStore: st, failed: map[domain.SessionID]string{
 		"mer-1": "model_not_found: 'model-x' is not supported",
 		"mer-3": "",
+		"mer-4": "stale Chat error",
 	}}}
 
 	list, err := svc.List(context.Background(), ListFilter{ProjectID: "mer"})
@@ -225,6 +227,7 @@ func TestSessionReadsCarryTheLatestTurnError(t *testing.T) {
 		"mer-1": "model_not_found: 'model-x' is not supported",
 		"mer-2": "",
 		"mer-3": "the agent's turn failed without an error message",
+		"mer-4": "",
 	}
 	for _, sess := range list {
 		if sess.LastTurnError != want[sess.ID] {
@@ -234,6 +237,10 @@ func TestSessionReadsCarryTheLatestTurnError(t *testing.T) {
 	sess, err := svc.Get(context.Background(), "mer-1")
 	if err != nil || sess.LastTurnError != want["mer-1"] {
 		t.Fatalf("get lastTurnError = %q, %v", sess.LastTurnError, err)
+	}
+	terminal, err := svc.Get(context.Background(), "mer-4")
+	if err != nil || terminal.LastTurnError != "" {
+		t.Fatalf("terminal must omit historical Chat error: %q, %v", terminal.LastTurnError, err)
 	}
 }
 
@@ -6406,7 +6413,7 @@ func TestToSessionWithFactsRemapsTransferredAliasReviewRuns(t *testing.T) {
 		CreatedAt: rec.UpdatedAt,
 	}}
 
-	sess := (&Service{store: st, clock: func() time.Time { return rec.UpdatedAt.Add(2 * time.Minute) }}).toSessionWithFacts(context.Background(), rec, st.prFacts[rec.ID], st.reviewRuns[rec.ID], false, "", nil)
+	sess := (&Service{store: st, clock: func() time.Time { return rec.UpdatedAt.Add(2 * time.Minute) }}).toSessionWithFacts(context.Background(), rec, st.prFacts[rec.ID], st.reviewRuns[rec.ID], false, "", nil, false)
 	if sess.KanbanColumn != "validating" {
 		t.Fatalf("column = %q, want validating", sess.KanbanColumn)
 	}
@@ -6461,7 +6468,7 @@ func TestToSessionWithFactsCanonicalAliasRunSupersedesOlderAliasRun(t *testing.T
 		},
 	}
 
-	sess := (&Service{store: st, clock: func() time.Time { return rec.UpdatedAt.Add(2 * time.Minute) }}).toSessionWithFacts(context.Background(), rec, st.prFacts[rec.ID], st.reviewRuns[rec.ID], false, "", nil)
+	sess := (&Service{store: st, clock: func() time.Time { return rec.UpdatedAt.Add(2 * time.Minute) }}).toSessionWithFacts(context.Background(), rec, st.prFacts[rec.ID], st.reviewRuns[rec.ID], false, "", nil, false)
 	if sess.KanbanColumn != "needs_review" {
 		t.Fatalf("column = %q, want needs_review", sess.KanbanColumn)
 	}
