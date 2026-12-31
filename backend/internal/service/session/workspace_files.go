@@ -413,16 +413,37 @@ func archiveGitSnapshot(ctx context.Context, root string) *domain.ArchiveWorkspa
 	if err != nil || strings.TrimSpace(branch) == "" {
 		return nil
 	}
+	// Git status intentionally hides files marked assume-unchanged or
+	// skip-worktree. Such a checkout cannot prove that local work is saved;
+	// do not clear the flags or refresh its real index during a read-only check.
+	if !archiveIndexVerifiable(ctx, root) {
+		return nil
+	}
 	status, err := gitWorkspaceOutput(ctx, root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none")
 	if err != nil {
 		return nil
 	}
 	after, ok := gitRevision(ctx, root, "HEAD")
 	branchAfter, branchErr := gitWorkspaceOutput(ctx, root, "symbolic-ref", "--short", "HEAD")
-	if !ok || head != after || branchErr != nil || branch != branchAfter || origin != archiveGitOrigin(ctx, root) {
+	if !ok || head != after || branchErr != nil || branch != branchAfter || origin != archiveGitOrigin(ctx, root) || !archiveIndexVerifiable(ctx, root) {
 		return nil
 	}
 	return &domain.ArchiveWorkspace{HeadSHA: head, Branch: strings.TrimSpace(branch), Dirty: status != "", OriginRepository: origin}
+}
+
+// With ls-files -v, ordinary tracked entries use H; assume-unchanged uses
+// lowercase tags and skip-worktree uses S (or s). Reject any other tag too.
+func archiveIndexVerifiable(ctx context.Context, root string) bool {
+	files, err := gitWorkspaceOutput(ctx, root, "ls-files", "-v", "-z")
+	if err != nil {
+		return false
+	}
+	for _, entry := range strings.Split(strings.TrimSuffix(files, "\x00"), "\x00") {
+		if entry != "" && !strings.HasPrefix(entry, "H ") {
+			return false
+		}
+	}
+	return true
 }
 
 // archiveRepositoryKey deliberately retains no URL credentials or transport.

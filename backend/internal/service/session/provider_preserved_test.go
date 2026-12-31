@@ -30,7 +30,7 @@ func TestChatProviderPreservationIsDerivedFromLiveOwnership(t *testing.T) {
 			}
 			session := svc.toSessionWithFacts(context.Background(), domain.SessionRecord{
 				ID: "s", Harness: domain.HarnessPi, Mode: tc.mode, IsTerminated: tc.terminated,
-			}, nil, nil, false, "", nil)
+			}, nil, nil, false, "", nil, false)
 			if session.ChatProviderPreserved != tc.want {
 				t.Fatalf("preserved=%v, want %v", session.ChatProviderPreserved, tc.want)
 			}
