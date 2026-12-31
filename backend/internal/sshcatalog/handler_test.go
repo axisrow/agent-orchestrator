@@ -132,3 +132,28 @@ func TestSnapshotAPIUsesPinnedHostAndStripsCapabilities(t *testing.T) {
 		t.Fatal("read-only snapshot changed catalog")
 	}
 }
+
+func TestDesktopRefreshRejectsMovedTargetBeforeVerification(t *testing.T) {
+	var calls []verification
+	catalog, err := Open(t.TempDir(), func(_ context.Context, target Target, expected string) (Identity, error) {
+		calls = append(calls, verification{target, expected})
+		return Identity{HostID: one, APIVersion: 1}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := Handler(catalog)
+	original := `{"host":"127.0.0.1","port":17843,"user":"fixture"}`
+	refresh := `{"selector":"` + one + `","expectedTarget":` + original + `}`
+	invoke(t, h, request("POST", "/register", original), 200)
+	invoke(t, h, request("POST", "/refresh", refresh), 200)
+	// The CLI replaces the record while Desktop still holds the old target.
+	invoke(t, h, request("POST", "/remove", `{"hostId":"`+one+`"}`), 200)
+	invoke(t, h, request("POST", "/register", `{"host":"127.0.0.1","port":17844,"user":"fixture"}`), 200)
+	calls = nil
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, request("POST", "/refresh", refresh))
+	if len(calls) != 0 || w.Code != http.StatusConflict {
+		t.Fatalf("stale refresh got %d, verifier calls %v", w.Code, calls)
+	}
+}

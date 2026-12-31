@@ -56,12 +56,13 @@ func Handler(c *Catalog) http.Handler {
 			reply(w, http.StatusOK, map[string]Entry{"host": entry})
 		case "POST " + RoutePrefix + "/refresh":
 			var input struct {
-				Selector string `json:"selector"`
+				Selector       string  `json:"selector"`
+				ExpectedTarget *Target `json:"expectedTarget"`
 			}
 			if !decodeRequest(w, r, &input) {
 				return
 			}
-			entry, err := c.Refresh(r.Context(), input.Selector)
+			entry, err := c.refresh(r.Context(), input.Selector, input.ExpectedTarget)
 			if err != nil {
 				catalogError(w, err)
 				return

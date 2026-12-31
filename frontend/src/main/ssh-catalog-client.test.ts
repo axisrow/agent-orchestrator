@@ -52,6 +52,6 @@ it("refreshes only the pinned existing host and refuses removal or mismatched ac
 	for (const [url, init] of fetcher.mock.calls) {
 		expect(url).toBe(`${origin()}/internal/ssh-catalog/refresh`);
 		expect(init).toMatchObject({ method: "POST", redirect: "error", credentials: "omit" });
-		expect(JSON.parse(init.body)).toEqual({ selector: hostId });
+		expect(JSON.parse(init.body)).toEqual({ selector: hostId, expectedTarget: target });
 	}
 });

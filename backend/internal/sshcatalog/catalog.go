@@ -326,6 +326,10 @@ func (c *Catalog) RegisterExpected(ctx context.Context, target Target, label *st
 // Refresh verifies the selected pinned identity with no fallback and makes no
 // storage change. Offline/untrusted is an error, never a successful snapshot.
 func (c *Catalog) Refresh(ctx context.Context, selector string) (Entry, error) {
+	return c.refresh(ctx, selector, nil)
+}
+
+func (c *Catalog) refresh(ctx context.Context, selector string, expectedTarget *Target) (Entry, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	i, err := c.resolve(selector)
@@ -333,6 +337,11 @@ func (c *Catalog) Refresh(ctx context.Context, selector string) (Entry, error) {
 		return Entry{}, err
 	}
 	e := c.hosts[i]
+	// Desktop may have selected this ID before a concurrent remove and
+	// re-registration. Compare under the same lock before contacting SSH.
+	if expectedTarget != nil && e.Target != *expectedTarget {
+		return Entry{}, ErrConflict
+	}
 	if _, err := c.check(ctx, e.Target, e.HostID); err != nil {
 		return Entry{}, err
 	}

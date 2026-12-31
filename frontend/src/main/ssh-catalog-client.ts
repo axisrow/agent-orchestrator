@@ -49,7 +49,7 @@ export class SshCatalogClient {
 		return this.verify("/register", target, expectedHostId, { ...target, expectedHostId });
 	}
 	async refresh(target: SshTarget, expectedHostId: string): Promise<SshCatalogEntry> {
-		return this.verify("/refresh", target, expectedHostId, { selector: expectedHostId });
+		return this.verify("/refresh", target, expectedHostId, { selector: expectedHostId, expectedTarget: target });
 	}
 	private async verify(path: "/register" | "/refresh", target: SshTarget, expectedHostId: string, input: object): Promise<SshCatalogEntry> {
 		if (!isLocalTarget(target) || !hostIdPattern.test(expectedHostId)) throw new Error("Invalid SSH catalog identity");
