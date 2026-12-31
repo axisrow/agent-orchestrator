@@ -81,6 +81,9 @@ func TestVerifiedRegistrationPersistsAndRefreshPins(t *testing.T) {
 	if err := reopened.Remove(one); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := reopened.Refresh(context.Background(), one); !errors.Is(err, ErrUnknown) {
+		t.Fatal("late refresh recreated removed host")
+	}
 	empty, err := Open(dir, verify)
 	if err != nil || len(empty.List()) != 0 || len(calls) != 3 {
 		t.Fatal("removal should persist without remote call")

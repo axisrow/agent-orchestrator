@@ -37,3 +37,21 @@ it("refuses mismatched host, target, redirect and malformed catalog", async () =
 	await expect(client.list()).rejects.toThrow();
 	expect(fetcher).toHaveBeenCalledTimes(5);
 });
+
+
+it("refreshes only the pinned existing host and refuses removal or mismatched acknowledgements", async () => {
+	const fetcher = vi.fn().mockResolvedValueOnce(Response.json({ host: saved }))
+		.mockResolvedValueOnce(new Response(null, { status: 404 }))
+		.mockResolvedValueOnce(Response.json({ host: { ...saved, port: 22 } }))
+		.mockResolvedValueOnce(Response.json({ host: { ...saved, hostId: "h_22222222-2222-2222-2222-222222222222" } }));
+	const client = new SshCatalogClient(origin, fetcher);
+	expect(await client.refresh(target, hostId)).toEqual(saved);
+	await expect(client.refresh(target, hostId)).rejects.toThrow();
+	await expect(client.refresh(target, hostId)).rejects.toThrow();
+	await expect(client.refresh(target, hostId)).rejects.toThrow();
+	for (const [url, init] of fetcher.mock.calls) {
+		expect(url).toBe(`${origin()}/internal/ssh-catalog/refresh`);
+		expect(init).toMatchObject({ method: "POST", redirect: "error", credentials: "omit" });
+		expect(JSON.parse(init.body)).toEqual({ selector: hostId });
+	}
+});

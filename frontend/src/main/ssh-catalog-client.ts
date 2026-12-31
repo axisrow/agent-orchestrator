@@ -46,13 +46,19 @@ export class SshCatalogClient {
 		return hosts;
 	}
 	async register(target: SshTarget, expectedHostId: string): Promise<SshCatalogEntry> {
+		return this.verify("/register", target, expectedHostId, { ...target, expectedHostId });
+	}
+	async refresh(target: SshTarget, expectedHostId: string): Promise<SshCatalogEntry> {
+		return this.verify("/refresh", target, expectedHostId, { selector: expectedHostId });
+	}
+	private async verify(path: "/register" | "/refresh", target: SshTarget, expectedHostId: string, input: object): Promise<SshCatalogEntry> {
 		if (!isLocalTarget(target) || !hostIdPattern.test(expectedHostId)) throw new Error("Invalid SSH catalog identity");
-		const body = await this.request("/register", { ...target, expectedHostId }) as { host?: unknown };
+		const body = await this.request(path, input) as { host?: unknown };
 		const verified = entry(body?.host);
 		if (verified.hostId !== expectedHostId || verified.host !== target.host || verified.port !== target.port || verified.user !== target.user) throw new Error("SSH catalog identity mismatch");
 		return verified;
 	}
-	private async request(path: "/hosts" | "/register", body?: object): Promise<unknown> {
+	private async request(path: "/hosts" | "/register" | "/refresh", body?: object): Promise<unknown> {
 		const origin = this.origin();
 		if (!origin) throw new Error("SSH catalog daemon unavailable");
 		const base = new URL(origin);

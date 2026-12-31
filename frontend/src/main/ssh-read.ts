@@ -160,7 +160,11 @@ async function endpointViaSsh(target: SshTarget, expectHost: string, request: En
 	return null;
 }
 
-type SharedSshCatalog = { list(): Promise<SshCatalogEntry[]>; register(target: SshTarget, expectedHostId: string): Promise<SshCatalogEntry> };
+type SharedSshCatalog = {
+	list(): Promise<SshCatalogEntry[]>;
+	register(target: SshTarget, expectedHostId: string): Promise<SshCatalogEntry>;
+	refresh(target: SshTarget, expectedHostId: string): Promise<SshCatalogEntry>;
+};
 const hostIdPattern = /^h_[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 
 export function createSshBridge(run = readViaSsh, catalog?: SharedSshCatalog) {
@@ -197,7 +201,12 @@ export function createSshBridge(run = readViaSsh, catalog?: SharedSshCatalog) {
 			const data = verifiedSnapshot(await run(target), expected);
 			if (generation !== connection) return null;
 			if (catalog) {
-				const registered = await catalog.register(target, data.hostId);
+				// Existing pins are verified without writing. If the owner removed
+				// this host while SSH was in flight, refresh refuses instead of
+				// recreating the record via register.
+				const registered = expected
+					? await catalog.refresh(target, expected)
+					: await catalog.register(target, data.hostId);
 				if (generation !== connection || registered.hostId !== data.hostId || targetKey(registered) !== key) return null;
 			}
 			pins.set(key, data.hostId);
