@@ -176,6 +176,80 @@ FROM usage_sources WHERE artifact_path = '/tmp/rollout.jsonl';
 	}
 }
 
+// A database last opened before plan facts existed keeps every intake row,
+// gains the facts table and one journal entry, and reopens stable.
+func TestBatchIntakePlanFactsUpgradePreservesIntakeRows(t *testing.T) {
+	factsVersion := migrationVersion(t, "batch_intake_plan_facts")
+	dataDir := t.TempDir()
+	db := openMigratedDatabaseCopyAt(t, dataDir, migrationVersion(t, "batch_intake"), pragmas)
+	for _, query := range []string{
+		`INSERT INTO projects (id, path, registered_at) VALUES ('batched', '/tmp/batched', CURRENT_TIMESTAMP)`,
+		`INSERT INTO batch_intake_items
+		    (id, batch_id, project_id, spawn_client_request_id, prompt, status, created_at, updated_at)
+		 VALUES ('legacy-item', 'legacy-batch', 'batched', 'legacy-batch:item', 'Do the legacy task', 'pending',
+		         CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+	} {
+		if _, err := db.Exec(query); err != nil {
+			t.Fatalf("seed earlier batch intake: %v", err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := Open(dataDir)
+	if err != nil {
+		t.Fatalf("open upgraded database: %v", err)
+	}
+	assertLegacyRow := func(store *Store) {
+		t.Helper()
+		legacy, ok, err := store.GetBatchIntakeItem(t.Context(), "legacy-item")
+		if err != nil || !ok || legacy.Status != domain.BatchIntakePending || legacy.Prompt != "Do the legacy task" || legacy.Plan != nil {
+			t.Fatalf("earlier intake row = %#v ok=%v err=%v", legacy, ok, err)
+		}
+	}
+	assertLegacyRow(store)
+	now := time.Date(2026, time.December, 29, 0, 0, 0, 0, time.UTC)
+	fresh := domain.BatchIntakeItem{
+		ID: "fresh-item", BatchID: "fresh-batch", ProjectID: "batched",
+		SpawnClientRequestID: "fresh-batch:item", Prompt: "Do a new task",
+		Status: domain.BatchIntakePending, CreatedAt: now, UpdatedAt: now,
+		Plan: &domain.BatchIntakePlanFacts{Repository: "acme/widgets", Revision: "abcdef"},
+	}
+	if _, err := store.EnqueueBatchIntake(t.Context(), []domain.BatchIntakeItem{fresh}); err != nil {
+		t.Fatalf("enqueue on upgraded database: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := sql.Open("sqlite", databaseURI(dataDir)+pragmas)
+	if err != nil {
+		t.Fatalf("open upgraded journal: %v", err)
+	}
+	var applied, factRows int
+	if err := raw.QueryRow(`SELECT COUNT(*) FROM goose_db_version WHERE version_id = ? AND is_applied = 1`, factsVersion).Scan(&applied); err != nil || applied != 1 {
+		t.Fatalf("journal entries for %d = %d err=%v, want 1", factsVersion, applied, err)
+	}
+	if err := raw.QueryRow(`SELECT COUNT(*) FROM batch_intake_plan_facts`).Scan(&factRows); err != nil || factRows != 1 {
+		t.Fatalf("plan facts rows = %d err=%v, want 1", factRows, err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := OpenPreMigrated(dataDir)
+	if err != nil {
+		t.Fatalf("reopen upgraded database: %v", err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	assertLegacyRow(reopened)
+	items, err := reopened.ListBatchIntakeItems(t.Context(), "fresh-batch")
+	if err != nil || len(items) != 1 || items[0].Plan == nil || items[0].Plan.Repository != "acme/widgets" {
+		t.Fatalf("fresh row after reopen = %#v err=%v", items, err)
+	}
+}
+
 func TestUsageSchemaUpgradePreservesEarlierPRData(t *testing.T) {
 	db := openMigratedDatabaseCopyNoForeignKeys(t, 43)
 

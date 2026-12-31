@@ -147,7 +147,10 @@ func SpawnConfig(worker domain.SessionRecord, project domain.ProjectRecord, run 
 		ReviewOnly:    true,
 		AutoReviewOff: true,
 		QATargetSHA:   run.TargetSHA,
-		DisplayName:   "QA " + shortSHA(run.TargetSHA),
+		// A QA pass is explicitly assigned acceptance work: it may run on a
+		// QA-only host, which refuses everything else.
+		TaskRole:    domain.TaskRoleQA,
+		DisplayName: "QA " + shortSHA(run.TargetSHA),
 	}
 	// Explicit Chat prevents an auth or driver failure from falling back
 	// to a Codex terminal without the app-server read-only policy.

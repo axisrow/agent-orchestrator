@@ -47,8 +47,13 @@ func (p *Plugin) AugmentRuntimeEnv(env map[string]string, dataDir string) {
 	// spawn into pass-through — models known to reject the parameter are still
 	// excluded by Claude Code itself — and drop an inherited level, which
 	// outranks the launch flag.
-	delete(env, "CLAUDE_CODE_EFFORT_LEVEL")
 	env["CLAUDE_CODE_ALWAYS_ENABLE_EFFORT"] = "1"
+	// A custom endpoint deliberately shadows native login. Its effort has
+	// already been resolved against any explicit launch flag.
+	if _, shadow := env["CLAUDE_CODE_OAUTH_TOKEN"]; shadow && env["ANTHROPIC_BASE_URL"] != "" {
+		return
+	}
+	delete(env, "CLAUDE_CODE_EFFORT_LEVEL")
 	token := readLocalOAuthToken(dataDir)
 	if token == "" {
 		return

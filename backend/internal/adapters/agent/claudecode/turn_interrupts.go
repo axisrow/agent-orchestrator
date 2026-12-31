@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/hookutil"
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
@@ -28,7 +29,8 @@ var claudeInterruptMarkers = []string{
 	"[Request interrupted by user for tool use]",
 }
 
-// LastTurnEnd reports the newest Claude Code turn end: an Esc interrupt, or a
+// LastTurnEnd reports the newest Claude Code turn end: an Esc interrupt, a
+// marked API refusal (429), or a
 // completed turn whose Stop (or StopFailure) hook never reached AO. Claude
 // fires no hook when Esc interrupts a turn, whether it is streaming a reply,
 // running a tool or waiting at a permission prompt: not Stop, not StopFailure,
@@ -88,8 +90,7 @@ func lastClaudeTurnEnd(records []byte) (ports.TurnEnd, bool) {
 
 // claudeAssistantRecord classifies one transcript record as a
 // main-conversation assistant message. assistant is true when the record is
-// one; decided is true when that message ends the turn (stop_reason end_turn)
-// and end carries the completion. An assistant message with any other
+// one; decided is true on a marked 429 or a normal end_turn. Any other
 // stop_reason — a tool call, a truncated reply — means the turn went on, so
 // nothing is reported about it.
 func claudeAssistantRecord(line []byte) (end ports.TurnEnd, assistant, decided bool) {
@@ -100,19 +101,36 @@ func claudeAssistantRecord(line []byte) (end ports.TurnEnd, assistant, decided b
 	var record struct {
 		Type        string `json:"type"`
 		IsSidechain bool   `json:"isSidechain"`
+		IsAPIError  bool   `json:"isApiErrorMessage"`
 		Timestamp   string `json:"timestamp"`
 		Message     struct {
-			StopReason string `json:"stop_reason"`
+			Content    json.RawMessage `json:"content"`
+			StopReason string          `json:"stop_reason"`
 		} `json:"message"`
 	}
 	if json.Unmarshal(line, &record) != nil || record.Type != "assistant" || record.IsSidechain {
 		return ports.TurnEnd{}, false, false
 	}
-	if record.Message.StopReason != "end_turn" {
-		return ports.TurnEnd{}, true, false
-	}
 	at, err := time.Parse(time.RFC3339Nano, record.Timestamp)
 	if err != nil {
+		return ports.TurnEnd{}, true, false
+	}
+	// Only an explicit API error record proves a refusal. A normal reply
+	// quoting the same banner is still a successful turn.
+	if record.IsAPIError {
+		var blocks []struct{ Type, Text string }
+		if json.Unmarshal(record.Message.Content, &blocks) == nil {
+			for _, block := range blocks {
+				// A bare number inside a provider detail or request ID is
+				// not an HTTP status.
+				header, _, _ := strings.Cut(block.Text, "[")
+				if block.Type == "text" && domain.ParseTurnErrorStatus(header) == 429 {
+					return ports.TurnEnd{At: at, Message: block.Text}, true, true
+				}
+			}
+		}
+	}
+	if record.Message.StopReason != "end_turn" {
 		return ports.TurnEnd{}, true, false
 	}
 	return ports.TurnEnd{At: at, Completed: true}, true, true

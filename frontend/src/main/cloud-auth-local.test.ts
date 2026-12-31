@@ -45,6 +45,7 @@ import {
 	isLoopbackCpUrl,
 	loginLocal,
 	localAuthAllowed,
+	localAuthAvailable,
 	registerLocal,
 	revokeLocalSession,
 } from "./cloud-auth-local";
@@ -87,6 +88,20 @@ describe("local-auth dev+loopback gate", () => {
 	it("rejects a non-loopback control plane even in a dev build", () => {
 		expect(localAuthAllowed({ isPackaged: false, devEnvEnabled: true, cpUrl: "https://api.aoagents.dev" })).toBe(false);
 		expect(localAuthAllowed({ isPackaged: false, devEnvEnabled: true, cpUrl: "http://192.168.0.5:8081" })).toBe(false);
+	});
+
+	it("QA Preview cannot enable local auth even with the packaged dev override", async () => {
+		vi.stubEnv("AO_CLOUD_LOCAL_AUTH_DEV", "1");
+		vi.stubGlobal("__AO_QA_PREVIEW__", true);
+		try {
+			const fetchImpl = vi.fn();
+			expect(localAuthAvailable(CP_URL)).toBe(false);
+			await expect(loginLocal("unused", { cpUrl: CP_URL, email: "fixture@example.com", password: "fixture" }, { fetchImpl })).rejects.toThrow("disabled in this local QA Preview");
+			expect(fetchImpl).not.toHaveBeenCalled();
+		} finally {
+			vi.unstubAllGlobals();
+			vi.unstubAllEnvs();
+		}
 	});
 
 	it("classifies loopback URLs precisely", () => {

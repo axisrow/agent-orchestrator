@@ -71,6 +71,8 @@ type sessionDTO struct {
 	ProvisionState  string `json:"provisionState,omitempty"`
 	// LastUserMessageAt is when the session last received a person's direction.
 	LastUserMessageAt *time.Time `json:"lastUserMessageAt,omitempty"`
+	// TerminalHandleID is the runtime terminal this session's pane attaches to.
+	TerminalHandleID string `json:"terminalHandleId,omitempty"`
 }
 
 type sessionActivity struct {

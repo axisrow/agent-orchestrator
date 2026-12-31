@@ -188,6 +188,61 @@ var sources = []domain.ReviewTriggerSource{domain.ReviewTriggerManual, domain.Re
 // The review loop keeps the gate closed in both modes: before any review,
 // while a review is running, while changes are requested, and when only an
 // earlier commit was approved.
+// The QA host role and the exact checkout identity are independent, immutable
+// spawn facts. Both must survive the SQL merge with the existing role schema.
+func TestQARoleAndTargetSHARoundTrip(t *testing.T) {
+	f := newFixture(t)
+	now := time.Now().UTC()
+	created, err := f.store.CreateSession(f.ctx, domain.SessionRecord{
+		ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex,
+		ReviewOnly: true, QATargetSHA: oldSHA,
+		Metadata:  domain.SessionMetadata{TaskRole: domain.TaskRoleQA},
+		CreatedAt: now, UpdatedAt: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(rec domain.SessionRecord) {
+		t.Helper()
+		if !rec.ReviewOnly || rec.QATargetSHA != oldSHA || rec.Metadata.TaskRole != domain.TaskRoleQA {
+			t.Fatalf("lost immutable QA facts: role=%q sha=%q reviewOnly=%t", rec.Metadata.TaskRole, rec.QATargetSHA, rec.ReviewOnly)
+		}
+	}
+	got, found, err := f.store.GetSession(f.ctx, created.ID)
+	if err != nil || !found {
+		t.Fatalf("get QA session = %t, %v", found, err)
+	}
+	check(got)
+	got.QATargetSHA, got.Metadata.TaskRole = "unexpected", domain.TaskRoleImplementation
+	if err := f.store.UpdateSession(f.ctx, got); err != nil {
+		t.Fatal(err)
+	}
+	got, found, err = f.store.GetSession(f.ctx, created.ID)
+	if err != nil || !found {
+		t.Fatalf("get updated QA session = %t, %v", found, err)
+	}
+	check(got)
+	for _, list := range []func() ([]domain.SessionRecord, error){
+		func() ([]domain.SessionRecord, error) { return f.store.ListSessions(f.ctx, "mer") },
+		func() ([]domain.SessionRecord, error) { return f.store.ListAllSessions(f.ctx) },
+	} {
+		rows, err := list()
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, rec := range rows {
+			if rec.ID == created.ID {
+				check(rec)
+				found = true
+			}
+		}
+		if !found {
+			t.Fatal("QA session missing from list")
+		}
+	}
+}
+
 func TestTriggerStaysClosedDuringReviewLoop(t *testing.T) {
 	cases := []struct {
 		name string

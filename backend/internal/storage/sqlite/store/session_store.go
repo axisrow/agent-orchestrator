@@ -580,7 +580,7 @@ func (s *Store) UpdateSessionFromActivitySignal(
 	activity := normalActivity(rec.Activity, rec.UpdatedAt)
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	rows, err := s.qw.UpdateSessionFromActivitySignal(ctx, gen.UpdateSessionFromActivitySignalParams{
+	params := gen.UpdateSessionFromActivitySignalParams{
 		ActivityState:                    activity.State,
 		ActivityLastAt:                   activity.LastActivityAt,
 		FirstSignalAt:                    timeToNullTime(rec.FirstSignalAt),
@@ -607,7 +607,26 @@ func (s *Store) UpdateSessionFromActivitySignal(
 		ExpectedSessionMode:              domain.NormalizeSessionMode(rec.Mode),
 		ExpectedRuntimeLaunchID:          rec.Metadata.RuntimeLaunchID,
 		ExpectedControllerGeneration:     rec.Metadata.ControllerGeneration,
-	})
+	}
+	// The dispatcher may crash before acknowledging its paste. Commit the
+	// matching outbox receipt with the fenced hook projection, before a later
+	// prompt can replace the only checkpoint that identifies the delivery.
+	if key := rec.AcceptedCoordinationID(); key != "" && rec.Metadata.RuntimeLaunchID != "" &&
+		domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeTUI {
+		var applied bool
+		err := s.inTx(ctx, "project transition acceptance", func(q *gen.Queries) error {
+			rows, err := q.UpdateSessionFromActivitySignal(ctx, params)
+			if err != nil || rows == 0 {
+				return err
+			}
+			applied = true
+			return q.AcceptSessionInterfaceTransitionMessage(ctx, gen.AcceptSessionInterfaceTransitionMessageParams{
+				DeliveredAt: timeToNullTime(rec.UpdatedAt), ClientMessageID: key, SessionID: rec.ID,
+			})
+		})
+		return applied && err == nil, err
+	}
+	rows, err := s.qw.UpdateSessionFromActivitySignal(ctx, params)
 	if err != nil {
 		return false, fmt.Errorf("update session %s from activity signal: %w", rec.ID, err)
 	}
@@ -1067,6 +1086,7 @@ func rowToRecord(row gen.GetSessionRow) domain.SessionRecord {
 		QATargetSHA:        row.QaTargetSha,
 		OutputType:         normalizeSessionOutputType(domain.SessionOutputType(row.SessionOutputType)),
 		Metadata: domain.SessionMetadata{
+			TaskRole:                         row.TaskRole,
 			Branch:                           row.Branch,
 			WorkspacePath:                    row.WorkspacePath,
 			WorkspaceRepoPath:                row.WorkspaceRepoPath,
@@ -1249,6 +1269,7 @@ func recordToInsert(rec domain.SessionRecord, num int64) gen.InsertSessionParams
 		AutoInjectCI:                     rec.AutoInjectCI,
 		ReviewOnly:                       rec.ReviewOnly,
 		QaTargetSha:                      rec.QATargetSHA,
+		TaskRole:                         rec.Metadata.TaskRole,
 		CleanupGeneration:                rec.CleanupGeneration,
 		BrowserCapabilityVerifier:        rec.Metadata.BrowserCapabilityVerifier,
 		ArtifactDir:                      rec.Metadata.ArtifactDir,

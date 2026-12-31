@@ -194,6 +194,7 @@ type SCMPRObservation struct {
 	BaseSHA string
 	// MergeCommitSHA is the merge commit SHA when the PR has one.
 	MergeCommitSHA string
+	MergedBy       string
 
 	// ProviderState preserves the provider's raw PR state enum/string.
 	ProviderState string
