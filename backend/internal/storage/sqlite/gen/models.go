@@ -641,6 +641,7 @@ type PRReviewThread struct {
 	IsBot        int64
 	SemanticHash string
 	UpdatedAt    time.Time
+	Outdated     int64
 }
 
 type PRSubscription struct {
@@ -983,6 +984,11 @@ type StandaloneReview struct {
 	HeadSha string
 	BaseSha string
 	Payload string
+}
+
+type SupersededAoComment struct {
+	PRURL     string
+	CommentID string
 }
 
 type TelemetryEvent struct {
