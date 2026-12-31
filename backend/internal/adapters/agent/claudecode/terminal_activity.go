@@ -49,6 +49,37 @@ var claudeAPIFrameRe = regexp.MustCompile(`(?i)^(?:⏺\s*)?api error:\s*`)
 var claudeHTTPStatusRe = regexp.MustCompile(`(?i)^(?:⏺\s*)?http\s+\d{3}\b`)
 var claudeRateStopRe = regexp.MustCompile(`(?i)^(?:⏺\s*)?http\s+429\s*/\s*\[1302\]\s*rate limit reached\b`)
 
+// claudeErrorRowOwnsFrame distinguishes a foreground provider banner from
+// provider-looking text in a response. Whitespace is not evidence: the
+// rendered viewport can normalize tabs and wrap away indentation. An
+// unmarked error row must reach a prompt/border, the start of the visible
+// capture, or an explicit provider error marker through only error rows.
+// Ordinary response text makes it ambiguous, so keep the composer proof.
+func claudeErrorRowOwnsFrame(lines []string, status int) bool {
+	// The caller has already matched the whole assembled banner. Its own
+	// response marker may wrap separately from the API Error text.
+	if status < 0 {
+		return false
+	}
+	if strings.HasPrefix(strings.TrimSpace(lines[status]), "⏺") {
+		return true
+	}
+	for status >= 0 {
+		row := strings.TrimSpace(lines[status])
+		if strings.HasPrefix(row, "❯") || row == "⏺" || claudeHorizontalRule(row) {
+			return true
+		}
+		if !claudeHTTPStatusRe.MatchString(row) && !claudeAPIHeaderRe.MatchString(row) && !claudeAPIFrameRe.MatchString(row) {
+			return false
+		}
+		if strings.HasPrefix(row, "⏺") {
+			return true
+		}
+		status = previousClaudeSurfaceLine(lines, status)
+	}
+	return true
+}
+
 // claudeAPIErrorFrame returns Claude's API-error banner as the CURRENT
 // turn's last row: the window directly above the current composer's upper
 // border, the same region claudeActiveFrameVisible reads for a spinner. A
@@ -105,22 +136,14 @@ func claudeAPIErrorFrame(output string) string {
 		// A newer HTTP response bounds the frame even without Claude's
 		// API Error prefix. Require a provider banner to park the turn.
 		if claudeHTTPStatusRe.MatchString(window) {
+			if !claudeErrorRowOwnsFrame(lines, status) {
+				return ""
+			}
 			above := previousClaudeSurfaceLine(lines, status)
 			// A bare HTTP row can continue a wrapped API Error header.
-			// Resolve that boundary before accepting a provider-looking row.
-			if above >= 0 && !strings.HasPrefix(row, "⏺") {
-				preceding := strings.TrimSpace(lines[above])
-				if claudeAPIHeaderRe.MatchString(preceding) {
-					status = above
-					continue
-				}
-				// An indented row after response text can be a wrapped example,
-				// not a new provider banner. Fail closed unless the preceding
-				// row is a turn boundary, or the HTTP row has its own marker.
-				if strings.TrimLeft(lines[status], " \t") != lines[status] &&
-					!strings.HasPrefix(preceding, "❯") && !claudeHorizontalRule(preceding) {
-					return ""
-				}
+			if above >= 0 && !strings.HasPrefix(row, "⏺") && claudeAPIHeaderRe.MatchString(strings.TrimSpace(lines[above])) {
+				status = above
+				continue
 			}
 			if domain.IsDirectUsageLimit(window) || claudeRateStopRe.MatchString(window) {
 				return window
@@ -135,7 +158,8 @@ func claudeAPIErrorFrame(output string) string {
 		status = previousClaudeSurfaceLine(lines, status)
 	}
 	lower := strings.ToLower(window)
-	if claudeAPIFrameRe.MatchString(window) && (strings.Contains(lower, "resend your message") || domain.ParseTurnErrorStatus(window) == 429) {
+	if claudeAPIFrameRe.MatchString(window) && claudeErrorRowOwnsFrame(lines, status) &&
+		(strings.Contains(lower, "resend your message") || domain.ParseTurnErrorStatus(window) == 429) {
 		return window
 	}
 	return ""

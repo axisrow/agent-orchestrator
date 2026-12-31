@@ -343,6 +343,47 @@ func TestMaya650WrappedQuoteMustNotBecomeQuotaStop(t *testing.T) {
 	}
 }
 
+func TestMaya650WrappedExamplesAcrossErrorBranches(t *testing.T) {
+	plugin := &Plugin{}
+	for _, banner := range []string{
+		"⏺ Example:\n\tHTTP 429 / [1308] Usage limit reached",
+		"⏺ Example:\n  API Error: HTTP 429 / [1308] Usage limit reached",
+		"⏺ Example:\n  API Error: Request rejected (429) · [1308][Usage limit reached]",
+		"⏺ Example:\nHTTP 429 / [1308] Usage limit reached",
+		"⏺ Example:\nAPI Error:\n HTTP 429 / [1308] Usage limit reached",
+		"⏺ Example:\nHTTP 429 / [1302] Rate limit reached\nHTTP 429 / [1308] Usage limit reached",
+	} {
+		t.Run(banner, func(t *testing.T) {
+			output := claudeLimitStopScreen(banner, "❯\n")
+			if got, ok := plugin.DetectTerminalActivity(output); !ok || got != domain.ActivityIdle {
+				t.Errorf("example classified as %q, ok=%t", got, ok)
+			}
+			if f := plugin.TerminalRefusal(output, time.Unix(100, 0)); f != nil {
+				t.Errorf("example stored a quota stop: %+v", f)
+			}
+		})
+	}
+	for _, banner := range []string{
+		"HTTP 429 / [1308] Usage limit reached",
+		"API Error: HTTP 429 / [1308] Usage limit reached",
+		"API Error: Request rejected (429) · [1308][Usage limit reached]",
+		"⏺ API Error:\n HTTP 429 / [1308] Usage limit reached",
+		"❯ previous prompt\n\tAPI Error: HTTP 429 / [1308] Usage limit reached",
+		"⏺ Previous response.\n⏺ HTTP 429 / [1308] Usage limit reached",
+	} {
+		t.Run(banner, func(t *testing.T) {
+			output := claudeLimitStopScreen(banner, "❯\n")
+			if got, ok := plugin.DetectTerminalActivity(output); !ok || got != domain.ActivityWaitingInput {
+				t.Errorf("standalone banner classified as %q, ok=%t", got, ok)
+			}
+			if f := plugin.TerminalRefusal(output, time.Unix(100, 0)); f == nil || f.ProviderCode != 1308 || f.ResetAt != nil {
+				t.Errorf("missing sanitized quota stop: %+v", f)
+			}
+		})
+	}
+
+}
+
 func TestQuotaStopNewerResponseBoundsScreen(t *testing.T) {
 	plugin := &Plugin{}
 	const old = "HTTP 429 / [1308] Usage limit reached"
