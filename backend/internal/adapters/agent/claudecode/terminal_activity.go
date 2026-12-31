@@ -43,10 +43,6 @@ func (p *Plugin) DetectTerminalActivity(output string) (domain.ActivityState, bo
 	return "", false
 }
 
-// claudeRefusedTurnCodeRe matches the HTTP status of a refused turn in the
-// banner row. Word-bounded: a longer number in the same row cannot match.
-var claudeRefusedTurnCodeRe = regexp.MustCompile(`\b429\b`)
-
 // Some providers show the HTTP status directly instead of Claude's API Error prefix.
 var claudeAPIHeaderRe = regexp.MustCompile(`(?i)^(?:⏺\s*)?api error:?$`)
 var claudeAPIFrameRe = regexp.MustCompile(`(?i)^(?:⏺\s*)?api error:\s*`)

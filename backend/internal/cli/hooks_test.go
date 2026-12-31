@@ -91,6 +91,7 @@ func TestClaudeSessionStartForwardsHookSource(t *testing.T) {
 	for _, tc := range []struct {
 		agent, payload, want string
 	}{
+		{"claude-code", `{"session_id":"native","source":"clear"}`, "clear"},
 		{"claude-code", `{"session_id":"native","source":"resume"}`, "resume"},
 		{"claude-code", `{"session_id":"native","source":"compact"}`, "compact"},
 		{"claude-code", `{"session_id":"native"}`, ""},
@@ -2282,6 +2283,9 @@ func TestHooks_ReviewerPermissionRequestAnswersInsteadOfBlocking(t *testing.T) {
 		payload string
 		want    string
 	}{
+		{"review pickup", `{"tool_name":"Bash","tool_input":{"command":"ao review submit --session worker-7 --run run-1 --started --review-session rev-1 --launch launch-1"}}`, "allow"},
+		{"other worker pickup", `{"tool_name":"Bash","tool_input":{"command":"ao review submit --session worker-9 --run run-1 --started --review-session rev-1 --launch launch-1"}}`, "deny"},
+		{"incomplete pickup", `{"tool_name":"Bash","tool_input":{"command":"ao review submit --session worker-7 --run run-1 --started"}}`, "deny"},
 		{"ao review submit pipe", `{"tool_name":"Bash","tool_input":{"command":"printf '%s' ` + submitMarkdown + ` | ao review submit --session worker-7 --run run-1 --verdict approved --body -"}}`, "allow"},
 		{"submit with inline findings", `{"tool_name":"Bash","tool_input":{"command":"printf '%s' ` + submitMarkdown + ` | ao review submit --session worker-7 --run run-1 --verdict changes_requested --body - --comment-path src/auth.go --comment-line 42 --comment-body ` + findingBody + ` --comment-path src/x.go --comment-line 7 --comment-body 'second finding'"}}`, "allow"},
 		{"gh api review post is no longer allowed", `{"tool_name":"Bash","tool_input":{"command":"printf '%s' '{ \"event\": \"COMMENT\", \"body\": \"ok\" }' | gh api --method POST repos/acme/app/pulls/12/reviews --input - --jq '.id'"}}`, "deny"},

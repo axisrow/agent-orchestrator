@@ -1,6 +1,7 @@
 package httpd
 
 import (
+	"context"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -13,6 +14,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/cdc"
 	"github.com/aoagents/agent-orchestrator/backend/internal/clienttz"
 	"github.com/aoagents/agent-orchestrator/backend/internal/config"
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apispec"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/controllers"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/envelope"
@@ -34,8 +36,10 @@ type APIDeps struct {
 	Projects          projectsvc.Manager
 	UserConfig        userconfigsvc.Manager
 	Sessions          controllers.SessionService
+	OpenManualClaude  func(context.Context, domain.SessionID, string, bool) (ports.FencedRuntimeRef, error)
 	ArtifactVersions  controllers.ArtifactVersionService
 	Automations       controllers.AutomationService
+	BatchIntake       controllers.BatchIntakeService
 	DesktopWorkspaces controllers.DesktopWorkspaceService
 	Activity          controllers.ActivityRecorder
 	PRRefresh         controllers.PRRefresher
@@ -157,6 +161,7 @@ type API struct {
 	userConfig    *controllers.UserConfigController
 	sessions      *controllers.SessionsController
 	automations   *controllers.AutomationsController
+	batchIntake   *controllers.BatchIntakeController
 	desktop       *controllers.DesktopWorkspaceController
 	usage         *controllers.UsageController
 	prs           *controllers.PRsController
@@ -227,6 +232,7 @@ func newAPIWithLogger(cfg config.Config, deps APIDeps, log *slog.Logger) *API {
 			ScmProxy:                 deps.ScmProxy,
 		},
 		automations:   &controllers.AutomationsController{Svc: deps.Automations},
+		batchIntake:   &controllers.BatchIntakeController{Svc: deps.BatchIntake},
 		desktop:       &controllers.DesktopWorkspaceController{Svc: deps.DesktopWorkspaces},
 		usage:         &controllers.UsageController{Log: loggerOrDefault(log), Memory: deps.SessionMemory, Steps: deps.SessionSteps, Pressure: memoryPressure(deps.SessionMemory)},
 		prs:           &controllers.PRsController{Svc: deps.PRs},
@@ -248,7 +254,7 @@ func newAPIWithLogger(cfg config.Config, deps APIDeps, log *slog.Logger) *API {
 		identity:      &controllers.IdentityController{HostID: deps.HostID},
 		endpoints:     &controllers.EndpointsController{Source: deps.Endpoints},
 		systemInstall: &controllers.SystemInstallController{Installer: deps.Installer},
-		agentAuth:     &controllers.AgentAuthController{Svc: deps.AgentAuth},
+		agentAuth:     &controllers.AgentAuthController{Svc: deps.AgentAuth, HostID: deps.HostID},
 		github:        &controllers.GitHubController{Svc: deps.GitHub},
 		events:        &EventsController{Source: deps.CDC, Live: deps.Events},
 	}
@@ -347,6 +353,7 @@ func (a *API) Register(root chi.Router) {
 			a.userConfig.Register(r)
 			a.sessions.Register(r)
 			a.automations.Register(r)
+			a.batchIntake.Register(r)
 			a.desktop.Register(r)
 			a.usage.Register(r)
 			a.prs.Register(r)

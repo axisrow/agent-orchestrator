@@ -3,7 +3,9 @@ package sessionmanager
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
@@ -321,18 +323,18 @@ type resumeStub struct {
 	fail    func(n int) error
 }
 
-func (r *resumeStub) resumeForLaunchRetry(_ context.Context, id domain.SessionID, attempt int) error {
+func (r *resumeStub) resumeForLaunchRetry(_ context.Context, id domain.SessionID, attempt int) (RestoreResult, error) {
 	r.started++
 	r.attempt = attempt
 	if r.fail != nil {
 		if err := r.fail(r.started); err != nil {
-			return err
+			return RestoreResult{}, err
 		}
 	}
 	rec := r.st.sessions[id]
 	rec.Activity.State = domain.ActivityIdle
 	r.st.sessions[id] = rec
-	return nil
+	return RestoreResult{Session: rec}, nil
 }
 
 // seededExitedSession installs a worker whose agent exited on its own —
@@ -445,6 +447,19 @@ func TestAutoRestartRecoversAndSweepRespectsEligibility(t *testing.T) {
 		t.Fatalf("sweep of a recovered session scheduled %d attempts, want none", len(*deferred))
 	}
 
+	// A later independent exit gets a fresh budget after genuine recovery.
+	rec = st.sessions[rec.ID]
+	rec.Activity.State = domain.ActivityExited
+	rec.Activity.LastActivityAt = m.clock()
+	st.sessions[rec.ID] = rec
+	if err := m.AutoRestartLaunches(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	drainDeferred(deferred)
+	if stub.started != 3 || stub.attempt != 1 {
+		t.Fatalf("later exit: resumes=%d, attempt=%d, want third resume at attempt 1", stub.started, stub.attempt)
+	}
+
 	// A deliberately released terminal (AO stopped it on purpose) is not one
 	// either: runtime_released_launch_id must name the CURRENT launch.
 	rec = st.sessions[rec.ID]
@@ -529,4 +544,143 @@ func TestManualResumeClearsLaunchRetryEpisode(t *testing.T) {
 	if state := st.sessions[rec.ID].ProvisionAttempts; state != nil {
 		t.Fatalf("attempt state after manual resume = %+v, want cleared", state)
 	}
+}
+
+func TestAutoRestartImmediateExitAfterSuccessfulResume(t *testing.T) {
+	withZeroLaunchRetryBackoff(t)
+	m, st, _ := newChatManager(t, &recordingLauncher{})
+	deferred := deferredBackground(m)
+	now := time.Unix(1700000000, 0).UTC()
+	m.clock = func() time.Time { return now }
+	rec := seededExitedSession(t, st)
+	rec.Activity.LastActivityAt = now
+	st.sessions[rec.ID] = rec
+	stub := &resumeStub{st: st, id: rec.ID}
+	m.launchRetryResume = func(ctx context.Context, id domain.SessionID, attempt int) (RestoreResult, error) {
+		result, err := stub.resumeForLaunchRetry(ctx, id, attempt)
+		if err != nil {
+			return result, err
+		}
+		// The controller reached idle, then exited before Resume's final record read.
+		result.Session.Metadata.ControllerGeneration = fmt.Sprintf("generation-%d", stub.started)
+		result.Session.Activity.State = domain.ActivityExited
+		result.Session.Activity.LastActivityAt = now
+		st.sessions[id] = result.Session
+		return result, nil
+	}
+	for want := 1; want <= launchRetryLimit; want++ {
+		if err := m.AutoRestartLaunches(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		state := st.sessions[rec.ID].ProvisionAttempts
+		if len(*deferred) != 1 || state == nil || state.Attempts != want || state.NextRetryAt == nil {
+			t.Fatalf("want one scheduled attempt %d, queued=%d state=%+v", want, len(*deferred), state)
+		}
+		run := (*deferred)[0]
+		*deferred = (*deferred)[1:]
+		run()
+		if stub.started != want || stub.attempt != want {
+			t.Fatalf("resume calls=%d, attempt=%d, want %d", stub.started, stub.attempt, want)
+		}
+	}
+	for range 3 {
+		if err := m.AutoRestartLaunches(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state := st.sessions[rec.ID].ProvisionAttempts
+	if len(*deferred) != 0 || state == nil || !state.Done || state.Attempts != launchRetryLimit || state.NextRetryAt != nil {
+		t.Fatalf("want exhausted episode, queued=%d state=%+v", len(*deferred), state)
+	}
+}
+
+// Apply the synthetic exit on the first read after its deadline. The
+// fake store has no synchronization for a concurrent timer callback.
+type delayedExitStore struct {
+	*fakeStore
+	exitAt time.Time
+}
+
+func (s *delayedExitStore) GetSession(ctx context.Context, id domain.SessionID) (domain.SessionRecord, bool, error) {
+	if !s.exitAt.IsZero() && !time.Now().Before(s.exitAt) {
+		current := s.sessions[id]
+		current.Activity.State = domain.ActivityExited
+		current.Activity.LastActivityAt = s.exitAt
+		s.sessions[id] = current
+		s.exitAt = time.Time{}
+	}
+	return s.fakeStore.GetSession(ctx, id)
+}
+
+func TestAutoRestartExitAfterIdleSnapshot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, st, _ := newChatManager(t, &recordingLauncher{})
+		delayed := &delayedExitStore{fakeStore: st}
+		m.store = delayed
+		queue := deferredBackground(m)
+		rec := seededExitedSession(t, st)
+		stub := &resumeStub{st: st, id: rec.ID}
+		m.launchRetryResume = func(ctx context.Context, id domain.SessionID, attempt int) (RestoreResult, error) {
+			result, err := stub.resumeForLaunchRetry(ctx, id, attempt)
+			result.Session.Metadata.ControllerGeneration = fmt.Sprintf("generation-%d", stub.started)
+			st.sessions[id] = result.Session
+			// Resume returned idle. The same controller exits before the next sweep.
+			delayed.exitAt = m.clock().Add(250 * time.Millisecond)
+			return result, err
+		}
+		for want := 1; want <= launchRetryLimit; want++ {
+			if err := m.AutoRestartLaunches(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if len(*queue) != 1 {
+				t.Fatalf("queued=%d, want one", len(*queue))
+			}
+			run := (*queue)[0]
+			*queue = (*queue)[1:]
+			run()
+			time.Sleep(500 * time.Millisecond)
+			if _, _, err := delayed.GetSession(t.Context(), rec.ID); err != nil {
+				t.Fatal(err)
+			}
+			if stub.started != want || stub.attempt != want {
+				t.Fatalf("resume #%d used attempt %d", stub.started, stub.attempt)
+			}
+		}
+		if err := m.AutoRestartLaunches(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		state := st.sessions[rec.ID].ProvisionAttempts
+		if len(*queue) != 0 || state == nil || !state.Done || state.Attempts != launchRetryLimit || state.NextRetryAt != nil {
+			t.Fatalf("queued=%d state=%+v", len(*queue), state)
+		}
+	})
+}
+
+func TestAutoRestartStableRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, st, _ := newChatManager(t, &recordingLauncher{})
+		queue := deferredBackground(m)
+		rec := seededExitedSession(t, st)
+		stub := &resumeStub{st: st, id: rec.ID}
+		m.launchRetryResume = stub.resumeForLaunchRetry
+		start := m.clock()
+		if err := m.AutoRestartLaunches(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		drainDeferred(queue)
+		if elapsed := m.clock().Sub(start); elapsed != 4*time.Second || st.sessions[rec.ID].ProvisionAttempts != nil {
+			t.Fatalf("recovery after %v, want 2s backoff plus 2s stable", elapsed)
+		}
+		current := st.sessions[rec.ID]
+		current.Activity.State = domain.ActivityExited
+		current.Activity.LastActivityAt = m.clock()
+		st.sessions[rec.ID] = current
+		if err := m.AutoRestartLaunches(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		drainDeferred(queue)
+		if stub.started != 2 || stub.attempt != 1 {
+			t.Fatalf("resumes=%d attempt=%d", stub.started, stub.attempt)
+		}
+	})
 }

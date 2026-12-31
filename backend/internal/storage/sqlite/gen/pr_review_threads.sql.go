@@ -34,7 +34,7 @@ func (q *Queries) DeletePRReviewThreads(ctx context.Context, prUrl string) error
 }
 
 const listPRReviewThreads = `-- name: ListPRReviewThreads :many
-SELECT pr_url, thread_id, path, line, resolved, is_bot, semantic_hash, updated_at
+SELECT pr_url, thread_id, path, line, resolved, is_bot, semantic_hash, updated_at, outdated
 FROM pr_review_threads WHERE pr_url = ? ORDER BY updated_at, thread_id
 `
 
@@ -56,6 +56,7 @@ func (q *Queries) ListPRReviewThreads(ctx context.Context, prUrl string) ([]PRRe
 			&i.IsBot,
 			&i.SemanticHash,
 			&i.UpdatedAt,
+			&i.Outdated,
 		); err != nil {
 			return nil, err
 		}
@@ -90,14 +91,15 @@ func (q *Queries) MarkPRReviewThreadResolved(ctx context.Context, arg MarkPRRevi
 }
 
 const upsertPRReviewThread = `-- name: UpsertPRReviewThread :exec
-INSERT INTO pr_review_threads (pr_url, thread_id, path, line, resolved, is_bot, semantic_hash, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO pr_review_threads (pr_url, thread_id, path, line, resolved, is_bot, semantic_hash, updated_at, outdated)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (pr_url, thread_id) DO UPDATE SET
     path = excluded.path,
     line = excluded.line,
     resolved = excluded.resolved,
     is_bot = excluded.is_bot,
     semantic_hash = excluded.semantic_hash,
+    outdated = excluded.outdated,
     updated_at = excluded.updated_at
 `
 
@@ -110,6 +112,7 @@ type UpsertPRReviewThreadParams struct {
 	IsBot        int64
 	SemanticHash string
 	UpdatedAt    time.Time
+	Outdated     int64
 }
 
 // Summary: SQLC queries for replacing and reading normalized PR review threads.
@@ -123,6 +126,7 @@ func (q *Queries) UpsertPRReviewThread(ctx context.Context, arg UpsertPRReviewTh
 		arg.IsBot,
 		arg.SemanticHash,
 		arg.UpdatedAt,
+		arg.Outdated,
 	)
 	return err
 }

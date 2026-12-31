@@ -19,7 +19,7 @@ func TestEveryRefreshHarnessResumesExactConversation(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX executable fixtures")
 	}
-	binaries := map[string]string{"claude-code": "claude", "codex": "codex", "opencode-v2": "opencode", "qwen": "qwen", "kimi": "kimi", "droid": "droid", "amp": "amp", "agy": "agy", "goose": "goose", "omp": "omp", "pi": "pi", "autohand": "autohand", "fx": "fx", "memcode": "memcode"}
+	binaries := map[string]string{"grok": "grok", "claude-code": "claude", "codex": "codex", "opencode-v2": "opencode", "qwen": "qwen", "kimi": "kimi", "droid": "droid", "amp": "amp", "agy": "agy", "goose": "goose", "omp": "omp", "pi": "pi", "autohand": "autohand", "fx": "fx", "memcode": "memcode"}
 	for _, harness := range agentregistry.Harnessed() {
 		t.Run(string(harness.Harness), func(t *testing.T) {
 			capability, ok := harness.Agent.(ports.AgentTerminalVersionRefresher)
@@ -44,6 +44,19 @@ func TestEveryRefreshHarnessResumesExactConversation(t *testing.T) {
 			}
 			label := cli
 			script := "#!/bin/sh\ncase \"$1\" in --version|-v|-V) echo '" + label + " " + version + "';; --help|help) printf 'Usage: goose [OPTIONS] COMMAND\\nsession Start sessions\\nrecipe Recipes\\n';; *) if [ \"$2\" = list ]; then printf '%s' '[{\"id\":\"" + nativeID + "\"}]'; else printf '%s' '{\"info\":{\"id\":\"" + nativeID + "\"}}'; fi;; esac\n"
+			if cli == "grok" {
+				t.Setenv("XAI_API_KEY", "")
+				t.Setenv("GROK_DEPLOYMENT_KEY", "")
+				script = `#!/bin/sh
+case "$2" in
+--version) echo 'grok 2.0.25 (public release 1.0.116)' ;;
+--help) echo 'Grok Build --permission-mode --resume --rules --no-alt-screen --sandbox models' ;;
+usage) echo '{"limit":100}' ;;
+models) echo 'You are logged in with a Grok account.' ;;
+*) exit 1 ;;
+esac
+`
+			}
 			if err := os.WriteFile(binary, []byte(script), 0755); err != nil {
 				t.Fatal(err)
 			}

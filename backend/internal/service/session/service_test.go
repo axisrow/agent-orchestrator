@@ -91,6 +91,7 @@ type fakeStore struct {
 	interrupted         map[domain.SessionID]bool
 	listPRFactsCalls    int
 	listReviewRunsCalls int
+	subscriptions       map[string]domain.PRSubscription
 	num                 int
 
 	// getCleanupFactsCalls counts single-session reads; listCleanupFactsCalls
@@ -117,6 +118,7 @@ func newFakeStore() *fakeStore {
 		comments:           map[string][]domain.PullRequestComment{},
 		reviewRuns:         map[domain.SessionID][]domain.CurrentHeadReviewRun{},
 		publishedReviewIDs: map[string][]string{},
+		subscriptions:      map[string]domain.PRSubscription{},
 	}
 }
 
@@ -578,6 +580,76 @@ func (f *fakeStore) ListPRsBySession(_ context.Context, id domain.SessionID) ([]
 func (f *fakeStore) PROwner(_ context.Context, prURL string) (domain.SessionID, bool, error) {
 	owner, ok := f.prOwners[prURL]
 	return owner, ok, nil
+}
+
+func (f *fakeStore) GetPR(_ context.Context, prURL string) (domain.PullRequest, bool, error) {
+	for _, prs := range f.prs {
+		for _, pr := range prs {
+			if pr.URL == prURL {
+				return pr, true, nil
+			}
+		}
+	}
+	if pr, ok := f.pr[domain.SessionID("")]; ok && pr.URL == prURL {
+		return domain.PullRequest{URL: pr.URL, Number: pr.Number, CI: pr.CI, Review: pr.Review}, true, nil
+	}
+	return domain.PullRequest{}, false, nil
+}
+
+func (f *fakeStore) CreatePRSubscription(_ context.Context, sub domain.PRSubscription) (domain.PRSubscription, error) {
+	if f.subscriptions == nil {
+		f.subscriptions = map[string]domain.PRSubscription{}
+	}
+	f.subscriptions[sub.ID] = sub
+	return sub, nil
+}
+
+func (f *fakeStore) GetPRSubscription(_ context.Context, id string) (domain.PRSubscription, bool, error) {
+	sub, ok := f.subscriptions[id]
+	return sub, ok, nil
+}
+
+func (f *fakeStore) ListPRSubscriptionsBySession(_ context.Context, sessionID domain.SessionID) ([]domain.PRSubscription, error) {
+	return f.listSubscriptions(func(sub domain.PRSubscription) bool { return sub.SessionID == sessionID }), nil
+}
+
+func (f *fakeStore) ListActivePRSubscriptions(context.Context) ([]domain.PRSubscription, error) {
+	return f.listSubscriptions(func(sub domain.PRSubscription) bool { return sub.Status == domain.PRSubscriptionActive }), nil
+}
+
+func (f *fakeStore) ListActivePRSubscriptionsBySession(_ context.Context, sessionID domain.SessionID) ([]domain.PRSubscription, error) {
+	return f.listSubscriptions(func(sub domain.PRSubscription) bool {
+		return sub.SessionID == sessionID && sub.Status == domain.PRSubscriptionActive
+	}), nil
+}
+
+func (f *fakeStore) ListActivePRSubscriptionsByPR(_ context.Context, prURL string) ([]domain.PRSubscription, error) {
+	return f.listSubscriptions(func(sub domain.PRSubscription) bool {
+		return sub.PRURL == prURL && sub.Status == domain.PRSubscriptionActive
+	}), nil
+}
+
+func (f *fakeStore) listSubscriptions(keep func(domain.PRSubscription) bool) []domain.PRSubscription {
+	out := make([]domain.PRSubscription, 0, len(f.subscriptions))
+	for _, sub := range f.subscriptions {
+		if keep(sub) {
+			out = append(out, sub)
+		}
+	}
+	return out
+}
+
+func (f *fakeStore) ClosePRSubscription(_ context.Context, id string, status domain.PRSubscriptionStatus, firedEvent domain.PRSubscriptionEvent, firedSummary string, at time.Time) (bool, error) {
+	sub, ok := f.subscriptions[id]
+	if !ok || sub.Status != domain.PRSubscriptionActive {
+		return false, nil
+	}
+	sub.Status = status
+	sub.FiredEvent = firedEvent
+	sub.FiredSummary = firedSummary
+	sub.ClosedAt = at
+	f.subscriptions[id] = sub
+	return true, nil
 }
 
 func (f *fakeStore) ListReportedPRURLs(_ context.Context, id domain.SessionID) ([]string, error) {
@@ -4406,6 +4478,15 @@ func TestSendWithoutChatControllerIsControllerNotReady(t *testing.T) {
 	}
 }
 
+func TestRestoreExplainsUnavailableProject(t *testing.T) {
+	svc := &Service{manager: &fakeCommander{restoreErr: fmt.Errorf("restore mer-1: %w", sessionmanager.ErrProjectNotResolvable)}}
+	_, err := svc.Restore(context.Background(), "mer-1")
+	var e *apierr.Error
+	if !errors.As(err, &e) || e.Kind != apierr.KindInvalid || e.Code != "PROJECT_NOT_RESOLVABLE" || !strings.Contains(e.Message, "archived") {
+		t.Fatalf("restore error = %v, want explicit project unavailability", err)
+	}
+}
+
 func TestRestoreMapsManagerModeToServiceView(t *testing.T) {
 	st := newFakeStore()
 	rec := domain.SessionRecord{
@@ -4815,12 +4896,15 @@ func TestClaimRowsFromSCMSnapshotsSessionReviewPolicy(t *testing.T) {
 		PR: ports.SCMPRObservation{URL: "https://github.com/acme/repo/pull/7", Number: 7},
 		Review: ports.SCMReviewObservation{
 			Reviews: []ports.SCMReviewSummaryObservation{{ID: "r1", State: string(domain.ReviewChangesRequest), Body: "review body"}},
-			Threads: []ports.SCMReviewThreadObservation{{ID: "t1", IsBot: true, Comments: []ports.SCMReviewCommentObservation{{ID: "c1", Author: "human", IsBot: false, Body: "inline comment"}}}},
+			Threads: []ports.SCMReviewThreadObservation{{ID: "t1", Outdated: true, IsBot: true, Comments: []ports.SCMReviewCommentObservation{{ID: "c1", Author: "human", IsBot: false, Body: "inline comment"}}}},
 		},
 	}
 	for _, autoInject := range []bool{false, true} {
 		t.Run(fmt.Sprintf("auto_inject_%t", autoInject), func(t *testing.T) {
-			_, _, reviews, _, comments := claimRowsFromSCM("mer-1", obs, ports.ReviewWriteReplace, now, domain.SessionRecord{AutoInjectReview: autoInject})
+			_, _, reviews, threads, comments := claimRowsFromSCM("mer-1", obs, ports.ReviewWriteReplace, now, domain.SessionRecord{AutoInjectReview: autoInject})
+			if len(threads) != 1 || !threads[0].Outdated || threads[0].Resolved {
+				t.Fatalf("outdated thread: %+v", threads)
+			}
 			if len(reviews) != 1 || reviews[0].AutoInjectReview != autoInject {
 				t.Fatalf("reviews = %+v, want policy %t", reviews, autoInject)
 			}
@@ -5435,13 +5519,12 @@ func TestListPRsOrdersActiveBeforeClosedThenUpdatedDesc(t *testing.T) {
 	st := newFakeStore()
 	st.sessions["mer-1"] = domain.SessionRecord{ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker}
 	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
-	st.pr = map[domain.SessionID]domain.PRFacts{}
-	stList := &multiPRFakeStore{fakeStore: st, prs: []domain.PullRequest{
-		{URL: "closed-new", SessionID: "mer-1", Number: 1, Closed: true, UpdatedAt: now.Add(2 * time.Hour)},
-		{URL: "open-old", SessionID: "mer-1", Number: 2, UpdatedAt: now},
-		{URL: "open-new", SessionID: "mer-1", Number: 3, UpdatedAt: now.Add(time.Hour)},
-	}}
-	got, err := (&Service{store: stList}).ListPRs(context.Background(), "mer-1")
+	st.prFacts["mer-1"] = []domain.PRFacts{
+		{URL: "closed-new", Number: 1, Closed: true, UpdatedAt: now.Add(2 * time.Hour)},
+		{URL: "open-old", Number: 2, UpdatedAt: now},
+		{URL: "open-new", Number: 3, UpdatedAt: now.Add(time.Hour)},
+	}
+	got, err := (&Service{store: st}).ListPRs(context.Background(), "mer-1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -6250,7 +6333,7 @@ func TestToSessionWithFactsRemapsTransferredAliasReviewRuns(t *testing.T) {
 		CreatedAt: rec.UpdatedAt,
 	}}
 
-	sess := (&Service{store: st, clock: func() time.Time { return rec.UpdatedAt.Add(2 * time.Minute) }}).toSessionWithFacts(context.Background(), rec, st.prFacts[rec.ID], st.reviewRuns[rec.ID], false, "")
+	sess := (&Service{store: st, clock: func() time.Time { return rec.UpdatedAt.Add(2 * time.Minute) }}).toSessionWithFacts(context.Background(), rec, st.prFacts[rec.ID], st.reviewRuns[rec.ID], false, "", nil)
 	if sess.KanbanColumn != "validating" {
 		t.Fatalf("column = %q, want validating", sess.KanbanColumn)
 	}
@@ -6305,7 +6388,7 @@ func TestToSessionWithFactsCanonicalAliasRunSupersedesOlderAliasRun(t *testing.T
 		},
 	}
 
-	sess := (&Service{store: st, clock: func() time.Time { return rec.UpdatedAt.Add(2 * time.Minute) }}).toSessionWithFacts(context.Background(), rec, st.prFacts[rec.ID], st.reviewRuns[rec.ID], false, "")
+	sess := (&Service{store: st, clock: func() time.Time { return rec.UpdatedAt.Add(2 * time.Minute) }}).toSessionWithFacts(context.Background(), rec, st.prFacts[rec.ID], st.reviewRuns[rec.ID], false, "", nil)
 	if sess.KanbanColumn != "needs_review" {
 		t.Fatalf("column = %q, want needs_review", sess.KanbanColumn)
 	}

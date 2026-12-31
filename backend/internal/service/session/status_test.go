@@ -380,7 +380,7 @@ func TestSessionQuotaResetState(t *testing.T) {
 	svc := Service{clock: func() time.Time { return now }}
 	read := func(want string) domain.Session {
 		t.Helper()
-		got := svc.toSessionWithFacts(t.Context(), rec, statusPR(domain.PRFacts{CI: domain.CIPassing, Mergeability: domain.MergeMergeable}), nil, false, "")
+		got := svc.toSessionWithFacts(t.Context(), rec, statusPR(domain.PRFacts{CI: domain.CIPassing, Mergeability: domain.MergeMergeable}), nil, false, "", nil)
 		if got.QuotaResetState != want {
 			t.Errorf("quotaResetState=%q want %q", got.QuotaResetState, want)
 		}

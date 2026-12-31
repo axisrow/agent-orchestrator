@@ -191,6 +191,7 @@ describe("resolveDaemonFromRunFile", () => {
 			identityError: NO_IDENTITY_ERROR,
 		});
 		expect(result).toEqual({
+			owner: "headless",
 			state: "error",
 			port: 3001,
 			pid: 4242,
@@ -236,6 +237,7 @@ describe("resolveDaemonFromRunFile", () => {
 			identityError: NO_IDENTITY_ERROR,
 		});
 		expect(result).toEqual({
+			owner: "headless",
 			state: "ready",
 			port: 3037,
 			pid: 4242,

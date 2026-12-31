@@ -25,6 +25,8 @@ type PRsController struct {
 // Register mounts the PR action routes on the supplied router.
 func (c *PRsController) Register(r chi.Router) {
 	r.Get("/prs/{id}", c.get)
+	r.Post("/prs/{id}/ready", c.ready)
+	r.Get("/prs/{id}/passport", c.passport)
 	r.Post("/prs/{id}/merge", c.merge)
 	r.Post("/prs/{id}/resolve-comments", c.resolveComments)
 	r.Get("/prs/{id}/default-branch", c.defaultBranch)
@@ -97,6 +99,39 @@ func (c *PRsController) get(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	envelope.WriteJSON(w, http.StatusOK, GetPRResponse{Number: identity.Number, URL: identity.URL, HeadSHA: identity.HeadSHA})
+}
+
+func (c *PRsController) ready(w http.ResponseWriter, r *http.Request) {
+	if c.Svc == nil {
+		apispec.NotImplemented(w, r, "POST", "/api/v1/prs/{id}/ready")
+		return
+	}
+	prID := chi.URLParam(r, "id")
+	if !prIDPattern.MatchString(prID) {
+		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_PR", "Invalid PR number", nil)
+		return
+	}
+	var in ReadyPRRequest
+	if err := decodeJSON(r, &in); err != nil {
+		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_JSON", "Invalid JSON body", nil)
+		return
+	}
+	if strings.TrimSpace(in.PRURL) == "" || strings.TrimSpace(in.ExpectedHeadSHA) == "" {
+		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_PR", "PR URL and expected head SHA are required", nil)
+		return
+	}
+	if err := c.Svc.MarkReady(r.Context(), prsvc.ReadyRequest{PRID: prID, PRURL: in.PRURL, ExpectedHeadSHA: in.ExpectedHeadSHA}); err != nil {
+		switch {
+		case errors.Is(err, prsvc.ErrPRHeadChanged):
+			envelope.WriteAPIError(w, r, http.StatusConflict, "conflict", "PR_HEAD_CHANGED", "PR head changed. Refresh before marking ready for review.", nil)
+		case errors.Is(err, prsvc.ErrPRProviderUnavailable):
+			envelope.WriteAPIError(w, r, http.StatusServiceUnavailable, "unavailable", "PR_PROVIDER_UNAVAILABLE", "Could not confirm PR state. Refresh before retrying.", nil)
+		default:
+			writePRError(w, r, err)
+		}
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (c *PRsController) merge(w http.ResponseWriter, r *http.Request) {
@@ -209,4 +244,18 @@ func providerUnavailableMessage(err error) string {
 		detail = string(runes[:300]) + "…"
 	}
 	return "Pull request provider is unreachable after retries; check the connection and try again. Reason: " + detail
+}
+
+func (c *PRsController) passport(w http.ResponseWriter, r *http.Request) {
+	if c.Svc == nil {
+		apispec.NotImplemented(w, r, "GET", "/api/v1/prs/{id}/passport")
+		return
+	}
+	report, err := c.Svc.Passport(r.Context(), chi.URLParam(r, "id"), strings.TrimSpace(r.URL.Query().Get("prUrl")))
+	if err != nil {
+		writePRError(w, r, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	envelope.WriteJSON(w, http.StatusOK, report)
 }

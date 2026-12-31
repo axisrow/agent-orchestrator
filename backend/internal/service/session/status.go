@@ -117,6 +117,7 @@ func toContractPRFacts(prs []domain.PRFacts, runs []domain.CurrentHeadReviewRun)
 			TargetBranch:              pr.TargetBranch,
 			ChangesRequestedAddressed: pr.ChangesRequestedAddressed,
 			ReviewRunRunning:          running[pr.URL],
+			WatchingCI:                pr.WatchingCI,
 		}
 	}
 	return facts

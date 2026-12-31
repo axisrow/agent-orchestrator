@@ -196,7 +196,10 @@ func New(client *http.Client) *Validator {
 	if client == nil {
 		client = &http.Client{Timeout: DefaultTimeout}
 	}
-	return &Validator{client: client}
+	// A gateway redirect could forward x-api-key to another origin.
+	pinned := *client
+	pinned.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &Validator{client: &pinned}
 }
 
 // Validate probes the credential against its provider and classifies the

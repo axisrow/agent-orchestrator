@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +14,8 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/envfilter"
+	"github.com/aoagents/agent-orchestrator/backend/internal/harnessendpoint"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	sessionmanager "github.com/aoagents/agent-orchestrator/backend/internal/session_manager"
 )
@@ -69,6 +72,8 @@ type Launcher interface {
 
 // LaunchSpec is the engine's request to (re)launch a reviewer for one pass.
 type LaunchSpec struct {
+	// Standalone is set only for an independent review of an immutable diff.
+	Standalone      *StandaloneTarget
 	RunID           string
 	BatchID         string
 	ReviewSessionID string
@@ -157,6 +162,7 @@ type reviewerRuntime interface {
 // runtime. The reviewer reuses the worker's worktree (a fresh session worktree
 // would branch off the default branch and so would not contain the PR changes).
 type agentLauncher struct {
+	endpoints  *harnessendpoint.Store
 	codexProxy agentlaunch.CodexProxy
 	reviewers  ports.ReviewerResolver
 	runtime    reviewerRuntime
@@ -181,6 +187,26 @@ type agentAuthResolver interface {
 
 // LauncherOption configures reviewer launcher behavior.
 type LauncherOption func(*agentLauncher)
+
+// WithEndpoints enables the host default for project reviewers only.
+func WithEndpoints(endpoints *harnessendpoint.Store) LauncherOption {
+	return func(l *agentLauncher) { l.endpoints = endpoints }
+}
+
+func (l *agentLauncher) applyEndpoint(ctx context.Context, spec LaunchSpec, env map[string]string) error {
+	// A direct pin deliberately sets the URL to the empty string.
+	if _, pinned := env["ANTHROPIC_BASE_URL"]; pinned || spec.Standalone != nil || spec.Harness != domain.ReviewerClaudeCode || !harnessendpoint.UsesHostDefault("", string(spec.ProjectID), nil, env) {
+		return nil
+	}
+	overlay, err := l.endpoints.Env(ctx, string(spec.Harness), spec.AgentConfig.Model, spec.AgentConfig.Effort)
+	if err != nil {
+		return err
+	}
+	for k, v := range overlay {
+		env[k] = v
+	}
+	return nil
+}
 
 // WithCodexProxy applies only to the reviewer running the Codex harness.
 func WithCodexProxy(proxy agentlaunch.CodexProxy) LauncherOption {
@@ -265,6 +291,15 @@ func (l *agentLauncher) Preflight(ctx context.Context, harness domain.ReviewerHa
 		return fmt.Errorf("reviewer binary %q not found: %w", bin, err)
 	}
 	authStatus, authKnown, err := l.agentAuthStatus(ctx, harness)
+	// Report only the native probe outcome. In particular, configured
+	// credentials are not evidence of a successful provider round-trip.
+	outcome := "unknown"
+	if err != nil {
+		outcome = "error"
+	} else if authKnown && (authStatus.HasCredential() || authStatus == ports.AgentAuthStatusUnauthorized) {
+		outcome = string(authStatus)
+	}
+	slog.InfoContext(ctx, "reviewer auth probe", "outcome", outcome)
 	if err != nil {
 		return err
 	}
@@ -355,7 +390,8 @@ func normalizeStoredReviewerHandle(handleID string) string {
 func (l *agentLauncher) invocation(spec LaunchSpec) ports.ReviewInvocation {
 	prompt, systemPrompt := reviewTexts(spec)
 	return ports.ReviewInvocation{
-		ReviewerID:      reviewerHandleID(spec.WorkerID),
+		Standalone:      spec.Standalone != nil,
+		ReviewerID:      spec.handleID(),
 		RunID:           spec.RunID,
 		WorkerSessionID: spec.WorkerID,
 		AgentSessionID:  spec.AgentSessionID,
@@ -391,6 +427,9 @@ func (l *agentLauncher) prepareInvocation(ctx context.Context, spec LaunchSpec) 
 		return ports.ReviewInvocation{}, fmt.Errorf("reviewer prompt batch and run ids are required")
 	}
 	promptRoot := filepath.Join(l.dataDir, "prompts", string(spec.WorkerID), "reviewer")
+	if spec.Standalone != nil {
+		promptRoot = filepath.Join(spec.WorkspacePath, "prompts")
+	}
 	requestDir := filepath.Join(promptRoot, "requests", spec.BatchID, spec.RunID)
 	if err := os.MkdirAll(requestDir, 0o700); err != nil {
 		return ports.ReviewInvocation{}, fmt.Errorf("create reviewer prompt directory: %w", err)
@@ -534,14 +573,18 @@ func (l *agentLauncher) startReviewerChat(ctx context.Context, spec LaunchSpec, 
 	if spec.DeferInitialMessage {
 		prompt = ""
 	}
-	start := ReviewerChatStart{BatchID: spec.BatchID, ReviewID: spec.ReviewSessionID, WorkerID: spec.WorkerID, ProjectID: spec.ProjectID, Harness: profile.ReviewChatHarness(), Model: spec.AgentConfig.Model, Effort: spec.AgentConfig.Effort, DataDir: l.dataDir, WorkspacePath: spec.WorkspacePath, Env: l.runtimeEnv(ctx, spec, nil, nil), Prompt: prompt, SystemPrompt: string(systemPrompt), ProviderConversationID: providerID}
+	env := l.runtimeEnv(ctx, spec, nil, nil)
+	if err := l.applyEndpoint(ctx, spec, env); err != nil {
+		return LaunchResult{}, err
+	}
+	start := ReviewerChatStart{BatchID: spec.BatchID, ReviewID: spec.ReviewSessionID, WorkerID: spec.WorkerID, ProjectID: spec.ProjectID, Harness: profile.ReviewChatHarness(), Model: spec.AgentConfig.Model, Effort: spec.AgentConfig.Effort, DataDir: l.dataDir, WorkspacePath: spec.WorkspacePath, Env: env, Prompt: prompt, SystemPrompt: string(systemPrompt), ProviderConversationID: providerID}
 	if restore {
 		providerID, err = l.chat.RestoreReviewChat(ctx, start)
 	} else {
 		providerID, err = l.chat.StartReviewChat(ctx, start)
 	}
 	if err != nil {
-		return LaunchResult{}, agentlaunch.RedactError(err, spec.ProjectEnv)
+		return LaunchResult{}, agentlaunch.RedactError(err, start.Env)
 	}
 	return LaunchResult{HandleID: reviewerChatHandlePrefix + spec.ReviewSessionID, LaunchID: strings.TrimSpace(spec.LaunchID), AgentSessionID: providerID}, nil
 }
@@ -585,26 +628,38 @@ func (l *agentLauncher) launchReviewerTerminalWithMode(ctx context.Context, spec
 			return LaunchResult{}, fmt.Errorf("reviewer command: %w", err)
 		}
 	}
-	handleID := reviewerHandleID(spec.WorkerID)
-	// The reviewer handle is stable per worker, so a still-live pane from a
-	// previous pass would otherwise block `tmux new-session` (duplicate name) or,
-	// worse, keep serving under its old harness. Destroy any stale pane on this
-	// handle first so the reviewer always (re)launches under spec.Harness's
-	// sandbox/permissions/env — which are applied only here at Create, never by
-	// Notify. Destroy is idempotent when no pane exists (first spawn / dead pane).
-	// A pane on the native PTY host is reachable only through its prefixed
-	// handle: left behind, it collides with the create below, which then
-	// reports it and falls back to tmux.
-	_ = l.runtime.Destroy(ctx, ports.RuntimeHandle{ID: runtimeHandlePrefix + handleID})
-	if err := l.runtime.Destroy(ctx, ports.RuntimeHandle{ID: handleID}); err != nil {
-		return LaunchResult{}, fmt.Errorf("reviewer replace stale pane: %w", err)
+	env := l.runtimeEnv(ctx, spec, cmd.Argv, cmd.Env)
+	if err := l.applyEndpoint(ctx, spec, env); err != nil {
+		return LaunchResult{}, err
+	}
+	handleID := inv.ReviewerID
+	if spec.Standalone == nil {
+		// The reviewer handle is stable per worker, so a still-live pane from a
+		// previous pass would otherwise block `tmux new-session` (duplicate name) or,
+		// worse, keep serving under its old harness. Destroy any stale pane on this
+		// handle first so the reviewer always (re)launches under spec.Harness's
+		// sandbox/permissions/env — which are applied only here at Create, never by
+		// Notify. Destroy is idempotent when no pane exists (first spawn / dead pane).
+		// A pane on the native PTY host is reachable only through its prefixed
+		// handle: left behind, it collides with the create below, which then
+		// reports it and falls back to tmux.
+		_ = l.runtime.Destroy(ctx, ports.RuntimeHandle{ID: runtimeHandlePrefix + handleID})
+		if err := l.runtime.Destroy(ctx, ports.RuntimeHandle{ID: handleID}); err != nil {
+			return LaunchResult{}, fmt.Errorf("reviewer replace stale pane: %w", err)
+		}
 	}
 	workingDirectory := cmd.WorkingDirectory
 	if workingDirectory == "" {
 		workingDirectory = spec.WorkspacePath
 	}
-	env := l.runtimeEnv(ctx, spec, cmd.Argv, cmd.Env)
+	if inv.Standalone {
+		env["AO_REVIEW_TASK_FILE"] = inv.TaskPromptFile
+	}
 	argv := cmd.Argv
+	confined := spec.Standalone != nil
+	if confined && strings.TrimSpace(spec.LaunchID) == "" {
+		return LaunchResult{}, errors.New("standalone sandbox requires a launch id")
+	}
 	if strings.TrimSpace(spec.LaunchID) != "" {
 		executable, resolveErr := l.executable()
 		if resolveErr != nil {
@@ -612,6 +667,9 @@ func (l *agentLauncher) launchReviewerTerminalWithMode(ctx context.Context, spec
 		}
 		env[sessionmanager.EnvSupervisedProcess] = "1"
 		supervisorArgv := []string{executable, "agent-process", "supervise", "--session", handleID}
+		if confined {
+			supervisorArgv = append(supervisorArgv, "--standalone-sandbox")
+		}
 		if reviewID := strings.TrimSpace(spec.ReviewSessionID); reviewID != "" {
 			supervisorArgv = append(supervisorArgv, "--activity-review", reviewID)
 		}
@@ -619,13 +677,14 @@ func (l *agentLauncher) launchReviewerTerminalWithMode(ctx context.Context, spec
 		argv = append(supervisorArgv, argv...)
 	}
 	handle, err := l.runtime.Create(ctx, ports.RuntimeConfig{
-		SessionID:     domain.SessionID(handleID),
-		WorkspacePath: workingDirectory,
-		Argv:          argv,
-		Env:           env,
+		SessionID:               domain.SessionID(handleID),
+		WorkspacePath:           workingDirectory,
+		ExitOnCommandCompletion: confined,
+		Argv:                    argv,
+		Env:                     env,
 	})
 	if err != nil {
-		return LaunchResult{}, fmt.Errorf("reviewer runtime: %w", agentlaunch.RedactError(err, spec.ProjectEnv))
+		return LaunchResult{}, fmt.Errorf("reviewer runtime: %w", agentlaunch.RedactError(err, env))
 	}
 	if cmd.InitialMessage != "" && !spec.DeferInitialMessage {
 		if err := l.waitForPromptReadiness(ctx, reviewer, handle); err != nil {
@@ -726,6 +785,14 @@ func (l *agentLauncher) runtimeEnv(ctx context.Context, spec LaunchSpec, argv []
 		env[sessionmanager.EnvRuntimeLaunchID] = spec.LaunchID
 	}
 	env[sessionmanager.EnvProjectID] = string(spec.ProjectID)
+	if spec.Standalone != nil {
+		// Explicit empty values mask any ambient daemon identity inherited
+		// by a PTY. Never point standalone hooks at an unrelated worker.
+		env[sessionmanager.EnvSessionID] = ""
+		env[envfilter.StandaloneRunID] = spec.RunID
+	} else {
+		delete(env, envfilter.StandaloneRunID)
+	}
 	env[sessionmanager.EnvDataDir] = l.dataDir
 	if strings.TrimSpace(l.runFile) != "" {
 		env[EnvRunFile] = l.runFile
@@ -752,6 +819,13 @@ func (l *agentLauncher) runtimeEnv(ctx context.Context, spec LaunchSpec, argv []
 		}
 		for key, value := range loginEnv {
 			env[key] = value
+		}
+	}
+	if spec.Standalone != nil {
+		for key := range env {
+			if envfilter.IsSCMSource(key) {
+				delete(env, key)
+			}
 		}
 	}
 	return env
