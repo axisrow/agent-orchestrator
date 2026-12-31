@@ -173,10 +173,15 @@ npm install
 cd frontend
 npm run web:capture -- --route /projects/ao-demo --out /tmp/board.png   # Headless screenshot (default for UI captures)
 npm run web:capture -- --route /projects/ao-demo --gif /tmp/flow.gif --click 'text=Resolve reviewer feedback' --pause 800
+npm run web:demo       # Static 100-worker simulation on loopback
 npm run web:preview    # Interactive web preview on a free port (Rosé Pine dark + sample bridge)
 npm run dev:web        # Bare Vite renderer dev server (no preview bridge)
 npm run dev            # Full Electron dev app + daemon (only when Electron/native/daemon behavior is needed)
 ```
+
+For a repeatable fleet walkthrough, run `npm run web:demo` from `frontend/` and open the printed loopback URL. Keep the yellow **DEMO** banner visible. Filter the shared sessions board by project and virtual host, then select a card to follow its scripted events. Each step advances the simulation clock by one second. Change the playback speed or pause and resume. Reset or choose a seed to clear filters and pause at step zero. Stop the server with Ctrl+C.
+
+This separate static build uses only in-memory fixtures. It has no daemon option, desktop bridge, task sender or model connection. Status lights, receipts, CI and reports are simulated. Rendering 100 cards measures UI behavior only and provides no evidence of real agent throughput.
 
 `web:capture` and `web:preview` strip inherited `AO_*` env vars, pick a free loopback port, disable macOS translucency so headless screenshots have a solid background, apply the Rosé Pine dark theme at a fixed `1440x900` viewport, and answer read-only `/api/v1/*` routes from in-memory fixtures (refusing mutating requests with `405`). Pass `--daemon http://127.0.0.1:<port>` to load a frozen, read-only `GET` snapshot from an isolated dev daemon (port `3001` and non-loopback hosts are refused so real user data is never touched). Reusing a running `web:preview` server with `web:capture --url http://127.0.0.1:<port>` is verified before navigation: the target must echo a one-shot `/healthz` identity probe, and port `3001`, non-loopback hosts, redirecting endpoints, and any cross-origin navigation are refused.
 
