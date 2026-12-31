@@ -107,6 +107,10 @@ sql:
             go_type:
               import: "github.com/aoagents/agent-orchestrator/backend/internal/domain"
               type: "IssueID"
+          - column: "sessions.task_role"
+            go_type:
+              import: "github.com/aoagents/agent-orchestrator/backend/internal/domain"
+              type: "TaskRole"
           - column: "sessions.kind"
             go_type:
               import: "github.com/aoagents/agent-orchestrator/backend/internal/domain"
@@ -163,6 +167,23 @@ sql:
             go_type:
               import: "github.com/aoagents/agent-orchestrator/backend/internal/domain"
               type: "AutomationRunStatus"
+          - column: "batch_intake_items.id"
+            go_type:
+              import: "github.com/aoagents/agent-orchestrator/backend/internal/domain"
+              type: "BatchIntakeItemID"
+          - column: "batch_intake_items.project_id"
+            go_type:
+              import: "github.com/aoagents/agent-orchestrator/backend/internal/domain"
+              type: "ProjectID"
+          - column: "batch_intake_items.session_id"
+            go_type:
+              import: "github.com/aoagents/agent-orchestrator/backend/internal/domain"
+              type: "SessionID"
+              pointer: true
+          - column: "batch_intake_items.status"
+            go_type:
+              import: "github.com/aoagents/agent-orchestrator/backend/internal/domain"
+              type: "BatchIntakeStatus"
           - column: "usage_bindings.session_id"
             go_type:
               import: "github.com/aoagents/agent-orchestrator/backend/internal/domain"
@@ -292,6 +313,20 @@ sql:
             go_type: "bool"
           - column: "app_settings.version_refresh"
             go_type: "bool"
+          - column: "app_settings.background_ci"
+            go_type: "bool"
+          - column: "pr_subscriptions.session_id"
+            go_type:
+              import: "github.com/aoagents/agent-orchestrator/backend/internal/domain"
+              type: "SessionID"
+          - column: "pr_subscriptions.status"
+            go_type:
+              import: "github.com/aoagents/agent-orchestrator/backend/internal/domain"
+              type: "PRSubscriptionStatus"
+          - column: "pr_subscriptions.fired_event"
+            go_type:
+              import: "github.com/aoagents/agent-orchestrator/backend/internal/domain"
+              type: "PRSubscriptionEvent"
           - column: "sessions.provision_state"
             go_type:
               import: "github.com/aoagents/agent-orchestrator/backend/internal/domain"

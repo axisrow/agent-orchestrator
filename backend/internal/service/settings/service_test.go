@@ -23,6 +23,9 @@ func (*hibernationSettingsStore) SetCloudOffering(context.Context, bool, time.Ti
 func (*hibernationSettingsStore) SetVersionRefresh(context.Context, bool, time.Time) error {
 	return nil
 }
+func (*hibernationSettingsStore) SetBackgroundCI(context.Context, bool, time.Time) error {
+	return nil
+}
 
 func TestChatHibernationGateResetsOnDaemonBoot(t *testing.T) {
 	ctx := context.Background()

@@ -371,3 +371,51 @@ func TestManagedCandidateVerificationFailureKeepsOldRelease(t *testing.T) {
 		})
 	}
 }
+
+// A policy-only activation hook (as used by Grok installation/pinning) is
+// independent of the verified-update journal hook. Only the latter should
+// verify the provisional launcher before publishing the managed record.
+func TestManagedActivationPolicyDoesNotEnableStagedVerification(t *testing.T) {
+	for _, allow := range []bool{false, true} {
+		f := newManagedCodexFixture(t, nil)
+		s := f.s
+		if job := f.update(t, "1.1.0"); job.Status != StatusSucceeded {
+			t.Fatal(job)
+		}
+		policyCalls, verifyCalls := 0, 0
+		verify := s.verifier
+		s.verifier = harnessVerifierFunc(func(ctx context.Context, target Target) (VerifyResult, error) {
+			verifyCalls++
+			if record, ok := s.readManagedRecord(target); !ok || record.Version != "1.2.0" {
+				t.Fatalf("policy-only installation verified before publication: %+v", record)
+			}
+			return verify.Verify(ctx, target)
+		})
+		plan := Plan{
+			Target: TargetCodex, Method: "npm", Package: "@openai/codex",
+			managed: true, managedPin: "1.2.0",
+			beforeManagedActivation: func(context.Context) error {
+				policyCalls++
+				if !allow {
+					return errors.New("ownership changed")
+				}
+				return nil
+			},
+		}
+		job := &Job{Target: TargetCodex, Status: StatusInstalling}
+		baseline := &installedBaseline{path: filepath.Join(f.root, "bin", "codex"), version: "1.1.0", expected: "1.2.0", scheme: versionSemver}
+		s.runAgentOperation(t.Context(), plan, AgentOperationUpdate, job, baseline)
+		if policyCalls != 1 {
+			t.Fatalf("policy calls = %d, want 1: %+v", policyCalls, job)
+		}
+		if allow {
+			if job.Status != StatusSucceeded || verifyCalls != 1 ||
+				readFile(filepath.Join(f.root, "bin", "codex")) != "1.2.0\n" {
+				t.Fatalf("policy-only install = %+v, verifier calls = %d", job, verifyCalls)
+			}
+		} else if job.Status != StatusFailed || verifyCalls != 0 ||
+			!strings.Contains(job.Error, "ownership changed") {
+			t.Fatalf("refused install = %+v, verifier calls = %d", job, verifyCalls)
+		}
+	}
+}

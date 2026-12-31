@@ -266,6 +266,14 @@ type AgentBinaryResolutionInvalidator interface {
 	InvalidateBinaryResolution()
 }
 
+// AgentVersionResolver confirms the resolved executable and its supported launch mode.
+type AgentVersionResolver interface {
+	InstalledVersion(ctx context.Context) (path, version string, err error)
+}
+
+// ErrAgentIncompatible identifies a present binary that cannot safely be launched.
+var ErrAgentIncompatible = errors.New("incompatible agent executable")
+
 // AgentBinaryPresenceResolver is an optional startup-only refinement for an
 // adapter whose normal binary resolution performs additional validation. It
 // must only inspect local executable paths; it must not start the agent CLI.
@@ -635,11 +643,12 @@ type WaitingTerminalActivityDetector interface {
 // TerminalActivityDetector, in which case AO waits for an authoritative idle
 // detection. A non-positive timeout always preserves immediate delivery.
 type PromptReadinessHints struct {
-	InitialDelay time.Duration
-	Patterns     []string
-	PollInterval time.Duration
-	Timeout      time.Duration
-	Lines        int
+	InitialDelay     time.Duration
+	Patterns         []string
+	BlockingPatterns []string // Never inject prompts into matching dialogs.
+	PollInterval     time.Duration
+	Timeout          time.Duration
+	Lines            int
 }
 
 // AgentResolver maps a session's harness onto the Agent adapter that drives it,

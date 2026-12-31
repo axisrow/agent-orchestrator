@@ -155,6 +155,7 @@ func (s *Service) canStageAlongsideManagedRelease(target Target, baseline *insta
 // opencode-v2 launcher but installs bin/opencode.
 var managedCLINames = map[Target]string{
 	TargetOpencodeV2: "opencode",
+	TargetGrok:       "grok",
 }
 
 // managedCLIName is the executable name sessions launch, taken from the
@@ -371,7 +372,12 @@ func (s *Service) runManagedInstall(ctx context.Context, plan Plan, baseline *in
 		}
 	}
 	var binRel string
-	if recipe, ok := s.officialManagedRecipeFor(plan); ok {
+	if plan.Target == TargetGrok {
+		binRel = "grok"
+		if err := s.stageGrok(ctx, dir, pin, out); err != nil {
+			return err
+		}
+	} else if recipe, ok := s.officialManagedRecipeFor(plan); ok {
 		if err := s.runOfficialManagedInstall(ctx, plan, recipe, pin, dir, env, out); err != nil {
 			return err
 		}
@@ -400,6 +406,14 @@ func (s *Service) runManagedInstall(ctx context.Context, plan Plan, baseline *in
 	if err != nil {
 		return err
 	}
+	if plan.Target == TargetGrok {
+		if version != pin {
+			return ErrUpdateVersion
+		}
+		if plan.beforeManagedActivation == nil {
+			return ErrInstallMethod
+		}
+	}
 	scheme := versionSemver
 	if pin != "" {
 		installed, okInstalled := scheme.parse(version)
@@ -409,7 +423,12 @@ func (s *Service) runManagedInstall(ctx context.Context, plan Plan, baseline *in
 		}
 	}
 	if plan.beforeManagedActivation != nil {
-		if err := plan.beforeManagedActivation(ctx, version, name); err != nil {
+		if err := plan.beforeManagedActivation(ctx); err != nil {
+			return err
+		}
+	}
+	if plan.beforeStagedActivation != nil {
+		if err := plan.beforeStagedActivation(ctx, version, name); err != nil {
 			return err
 		}
 	}
@@ -451,8 +470,8 @@ func (s *Service) runManagedInstall(ctx context.Context, plan Plan, baseline *in
 		settle()
 		return installFailed(switchFailed, cause)
 	}
-	if plan.verifyManagedActivation != nil {
-		if err := plan.verifyManagedActivation(version); err != nil {
+	if plan.verifyStagedActivation != nil {
+		if err := plan.verifyStagedActivation(version); err != nil {
 			return rollback(fmt.Errorf("verify staged launcher: %w", err))
 		}
 	}

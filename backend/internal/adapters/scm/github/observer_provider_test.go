@@ -90,3 +90,13 @@ func TestListPRsByRepoDoesNotFillETagBodyCache(t *testing.T) {
 		t.Errorf("pulls endpoint hit %d times, want 8", n)
 	}
 }
+
+func TestPassportMergeActorFromGitHub(t *testing.T) {
+	obs := scmObservationFromGraphQL(ports.SCMPRRef{}, map[string]any{
+		"merged": true, "mergedBy": map[string]any{"login": "shared-bot"},
+		"author": map[string]any{"login": "worker"}, "title": "merged by owner",
+	})
+	if obs.PR.MergedBy != "shared-bot" {
+		t.Fatalf("merge actor %q", obs.PR.MergedBy)
+	}
+}

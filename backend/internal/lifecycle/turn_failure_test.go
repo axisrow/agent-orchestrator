@@ -447,3 +447,88 @@ func TestTurnFailureOlderDeliveryCannotRewrite(t *testing.T) {
 		t.Fatalf("fact = %+v, want the newer failure kept", got)
 	}
 }
+
+// A correlated continuation ACK updates the #678 receipt, not the provider
+// refusal itself. It must not be counted as a second local quota event.
+func TestClaudeQuotaTelemetryDoesNotCountContinuationACK(t *testing.T) {
+	base := time.Now().UTC().Truncate(time.Second)
+	sink := &telemetrySink{}
+	m, st, _ := newManager(WithTelemetry(sink))
+	const id domain.SessionID = "mer-1"
+	const delivery = "synthetic-quota-continuation"
+	quotaStopped(t, m, st, id, base, base.Add(time.Hour))
+
+	checkEvents := func(want ...time.Time) {
+		t.Helper()
+		var got []time.Time
+		for _, ev := range sink.events {
+			if ev.Name == ports.ClaudeQuotaEvent {
+				got = append(got, ev.OccurredAt)
+				if ev.RequestID != "" || ev.SessionID == nil || *ev.SessionID != id {
+					t.Fatalf("unexpected quota event identity: %+v", ev)
+				}
+			}
+		}
+		if len(got) != len(want) {
+			t.Fatalf("quota event timestamps = %v, want %v", got, want)
+		}
+		for i := range want {
+			if !got[i].Equal(want[i]) {
+				t.Fatalf("quota event timestamps = %v, want %v", got, want)
+			}
+		}
+	}
+
+	failedAt := base.Add(time.Second)
+	checkEvents(failedAt)
+	// Seed a durable, unacknowledged receipt without starting any runtime.
+	rec := st.sessions[id]
+	failure := *rec.Metadata.TurnFailure
+	failure.Reconcile = &domain.TurnReconcile{
+		At: base.Add(2 * time.Second), Outcome: domain.TurnReconcilePending,
+		DeliveryID: delivery, Attempts: 1,
+	}
+	rec.Metadata.TurnFailure = &failure
+	keepTurnFailureFacts(rec.Harness, &rec.Metadata)
+	st.sessions[id] = rec
+
+	ackAt := base.Add(3 * time.Second)
+	ack := ports.ActivitySignal{
+		Valid: true, State: domain.ActivityActive, Timestamp: ackAt,
+		Event: "user-prompt-submit", LaunchID: "launch-1",
+		ConversationCheckpointOrigin: domain.ConversationCheckpointOriginCoordination,
+		CoordinationID:               delivery,
+	}
+	if err := m.ApplyActivitySignal(ctx, id, ack); err != nil {
+		t.Fatal(err)
+	}
+	decision := storedDecision(t, st, id)
+	if decision.Outcome != domain.TurnReconcileResumed || decision.AcceptedAt == nil ||
+		!decision.AcceptedAt.Equal(ackAt) || decision.DeliveryID != delivery {
+		t.Fatalf("continuation ACK was not durably recorded: %+v", decision)
+	}
+	checkEvents(failedAt)
+
+	nextAt := base.Add(4 * time.Second)
+	next := ports.ActivitySignal{
+		Valid: true, State: domain.ActivityWaitingInput, Timestamp: nextAt,
+		Event: "stop-failure", LaunchID: "launch-1",
+		TurnFailure: &domain.TurnFailure{
+			At: nextAt, Source: domain.TurnFailureSourceHook, Class: "api_error",
+			Code: 429, ProviderCode: 1302, Reason: domain.TurnRefusalRateLimit,
+		},
+	}
+	if err := m.ApplyActivitySignal(ctx, id, next); err != nil {
+		t.Fatal(err)
+	}
+	checkEvents(failedAt, nextAt)
+	decision = storedDecision(t, st, id)
+	if decision.Outcome != domain.TurnReconcileBlocked || decision.DeliveryID != delivery ||
+		decision.AcceptedAt == nil || !decision.AcceptedAt.Equal(ackAt) {
+		t.Fatalf("new refusal lost the existing reconciliation receipt: %+v", decision)
+	}
+	if err := m.ApplyActivitySignal(ctx, id, next); err != nil {
+		t.Fatal(err)
+	}
+	checkEvents(failedAt, nextAt)
+}

@@ -101,6 +101,7 @@ const (
 
 // AgentInstallationObservation records the latest normalized installation check.
 type AgentInstallationObservation struct {
+	Version     string                  `json:"version,omitempty"`
 	State       AgentInstallationState  `json:"state" enum:"installed,not_installed,unknown"`
 	Freshness   AgentReadinessFreshness `json:"freshness" enum:"fresh,stale,checking"`
 	CheckedAt   *time.Time              `json:"checkedAt" format:"date-time"`
@@ -267,6 +268,7 @@ func displayAccountField(value string) string {
 // AgentReadinessSnapshot is the daemon-owned readiness view for one harness.
 // EffectiveReadiness is always derived when a snapshot is read.
 type AgentReadinessSnapshot struct {
+	Module             *HarnessModule                 `json:"module,omitempty"`
 	ID                 string                         `json:"id"`
 	Label              string                         `json:"label"`
 	Installation       AgentInstallationObservation   `json:"installation"`

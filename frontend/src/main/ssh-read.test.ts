@@ -1,0 +1,304 @@
+import { PassThrough } from "node:stream";
+import type { ChildProcess } from "node:child_process";
+import type { IpcMain, WebContents } from "electron";
+import { expect, it, vi } from "vitest";
+import {
+	createSshBridge, createSshReader, createSshTerminal, isLocalTarget, registerSshRead, terminalInvocation, terminalProcess,
+} from "./ssh-read";
+
+const target = { host: "127.0.0.1", port: 24817, user: "fixture" };
+const data = { hostId: "h_01234567-1234-1234-1234-123456789abc", apiVersion: 1, projects: [{ id: "p", name: "demo" }], sessions: [] };
+const settled = () => new Promise<void>(resolve => { setImmediate(resolve); });
+
+it.each([null, { ...target, host: "other" }, { ...target, port: -1 }, { ...target, port: 65536 },
+	{ ...target, port: 1.2 }, { ...target, user: "-o" }, { ...target, user: "a b" }, { ...target, command: "other" },
+])("rejects untrusted selection %j before execution", async value => {
+	const run = vi.fn();
+	expect(isLocalTarget(value)).toBe(false);
+	expect(await createSshReader(run)(value)).toBeNull();
+	expect(run).not.toHaveBeenCalled();
+});
+
+it("pins the first authenticated identity and rejects replacements on reconnect", async () => {
+	const run = vi.fn().mockResolvedValueOnce(JSON.stringify(data))
+		.mockResolvedValueOnce(JSON.stringify({ ...data, hostId: data.hostId.replace("01234567", "ab123456") }))
+		.mockResolvedValueOnce(JSON.stringify(data));
+	const read = createSshReader(run);
+	expect(await read(target)).toEqual(data);
+	expect(await read(target)).toBeNull();
+	expect(await read(target)).toEqual(data);
+});
+
+it.each(["malformed", JSON.stringify({ ...data, hostId: "" }), JSON.stringify({ ...data, apiVersion: 2 }),
+	JSON.stringify({ ...data, sessions: undefined })])("fails closed on invalid output", async output => {
+	expect(await createSshReader(async () => output)(target)).toBeNull();
+});
+
+it("never forwards authentication errors or subprocess output", async () => {
+	expect(await createSshReader(async () => { throw new Error("private"); })(target)).toBeNull();
+});
+
+function fakeSsh() {
+	const stdin = new PassThrough();
+	const input: string[] = [];
+	stdin.on("data", chunk => { input.push(String(chunk)); });
+	const exits: ((code: number | null) => void)[] = [];
+	return {
+		input,
+		exit: (code: number | null) => { exits.forEach(callback => callback(code)); },
+		process: {
+			stdin, stdout: new PassThrough(), kill: vi.fn(),
+			onExit: (callback: (code: number | null) => void) => { exits.push(callback); },
+		},
+	};
+}
+
+function fakeShell() {
+	const handlers = new Map<string, (...args: any[]) => unknown>();
+	const listeners = new Map<string, (...args: any[]) => void>();
+	const ipc = {
+		handle: (name: string, handler: (...args: any[]) => unknown) => { handlers.set(name, handler); },
+		on: (name: string, listener: (...args: any[]) => void) => { listeners.set(name, listener); },
+	} as unknown as IpcMain;
+	const mainFrame = {} as WebContents["mainFrame"];
+	const sender = { isDestroyed: () => false, send: vi.fn(), mainFrame } as unknown as WebContents;
+	return {
+		handlers, listeners, sender, ipc,
+		event: (from: unknown = sender, frame: unknown = mainFrame) => ({ sender: from, senderFrame: frame }),
+	};
+}
+
+// Every frame the bridge reports: the line, or null when the stream ended.
+type Delivered = [frame: string | null, sshFailed?: boolean];
+// A frame carries its flag only when the stream ended.
+const reports = (delivered: Delivered[]) =>
+	delivered.map(([frame, sshFailed]) => (sshFailed === undefined ? [frame] : [frame, sshFailed]));
+
+it("runs the fixed relay command, carries stdout frames and keeps one bridge at a time", async () => {
+	const first = fakeSsh(), second = fakeSsh();
+	const launch = vi.fn().mockReturnValueOnce(first.process).mockReturnValueOnce(second.process);
+	const delivered: Delivered[] = [];
+	const terminal = createSshTerminal(launch);
+	const call = terminalInvocation(target, "s1", data.hostId);
+	const id = terminal.connect(call, (frame, sshFailed) => delivered.push([frame, sshFailed]));
+
+	expect(launch).toHaveBeenLastCalledWith(call);
+	expect(call.args.at(-1)).toBe("ao remote-host terminal");
+	expect(call.args).not.toContain("-n");
+	expect(call.args.join(" ")).not.toContain(data.hostId);
+	expect(first.input).toEqual([`{"session":"s1","expectHost":"${data.hostId}"}\n`]);
+	expect(first.process.kill).not.toHaveBeenCalled();
+
+	first.process.stdout.write('{"ch":"system","type":"ready"}\n{"ch":"terminal","id":"s1","type":"data","data":"aGk="}\n');
+	await settled();
+	expect(reports(delivered)).toEqual([['{"ch":"system","type":"ready"}'], ['{"ch":"terminal","id":"s1","type":"data","data":"aGk="}']]);
+	// Frames toward the host keep the relay's own cap.
+	terminal.send(id, '{"ch":"system","type":"ping"}', true);
+	terminal.send(id, '{"ch":"system","type":"ping"}', false);
+	terminal.send(id + 1, '{"ch":"system","type":"ping"}', true);
+	terminal.send(id, "x".repeat(64 * 1024 + 1), true);
+	await settled();
+	expect(first.input.slice(1)).toEqual(['{"ch":"system","type":"ping"}\n']);
+
+	const next = terminal.connect(call, (frame, sshFailed) => delivered.push([frame, sshFailed]));
+	expect(next).toBe(id + 1);
+	expect(first.process.kill).toHaveBeenCalledTimes(1);
+	first.exit(255);
+	first.process.stdout.end();
+	await settled();
+	// A bridge this app replaced reports nothing.
+	expect(delivered.filter(([frame]) => frame === null)).toEqual([]);
+
+	terminal.close(next, false);
+	expect(second.process.kill).not.toHaveBeenCalled();
+	terminal.close(next, true);
+	terminal.close(next, true);
+	expect(second.process.kill).toHaveBeenCalledTimes(1);
+	second.exit(0);
+	second.process.stdout.end();
+	await settled();
+	expect(delivered.filter(([frame]) => frame === null)).toEqual([]);
+});
+
+it("carries the daemon's merged output frames and ends on anything larger", async () => {
+	const ssh = fakeSsh();
+	const delivered: Delivered[] = [];
+	createSshTerminal(() => ssh.process).connect(terminalInvocation(target, "s1", "h"), (frame, sshFailed) => delivered.push([frame, sshFailed]));
+	// The daemon merges PTY output into frames of up to 256 KiB before base64.
+	const merged = `{"ch":"terminal","id":"s1","type":"data","data":"${"a".repeat(400_000)}"}`;
+	ssh.process.stdout.write('{"ch":"system","type":"ready"}\n' + merged + "\n");
+	await settled();
+	expect(reports(delivered)).toEqual([['{"ch":"system","type":"ready"}'], [merged]]);
+	// Beyond any frame the daemon sends, the stream ends instead of losing output.
+	ssh.process.stdout.write(`${"x".repeat(512 * 1024 + 1)}\nlate\n`);
+	await settled();
+	expect(reports(delivered).slice(2)).toEqual([[null]]);
+	expect(ssh.process.kill).toHaveBeenCalledTimes(1);
+});
+
+it("tells a failed SSH connection from a host that gave no terminal", async () => {
+	for (const [code, sshFailed] of [[255, true], [1, false], [0, false]] as const) {
+		const ssh = fakeSsh();
+		const delivered: Delivered[] = [];
+		createSshTerminal(() => ssh.process).connect(terminalInvocation(target, "s1", "h"), (frame, failed) => delivered.push([frame, failed]));
+		ssh.process.stdout.end('{"ch":"system","type":"ready"}\n');
+		// Lines arrive first; the exit status only reports the end of the stream.
+		await settled();
+		expect(reports(delivered)).toEqual([['{"ch":"system","type":"ready"}']]);
+		ssh.exit(code);
+		await settled();
+		expect(reports(delivered).slice(1)).toEqual([[null, sshFailed]]);
+	}
+});
+
+it("reports a process that could not start as a failed SSH connection", () => {
+	const handlers = new Map<string, (...args: unknown[]) => void>();
+	const child = {
+		stdin: new PassThrough(), stdout: new PassThrough(), kill: vi.fn(),
+		on: (event: string, callback: (...args: unknown[]) => void) => { handlers.set(event, callback); },
+	};
+	const process = terminalProcess(child as unknown as ChildProcess);
+	const exits: (number | null)[] = [];
+	process.onExit(code => exits.push(code));
+	handlers.get("error")!(new Error("spawn /usr/bin/ssh ENOENT"));
+	handlers.get("exit")!(0, null);
+	process.kill();
+	expect(exits).toEqual([255]);
+	expect(child.kill).toHaveBeenCalledTimes(1);
+});
+
+it("takes the manual worker from the latest verified snapshot and consumes start exactly once", async () => {
+	const shell = fakeShell();
+	const manual = { worker: "s1", generation: "old", start: true };
+	const run = vi.fn(async () => JSON.stringify({ ...data, sessions: [{ id: "s1", projectId: "p", manual }] }));
+	const opened: ReturnType<typeof fakeSsh>[] = [];
+	registerSshRead(shell.ipc, () => shell.sender, createSshBridge(run), createSshTerminal(() => {
+		const ssh = fakeSsh();
+		opened.push(ssh);
+		return ssh.process;
+	}));
+	const open = shell.handlers.get("local-ssh:terminal")!;
+	const read = shell.handlers.get("local-ssh:read")!;
+	expect(await open(shell.event(), target, "s1", "manual")).toBeNull();
+	await read(shell.event(), target);
+	expect(await open(shell.event(), target, "s2", "manual")).toBeNull();
+	expect(await open(shell.event(), { ...target, port: target.port + 1 }, "s1", "manual")).toBeNull();
+	expect(await open(shell.event(), target, "s1", manual)).toBeNull();
+	expect(await open(shell.event({}, {}), target, "s1", "manual")).toBeNull();
+	expect(opened).toHaveLength(0);
+	expect(await open(shell.event(), target, "s1", "manual")).toBe(1);
+	expect(JSON.parse(opened[0]!.input[0]!)).toEqual({ expectHost: data.hostId, manual });
+	opened[0]!.process.stdout.write('{"ch":"system","type":"ready","generation":"manual-claude-new"}\n');
+	await settled();
+	expect(await open(shell.event(), target, "s1", "manual")).toBe(2);
+	expect(JSON.parse(opened[1]!.input[0]!)).toEqual({ expectHost: data.hostId,
+		manual: { worker: "s1", generation: "manual-claude-new", start: false } });
+	run.mockResolvedValueOnce(JSON.stringify({ ...data, sessions: [{ id: "s2", projectId: "p", manual }] }));
+	expect(await read(shell.event(), target)).toBeNull();
+	expect(await open(shell.event(), target, "s1", "manual")).toBeNull();
+});
+
+it.each([undefined, "keychain", "session", "hostEnv"] as const)("keeps a credential off argv and off unverified, superseded or read-only connections (storageMode=%s)", async storageMode => {
+	const profile = { baseUrl: "https://fixture.invalid", authStyle: "bearer", model: "fixture", models: ["fixture"] } as const;
+	const request = { action: "save" as const, body: { ...profile, models: [...profile.models], apiKey: "inert-marker", ...(storageMode === undefined ? {} : { storageMode }) } };
+	const bridge = createSshBridge(async () => JSON.stringify({ ...data, endpointAgent: "claude-code" }));
+	const disallowed = vi.fn();
+	expect(bridge.endpoint(target, data.hostId, request, disallowed)).toBeNull();
+	await bridge.read(target);
+	expect(bridge.endpoint(target, "other", request, disallowed)).toBeNull();
+	expect(bridge.endpoint({ ...target, port: 2345 }, data.hostId, request, disallowed)).toBeNull();
+	expect(disallowed).not.toHaveBeenCalled();
+	for (const field of [{ storageMode: "unsupported" }, { unknownField: true }]) {
+		expect(await bridge.endpoint(target, data.hostId, { ...request, body: { ...request.body, ...field } } as unknown as typeof request, disallowed)).toBeNull();
+	}
+	expect(disallowed).not.toHaveBeenCalled();
+	for (const mode of ["wrong host", "wrong harness", "closed", "old snapshot", "ok"]) {
+		await bridge.read(target);
+		const ssh = fakeSsh();
+		const pending = bridge.endpoint(target, data.hostId, request, call => {
+			expect(call.args.at(-1)).toBe("ao remote-host endpoint");
+			expect(JSON.stringify(call).includes(request.body.apiKey)).toBe(false);
+			return ssh.process;
+		});
+		expect(ssh.input.join("").includes(request.body.apiKey)).toBe(false);
+		if (mode === "closed") bridge.disconnect();
+		if (mode === "old snapshot") await bridge.read(target);
+		const identity = { hostId: mode === "wrong host" ? "other" : data.hostId, agentId: mode === "wrong harness" ? "codex" : "claude-code" };
+		ssh.process.stdout.write(JSON.stringify({ ...identity, ready: true }) + "\n");
+		await settled();
+		if (mode === "ok") {
+			expect(ssh.input.length).toBe(2);
+			expect(JSON.parse(ssh.input[1]!)).toEqual(request.body);
+			ssh.process.stdout.end(JSON.stringify({ ...identity, endpoint: { ...profile, configured: true } }) + "\n");
+			expect(await pending).toHaveProperty("endpoint.model", "fixture");
+		} else {
+			expect(await pending).toBeNull();
+			expect(ssh.input).toHaveLength(1);
+		}
+	}
+	vi.stubEnv("AO_TERMINAL_READ_ONLY", "1");
+	try {
+		expect((await bridge.read(target))?.endpointAgent).toBeUndefined();
+		expect(bridge.endpoint(target, data.hostId, request, disallowed)).toBeNull();
+	} finally { vi.unstubAllEnvs(); }
+});
+
+it("keeps a view-only Desktop from starting a manual worker", async () => {
+	vi.stubEnv("AO_TERMINAL_READ_ONLY", "1");
+	try {
+		const bridge = createSshBridge(async () => JSON.stringify({ ...data, sessions: [
+			{ id: "s1", projectId: "p", manual: { worker: "s1", generation: "old", start: true } },
+		] }));
+		expect((await bridge.read(target))?.sessions[0]?.manual).toBeUndefined();
+		expect(bridge.sessionFor(target, "s1")?.manual).toBeUndefined();
+	} finally { vi.unstubAllEnvs(); }
+});
+
+it("opens a terminal only for a verified host, a session id and the shell frame", async () => {
+	const shell = fakeShell();
+	const opened: ReturnType<typeof fakeSsh>[] = [];
+	const run = vi.fn(async () => JSON.stringify({ ...data, sessions: [{ id: "s1", projectId: "p" }] }));
+	registerSshRead(shell.ipc, () => shell.sender, createSshBridge(run), createSshTerminal(() => {
+		const ssh = fakeSsh();
+		opened.push(ssh);
+		return ssh.process;
+	}));
+	const open = (...args: unknown[]) => shell.handlers.get("local-ssh:terminal")!(...args);
+
+	expect(createSshBridge().pin(target)).toBeNull();
+	for (const session of ["", "s1\n", "a b", "--help", "x".repeat(129), 7, undefined]) {
+		expect(await open(shell.event(), target, session)).toBeNull();
+	}
+	expect(await open(shell.event(), { ...target, command: "other" }, "s1")).toBeNull();
+	expect(await open(shell.event(), target, "s1", "extra")).toBeNull();
+	expect(await open(shell.event({}, {}), target, "s1")).toBeNull();
+	expect(await open(shell.event(shell.sender, {}), target, "s1")).toBeNull();
+	expect(opened).toHaveLength(0);
+
+	await shell.handlers.get("local-ssh:read")!(shell.event(), target);
+	expect(await open(shell.event(), target, "shellterm-foreign")).toBeNull();
+	expect(await open(shell.event(), target, "s2")).toBeNull();
+	const id = await open(shell.event(), target, "s1") as number;
+	const ssh = opened[0]!;
+	expect(id).toBe(1);
+	// The host relay bounds the id the same way.
+	expect(await open(shell.event(), target, "x".repeat(129))).toBeNull();
+	expect(opened).toHaveLength(1);
+	expect(ssh.input).toEqual([`{"session":"s1","expectHost":"${data.hostId}"}\n`]);
+	ssh.process.stdout.write('{"ch":"system","type":"ready"}\n');
+	await settled();
+	expect(shell.sender.send).toHaveBeenCalledWith("local-ssh:terminal:1", '{"ch":"system","type":"ready"}', undefined);
+
+	shell.listeners.get("local-ssh:terminal:send")!(shell.event(), id, '{"ch":"terminal","type":"resize","id":"s1","cols":80,"rows":24}');
+	shell.listeners.get("local-ssh:terminal:send")!(shell.event({}, {}), id, "not from the shell");
+	await settled();
+	expect(ssh.input.slice(1)).toEqual(['{"ch":"terminal","type":"resize","id":"s1","cols":80,"rows":24}\n']);
+
+	shell.listeners.get("local-ssh:terminal:close")!(shell.event(), id);
+	expect(ssh.process.kill).toHaveBeenCalledTimes(1);
+	// A replaced identity is refused by the read and never becomes the pin.
+	run.mockResolvedValue(JSON.stringify({ ...data, hostId: data.hostId.replace("01234567", "ab123456") }));
+	expect(await shell.handlers.get("local-ssh:read")!(shell.event(), target)).toBeNull();
+	expect(await open(shell.event(), target, "s1")).toBeNull();
+	expect(opened).toHaveLength(1);
+});

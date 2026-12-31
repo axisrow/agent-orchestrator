@@ -132,6 +132,11 @@ go test -v ./internal/cli/ # a specific package
 npm run lint
 ```
 
+On a CPU- or memory-constrained host, cap golangci-lint parallelism by setting
+`AO_GOLANGCI_CONCURRENCY=<n>` (integer 1–64); with the variable unset the
+linter uses its default. An explicit invalid value fails the gate before any
+command runs, never as an unbounded run.
+
 ### Code generation
 
 Create new SQLite migrations from the repository root:
@@ -166,19 +171,25 @@ npm install
 
 ```bash
 cd frontend
-npm run dev            # Electron dev mode
-npm run dev:web        # Web-only (no Electron, for quick UI iteration)
+npm run web:capture -- --route /projects/ao-demo --out /tmp/board.png   # Headless screenshot (default for UI captures)
+npm run web:capture -- --route /projects/ao-demo --gif /tmp/flow.gif --click 'text=Resolve reviewer feedback' --pause 800
+npm run web:preview    # Interactive web preview on a free port (Rosé Pine dark + sample bridge)
+npm run dev:web        # Bare Vite renderer dev server (no preview bridge)
+npm run dev            # Full Electron dev app + daemon (only when Electron/native/daemon behavior is needed)
 ```
 
-`dev:web` answers `/api` and `/mux` with a 502 instead of reaching a daemon.
+`web:capture` and `web:preview` strip inherited `AO_*` env vars, pick a free loopback port, disable macOS translucency so headless screenshots have a solid background, apply the Rosé Pine dark theme at a fixed `1440x900` viewport, and answer read-only `/api/v1/*` routes from in-memory fixtures (refusing mutating requests with `405`). Pass `--daemon http://127.0.0.1:<port>` to load a frozen, read-only `GET` snapshot from an isolated dev daemon (port `3001` and non-loopback hosts are refused so real user data is never touched). Reusing a running `web:preview` server with `web:capture --url http://127.0.0.1:<port>` is verified before navigation: the target must echo a one-shot `/healthz` identity probe, and port `3001`, non-loopback hosts, redirecting endpoints, and any cross-origin navigation are refused.
+
+Bare `dev:web` answers `/api` and `/mux` with a 502 instead of reaching a daemon.
 `AO_DEV_API_TARGET` forwards them to one, for example
 `AO_DEV_API_TARGET=http://127.0.0.1:3002 npm run dev:web`. This does not let
 the browser renderer use that daemon: its same-origin requests carry
 `Sec-Fetch-Site`, and the daemon refuses them with `403 ORIGIN_FORBIDDEN`. Only
 tools that call the dev server's `/api` without browser headers (scripts,
 Node `fetch`) get through, and they reach that daemon's data, so use a dev or
-isolated daemon. To run the renderer against a real daemon, launch the
-desktop app (see `.agents/skills/ao-desktop-dev/SKILL.md`).
+isolated daemon. To test Electron main/preload/IPC, native window chrome,
+`WebContentsView` browser composition, live PTY/tmux terminals, or mutating
+daemon flows, launch the desktop app (see `.agents/skills/ao-desktop-dev/SKILL.md`).
 
 ### Build
 
@@ -187,6 +198,12 @@ cd frontend
 npm run package        # Package for current platform
 npm run make           # Create distributables when platform packaging deps are installed
 ```
+
+For SuperAO Desktop, run `VITE_AO_HIDE_CONNECT_MOBILE=1 npm run package` from
+`frontend/` to omit the **Connect mobile** shortcut in both sidebar layouts.
+Use the same variable with `npm run dev` or `npm run make`. Vite reads it at
+build time. It defaults to unset, and only `1` hides the shortcut. Mobile
+connection remains available through Settings.
 
 On a fresh Linux machine, treat `npm run package` as the default local build
 path. `npm run make` also needs Linux packaging tools that are not provided by a
@@ -269,7 +286,7 @@ go run ./cmd/ao --help
 | `go: go.mod requires go >= 1.27`     | Wrong Go version                           | `go version`; install Go 1.27.1+ from [go.dev](https://go.dev/dl/)                                                                                                                                                                                                                                    |
 | `sqlc generate` produces errors      | Query SQL syntax or schema migration issue | Check `backend/internal/storage/sqlite/queries/` for SQL syntax, placeholder counts, and referenced columns/tables; if you changed the schema, add a new migration in `backend/internal/storage/sqlite/migrations/` instead of editing an existing one, then rerun `npm run sqlc` |
 | `openapi.yaml` is stale              | Changed DTOs without regenerating          | Run `npm run api` from repo root                                                                                                                                                                                                                                                  |
-| `golangci-lint` failures             | Linter version mismatch                    | Install v2.13.2 or use `npm run lint` from root                                                                                                                                                                                                                                   |
+| `golangci-lint` failures             | Linter version mismatch                    | Install v2.14.0 or use `npm run lint` from root                                                                                                                                                                                                                                   |
 | Tests fail with "connection refused" | Test tries real daemon                     | Tests should use `httptest`; check for `go test ./...` without a live daemon                                                                                                                                                                                                      |
 
 ### Frontend build / test failures

@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -51,6 +52,7 @@ const (
 	TargetOpencodeV2 Target = "opencode-v2"
 	TargetPi         Target = "pi"
 	TargetAgy        Target = "agy"
+	TargetGrok       Target = "grok"
 	TargetOMP        Target = "omp"
 	// TargetCloudflared is the optional connector that makes a paired phone
 	// reachable from outside the local network.
@@ -60,7 +62,7 @@ const (
 // agentTargets is the stable settings-page order.
 var agentTargets = []Target{
 	TargetClaudeCode, TargetCodex, TargetOpencodeV2, TargetPi,
-	TargetAgy, TargetOMP,
+	TargetAgy, TargetOMP, TargetGrok,
 }
 
 var agentTargetSet = func() map[Target]bool {
@@ -163,12 +165,14 @@ type Plan struct {
 	// managed installs this update side by side in AO's versioned directory
 	// (see managed.go) instead of rewriting the installed copy.
 	managed bool
-	// beforeManagedActivation journals the candidate and acquires the launch gate.
+	// beforeManagedActivation rechecks installer ownership/policy before activation.
+	beforeManagedActivation func(context.Context) error
+	// beforeStagedActivation journals the candidate and acquires the launch gate.
 	// It is set only for a daemon-owned update of an already verified release.
-	beforeManagedActivation func(ctx context.Context, version, dir string) error
-	// verifyManagedActivation checks the provisional launcher under the gate
+	beforeStagedActivation func(ctx context.Context, version, dir string) error
+	// verifyStagedActivation checks the provisional launcher under the gate
 	// before publishing the new release to the store.
-	verifyManagedActivation func(version string) error
+	verifyStagedActivation func(version string) error
 	// managedPin is the release a managed reinstall installs again.
 	managedPin string
 	// alsoChanges are other harnesses whose executable the run makes
@@ -232,6 +236,10 @@ type AgentOperation string
 const (
 	// AgentOperationInstall requests a first-time installation.
 	AgentOperationInstall AgentOperation = "install"
+	// AgentOperationPin selects a verified managed release.
+	AgentOperationPin AgentOperation = "pin"
+	// AgentOperationUninstall removes the active managed release.
+	AgentOperationUninstall AgentOperation = "uninstall"
 	// AgentOperationReinstall requests an explicit rebuild of an existing installation.
 	AgentOperationReinstall AgentOperation = "reinstall"
 	// AgentOperationUpdate refreshes the installed agent CLI using its selected method.
@@ -239,7 +247,7 @@ const (
 )
 
 func (operation AgentOperation) valid() bool {
-	return operation == AgentOperationInstall || operation == AgentOperationReinstall || operation == AgentOperationUpdate
+	return operation == AgentOperationPin || operation == AgentOperationUninstall || operation == AgentOperationInstall || operation == AgentOperationReinstall || operation == AgentOperationUpdate
 }
 
 // Status is the lifecycle state of an install Job.
@@ -287,7 +295,7 @@ const defaultPersistenceTimeout = 2 * time.Second
 
 // Job is the tracked state of one harness operation for a Target.
 type Job struct {
-	Target              Target `json:"target" enum:"tmux,gh,claude,claude-code,codex,opencode,opencode-v2,pi,agy,omp,cloudflared" description:"Fixed install target this job ran (or is running) for."`
+	Target              Target `json:"target" enum:"tmux,gh,claude,claude-code,codex,opencode,opencode-v2,pi,agy,omp,grok,cloudflared" description:"Fixed install target this job ran (or is running) for."`
 	Status              Status `json:"status" enum:"idle,running,waiting_for_idle,installing,verifying,succeeded,failed,unsupported,interrupted" description:"Current lifecycle state of the job. waiting_for_idle: the update runs once every session using the harness is idle (Windows)."`
 	Method              string `json:"method,omitempty" description:"Server-owned installation method selected for this harness job."`
 	Command             string `json:"command,omitempty" description:"Human-readable install command, e.g. \"brew install tmux\", for display even before/without output."`
@@ -404,7 +412,8 @@ type Service struct {
 	// updateWhileRunningDisabled forces every update to wait for sessions.
 	updateWhileRunningDisabled bool
 	// managedRoot holds AO's versioned harness installs; "" turns them off.
-	managedRoot string
+	managedRoot   string
+	grokTransport http.RoundTripper
 	// releases tracks the managed release each session launch runs.
 	releases ManagedReleaseStore
 	// invalidateBinary makes a harness adapter resolve its executable again.
@@ -692,7 +701,11 @@ func (s *Service) StartAgentOperation(ctx context.Context, target Target, method
 	if !operation.valid() {
 		return Job{}, fmt.Errorf("%w: unknown install operation %q", ErrInstallMethod, operation)
 	}
-	if expected != "" {
+	if operation == AgentOperationPin || operation == AgentOperationUninstall {
+		if target != TargetGrok || method != "" || (operation == AgentOperationPin && grokDigests[expected] == nil) || (operation == AgentOperationUninstall && expected != "") {
+			return Job{}, ErrInstallMethod
+		}
+	} else if expected != "" {
 		if _, ok := parseUpdateVersion(expected); !ok || operation != AgentOperationUpdate {
 			return Job{}, ErrUpdateVersion
 		}
@@ -700,8 +713,16 @@ func (s *Service) StartAgentOperation(ctx context.Context, target Target, method
 	if !IsAgentTarget(target) {
 		return Job{}, fmt.Errorf("systeminstall: unknown harness target %q", target)
 	}
+	if target == TargetGrok && operation != AgentOperationPin && operation != AgentOperationUninstall {
+		if operation != AgentOperationInstall {
+			return Job{}, fmt.Errorf("%w: Grok channel changes are disabled", ErrInstallMethod)
+		}
+		if err := requireAbsentGrok(ctx); err != nil {
+			return Job{}, err
+		}
+	}
 	var releaseHarness func()
-	requiresHarnessGate := operation == AgentOperationReinstall || operation == AgentOperationUpdate
+	requiresHarnessGate := operation != AgentOperationInstall || target == TargetGrok
 	if requiresHarnessGate {
 		s.mu.Lock()
 		if current, ok := s.jobs[target]; ok && activeStatus(current.Status) {
@@ -751,6 +772,22 @@ func (s *Service) StartAgentOperation(ctx context.Context, target Target, method
 		}
 	}
 
+	if operation == AgentOperationPin || operation == AgentOperationUninstall {
+		if err := s.checkManagedGrok(ctx); err != nil {
+			return Job{}, err
+		}
+		if operation == AgentOperationPin {
+			plan = planner.grokPinPlan(expected)
+		} else {
+			plan = Plan{Target: target, Method: "official-installer", Command: []string{"Uninstall", "AO-managed", "Grok", "Build"}}
+		}
+	}
+	if target == TargetGrok {
+		plan.beforeManagedActivation = requireAbsentGrok
+		if operation == AgentOperationPin {
+			plan.beforeManagedActivation = s.checkManagedGrok
+		}
+	}
 	var baseline *installedBaseline
 	if operation == AgentOperationUpdate {
 		if baseline, err = s.confirmInstalledOwner(ctx, target, plan); err != nil {
@@ -902,7 +939,7 @@ func (s *Service) StartAgentOperation(ctx context.Context, target Target, method
 	go func() { //nolint:gosec // bounded daemon-owned worker intentionally outlives the request.
 		defer s.workers.Done()
 		if stageAlongside {
-			plan.beforeManagedActivation = func(ctx context.Context, version, dir string) error {
+			plan.beforeStagedActivation = func(ctx context.Context, version, dir string) error {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
@@ -1340,9 +1377,17 @@ func (s *Service) runAgentOperation(parent context.Context, plan Plan, operation
 		s.deferHomebrewCleanup(plan.Target, packageWithoutLatest(plan.Package))
 	}
 	var runErr error
+	if operation == AgentOperationUninstall {
+		if err := s.uninstallGrok(ctx); err != nil {
+			s.finishAgentJob(job, StatusFailed, "", err.Error(), "")
+			return
+		}
+		s.finishAgentJob(job, StatusSucceeded, "Removed the AO-managed Grok Build launcher and release. User settings and sessions were preserved.", "", "")
+		return
+	}
 	var verified VerifyResult
-	if plan.beforeManagedActivation != nil {
-		plan.verifyManagedActivation = func(version string) error {
+	if plan.beforeStagedActivation != nil {
+		plan.verifyStagedActivation = func(version string) error {
 			result, err := s.verifier.Verify(ctx, job.Target)
 			if err != nil {
 				return err
@@ -1415,7 +1460,7 @@ func (s *Service) runAgentOperation(parent context.Context, plan Plan, operation
 		return
 	}
 
-	if plan.verifyManagedActivation != nil {
+	if plan.verifyStagedActivation != nil {
 		// Use the exact result accepted while rollback was still possible.
 		s.mu.Lock()
 		job.Output = combineOutput(job.Output, out.String())

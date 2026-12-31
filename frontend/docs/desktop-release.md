@@ -68,6 +68,33 @@ Version selection, channel naming, retention, and promotion policy belong to
 the conductor. `frontend/package.json` may be stamped during an unsigned build,
 but changing it in this repository is not a release trigger.
 
+## Local macOS QA Preview (not a release channel)
+
+For a side-by-side local package, set `AO_QA_PREVIEW=1` when running the
+ordinary macOS package command. This is a **build-time** opt-in, not a way to
+change an existing release at runtime. Forge gives the Preview its own bundle
+name and identifier, strips URL protocol declarations before signing, and
+verifies the resulting metadata. The compiled main process never claims or
+removes the installed AO's `ao-app://` handler. Cloud sign-in, callback
+processing, provider authorization and access-token retrieval are disabled;
+normal local SSH permissions remain unchanged. The Preview cannot make or
+publish installers or use release signing credentials.
+
+Launch only via the authorized local QA environment, with a clean environment
+and an existing isolated directory outside the account home as both `HOME`
+and `AO_QA_PREVIEW_HOME`. A regular Finder launch without that explicit
+isolation is refused. The Preview uses its own profile, loopback daemon port
+17947 and no telemetry, never adopts or replaces an existing daemon, and
+never relocates or retires another install. If the port is occupied, do not
+stop another service to make room. Local ad-hoc signing is not notarization
+or release acceptance.
+
+For SSH testing only, pass `--ssh-only` to the packaged QA Preview executable
+with the same isolated HOME, existing trusted known_hosts and QA SSH agent.
+This opens the SSH connection form without starting the local daemon or
+querying GitHub accounts. It leaves another Preview's port and profile alone.
+Use a distinct isolated HOME for each concurrent Preview.
+
 ## Artifact verification
 
 The conductor owns the authoritative verification and publication gates. For a
