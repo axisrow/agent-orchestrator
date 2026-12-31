@@ -13,6 +13,10 @@ export function verifiedSnapshot(raw: string, expected?: string): HostSnapshot {
 	if (!/^h_[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(hostId)
 		|| (expected && hostId !== expected) || data.apiVersion !== 1 || !Array.isArray(data.projects)
 		|| !Array.isArray(data.sessions)) throw new Error("Unverified AO installation");
+	// Each lookup by ID must identify a single row on this host.
+	for (const rows of [data.projects, data.sessions]) {
+		if (new Set(rows.map(row => row.id)).size !== rows.length) throw new Error("Ambiguous AO snapshot");
+	}
 	if (data.shells !== undefined && (!Array.isArray(data.shells) || data.shells.length > 1 ||
 		data.shells.some(s => !isQaShellId(s?.id)) || data.sessions.some(s => data.shells?.some(shell => shell.id === s.id)))) {
 		throw new Error("Unverified QA shell");

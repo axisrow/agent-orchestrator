@@ -29,6 +29,34 @@ it("pins the first authenticated identity and rejects replacements on reconnect"
 	expect(await read(target)).toEqual(data);
 });
 
+it("keeps colliding project and session IDs local to each pinned host", async () => {
+	const hosts = ["a", "b", "c"].map((digit, index) => ({
+		target: { ...target, port: target.port + index },
+		snapshot: { ...data, hostId: data.hostId.replace("01234567", digit.repeat(8)), sessions: [{ id: "s", projectId: "p" }] },
+	}));
+	const bridge = createSshBridge(async t => JSON.stringify(hosts.find(h => h.target.port === t.port)?.snapshot));
+	for (const host of hosts) {
+		expect(await bridge.read(host.target)).toEqual(host.snapshot);
+		for (const other of hosts) {
+			expect(bridge.sessionFor(other.target, "s")).toEqual(other === host ? host.snapshot.sessions[0] : undefined);
+		}
+	}
+});
+
+it.each(["project", "session"])("clears the selection on an ambiguous %s ID within one host", async kind => {
+	const valid = { ...data, projects: [...data.projects, { id: "q", name: "demo" }], sessions: [{ id: "s", projectId: "p" }] };
+	const ambiguous = kind === "project"
+		? { ...valid, projects: [...valid.projects, { id: "p", name: "other" }] }
+		: { ...valid, sessions: [...valid.sessions, { id: "s", projectId: "q" }] };
+	const run = vi.fn().mockResolvedValueOnce(JSON.stringify(valid)).mockResolvedValueOnce(JSON.stringify(ambiguous));
+	const bridge = createSshBridge(run);
+	expect(await bridge.read(target)).toEqual(valid);
+	expect(await bridge.read(target)).toBeNull();
+	expect(bridge.sessionFor(target, "s")).toBeUndefined();
+	expect(bridge.pin(target)).toBe(data.hostId);
+	expect(run).toHaveBeenCalledTimes(2);
+});
+
 it.each(["malformed", JSON.stringify({ ...data, hostId: "" }), JSON.stringify({ ...data, apiVersion: 2 }),
 	JSON.stringify({ ...data, sessions: undefined })])("fails closed on invalid output", async output => {
 	expect(await createSshReader(async () => output)(target)).toBeNull();
