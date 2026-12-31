@@ -7,13 +7,14 @@ import (
 	"errors"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/process"
 )
 
 const snapshotLimit = 1 << 20
@@ -68,7 +69,7 @@ func localSnapshotVerifier(goos, home, agent string, run commandRunner) Verify {
 }
 
 func runBounded(ctx context.Context, path string, args, env []string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, path, args...) // #nosec G204 -- executable and command chosen by fixed local snapshot verifier; arguments are validated literals.
+	cmd := process.CommandContext(ctx, path, args...)
 	cmd.Env = env
 	cmd.Stderr = io.Discard
 	cmd.WaitDelay = time.Second

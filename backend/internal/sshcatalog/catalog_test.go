@@ -73,8 +73,8 @@ func TestVerifiedRegistrationPersistsAndRefreshPins(t *testing.T) {
 	if len(calls) != 3 || calls[1] != (verification{local, one}) || calls[2] != (verification{local, one}) || len(reopened.List()) != 1 {
 		t.Fatalf("not pinned/idempotent: %v", calls)
 	}
-	copy := reopened.List()
-	copy[0].Label = "changed"
+	listedCopy := reopened.List()
+	listedCopy[0].Label = "changed"
 	if got, _ := reopened.Get(one); got.Label != "Local QA" {
 		t.Fatal("list mutated internal state")
 	}

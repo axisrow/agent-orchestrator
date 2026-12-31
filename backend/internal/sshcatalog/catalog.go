@@ -27,11 +27,17 @@ const (
 )
 
 var (
-	ErrInvalid         = errors.New("invalid SSH catalog entry")
-	ErrUnverified      = errors.New("SSH host identity verification failed")
-	ErrConflict        = errors.New("SSH host identity or target already registered")
-	ErrUnknown         = errors.New("unknown SSH host")
-	ErrAmbiguous       = errors.New("ambiguous SSH host label")
+	// ErrInvalid reports a malformed catalog request or entry.
+	ErrInvalid = errors.New("invalid SSH catalog entry")
+	// ErrUnverified reports missing or mismatched SSH identity evidence.
+	ErrUnverified = errors.New("SSH host identity verification failed")
+	// ErrConflict reports a target or host identity already registered elsewhere.
+	ErrConflict = errors.New("SSH host identity or target already registered")
+	// ErrUnknown reports an unknown host selector.
+	ErrUnknown = errors.New("unknown SSH host")
+	// ErrAmbiguous reports a label that names multiple hosts.
+	ErrAmbiguous = errors.New("ambiguous SSH host label")
+	// ErrStorage reports unavailable or invalid catalog storage.
 	ErrStorage         = errors.New("SSH catalog storage unavailable")
 	hostIDPattern      = regexp.MustCompile(`^h_[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$`)
 	userPattern        = regexp.MustCompile(`(?i)^[a-z_][a-z0-9_-]{0,31}$`)
@@ -47,6 +53,7 @@ type Target struct {
 	User string `json:"user"`
 }
 
+// Entry is one durably pinned, secret-free SSH host record.
 type Entry struct {
 	HostID string `json:"hostId"`
 	Target
@@ -60,20 +67,26 @@ type Identity struct {
 	Projection *SnapshotProjection
 }
 
-// SnapshotProjection contains only fields already exposed by the existing
-// verified SSH snapshot. No endpoint, manual worker, prompt, path or secret.
+// ProjectSummary is a project identity and display name from the verified snapshot.
 type ProjectSummary struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
 }
+
+// SessionSummary identifies an active session and its project in the verified snapshot.
 type SessionSummary struct {
 	ID        string `json:"id"`
 	ProjectID string `json:"projectId"`
 }
+
+// SnapshotProjection contains only the existing verified SSH read-only fields.
+// No endpoint, manual worker, prompt, path or secret is included.
 type SnapshotProjection struct {
 	Projects []ProjectSummary `json:"projects"`
 	Sessions []SessionSummary `json:"sessions"`
 }
+
+// Snapshot binds the read-only projection to the verified host identity and API version.
 type Snapshot struct {
 	HostID     string `json:"hostId"`
 	APIVersion int    `json:"apiVersion"`
@@ -163,7 +176,7 @@ func Open(dataDir string, verify Verify) (*Catalog, error) {
 	if err != nil {
 		return nil, ErrStorage
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil || len(data) > maxBytes {
 		return nil, ErrStorage
@@ -188,6 +201,7 @@ func Open(dataDir string, verify Verify) (*Catalog, error) {
 	return c, nil
 }
 
+// List returns a copy of the registered hosts without contacting them.
 func (c *Catalog) List() []Entry {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -215,6 +229,7 @@ func (c *Catalog) resolve(selector string) (int, error) {
 	return index, nil
 }
 
+// Get resolves one registered host by exact identity or unambiguous label without a remote call.
 func (c *Catalog) Get(selector string) (Entry, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -375,7 +390,7 @@ func (c *Catalog) save(hosts []Entry) error {
 	if err != nil {
 		return ErrStorage
 	}
-	defer os.Remove(f.Name())
+	defer func() { _ = os.Remove(f.Name()) }()
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
 		return ErrStorage

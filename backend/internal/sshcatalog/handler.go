@@ -9,6 +9,7 @@ import (
 	"net/http"
 )
 
+// RoutePrefix is the daemon-only catalog API path, blocked on LAN/tunnel transport.
 const RoutePrefix = "/internal/ssh-catalog"
 
 // Handler is an internal local-daemon API, never a remote daemon route. AO's
@@ -127,7 +128,7 @@ func decodeRequest(w http.ResponseWriter, r *http.Request, out any) bool {
 		return false
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 4096)
-	defer r.Body.Close()
+	defer func() { _ = r.Body.Close() }()
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if dec.Decode(out) != nil || dec.Decode(new(any)) != io.EOF {

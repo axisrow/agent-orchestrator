@@ -6,8 +6,9 @@ import (
 	"errors"
 	"net/http"
 
-	"github.com/aoagents/agent-orchestrator/backend/internal/sshcatalog"
 	"github.com/spf13/cobra"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/sshcatalog"
 )
 
 type catalogCall func(context.Context, string, string, any, any) error
