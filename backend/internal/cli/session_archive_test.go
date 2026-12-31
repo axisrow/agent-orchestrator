@@ -411,7 +411,7 @@ func TestSessionArchive_WithoutDryRunIsAUsageError(t *testing.T) {
 }
 
 func archiveWorkspaceJSON(id, head string, dirty bool) string {
-	b, _ := json.Marshal(map[string]any{"sessionId": id, "archiveGit": map[string]any{"headSha": head, "branch": archiveBranch, "dirty": dirty}})
+	b, _ := json.Marshal(map[string]any{"sessionId": id, "archiveGit": map[string]any{"headSha": head, "branch": archiveBranch, "dirty": dirty, "originRepository": "github://github.com/acme/widgets", "verifiedPrUrl": archivePRURL(0)}})
 	return string(b)
 }
 

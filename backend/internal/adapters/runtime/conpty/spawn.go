@@ -184,5 +184,8 @@ func interactiveTerminalEnv(base []string, configured map[string]string, assignm
 		appendEntry(entry, true)
 	}
 	env = append(env, "TERM=xterm-256color", "COLORTERM=truecolor")
+	if configured[envfilter.StandaloneRunID] != "" {
+		return envfilter.WithoutSCMCredentials(env)
+	}
 	return env
 }

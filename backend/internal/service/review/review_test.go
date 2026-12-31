@@ -30,6 +30,8 @@ type fakeStore struct {
 	prComments              map[string][]domain.PullRequestComment
 	sessionAutoInjectReview *bool
 	autoInjectSets          []bool
+	sessionMissing          bool
+	sessionTerminated       bool
 	getRunErr               error
 	getRunCalls             int
 
@@ -62,6 +64,10 @@ func (f *fakeStore) GetReviewByID(_ context.Context, id string) (domain.Review, 
 		return f.review, true, nil
 	}
 	return domain.Review{}, false, nil
+}
+
+func (f *fakeStore) StartReviewRun(_ context.Context, runID, reviewID string, worker domain.SessionID, launchID string) (bool, error) {
+	return runID == f.run.ID && reviewID == f.run.ReviewID && worker == f.run.SessionID && launchID == f.review.ReviewerLaunchID, nil
 }
 
 func (f *fakeStore) UpdateReviewActivity(_ context.Context, id string, state domain.ActivityState, agentSessionID, launchID string) (bool, error) {
@@ -112,11 +118,14 @@ func (f *fakeStore) GetReviewRun(_ context.Context, id string) (domain.ReviewRun
 func (f *fakeStore) GetSession(_ context.Context, id domain.SessionID) (domain.SessionRecord, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.sessionMissing {
+		return domain.SessionRecord{}, false, nil
+	}
 	enabled := true
 	if f.sessionAutoInjectReview != nil {
 		enabled = *f.sessionAutoInjectReview
 	}
-	return domain.SessionRecord{ID: id, AutoInjectReview: enabled}, true, nil
+	return domain.SessionRecord{ID: id, AutoInjectReview: enabled, IsTerminated: f.sessionTerminated}, true, nil
 }
 
 func (f *fakeStore) SetSessionAutoInjectReview(_ context.Context, _ domain.SessionID, autoInject bool, _ time.Time) (bool, error) {
@@ -234,6 +243,27 @@ func (f *fakeStore) ListReviewRunsForPublicationRecovery(_ context.Context) ([]d
 			continue
 		}
 		out = append(out, run)
+	}
+	return out, nil
+}
+
+// deliveryRuns backs ListReviewRunsForDelivery: the runs the retry pass is
+// offered, mirroring the SQL filter (complete, verdict saved, no delivery
+// stamp, auto-inject on).
+func (f *fakeStore) ListReviewRunsForDelivery(_ context.Context) ([]domain.ReviewRun, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]domain.ReviewRun, 0, len(f.batchRuns))
+	for _, run := range f.batchRuns {
+		if run.Status != domain.ReviewRunComplete || run.Verdict == domain.VerdictNone ||
+			run.DeliveredAt != nil || !run.AutoInjectReview {
+			continue
+		}
+		out = append(out, run)
+	}
+	if f.run.Status == domain.ReviewRunComplete && f.run.Verdict != domain.VerdictNone &&
+		f.run.DeliveredAt == nil && f.run.AutoInjectReview {
+		out = append(out, f.run)
 	}
 	return out, nil
 }
@@ -1307,7 +1337,7 @@ func publicationTestService(t *testing.T, st *fakeStore, pub ports.SCMReviewPubl
 		URL: "https://github.com/acme/app/pull/9", Provider: "github", Host: "github.com",
 		Repo: "acme/app", Number: 9, HeadSHA: "sha1",
 	}}
-	return New(nil, st, WithReviewPublisher(pub))
+	return New(nil, st, WithReviewPublisher(pub), WithPRRefresher(stubRefresher{}))
 }
 
 func TestSubmitPublishesReviewOnceAndReturnsRecordedId(t *testing.T) {
@@ -2237,5 +2267,27 @@ func TestTriggerRequestedNamedPRSkipsTheBranchLookup(t *testing.T) {
 	}
 	if strings.Join(order, ",") != "refresh "+url+",trigger "+url || refresher.finds != 0 {
 		t.Fatalf("order = %v finds = %d, want the named PR attached and reviewed without a branch lookup", order, refresher.finds)
+	}
+}
+
+func TestApplyReviewActivitySignalChecksPickupIdentity(t *testing.T) {
+	st := &fakeStore{reviewOK: true, review: domain.Review{ID: "review-1", SessionID: "worker-1", ReviewerLaunchID: "launch-1"}, run: domain.ReviewRun{ID: "run-1", ReviewID: "review-1", SessionID: "worker-1"}}
+	svc := New(nil, st)
+	signal := ActivitySignal{Event: "review-started", State: domain.ActivityActive, LaunchID: "launch-1", WorkerID: "worker-1", RunID: "run-1"}
+	apply := func() error { return svc.ApplyReviewActivitySignal(context.Background(), "review-1", signal) }
+	if err := apply(); err != nil {
+		t.Fatal(err)
+	}
+	signal.RunID = "other"
+	if err := apply(); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unrelated run: %v", err)
+	}
+	signal.RunID = "run-1"
+	signal.WorkerID = "worker-2"
+	if err := apply(); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("wrong worker: %v", err)
+	}
+	if st.activityUpdates != 0 {
+		t.Fatal("pickup leaked into generic hook handling")
 	}
 }

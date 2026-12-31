@@ -41,6 +41,7 @@ import (
 	reviewsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/review"
 	sessionsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/session"
 	sessionmanager "github.com/aoagents/agent-orchestrator/backend/internal/session_manager"
+	"github.com/aoagents/agent-orchestrator/backend/internal/sessionartifacts"
 	"github.com/aoagents/agent-orchestrator/backend/pkg/contract"
 )
 
@@ -273,6 +274,9 @@ func (f *fakeSessionService) List(_ context.Context, filter sessionsvc.ListFilte
 
 func (f *fakeSessionService) Spawn(_ context.Context, cfg ports.SpawnConfig) (domain.Session, int, int, error) {
 	f.lastSpawn = cfg
+	if cfg.Claim != nil {
+		cfg.Claim.URL, cfg.Claim.TakenOverFrom = cfg.Claim.PR, []domain.SessionID{"ao-1"}
+	}
 	if f.spawnErr != nil {
 		return domain.Session{}, 0, 0, f.spawnErr
 	}
@@ -696,6 +700,18 @@ func (f *fakeSessionService) ClaimPR(_ context.Context, id domain.SessionID, ref
 	}
 	prs, _ := f.ListPRs(context.Background(), id)
 	return sessionsvc.ClaimPRResult{PRs: prs, TakenOverFrom: []domain.SessionID{}, BranchChanged: true}, nil
+}
+
+func (f *fakeSessionService) CreatePRSubscription(context.Context, domain.SessionID, sessionsvc.CreatePRSubscriptionInput) (sessionsvc.CreatePRSubscriptionResult, error) {
+	return sessionsvc.CreatePRSubscriptionResult{}, apierr.Conflict("BACKGROUND_CI_DISABLED", "Background CI is disabled on this machine. Keep waiting in the foreground if a result is required.", nil)
+}
+
+func (f *fakeSessionService) ListPRSubscriptions(context.Context, domain.SessionID) ([]domain.PRSubscription, error) {
+	return nil, nil
+}
+
+func (f *fakeSessionService) CancelPRSubscription(context.Context, domain.SessionID, string) (domain.PRSubscription, error) {
+	return domain.PRSubscription{}, apierr.NotFound("PR_SUBSCRIPTION_NOT_FOUND", "Unknown PR subscription")
 }
 
 func (f *fakeSessionService) StageAttachments(
@@ -2351,6 +2367,46 @@ func TestSessionsAPI_SpawnReviewOnlyPassthrough(t *testing.T) {
 	}
 }
 
+// A spawn that claims a PR hands the claim to the service and reports what it
+// reserved. A refusal or an unreadable provider is answered like the claim
+// endpoint.
+func TestSessionsAPI_SpawnClaimPassthrough(t *testing.T) {
+	const body = `{"projectId":"ao","kind":"worker","mode":"tui","harness":"codex","claimPr":"7","claimNoTakeover":true}`
+	svc := newFakeSessionService()
+	srv := newSessionTestServer(t, svc)
+
+	got, status, _ := doRequest(t, srv, "POST", "/api/v1/sessions", body)
+	if status != http.StatusCreated {
+		t.Fatalf("status = %d, want 201; body=%s", status, got)
+	}
+	claim := svc.lastSpawn.Claim
+	if claim == nil || claim.PR != "7" || !claim.NoTakeover || !strings.Contains(string(got), `"claim":{"url":"7","takenOverFrom":["ao-1"]}`) {
+		t.Fatalf("claim = %+v, body = %s", claim, got)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		err    error
+		status int
+		code   string
+	}{
+		{"refused", apierr.Conflict("SPAWN_PR_ROLE_CONFLICT", "held by a review-only session", map[string]any{"ownerSessionId": "ao-1"}), http.StatusConflict, "SPAWN_PR_ROLE_CONFLICT"},
+		{"provider unavailable", sessionsvc.ErrSCMUnavailable, http.StatusServiceUnavailable, "SCM_UNAVAILABLE"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := newFakeSessionService()
+			svc.spawnErr = tc.err
+			srv := newSessionTestServer(t, svc)
+
+			got, status, _ := doRequest(t, srv, "POST", "/api/v1/sessions", body)
+			assertErrorCode(t, got, status, tc.status, tc.code)
+			if tc.name == "refused" && !strings.Contains(string(got), `"ownerSessionId":"ao-1"`) {
+				t.Fatalf("refusal lost the owner: %s", got)
+			}
+		})
+	}
+}
+
 func TestSessionsAPI_SpawnRejectsInvalidReviewOnly(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -2361,6 +2417,7 @@ func TestSessionsAPI_SpawnRejectsInvalidReviewOnly(t *testing.T) {
 		{name: "orchestrator", body: `{"projectId":"ao","kind":"orchestrator","reviewOnly":true}`, code: "REVIEW_ONLY_KIND_INVALID"},
 		{name: "standalone", body: `{"kind":"worker","harness":"codex","reviewOnly":true}`, code: "REVIEW_ONLY_PROJECT_REQUIRED"},
 		{name: "artifact output", body: `{"projectId":"ao","kind":"worker","reviewOnly":true,"requestedOutput":"artifact"}`, code: "REVIEW_ONLY_OUTPUT_INVALID"},
+		{name: "claim", body: `{"projectId":"ao","kind":"worker","reviewOnly":true,"claimPr":"7"}`, code: "CLAIM_REVIEW_ONLY_UNSUPPORTED"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			svc := newFakeSessionService()
@@ -5637,5 +5694,72 @@ func TestSessionsAPI_KillReportsAcceptedCleanup(t *testing.T) {
 	}
 	if status != http.StatusOK || !result.CleanupPending || result.Freed || !svc.sessions["ao-1"].IsTerminated {
 		t.Fatalf("accepted cleanup response = %d %s", status, body)
+	}
+}
+
+func TestSessionsAPI_SetPreviewListedMarkdownReport(t *testing.T) {
+	svc := newFakeSessionService()
+	s := svc.sessions["ao-1"]
+	s.Metadata.WorkspacePath = t.TempDir()
+	dir := t.TempDir()
+	s.Metadata.ArtifactDir = dir
+	const report = "план 1.md"
+	target := filepath.Join(dir, report)
+	if err := os.WriteFile(target, []byte("# Synthetic report"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	files, err := sessionartifacts.List(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.ArtifactFiles = files
+	svc.sessions["ao-1"] = s
+	srv := newSessionTestServer(t, svc)
+	outside := filepath.Join(t.TempDir(), report)
+	for _, name := range []string{outside, filepath.Join(dir, "unlisted.md")} {
+		if err := os.WriteFile(name, []byte("unlisted"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	post := func(name string, workspaceOnly bool) ([]byte, int) {
+		t.Helper()
+		body, status, _ := doRequest(t, srv, http.MethodPost, "/api/v1/sessions/ao-1/preview",
+			`{"url":`+strconv.Quote(name)+`,"requireWorkspaceFile":`+strconv.FormatBool(workspaceOnly)+`}`)
+		return body, status
+	}
+	body, status := post(target, false)
+	want, err := previewutil.ArtifactFileURL(srv.URL, s.ID, report)
+	if err != nil || status != http.StatusOK || svc.sessions["ao-1"].Metadata.PreviewURL != want {
+		t.Fatalf("preview = %d %s, want %q (%v)", status, body, want, err)
+	}
+	u, err := url.Parse(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rendered, status, headers := doPreviewOriginRequest(t, srv, want, u.RequestURI())
+	if status != http.StatusOK || !strings.HasPrefix(headers.Get("Content-Type"), "text/html") || !bytes.Contains(rendered, []byte("Synthetic report")) {
+		t.Fatalf("report = %d %s", status, rendered)
+	}
+	for _, denied := range []string{filepath.Join(dir, "unlisted.md"), dir + "/sub/../" + report} {
+		if b, code := post(denied, false); code != http.StatusForbidden || !bytes.Contains(b, []byte("PREVIEW_FILE_OUTSIDE_WORKSPACE")) {
+			t.Fatalf("denied %q = %d %s", denied, code, b)
+		}
+	}
+	if b, code := post(target, true); code != http.StatusForbidden {
+		t.Fatalf("workspace-only = %d %s", code, b)
+	}
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	if b, code := post(target, false); code != http.StatusNotFound || !bytes.Contains(b, []byte("PREVIEW_FILE_NOT_FOUND")) {
+		t.Fatalf("missing report = %d %s", code, b)
+	}
+	if err := os.Symlink(outside, target); err == nil {
+		if b, code := post(target, false); code != http.StatusNotFound {
+			t.Fatalf("escaping link = %d %s", code, b)
+		}
+	}
+	if got := svc.sessions["ao-1"].Metadata.PreviewURL; got != want {
+		t.Fatalf("denial changed preview to %q", got)
 	}
 }

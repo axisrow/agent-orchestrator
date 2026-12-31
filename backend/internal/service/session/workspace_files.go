@@ -365,13 +365,44 @@ func (s *Service) ReadArchiveWorkspace(ctx context.Context, id domain.SessionID)
 	if !ok || isStandaloneScratchWorkspace(rec) || project.Kind.WithDefault() != domain.ProjectKindSingleRepo {
 		return nil, nil
 	}
-	return archiveGitSnapshot(ctx, rec.Metadata.WorkspacePath), nil
+	proof := archiveGitSnapshot(ctx, rec.Metadata.WorkspacePath)
+	if proof == nil || proof.OriginRepository != archiveRepositoryKey(project.RepoOriginURL) {
+		return nil, nil
+	}
+	// Use the registered origin (or explicitly configured canonical repository),
+	// never an arbitrary checkout remote as authority for the merged result.
+	prs, err := s.store.ListPRsBySession(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	var latest time.Time
+	for _, pr := range prs {
+		if !pr.Merged || pr.HeadSHA != proof.HeadSHA || pr.SourceBranch != proof.Branch || pr.StateChangedAt.IsZero() {
+			continue
+		}
+		canonicalURL, _, err := normalizePRRef(pr.URL, "")
+		if err != nil || canonicalURL != pr.URL {
+			continue
+		}
+		if requireSameRepo(pr.URL, project.RepoOriginURL) != nil &&
+			(project.Config.CanonicalRepoURL == "" || project.Config.ValidateCanonicalRepository(project.RepoOriginURL) != nil || requireSameRepo(pr.URL, project.Config.CanonicalRepoURL) != nil) {
+			continue
+		}
+		if pr.StateChangedAt.After(latest) || (pr.StateChangedAt.Equal(latest) && pr.URL < proof.VerifiedPRURL) {
+			proof.VerifiedPRURL, latest = pr.URL, pr.StateChangedAt
+		}
+	}
+	return proof, nil
 }
 
 // archiveGitSnapshot reuses the workspace Git readers, not the cached file
 // inventory. It deliberately omits proof for missing or changing repositories.
 func archiveGitSnapshot(ctx context.Context, root string) *domain.ArchiveWorkspace {
 	if _, err := os.Stat(filepath.Join(root, ".git")); err != nil {
+		return nil
+	}
+	origin := archiveGitOrigin(ctx, root)
+	if origin == "" {
 		return nil
 	}
 	head, ok := gitRevision(ctx, root, "HEAD")
@@ -388,10 +419,27 @@ func archiveGitSnapshot(ctx context.Context, root string) *domain.ArchiveWorkspa
 	}
 	after, ok := gitRevision(ctx, root, "HEAD")
 	branchAfter, branchErr := gitWorkspaceOutput(ctx, root, "symbolic-ref", "--short", "HEAD")
-	if !ok || head != after || branchErr != nil || branch != branchAfter {
+	if !ok || head != after || branchErr != nil || branch != branchAfter || origin != archiveGitOrigin(ctx, root) {
 		return nil
 	}
-	return &domain.ArchiveWorkspace{HeadSHA: head, Branch: strings.TrimSpace(branch), Dirty: status != ""}
+	return &domain.ArchiveWorkspace{HeadSHA: head, Branch: strings.TrimSpace(branch), Dirty: status != "", OriginRepository: origin}
+}
+
+// archiveRepositoryKey deliberately retains no URL credentials or transport.
+func archiveRepositoryKey(raw string) string {
+	identity, err := domain.ParseRepositoryIdentity(strings.TrimSpace(raw))
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(identity.Provider + "://" + identity.Host + "/" + identity.Namespace + "/" + identity.Name)
+}
+
+func archiveGitOrigin(ctx context.Context, root string) string {
+	remote, err := gitWorkspaceOutput(ctx, root, "remote", "get-url", "--all", "origin")
+	if err != nil {
+		return ""
+	}
+	return archiveRepositoryKey(strings.TrimSpace(remote))
 }
 
 // GetWorkspaceHistory loads commit and upstream metadata without paying for
@@ -2618,10 +2666,19 @@ func truncateUTF8(in string, limit int) (string, bool) {
 }
 
 func gitWorkspaceOutput(ctx context.Context, root string, args ...string) (string, error) {
+	return gitWorkspaceOutputWithLocalInput(ctx, root, nil, args...)
+}
+
+// A local input probe must not allow a promisor remote to fetch as a side effect.
+func gitWorkspaceOutputWithLocalInput(ctx context.Context, root string, input io.Reader, args ...string) (string, error) {
 	globalArgs := make([]string, 0, 10+len(args))
 	globalArgs = append(globalArgs, "--no-pager", "--no-optional-locks", "-c", "core.hooksPath="+os.DevNull, "-c", "diff.external=", "-c", "core.fsmonitor=false", "-C", root)
 	cmd := aoprocess.CommandContext(ctx, "git", append(globalArgs, args...)...)
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=Never")
+	if input != nil {
+		cmd.Stdin = input
+		cmd.Env = append(cmd.Env, "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=")
+	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()

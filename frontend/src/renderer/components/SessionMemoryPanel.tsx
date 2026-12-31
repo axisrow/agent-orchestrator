@@ -16,6 +16,7 @@ import {
 	type ResourceSessionFacts,
 } from "@aoagents/product-ui";
 import { cn } from "@/lib/utils";
+import { useShellMaybe } from "../lib/shell-context";
 import { aoBridge } from "../lib/bridge";
 import { formatTimeTerse } from "../lib/format-time";
 import { useWorkspaceQuery } from "../hooks/useWorkspaceQuery";
@@ -486,9 +487,17 @@ function useScrolledPast(target: RefObject<HTMLElement | null>, scroller?: RefOb
 
 /** Settings page: the settings body is the scroller, so this only supplies content. */
 export function MemoryDiagnostics() {
+	const { t } = useTranslation();
+	const daemon = useShellMaybe()?.daemonStatus;
 	useFastMemorySampling();
 	return (
 		<div className="settings-dialog-body flex w-full flex-col gap-(--size-settings-section-gap,1.5rem)" data-testid="memory-diagnostics">
+			{daemon && (
+				<div className="text-xs text-settings-label">
+					<p>{t("settings.daemonConnection", { state: daemon.state, port: daemon.port ?? "—", owner: daemon.owner ?? "—" })}</p>
+					{daemon.owner && daemon.owner !== "app" && <p>{t("settings.daemonServiceUpgrade")}</p>}
+				</div>
+			)}
 			<DiagnosticsBody underToolbar />
 		</div>
 	);

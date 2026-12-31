@@ -66,6 +66,11 @@ type spawnRequest struct {
 	// then waits for the start to settle so failures still reach the caller.
 	Async       bool   `json:"async,omitempty"`
 	DisplayName string `json:"displayName"`
+	// ClaimPr asks the daemon to reserve a PR for the session: its owner is
+	// checked before anything is created, and the claim is made before the
+	// workspace and agent are built.
+	ClaimPr         string `json:"claimPr,omitempty"`
+	ClaimNoTakeover bool   `json:"claimNoTakeover,omitempty"`
 }
 
 type spawnedSession struct {
@@ -77,10 +82,18 @@ type spawnedSession struct {
 	IsTerminated   bool   `json:"isTerminated,omitempty"`
 }
 
+// spawnClaimView mirrors the daemon's SpawnClaimView body.
+type spawnClaimView struct {
+	URL             string   `json:"url"`
+	TakenOverFrom   []string `json:"takenOverFrom,omitempty"`
+	DonorTerminated bool     `json:"donorTerminated,omitempty"`
+}
+
 type spawnResult struct {
-	Session           spawnedSession `json:"session"`
-	PromptBytes       int            `json:"promptBytes,omitempty"`
-	SystemPromptBytes int            `json:"systemPromptBytes,omitempty"`
+	Session           spawnedSession  `json:"session"`
+	Claim             *spawnClaimView `json:"claim,omitempty"`
+	PromptBytes       int             `json:"promptBytes,omitempty"`
+	SystemPromptBytes int             `json:"systemPromptBytes,omitempty"`
 }
 
 func newSpawnCommand(ctx *commandContext) *cobra.Command {
@@ -202,6 +215,8 @@ func newSpawnCommand(ctx *commandContext) *cobra.Command {
 				RequestedOutput: opts.output,
 				DisplayName:     name,
 				Async:           !opts.standalone,
+				ClaimPr:         claimRef,
+				ClaimNoTakeover: opts.noTakeover,
 			}
 			var res spawnResult
 			if err := ctx.postSetupJSON(cmd.Context(), "sessions", req, &res); err != nil {
@@ -217,7 +232,13 @@ func newSpawnCommand(ctx *commandContext) *cobra.Command {
 			res.Session = started
 			claimed := ""
 			var claim claimPRResponse
-			if opts.claimPR != "" {
+			reserved := res.Claim != nil && res.Claim.URL != ""
+			switch {
+			case opts.claimPR != "" && reserved:
+				claimed = res.Claim.URL
+			case opts.claimPR != "":
+				// A daemon without spawn-time admission launches before the
+				// claim, so that one still claims and rolls back here.
 				if err := ctx.postJSON(cmd.Context(), "sessions/"+url.PathEscape(res.Session.ID)+"/pr/claim", claimPRRequest{PR: claimRef, AllowTakeover: !opts.noTakeover}, &claim); err != nil {
 					if killErr := ctx.rollbackSpawnedSession(cmd.Context(), res.Session.ID); killErr != nil {
 						return fmt.Errorf("failed to claim PR %s: %w; rollback of session %s failed: %w", opts.claimPR, err, res.Session.ID, killErr)
@@ -244,6 +265,17 @@ func newSpawnCommand(ctx *commandContext) *cobra.Command {
 			if _, err := fmt.Fprintf(out, "spawned session %s %q (%s)%s%s\n", res.Session.ID, displayName, res.Session.Status, claimLabel, promptSize); err != nil {
 				return err
 			}
+			if reserved {
+				for _, owner := range res.Claim.TakenOverFrom {
+					ended := ""
+					if res.Claim.DonorTerminated {
+						ended = fmt.Sprintf(" (had ended; `ao session restore %s` reuses its context)", owner)
+					}
+					if _, err := fmt.Fprintf(out, "  taking over from %s%s\n", owner, ended); err != nil {
+						return err
+					}
+				}
+			}
 			if opts.claimPR != "" {
 				return writeClaimPRCheckout(out, claim.BranchChanged)
 			}
@@ -261,7 +293,7 @@ func newSpawnCommand(ctx *commandContext) *cobra.Command {
 	})
 	f.StringVarP(&opts.project, "project", "p", "", "Project id to spawn the session in (default: AO_PROJECT_ID or the current registered repo)")
 	f.BoolVar(&opts.standalone, "standalone", false, "Spawn a projectless worker in an AO-managed plain directory (requires --agent)")
-	f.StringVar(&opts.harness, "harness", "", "Agent harness / --agent: claude-code, codex, opencode-v2, agy, pi, omp (default: project worker.agent; orchestrator spawns default to project orchestrator.agent; required if the project has none)")
+	f.StringVar(&opts.harness, "harness", "", "Agent harness / --agent: claude-code, codex, opencode-v2, agy, pi, omp, grok (default: project worker.agent; orchestrator spawns default to project orchestrator.agent; required if the project has none)")
 	f.StringVar(&opts.kind, "kind", "", "Session role: worker or orchestrator (default: worker)")
 	f.StringVar(&opts.mode, "mode", "", "Initial session interface: chat (structured agent connection) or tui (the agent's native terminal). Omitted uses the daemon default; compatible sessions can switch later.")
 	f.StringVar(&opts.branch, "branch", "", "Branch for git project sessions (default: ao/<session-id>/root; unsupported for standalone or Scratch sessions)")
@@ -274,8 +306,8 @@ func newSpawnCommand(ctx *commandContext) *cobra.Command {
 	f.StringVar(&opts.effort, "effort", "", "Reasoning-effort override for this session only (e.g. low, medium, high; harness-dependent); validated by the daemon against the selected model")
 	f.StringVar(&opts.trackerProvider, "tracker-provider", "github", "Issue tracker provider: github or gitlab")
 	f.StringVar(&opts.name, "name", "", "Display name shown in the sidebar (required, max 100 characters)")
-	f.StringVar(&opts.claimPR, "claim-pr", "", "Claim PR ownership metadata only for the spawned session; does not check out the PR branch")
-	f.BoolVar(&opts.noTakeover, "no-takeover", false, "Refuse if another active session owns the claimed PR (requires --claim-pr)")
+	f.StringVar(&opts.claimPR, "claim-pr", "", "Claim PR ownership metadata only, before the spawned session's workspace and agent start; does not check out the PR branch")
+	f.BoolVar(&opts.noTakeover, "no-takeover", false, "Refuse the spawn if another active session owns the PR (requires --claim-pr)")
 	f.BoolVar(&opts.skipAgentCheck, "skip-agent-check", false, "Skip CLI readiness warnings (the daemon still validates launch readiness)")
 	return cmd
 }
@@ -479,6 +511,18 @@ func (c *commandContext) preflightSpawnAgentAuth(ctx context.Context, cmd *cobra
 		return fmt.Errorf("agent %q is not supported by this daemon; pass a supported --agent or run `ao agent ls`", agentID)
 	}
 	snapshot := readiness.Agents[0]
+	if agentID == "grok" {
+		if snapshot.Installation.State == "not_installed" {
+			return fmt.Errorf("spawn: Grok Build is missing. Run ao agent install grok")
+		}
+		if snapshot.Installation.State != "installed" {
+			return fmt.Errorf("spawn: Grok Build launch blocked: %s", snapshot.Installation.Reason)
+		}
+		if snapshot.Authentication.State != "authorized" || snapshot.EffectiveReadiness != "ready" {
+			return fmt.Errorf("spawn: Grok Build login unconfirmed. Sign in through Settings and check grok usage --json")
+		}
+		return nil
+	}
 	if snapshot.Installation.State == "not_installed" {
 		return fmt.Errorf("agent %q needs install; install the agent CLI before spawning", agentID)
 	}

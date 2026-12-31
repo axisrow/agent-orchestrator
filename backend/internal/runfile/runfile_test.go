@@ -31,6 +31,31 @@ func TestWriteReadRoundTrip(t *testing.T) {
 	}
 }
 
+// TestWriteReadTmuxSocketName pins the presence semantics a CLI relies on: a
+// daemon that names its socket, even the default one, is told apart from a
+// file written before the field existed.
+func TestWriteReadTmuxSocketName(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "running.json")
+	private, none := "ao", ""
+	for name, socket := range map[string]*string{"private": &private, "default": &none} {
+		if err := Write(path, Info{PID: 1, Port: 3001, TmuxSocketName: socket}); err != nil {
+			t.Fatalf("Write %s: %v", name, err)
+		}
+		got, err := Read(path)
+		if err != nil || got == nil || got.TmuxSocketName == nil || *got.TmuxSocketName != *socket {
+			t.Fatalf("%s socket round trip: got %+v, err %v, want %q", name, got, err, *socket)
+		}
+	}
+
+	if err := Write(path, Info{PID: 1, Port: 3001}); err != nil {
+		t.Fatalf("Write without the field: %v", err)
+	}
+	got, err := Read(path)
+	if err != nil || got == nil || got.TmuxSocketName != nil {
+		t.Fatalf("a file without the field must read as not named: got %+v, err %v", got, err)
+	}
+}
+
 // TestWriteOverwritesExisting is the cross-platform overwrite check: a stale
 // running.json from a crashed predecessor must be replaced cleanly. POSIX
 // rename(2) handles this natively; Windows needs MoveFileEx with
@@ -185,5 +210,23 @@ func TestCheckStaleNoFile(t *testing.T) {
 	}
 	if live != nil {
 		t.Errorf("CheckStale with no file = %+v, want nil", live)
+	}
+}
+
+func TestCheckStaleAfterPowerLoss(t *testing.T) {
+	for name, content := range map[string]string{
+		"empty":     "",
+		"zeroed":    "\x00\x00\x00\x00",
+		"truncated": `{"pid": 123, "po`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "running.json")
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if live, err := CheckStale(path); live != nil || err != nil {
+				t.Fatalf("CheckStale = %+v, %v; want no daemon and no error, so the next one can start", live, err)
+			}
+		})
 	}
 }

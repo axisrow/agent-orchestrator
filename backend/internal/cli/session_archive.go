@@ -174,9 +174,11 @@ func (c *commandContext) archiveWorkspace(ctx context.Context, id string) *domai
 	var res struct {
 		SessionID  string `json:"sessionId"`
 		ArchiveGit *struct {
-			HeadSHA string `json:"headSha"`
-			Branch  string `json:"branch"`
-			Dirty   *bool  `json:"dirty"`
+			HeadSHA          string `json:"headSha"`
+			Branch           string `json:"branch"`
+			Dirty            *bool  `json:"dirty"`
+			OriginRepository string `json:"originRepository"`
+			VerifiedPRURL    string `json:"verifiedPrUrl"`
 		} `json:"archiveGit"`
 	}
 	if err := c.getJSON(ctx, "sessions/"+url.PathEscape(id)+"/workspace/archive-proof", &res); err != nil || res.SessionID != id {
@@ -185,7 +187,7 @@ func (c *commandContext) archiveWorkspace(ctx context.Context, id string) *domai
 	if res.ArchiveGit == nil || res.ArchiveGit.Dirty == nil {
 		return nil
 	}
-	return &domain.ArchiveWorkspace{HeadSHA: res.ArchiveGit.HeadSHA, Branch: res.ArchiveGit.Branch, Dirty: *res.ArchiveGit.Dirty}
+	return &domain.ArchiveWorkspace{HeadSHA: res.ArchiveGit.HeadSHA, Branch: res.ArchiveGit.Branch, Dirty: *res.ArchiveGit.Dirty, OriginRepository: res.ArchiveGit.OriginRepository, VerifiedPRURL: res.ArchiveGit.VerifiedPRURL}
 }
 
 // archiveRecheck reads a candidate again at once and decides on that read.

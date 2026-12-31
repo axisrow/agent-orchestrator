@@ -26,6 +26,23 @@ func deriveStatus(rec domain.SessionRecord, prs []domain.PRFacts, runs []domain.
 	return domain.SessionStatus(status)
 }
 
+// Derive this on each read so a clock transition never rewrites the
+// sanitized failure or competes with PR status and activity updates.
+func deriveQuotaResetState(rec domain.SessionRecord, now time.Time) string {
+	failure := rec.Metadata.TurnFailure
+	if rec.IsTerminated || rec.Activity.State != domain.ActivityWaitingInput ||
+		failure == nil || failure.Reason != domain.TurnRefusalUsageLimit {
+		return ""
+	}
+	if failure.ResetAt == nil || !domain.TurnResetValid(*failure.ResetAt, failure.At) {
+		return "unknown"
+	}
+	if now.Before(*failure.ResetAt) {
+		return "scheduled"
+	}
+	return "elapsed_unconfirmed"
+}
+
 func deriveSCMStatus(prs []domain.PRFacts, runs []domain.CurrentHeadReviewRun) domain.SessionStatus {
 	return domain.SessionStatus(contract.DeriveSCMStatus(toContractPRFacts(prs, runs)))
 }
@@ -44,12 +61,19 @@ func toContractSessionFacts(rec domain.SessionRecord, signalCapable bool) contra
 // turnFailureVisibleAt exposes the recorded unclassified-failure time to the
 // status derivation. A failure recorded by a NEWER signal than the one the
 // activity timestamp reflects cannot happen — the failing signal stamps both —
-// so presence plus the contract's freshness window is the whole rule.
+// so presence plus the contract's freshness window is the whole rule. A
+// recognized refusal explained itself (fork issue #496): it is no unclassified
+// failure, whatever state later follows it.
 func turnFailureVisibleAt(rec domain.SessionRecord) time.Time {
-	if rec.Metadata.TurnFailure == nil {
+	failure := rec.Metadata.TurnFailure
+	if failure == nil {
 		return time.Time{}
 	}
-	return rec.Metadata.TurnFailure.At
+	switch failure.Reason {
+	case domain.TurnRefusalRateLimit, domain.TurnRefusalUsageLimit, domain.TurnRefusalModelUnavailable:
+		return time.Time{}
+	}
+	return failure.At
 }
 
 // hasGenerationSignal reports whether the CURRENT runtime generation has
@@ -93,6 +117,7 @@ func toContractPRFacts(prs []domain.PRFacts, runs []domain.CurrentHeadReviewRun)
 			TargetBranch:              pr.TargetBranch,
 			ChangesRequestedAddressed: pr.ChangesRequestedAddressed,
 			ReviewRunRunning:          running[pr.URL],
+			WatchingCI:                pr.WatchingCI,
 		}
 	}
 	return facts

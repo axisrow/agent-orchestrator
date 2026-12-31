@@ -113,6 +113,7 @@ func TestProjectAddResolvesRelativePathFromCallerDirectory(t *testing.T) {
 func TestSpawnClaimPRWiring(t *testing.T) {
 	cfg := setConfigEnv(t)
 	var requests []string
+	var spawnReq spawnRequest
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		appendPrimaryRequest(&requests, r)
 		w.Header().Set("Content-Type", "application/json")
@@ -122,6 +123,8 @@ func TestSpawnClaimPRWiring(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/agents/readiness/ensure":
 			_, _ = io.WriteString(w, authorizedAgentsJSON("codex"))
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/sessions":
+			// A daemon without spawn-time admission: it launches and reports no claim.
+			_ = json.NewDecoder(r.Body).Decode(&spawnReq)
 			_, _ = io.WriteString(w, `{"session":{"id":"demo-9","status":"idle"}}`)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/sessions/demo-9/pr/claim":
 			var req claimPRRequest
@@ -144,7 +147,56 @@ func TestSpawnClaimPRWiring(t *testing.T) {
 	if !strings.Contains(out, "claimed https://github.com/aoagents/agent-orchestrator/pull/142") {
 		t.Fatalf("output missing claimed label: %s", out)
 	}
+	if spawnReq.ClaimPr != "https://github.com/aoagents/agent-orchestrator/pull/142" || !spawnReq.ClaimNoTakeover {
+		t.Fatalf("spawn request = %#v, want the claim sent with the spawn", spawnReq)
+	}
 	want := []string{"GET /api/v1/projects/demo", "POST /api/v1/agents/readiness/ensure", "POST /api/v1/sessions", "POST /api/v1/sessions/demo-9/pr/claim"}
+	if !reflect.DeepEqual(requests, want) {
+		t.Fatalf("requests=%#v want %#v", requests, want)
+	}
+}
+
+// A daemon that reserves the PR during the spawn reports it there, and the
+// CLI neither claims again nor has anything to roll back.
+func TestSpawnClaimPRClaimedAtSpawn(t *testing.T) {
+	cfg := setConfigEnv(t)
+	var requests []string
+	var req spawnRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		appendPrimaryRequest(&requests, r)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/projects/demo":
+			_, _ = io.WriteString(w, `{"status":"ok","project":{"id":"demo","name":"Demo","path":"/repo/demo","repo":"https://github.com/aoagents/agent-orchestrator","defaultBranch":"main"}}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/agents/readiness/ensure":
+			_, _ = io.WriteString(w, authorizedAgentsJSON("codex"))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/sessions":
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			_, _ = io.WriteString(w, `{"session":{"id":"demo-9","status":"idle"},"claim":{"url":"https://github.com/aoagents/agent-orchestrator/pull/142","takenOverFrom":["demo-3"],"donorTerminated":true}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	writeRunFileFor(t, cfg, srv)
+
+	out, errOut, err := executeCLI(t, Deps{ProcessAlive: func(int) bool { return true }}, "spawn", "--project", "demo", "--agent", "codex", "--name", "worker", "--claim-pr", "142", "--no-takeover")
+	if err != nil {
+		t.Fatalf("spawn claim-pr failed: %v stderr=%s", err, errOut)
+	}
+	if req.ClaimPr != "https://github.com/aoagents/agent-orchestrator/pull/142" || !req.ClaimNoTakeover {
+		t.Fatalf("spawn request = %#v", req)
+	}
+	for _, want := range []string{
+		"claimed https://github.com/aoagents/agent-orchestrator/pull/142",
+		"  taking over from demo-3 (had ended; `ao session restore demo-3` reuses its context)\n",
+		"  checkout: not performed; workspace unchanged\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("output missing %q:\n%s", want, out)
+		}
+	}
+	want := []string{"GET /api/v1/projects/demo", "POST /api/v1/agents/readiness/ensure", "POST /api/v1/sessions"}
 	if !reflect.DeepEqual(requests, want) {
 		t.Fatalf("requests=%#v want %#v", requests, want)
 	}
@@ -285,6 +337,64 @@ func TestSpawnNoTakeoverRequiresClaimPR(t *testing.T) {
 	_, _, err := executeCLI(t, Deps{}, "spawn", "--project", "demo", "--name", "worker", "--no-takeover")
 	if err == nil || ExitCode(err) != 2 || !strings.Contains(err.Error(), "--no-takeover requires --claim-pr") {
 		t.Fatalf("err=%v exit=%d", err, ExitCode(err))
+	}
+}
+
+// TestSpawnClaimPRRefusedBeforeLaunch: `ao spawn --claim-pr` hands the claim to
+// the spawn itself, so a daemon that refuses the PR's owner answers before any
+// session exists and the CLI has nothing to roll back.
+func TestSpawnClaimPRRefusedBeforeLaunch(t *testing.T) {
+	for _, tc := range []struct{ name, code, route string }{
+		{"role conflict", "SPAWN_PR_ROLE_CONFLICT", "role-conflict"},
+		{"active owner", "SPAWN_PR_ALREADY_OWNED", "queue"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := setConfigEnv(t)
+			created := 0
+			var requests []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				appendPrimaryRequest(&requests, r)
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/projects/demo":
+					_, _ = io.WriteString(w, `{"status":"ok","project":{"id":"demo","name":"Demo","path":"/repo/demo","repo":"https://github.com/aoagents/agent-orchestrator","defaultBranch":"main"}}`)
+				case r.Method == http.MethodPost && r.URL.Path == "/api/v1/agents/readiness/ensure":
+					_, _ = io.WriteString(w, authorizedAgentsJSON("codex"))
+				case r.Method == http.MethodPost && r.URL.Path == "/api/v1/sessions":
+					var body map[string]any
+					_ = json.NewDecoder(r.Body).Decode(&body)
+					if body["claimPr"] == nil {
+						// A daemon without spawn-time admission launches first.
+						created++
+						_, _ = io.WriteString(w, `{"session":{"id":"demo-9","status":"idle"}}`)
+						return
+					}
+					w.WriteHeader(http.StatusConflict)
+					_, _ = io.WriteString(w, `{"error":"conflict","code":"`+tc.code+`","message":"nothing was spawned","details":{"ownerSessionId":"demo-3","route":"`+tc.route+`"},"requestId":"req-admit"}`)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			writeRunFileFor(t, cfg, srv)
+
+			_, _, err := executeCLI(t, Deps{ProcessAlive: func(int) bool { return true }}, "spawn", "--project", "demo", "--agent", "codex", "--name", "worker", "--claim-pr", "142", "--no-takeover")
+			if err == nil || ExitCode(err) != 1 {
+				t.Fatalf("err=%v exit=%d, want the daemon's refusal", err, ExitCode(err))
+			}
+			for _, want := range []string{tc.code, "ownerSessionId=demo-3", "route=" + tc.route} {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("error %q missing %q", err, want)
+				}
+			}
+			if created != 0 {
+				t.Fatalf("spawned %d session(s) before the owner was checked", created)
+			}
+			want := []string{"GET /api/v1/projects/demo", "POST /api/v1/agents/readiness/ensure", "POST /api/v1/sessions"}
+			if !reflect.DeepEqual(requests, want) {
+				t.Fatalf("requests=%#v want %#v", requests, want)
+			}
+		})
 	}
 }
 

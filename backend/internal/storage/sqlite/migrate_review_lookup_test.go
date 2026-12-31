@@ -3,6 +3,7 @@ package sqlite
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 // migrationVersion resolves a migration's current version by name suffix, so
@@ -76,4 +77,39 @@ func TestReviewRunCurrentHeadLookupIndex(t *testing.T) {
 	}
 	upTo(t, db, migrationVersion(t, "review_run_current_head_lookup"))
 	assertLookup()
+}
+
+// The pass-session link rolls back cleanly: its index and column leave with
+// the rows kept, and the migration applies again afterwards.
+func TestQARunSessionMigrationDownDropsTheLink(t *testing.T) {
+	db := openMigratedTestDB(t)
+	version := migrationVersion(t, "qa_run_session")
+	if _, err := db.Exec(`INSERT INTO qa_run (id, session_id, pr_url, target_sha, qa_session_id, created_at)
+		VALUES ('qa-1', 'mer-1', 'https://example/pr/7', '1111', 'mer-2', ?)`, time.Unix(100, 0).UTC()); err != nil {
+		t.Fatalf("insert a linked pass: %v", err)
+	}
+
+	downTo(t, db, version-1)
+	for name, query := range map[string]string{
+		"index":  `SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'qa_run_session_idx'`,
+		"column": `SELECT count(*) FROM pragma_table_info('qa_run') WHERE name = 'qa_session_id'`,
+	} {
+		var remaining int
+		if err := db.QueryRow(query).Scan(&remaining); err != nil {
+			t.Fatal(err)
+		}
+		if remaining != 0 {
+			t.Fatalf("rollback retained the qa_run %s", name)
+		}
+	}
+	var rows int
+	if err := db.QueryRow(`SELECT count(*) FROM qa_run WHERE id = 'qa-1'`).Scan(&rows); err != nil || rows != 1 {
+		t.Fatalf("passes kept = %d err=%v, want the row to survive", rows, err)
+	}
+
+	upTo(t, db, version)
+	var link string
+	if err := db.QueryRow(`SELECT qa_session_id FROM qa_run WHERE id = 'qa-1'`).Scan(&link); err != nil || link != "" {
+		t.Fatalf("link after re-apply = %q err=%v, want the default empty link", link, err)
+	}
 }

@@ -2308,6 +2308,9 @@ func reconcileSchema(db *sql.DB) error {
 	if err := reconcileHarnessConstraint(db); err != nil {
 		return err
 	}
+	if err := reconcileReviewRunCDC(db); err != nil {
+		return err
+	}
 	// A missing column fails reads loudly; a missing revision trigger silently
 	// disables every session CAS. Do not admit that database as healthy.
 	var revisionColumn, revisionTrigger int

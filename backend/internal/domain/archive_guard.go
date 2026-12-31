@@ -54,6 +54,10 @@ type ArchiveWorkspace struct {
 	HeadSHA string `json:"headSha"`
 	Branch  string `json:"branch"`
 	Dirty   bool   `json:"dirty"`
+	// OriginRepository is the credential-free verified registered workspace origin.
+	OriginRepository string `json:"originRepository"`
+	// VerifiedPRURL is a matching merged PR in an authorized repository.
+	VerifiedPRURL string `json:"verifiedPrUrl,omitempty"`
 }
 
 // ArchiveReason is why a worker is or is not eligible for archiving.
@@ -146,7 +150,7 @@ func DecideArchive(f ArchiveFacts, now time.Time) ArchiveDecision {
 			return ArchiveDecision{Reason: ArchivePRStateUnknown, Detail: pr.URL}
 		}
 	}
-	if f.Workspace == nil || f.Workspace.HeadSHA == "" || f.Workspace.Branch == "" {
+	if f.Workspace == nil || f.Workspace.HeadSHA == "" || f.Workspace.Branch == "" || f.Workspace.OriginRepository == "" {
 		return ArchiveDecision{Reason: ArchiveWorkspaceUnknown}
 	}
 	if f.Workspace.Dirty {
@@ -156,7 +160,7 @@ func DecideArchive(f ArchiveFacts, now time.Time) ArchiveDecision {
 	// A matching merged head is a narrow positive control for the Git gate;
 	// other result types require the separate result-contract receipt.
 	for _, pr := range f.PRs {
-		if pr.State == PRStateMerged && pr.HeadSHA == f.Workspace.HeadSHA && pr.SourceBranch == f.Workspace.Branch && !pr.StateChangedAt.IsZero() && !pr.StateChangedAt.Before(f.LastUserPromptAt) {
+		if pr.URL != "" && pr.URL == f.Workspace.VerifiedPRURL && pr.State == PRStateMerged && pr.HeadSHA == f.Workspace.HeadSHA && pr.SourceBranch == f.Workspace.Branch && !pr.StateChangedAt.IsZero() && !pr.StateChangedAt.Before(f.LastUserPromptAt) {
 			return ArchiveDecision{Reason: ArchiveEligible}
 		}
 	}
@@ -196,7 +200,7 @@ func archiveAwayReason(activity ActivityState) ArchiveReason {
 // sameArchiveState reports whether two reads show the same activity and pull
 // request state, in either order.
 func sameArchiveState(a, b ArchiveFacts) bool {
-	return a.Kind == b.Kind && a.Activity == b.Activity && a.LastActivityAt.Equal(b.LastActivityAt) &&
+	return a.ID == b.ID && a.Kind == b.Kind && a.Activity == b.Activity && a.LastActivityAt.Equal(b.LastActivityAt) &&
 		a.Status == b.Status && a.StatusReadiness == b.StatusReadiness && a.IsTerminated == b.IsTerminated &&
 		a.ProvisionState == b.ProvisionState && a.LastUserPromptAt.Equal(b.LastUserPromptAt) &&
 		a.Workspace != nil && b.Workspace != nil && *a.Workspace == *b.Workspace &&

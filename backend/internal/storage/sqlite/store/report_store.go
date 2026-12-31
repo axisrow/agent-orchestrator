@@ -19,15 +19,26 @@ func (s *Store) CreateReport(ctx context.Context, rec domain.ReportRecord) (doma
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	// Keep the V1 fallback readable by older ledger consumers.
+	state, claim := rec.State, domain.ReportState("")
+	switch state {
+	case domain.ReportWaiting:
+		state, claim = domain.ReportCheckpoint, rec.State
+	case domain.ReportBlocked:
+		state, claim = domain.ReportNeedsInput, rec.State
+	}
 	var row gen.Delivery
 	err := s.inTx(ctx, "create report", func(q *gen.Queries) error {
 		var err error
 		row, err = q.CreateReport(ctx, gen.CreateReportParams{
 			ID: rec.ID, SessionID: string(rec.SessionID), ProjectID: string(rec.ProjectID),
-			State: string(rec.State), Note: rec.Note, Message: rec.Message,
+			State: string(state), WorkerClaim: string(claim), WaitCondition: rec.WaitCondition, WaitUntil: timeToNullTime(rec.WaitUntil), Note: rec.Note, Message: rec.Message,
 			CreatedAt: rec.CreatedAt, AvailableAt: rec.AvailableAt,
 			SettlementDeadline: timeToNullTime(rec.SettlementDeadline), RepeatCount: rec.RepeatCount,
 		})
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.ErrReportExists
+		}
 		if err != nil {
 			return err
 		}
@@ -42,6 +53,15 @@ func (s *Store) CreateReport(ctx context.Context, rec domain.ReportRecord) (doma
 		return journalDeliveryEvents(ctx, q, []gen.Delivery{row},
 			"", string(domain.ReportPending), domain.DeliveryEventEmitted, "", rec.CreatedAt)
 	})
+	if errors.Is(err, domain.ErrReportExists) {
+		existing, ok, readErr := s.GetReport(ctx, rec.ID)
+		if readErr != nil {
+			return domain.ReportRecord{}, readErr
+		}
+		if ok {
+			return existing, domain.ErrReportExists
+		}
+	}
 	if err != nil {
 		return domain.ReportRecord{}, fmt.Errorf("create report %s: %w", rec.ID, err)
 	}
@@ -94,9 +114,9 @@ func (s *Store) ListReportsByProject(ctx context.Context, id domain.ProjectID) (
 	return s.reportsWithOutputs(ctx, rows)
 }
 
-// ClaimPendingReportBatch atomically claims every pending report for a project.
-// A due, attention, or piggyback trigger therefore includes earlier batch work.
-func (s *Store) ClaimPendingReportBatch(ctx context.Context, projectID domain.ProjectID, token string, at time.Time) ([]domain.ReportRecord, error) {
+// ClaimPendingReportBatch limits scheduling, batching and claiming to one
+// durable recipient. Only archive retirement may claim across recipients.
+func (s *Store) ClaimPendingReportBatch(ctx context.Context, projectID domain.ProjectID, recipient domain.SessionID, token string, at time.Time) ([]domain.ReportRecord, error) {
 	if projectID == "" || token == "" || at.IsZero() {
 		return nil, domain.ErrInvalidReport
 	}
@@ -104,8 +124,15 @@ func (s *Store) ClaimPendingReportBatch(ctx context.Context, projectID domain.Pr
 	defer s.writeMu.Unlock()
 	var rows []gen.Delivery
 	err := s.inTx(ctx, "claim project report batch", func(q *gen.Queries) error {
+		if recipient != "" {
+			if err := q.MarkUnroutableReports(ctx, gen.MarkUnroutableReportsParams{
+				ProjectID: string(projectID), Recipient: sql.NullString{String: string(recipient), Valid: true},
+			}); err != nil {
+				return err
+			}
+		}
 		scheduled, err := q.ListPendingReportsByProjectSchedule(ctx, gen.ListPendingReportsByProjectScheduleParams{
-			ProjectID: string(projectID), Limit: 1,
+			ProjectID: string(projectID), Recipient: string(recipient), RowLimit: 1,
 		})
 		if err != nil || len(scheduled) == 0 {
 			return err
@@ -114,13 +141,13 @@ func (s *Store) ClaimPendingReportBatch(ctx context.Context, projectID domain.Pr
 		if batchID == "" {
 			batchID = "report-batch:" + scheduled[0].ID
 			if err := q.AssignPendingReportsToBatch(ctx, gen.AssignPendingReportsToBatchParams{
-				DeliveryBatchID: batchID, ProjectID: string(projectID),
+				DeliveryBatchID: batchID, ProjectID: string(projectID), Recipient: string(recipient),
 			}); err != nil {
 				return err
 			}
 		}
 		rows, err = q.ClaimPendingReportsByBatch(ctx, gen.ClaimPendingReportsByBatchParams{
-			ProjectID: string(projectID), DeliveryBatchID: batchID,
+			ProjectID: string(projectID), DeliveryBatchID: batchID, Recipient: string(recipient),
 			ClaimToken: token, ClaimedAt: timeToNullTime(at),
 		})
 		if err != nil {
@@ -398,9 +425,15 @@ func orderedReportRows(rows []gen.Delivery) []gen.Delivery {
 }
 
 func reportFromGen(r gen.Delivery) domain.ReportRecord {
+	state := r.State
+	if r.WorkerClaim != "" {
+		state = r.WorkerClaim
+	}
 	return domain.ReportRecord{
-		ID: r.ID, SessionID: domain.SessionID(r.SessionID), ProjectID: domain.ProjectID(r.ProjectID),
-		State: domain.ReportState(r.State), Note: r.Note, Message: r.Message, CreatedAt: r.CreatedAt,
+		WaitCondition: r.WaitCondition, WaitUntil: timeFromNull(r.WaitUntil),
+		RecipientSessionID: domain.SessionID(r.RecipientSessionID.String),
+		ID:                 r.ID, SessionID: domain.SessionID(r.SessionID), ProjectID: domain.ProjectID(r.ProjectID),
+		State: domain.ReportState(state), Note: r.Note, Message: r.Message, CreatedAt: r.CreatedAt,
 		DeliveryState: domain.ReportDeliveryState(r.DeliveryState), AvailableAt: r.AvailableAt,
 		SettlementDeadline: timeFromNull(r.SettlementDeadline), RepeatCount: r.RepeatCount,
 		ClaimToken: r.ClaimToken, ClaimedAt: timeFromNull(r.ClaimedAt), DeliveryAttempts: r.DeliveryAttempts,
@@ -484,4 +517,17 @@ func (s *Store) ListDeliveryEventsSince(ctx context.Context, since time.Time) ([
 		events[i] = deliveryEventFromGen(row)
 	}
 	return events, nil
+}
+
+// ListProgressReports returns checkpoint notes without unrelated output payloads.
+func (s *Store) ListProgressReports(ctx context.Context) ([]domain.ReportRecord, error) {
+	rows, err := s.qr.ListProgressReports(ctx)
+	if err != nil {
+		return nil, err
+	}
+	reports := make([]domain.ReportRecord, len(rows))
+	for i, r := range rows {
+		reports[i] = reportFromGen(r)
+	}
+	return reports, nil
 }

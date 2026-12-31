@@ -24,7 +24,7 @@ func archiveIdleWorker(prs ...ArchivePR) ArchiveFacts {
 		ID: "worker-1", Kind: KindWorker, Activity: ActivityIdle,
 		LastActivityAt: archiveNow.Add(-10 * time.Minute), Status: StatusIdle, StatusReadiness: "ready",
 		ProvisionState: SessionProvisionReady, LastUserPromptAt: archiveNow.Add(-time.Hour), ObservedAt: archiveNow,
-		PRsComplete: true, PRs: prs, Workspace: &ArchiveWorkspace{HeadSHA: archiveHead, Branch: archiveBranch},
+		PRsComplete: true, PRs: prs, Workspace: &ArchiveWorkspace{HeadSHA: archiveHead, Branch: archiveBranch, OriginRepository: "github://github.com/acme/widgets", VerifiedPRURL: archivePRURL},
 	}
 }
 
@@ -55,8 +55,11 @@ func TestDecideArchive(t *testing.T) {
 		{"idle, pull request merged", func(f *ArchiveFacts) { f.PRs, f.Status = []ArchivePR{merged}, StatusMerged }, ArchiveEligible},
 		{"idle, pull request closed", archiveSet(closed), ArchiveResultUnverified},
 		{"dirty worktree", func(f *ArchiveFacts) { f.Workspace.Dirty = true }, ArchiveDirtyWorktree},
+		{"workspace origin unverified", func(f *ArchiveFacts) { f.Workspace.OriginRepository = "" }, ArchiveWorkspaceUnknown},
+		{"merged PR identity unverified", func(f *ArchiveFacts) { f.Workspace.VerifiedPRURL = "" }, ArchiveResultUnverified},
 		{"workspace read failed", func(f *ArchiveFacts) { f.Workspace = nil }, ArchiveWorkspaceUnknown},
 		{"new local commit after merge", func(f *ArchiveFacts) { f.Workspace.HeadSHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }, ArchiveResultUnverified},
+		{"foreign repository merged PR shares branch and head", archiveSet(archiveMerged("https://github.com/other/widgets/pull/9")), ArchiveResultUnverified},
 		{"other source branch", func(f *ArchiveFacts) { f.Workspace.Branch = "other" }, ArchiveResultUnverified},
 		{"old merged PR", func(f *ArchiveFacts) { f.PRs[0].StateChangedAt = archiveNow.Add(-2 * time.Hour) }, ArchiveResultUnverified},
 		{"idle exactly for the settle", func(f *ArchiveFacts) { f.LastActivityAt = archiveNow.Add(-ArchiveIdleSettle) }, ArchiveEligible},
@@ -128,6 +131,8 @@ func TestRecheckArchive(t *testing.T) {
 	}{
 		{"unchanged worker", func(*ArchiveFacts) {}, func(*ArchiveFacts) {}, ArchiveEligible},
 		{"pull requests listed in another order", archiveSet(merged, otherMerged), archiveSet(otherMerged, merged), ArchiveEligible},
+		{"recheck returned another worker", func(*ArchiveFacts) {}, func(f *ArchiveFacts) { f.ID = "worker-2" }, ArchiveChanged},
+		{"workspace origin changed", func(*ArchiveFacts) {}, func(f *ArchiveFacts) { f.Workspace.OriginRepository = "github://github.com/other/widgets" }, ArchiveChanged},
 		{"worktree became dirty", func(*ArchiveFacts) {}, func(f *ArchiveFacts) { f.Workspace.Dirty = true }, ArchiveDirtyWorktree},
 		{"workspace disappeared", func(*ArchiveFacts) {}, func(f *ArchiveFacts) { f.Workspace = nil }, ArchiveWorkspaceUnknown},
 		{"worker started working", func(*ArchiveFacts) {}, func(f *ArchiveFacts) {

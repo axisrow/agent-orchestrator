@@ -19,6 +19,8 @@ func TestIsRoutineInternalCLICommandNormalizesLegacyShapes(t *testing.T) {
 		"ao session handoff submit --switch switch-1",
 		"ao project ls",
 		"ao pty-host session-1",
+		"ao remote-host task",
+		"AO  REMOTE-HOST  TASK",
 	} {
 		if !IsRoutineInternalCLICommand(commandPath) {
 			t.Errorf("IsRoutineInternalCLICommand(%q) = false, want true", commandPath)

@@ -56,7 +56,7 @@ func TestDeliveryJournalRecordsTheDeliveryChain(t *testing.T) {
 		t.Fatalf("chain after create = %v", chain)
 	}
 
-	claimed, err := s.ClaimPendingReportBatch(ctx, sess.ProjectID, "tok-1", now)
+	claimed, err := s.ClaimPendingReportBatch(ctx, sess.ProjectID, "", "tok-1", now)
 	if err != nil || len(claimed) != 1 {
 		t.Fatalf("claim = %d reports err=%v", len(claimed), err)
 	}
@@ -65,7 +65,7 @@ func TestDeliveryJournalRecordsTheDeliveryChain(t *testing.T) {
 	if n, err := s.ReleaseReportBatch(ctx, sess.ProjectID, "tok-1", now.Add(5*time.Second), "composer is not empty"); err != nil || n != 1 {
 		t.Fatalf("release = %d err=%v", n, err)
 	}
-	if _, err = s.ClaimPendingReportBatch(ctx, sess.ProjectID, "tok-2", now.Add(10*time.Second)); err != nil {
+	if _, err = s.ClaimPendingReportBatch(ctx, sess.ProjectID, "", "tok-2", now.Add(10*time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = s.AcknowledgeReportBatch(ctx, sess.ProjectID, "tok-2", now.Add(11*time.Second)); err != nil {
@@ -155,7 +155,7 @@ func TestDeliveryJournalTerminalOutcomesCarryCauses(t *testing.T) {
 	if _, err = s.CreateReport(ctx, claimed); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.ClaimPendingReportBatch(ctx, sess.ProjectID, "tok-gone", now); err != nil {
+	if _, err = s.ClaimPendingReportBatch(ctx, sess.ProjectID, "", "tok-gone", now); err != nil {
 		t.Fatal(err)
 	}
 	if n, err := s.FailReportBatchTerminally(ctx, sess.ProjectID, "tok-gone", domain.DeliveryEventRecipientGone, "project archived: no report recipient can exist (fork issue #208)"); err != nil || n != 1 {
@@ -175,7 +175,7 @@ func TestDeliveryJournalTerminalOutcomesCarryCauses(t *testing.T) {
 	if _, err = s.CreateReport(ctx, queued); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.ClaimPendingReportBatch(ctx, sess.ProjectID, "tok-queued", now); err != nil {
+	if _, err = s.ClaimPendingReportBatch(ctx, sess.ProjectID, "", "tok-queued", now); err != nil {
 		t.Fatal(err)
 	}
 	if n, err := s.FailReportBatchTerminally(ctx, sess.ProjectID, "tok-queued", domain.DeliveryEventInjectFailed, "the prompt text is held in the target's message queue; flush the queue before delivering"); err != nil || n != 1 {
@@ -199,7 +199,7 @@ func TestDeliveryJournalTerminalOutcomesCarryCauses(t *testing.T) {
 	if _, err = s.CreateReport(ctx, deferred); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.ClaimPendingReportBatch(ctx, sess.ProjectID, "tok-deferred", now); err != nil {
+	if _, err = s.ClaimPendingReportBatch(ctx, sess.ProjectID, "", "tok-deferred", now); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = s.ReleaseReportBatch(ctx, sess.ProjectID, "tok-deferred", now.Add(time.Minute), "boom"); err != nil {
@@ -235,7 +235,7 @@ func TestDeliveryJournalRecordsRestartRequeue(t *testing.T) {
 	if _, err = s.CreateReport(ctx, rec); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.ClaimPendingReportBatch(ctx, sess.ProjectID, "tok-restart", now); err != nil {
+	if _, err := s.ClaimPendingReportBatch(ctx, sess.ProjectID, "", "tok-restart", now); err != nil {
 		t.Fatal(err)
 	}
 	if n, err := s.RequeueClaimedReports(ctx); err != nil || n != 1 {
