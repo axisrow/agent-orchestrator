@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState, type FormEvent } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useTranslation } from "react-i18next";
 import type { SshTarget, SshTerminalBridge } from "../../shared/host-snapshot";
@@ -10,6 +10,7 @@ import { useResolvedTheme } from "../stores/ui-store";
 import { LazyChunkBoundary } from "./LazyChunkBoundary";
 import { Input } from "./ui/input";
 import { Button } from "./ui/button";
+import { NewTaskButton } from "./NewTaskButton";
 
 const XtermTerminal = lazy(() => import("./XtermTerminal").then((module) => ({ default: module.XtermTerminal })));
 const SshEndpointAccount = lazy(() => import("./settings/harness/CustomEndpointMethod").then(module => ({ default: module.SshEndpointAccount })));
@@ -126,6 +127,9 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 	// A route or deep link can only open a read-only viewer. Launch requires a click.
 	const [manualWorker, setManualWorker] = useState<string>();
 	const [settings, setSettings] = useState(false);
+	const [taskError, setTaskError] = useState<string>();
+	const taskPending = useRef(false);
+	const taskRequest = useRef<{ hostId: string; projectId: string; id: string } | undefined>(undefined);
 	function leave() {
 		disconnectSsh();
 		void navigate({ to: "/", replace: true });
@@ -141,6 +145,33 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 	const sessions = snapshot.sessions.filter(s => !project || s.projectId === project);
 	const manual = !session && !!manualWorker;
 	const worker = session ?? manualWorker;
+	const taskProject = snapshot.taskProject && (!project || project === snapshot.taskProject) ? snapshot.taskProject : undefined;
+	async function startTask() {
+		if (taskPending.current || !taskProject || !window.ao?.sshTask || !current) return;
+		taskPending.current = true;
+		setBusy(true);
+		setTaskError(undefined);
+		const previous = taskRequest.current;
+		const id = previous?.hostId === hostId && previous.projectId === taskProject ? previous.id : crypto.randomUUID();
+		taskRequest.current = { hostId, projectId: taskProject, id };
+		try {
+			const reply = await window.ao.sshTask(target, hostId, taskProject, id);
+			if (useSshRead.getState().current !== current) return;
+			if (!reply || !("sessionId" in reply)) {
+				setTaskError(reply && "code" in reply ? reply.code : "REMOTE_TASK_UNCONFIRMED");
+				return;
+			}
+			const refreshed = await readSsh(target);
+			if (!refreshed || refreshed.hostId !== hostId || !refreshed.sessions.some(s => s.id === reply.sessionId && s.projectId === taskProject && s.manual)) {
+				setTaskError("REMOTE_TASK_UNCONFIRMED");
+				return;
+			}
+			taskRequest.current = undefined;
+			setSettings(false);
+			setManualWorker(reply.sessionId);
+		} catch { setTaskError("REMOTE_TASK_UNCONFIRMED"); }
+		finally { taskPending.current = false; setBusy(false); }
+	}
 	if (worker) {
 		// Only a session of the verified snapshot opens; the host resolves the rest.
 		if (!sessions.some(s => s.id === worker && (!manual || s.manual))) return failed;
@@ -182,7 +213,11 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 			{snapshot.projects.map(p => <button key={p.id} className="block w-full break-all rounded-lg border p-3 text-left hover:bg-muted"
 				onClick={() => void navigate(destination(hostId, p.id))}>{p.name} · {p.id}</button>)}
 			{project && !selected ? <p role="alert">{t("home.sshFailed")}</p> : <>
-				<h2 className="font-medium">{selected && selected.name + " · "}{t("command.group.sessions")} ({sessions.length})</h2>
+				<div className="flex items-center justify-between gap-3">
+					<h2 className="font-medium">{selected && selected.name + " · "}{t("command.group.sessions")} ({sessions.length})</h2>
+					{taskProject && window.ao?.sshTask && <NewTaskButton disabled={busy} onClick={() => void startTask()} />}
+				</div>
+				{taskError && <p role="alert" className="text-destructive">{t("home.sshTaskFailed", { defaultValue: "Could not confirm the remote task. Check the host and retry." })} ({taskError})</p>}
 				<ul className="space-y-2">{sessions.map(s => <li className="flex items-center gap-3" key={s.id}>
 					<span className="min-w-0 flex-1 break-all">{s.projectId} · {s.id}</span>
 					{s.manual

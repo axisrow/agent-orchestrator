@@ -52,6 +52,26 @@ func TestProviderSwitchStopsMatchingOrdinaryController(t *testing.T) {
 	}
 }
 
+func TestSpawnManualClaudeExitsWithoutRecoveryShell(t *testing.T) {
+	for _, manual := range []bool{false, true} {
+		name := "ordinary"
+		if manual {
+			name = "manual"
+		}
+		t.Run(name, func(t *testing.T) {
+			m, _, rt, _ := newManager()
+			cfg := ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode, RequestedMode: domain.SessionModeTUI, ManualClaude: manual}
+			rec, _, _, err := m.Spawn(t.Context(), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rt.created != 1 || rt.lastCfg.ExitOnCommandCompletion != manual || rec.IsManualClaude() != manual {
+				t.Fatalf("spawn created=%d, exit-on-completion=%v, manual generation=%v; want one runtime and both flags=%v", rt.created, rt.lastCfg.ExitOnCommandCompletion, rec.IsManualClaude(), manual)
+			}
+		})
+	}
+}
+
 func TestManualClaudeWorker(t *testing.T) {
 	rt := &fakeRuntime{}
 	agent := &launchAuthAgent{recordingAgent: &recordingAgent{}, status: ports.AgentAuthStatusUnauthorized}
