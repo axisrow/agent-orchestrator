@@ -130,6 +130,7 @@ function agentDiagnostic(error: unknown): SshDiagnostic | undefined {
 		&& `${stdout}\n${stderr}`.trim() === "The agent has no identities.") {
 		return new SshDiagnostic({ stage: "agent", exitCode: 1, details: "SSH agent has no loaded identities" });
 	}
+	return undefined;
 }
 
 export async function readViaSsh(target: SshTarget, invoke = execute) {
