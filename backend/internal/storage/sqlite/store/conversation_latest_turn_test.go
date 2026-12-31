@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
@@ -104,5 +105,122 @@ func TestListInterruptedSessionsReadsLatestTurn(t *testing.T) {
 	appendBranchPrompt(t, s, session, conversation, "generation-root", "c", "C")
 	if interrupted() {
 		t.Fatal("a newer turn still reported as interrupted")
+	}
+}
+
+func TestListFailedLatestTurnsReadsLatestTurnError(t *testing.T) {
+	ctx := context.Background()
+	s, session, conversation := seededChatConversation(t)
+	failed := func() (string, bool) {
+		t.Helper()
+		got, err := s.ListFailedLatestTurns(ctx, []domain.SessionID{session.ID, "missing"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := got["missing"]; ok {
+			t.Fatal("a session without a conversation reported a failed turn")
+		}
+		message, ok := got[session.ID]
+		return message, ok
+	}
+	if _, ok := failed(); ok {
+		t.Fatal("empty conversation reported a failed turn")
+	}
+	appendBranchPrompt(t, s, session, conversation, "generation-root", "a", "A")
+	if err := s.SettleTurnByID(ctx, "turn-a", domain.TurnStateFailed, "model_not_found: 'model-x' is not supported", testNow); err != nil {
+		t.Fatal(err)
+	}
+	if message, ok := failed(); !ok || message != "model_not_found: 'model-x' is not supported" {
+		t.Fatalf("failed latest turn = %q, %t", message, ok)
+	}
+	// A withdrawn queued prompt does not hide the failure.
+	appendBranchPrompt(t, s, session, conversation, "generation-root", "b", "B")
+	if err := s.CancelQueuedTurnByID(ctx, conversation.ID, "turn-b", testNow); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := failed(); !ok {
+		t.Fatal("withdrawn queued turn cleared the failure")
+	}
+	// The next real turn supersedes it.
+	appendBranchPrompt(t, s, session, conversation, "generation-root", "c", "C")
+	if _, ok := failed(); ok {
+		t.Fatal("a newer turn still reported the old failure")
+	}
+	// Rolling the failed turn back removes it from history, so nothing is
+	// reported once the newer turn is rolled back with it.
+	if _, err := s.RollbackTurns(ctx, conversation.ID, "turn-a", testNow); err != nil {
+		t.Fatal(err)
+	}
+	if message, ok := failed(); ok {
+		t.Fatalf("rolled-back failed turn still reported: %q", message)
+	}
+}
+
+// lastTurnError follows the active branch: a failed turn on a branch the
+// person has switched away from is not the session's latest turn.
+func TestListFailedLatestTurnsFollowsTheActiveBranch(t *testing.T) {
+	ctx := context.Background()
+	s, session, conversation := seededChatConversation(t)
+	rootBranch := conversation.ActiveBranchID
+	appendBranchPrompt(t, s, session, conversation, "generation-root", "a", "A")
+	if err := s.SettleTurnByID(ctx, "turn-a", domain.TurnStateCompleted, "", testNow); err != nil {
+		t.Fatal(err)
+	}
+	child := domain.ConversationBranch{
+		ID: "failed-child", ConversationID: conversation.ID, SessionID: session.ID,
+		ProviderConversationID: "thread-failed-child", ParentBranchID: rootBranch,
+		ForkAfterTurnID: "turn-a", ForkAfterSequence: 2,
+	}
+	if err := s.CreateConversationBranch(ctx, child, testNow); err != nil {
+		t.Fatal(err)
+	}
+	activateTestBranch(t, s, session, conversation, child.ID, child.ProviderConversationID, "generation-child")
+	appendBranchPrompt(t, s, session, conversation, "generation-child", "b", "B")
+	if err := s.SettleTurnByID(ctx, "turn-b", domain.TurnStateFailed, "model_not_found", testNow.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.ListFailedLatestTurns(ctx, []domain.SessionID{session.ID})
+	if err != nil || got[session.ID] != "model_not_found" {
+		t.Fatalf("failed turn on the active branch = %v, %v", got, err)
+	}
+	activateTestBranch(t, s, session, conversation, rootBranch, "thread-root", "generation-root-2")
+	got, err = s.ListFailedLatestTurns(ctx, []domain.SessionID{session.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if message, ok := got[session.ID]; ok {
+		t.Fatalf("a failed turn on an inactive branch was reported: %q", message)
+	}
+}
+
+func TestListFailedLatestTurnsDoesNotLeakAfterSwitchToTerminal(t *testing.T) {
+	ctx := context.Background()
+	s, session, conversation := seededChatConversation(t)
+	appendBranchPrompt(t, s, session, conversation, "generation-root", "a", "A")
+	if err := s.SettleTurnByID(ctx, "turn-a", domain.TurnStateFailed, "old chat failure", testNow); err != nil {
+		t.Fatal(err)
+	}
+	before, err := s.ListFailedLatestTurns(ctx, []domain.SessionID{session.ID})
+	if err != nil || before[session.ID] != "old chat failure" {
+		t.Fatalf("current Chat error missing before switch: %v %v", before, err)
+	}
+	changed, err := s.CommitSessionControllerEpoch(ctx, session.ID, domain.SessionModeChat, domain.SessionModeTUI, "thread-root", testNow.Add(time.Minute))
+	if err != nil || !changed {
+		t.Fatalf("switch: %v %v", changed, err)
+	}
+	rec, found, err := s.GetSession(ctx, session.ID)
+	if err != nil || !found || rec.Mode != domain.SessionModeTUI || rec.Activity.State != domain.ActivityIdle {
+		t.Fatalf("terminal: %+v %v", rec, err)
+	}
+	got, err := s.ListFailedLatestTurns(ctx, []domain.SessionID{session.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg, ok := got[session.ID]; ok {
+		t.Fatalf("previous Chat failure leaked into current Terminal state: %q", msg)
+	}
+	turn, err := s.LatestConversationTurn(ctx, conversation.ID)
+	if err != nil || turn.ID != "turn-a" || turn.State != domain.TurnStateFailed {
+		t.Fatalf("switch discarded durable Chat history: %+v %v", turn, err)
 	}
 }
