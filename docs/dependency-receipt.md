@@ -8,17 +8,43 @@ scanner, installing packages, or changing the PR acceptance workflow.
 
 ```sh
 node --test scripts/dependency-receipt.test.mjs
-node scripts/dependency-receipt.mjs "$BASE_SHA" "$HEAD_SHA" receipt.json \
+node scripts/dependency-receipt.mjs "$BASE_SHA" "$HEAD_SHA" \
+  "$REPOSITORY" "$WORKFLOW_PATH" "$LOCKFILE_PATH" \
+  "$TRUSTED_ROOT" receipt.jsonl receipt.json \
   base.cdx.json head.cdx.json base.grype.json head.grype.json
 ```
 
-Supply current full lowercase commit IDs from the PR independently of the
-receipt. Run the validator from trusted code. Use a trusted producer for
-the receipt and artifacts. File hashes detect changed evidence, but anyone
-able to replace the receipt can also replace those hashes. Never accept a
-receipt supplied by the candidate branch as proof.
+## Producer verification
 
-The receipt JSON contains `base` and `head` objects, each shaped like this
+**Workflow enforcement remains on hold.** No producer workflow or required
+check is installed by this change. Unsigned receipts return UNKNOWN.
+
+Run trusted validator code with a trusted GitHub CLI on PATH. Supply current
+full lowercase PR commit IDs independently. Set the expected repository
+(`owner/repo`), reviewed producer path (e.g. `.github/workflows/dependencies.yml`),
+lockfile path (e.g. `scripts/package-lock.json`) and GitHub attestation trust
+root file from protected policy. Never load policy, executables or trust
+roots from the candidate. Keep trust roots current. Offline verification
+cannot detect repository name reuse after signing.
+
+The CLI calls [gh attestation verify](https://cli.github.com/manual/gh_attestation_verify)
+with a local bundle and custom trusted root. It requires SLSA v1 provenance
+from a GitHub-hosted runner, the exact workflow certificate identity on
+`refs/heads/main`, and both source and signer digests equal to the PR base
+commit. This narrow policy assumes a direct workflow on main. Reusable
+signers and PR merge refs are unsupported. A failed or unavailable verifier
+blocks the check.
+
+The producer signs **one comparison receipt** as the sole subject. The
+validator checks its exact SHA-256 against the verified statement before
+parsing those bytes. The signed receipt binds both commit IDs to their
+respective graph and report digests. The head is data inspected by the
+trusted base workflow. It must never provide executable producer code.
+
+## Receipt format
+
+The receipt JSON contains a top-level `lockfile` matching the expected path
+and `base` and `head` objects, each shaped like this
 illustrative record (replace placeholders with actual values).
 
 ```json

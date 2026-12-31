@@ -1,4 +1,6 @@
 // Offline validation only. See docs/dependency-receipt.md for the trust boundary.
+import { spawnSync } from "node:child_process";
+import { resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -104,9 +106,45 @@ function audit(sha, evidence, sbom, report, now) {
 	return { findings, version: descriptor.version, built };
 }
 
-export function validateReceipt({ base, head, receipt, baseBom, headBom, baseReport, headReport, now = Date.now() }) {
-	let stage = "base";
+// Only a trusted main workflow at the base revision may sign the comparison.
+// Recheck the verified subject against the bytes we parse, even if the file
+// changed between our read and gh opening it.
+function verifiedReceipt({ base, head, repository, workflow, lockfile, receiptPath, bundle, trustedRoot }, run) {
+	requireEvidence([base, head].every((sha) => typeof sha === "string" && /^[0-9a-f]{40}$/.test(sha)),
+		"missing or invalid commit");
+	requireEvidence(present(repository) && /^[\w.-]+\/[\w.-]+$/.test(repository) &&
+		present(workflow) && /^\.github\/workflows\/[\w.-]+\.ya?ml$/.test(workflow) &&
+		present(lockfile) && /^(?:[\w@.-]+\/)*package-lock\.json$/.test(lockfile) &&
+		!lockfile.split("/").some((part) => part === "." || part === "..") &&
+		[receiptPath, bundle, trustedRoot].every(present), "missing or invalid provenance inputs");
+	const bytes = readFileSync(receiptPath);
+	const ref = "refs/heads/main";
+	const result = run("gh", [
+		"attestation", "verify", resolve(receiptPath),
+		"--bundle", resolve(bundle), "--custom-trusted-root", resolve(trustedRoot),
+		"--repo", repository, "--cert-identity", `https://github.com/${repository}/${workflow}@${ref}`,
+		"--source-ref", ref, "--source-digest", base, "--signer-digest", base,
+		"--deny-self-hosted-runners", "--predicate-type", "https://slsa.dev/provenance/v1",
+		"--format", "json",
+	], { encoding: "utf8", timeout: 30_000 });
+	requireEvidence(!result.error && result.status === 0, "GitHub attestation verification failed or unavailable");
+	const verified = JSON.parse(result.stdout);
+	const subjects = verified[0]?.verificationResult?.statement?.subject;
+	requireEvidence(Array.isArray(verified) && verified.length === 1 &&
+		Array.isArray(subjects) && subjects.length === 1 && subjects[0]?.digest?.sha256 === digest(bytes),
+		"expected one verified receipt digest");
+	const receipt = JSON.parse(bytes);
+	requireEvidence(receipt.lockfile === lockfile, "wrong lockfile");
+	return receipt;
+}
+
+export function validateReceipt(input, run = spawnSync) {
+	const { base, head, baseBom, headBom, baseReport, headReport } = input;
+	let stage = "provenance";
 	try {
+		const receipt = verifiedReceipt(input, run);
+		const now = input.now ?? Date.now();
+		stage = "base";
 		const before = audit(base, receipt?.base, baseBom, baseReport, now);
 		stage = "head";
 		const after = audit(head, receipt.head, headBom, headReport, now);
@@ -132,10 +170,11 @@ export function validateReceipt({ base, head, receipt, baseBom, headBom, baseRep
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
 	try {
-		const [base, head, receipt, baseBom, headBom, baseReport, headReport] = process.argv.slice(2);
-		requireEvidence(process.argv.length === 9, "expected base head receipt baseBom headBom baseReport headReport");
+		const [base, head, repository, workflow, lockfile, trustedRoot, bundle, receiptPath,
+			baseBom, headBom, baseReport, headReport] = process.argv.slice(2);
+		requireEvidence(process.argv.length === 14, "expected 12 inputs (see docs/dependency-receipt.md)");
 		const result = validateReceipt({
-			base, head, receipt: JSON.parse(readFileSync(receipt)),
+			base, head, repository, workflow, lockfile, trustedRoot, bundle, receiptPath,
 			baseBom: readFileSync(baseBom), headBom: readFileSync(headBom),
 			baseReport: readFileSync(baseReport), headReport: readFileSync(headReport),
 		});
