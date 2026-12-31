@@ -22,7 +22,7 @@ func TestRemoteCatalogCLIUsesSameDaemonAPI(t *testing.T) {
 			t.Fatal("wrong SSH target")
 		}
 		expected = append(expected, pin)
-		return sshcatalog.Identity{HostID: current, APIVersion: 1}, nil
+		return sshcatalog.Identity{HostID: current, APIVersion: 1, Projection: &sshcatalog.SnapshotProjection{Projects: []sshcatalog.ProjectSummary{{ID: "p", Name: "Fixture"}}, Sessions: []sshcatalog.SessionSummary{{ID: "s", ProjectID: "p"}}}}, nil
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -60,9 +60,15 @@ func TestRemoteCatalogCLIUsesSameDaemonAPI(t *testing.T) {
 	if _, err := run("refresh", "QA"); err != nil {
 		t.Fatal(err)
 	}
+	if out, err := run("snapshot", "QA"); err != nil || !strings.Contains(out, `"projects":[{"id":"p","name":"Fixture"}],"sessions":[{"id":"s","projectId":"p"}]`) {
+		t.Fatalf("snapshot: %s %v", out, err)
+	}
 	current = "h_22222222-2222-2222-2222-222222222222"
 	if _, err := run("refresh", id); err == nil {
 		t.Fatal("mismatched identity accepted")
+	}
+	if _, err := run("snapshot", id); err == nil {
+		t.Fatal("mismatched snapshot accepted")
 	}
 	if _, err := run("remove", id); err != nil {
 		t.Fatal(err)
@@ -70,10 +76,10 @@ func TestRemoteCatalogCLIUsesSameDaemonAPI(t *testing.T) {
 	if out, err := run("ls"); err != nil || !strings.Contains(out, `"hosts":[]`) {
 		t.Fatal("removed host persisted")
 	}
-	if len(expected) != 3 || expected[0] != "" || expected[1] != id || expected[2] != id {
+	if len(expected) != 5 || expected[0] != "" || expected[1] != id || expected[2] != id || expected[3] != id || expected[4] != id {
 		t.Fatal("wrong pin/fallback")
 	}
-	want := []string{"POST /internal/ssh-catalog/register", "GET /internal/ssh-catalog/hosts", "POST /internal/ssh-catalog/refresh", "POST /internal/ssh-catalog/refresh", "POST /internal/ssh-catalog/remove", "GET /internal/ssh-catalog/hosts"}
+	want := []string{"POST /internal/ssh-catalog/register", "GET /internal/ssh-catalog/hosts", "POST /internal/ssh-catalog/refresh", "POST /internal/ssh-catalog/snapshot", "POST /internal/ssh-catalog/refresh", "POST /internal/ssh-catalog/snapshot", "POST /internal/ssh-catalog/remove", "GET /internal/ssh-catalog/hosts"}
 	if strings.Join(paths, "|") != strings.Join(want, "|") {
 		t.Fatalf("unexpected calls: %v", paths)
 	}

@@ -79,6 +79,16 @@ func newRemoteCatalogCommand(call catalogCall) *cobra.Command {
 		}
 		return json.NewEncoder(cmd.OutOrStdout()).Encode(out)
 	}}
-	root.AddCommand(list, register, refresh, remove)
+	snapshot := &cobra.Command{Use: "snapshot <host-id-or-label>", Short: "Read the selected pinned host's projects and active sessions", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		var out sshcatalog.Snapshot
+		if err := call(cmd.Context(), http.MethodPost, sshcatalog.RoutePrefix+"/snapshot", map[string]string{"selector": args[0]}, &out); err != nil {
+			return err
+		}
+		if !sshcatalog.ValidHostID(out.HostID) || out.APIVersion != 1 || out.Projects == nil || out.Sessions == nil || (sshcatalog.ValidHostID(args[0]) && out.HostID != args[0]) {
+			return errors.New("catalog returned no verified snapshot")
+		}
+		return json.NewEncoder(cmd.OutOrStdout()).Encode(out)
+	}}
+	root.AddCommand(list, register, refresh, snapshot, remove)
 	return root
 }

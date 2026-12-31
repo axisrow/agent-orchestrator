@@ -94,23 +94,18 @@ func (b *boundedOutput) Write(p []byte) (int, error) {
 }
 
 // parseSnapshotIdentity validates the existing snapshot envelope, just as the
-// Desktop verifiedSnapshot does, and returns only identity. It never retains
-// endpoint/task/manual data or arbitrary remote payload in the catalog.
+// Desktop verifiedSnapshot does, and returns only identity and the safe
+// read-only project/session projection. It never returns endpoint/task/manual
+// data or retains arbitrary remote payload in the catalog.
 func parseSnapshotIdentity(raw []byte, expected string) (Identity, error) {
 	if len(raw) > snapshotLimit {
 		return Identity{}, ErrUnverified
 	}
 	var snapshot struct {
-		HostID     string `json:"hostId"`
-		APIVersion int    `json:"apiVersion"`
-		Projects   []struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
-		} `json:"projects"`
-		Sessions []struct {
-			ID        string `json:"id"`
-			ProjectID string `json:"projectId"`
-		} `json:"sessions"`
+		HostID     string           `json:"hostId"`
+		APIVersion int              `json:"apiVersion"`
+		Projects   []ProjectSummary `json:"projects"`
+		Sessions   []SessionSummary `json:"sessions"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	if dec.Decode(&snapshot) != nil || dec.Decode(new(any)) != io.EOF || !hostIDPattern.MatchString(snapshot.HostID) || snapshot.APIVersion != 1 || (expected != "" && snapshot.HostID != expected) || snapshot.Projects == nil || snapshot.Sessions == nil {
@@ -126,7 +121,7 @@ func parseSnapshotIdentity(raw []byte, expected string) (Identity, error) {
 			return Identity{}, ErrUnverified
 		}
 	}
-	return Identity{HostID: snapshot.HostID, APIVersion: snapshot.APIVersion}, nil
+	return Identity{HostID: snapshot.HostID, APIVersion: snapshot.APIVersion, Projection: &SnapshotProjection{Projects: snapshot.Projects, Sessions: snapshot.Sessions}}, nil
 }
 func snapshotField(s string) bool {
 	if strings.TrimSpace(s) == "" || len(s) > 512 {

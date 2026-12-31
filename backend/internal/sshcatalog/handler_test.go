@@ -1,11 +1,14 @@
 package sshcatalog
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -31,7 +34,7 @@ func TestLocalAPISharedCatalogRoundTrip(t *testing.T) {
 	id := one
 	verify := func(_ context.Context, target Target, expected string) (Identity, error) {
 		calls = append(calls, verification{target, expected})
-		return Identity{id, 1}, nil
+		return Identity{HostID: id, APIVersion: 1}, nil
 	}
 	catalog, err := Open(dir, verify)
 	if err != nil {
@@ -89,5 +92,43 @@ func TestLocalAPIRejectsProxyBrowserAndUnexpectedInput(t *testing.T) {
 	invoke(t, Handler(nil), request("GET", "/hosts", ""), 503)
 	if len(catalog.List()) != 0 {
 		t.Fatal("denied call changed catalog")
+	}
+}
+
+func TestSnapshotAPIUsesPinnedHostAndStripsCapabilities(t *testing.T) {
+	dir := t.TempDir()
+	var calls []invocation
+	current := one
+	verifier := localSnapshotVerifier("linux", "/fixture", "/agent", func(_ context.Context, path string, args, env []string) ([]byte, error) {
+		calls = append(calls, invocation{path, args, env})
+		return []byte(`{"hostId":"` + current + `","apiVersion":1,"projects":[{"id":"p","name":"Fixture","path":"fixture-private-path"}],"sessions":[{"id":"s","projectId":"p","manual":{"worker":"s"},"prompt":"fixture-private-prompt"}],"endpointAgent":"claude-code","token":"fixture-not-real"}`), nil
+	})
+	catalog, err := Open(dir, verifier)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := Handler(catalog)
+	invoke(t, h, request("POST", "/register", `{"host":"127.0.0.1","port":17843,"user":"fixture","label":"QA"}`), 200)
+	before, err := os.ReadFile(filepath.Join(dir, fileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := invoke(t, h, request("POST", "/snapshot", `{"selector":"QA"}`), 200)
+	want := `{"hostId":"` + one + `","apiVersion":1,"projects":[{"id":"p","name":"Fixture"}],"sessions":[{"id":"s","projectId":"p"}]}`
+	if strings.TrimSpace(w.Body.String()) != want {
+		t.Fatalf("unexpected snapshot projection: %s", w.Body.String())
+	}
+	if len(calls) != 4 || calls[3].args[len(calls[3].args)-1] != "ao remote-host snapshot --expect-host "+one {
+		t.Fatal("snapshot not pinned to exact host")
+	}
+	current = two
+	invoke(t, h, request("POST", "/snapshot", `{"selector":"QA"}`), 503)
+	invoke(t, h, request("POST", "/snapshot", `{"selector":"unknown"}`), 404)
+	if len(calls) != 6 {
+		t.Fatal("refusal caused fallback or unknown host contact")
+	}
+	after, err := os.ReadFile(filepath.Join(dir, fileName))
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatal("read-only snapshot changed catalog")
 	}
 }

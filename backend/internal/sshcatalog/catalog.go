@@ -57,6 +57,27 @@ type Entry struct {
 type Identity struct {
 	HostID     string
 	APIVersion int
+	Projection *SnapshotProjection
+}
+
+// SnapshotProjection contains only fields already exposed by the existing
+// verified SSH snapshot. No endpoint, manual worker, prompt, path or secret.
+type ProjectSummary struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+type SessionSummary struct {
+	ID        string `json:"id"`
+	ProjectID string `json:"projectId"`
+}
+type SnapshotProjection struct {
+	Projects []ProjectSummary `json:"projects"`
+	Sessions []SessionSummary `json:"sessions"`
+}
+type Snapshot struct {
+	HostID     string `json:"hostId"`
+	APIVersion int    `json:"apiVersion"`
+	SnapshotProjection
 }
 
 // Verify must run the existing strict SSH snapshot verification for the exact
@@ -296,6 +317,23 @@ func (c *Catalog) Refresh(ctx context.Context, selector string) (Entry, error) {
 		return Entry{}, err
 	}
 	return e, nil
+}
+
+// ReadSnapshot returns only the verified project/session projection from the
+// selected pinned host. It does not update the catalog or contact another host.
+func (c *Catalog) ReadSnapshot(ctx context.Context, selector string) (Snapshot, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	i, err := c.resolve(selector)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	e := c.hosts[i]
+	id, err := c.check(ctx, e.Target, e.HostID)
+	if err != nil || id.Projection == nil || id.Projection.Projects == nil || id.Projection.Sessions == nil {
+		return Snapshot{}, ErrUnverified
+	}
+	return Snapshot{HostID: id.HostID, APIVersion: id.APIVersion, SnapshotProjection: SnapshotProjection{Projects: slices.Clone(id.Projection.Projects), Sessions: slices.Clone(id.Projection.Sessions)}}, nil
 }
 
 // Remove is an explicit local unregistration by immutable host ID. It never

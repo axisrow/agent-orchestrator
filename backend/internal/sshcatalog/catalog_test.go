@@ -137,9 +137,9 @@ func TestAmbiguousLabelAndCaseAlias(t *testing.T) {
 	catalog, err := Open(t.TempDir(), func(_ context.Context, target Target, _ string) (Identity, error) {
 		calls++
 		if target == local {
-			return Identity{one, 1}, nil
+			return Identity{HostID: one, APIVersion: 1}, nil
 		}
-		return Identity{two, 1}, nil
+		return Identity{HostID: two, APIVersion: 1}, nil
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -193,7 +193,7 @@ func TestWrongVersionAndCancelledVerification(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, bad := range []Identity{{one, 2}, {"fake", 1}, {strings.ToUpper(one), 1}} {
+	for _, bad := range []Identity{{HostID: one, APIVersion: 2}, {HostID: "fake", APIVersion: 1}, {HostID: strings.ToUpper(one), APIVersion: 1}} {
 		id = bad
 		if _, err := catalog.Register(context.Background(), local, ""); !errors.Is(err, ErrUnverified) {
 			t.Fatal("invalid identity accepted")
@@ -228,7 +228,9 @@ func TestInvalidStorageFailsClosed(t *testing.T) {
 
 func TestFailedSaveDoesNotChangeMemory(t *testing.T) {
 	dir := t.TempDir()
-	catalog, err := Open(dir, func(context.Context, Target, string) (Identity, error) { return Identity{one, 1}, nil })
+	catalog, err := Open(dir, func(context.Context, Target, string) (Identity, error) {
+		return Identity{HostID: one, APIVersion: 1}, nil
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,7 +248,7 @@ func TestConcurrentRepeatedRegistrationHasOneRecord(t *testing.T) {
 		if expected == one {
 			pinned++
 		}
-		return Identity{one, 1}, nil
+		return Identity{HostID: one, APIVersion: 1}, nil
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -272,7 +274,7 @@ func TestDesktopExpectedIdentityRefusesBeforePersistenceAndPreservesCLILabel(t *
 	id := two
 	c, err := Open(t.TempDir(), func(_ context.Context, target Target, expected string) (Identity, error) {
 		calls = append(calls, verification{target, expected})
-		return Identity{id, 1}, nil
+		return Identity{HostID: id, APIVersion: 1}, nil
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -292,5 +294,33 @@ func TestDesktopExpectedIdentityRefusesBeforePersistenceAndPreservesCLILabel(t *
 	}
 	if len(calls) != 3 || calls[2] != (verification{local, one}) {
 		t.Fatal("missing exact expected pin")
+	}
+}
+
+func TestSnapshotProjectionRequiresCompleteEvidence(t *testing.T) {
+	id := Identity{HostID: one, APIVersion: 1}
+	catalog, err := Open(t.TempDir(), func(context.Context, Target, string) (Identity, error) { return id, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalog.Register(context.Background(), local, "QA"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalog.ReadSnapshot(context.Background(), one); !errors.Is(err, ErrUnverified) {
+		t.Fatal("missing projection counted as empty snapshot")
+	}
+	id.Projection = &SnapshotProjection{Projects: []ProjectSummary{}, Sessions: []SessionSummary{}}
+	result, err := catalog.ReadSnapshot(context.Background(), one)
+	if err != nil || result.Projects == nil || result.Sessions == nil {
+		t.Fatal("verified empty result rejected")
+	}
+	id.Projection = &SnapshotProjection{Projects: []ProjectSummary{{ID: "p", Name: "Fixture"}}, Sessions: []SessionSummary{{ID: "s", ProjectID: "p"}}}
+	result, err = catalog.ReadSnapshot(context.Background(), one)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result.Projects[0].Name = "changed"
+	if id.Projection.Projects[0].Name != "Fixture" {
+		t.Fatal("returned projection aliased verifier data")
 	}
 }

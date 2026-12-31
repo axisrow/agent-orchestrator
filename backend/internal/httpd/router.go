@@ -105,6 +105,7 @@ func mountSSHCatalog(r chi.Router, dataDir string) {
 	r.Get(sshcatalog.RoutePrefix+"/hosts", handler.ServeHTTP)
 	r.Post(sshcatalog.RoutePrefix+"/register", handler.ServeHTTP)
 	r.Post(sshcatalog.RoutePrefix+"/refresh", handler.ServeHTTP)
+	r.Post(sshcatalog.RoutePrefix+"/snapshot", handler.ServeHTTP)
 	r.Post(sshcatalog.RoutePrefix+"/remove", handler.ServeHTTP)
 }
 

@@ -27,7 +27,7 @@ func TestLocalSnapshotExactInvocation(t *testing.T) {
 	}
 	v := localSnapshotVerifier("linux", "/fixture/home path", "/fixture/agent", runner)
 	for _, expected := range []string{"", one} {
-		if id, err := v(context.Background(), local, expected); err != nil || id != (Identity{one, 1}) {
+		if id, err := v(context.Background(), local, expected); err != nil || (id.HostID != one || id.APIVersion != 1 || id.Projection == nil) {
 			t.Fatalf("verify: %v", err)
 		}
 	}

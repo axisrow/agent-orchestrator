@@ -66,6 +66,19 @@ func Handler(c *Catalog) http.Handler {
 				return
 			}
 			reply(w, http.StatusOK, map[string]Entry{"host": entry})
+		case "POST " + RoutePrefix + "/snapshot":
+			var input struct {
+				Selector string `json:"selector"`
+			}
+			if !decodeRequest(w, r, &input) {
+				return
+			}
+			snapshot, err := c.ReadSnapshot(r.Context(), input.Selector)
+			if err != nil {
+				catalogError(w, err)
+				return
+			}
+			reply(w, http.StatusOK, snapshot)
 		case "POST " + RoutePrefix + "/remove":
 			var input struct {
 				HostID string `json:"hostId"`

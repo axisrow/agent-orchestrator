@@ -19,7 +19,7 @@ func TestSSHCatalogMountAndLANBlock(t *testing.T) {
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"hosts":[]`) {
 		t.Fatalf("catalog mount response %d: %s", w.Code, w.Body.String())
 	}
-	for _, path := range []string{"hosts", "register", "refresh", "remove"} {
+	for _, path := range []string{"hosts", "register", "refresh", "snapshot", "remove"} {
 		if !isLANControlBlockedPath("/internal/ssh-catalog/" + path) {
 			t.Fatalf("LAN exposed catalog %s", path)
 		}
