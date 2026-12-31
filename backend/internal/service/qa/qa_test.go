@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -171,6 +172,25 @@ func report(outcome domain.QAVerdict) []domain.QAScenario {
 	return []domain.QAScenario{{
 		Title: "Open the card", Action: "Click the PR", Expected: "The card opens",
 		Actual: "Nothing happened", Evidence: "card.png", Outcome: outcome,
+	}}
+}
+
+func integratedReport() []domain.QAScenario {
+	component := func(version, build string) domain.QAComponentPreflight {
+		identity := domain.QAComponentIdentity{Version: version, Build: build}
+		return domain.QAComponentPreflight{Expected: identity, Running: identity}
+	}
+	return []domain.QAScenario{{
+		Title: "Open the integrated view", Action: "Open the view", Expected: "The view opens",
+		Actual: "The view opens", Evidence: "receipt://running-identities", Outcome: domain.QAVerdictPassed,
+		IntegrationRequired: true,
+		Integration: domain.QAIntegrationPreflight{
+			ExpectedTarget: "synthetic-target-1", RunningTarget: "synthetic-target-1",
+			Evidence:    "receipt://running-identities",
+			Desktop:     component("1.0.0", "desktop-build-1"),
+			Daemon:      component("1.0.0", "daemon-build-1"),
+			HostAdapter: component("1.0.0", "host-build-1"),
+		},
 	}}
 }
 
@@ -438,6 +458,97 @@ func TestSubmitDerivesVerdictFromScenarios(t *testing.T) {
 				t.Fatalf("stored run=%+v ok=%t err=%v", stored, ok, err)
 			}
 		})
+	}
+}
+
+func TestSubmitRequiresMatchingIntegratedRuntimeIdentity(t *testing.T) {
+	cases := []struct {
+		name      string
+		change    func(*domain.QAIntegrationPreflight)
+		wantError string
+	}{
+		{
+			name: "fresh desktop with stale daemon",
+			change: func(p *domain.QAIntegrationPreflight) {
+				p.Daemon.Running = domain.QAComponentIdentity{Version: "0.9.0", Build: "daemon-old"}
+			},
+			wantError: "daemon identity mismatch",
+		},
+		{
+			name: "stale desktop with fresh daemon",
+			change: func(p *domain.QAIntegrationPreflight) {
+				p.Desktop.Running = domain.QAComponentIdentity{Version: "0.9.0", Build: "desktop-old"}
+			},
+			wantError: "desktop identity mismatch",
+		},
+		{
+			name: "missing host adapter identity",
+			change: func(p *domain.QAIntegrationPreflight) {
+				p.HostAdapter.Running.Build = ""
+			},
+			wantError: "missing the running host adapter version/build identity",
+		},
+		{
+			name: "wrong isolated target",
+			change: func(p *domain.QAIntegrationPreflight) {
+				p.RunningTarget = "different-target"
+			},
+			wantError: "integration target mismatch",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.approveHead()
+			svc := f.service(f.store, qacore.ModeManual, f.launcher)
+			pass, err := svc.Trigger(f.ctx, f.worker, "", domain.ReviewTriggerManual)
+			if err != nil {
+				t.Fatalf("trigger: %v", err)
+			}
+			scenarios := integratedReport()
+			tc.change(&scenarios[0].Integration)
+			if _, err := svc.Submit(f.ctx, f.worker, pass.Run.ID, prURL, oldSHA, scenarios); !errors.Is(err, qasvc.ErrQAInvalid) || !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("submit err = %v, want QA_INVALID containing %q", err, tc.wantError)
+			}
+			if run, _, _ := f.store.GetQARun(f.ctx, pass.Run.ID); run.Status != domain.ReviewRunRunning {
+				t.Fatalf("rejected preflight changed the pass: %+v", run)
+			}
+		})
+	}
+}
+
+func TestSubmitAllowsExplicitlyEvidencedMixedVersionCompatibility(t *testing.T) {
+	f := newFixture(t)
+	f.approveHead()
+	svc := f.service(f.store, qacore.ModeManual, f.launcher)
+	pass, err := svc.Trigger(f.ctx, f.worker, "", domain.ReviewTriggerManual)
+	if err != nil {
+		t.Fatalf("trigger: %v", err)
+	}
+	scenarios := integratedReport()
+	scenarios[0].Integration.Daemon.Running = domain.QAComponentIdentity{Version: "0.9.0", Build: "daemon-compatible"}
+	scenarios[0].Integration.Daemon.Compatibility = "daemon 0.9.0 is compatible with desktop 1.0.0 for this scenario"
+	scenarios[0].Integration.Daemon.CompatibilityEvidence = "receipt://compatibility"
+	run, err := svc.Submit(f.ctx, f.worker, pass.Run.ID, prURL, oldSHA, scenarios)
+	if err != nil || run.Status != domain.ReviewRunComplete || run.Verdict != domain.QAVerdictPassed {
+		t.Fatalf("submit run=%+v err=%v, want complete passed run with declared compatibility", run, err)
+	}
+}
+
+func TestSubmitRecordsIntegratedScenarioAsBlockedWithoutRunningIdentity(t *testing.T) {
+	f := newFixture(t)
+	f.approveHead()
+	svc := f.service(f.store, qacore.ModeManual, f.launcher)
+	pass, err := svc.Trigger(f.ctx, f.worker, "", domain.ReviewTriggerManual)
+	if err != nil {
+		t.Fatalf("trigger: %v", err)
+	}
+	scenarios := report(domain.QAVerdictBlocked)
+	scenarios[0].IntegrationRequired = true
+	scenarios[0].Evidence = "HOLD: running component identities unavailable; verify the isolated test stand"
+	run, err := svc.Submit(f.ctx, f.worker, pass.Run.ID, prURL, oldSHA, scenarios)
+	if err != nil || run.Verdict != domain.QAVerdictBlocked || run.Status != domain.ReviewRunComplete {
+		t.Fatalf("submit run=%+v err=%v, want recorded blocked integration result", run, err)
 	}
 }
 

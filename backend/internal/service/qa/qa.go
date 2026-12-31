@@ -483,6 +483,56 @@ func validateReport(scenarios []domain.QAScenario) error {
 		case !scenario.Outcome.JudgesCommit() && scenario.Outcome != domain.QAVerdictBlocked:
 			return fmt.Errorf("%w: scenario %d outcome must be passed, failed or blocked", ErrQAInvalid, i+1)
 		}
+		if scenario.IntegrationRequired && scenario.Outcome == domain.QAVerdictPassed {
+			if err := validateIntegrationPreflight(i+1, scenario.Integration); err != nil {
+				return fmt.Errorf("%w: %v", ErrQAInvalid, err)
+			}
+		}
 	}
 	return nil
+}
+
+func validateIntegrationPreflight(scenario int, preflight domain.QAIntegrationPreflight) error {
+	if strings.TrimSpace(preflight.ExpectedTarget) == "" || strings.TrimSpace(preflight.RunningTarget) == "" {
+		return fmt.Errorf("scenario %d integration preflight is missing the expected or running target; name the isolated target and capture its running identity before acceptance", scenario)
+	}
+	if strings.TrimSpace(preflight.ExpectedTarget) != strings.TrimSpace(preflight.RunningTarget) {
+		return fmt.Errorf("scenario %d integration target mismatch: expected %q, running %q; launch the scenario on the expected isolated target and recapture evidence", scenario, preflight.ExpectedTarget, preflight.RunningTarget)
+	}
+	if strings.TrimSpace(preflight.Evidence) == "" {
+		return fmt.Errorf("scenario %d integration preflight is missing its evidence link; attach the receipt proving the running component identities", scenario)
+	}
+
+	components := []struct {
+		name      string
+		preflight domain.QAComponentPreflight
+	}{
+		{"desktop", preflight.Desktop},
+		{"daemon", preflight.Daemon},
+		{"host adapter", preflight.HostAdapter},
+	}
+	for _, component := range components {
+		expected, running := component.preflight.Expected, component.preflight.Running
+		if strings.TrimSpace(expected.Version) == "" || strings.TrimSpace(expected.Build) == "" {
+			return fmt.Errorf("scenario %d integration preflight is missing the expected %s version/build identity; record the identity for the exact PR head", scenario, component.name)
+		}
+		if strings.TrimSpace(running.Version) == "" || strings.TrimSpace(running.Build) == "" {
+			return fmt.Errorf("scenario %d integration preflight is missing the running %s version/build identity; inspect the live component or mark the scenario blocked", scenario, component.name)
+		}
+		if sameComponentIdentity(expected, running) {
+			continue
+		}
+		if strings.TrimSpace(component.preflight.Compatibility) == "" {
+			return fmt.Errorf("scenario %d %s identity mismatch: expected %s/%s, running %s/%s; align the running component with the exact PR build or declare evidenced mixed-version compatibility", scenario, component.name, expected.Version, expected.Build, running.Version, running.Build)
+		}
+		if strings.TrimSpace(component.preflight.CompatibilityEvidence) == "" {
+			return fmt.Errorf("scenario %d %s mixed-version compatibility is declared without evidence; attach evidence for this expected/running pair before acceptance", scenario, component.name)
+		}
+	}
+	return nil
+}
+
+func sameComponentIdentity(expected, running domain.QAComponentIdentity) bool {
+	return strings.TrimSpace(expected.Version) == strings.TrimSpace(running.Version) &&
+		strings.TrimSpace(expected.Build) == strings.TrimSpace(running.Build)
 }
