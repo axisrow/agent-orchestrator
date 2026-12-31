@@ -45,6 +45,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/dailylog"
 	"github.com/aoagents/agent-orchestrator/backend/internal/datadirlock"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/harnessendpoint"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/controllers"
 	"github.com/aoagents/agent-orchestrator/backend/internal/lifecycle"
@@ -532,7 +533,15 @@ func Run() error {
 		return codexagent.New().ResolveBinary(resolveCtx)
 	}, log)
 	accountFactory.Proxy = codexProxy
+	// All routing, catalog and credential checks share the same machine-bound
+	// identity. A failed initialization disables host-scoped settings.
+	hostIdentity, identityErr := mobilebridge.EnsureLocalIdentity(cfg.DataDir)
+	if identityErr != nil {
+		log.Warn("could not establish host identity; /api/v1/identity will report unimplemented", "error", identityErr)
+	}
+	endpoints := harnessendpoint.ForDataDir(cfg.DataDir, hostIdentity.HostID)
 	agentDeps := agentsvc.Deps{
+		Endpoints:  endpoints,
 		CodexProxy: codexProxy,
 		Cache:      store, Discoverer: modelDiscoverer, Projects: store, Sessions: store, Context: ctx, Logger: log,
 		ProviderEntries:        providerEntryLookup(store),
@@ -558,7 +567,8 @@ func Run() error {
 		}
 		return fmt.Errorf("reviewer resolver: %w", err)
 	}
-	sessionSvc, reviewSvc, wiredSessMgr, err := startSession(ctx, cfg, runtimeAdapter, store, lcStack.LCM, lcStack.ArtifactVersions, messenger, telemetrySink, notificationWriter, agents, agentSvc, managedPreview, browserBroker, browserAuthority, chatLauncher{svc: chatSvc, persistentHostReconcileDone: persistentHostsReconciled}, reviewerChatsRecovered, settingsSvc, tracker, codexOperationGate, reviewers, scmHTTP, log)
+
+	sessionSvc, reviewSvc, wiredSessMgr, err := startSession(ctx, cfg, hostIdentity.HostID, endpoints, runtimeAdapter, store, lcStack.LCM, lcStack.ArtifactVersions, messenger, telemetrySink, notificationWriter, agents, agentSvc, managedPreview, browserBroker, browserAuthority, chatLauncher{svc: chatSvc, persistentHostReconcileDone: persistentHostsReconciled}, reviewerChatsRecovered, settingsSvc, tracker, codexOperationGate, reviewers, scmHTTP, log)
 	if err != nil {
 		stop()
 		lcStack.Stop()
@@ -569,6 +579,10 @@ func Run() error {
 	}
 	createdPRs.Bind(sessionSvc)
 	sessionSvc.SetChatProviderPreserver(chatSvc.PreservesProviderOnRestart)
+	sessionSvc.SetBackgroundCIEnabled(func(ctx context.Context) bool {
+		snapshot, err := settingsSvc.Get(ctx)
+		return err == nil && snapshot.BackgroundCI
+	})
 	memoryReader := usagesvc.NewMemoryReader(usagesvc.MemoryReaderDeps{
 		VerifiedTrees: conpty.VerifiedTrees,
 		Store:         store, Runtime: runtimeAdapter, Reviewers: store, CacheTTL: 2 * time.Second,
@@ -675,9 +689,13 @@ func Run() error {
 		return errors.New("wire report delivery: session manager lacks semantic send support")
 	}
 	var reportCoordinator *reportsvc.Coordinator
-	reportSvc := reportsvc.New(reportsvc.Deps{Store: store, Artifacts: chatSvc, OnCreated: func(domain.ReportRecord) {
+	batchIntakeSvc := startBatchIntake(ctx, store, sessionSvc, hostIdentity.HostID, cfg.HostRole, log)
+	reportSvc := reportsvc.New(reportsvc.Deps{Store: store, Artifacts: chatSvc, OnCreated: func(rec domain.ReportRecord) {
 		if reportCoordinator != nil {
 			reportCoordinator.Wake()
+		}
+		if rec.State == domain.ReportDone {
+			batchIntakeSvc.Kick()
 		}
 	}})
 	reportCoordinator = reportsvc.NewCoordinator(reportsvc.CoordinatorDeps{
@@ -813,6 +831,7 @@ func Run() error {
 	systemChecks.SetGitHubAuthTerminalOpener(shellTermSvc)
 	agentAuthSvc := agentauth.NewWithAgentResolver(hostCommands, agentSvc, shellTermSvc, cfg.DataDir)
 	agentAuthSvc.CodexProxy = codexProxy
+	agentAuthSvc.Endpoints = endpoints
 	agentSvc.SetCodexAccountLoginTerminalOpener(shellTermSvc)
 	agentAccountSvc.SetTerminals(shellTermSvc)
 	// Late-bound so Kill/Cleanup close a session's scoped shells before its
@@ -893,12 +912,16 @@ func Run() error {
 		}()
 		lcStack.LCM.SetUsageFinalizer(usageCollector)
 	}
+	startReviewBot(ctx, reviewSvc, store, wiredSessMgr, lcStack.LCM, log)
 	lcStack.scmDone = startSCMObserver(ctx, store, lcStack.LCM, cfg.GitLab, log, scmHTTP, scmKick, sessionSvc)
 	var prActions prsvc.ActionManager
 	prReader := newMultiSCMProvider(cfg.GitLab, log, scmHTTP)
 	prMerger := newMultiSCMMerger(cfg.GitLab, log, scmHTTP)
 	if prReader != nil && prMerger != nil {
 		prActions = prsvc.NewActionService(prsvc.ActionDeps{
+			ReadyMarker:    prReader,
+			RefreshSession: scmKick.RequestSessionRefresh,
+
 			Store:        store,
 			Merger:       prMerger,
 			Reader:       prReader,
@@ -1026,14 +1049,8 @@ func Run() error {
 	})
 
 	// Stable, machine-bound host identity, served by the unauthenticated
-	// GET /api/v1/identity probe. A failure here is not fatal: the probe then
-	// answers 501 and the phone falls back to pairing without identity
-	// verification, which is how it behaved before the probe existed.
-	hostIdentity, identityErr := mobilebridge.EnsureLocalIdentity(cfg.DataDir)
-	if identityErr != nil {
-		log.Warn("could not establish host identity; /api/v1/identity will report unimplemented", "error", identityErr)
-	}
-
+	// GET /api/v1/identity probe. Loaded above so spawn routing can check it
+	// from the first request.
 	bs.HostID = hostIdentity.HostID
 	// Pushes include the authoritative host identity so a phone can reject
 	// same-numbered sessions on another machine. No identity means no push.
@@ -1112,8 +1129,10 @@ func Run() error {
 		Orphans:            wiredSessMgr,
 		Installer:          systemInstall,
 		Sessions:           sessionSvc,
+		OpenManualClaude:   wiredSessMgr.OpenManualClaude,
 		PushWatch:          pushDetector,
 		Automations:        automationSvc,
+		BatchIntake:        batchIntakeSvc,
 		DesktopWorkspaces:  sessionSvc,
 		PRs:                prActions,
 		Reviews:            reviewSvc,

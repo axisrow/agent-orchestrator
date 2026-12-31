@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/envfilter"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	aoprocess "github.com/aoagents/agent-orchestrator/backend/internal/process"
 )
@@ -215,6 +216,10 @@ func (Adapter) Run(ctx context.Context, argv []string, stdout, stderr io.Writer)
 	cmd, err := commandContext(ctx, argv[0], argv[1:]...)
 	if err != nil {
 		return err
+	}
+	// Version probes execute the harness before a reviewer terminal exists.
+	if len(argv) == 2 && argv[1] == "--version" {
+		cmd.Env = envfilter.WithoutSCMCredentials(os.Environ())
 	}
 	aoprocess.ConfigureTreeCancellation(cmd)
 	cmd.WaitDelay = 5 * time.Second

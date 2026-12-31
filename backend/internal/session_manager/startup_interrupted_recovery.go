@@ -32,10 +32,14 @@ func (m *Manager) interruptedRecoveryPath(id domain.SessionID) string {
 }
 
 func (m *Manager) noteInterruptedTerminalRecovery(rec domain.SessionRecord) error {
+	// A worker that exited before shutdown can already own a retry. Keep
+	// that reservation eligible when startup records the absent terminal
+	// as released for the reaper. A deliberate release still wins below.
+	reserved := rec.Activity.State == domain.ActivityExited && launchReservationOpen(rec.ProvisionAttempts)
 	path := m.interruptedRecoveryPath(rec.ID)
 	if path == "" || rec.IsTerminated || rec.IsTaskPreparation || rec.HibernatedAt != nil || launchRetryArchiveRequested(rec) ||
 		rec.Kind != domain.KindWorker && rec.Kind != domain.KindOrchestrator ||
-		rec.Activity.State != domain.ActivityActive || rec.Activity.LastActivityAt.IsZero() ||
+		(rec.Activity.State != domain.ActivityActive && !reserved) || rec.Activity.LastActivityAt.IsZero() ||
 		m.clock().Sub(rec.Activity.LastActivityAt) > interruptedRecoveryWindow ||
 		rec.CreatedAt.IsZero() || rec.Metadata.RuntimeLaunchID == "" ||
 		rec.Metadata.RuntimeReleasedLaunchID == rec.Metadata.RuntimeLaunchID ||

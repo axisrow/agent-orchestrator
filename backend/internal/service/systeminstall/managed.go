@@ -155,6 +155,7 @@ func (s *Service) canStageAlongsideManagedRelease(target Target, baseline *insta
 // opencode-v2 launcher but installs bin/opencode.
 var managedCLINames = map[Target]string{
 	TargetOpencodeV2: "opencode",
+	TargetGrok:       "grok",
 }
 
 // managedCLIName is the executable name sessions launch, taken from the
@@ -371,7 +372,12 @@ func (s *Service) runManagedInstall(ctx context.Context, plan Plan, baseline *in
 		}
 	}
 	var binRel string
-	if recipe, ok := s.officialManagedRecipeFor(plan); ok {
+	if plan.Target == TargetGrok {
+		binRel = "grok"
+		if err := s.stageGrok(ctx, dir, pin, out); err != nil {
+			return err
+		}
+	} else if recipe, ok := s.officialManagedRecipeFor(plan); ok {
 		if err := s.runOfficialManagedInstall(ctx, plan, recipe, pin, dir, env, out); err != nil {
 			return err
 		}
@@ -399,6 +405,14 @@ func (s *Service) runManagedInstall(ctx context.Context, plan Plan, baseline *in
 	version, err := s.probeManagedVersion(ctx, cli, binary)
 	if err != nil {
 		return err
+	}
+	if plan.Target == TargetGrok {
+		if version != pin {
+			return ErrUpdateVersion
+		}
+		if plan.beforeManagedActivation == nil {
+			return ErrInstallMethod
+		}
 	}
 	scheme := versionSemver
 	if pin != "" {

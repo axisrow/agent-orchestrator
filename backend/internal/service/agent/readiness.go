@@ -26,11 +26,15 @@ type ProbeResult struct {
 
 // Info is the legacy user-facing identity for an agent adapter.
 type Info struct {
-	ID         string                `json:"id"`
-	Label      string                `json:"label"`
-	AuthStatus ports.AgentAuthStatus `json:"authStatus,omitempty" enum:"authorized,unauthorized,unknown,configured" description:"Auth probe result. authorized means a provider round-trip accepted the credential; configured means a credential exists locally but was never validated, and must not be presented as ready; spawn remains the authoritative validation point."`
-	UsageCount int                   `json:"usageCount,omitempty" description:"Number of retained sessions currently attributed to this agent."`
-	LastUsedAt *time.Time            `json:"lastUsedAt,omitempty" format:"date-time" description:"Creation time of the newest retained session currently attributed to this agent."`
+	Module       *domain.HarnessModule          `json:"module,omitempty"`
+	Version      string                         `json:"version,omitempty"`
+	Installation string                         `json:"installation,omitempty"`
+	Readiness    domain.AgentEffectiveReadiness `json:"readiness,omitempty"`
+	ID           string                         `json:"id"`
+	Label        string                         `json:"label"`
+	AuthStatus   ports.AgentAuthStatus          `json:"authStatus,omitempty" enum:"authorized,unauthorized,unknown,configured" description:"Auth probe result. authorized means a provider round-trip accepted the credential; configured means a credential exists locally but was never validated, and must not be presented as ready; spawn remains the authoritative validation point."`
+	UsageCount   int                            `json:"usageCount,omitempty" description:"Number of retained sessions currently attributed to this agent."`
+	LastUsedAt   *time.Time                     `json:"lastUsedAt,omitempty" format:"date-time" description:"Creation time of the newest retained session currently attributed to this agent."`
 }
 
 // Inventory is the compatibility projection consumed by older clients.
@@ -319,7 +323,7 @@ func readinessInfo(snapshot domain.AgentReadinessSnapshot) Info {
 		status = ports.AgentAuthStatusUnauthorized
 	}
 	return Info{
-		ID: snapshot.ID, Label: snapshot.Label, AuthStatus: status,
+		ID: snapshot.ID, Label: snapshot.Label, AuthStatus: status, Module: snapshot.Module, Version: snapshot.Installation.Version, Installation: snapshot.Installation.ReasonCode, Readiness: snapshot.EffectiveReadiness,
 		UsageCount: snapshot.UsageCount, LastUsedAt: snapshot.LastUsedAt,
 	}
 }

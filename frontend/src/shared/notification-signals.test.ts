@@ -148,17 +148,10 @@ describe("bellUnreadCount", () => {
 });
 
 describe("panelShowsNotification", () => {
-	// The quiet panel's keep-set (fork issues #283 and #370): the decision
-	// classes, the error classes, and future types, mirroring
-	// backend/internal/domain/notification.go.
-	const LISTED_TYPES: string[] = [
-		"needs_input",
-		"agent_failed",
-		"orphan_workers",
-		"stuck_delivery",
-		"delivery_died",
-	];
+	const LISTED_TYPES = ["needs_input", "agent_failed", "orphan_workers"];
 	const HIDDEN_TYPES: string[] = [
+		"delivery_died",
+		"stuck_delivery",
 		"pr_merged",
 		"review_completed",
 		"pr_closed_unmerged",
@@ -168,23 +161,34 @@ describe("panelShowsNotification", () => {
 		CLOUD_REVIEW_FEEDBACK,
 	];
 
-	it("lists the decision and error types in quiet mode", () => {
+	it("lists explicit decisions in quiet mode", () => {
 		for (const type of LISTED_TYPES) {
 			expect(panelShowsNotification({ type }, false)).toBe(true);
 		}
 	});
 
-	it("keeps outcomes and review findings out of the quiet feed (fork issue #370)", () => {
+	it("keeps diagnostics, outcomes and review findings out of the quiet feed (fork issue #370)", () => {
 		for (const type of HIDDEN_TYPES) {
 			expect(panelShowsNotification({ type }, false)).toBe(false);
 		}
 	});
 
-	// A hide-list, not an allow-list: a future action-needed type must stay
-	// visible by default, never silently dropped.
-	it("lists unknown and future types in quiet mode", () => {
-		expect(panelShowsNotification({ type: "some_future_type" }, false)).toBe(true);
-		expect(panelShowsNotification({}, false)).toBe(true);
+	it("does not infer a user action for an unknown event", () => {
+		expect(panelShowsNotification({ type: "some_future_type" }, false)).toBe(false);
+		expect(panelShowsNotification({}, false)).toBe(false);
+	});
+
+	it("keeps decisions through read and reload, then drops them on resolution (#618)", () => {
+		for (const type of LISTED_TYPES) {
+			for (const status of ["read", "unread"]) {
+				const pending = { type, status, resolvedAt: null };
+				const answered = { ...pending, resolvedAt: "2026-12-25T10:00:00Z" };
+				expect(panelShowsNotification(pending, false)).toBe(true);
+				expect(bellUnreadCount([structuredClone(pending)], false)).toBe(1);
+				expect(panelShowsNotification(answered, false)).toBe(false);
+				expect(bellUnreadCount([answered], false)).toBe(0);
+			}
+		}
 	});
 
 	it("lists every type in loud mode, like upstream", () => {
@@ -214,14 +218,14 @@ describe("isPendingInput", () => {
 describe("quiet-mode policy matrix (fork issue #370)", () => {
 	const MATRIX: Record<string, { badge: boolean; toast: boolean; dock: "critical" | "informational"; panel: boolean }> = {
 		needs_input: { badge: true, toast: true, dock: "critical", panel: true },
-		stuck_delivery: { badge: true, toast: true, dock: "informational", panel: true },
+		stuck_delivery: { badge: false, toast: true, dock: "informational", panel: false },
 		agent_failed: { badge: true, toast: true, dock: "informational", panel: true },
 		review_changes_requested: { badge: false, toast: false, dock: "informational", panel: false },
 		ready_to_merge: { badge: false, toast: false, dock: "informational", panel: false },
 		pr_merged: { badge: false, toast: false, dock: "informational", panel: false },
 		pr_closed_unmerged: { badge: false, toast: false, dock: "informational", panel: false },
 		review_completed: { badge: false, toast: false, dock: "informational", panel: false },
-		delivery_died: { badge: false, toast: false, dock: "informational", panel: true },
+		delivery_died: { badge: false, toast: false, dock: "informational", panel: false },
 		[CLOUD_REVIEW_FEEDBACK]: { badge: false, toast: false, dock: "informational", panel: false },
 	};
 

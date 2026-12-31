@@ -46,6 +46,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
 
 const (
@@ -88,6 +90,8 @@ type Session struct {
 	Handle         string    `json:"terminalHandleId,omitempty"`
 	ProvisionState string    `json:"provisionState,omitempty"`
 	LastActivityAt time.Time `json:"lastActivityAt"`
+
+	TurnFailure *domain.TurnFailure `json:"-"`
 }
 
 // State is a working state. Both sides of a comparison are expressed in it.
@@ -292,6 +296,12 @@ type readResult struct {
 // session list cannot be read at all: without it there is nothing to audit
 // against. Every other gap is reported inside the report.
 func Run(ctx context.Context, src Sources) (*Report, error) {
+	return scan(ctx, src, nil)
+}
+
+// scan keeps raw screens inside the package and joins both snapshots before
+// any consumer can use a terminal as evidence.
+func scan(ctx context.Context, src Sources, visit func(Row, *Session, Screen)) (*Report, error) {
 	now := src.Now
 	if now == nil {
 		now = time.Now
@@ -347,6 +357,12 @@ func Run(ctx context.Context, src Sources) (*Report, error) {
 			readOK:          readOK,
 			inventoryErr:    openErr,
 		})
+		if visit != nil {
+			if !boundary {
+				closing = nil
+			}
+			visit(row, closing, read.screen)
+		}
 		report.Rows = append(report.Rows, row)
 	}
 	report.Unmatched = unmatchedTerminals(openTerminals, closedTerminals, report.Rows)

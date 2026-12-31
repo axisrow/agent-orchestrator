@@ -17,8 +17,11 @@ var ErrActivityProjectionContention = errors.New("activity projection contention
 // SpawnConfig is the request to start a new session: which project/issue, which
 // agent harness, and the branch/prompt the agent launches with.
 type SpawnConfig struct {
-	ProjectID domain.ProjectID
-	IssueID   domain.IssueID
+	// ManualClaude is reserved for the explicitly authorized loopback QA task route.
+	// It creates a promptless, keyboard-only generation using the normal spawn lifecycle.
+	ManualClaude bool
+	ProjectID    domain.ProjectID
+	IssueID      domain.IssueID
 	// AutomationRunID makes one scheduled occurrence idempotent across daemon
 	// restarts. Ordinary interactive spawns leave this unset.
 	AutomationRunID *domain.AutomationRunID
@@ -107,6 +110,19 @@ type SpawnConfig struct {
 	// spawn before anything is created when a review-only session holds the PR,
 	// or when its owner is active and the request does not allow a takeover.
 	Claim *SpawnClaim
+
+	// TargetHostID is the host identity the submitting client expects to
+	// reach (the stable h_... id from GET /api/v1/identity). A daemon whose
+	// identity differs refuses the spawn before anything is created, so a task
+	// addressed to one AO install can never land on another. Empty skips the
+	// check and keeps the previous behavior.
+	TargetHostID string
+
+	// TaskRole states what kind of work this is: implementation (default) or
+	// an explicitly assigned QA task. A QA-only host refuses implementation
+	// spawns before any session, workspace or agent exists. There is no
+	// fallback: a refused spawn is refused, never re-routed to another host.
+	TaskRole domain.TaskRole
 
 	// Admit runs once the session row exists and before any workspace, prompt
 	// or agent is built. An error fails the spawn and removes the seed row.

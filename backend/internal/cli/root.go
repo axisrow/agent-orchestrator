@@ -277,6 +277,7 @@ func NewRootCommand(deps Deps) *cobra.Command {
 	// insertions into this list (see docs/adr/0002-user-scope-config.md).
 	root.AddCommand(newUserConfigCommand(ctx))
 	root.AddCommand(newQACommand(ctx))
+	root.AddCommand(newQuotaCommand(ctx))
 
 	return root
 }

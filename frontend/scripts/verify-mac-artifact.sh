@@ -65,6 +65,7 @@ Verifies a macOS release artifact is signed, notarized and stapled:
   pkgutil --check-signature                            (.pkg)
   spctl -a -vv -t install                               (.pkg)
   xcrun stapler validate
+  Electron helper layout + ASAR header integrity             (.zip / .app)
   bundled ACP Node entitlements + JavaScript execution       (.zip / .app)
 
 A .zip is extracted with `ditto -x -k` first (never `unzip`), and the single
@@ -220,6 +221,7 @@ run_check "codesign" codesign --verify --deep --strict --verbose=2 "$APP"
 # valid. A dmg is intentionally not mounted by this verifier (rule 4), so the
 # matching zip/app verification is the place where nested code is checked.
 if [[ "$ARTIFACT" != *.dmg ]]; then
+	run_check "Electron bundle layout" bash "$(dirname "${BASH_SOURCE[0]}")/verify-mac-app-layout.sh" "$APP"
 	ACP_NODE="$APP/Contents/Resources/acp-runtime/node/bin/node"
 	run_check "ACP Node is bundled" test -x "$ACP_NODE"
 	if [[ -x "$ACP_NODE" ]]; then

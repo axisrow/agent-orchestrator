@@ -1,5 +1,7 @@
+import { statSync } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { UI_SETTINGS_FILE_NAME } from "./ui-settings";
 
 /**
  * The marker the desktop app writes under ~/.ao on every launch (spec §5).
@@ -35,6 +37,18 @@ const SCHEMA_VERSION = 2;
 
 /** File name of the marker under the ~/.ao state dir. */
 export const APP_STATE_FILE_NAME = "app-state.json";
+
+// Adapted from upstream 01103a6d readFirstRunLaunchSync. Only an absent
+// marker, settings and database qualify. Resume lives in the isolated renderer.
+export function readFirstRunLaunchSync(stateDir: string, dataDir: string): boolean {
+	return [path.join(stateDir, APP_STATE_FILE_NAME), path.join(stateDir, UI_SETTINGS_FILE_NAME), path.join(dataDir, "ao.db")].every((file) => {
+		try {
+			return statSync(file, { throwIfNoEntry: false }) === undefined;
+		} catch {
+			return false;
+		}
+	});
+}
 
 export interface WriteAppStateOptions {
 	updateRestartProtocol?: 1;
