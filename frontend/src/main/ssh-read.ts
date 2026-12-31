@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import type { IpcMain, IpcMainEvent, WebContents } from "electron";
-import type { EndpointReply, EndpointRequest, HostSnapshot, ManualClaudeTarget, SshTarget } from "../shared/host-snapshot";
+import type { EndpointReply, EndpointRequest, HostSnapshot, ManualClaudeTarget, SshTarget, SshTaskReply } from "../shared/host-snapshot";
 import { terminalReadOnlyFromEnv } from "../shared/launch-env";
 import { verifiedSnapshot } from "./verified-snapshot";
 
@@ -164,7 +164,7 @@ export function createSshBridge(run = readViaSsh) {
 	// The authenticated SSH channel establishes the first AO identity. Keep
 	// the pin across disconnects for this app process, never on disk.
 	const pins = new Map<string, string>();
-	let selected: { key: string; sessions: HostSnapshot["sessions"]; endpointAgent?: string } | undefined;
+	let selected: { key: string; sessions: HostSnapshot["sessions"]; endpointAgent?: string; taskProject?: string } | undefined;
 	let generation = 0;
 	const disconnect = () => { generation++; selected = undefined; };
 	const pin = (target: unknown) => (isLocalTarget(target) ? pins.get(targetKey(target)) ?? null : null);
@@ -181,9 +181,10 @@ export function createSshBridge(run = readViaSsh) {
 			pins.set(key, data.hostId);
 			if (terminalReadOnlyFromEnv(process.env)) {
 				delete data.endpointAgent;
+				delete data.taskProject;
 				for (const session of data.sessions) delete session.manual;
 			}
-			selected = { key, sessions: structuredClone(data.sessions), endpointAgent: data.endpointAgent };
+			selected = { key, sessions: structuredClone(data.sessions), endpointAgent: data.endpointAgent, taskProject: data.taskProject };
 			return data;
 		} catch {
 			return null; // Do not expose stderr, agent details or arbitrary remote output.
@@ -199,7 +200,35 @@ export function createSshBridge(run = readViaSsh) {
 			|| pin(target) !== hostId || terminalReadOnlyFromEnv(process.env)) return null;
 		return endpointViaSsh(target, hostId, request, () => current === selected, launch);
 	};
-	return { read, pin, sessionFor, endpoint, disconnect };
+	let starting = false;
+	const task = async (target: unknown, hostId: string, projectId: string, requestId: string, launch = openTerminal): Promise<SshTaskReply | null> => {
+		const current = selected;
+		if (starting || !isLocalTarget(target) || current?.key !== targetKey(target) || !current.taskProject || current.taskProject !== projectId || pin(target) !== hostId || terminalReadOnlyFromEnv(process.env) || typeof requestId !== "string" || !/^[a-zA-Z0-9_-]{1,100}$/.test(requestId)) return null;
+		starting = true;
+		const call = streamInvocation(target, "ao remote-host task", { expectHost: hostId, projectId, requestId });
+		let child: TerminalProcess;
+		try { child = launch(call); } catch { starting = false; return null; }
+		child.onExit(() => {});
+		const timeout = setTimeout(() => child.kill(), 60000);
+		try {
+			if (!child.stdin || !child.stdout) return null;
+			child.stdin.end(call.request);
+			child.stdout.setEncoding("utf8");
+			let buffer = "";
+			for await (const chunk of child.stdout) {
+				buffer += chunk;
+				if (Buffer.byteLength(buffer) > sendLimit || current !== selected) return null;
+				if (!buffer.includes("\n")) continue;
+				const reply = JSON.parse(buffer);
+				if (reply.hostId !== hostId || reply.projectId !== projectId) return null;
+				if (typeof reply.code === "string" && /^[A-Z_]{1,80}$/.test(reply.code)) return { code: reply.code };
+				return typeof reply.sessionId === "string" && reply.sessionId.length <= sessionLimit && sessionId.test(reply.sessionId) ? { sessionId: reply.sessionId } : null;
+			}
+		} catch { /* No remote stderr or arbitrary data is returned. */ }
+		finally { clearTimeout(timeout); child.kill(); starting = false; }
+		return null;
+	};
+	return { read, pin, sessionFor, endpoint, task, disconnect };
 }
 
 export function createSshReader(run = readViaSsh) {
@@ -275,7 +304,7 @@ export function createSshTerminal(launch = openTerminal) {
 export function registerSshRead(
 	ipc: IpcMain,
 	shell: () => WebContents | null,
-	{ read, pin, sessionFor, endpoint, disconnect }: ReturnType<typeof createSshBridge> = createSshBridge(),
+	{ read, pin, sessionFor, endpoint, task, disconnect }: ReturnType<typeof createSshBridge> = createSshBridge(),
 	terminal = createSshTerminal(),
 ) {
 	const fromShell = (event: Pick<IpcMainEvent, "sender" | "senderFrame">) =>
@@ -289,6 +318,8 @@ export function registerSshRead(
 	});
 	ipc.handle("local-ssh:endpoint", (event, target, hostId, request, ...extra) =>
 		extra.length || !fromShell(event) ? null : endpoint(target, hostId, request));
+	ipc.handle("local-ssh:task", (event, target, hostId, projectId, requestId, ...extra) =>
+		extra.length || !fromShell(event) ? null : task(target, hostId, projectId, requestId));
 	ipc.handle("local-ssh:terminal", (event, target: unknown, session, mode, ...extra) => {
 		// The host relay bounds the session id the same way.
 		if (extra.length || !fromShell(event) || typeof session !== "string" || session.length > sessionLimit

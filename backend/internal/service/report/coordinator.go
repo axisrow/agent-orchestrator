@@ -58,6 +58,7 @@ type Delivery interface {
 
 // Coordinator delivers durable report batches to active orchestrators.
 type Coordinator struct {
+	progress   func(context.Context) (time.Duration, error)
 	store      DeliveryStore
 	delivery   Delivery
 	log        *slog.Logger
@@ -81,6 +82,7 @@ type Coordinator struct {
 
 // CoordinatorDeps configures durable scheduling and delivery.
 type CoordinatorDeps struct {
+	Progress   func(context.Context) (time.Duration, error)
 	Store      DeliveryStore
 	Delivery   Delivery
 	Now        func() time.Time
@@ -111,7 +113,7 @@ func NewCoordinator(d CoordinatorDeps) *Coordinator {
 	if d.Log == nil {
 		d.Log = slog.New(slog.DiscardHandler)
 	}
-	return &Coordinator{store: d.Store, delivery: d.Delivery, log: d.Log, now: d.Now, newToken: d.NewToken, retryDelay: d.RetryDelay, expiryAge: d.ExpiryAge, wake: make(chan struct{}, 1), injectedIdle: map[domain.SessionID]struct{}{}}
+	return &Coordinator{progress: d.Progress, store: d.Store, delivery: d.Delivery, log: d.Log, now: d.Now, newToken: d.NewToken, retryDelay: d.RetryDelay, expiryAge: d.ExpiryAge, wake: make(chan struct{}, 1), injectedIdle: map[domain.SessionID]struct{}{}}
 }
 
 // Wake asks the coordinator to inspect durable scheduling state.
@@ -138,6 +140,16 @@ func (c *Coordinator) run(ctx context.Context) {
 		if err != nil {
 			c.log.Warn("report: delivery cycle failed", "err", err)
 			delay = c.retryDelay
+		}
+		if c.progress != nil {
+			next, err := c.progress(ctx)
+			if err != nil {
+				c.log.Warn("report: progress check failed", "err", err)
+				next = c.retryDelay
+			}
+			if next >= 0 && (delay < 0 || next < delay) {
+				delay = next
+			}
 		}
 		if delay < 0 {
 			delay = time.Hour

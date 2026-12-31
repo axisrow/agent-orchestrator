@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -39,6 +41,10 @@ type ArtifactRecorder interface {
 
 // Service validates and creates durable worker reports.
 type Service struct {
+	progressMu sync.Mutex
+	// Zero invalidates the scheduler cache on startup and new progress.
+	progressScanAt time.Time
+
 	store     Store
 	now       func() time.Time
 	newID     func() string
@@ -66,7 +72,8 @@ func New(d Deps) *Service {
 	return &Service{store: d.Store, now: d.Now, newID: d.NewID, onCreated: d.OnCreated, artifacts: d.Artifacts}
 }
 
-// ListProject returns persisted report facts ordered by created_at then id,
+// ListProject orders by time then ID, preserving insertion order for tied
+// progress events after ordinary reports at the same instant,
 // with each report's outputs in persisted position order. It never claims,
 // acknowledges, schedules, or otherwise mutates report delivery state.
 func (s *Service) ListProject(ctx context.Context, projectID domain.ProjectID) ([]domain.ReportRecord, error) {
@@ -88,11 +95,19 @@ func (s *Service) ListProject(ctx context.Context, projectID domain.ProjectID) (
 	}
 	sort.SliceStable(reports, func(i, j int) bool {
 		if reports[i].CreatedAt.Equal(reports[j].CreatedAt) {
+			left, right := isProgress(reports[i].State, reports[i].Note), isProgress(reports[j].State, reports[j].Note)
+			if left || right {
+				return !left
+			}
 			return reports[i].ID < reports[j].ID
 		}
 		return reports[i].CreatedAt.Before(reports[j].CreatedAt)
 	})
 	return reports, nil
+}
+
+func isProgress(state domain.ReportState, note string) bool {
+	return state == domain.ReportCheckpoint && strings.HasPrefix(note, domain.ProgressPrefix)
 }
 
 // Create validates ownership and persists one pending report. Reports are
@@ -122,7 +137,39 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (domain.ReportR
 		return domain.ReportRecord{}, apierr.Invalid("REPORT_WORKER_REQUIRED", "Reports can only be created by worker sessions", nil)
 	}
 
+	progress := isProgress(input.State, input.Note)
+	if progress || input.RequestID != "" {
+		// The same key can be used by a progress or an ordinary report. Keep
+		// the durable lookup and any progress mutation in the same critical
+		// section so a conflicting keyed write cannot slip between them.
+		s.progressMu.Lock()
+		defer s.progressMu.Unlock()
+	}
+	var requestReportID string
+	if input.RequestID != "" {
+		// The unique ledger ID remains the final fence across daemon restarts.
+		requestReportID = fmt.Sprintf("rpt_%x", sha256.Sum256([]byte(string(session.ID)+"\x00"+input.RequestID)))
+		reader, ok := s.store.(interface {
+			GetReport(context.Context, string) (domain.ReportRecord, bool, error)
+		})
+		if !ok {
+			return domain.ReportRecord{}, errors.New("report: request lookup is required")
+		}
+		existing, found, err := reader.GetReport(ctx, requestReportID)
+		if err != nil {
+			return domain.ReportRecord{}, err
+		}
+		if found {
+			return reportReplay(existing, session, input, duration)
+		}
+	}
 	now := s.now().UTC()
+	if progress {
+		now, err = s.prepareProgress(ctx, input, session.ProjectID, now)
+		if err != nil {
+			return domain.ReportRecord{}, err
+		}
+	}
 	// Pull semantics (fork issue #242): a report lands in the recipient's
 	// mailbox immediately. The settle window is no longer a delivery delay —
 	// it survives only as the done row's durable settlement_deadline fact.
@@ -140,21 +187,18 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (domain.ReportR
 		rec.WaitCondition = input.WaitCondition
 		rec.WaitUntil = now.Add(duration)
 	}
-	if input.RequestID != "" {
-		// The unique ledger ID serializes concurrent retries across daemon restarts.
-		rec.ID = fmt.Sprintf("rpt_%x", sha256.Sum256([]byte(string(session.ID)+"\x00"+input.RequestID)))
+	if requestReportID != "" {
+		rec.ID = requestReportID
 	}
 	created, err := s.store.CreateReport(ctx, rec)
-	if input.RequestID != "" && errors.Is(err, domain.ErrReportExists) {
-		if created.SessionID != session.ID || created.ProjectID != session.ProjectID || created.State != rec.State ||
-			created.Note != rec.Note || created.Message != rec.Message || !slices.Equal(created.Outputs, rec.Outputs) ||
-			created.WaitCondition != rec.WaitCondition || (rec.State == domain.ReportWaiting && created.WaitUntil.Sub(created.CreatedAt) != duration) {
-			return domain.ReportRecord{}, apierr.Conflict("REPORT_REQUEST_CONFLICT", "Request ID already used for a different report", nil)
-		}
-		return created, nil
+	if requestReportID != "" && errors.Is(err, domain.ErrReportExists) {
+		return reportReplay(created, session, input, duration)
 	}
 	if err != nil {
 		return created, err
+	}
+	if progress {
+		s.progressScanAt = time.Time{}
 	}
 	if s.onCreated != nil {
 		s.onCreated(created)
@@ -170,4 +214,15 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (domain.ReportR
 		}
 	}
 	return created, nil
+}
+
+// reportReplay is shared by the early durable lookup and the storage-level
+// unique ID fence. A retry never replays progress or extends a wait deadline.
+func reportReplay(existing domain.ReportRecord, session domain.SessionRecord, input CreateInput, duration time.Duration) (domain.ReportRecord, error) {
+	if existing.SessionID != session.ID || existing.ProjectID != session.ProjectID || existing.State != input.State ||
+		existing.Note != input.Note || existing.Message != input.Message || !slices.Equal(existing.Outputs, input.Outputs) ||
+		existing.WaitCondition != input.WaitCondition || (input.State == domain.ReportWaiting && existing.WaitUntil.Sub(existing.CreatedAt) != duration) {
+		return domain.ReportRecord{}, apierr.Conflict("REPORT_REQUEST_CONFLICT", "Request ID already used for a different report", nil)
+	}
+	return existing, nil
 }

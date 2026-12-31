@@ -26,7 +26,8 @@ SELECT * FROM deliveries WHERE id = ?;
 SELECT * FROM report_outputs WHERE report_id = ? ORDER BY position;
 
 -- name: ListReportsBySession :many
-SELECT * FROM deliveries WHERE session_id = ? ORDER BY created_at, id;
+SELECT * FROM deliveries WHERE session_id = ?
+ORDER BY created_at, CASE WHEN state = 'checkpoint' AND worker_claim = '' AND note GLOB 'ao-progress/v1 *' THEN rowid END, id;
 
 -- name: ListReportedPRURLs :many
 SELECT o.reference FROM report_outputs o
@@ -35,7 +36,8 @@ WHERE r.session_id = ? AND o.kind = 'pr_created'
 ORDER BY r.created_at, r.id, o.position;
 
 -- name: ListReportsByProject :many
-SELECT * FROM deliveries WHERE project_id = ? ORDER BY created_at, id;
+SELECT * FROM deliveries WHERE project_id = ?
+ORDER BY created_at, CASE WHEN state = 'checkpoint' AND worker_claim = '' AND note GLOB 'ao-progress/v1 *' THEN rowid END, id;
 
 -- name: ListPendingDeliveryProjects :many
 -- Pull-semantics drain pass: every project currently holding unread report
@@ -196,3 +198,9 @@ WHERE kind = 'report'
     OR created_at <= sqlc.arg(age_cutoff)
   )
 ORDER BY project_id, created_at, id;
+
+-- name: ListProgressReports :many
+-- Only the explicit protocol and its durable deadline notices participate.
+SELECT * FROM deliveries
+WHERE kind = 'report' AND state = 'checkpoint' AND worker_claim = '' AND note GLOB 'ao-progress/v1 *'
+ORDER BY session_id, created_at, rowid;
