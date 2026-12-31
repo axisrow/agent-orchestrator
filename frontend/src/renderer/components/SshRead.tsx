@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useTranslation } from "react-i18next";
-import type { SshTarget, SshTerminalBridge } from "../../shared/host-snapshot";
+import type { SshReadFailure, SshTarget, SshTerminalBridge } from "../../shared/host-snapshot";
 import { useTerminalSession, type AttachableTerminal } from "../hooks/useTerminalSession";
 import { sshTerminalSocket } from "../lib/ssh-terminal-socket";
 import { createTerminalMux } from "../lib/terminal-mux";
@@ -24,6 +24,7 @@ export function SshForm() {
 	const navigate = useNavigate();
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState(false);
+	const [diagnostic, setDiagnostic] = useState<SshReadFailure["error"]>();
 	const [host, setHost] = useState("127.0.0.1");
 	useEffect(() => () => cancelSshRead(), []);
 	async function submit(event: FormEvent<HTMLFormElement>) {
@@ -32,11 +33,12 @@ export function SshForm() {
 		const fields = new FormData(event.currentTarget);
 		setBusy(true);
 		setError(false);
+		setDiagnostic(undefined);
 		const address = String(fields.get("host"));
 		const profile = fields.get("sshProfile") === "windows-pilot" ? "windows-pilot" : "pilot";
 		const data = await readSsh({ host: address, port: Number(fields.get("port")), user: String(fields.get("user")),
 			...(address === "127.0.0.1" ? {} : { profile }),
-		});
+		}, setDiagnostic);
 		if (data === undefined) return;
 		setBusy(false);
 		if (!data) setError(true);
@@ -55,7 +57,14 @@ export function SshForm() {
 				<label className="flex items-center gap-2"><input type="radio" name="sshProfile" value="pilot" defaultChecked />{t("home.sshHostUnix")}</label>
 				<label className="flex items-center gap-2"><input type="radio" name="sshProfile" value="windows-pilot" />{t("home.sshHostWindows")}</label>
 			</fieldset>}
-			{error && <p role="alert">{t("home.sshFailed")}</p>}
+			{error && <div role="alert" className="space-y-2">
+				<p>{t("home.sshFailed")}</p>
+				{diagnostic && <details open>
+					<summary className="cursor-pointer text-muted-foreground">{t("daemon.showDetails")}</summary>
+					<p className="text-xs text-muted-foreground">{t("daemon.details.code", { code: diagnostic.exitCode === undefined ? diagnostic.stage : `${diagnostic.stage} (${diagnostic.exitCode})` })}</p>
+					<p className="break-all font-mono text-xs">{diagnostic.details}</p>
+				</details>}
+			</div>}
 			<Button type="submit" className="justify-self-start" disabled={busy}>{busy ? t("common.loading") : t("cloudCredential.connect")}</Button>
 		</form>
 	);

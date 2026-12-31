@@ -264,7 +264,7 @@ it.each([undefined, "keychain", "session", "hostEnv"] as const)("keeps a credent
 	}
 	vi.stubEnv("AO_TERMINAL_READ_ONLY", "1");
 	try {
-		expect((await bridge.read(target))?.endpointAgent).toBeUndefined();
+		expect(await bridge.read(target)).toEqual(data);
 		expect(bridge.endpoint(target, data.hostId, request, disallowed)).toBeNull();
 	} finally { vi.unstubAllEnvs(); }
 });
@@ -275,7 +275,7 @@ it("keeps a view-only Desktop from starting a manual worker", async () => {
 		const bridge = createSshBridge(async () => JSON.stringify({ ...data, sessions: [
 			{ id: "s1", projectId: "p", manual: { worker: "s1", generation: "old", start: true } },
 		] }));
-		expect((await bridge.read(target))?.sessions[0]?.manual).toBeUndefined();
+		expect(await bridge.read(target)).toEqual({ ...data, sessions: [{ id: "s1", projectId: "p" }] });
 		expect(bridge.sessionFor(target, "s1")?.manual).toBeUndefined();
 	} finally { vi.unstubAllEnvs(); }
 });
@@ -464,6 +464,43 @@ it("never opens the remote SSH process without its existing trusted key and agen
 		invoke.mockClear();
 		await expect(readViaSsh(pilot, invoke)).rejects.toThrow("SSH agent unavailable");
 		expect(invoke).not.toHaveBeenCalled();
+	} finally { vi.unstubAllEnvs(); }
+});
+
+it("reports exact safe SSH failure details without command, stdout or secret stderr", async () => {
+	vi.stubEnv("SSH_AUTH_SOCK", "/fixture/private-agent-socket");
+	try {
+		const message = `ssh: connect to host ${pilot.host} port ${pilot.port}: Operation timed out`;
+		const invoke = vi.fn().mockResolvedValueOnce({ stdout: "trusted", stderr: "" }).mockRejectedValueOnce({
+			code: 255, message: "private command with token=secret", stdout: "secret stdout",
+			stderr: `${message}\nAuthorization: Bearer secret\nssh: connect to host attacker.example port 22: Operation timed out\n`,
+		});
+		const read = createSshReader(target => readViaSsh(target, invoke));
+		expect(await read(pilot)).toEqual({ error: { stage: "ssh", exitCode: 255, details: message } });
+		expect(invoke).toHaveBeenCalledTimes(2);
+	} finally { vi.unstubAllEnvs(); }
+});
+
+it("distinguishes missing trust, host verification and public-key rejection; blank or unknown remote errors remain generic", async () => {
+	vi.stubEnv("SSH_AUTH_SOCK", "/fixture/agent");
+	try {
+		const knownHosts = snapshotInvocation(pilot).knownHosts;
+		const invoke = vi.fn();
+		const read = createSshReader(target => readViaSsh(target, invoke));
+		invoke.mockRejectedValueOnce({ code: 255, stderr: `Cannot stat ${knownHosts}: No such file or directory\r\n` });
+		expect(await read(pilot)).toEqual({ error: { stage: "ssh-keygen", exitCode: 255, details: "Cannot stat ~/.ssh/known_hosts: No such file or directory" } });
+		invoke.mockRejectedValueOnce({ code: 1, stderr: "" });
+		expect(await read(pilot)).toEqual({ error: { stage: "ssh-keygen", exitCode: 1, details: "Host key not found in ~/.ssh/known_hosts." } });
+		for (const details of ["Host key verification failed.", `${pilot.user}@${pilot.host}: Permission denied (publickey).`]) {
+			invoke.mockResolvedValueOnce({ stdout: "trusted", stderr: "" }).mockRejectedValueOnce({ code: 255, stderr: details + "\n" });
+			expect(await read(pilot)).toEqual({ error: { stage: "ssh", exitCode: 255, details } });
+		}
+		for (const stderr of ["", "token=private", "x".repeat(5000)]) {
+			invoke.mockResolvedValueOnce({ stdout: "trusted", stderr: "" }).mockRejectedValueOnce({ code: 255, stderr });
+			expect(await read(pilot)).toBeNull();
+		}
+		vi.stubEnv("SSH_AUTH_SOCK", "");
+		expect(await read(pilot)).toEqual({ error: { stage: "agent", details: "SSH agent unavailable" } });
 	} finally { vi.unstubAllEnvs(); }
 });
 

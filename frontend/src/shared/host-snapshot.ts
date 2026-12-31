@@ -36,7 +36,11 @@ export interface SshTarget {
 	profile?: "pilot" | "windows-pilot";
 }
 
-export type ReadSshHost = (target: SshTarget) => Promise<HostSnapshot | null>;
+export interface SshReadFailure {
+	error: { stage: "agent" | "ssh-keygen" | "ssh"; exitCode?: number; details: string };
+}
+
+export type ReadSshHost = (target: SshTarget) => Promise<HostSnapshot | SshReadFailure | null>;
 
 export type EndpointInput = components["schemas"]["SetAgentEndpointRequest"];
 export type EndpointStatus = components["schemas"]["AgentEndpointStatus"];

@@ -129,3 +129,23 @@ it("selects the fixed Windows read-only pilot only when Windows is explicitly se
 		window.ao = previous;
 	}
 });
+
+
+it("shows the original safe timeout detail in the actual SSH dialog and keeps generic fallback", async () => {
+	const previous = window.ao;
+	const details = "ssh: connect to host qa.example.invalid port 2222: Operation timed out";
+	const readSshHost = vi.fn().mockResolvedValueOnce({ error: { stage: "ssh", exitCode: 255, details } }).mockResolvedValueOnce(null);
+	try {
+		window.ao = { ...previous!, readSshHost };
+		openSetup(false);
+		fireEvent.change(screen.getByLabelText("Host"), { target: { value: "qa.example.invalid" } });
+		fireEvent.change(screen.getByLabelText("Port"), { target: { value: "2222" } });
+		fireEvent.change(screen.getByLabelText("User"), { target: { value: "fixture" } });
+		fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+		expect(await screen.findByText(details)).toBeVisible();
+		expect(screen.getByRole("alert")).toHaveTextContent("SSH");
+		fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+		await vi.waitFor(() => expect(screen.queryByText(details)).not.toBeInTheDocument());
+		expect(await screen.findByRole("alert")).toHaveTextContent("SSH");
+	} finally { window.ao = previous; }
+});

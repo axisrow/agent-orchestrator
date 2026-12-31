@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import type { IpcMain, IpcMainEvent, WebContents } from "electron";
-import { isQaShellId, type EndpointReply, type EndpointRequest, type HostSnapshot, type ManualClaudeTarget, type SshTarget, type SshTaskReply } from "../shared/host-snapshot";
+import { isQaShellId, type EndpointReply, type EndpointRequest, type HostSnapshot, type ManualClaudeTarget, type SshReadFailure, type SshTarget, type SshTaskReply } from "../shared/host-snapshot";
 import { terminalReadOnlyFromEnv } from "../shared/launch-env";
 import { verifiedSnapshot } from "./verified-snapshot";
 
@@ -86,12 +86,47 @@ export function snapshotInvocation(target: SshTarget) {
 	};
 }
 
+class SshDiagnostic extends Error {
+	constructor(readonly failure: SshReadFailure["error"]) { super(failure.details); }
+}
+
+// Only recognize bounded, exact OpenSSH diagnostics about the selected target.
+// A remote command may write arbitrary stderr, including credentials. Never
+// forward that text, err.message (which contains argv), stdout, or environment.
+function sshDiagnostic(error: unknown, stage: "ssh-keygen" | "ssh", target: SshTarget, knownHosts: string): SshDiagnostic | undefined {
+	if (!error || typeof error !== "object") return;
+	const { code, stderr } = error as { code?: unknown; stderr?: unknown };
+	if (typeof stderr !== "string" || stderr.length > 4096 || typeof code !== "number") return;
+	const lines = stderr.split(/\r?\n/);
+	let details: string | undefined;
+	if (stage === "ssh-keygen") {
+		if (code === 1 && !stderr.trim()) details = "Host key not found in ~/.ssh/known_hosts.";
+		else if (code === 255) for (const reason of ["No such file or directory", "Permission denied"]) {
+			if (lines.includes(`Cannot stat ${knownHosts}: ${reason}`)) details = `Cannot stat ~/.ssh/known_hosts: ${reason}`;
+		}
+	} else if (stage === "ssh" && code === 255) {
+		const allowed = new Set([
+			"Host key verification failed.",
+			`${target.user}@${target.host}: Permission denied (publickey).`,
+			...["Operation timed out", "Connection timed out", "Connection refused", "No route to host", "Network is unreachable", "Operation not permitted"].map(reason =>
+				`ssh: connect to host ${target.host} port ${target.port}: ${reason}`),
+			...["nodename nor servname provided, or not known", "Name or service not known", "Temporary failure in name resolution"].map(reason =>
+				`ssh: Could not resolve hostname ${target.host}: ${reason}`),
+		]);
+		details = lines.find(line => allowed.has(line));
+	}
+	return details ? new SshDiagnostic({ stage, exitCode: code, details }) : undefined;
+}
+
 export async function readViaSsh(target: SshTarget, invoke = execute) {
-	const { keyCheck, options, args } = snapshotInvocation(target);
-	if (!options.env.SSH_AUTH_SOCK) throw new Error("SSH agent unavailable");
-	await invoke("/usr/bin/ssh-keygen", keyCheck, options);
-	const { stdout } = await invoke("/usr/bin/ssh", args, options);
-	return stdout;
+	const { keyCheck, options, args, knownHosts } = snapshotInvocation(target);
+	if (!options.env.SSH_AUTH_SOCK) throw new SshDiagnostic({ stage: "agent", details: "SSH agent unavailable" });
+	try { await invoke("/usr/bin/ssh-keygen", keyCheck, options); }
+	catch (error) { throw sshDiagnostic(error, "ssh-keygen", target, knownHosts) ?? error; }
+	try {
+		const { stdout } = await invoke("/usr/bin/ssh", args, options);
+		return stdout;
+	} catch (error) { throw sshDiagnostic(error, "ssh", target, knownHosts) ?? error; }
 }
 
 type TerminalProcess = {
@@ -230,8 +265,9 @@ export function createSshBridge(run = readViaSsh) {
 			if (isLocalTarget(target)) delete data.shells;
 			selected = { key, sessions: structuredClone(data.sessions), shells: structuredClone(data.shells), endpointAgent: data.endpointAgent, taskProject: data.taskProject };
 			return data;
-		} catch {
-			return null; // Do not expose stderr, agent details or arbitrary remote output.
+		} catch (error) {
+			// Only locally classified, allowlisted diagnostics cross the IPC boundary.
+			return generation === connection && error instanceof SshDiagnostic ? { error: error.failure } : null;
 		} finally {
 			busy = false;
 		}

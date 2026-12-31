@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { disconnectSsh, readSsh, useSshRead } from "./ssh-read";
-import type { HostSnapshot } from "../../shared/host-snapshot";
+import type { HostSnapshot, SshReadFailure } from "../../shared/host-snapshot";
 
 it("drops cached projects and ignores late reads after disconnect", async () => {
 	const target = { host: "127.0.0.1", port: 22, user: "fixture" };
@@ -20,4 +20,25 @@ it("drops cached projects and ignores late reads after disconnect", async () => 
 		window.ao = original;
 		disconnectSsh();
 	}
+});
+
+
+it("reports only a current diagnostic and never stores it as an authenticated snapshot", async () => {
+	const target = { host: "127.0.0.1", port: 22, user: "fixture" };
+	const diagnostic: SshReadFailure = { error: { stage: "ssh", exitCode: 255, details: "Host key verification failed." } };
+	const pending = Promise.withResolvers<SshReadFailure>();
+	const original = window.ao;
+	const onError = vi.fn();
+	try {
+		window.ao = { ...original!, readSshHost: vi.fn().mockResolvedValueOnce(diagnostic).mockReturnValueOnce(pending.promise) };
+		expect(await readSsh(target, onError)).toBeNull();
+		expect(onError).toHaveBeenCalledExactlyOnceWith(diagnostic.error);
+		expect(useSshRead.getState().current).toBeNull();
+		onError.mockClear();
+		const request = readSsh(target, onError);
+		disconnectSsh();
+		pending.resolve(diagnostic);
+		expect(await request).toBeUndefined();
+		expect(onError).not.toHaveBeenCalled();
+	} finally { window.ao = original; disconnectSsh(); }
 });
