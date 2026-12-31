@@ -105,6 +105,8 @@ type ReviewerPromptReadinessProvider interface {
 // the reviewer needs are passed explicitly here (and embedded in the prompt /
 // message), never through environment variables.
 type ReviewInvocation struct {
+	// Standalone reviews read an AO-supplied comparison and need no SCM tools.
+	Standalone bool
 	// ReviewerID is a stable id for the reviewer's runtime instance (pane,
 	// native session id), derived from the worker session.
 	ReviewerID string

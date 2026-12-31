@@ -174,6 +174,7 @@ type AppSetting struct {
 	CodexProxyURL      string
 	ProcessInventory   int64
 	ScmProxyURL        string
+	BackgroundCI       bool
 }
 
 type Automation struct {
@@ -211,6 +212,38 @@ type AutomationRun struct {
 type AwakeState struct {
 	ID       int64
 	Document string
+}
+
+type BatchIntakeItem struct {
+	ID                   domain.BatchIntakeItemID
+	BatchID              string
+	ProjectID            domain.ProjectID
+	SpawnClientRequestID string
+	Prompt               string
+	SessionID            *domain.SessionID
+	Status               domain.BatchIntakeStatus
+	AttemptCount         int64
+	ClaimedAt            sql.NullTime
+	LeaseExpiresAt       sql.NullTime
+	FinishedAt           sql.NullTime
+	ErrorMessage         sql.NullString
+	CreatedAt            time.Time
+	UpdatedAt            time.Time
+}
+
+type BatchIntakePlanFact struct {
+	ItemID         string
+	Repository     string
+	Revision       string
+	Harness        string
+	Provider       string
+	Account        string
+	AllowedHosts   string
+	Needs          string
+	SpawnIssue     string
+	Worktree       string
+	Heavy          int64
+	UnknownOutcome int64
 }
 
 type ChangeLog struct {
@@ -613,9 +646,65 @@ type PRReviewThread struct {
 	UpdatedAt    time.Time
 }
 
+type PRSubscription struct {
+	ID           string
+	SessionID    domain.SessionID
+	PRURL        string
+	PRNumber     int64
+	EventsJson   string
+	Note         string
+	HeadSha      string
+	BaselineJson string
+	Status       domain.PRSubscriptionStatus
+	FiredEvent   domain.PRSubscriptionEvent
+	FiredSummary string
+	CreatedAt    time.Time
+	ClosedAt     sql.NullTime
+}
+
 type PRURLAlias struct {
 	AliasURL     string
 	CanonicalURL string
+}
+
+type PassportCapture struct {
+	Worker string
+	Turn   string
+}
+
+type PassportEvent struct {
+	Seq            int64
+	SessionID      string
+	RunID          string
+	TaskID         string
+	Harness        string
+	RequestedModel string
+	Effort         string
+	RouteHost      string
+	RouteModel     string
+	TurnID         string
+}
+
+type PassportHead struct {
+	PRURL      string
+	HeadSha    string
+	SessionID  string
+	ThroughSeq int64
+	UsageJson  string
+}
+
+type PassportMerge struct {
+	PRURL   string
+	HeadSha string
+	Actor   string
+}
+
+type PassportReview struct {
+	PRURL     string
+	ReviewID  string
+	TargetSha string
+	Author    string
+	State     string
 }
 
 type Project struct {
@@ -682,6 +771,11 @@ type Review struct {
 	IsArchived             bool
 }
 
+type ReviewBotState struct {
+	Scope   string
+	Payload string
+}
+
 type ReviewRun struct {
 	ID                string
 	ReviewID          string
@@ -700,6 +794,8 @@ type ReviewRun struct {
 	TriggerSource     domain.ReviewTriggerSource
 	GithubReviewState string
 	PublishAttempts   int64
+	StartedAt         sql.NullTime
+	PickupWaitSince   sql.NullTime
 	Findings          string
 	PublishState      string
 	PublishError      string
@@ -788,6 +884,7 @@ type Session struct {
 	ProviderBaseURL                  string
 	ProviderModel                    string
 	ProvisionAttempts                sql.NullString
+	TaskRole                         domain.TaskRole
 }
 
 type SessionAgentAccount struct {
@@ -881,6 +978,14 @@ type ShellTerminal struct {
 	SessionID                 sql.NullString
 	Transient                 bool
 	PreviewCapabilityVerifier string
+}
+
+type StandaloneReview struct {
+	ID      string
+	PRURL   string
+	HeadSha string
+	BaseSha string
+	Payload string
 }
 
 type TelemetryEvent struct {

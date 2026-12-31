@@ -131,7 +131,7 @@ func (p *Plugin) GetLaunchCommand(ctx context.Context, cfg ports.LaunchConfig) (
 	}
 
 	var providerArgs []string
-	if err := appendSessionHookFlags(&providerArgs); err != nil {
+	if err := appendSessionHookFlags(&providerArgs, cfg.Permissions); err != nil {
 		return nil, err
 	}
 	appendTerminalCompatibilityFlags(&providerArgs)
@@ -170,7 +170,7 @@ func (p *Plugin) GetRestoreCommand(ctx context.Context, cfg ports.RestoreConfig)
 	}
 
 	var providerArgs []string
-	if err := appendSessionHookFlags(&providerArgs); err != nil {
+	if err := appendSessionHookFlags(&providerArgs, cfg.Permissions); err != nil {
 		return nil, false, err
 	}
 	appendTerminalCompatibilityFlags(&providerArgs)
@@ -621,11 +621,11 @@ func DoctorLaunchProbes() [][]string {
 	overrideProbe := []string{"features", "list"}
 	appendNoUpdateCheckFlag(&overrideProbe)
 	appendHideRateLimitNudgeFlag(&overrideProbe)
-	if err := appendSessionHookFlags(&overrideProbe); err != nil {
+	if err := appendSessionHookFlags(&overrideProbe, ports.PermissionModeDefault); err != nil {
 		// The probe only asks Codex to parse the hook config; a bare fallback
 		// keeps that diagnostic available if the current executable cannot be
 		// resolved, while real session launches fail closed above.
-		appendSessionHookFlagsForExecutable(&overrideProbe, "ao")
+		appendSessionHookFlagsForExecutable(&overrideProbe, "ao", ports.PermissionModeDefault)
 	}
 	appendWorkspaceTrustFlag(&overrideProbe, os.TempDir())
 	return [][]string{flagProbe, overrideProbe}

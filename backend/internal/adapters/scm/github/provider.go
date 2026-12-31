@@ -164,6 +164,11 @@ func (p *Provider) Observe(ctx context.Context, prURL string) (ports.PRObservati
 	out.CI = ciSummaryFromGraphQL(gq)
 	out.Review = reviewDecisionFromGraphQL(gq)
 	out.Mergeability = mergeabilityFromGraphQL(gq, rest, out.CI, out.Review)
+	// Raw provider mergeability rides along so the lifecycle merge-conflict
+	// re-arm can read "blocked/unknown but provider-confirmed clean" (upstream
+	// #13524): the synthesized state alone must not decide a conflict ended.
+	out.ProviderMergeable = str(gq["mergeable"])
+	out.ProviderMergeStateStatus = firstNonEmpty(str(gq["mergeStateStatus"]), rest.MergeableState)
 	out.Checks = checksFromGraphQL(gq, rest.Head.SHA)
 	out.Comments = commentsFromGraphQL(gq)
 
@@ -269,7 +274,7 @@ const prObservationQuery = `query($owner:String!,$repo:String!,$number:Int!){
           contexts(first:CONTEXT_LIMIT){
             nodes{
               __typename
-              ... on CheckRun  { name status conclusion detailsUrl url databaseId }
+              ... on CheckRun  { name status conclusion detailsUrl url databaseId checkSuite{ workflowRun{ event runNumber runAttempt workflow{ databaseId } } } }
               ... on StatusContext { context state targetUrl }
             }
             pageInfo{ hasNextPage }
@@ -433,19 +438,97 @@ func ciStateFromContextNodes(rawNodes []map[string]any) domain.CIState {
 	}
 }
 
+// workflowRunIdentity is the workflow-run coordinate a CheckRun belongs to:
+// the workflow's database ID plus the event that triggered the run. Only a
+// complete coordinate can be matched to its reruns.
+type workflowRunIdentity struct {
+	workflowID int64
+	event      string
+}
+
+// workflowRunOf extracts a CheckRun's workflow-run coordinate, run number, and
+// run attempt. A StatusContext, or a CheckRun without complete run metadata
+// (another app, or a token without Actions access), reports ok=false: it can't
+// be safely matched to its reruns and must always be kept.
+func workflowRunOf(n map[string]any) (workflowRunIdentity, float64, float64, bool) {
+	if str(n["__typename"]) != "CheckRun" {
+		return workflowRunIdentity{}, 0, 0, false
+	}
+	suite, _ := n["checkSuite"].(map[string]any)
+	run, _ := suite["workflowRun"].(map[string]any)
+	workflow, _ := run["workflow"].(map[string]any)
+	id := int64(num(workflow["databaseId"]))
+	runNumber, runAttempt := num(run["runNumber"]), num(run["runAttempt"])
+	event := str(run["event"])
+	if id <= 0 || runNumber <= 0 || runAttempt <= 0 || event == "" || checkNodeName(n) == "" {
+		return workflowRunIdentity{}, 0, 0, false
+	}
+	return workflowRunIdentity{workflowID: id, event: event}, runNumber, runAttempt, true
+}
+
+// dropSupersededWorkflowRuns removes check runs that a newer run of the same
+// workflow and event, or a newer attempt of the same job within that run,
+// superseded on this commit (upstream #13718). statusCheckRollup keeps every
+// workflow run on the SHA — one cancelled when the workflow re-ran, a failed
+// attempt before a green rerun — and the aggregate counts them, so a job that
+// exists only in a superseded run (a gate retired from the workflow, a
+// path-filtered matrix that shrank) would otherwise survive the name-based
+// collapse below and pin the verdict on failing or unknown while its
+// replacement run decides. Runs without complete workflow metadata are always
+// kept (see workflowRunOf): conservative on unknown.
+func dropSupersededWorkflowRuns(rawNodes []map[string]any) []map[string]any {
+	type attemptKey struct {
+		id   workflowRunIdentity
+		name string
+	}
+	newestRun := make(map[workflowRunIdentity]float64, len(rawNodes))
+	for _, n := range rawNodes {
+		id, run, _, ok := workflowRunOf(n)
+		if !ok {
+			continue
+		}
+		if cur, seen := newestRun[id]; !seen || run > cur {
+			newestRun[id] = run
+		}
+	}
+	newestAttempt := make(map[attemptKey]float64, len(rawNodes))
+	for _, n := range rawNodes {
+		id, run, attempt, ok := workflowRunOf(n)
+		if !ok || run != newestRun[id] {
+			continue
+		}
+		key := attemptKey{id: id, name: checkNodeName(n)}
+		if cur, seen := newestAttempt[key]; !seen || attempt > cur {
+			newestAttempt[key] = attempt
+		}
+	}
+	out := make([]map[string]any, 0, len(rawNodes))
+	for _, n := range rawNodes {
+		id, run, attempt, ok := workflowRunOf(n)
+		if ok && (run != newestRun[id] || attempt != newestAttempt[attemptKey{id: id, name: checkNodeName(n)}]) {
+			continue
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
 // latestRunNodesByName projects rollup context nodes onto the view GitHub's
-// check UI renders: one entry per check name — the latest run. The latest
-// run is the freshest by startedAt (issue #397: rerun semantics follow run
-// recency, and a run queued early can start late enough to invert the id
-// order); runs with equal or missing startedAt fall back to the greater
-// CheckRun databaseId (re-running creates a new run with a new id), and a
-// full tie keeps the later list position (reruns follow their superseded
-// runs in connection order). StatusContext rows are unique per name by
-// construction and pass through.
+// check UI renders: one entry per check name — the latest run. Runs superseded
+// by workflow-run identity are dropped first (see
+// dropSupersededWorkflowRuns); the remaining same-name collisions resolve by
+// recency: the latest run is the freshest by startedAt (issue #397: rerun
+// semantics follow run recency, and a run queued early can start late enough
+// to invert the id order); runs with equal or missing startedAt fall back to
+// the greater CheckRun databaseId (re-running creates a new run with a new
+// id), and a full tie keeps the later list position (reruns follow their
+// superseded runs in connection order). StatusContext rows are unique per
+// name by construction and pass through.
 // Template-placeholder rows (issue #230, BeamCraft#415) are dropped: GitHub's
 // own UI never renders them. The result keeps first-seen order and shares
 // the input node maps.
 func latestRunNodesByName(rawNodes []map[string]any) []map[string]any {
+	rawNodes = dropSupersededWorkflowRuns(rawNodes)
 	latest := make(map[string]map[string]any, len(rawNodes))
 	order := make([]string, 0, len(rawNodes))
 	for _, n := range rawNodes {

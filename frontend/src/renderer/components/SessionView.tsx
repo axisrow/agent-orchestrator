@@ -1,3 +1,4 @@
+import { reportNavigationFailure } from "../lib/navigation-failure";
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Loader2, PanelRight, Plus } from "lucide-react";
 import { useBlocker } from "@tanstack/react-router";
@@ -347,6 +348,25 @@ function CloudInterfaceSwitchLoader({ target }: { target: "chat" | "tui" }) {
 				<span className="text-sm">{label}</span>
 			</div>
 		</div>
+	);
+}
+
+function TurnRefusalStatus({ failure }: { failure: components["schemas"]["DomainTurnFailure"] }) {
+	const { t, i18n } = useTranslation();
+	const label = failure.reason === "rate_limit" ? t("session.refusal.rateLimit")
+		: failure.reason === "usage_limit" ? t("chat.usageLimit.title")
+		: failure.reason === "model_unavailable" ? t("session.refusal.modelUnavailable")
+		: t("session.refusal.unknown");
+	const reset = failure.reason === "usage_limit" && failure.resetAt ? Date.parse(failure.resetAt) : NaN;
+	return (
+		<p role="status" className="shrink-0 px-4 py-2 text-xs text-foreground">
+			{failure.code}{failure.providerCode ? ` · ${failure.providerCode}` : ""} · {label}
+			{reset > Date.parse(failure.at) && (
+				<> · {t("session.refusal.reset", {
+					time: new Intl.DateTimeFormat(i18n.language, { dateStyle: "medium", timeStyle: "short" }).format(reset),
+				})}</>
+			)}
+		</p>
 	);
 }
 
@@ -1592,14 +1612,16 @@ export function SessionView({ sessionId, cloudOrgId, projectId, hostId }: Sessio
 		setHandoffDialogOpen(false);
 	}, [sessionId]);
 
+	const visibleTerminalKind = reviewerChatId || (reviewerStartingSelected && reviewerStarting) ? "reviewer" : routedTerminalTarget.kind;
+
 	// The pane shows one terminal at a time, so selecting a shell or the reviewer
 	// takes the agent's terminal off screen while the route still points here.
 	// Publish which one is showing: the notification runtime lives outside this
 	// subtree and must not treat "on the session route" as "watching the agent".
 	useEffect(() => {
-		setVisibleTerminalKind(uiSessionId, reviewerChatId || (reviewerStartingSelected && reviewerStarting) ? "reviewer" : routedTerminalTarget.kind);
+		setVisibleTerminalKind(uiSessionId, visibleTerminalKind);
 		return () => clearVisibleTerminalKind(uiSessionId);
-	}, [clearVisibleTerminalKind, reviewerChatId, reviewerStarting, reviewerStartingSelected, routedTerminalTarget.kind, uiSessionId, setVisibleTerminalKind]);
+	}, [clearVisibleTerminalKind, visibleTerminalKind, uiSessionId, setVisibleTerminalKind]);
 
 	const prepareFilesInspector = useCallback(() => {
 		if (browserOnly) return;
@@ -1971,6 +1993,12 @@ export function SessionView({ sessionId, cloudOrgId, projectId, hostId }: Sessio
 		const groupWidth = sessionSplitRef.current?.clientWidth || window.innerWidth;
 		startTerminalLiveResize("expanded", topbarSecondaryLabelMode(groupWidth));
 	}, [hasInspector, isInspectorOpen, uiSessionId, sizing, startTerminalLiveResize]);
+
+	const unavailable = !session && (hostId ? !remoteSessionQuery.isLoading : !workspaceQuery.isLoading && !workspaceSessionQuery.isLoading && !cloudSessionResolving);
+	useEffect(() => {
+		if (unavailable) reportNavigationFailure({ source: "deep-link", route: "session", reason: "target-unavailable" });
+	}, [unavailable]);
+
 	useEffect(() => {
 		if (!hasInspector) {
 			inspectorMotionReadyRef.current = null;
@@ -1981,11 +2009,21 @@ export function SessionView({ sessionId, cloudOrgId, projectId, hostId }: Sessio
 			inspectorMotionReadyRef.current = null;
 		};
 	}, [hasInspector, uiSessionId]);
+	// Direct reads retain terminated sessions after their project leaves the
+	// active list. Gate both terminal and chat, including already-open tabs.
+	if (session && terminated && !hostId && !session.cloud && session.workspaceId &&
+		(workspaceQuery.isError || !workspaces.some((workspace) => workspace.kind !== "cloud" && workspace.id === session.workspaceId))) {
+		return (
+			<div className="grid h-full place-items-center p-6 text-center font-mono text-xs text-passive" role="status">
+				{workspaceQuery.isLoading ? t("common.loading") : t("session.projectUnavailable")}
+			</div>
+		);
+	}
 	// A Cloud tab may arrive before the paginated workspace cache contains its
 	// row. Keep the session surface (and its switch control) mounted while the
 	// direct control-plane lookup is in flight; only show "not found" after
 	// both sources have settled.
-	if (!session && (hostId ? !remoteSessionQuery.isLoading : !workspaceQuery.isLoading && !workspaceSessionQuery.isLoading && !cloudSessionResolving)) {
+	if (unavailable) {
 		const remoteCode = hostId && remoteSessionQuery.error ? apiErrorCode(remoteSessionQuery.error) : undefined;
 		const remoteError = hostId ? t(remoteCode === "BAD_PASSWORD" ? "remote.hostUnauthorized"
 			: remoteCode === "HOST_API_INCOMPATIBLE" ? "remote.hostIncompatible"
@@ -2032,6 +2070,9 @@ export function SessionView({ sessionId, cloudOrgId, projectId, hostId }: Sessio
 							className="relative z-chrome flex h-inspector-tabs w-full shrink-0 overflow-hidden"
 							data-testid="session-topbar-host"
 						/>
+						{!terminated && visibleTerminalKind === "worker" && !fileTabs.activePath && session?.turnFailure?.code === 429 && (
+							<TurnRefusalStatus failure={session.turnFailure} />
+						)}
 						<div className="relative min-h-0 flex-1" ref={bindHandoffDialogContainer}>
 							{isCloudPausedStage(cloudStage) ? <CloudPausedStatus stage={cloudStage} /> : null}
 							{/* In Chat, a failed checkout or Setup shows in the conversation, as a failed local start does. */}

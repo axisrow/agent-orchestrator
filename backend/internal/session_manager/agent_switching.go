@@ -1249,6 +1249,9 @@ func (m *Manager) prepareTargetActivation(ctx context.Context, store ports.Agent
 		return preparedTargetActivation{}, fmt.Errorf("target config: %w", err)
 	}
 	env := m.runtimeEnv(rec.ID, rec.ProjectID, rec.IssueID, mergeEnv(project.Config.Env, config.Env))
+	if err := m.applyLaunchProvider(ctx, env, project, rec.Kind, harness, config); err != nil {
+		return preparedTargetActivation{}, err
+	}
 	pinRuntimePermissionEnv(env, config.Permissions)
 	m.augmentAgentRuntimeEnv(agent, env)
 	if validator, ok := agent.(ports.AgentLaunchAuthValidator); ok {

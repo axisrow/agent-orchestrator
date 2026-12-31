@@ -53,7 +53,9 @@ import { restartProjectOrchestrator } from "../lib/restart-orchestrator";
 import { captureOrchestratorReplacementFailure } from "../lib/orchestrator-replacement-telemetry";
 import { applyDocumentTheme, applyDocumentThemeStyle } from "../lib/theme";
 import { applyWindowTranslucency } from "../lib/window-translucency";
+import { QA_PREVIEW_NAME } from "../../../qa-preview-config";
 import { aoBridge } from "../lib/bridge";
+import { SshForm } from "../components/SshRead";
 import { handleModifierLinkClick } from "../lib/external-link-policy";
 import { recordProjectOpened } from "../lib/project-history";
 import { cn } from "../lib/utils";
@@ -101,6 +103,7 @@ export const Route = createFileRoute("/_shell")({
 	// children); pairs with the router's defaultPreload: "intent" so a hovered
 	// nav target is warm before the click.
 	loader: async ({ context }) => {
+		if (aoBridge.launch?.qaSshOnly) return;
 		await refreshDaemonStatus().catch(() => undefined);
 		if (!usesPreviewWorkspaceData && !hasTrustedApiBaseUrl()) return;
 		// Fresh on navigation, but deduped: a hover preload followed by its click,
@@ -120,10 +123,27 @@ export const Route = createFileRoute("/_shell")({
 });
 
 function ShellLayoutWithSettings() {
+	if (aoBridge.launch?.qaSshOnly) return <SshPreview />;
 	return (
 		<SettingsProvider>
 			<ShellLayout />
 		</SettingsProvider>
+	);
+}
+
+function SshPreview() {
+	const matchRoute = useMatchRoute();
+	return (
+		<div className="flex h-screen flex-col bg-background text-foreground">
+			<header className="flex h-11 shrink-0 items-center justify-center border-b text-sm font-medium [-webkit-app-region:drag]">
+				{QA_PREVIEW_NAME}
+			</header>
+			<div className="min-h-0 flex-1">
+				{matchRoute({ to: "/ssh/$sshHost" }) ? <Outlet /> : (
+					<div className="mx-auto mt-24 max-w-md px-6"><SshForm /></div>
+				)}
+			</div>
+		</div>
 	);
 }
 
@@ -1300,6 +1320,7 @@ const replacementErrorCount = Object.keys(orchestratorReplacementErrors).length;
 	const shellContextValue = useMemo(
 		() => ({
 			daemonStatus,
+			remoteHosts,
 			workspaceStartupState,
 			cloneProject,
 			createProject,
@@ -1312,6 +1333,7 @@ const replacementErrorCount = Object.keys(orchestratorReplacementErrors).length;
 			cloneProject,
 			createProject,
 			daemonStatus,
+			remoteHosts,
 			initializeProjectRepository,
 			openProjectSettings,
 			openProject,
