@@ -1074,6 +1074,8 @@
 	"pr.card.aoReviewApproved": "AO review: approved",
 	"pr.card.aoReviewChangesRequested": "AO review: changes requested",
 	"pr.card.aoReviewOutdated": "AO review outdated",
+	"pr.card.aoReviewFailed": "AO review: failed",
+	"pr.card.aoReviewCancelled": "AO review: cancelled",
 	"pr.card.aoReviewStalled": "AO review: stalled",
 	"pr.card.aoReviewQueued": "AO review: queued",
 	"pr.card.aoReviewRunning": "AO review: running",

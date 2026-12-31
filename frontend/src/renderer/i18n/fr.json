@@ -1107,6 +1107,8 @@
 	"pr.card.aoReviewApproved": "Revue AO : approuvée",
 	"pr.card.aoReviewChangesRequested": "Revue AO : modifications demandées",
 	"pr.card.aoReviewOutdated": "Revue AO obsolète",
+	"pr.card.aoReviewFailed": "Revue AO : échec",
+	"pr.card.aoReviewCancelled": "Revue AO : annulée",
 	"pr.card.aoReviewStalled": "Revue AO : bloquée",
 	"pr.card.aoReviewQueued": "Revue AO : en attente",
 	"pr.card.aoReviewRunning": "Revue AO : en cours",
