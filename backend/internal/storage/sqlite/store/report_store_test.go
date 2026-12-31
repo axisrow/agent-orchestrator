@@ -2,11 +2,16 @@ package store_test
 
 import (
 	"context"
+	"errors"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
+	reportsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/report"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
 )
 
@@ -71,6 +76,227 @@ func TestReportStorePersistsOutputsAndDeadlinesAcrossRestart(t *testing.T) {
 	}
 	if reportEvents != 1 {
 		t.Fatalf("reported PR CDC events=%d, want 1", reportEvents)
+	}
+}
+
+// The headless claim extensions must retain the recipient bound at emission.
+func TestReportStoreClaimsRetainRecipientOnReplay(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	seedProject(t, s, "ao")
+	worker, err := s.CreateSession(ctx, sampleRecord("ao"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	orchestrator := sampleRecord("ao")
+	orchestrator.Kind = domain.KindOrchestrator
+	recipient, err := s.CreateSession(ctx, orchestrator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	reports := []domain.ReportRecord{
+		{ID: "waiting-1", State: domain.ReportWaiting, Note: "CI", WaitCondition: "checks-passed=https://github.com/o/r/pull/42", WaitUntil: now.Add(time.Minute)},
+		{ID: "blocked-1", State: domain.ReportBlocked, Note: "missing approval"},
+	}
+	for i := range reports {
+		r := &reports[i]
+		r.SessionID, r.ProjectID = worker.ID, worker.ProjectID
+		r.CreatedAt, r.AvailableAt = now, now
+		r.DeliveryState, r.RepeatCount = domain.ReportPending, 1
+		got, err := s.CreateReport(ctx, *r)
+		if err != nil || got.RecipientSessionID != recipient.ID || got.State != r.State || got.WaitCondition != r.WaitCondition || !got.WaitUntil.Equal(r.WaitUntil) {
+			t.Fatalf("created=%+v err=%v", got, err)
+		}
+	}
+	other, err := s.CreateSession(ctx, orchestrator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range reports {
+		got, err := s.CreateReport(ctx, r)
+		if !errors.Is(err, domain.ErrReportExists) || got.RecipientSessionID != recipient.ID || got.State != r.State || !got.WaitUntil.Equal(r.WaitUntil) {
+			t.Fatalf("replay=%+v err=%v", got, err)
+		}
+	}
+	if got, err := s.ClaimPendingReportBatch(ctx, worker.ProjectID, other.ID, "wrong-recipient", now); err != nil || len(got) != 0 {
+		t.Fatalf("wrong recipient claimed=%+v err=%v", got, err)
+	}
+	got, err := s.ClaimPendingReportBatch(ctx, worker.ProjectID, recipient.ID, "right-recipient", now)
+	if err != nil || len(got) != len(reports) {
+		t.Fatalf("right recipient claimed=%+v err=%v", got, err)
+	}
+	for _, r := range got {
+		if r.RecipientSessionID != recipient.ID || (r.State != domain.ReportWaiting && r.State != domain.ReportBlocked) {
+			t.Fatalf("claimed=%+v", r)
+		}
+	}
+}
+
+// A typed waiting claim uses the V1 checkpoint storage state, but it is
+// still an ordinary report, not a progress protocol event.
+func TestReportStoreTypedWaitingIsNotProgress(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	seedProject(t, s, "ao")
+	worker, err := s.CreateSession(ctx, sampleRecord("ao"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	plan := domain.ProgressEvent{Plan: []domain.ProgressStage{{Criterion: "build", BySeconds: 30}}}.Note()
+	result := domain.ProgressEvent{Stage: "build", Result: "artifact"}.Note()
+	reports := []domain.ReportRecord{
+		{ID: "z-progress", State: domain.ReportCheckpoint, Note: plan},
+		{ID: "b-wait", State: domain.ReportWaiting, Note: plan, WaitCondition: "checks-passed=https://github.com/o/r/pull/42", WaitUntil: now.Add(time.Minute)},
+		{ID: "a-ordinary", State: domain.ReportCheckpoint, Note: "ordinary"},
+		{ID: "a-progress", State: domain.ReportCheckpoint, Note: result},
+	}
+	for _, r := range reports {
+		r.SessionID, r.ProjectID = worker.ID, worker.ProjectID
+		r.CreatedAt, r.AvailableAt = now, now
+		r.DeliveryState, r.RepeatCount = domain.ReportPending, 1
+		if _, err := s.CreateReport(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertIDs := func(got []domain.ReportRecord, err error, want ...string) {
+		t.Helper()
+		if err != nil || len(got) != len(want) {
+			t.Fatalf("got=%+v err=%v want=%v", got, err, want)
+		}
+		for i, id := range want {
+			if got[i].ID != id {
+				t.Fatalf("got[%d]=%s want=%s", i, got[i].ID, id)
+			}
+		}
+	}
+	got, err := s.ListReportsBySession(ctx, worker.ID)
+	assertIDs(got, err, "a-ordinary", "b-wait", "z-progress", "a-progress")
+	got, err = s.ListReportsByProject(ctx, worker.ProjectID)
+	assertIDs(got, err, "a-ordinary", "b-wait", "z-progress", "a-progress")
+	got, err = s.ListProgressReports(ctx)
+	assertIDs(got, err, "z-progress", "a-progress")
+}
+
+// The public report request key is shared by ordinary and progress reports.
+// A duplicate progress command must return its durable result before a plan
+// replay, not be validated as another event against the now-advanced plan.
+func TestReportRequestIDProgressReplay(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	seedProject(t, s, "ao")
+	worker, err := s.CreateSession(ctx, sampleRecord("ao"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	var emitted int
+	newService := func() *reportsvc.Service {
+		return reportsvc.New(reportsvc.Deps{Store: s, Now: func() time.Time { return now }, OnCreated: func(domain.ReportRecord) { emitted++ }})
+	}
+	svc := newService()
+	plan := domain.ProgressEvent{Plan: []domain.ProgressStage{{Criterion: "build", BySeconds: 30}, {Criterion: "review", BySeconds: 60}}}.Note()
+	input := reportsvc.CreateInput{SessionID: worker.ID, State: domain.ReportCheckpoint, Note: plan, RequestID: "plan-1"}
+	first, err := svc.Create(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Recreate the service to demonstrate durable lookup, not an in-memory cache.
+	svc = newService()
+	// The first stage is overdue now; replay must not emit a progress notice.
+	now = now.Add(31 * time.Second)
+	second, err := svc.Create(ctx, input)
+	if err != nil || second.ID != first.ID || !second.CreatedAt.Equal(first.CreatedAt) || emitted != 1 {
+		t.Fatalf("identical replay: first=%+v second=%+v emitted=%d err=%v", first, second, emitted, err)
+	}
+	assertConflict := func(in reportsvc.CreateInput) {
+		t.Helper()
+		_, err := svc.Create(ctx, in)
+		var api *apierr.Error
+		if !errors.As(err, &api) || api.Code != "REPORT_REQUEST_CONFLICT" {
+			t.Fatalf("expected REPORT_REQUEST_CONFLICT, got %v", err)
+		}
+	}
+	changed := input
+	changed.Note = domain.ProgressEvent{Plan: []domain.ProgressStage{{Criterion: "different", BySeconds: 30}}}.Note()
+	assertConflict(changed)
+	changed = input
+	changed.State, changed.Note = domain.ReportDone, "done"
+	assertConflict(changed)
+	// Isolate the subsequent genuine result from the overdue replay check.
+	now = first.CreatedAt.Add(time.Second)
+	result := reportsvc.CreateInput{SessionID: worker.ID, State: domain.ReportCheckpoint, Note: domain.ProgressEvent{Stage: "build", Result: "artifact"}.Note(), RequestID: "result-1"}
+	verified, err := svc.Create(ctx, result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replay, err := svc.Create(ctx, result)
+	if err != nil || replay.ID != verified.ID || emitted != 2 {
+		t.Fatalf("result replay=%+v emitted=%d err=%v", replay, emitted, err)
+	}
+	// Unkeyed progress remains a regular event and rejects a repeated result.
+	unkeyed := reportsvc.CreateInput{SessionID: worker.ID, State: domain.ReportCheckpoint, Note: domain.ProgressEvent{Stage: "review", Result: "approval"}.Note()}
+	if _, err := svc.Create(ctx, unkeyed); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Create(ctx, unkeyed); err == nil {
+		t.Fatal("unkeyed duplicate was accepted")
+	}
+	wait := reportsvc.CreateInput{SessionID: worker.ID, State: domain.ReportWaiting, Note: "CI", WaitCondition: "checks-passed=https://github.com/o/r/pull/42", WaitFor: "1m", RequestID: "wait-1"}
+	waiting, err := svc.Create(ctx, wait)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Second)
+	waitingAgain, err := svc.Create(ctx, wait)
+	if err != nil || waitingAgain.ID != waiting.ID || !waitingAgain.WaitUntil.Equal(waiting.WaitUntil) {
+		t.Fatalf("waiting retry=%+v err=%v", waitingAgain, err)
+	}
+	changed = wait
+	changed.WaitCondition = "checks-passed=https://github.com/o/r/pull/43"
+	assertConflict(changed)
+	changed = wait
+	changed.WaitFor = "2m"
+	assertConflict(changed)
+	changed = input
+	changed.RequestID = wait.RequestID
+	assertConflict(changed)
+	rows, err := s.ListReportsBySession(ctx, worker.ID)
+	if err != nil || len(rows) != 4 || emitted != 4 {
+		t.Fatalf("rows=%d emissions=%d err=%v", len(rows), emitted, err)
+	}
+}
+
+func TestReportRequestIDProgressConcurrent(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	seedProject(t, s, "ao")
+	worker, err := s.CreateSession(ctx, sampleRecord("ao"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	var emitted atomic.Int32
+	svc := reportsvc.New(reportsvc.Deps{Store: s, Now: func() time.Time { return now }, OnCreated: func(domain.ReportRecord) { emitted.Add(1) }})
+	in := reportsvc.CreateInput{SessionID: worker.ID, State: domain.ReportCheckpoint, Note: domain.ProgressEvent{Plan: []domain.ProgressStage{{Criterion: "build", BySeconds: 30}}}.Note(), RequestID: "plan-1"}
+	const n = 8
+	var ids [n]string
+	var errs [n]error
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) { defer wg.Done(); r, err := svc.Create(ctx, in); ids[i], errs[i] = r.ID, err }(i)
+	}
+	wg.Wait()
+	for i, id := range ids {
+		if errs[i] != nil || id == "" || id != ids[0] {
+			t.Fatalf("retry %d: id=%q err=%v", i, id, errs[i])
+		}
+	}
+	rows, err := s.ListReportsBySession(ctx, worker.ID)
+	if err != nil || len(rows) != 1 || emitted.Load() != 1 {
+		t.Fatalf("rows=%d emissions=%d err=%v", len(rows), emitted.Load(), err)
 	}
 }
 

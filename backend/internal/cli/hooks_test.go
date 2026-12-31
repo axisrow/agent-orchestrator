@@ -91,6 +91,7 @@ func TestClaudeSessionStartForwardsHookSource(t *testing.T) {
 	for _, tc := range []struct {
 		agent, payload, want string
 	}{
+		{"claude-code", `{"session_id":"native","source":"clear"}`, "clear"},
 		{"claude-code", `{"session_id":"native","source":"resume"}`, "resume"},
 		{"claude-code", `{"session_id":"native","source":"compact"}`, "compact"},
 		{"claude-code", `{"session_id":"native"}`, ""},

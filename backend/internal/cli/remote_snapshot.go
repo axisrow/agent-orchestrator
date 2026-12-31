@@ -39,6 +39,7 @@ type localSnapshot struct {
 	snapshotProjects
 	snapshotSessions
 	EndpointAgent string `json:"endpointAgent,omitempty"`
+	TaskProject   string `json:"taskProject,omitempty"`
 }
 
 func newRemoteSnapshotCommand(c *commandContext) *cobra.Command {
@@ -94,6 +95,13 @@ func readLocalSnapshot(ctx context.Context, expected string, read func(context.C
 		if err := read(ctx, http.MethodGet, "/api/v1/"+path, nil, out, headers); err != nil {
 			return nil, err
 		}
+		if path == "projects" {
+			for _, project := range result.Projects {
+				if project.ID == os.Getenv("AO_QA_CLAUDE_PROJECT") {
+					result.TaskProject = project.ID
+				}
+			}
+		}
 		if sessions.Sessions != nil {
 			// Only the SSH account's explicit opt-in can advertise an interactive worker.
 			allowed := os.Getenv("AO_QA_CLAUDE_WORKER")
@@ -101,7 +109,8 @@ func readLocalSnapshot(ctx context.Context, expected string, read func(context.C
 			for _, s := range sessions.Sessions {
 				item := snapshotSession{ID: s.ID, ProjectID: s.ProjectID}
 				start := s.Activity.State == "exited"
-				if allowed != "" && s.ID == allowed && s.Kind == "worker" && s.Harness == "claude-code" && s.Mode == "tui" &&
+				workerAllowed := allowed != "" && s.ID == allowed || result.TaskProject != "" && s.ProjectID == result.TaskProject && strings.HasPrefix(s.TerminalGeneration, domain.ManualClaudeLaunchPrefix)
+				if workerAllowed && s.Kind == "worker" && s.Harness == "claude-code" && s.Mode == "tui" &&
 					!s.IsTerminated && !s.ReviewOnly && s.TerminalGeneration != "" &&
 					(start || strings.HasPrefix(s.TerminalGeneration, domain.ManualClaudeLaunchPrefix)) {
 					item.Manual = &manualClaudeTarget{Worker: s.ID, Generation: s.TerminalGeneration, Start: start}

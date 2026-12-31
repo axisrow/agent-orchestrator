@@ -34,6 +34,7 @@ func newRemoteHostCommand(ctx *commandContext) *cobra.Command {
 	root.AddCommand(newRemoteSnapshotCommand(ctx))
 	root.AddCommand(newRemoteTerminalCommand(ctx))
 	root.AddCommand(newRemoteEndpointCommand(ctx))
+	root.AddCommand(newRemoteTaskCommand(ctx))
 	var tunnel, tunnelOnly bool
 	for _, action := range []struct {
 		name, method, path string

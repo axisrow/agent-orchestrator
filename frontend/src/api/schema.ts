@@ -5738,9 +5738,12 @@ export interface components {
             message?: string;
             note?: string;
             outputs?: components["schemas"]["ReportOutputRequest"][];
+            requestId?: string;
             sessionId: string;
             /** @enum {string} */
-            state?: "checkpoint" | "needs_input" | "stuck" | "done";
+            state?: "checkpoint" | "needs_input" | "stuck" | "done" | "blocked" | "waiting";
+            waitCondition?: string;
+            waitFor?: string;
         };
         CreateReportResponse: {
             id: string;
@@ -6919,6 +6922,10 @@ export interface components {
             repeatCount: number;
             sessionId: string;
             state?: string;
+            waitCondition?: string;
+            waitExpired?: boolean;
+            /** Format: date-time */
+            waitUntil?: null | string;
         };
         ResolveCommentsResponse: {
             ok: boolean;
