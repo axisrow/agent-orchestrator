@@ -145,7 +145,7 @@ func TestSessionArtifactOutcome(t *testing.T) {
 		}
 	}
 	check(false)
-	if _, err := store.ClaimPendingReportBatch(ctx, "ao", "batch", now); err != nil {
+	if _, err := store.ClaimPendingReportBatch(ctx, "ao", "", "batch", now); err != nil {
 		t.Fatal(err)
 	}
 	check(false)
