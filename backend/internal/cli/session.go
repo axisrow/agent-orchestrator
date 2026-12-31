@@ -2,7 +2,9 @@ package cli
 
 import (
 	"bufio"
+	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -48,7 +50,8 @@ type sessionRenameRequest struct {
 }
 
 type sessionDTO struct {
-	TurnFailure *domain.TurnFailure `json:"turnFailure,omitempty"`
+	TurnFailure   *domain.TurnFailure `json:"turnFailure,omitempty"`
+	LastTurnError string              `json:"lastTurnError,omitempty"`
 
 	ID           string          `json:"id"`
 	ProjectID    string          `json:"projectId"`
@@ -188,7 +191,8 @@ type claimPRResponse struct {
 }
 
 type sessionListEntry struct {
-	TurnFailure *domain.TurnFailure `json:"turnFailure,omitempty"`
+	TurnFailure   *domain.TurnFailure `json:"turnFailure,omitempty"`
+	LastTurnError string              `json:"lastTurnError,omitempty"`
 
 	ID             string          `json:"id"`
 	ProjectID      string          `json:"projectId"`
@@ -984,6 +988,7 @@ func sessionListEntries(sessions []sessionDTO, summaries map[string][]sessionPRS
 			Status:         sess.Status,
 			Activity:       sess.Activity.State,
 			TurnFailure:    sess.TurnFailure,
+			LastTurnError:  sess.LastTurnError,
 			IssueID:        sess.IssueID,
 			Harness:        sess.Harness,
 			Model:          sess.Model,
@@ -1053,7 +1058,44 @@ func sessionActivityLabel(s sessionDTO) string {
 		f.Code == 0 && f.Reason == "" {
 		return "Needs attention (ENOTFOUND)"
 	}
+	if !s.IsTerminated && (s.StatusReadiness == "" || s.StatusReadiness == "ready") && s.LastTurnError != "" && s.Activity.State == "idle" {
+		return "turn failed"
+	}
 	return s.Activity.State
+}
+
+// readableTurnError shortens a provider error that arrived as a JSON body,
+// such as {"type":"error","error":{"message":"..."}}, to its message for the
+// text view. --json keeps the raw value; anything else is shown as is.
+func readableTurnError(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if !strings.HasPrefix(raw, "{") {
+		return raw
+	}
+	var body struct {
+		Message string `json:"message"`
+		Error   struct {
+			Message string `json:"message"`
+			Code    string `json:"code"`
+		} `json:"error"`
+	}
+	// The daemon may append its own advice after the body, so decode only the
+	// leading JSON value and keep what follows.
+	dec := json.NewDecoder(strings.NewReader(raw))
+	if err := dec.Decode(&body); err != nil {
+		return raw
+	}
+	message := strings.TrimSpace(cmp.Or(body.Error.Message, body.Message))
+	if message == "" {
+		return raw
+	}
+	if code := strings.TrimSpace(body.Error.Code); code != "" && !strings.Contains(message, code) {
+		message += " (" + code + ")"
+	}
+	if rest := strings.Join(strings.Fields(raw[dec.InputOffset():]), " "); rest != "" {
+		message += " " + rest
+	}
+	return message
 }
 
 func writeSessionList(cmd *cobra.Command, sessions []sessionDTO, summaries map[string][]sessionPRSummaryDTO, hiddenTerminatedCount, hiddenOrchestratorCount int, now time.Time) error {
@@ -1155,6 +1197,7 @@ func writeSessionDetails(cmd *cobra.Command, sess sessionDTO) error {
 		{"role", sessionRole(sess)},
 		{"status", sess.Status},
 		{"activity", sessionActivityLabel(sess)},
+		{"last turn failed", readableTurnError(sess.LastTurnError)},
 		{"reported outcome", sess.ReportedOutcome},
 		{"harness", sess.Harness},
 		{"model", sess.Model},
