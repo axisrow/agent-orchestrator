@@ -77,6 +77,9 @@ type sessionDTO struct {
 	LastUserMessageAt *time.Time `json:"lastUserMessageAt,omitempty"`
 	// TerminalHandleID is the runtime terminal this session's pane attaches to.
 	TerminalHandleID string `json:"terminalHandleId,omitempty"`
+
+	OutputType      string `json:"outputType,omitempty"`
+	ReportedOutcome string `json:"reportedOutcome,omitempty"`
 }
 
 type sessionActivity struct {
@@ -203,6 +206,8 @@ type sessionListEntry struct {
 	LastActivityAt *time.Time      `json:"lastActivityAt,omitempty"`
 	CreatedAt      time.Time       `json:"createdAt"`
 	UpdatedAt      time.Time       `json:"updatedAt"`
+
+	ReportedOutcome string `json:"reportedOutcome,omitempty"`
 }
 
 type sessionListPR struct {
@@ -560,6 +565,7 @@ func (c *commandContext) listSessions(ctx context.Context, cmd *cobra.Command, o
 		hiddenTerminatedCount = terminatedCount
 		hiddenOrchestratorCount += terminatedOrchestratorCount
 	}
+	c.addArtifactOutcomes(ctx, sessions)
 	prSummaries, err := c.listSessionPRSummaries(ctx, sessions)
 	if err != nil {
 		return err
@@ -640,6 +646,9 @@ func (c *commandContext) getSession(ctx context.Context, cmd *cobra.Command, id 
 	if err != nil {
 		return err
 	}
+	sessions := []sessionDTO{sess}
+	c.addArtifactOutcomes(ctx, sessions)
+	sess = sessions[0]
 	if opts.json {
 		return writeJSON(cmd.OutOrStdout(), sessionResponse{Session: sess})
 	}
@@ -953,6 +962,8 @@ func sessionListEntries(sessions []sessionDTO, summaries map[string][]sessionPRS
 			LastActivityAt: last,
 			CreatedAt:      sess.CreatedAt,
 			UpdatedAt:      sess.UpdatedAt,
+
+			ReportedOutcome: sess.ReportedOutcome,
 		})
 	}
 	return entries
@@ -1038,7 +1049,11 @@ func writeSessionList(cmd *cobra.Command, sessions []sessionDTO, summaries map[s
 				}
 			}
 			pr, ci, review, threads := sessionPRColumns(sess, summaries[sess.ID])
-			if _, err := fmt.Fprintf(table, "  %s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", sess.ID, sessionRole(sess), emptyDash(sess.Harness), emptyDash(sess.Model), emptyDash(sess.Effort), emptyDash(sess.Branch), pr, ci, review, threads, emptyDash(sessionActivityLabel(sess)), sessionAge(now, sess.Activity.LastActivityAt)); err != nil {
+			activity := emptyDash(sessionActivityLabel(sess))
+			if sess.ReportedOutcome != "" {
+				activity += " (reported " + sess.ReportedOutcome + ")"
+			}
+			if _, err := fmt.Fprintf(table, "  %s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", sess.ID, sessionRole(sess), emptyDash(sess.Harness), emptyDash(sess.Model), emptyDash(sess.Effort), emptyDash(sess.Branch), pr, ci, review, threads, activity, sessionAge(now, sess.Activity.LastActivityAt)); err != nil {
 				return err
 			}
 		}
@@ -1108,6 +1123,7 @@ func writeSessionDetails(cmd *cobra.Command, sess sessionDTO) error {
 		{"role", sessionRole(sess)},
 		{"status", sess.Status},
 		{"activity", sessionActivityLabel(sess)},
+		{"reported outcome", sess.ReportedOutcome},
 		{"harness", sess.Harness},
 		{"model", sess.Model},
 		{"effort", sess.Effort},
