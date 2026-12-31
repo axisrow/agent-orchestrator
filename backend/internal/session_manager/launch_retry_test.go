@@ -618,3 +618,38 @@ func TestCodexRetryRecoveryAndManualStop(t *testing.T) {
 	}
 	drainDeferred(deferred)
 }
+
+type delayedExitCodeStore struct {
+	*fakeStore
+}
+
+func (s delayedExitCodeStore) GetSession(ctx context.Context, id domain.SessionID) (domain.SessionRecord, bool, error) {
+	rec, ok, err := s.fakeStore.GetSession(ctx, id)
+	// The supervisor's exit report lands after the sweep reads the candidate
+	// but before the scheduler rechecks the same launch.
+	current := rec
+	current.Metadata.CodexActivityFacts = `{"launchId":"launch-old","exitCode":23}`
+	s.sessions[id] = current
+	return rec, ok, err
+}
+
+func TestCodexRetryUsesLatestExitCode(t *testing.T) {
+	m, st, _ := newExitedResumeManager(t, &fakeRuntime{}, handshakeAgent{})
+	rec := st.sessions["mer-1"]
+	rec.Mode = domain.SessionModeTUI
+	rec.Metadata.AgentSessionID = ""
+	rec.ProvisionAttempts = &domain.SessionProvisionAttempts{SourceLaunchID: "previous", Attempts: 3, Limit: 3}
+	st.sessions[rec.ID] = rec
+	m.store = delayedExitCodeStore{st}
+	deferred := deferredBackground(m)
+	for range 2 {
+		if err := m.AutoRestartLaunches(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state := st.sessions[rec.ID].ProvisionAttempts
+	if state == nil || !state.Done || state.Attempts != 3 || state.SourceLaunchID != "launch-old" ||
+		!strings.Contains(state.LastError, "exit code 23") || len(*deferred) != 0 {
+		t.Fatalf("final state = %+v, queued = %d", state, len(*deferred))
+	}
+}

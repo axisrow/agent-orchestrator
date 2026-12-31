@@ -153,7 +153,7 @@ func (m *Manager) considerLaunchRetry(rec domain.SessionRecord) {
 		// flap to ride out.
 		if rec.Activity.State == domain.ActivityExited && !rec.Activity.LastActivityAt.IsZero() &&
 			(m.clock().Sub(rec.Activity.LastActivityAt) <= launchRestartWindow || m.interruptedRecovery(rec)) {
-			m.scheduleLaunchAttempt(rec, 0, codexExitError(rec))
+			m.scheduleLaunchAttempt(rec, 0, "")
 		}
 		return
 	}
@@ -173,7 +173,7 @@ func (m *Manager) considerLaunchRetry(rec domain.SessionRecord) {
 		if pending, _ := rec.CodexLaunchEvidence(); !pending {
 			spent = 0
 		}
-		m.scheduleLaunchAttempt(rec, spent, codexExitError(rec))
+		m.scheduleLaunchAttempt(rec, spent, "")
 		return
 	}
 	if state.NextRetryAt != nil && state.NextRetryAt.After(m.clock()) {
@@ -278,6 +278,8 @@ func (m *Manager) scheduleLaunchAttempt(observed domain.SessionRecord, spent int
 	source := ""
 	if pending, _ := rec.CodexLaunchEvidence(); pending && !rec.RuntimeReleased() {
 		source = rec.Metadata.RuntimeLaunchID
+		// The exit code may have arrived since the sweep read this launch.
+		lastError = codexExitError(rec)
 	}
 	if spent+1 > launchRetryLimit {
 		// The budget ran out between attempts — the last failure arrived
