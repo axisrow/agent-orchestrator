@@ -1,0 +1,268 @@
+package sshcatalog
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+)
+
+const (
+	one = "h_11111111-1111-1111-1111-111111111111"
+	two = "h_22222222-2222-2222-2222-222222222222"
+)
+
+var local = Target{Host: "127.0.0.1", Port: 17843, User: "fixture"}
+var other = Target{Host: "qa.example.invalid", Port: 2222, User: "fixture"}
+
+type verification struct {
+	target   Target
+	expected string
+}
+
+func TestVerifiedRegistrationPersistsAndRefreshPins(t *testing.T) {
+	dir := t.TempDir()
+	var calls []verification
+	verify := func(_ context.Context, target Target, expected string) (Identity, error) {
+		calls = append(calls, verification{target, expected})
+		return Identity{HostID: one, APIVersion: 1}, nil
+	}
+	catalog, err := Open(dir, verify)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(catalog.List()) != 0 {
+		t.Fatal("new directory was not empty")
+	}
+	entry, err := catalog.Register(context.Background(), local, "Local QA")
+	if err != nil || entry.HostID != one {
+		t.Fatalf("register: %v", err)
+	}
+	if len(calls) != 1 || calls[0] != (verification{local, ""}) {
+		t.Fatalf("wrong initial verification: %v", calls)
+	}
+	path := filepath.Join(dir, fileName)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"version":1,"hosts":[{"hostId":"` + one + `","host":"127.0.0.1","port":17843,"user":"fixture","label":"Local QA"}]}`
+	if string(data) != want {
+		t.Fatalf("unexpected persisted schema: %s", data)
+	}
+	if info, err := os.Stat(path); err != nil || (runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0) {
+		t.Fatal("catalog not owner-only")
+	}
+	reopened, err := Open(dir, verify)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := reopened.Get("local qa"); err != nil || got != entry {
+		t.Fatalf("get: %v", err)
+	}
+	if got, err := reopened.Refresh(context.Background(), one); err != nil || got != entry {
+		t.Fatalf("refresh: %v", err)
+	}
+	if _, err := reopened.Register(context.Background(), local, "Local QA"); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 3 || calls[1] != (verification{local, one}) || calls[2] != (verification{local, one}) || len(reopened.List()) != 1 {
+		t.Fatalf("not pinned/idempotent: %v", calls)
+	}
+	copy := reopened.List()
+	copy[0].Label = "changed"
+	if got, _ := reopened.Get(one); got.Label != "Local QA" {
+		t.Fatal("list mutated internal state")
+	}
+	if err := reopened.Remove(one); err != nil {
+		t.Fatal(err)
+	}
+	empty, err := Open(dir, verify)
+	if err != nil || len(empty.List()) != 0 || len(calls) != 3 {
+		t.Fatal("removal should persist without remote call")
+	}
+}
+
+func TestRefusalDoesNotPersistOrFallback(t *testing.T) {
+	dir := t.TempDir()
+	id := Identity{HostID: one, APIVersion: 1}
+	var calls []verification
+	var failure error
+	catalog, err := Open(dir, func(_ context.Context, target Target, expected string) (Identity, error) {
+		calls = append(calls, verification{target, expected})
+		return id, failure
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failure = errors.New("synthetic sensitive stderr")
+	if _, err := catalog.Register(context.Background(), local, "QA"); !errors.Is(err, ErrUnverified) || strings.Contains(err.Error(), "sensitive") {
+		t.Fatalf("unexpected verifier error: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, fileName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("failed verification wrote state")
+	}
+	failure = nil
+	if _, err := catalog.Register(context.Background(), local, "QA"); err != nil {
+		t.Fatal(err)
+	}
+	id.HostID = two
+	if _, err := catalog.Refresh(context.Background(), one); !errors.Is(err, ErrUnverified) {
+		t.Fatal("replaced host accepted")
+	}
+	if _, err := catalog.Register(context.Background(), local, "QA"); !errors.Is(err, ErrUnverified) {
+		t.Fatal("replacement changed pin")
+	}
+	id.HostID = one
+	if _, err := catalog.Register(context.Background(), other, "QA"); !errors.Is(err, ErrConflict) {
+		t.Fatal("same AO identity at a new address accepted")
+	}
+	if _, err := catalog.Refresh(context.Background(), "unknown"); !errors.Is(err, ErrUnknown) {
+		t.Fatal("unknown identity resolved")
+	}
+	if len(calls) != 5 || calls[2] != (verification{local, one}) || calls[3] != (verification{local, one}) || calls[4] != (verification{other, ""}) {
+		t.Fatalf("unexpected contact/fallback: %v", calls)
+	}
+	if got := catalog.List(); len(got) != 1 || got[0].HostID != one || got[0].Target != local {
+		t.Fatal("failed checks changed catalog")
+	}
+}
+
+func TestAmbiguousLabelAndCaseAlias(t *testing.T) {
+	calls := 0
+	catalog, err := Open(t.TempDir(), func(_ context.Context, target Target, _ string) (Identity, error) {
+		calls++
+		if target == local {
+			return Identity{one, 1}, nil
+		}
+		return Identity{two, 1}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = catalog.Register(context.Background(), local, "build"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = catalog.Register(context.Background(), other, "BUILD"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = catalog.Refresh(context.Background(), "build"); !errors.Is(err, ErrAmbiguous) {
+		t.Fatal("ambiguous label resolved")
+	}
+	alias := other
+	alias.Host = "QA.example.invalid"
+	if _, err = catalog.Register(context.Background(), alias, "new"); !errors.Is(err, ErrConflict) {
+		t.Fatal("case alias registered")
+	}
+	if calls != 2 {
+		t.Fatal("ambiguous selector or case alias made a request")
+	}
+	if e, err := catalog.Get(two); err != nil || e.Target != other {
+		t.Fatal("exact ID not deterministic")
+	}
+}
+
+func TestInvalidInputNeverInvokesVerification(t *testing.T) {
+	catalog, err := Open(t.TempDir(), func(context.Context, Target, string) (Identity, error) {
+		t.Fatal("invalid input reached verifier")
+		return Identity{}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []Target{{"-oProxyCommand=bad", 22, "fixture"}, {"https://a", 22, "fixture"}, {"127.1", 22, "fixture"}, {"[::1]", 22, "fixture"}, {"127.0.0.1", 0, "fixture"}, {"127.0.0.1", 65536, "fixture"}, {"127.0.0.1", 22, "a@b"}, {"a\n.example", 22, "fixture"}, {"", 22, "fixture"}} {
+		if _, err := catalog.Register(context.Background(), target, ""); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("invalid target accepted: %#v", target)
+		}
+	}
+	for _, label := range []string{"bad\nlabel", "\u200bhidden", " padded", strings.Repeat("a", 129)} {
+		if _, err := catalog.Register(context.Background(), local, label); !errors.Is(err, ErrInvalid) {
+			t.Fatal("invalid label accepted")
+		}
+	}
+}
+
+func TestWrongVersionAndCancelledVerification(t *testing.T) {
+	var id Identity
+	calls := 0
+	catalog, err := Open(t.TempDir(), func(context.Context, Target, string) (Identity, error) { calls++; return id, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []Identity{{one, 2}, {"fake", 1}, {strings.ToUpper(one), 1}} {
+		id = bad
+		if _, err := catalog.Register(context.Background(), local, ""); !errors.Is(err, ErrUnverified) {
+			t.Fatal("invalid identity accepted")
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := catalog.Register(ctx, local, ""); !errors.Is(err, ErrUnverified) || calls != 3 {
+		t.Fatal("cancelled request invoked verifier")
+	}
+}
+
+func TestInvalidStorageFailsClosed(t *testing.T) {
+	entry := `{"hostId":"` + one + `","host":"127.0.0.1","port":17843,"user":"fixture"}`
+	for name, data := range map[string]string{
+		"truncated": `{"version":1,`, "wrong-version": `{"version":2,"hosts":[]}`, "unknown-key": `{"version":1,"hosts":[{"token":"not-a-real-secret"}]}`, "null": `{"version":1,"hosts":null}`, "trailing": `{"version":1,"hosts":[]} {}`, "duplicate-id": `{"version":1,"hosts":[` + entry + `,` + entry + `]}`, "duplicate-target": `{"version":1,"hosts":[` + entry + `,` + strings.Replace(entry, one, two, 1) + `]}`, "oversize": strings.Repeat("a", maxBytes+1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, fileName), []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Open(dir, func(context.Context, Target, string) (Identity, error) {
+				t.Fatal("storage read invoked verifier")
+				return Identity{}, nil
+			}); !errors.Is(err, ErrStorage) {
+				t.Fatal("corrupt storage treated as empty")
+			}
+		})
+	}
+}
+
+func TestFailedSaveDoesNotChangeMemory(t *testing.T) {
+	dir := t.TempDir()
+	catalog, err := Open(dir, func(context.Context, Target, string) (Identity, error) { return Identity{one, 1}, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, fileName), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalog.Register(context.Background(), local, ""); !errors.Is(err, ErrStorage) || len(catalog.List()) != 0 {
+		t.Fatal("failed write mutated memory")
+	}
+}
+
+func TestConcurrentRepeatedRegistrationHasOneRecord(t *testing.T) {
+	var pinned int
+	catalog, err := Open(t.TempDir(), func(_ context.Context, _ Target, expected string) (Identity, error) {
+		if expected == one {
+			pinned++
+		}
+		return Identity{one, 1}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for range 12 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := catalog.Register(context.Background(), local, "QA"); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if pinned != 11 || len(catalog.List()) != 1 {
+		t.Fatal("concurrent registration created duplicates")
+	}
+}
