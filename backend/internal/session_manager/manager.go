@@ -1439,6 +1439,9 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 		}
 		return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnPrompt, err)
 	}
+	if cfg.ManualClaude {
+		prompt = "" // The owner types the first turn in the native terminal.
+	}
 	promptBytes := len(prompt)
 	systemPromptBytes := len(systemPrompt)
 	systemPromptFile, err := m.prepareSystemPromptFile(id, cfg.Harness, systemPrompt)
@@ -1669,7 +1672,7 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 	}
 	m.augmentAgentRuntimeEnv(agent, env)
 	pinRuntimePermissionEnv(env, adapterConfig.Permissions)
-	if validator, ok := agent.(ports.AgentLaunchAuthValidator); ok {
+	if validator, ok := agent.(ports.AgentLaunchAuthValidator); ok && !cfg.ManualClaude {
 		status, authErr := validator.ValidateLaunchAuth(ctx, ws.Path, env)
 		if authErr != nil {
 			m.logger.Debug("spawn: launch authentication probe inconclusive; continuing",
@@ -1704,6 +1707,9 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 		return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnPromptDelivery, err)
 	}
 	afterStartPrompt := prompt
+	if cfg.ManualClaude {
+		delivery = ports.PromptDeliveryInCommand
+	}
 	if delivery == ports.PromptDeliveryAfterStart {
 		afterStartPrompt, err = buildAfterStartPrompt(ctx, agent, launchCfg)
 		if err != nil {
@@ -1726,7 +1732,13 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 		return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn %s: %w", id, err)
 	}
 	m.augmentRuntimePATHForLaunchBinary(ctx, env, argv)
-	argv, launchID, err := m.superviseAgentProcess(agent, id, env, argv)
+	var launchID string
+	if cfg.ManualClaude {
+		launchID = domain.ManualClaudeLaunchPrefix + m.newLaunchID()
+		argv, err = m.wrapAgentProcessWithLaunchID(agent, id, env, argv, launchID, true)
+	} else {
+		argv, launchID, err = m.superviseAgentProcess(agent, id, env, argv)
+	}
 	if err != nil {
 		m.rollbackSeedSpawnWorkspace(ctx, rec, ws, workspaceProject, true, false)
 		return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnSupervisor, err)

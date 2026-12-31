@@ -77,6 +77,9 @@ func NewRouterWithControl(cfg config.Config, log *slog.Logger, termMgr *terminal
 	mountTerminalMux(r, termMgr, log, cfg.AllowedOrigins)
 	if cfg.HostRole == domain.HostRoleQAOnly && termMgr != nil && deps.OpenManualClaude != nil {
 		r.Get("/internal/manual-claude/{sessionId}/mux", manualClaudeMux(termMgr, log, deps))
+		if deps.Sessions != nil {
+			r.Post("/internal/manual-claude/spawn", manualClaudeSpawn(deps))
+		}
 	}
 	mountControl(r, control)
 	mountTelemetry(r, cfg, deps.Telemetry)

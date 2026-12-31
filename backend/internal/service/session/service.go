@@ -476,6 +476,9 @@ func (s *Service) Spawn(ctx context.Context, cfg ports.SpawnConfig) (domain.Sess
 // of a refused request finds nothing to replay, so it cannot create a
 // duplicate either.
 func (s *Service) guardRoute(cfg ports.SpawnConfig) error {
+	if cfg.ManualClaude && (s.hostRole.WithDefault() != domain.HostRoleQAOnly || cfg.TaskRole != domain.TaskRoleQA || cfg.TargetHostID == "" || cfg.ProjectID == "" || cfg.Kind != domain.KindWorker || cfg.Harness != domain.HarnessClaudeCode || cfg.RequestedMode != domain.SessionModeTUI || cfg.Prompt != "") {
+		return apierr.Invalid("MANUAL_TASK_REFUSED", "A manual Claude Code task requires an explicitly addressed QA project", nil)
+	}
 	if !cfg.TaskRole.Valid() {
 		return apierr.Invalid("TASK_ROLE_INVALID", fmt.Sprintf("unknown taskRole %q: must be implementation or qa", string(cfg.TaskRole)), nil)
 	}

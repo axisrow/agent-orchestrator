@@ -165,7 +165,7 @@ func terminalHandle(ctx context.Context, request remoteTerminalRequest, read loc
 		return "", errTerminalRequest
 	}
 	if target := request.Manual; target != nil && (request.ExpectHost == "" || target.Worker != request.Session ||
-		target.Worker != os.Getenv("AO_QA_CLAUDE_WORKER") || !validTerminalSession(target.Generation)) {
+		(target.Worker != os.Getenv("AO_QA_CLAUDE_WORKER") && os.Getenv("AO_QA_CLAUDE_PROJECT") == "") || !validTerminalSession(target.Generation)) {
 		return "", errTerminalRequest
 	}
 	probe := func() (string, error) {
@@ -182,7 +182,7 @@ func terminalHandle(ctx context.Context, request remoteTerminalRequest, read loc
 	if err != nil {
 		return "", err
 	}
-	if request.Manual != nil {
+	if request.Manual != nil && request.Manual.Worker == os.Getenv("AO_QA_CLAUDE_WORKER") {
 		// The scoped daemon mux checks the exact generation before launching
 		// or attaching. It accepts only the worker alias, never a caller handle.
 		return request.Session, nil
@@ -192,6 +192,7 @@ func terminalHandle(ctx context.Context, request remoteTerminalRequest, read loc
 		Session struct {
 			sessionDTO
 			Generation string `json:"terminalGeneration"`
+			Mode       string `json:"mode"`
 		} `json:"session"`
 	}
 	path := "/api/v1/sessions/" + url.PathEscape(request.Session)
@@ -199,6 +200,12 @@ func terminalHandle(ctx context.Context, request remoteTerminalRequest, read loc
 		return "", fmt.Errorf("%w: %w", errTerminalSession, err)
 	}
 	session := res.Session
+	if target := request.Manual; target != nil {
+		if session.ID != request.Session || session.ProjectID != os.Getenv("AO_QA_CLAUDE_PROJECT") || session.Kind != "worker" || session.Harness != "claude-code" || session.Mode != "tui" || session.IsTerminated || session.ReviewOnly || session.Generation != target.Generation || !strings.HasPrefix(session.Generation, domain.ManualClaudeLaunchPrefix) {
+			return "", errTerminalRequest
+		}
+		return request.Session, nil // The daemon still fences exact generation and liveness.
+	}
 	switch {
 	case session.ID != request.Session:
 		return "", errTerminalSession
