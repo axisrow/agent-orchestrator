@@ -75,6 +75,10 @@ func NewRouterWithControl(cfg config.Config, log *slog.Logger, termMgr *terminal
 
 	mountHealth(r, cfg, deps.Readiness, deps.UsageHookMetrics)
 	mountTerminalMux(r, termMgr, log, cfg.AllowedOrigins)
+	if cfg.HostRole == domain.HostRoleQAOnly && termMgr != nil {
+		r.Get("/internal/ssh-shell", sshShellProbe(deps))
+		r.Get("/internal/ssh-shell/mux", sshShellMux(termMgr, deps))
+	}
 	if cfg.HostRole == domain.HostRoleQAOnly && termMgr != nil && deps.OpenManualClaude != nil {
 		r.Get("/internal/manual-claude/{sessionId}/mux", manualClaudeMux(termMgr, log, deps))
 		if deps.Sessions != nil {

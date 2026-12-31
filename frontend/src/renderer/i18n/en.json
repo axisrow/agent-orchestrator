@@ -273,6 +273,7 @@
 	"home.sshFailed": "SSH could not verify this host. Check the port, user, trusted host key, SSH agent and AO snapshot support.",
 	"home.sshRead": "SSH · Read only",
 	"home.sshDisconnect": "Disconnect",
+	"home.sshQaShell": "QA shell (read-only)",
 	"home.sshTerminal": "Open terminal",
 	"home.sshOpenClaude": "Open Claude Code",
 	"home.sshManual": "Claude Code · Manual input",

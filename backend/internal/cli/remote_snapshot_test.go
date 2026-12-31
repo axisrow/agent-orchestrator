@@ -81,3 +81,60 @@ func TestLocalSnapshot(t *testing.T) {
 		})
 	}
 }
+
+func TestSSHShellSnapshotAndRelaySelection(t *testing.T) {
+	const handle = "shellterm-1234567890abcdef"
+	t.Setenv("AO_QA_SHELL_HANDLE", handle)
+	read := func(_ context.Context, method, path string, body, out any, h map[string]string) error {
+		if method != http.MethodGet || body != nil {
+			t.Fatal("mutation")
+		}
+		switch path {
+		case "/api/v1/identity":
+			return json.Unmarshal([]byte(`{"hostId":"A","apiVersion":1}`), out)
+		case "/api/v1/projects":
+			return json.Unmarshal([]byte(`{"projects":[]}`), out)
+		case "/api/v1/sessions?active=true":
+			return json.Unmarshal([]byte(`{"sessions":[]}`), out)
+		case "/internal/ssh-shell":
+			if h["X-AO-Expected-Host-ID"] != "A" || h["X-AO-QA-Shell-Handle"] != handle {
+				t.Fatal("wrong fenced handle")
+			}
+			return json.Unmarshal([]byte(`{"available":true,"private":"secret"}`), out)
+		default:
+			t.Fatalf("unexpected %s", path)
+			return nil
+		}
+	}
+	snap, err := readLocalSnapshot(t.Context(), "A", read)
+	if err != nil || len(snap.Shells) != 1 || snap.Shells[0].ID != sshShellAlias("A") {
+		t.Fatalf("%+v %v", snap, err)
+	}
+	raw, _ := json.Marshal(snap)
+	if strings.Contains(string(raw), handle) || strings.Contains(string(raw), "secret") {
+		t.Fatal("private fields leaked")
+	}
+	actual, err := terminalHandle(t.Context(), remoteTerminalRequest{Session: sshShellAlias("A"), Shell: sshShellAlias("A"), ExpectHost: "A"}, read)
+	if err != nil || actual != handle {
+		t.Fatalf("%q %v", actual, err)
+	}
+	for _, req := range []remoteTerminalRequest{
+		{Session: sshShellAlias("A"), Shell: "foreign", ExpectHost: "A"},
+		{Session: sshShellAlias("A"), Shell: sshShellAlias("A")},
+		{Session: sshShellAlias("A"), Shell: sshShellAlias("A"), ExpectHost: "A", Manual: &manualClaudeTarget{}},
+	} {
+		if _, err := terminalHandle(t.Context(), req, read); err == nil {
+			t.Fatal("untrusted request accepted")
+		}
+	}
+	oldAlias := sshShellAlias("A")
+	t.Setenv("AO_QA_SHELL_HANDLE", "shellterm-0000000000000000")
+	if _, err := terminalHandle(t.Context(), remoteTerminalRequest{Session: oldAlias, Shell: oldAlias, ExpectHost: "A"}, read); err == nil {
+		t.Fatal("old alias followed replaced fixture")
+	}
+	t.Setenv("AO_QA_SHELL_HANDLE", "")
+	snap, err = readLocalSnapshot(t.Context(), "A", read)
+	if err != nil || len(snap.Shells) != 0 {
+		t.Fatal("default advertised shell")
+	}
+}

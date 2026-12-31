@@ -311,6 +311,7 @@
 	"home.sshFailed": "Comprueba el puerto, el usuario, la clave de confianza del host, el agente SSH y la compatibilidad de AO con snapshot.",
 	"home.sshRead": "SSH · Solo lectura",
 	"home.sshDisconnect": "Desconectar",
+	"home.sshQaShell": "Terminal de QA (solo lectura)",
 	"home.sshTerminal": "Abrir terminal",
 	"home.sshOpenClaude": "Abrir Claude Code",
 	"home.sshManual": "Claude Code · Entrada manual",
