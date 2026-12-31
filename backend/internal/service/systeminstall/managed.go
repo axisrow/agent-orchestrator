@@ -428,6 +428,12 @@ func (s *Service) runManagedInstall(ctx context.Context, plan Plan, baseline *in
 		}
 	}
 	if plan.beforeStagedActivation != nil {
+		if plan.Target == TargetCodex && s.goos == "linux" {
+			if err := s.checkCodexSandbox(ctx, binary); err != nil {
+				return installFailed("Codex sandbox blocked or unverified. Check Linux namespace support and the candidate's read-only profile. The previous version remains active.", err)
+			}
+			_, _ = fmt.Fprintf(out, "Codex %s sandbox: read succeeded, write denied.\n", version)
+		}
 		if err := plan.beforeStagedActivation(ctx, version, name); err != nil {
 			return err
 		}
@@ -498,6 +504,51 @@ func (s *Service) runManagedInstall(ctx context.Context, plan Plan, baseline *in
 		invalidate(plan.Target)
 	}
 	return nil
+}
+
+// checkCodexSandbox exercises the staged CLI on the daemon host before the
+// launch gate is taken. This is a prerequisite, not proof of role-specific
+// readiness. No model, account or project is needed for codex sandbox.
+func (s *Service) checkCodexSandbox(ctx context.Context, binary string) error {
+	dir, err := os.MkdirTemp("", "ao-codex-sandbox-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	home := filepath.Join(dir, ".install-home")
+	if err := os.Mkdir(home, 0o700); err != nil {
+		return err
+	}
+	evidence := filepath.Base(dir) + "\n"
+	check := filepath.Join(dir, "check")
+	if err := os.WriteFile(check, []byte(evidence), 0o600); err != nil {
+		return err
+	}
+	// The same file is writable by the daemon. A zero exit alone (e.g. a
+	// wrapper printing help) does not show that the shell actually ran.
+	const script = `IFS= read -r value < check || exit 1
+if (echo changed >> check) 2>/dev/null; then exit 1; fi
+printf '%s\n' "$value"`
+	probeCtx, cancel := context.WithTimeout(ctx, defaultVerifyTimeout)
+	defer cancel()
+	output := &capturedOutput{max: 256}
+	cmd := ports.InstallCommand{
+		Argv: []string{binary, "sandbox", "-P", ":read-only", "--include-managed-config", "--", "/bin/sh", "-c", script},
+		Dir:  dir, Isolated: true,
+		// The offline check has no use for inherited installer proxies.
+		Env: officialInstallerEnv(dir, "HTTP_PROXY=", "HTTPS_PROXY=", "ALL_PROXY=", "http_proxy=", "https_proxy=", "all_proxy="),
+	}
+	if err := s.installCommands.RunInstall(probeCtx, cmd, output, io.Discard); err != nil {
+		return err
+	}
+	data, err := os.ReadFile(check)
+	if err != nil {
+		return err
+	}
+	if output.String() != evidence || string(data) != evidence {
+		return errors.New("missing read evidence or modified sandbox fixture")
+	}
+	return probeCtx.Err()
 }
 
 // probeManagedVersion runs the new copy's --version.

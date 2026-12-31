@@ -419,3 +419,60 @@ func TestManagedActivationPolicyDoesNotEnableStagedVerification(t *testing.T) {
 		}
 	}
 }
+
+func TestManagedCodexStagedSandbox(t *testing.T) {
+	for _, outcome := range []string{"namespace denied", "no evidence", "write allowed", "read only"} {
+		t.Run(outcome, func(t *testing.T) {
+			f := newManagedCodexFixture(t, []domain.SessionRecord{{ID: "existing", Harness: domain.HarnessCodex}})
+			f.s.goos = "linux"
+			if job := f.update(t, "1.1.0"); job.Status != StatusSucceeded {
+				t.Fatal(job)
+			}
+			runner := f.s.installCommands
+			probes := 0
+			f.s.installCommands = installCommandRunnerFunc(func(ctx context.Context, cmd ports.InstallCommand, stdout, stderr io.Writer) error {
+				if cmd.Argv[1] != "sandbox" {
+					return runner.RunInstall(ctx, cmd, stdout, stderr)
+				}
+				probes++
+				if !cmd.Isolated || len(cmd.Argv) != 9 || cmd.Argv[0] != filepath.Join(f.root, "codex", "versions", "v2", "bin", "codex") || strings.Join(cmd.Argv[1:7], " ") != "sandbox -P :read-only --include-managed-config -- /bin/sh" {
+					t.Errorf("unexpected probe: %v", cmd.Argv)
+				}
+				if got := readFile(filepath.Join(f.root, "bin", "codex")); got != "1.1.0\n" {
+					t.Errorf("premature switch: %q", got)
+				}
+				evidence := readFile(filepath.Join(cmd.Dir, "check"))
+				switch outcome {
+				case "namespace denied":
+					return errors.New("bwrap: No permissions to create new namespace")
+				case "no evidence":
+					return nil
+				case "write allowed":
+					if err := os.WriteFile(filepath.Join(cmd.Dir, "check"), []byte("modified"), 0600); err != nil {
+						t.Error(err)
+					}
+				}
+				_, err := io.WriteString(stdout, evidence)
+				return err
+			})
+			job := f.update(t, "1.2.0")
+			if probes != 1 {
+				t.Fatalf("got %d probes, job %s, current %s", probes, job.Status, f.releases.current[domain.HarnessCodex])
+			}
+			if outcome == "read only" {
+				if job.Status != StatusSucceeded || f.releases.current[domain.HarnessCodex] != "v2" {
+					t.Fatal(job)
+				}
+				return
+			}
+			if job.Status != StatusFailed || !strings.Contains(job.Error, "sandbox") || f.releases.current[domain.HarnessCodex] != "v1" || readFile(filepath.Join(f.root, "bin", "codex")) != "1.1.0\n" {
+				t.Fatalf("unsafe activation: %+v", job)
+			}
+			if release, err := f.s.TryBeginHarnessUse(domain.HarnessCodex); err != nil {
+				t.Fatal(err)
+			} else {
+				release()
+			}
+		})
+	}
+}
