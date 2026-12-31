@@ -141,3 +141,45 @@ func TestShellReconciliationClosesHostAfterChildExit(t *testing.T) {
 		})
 	}
 }
+
+func TestStartedShellChildRequiresPositivePID(t *testing.T) {
+	for _, tc := range []struct {
+		name, payload string
+		want          bool
+	}{
+		{"deferred", `{"alive":true,"pid":0}`, false},
+		{"running", `{"alive":true,"pid":1234}`, true},
+		{"exited", `{"alive":false,"pid":1234,"exitCode":0}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateRegistry(t)
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				c, err := listener.Accept()
+				if err != nil {
+					return
+				}
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(time.Second))
+				if _, err = io.ReadFull(c, make([]byte, 5)); err != nil {
+					return
+				}
+				frame, _ := EncodeMessage(MsgStatusRes, []byte(tc.payload))
+				_, _ = c.Write(frame)
+			}()
+			rt := New(Options{})
+			rt.sessions["shell"] = &hostSession{addr: listener.Addr().String(), pid: deadPID()}
+			actual, err := rt.IsStartedChildAlive(t.Context(), ports.RuntimeHandle{ID: "shell"})
+			if err != nil || actual != tc.want {
+				t.Fatalf("got %v %v want %v", actual, err, tc.want)
+			}
+			<-done
+		})
+	}
+}

@@ -1,15 +1,16 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { homedir } from "node:os";
+import { isIP } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import type { IpcMain, IpcMainEvent, WebContents } from "electron";
-import type { EndpointReply, EndpointRequest, HostSnapshot, ManualClaudeTarget, SshTarget, SshTaskReply } from "../shared/host-snapshot";
+import { isQaShellId, type EndpointReply, type EndpointRequest, type HostSnapshot, type ManualClaudeTarget, type SshTarget, type SshTaskReply } from "../shared/host-snapshot";
 import { terminalReadOnlyFromEnv } from "../shared/launch-env";
 import { verifiedSnapshot } from "./verified-snapshot";
 
 const execute = promisify(execFile);
-const terminalCommand = "ao remote-host terminal";
+type SshOperation = "snapshot" | "terminal" | "endpoint" | "task";
 // Frames toward the host keep the cap its relay enforces. The daemon merges
 // PTY output into frames of up to 256 KiB before base64, so a frame from the
 // host is several times larger.
@@ -18,18 +19,47 @@ const outputLimit = 512 * 1024;
 const sessionLimit = 128;
 const sessionId = /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/;
 
-export function isLocalTarget(value: unknown): value is SshTarget {
-	if (!value || typeof value !== "object" || Object.keys(value).length !== 3) return false;
-	const { host, user, port } = value as SshTarget;
-	return host === "127.0.0.1" && typeof user === "string" && /^[a-z_][a-z0-9_-]{0,31}$/i.test(user)
-		&& Number.isInteger(port) && port >= 1 && port <= 65535;
+function validHost(host: string) {
+	if (isIP(host) === 4) return true;
+	// Only literal IPv4 or ASCII DNS names; never an SSH option, URL, alias
+	// containing a user/port, or a numeric address with ambiguous syntax.
+	return host.length <= 253 && !/^[0-9.]+$/.test(host)
+		&& host.split(".").every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label));
 }
 
-const targetKey = ({ host, port, user }: SshTarget) => `${user}@${host}:${port}`;
+export function isTrustedSshTarget(value: unknown): value is SshTarget {
+	if (!value || typeof value !== "object") return false;
+	const { host, user, port, profile } = value as SshTarget;
+	const keys = Object.keys(value);
+	if (typeof host !== "string" || typeof user !== "string" || !/^[a-z_][a-z0-9_-]{0,31}$/i.test(user)
+		|| !Number.isInteger(port) || port < 1 || port > 65535
+		|| !["host", "user", "port"].every(key => keys.includes(key))) return false;
+	return host === "127.0.0.1" ? keys.length === 3 && profile === undefined
+		: keys.length === 4 && keys.includes("profile") && (profile === "pilot" || profile === "windows-pilot") && validHost(host);
+}
+
+export function isLocalTarget(value: unknown): value is SshTarget {
+	return isTrustedSshTarget(value) && value.host === "127.0.0.1";
+}
+
+const pinKey = ({ host, port, user }: SshTarget) => `${user}@${host}:${port}`;
+const targetKey = (target: SshTarget) => `${target.profile ?? "local"}:${pinKey(target)}`;
+
+// All command profiles are immutable literals. The remote pilot's wrapper
+// selects its own daemon on the host; the renderer never supplies a path.
+function remoteCommand(target: SshTarget, operation: SshOperation) {
+	if (!isTrustedSshTarget(target) || (!isLocalTarget(target) && operation !== "snapshot" && operation !== "terminal")) throw new Error("Untrusted SSH target");
+	if (target.profile === "windows-pilot") {
+		return `cmd.exe /d /c call "%USERPROFILE%\\.local\\bin\\superao-qa.cmd" remote-host ${operation}`;
+	}
+	return `${isLocalTarget(target) ? "ao" : "~/.local/bin/superao-qa"} remote-host ${operation}`;
+}
 
 // No shell, config hooks, forwarding, prompts, passwords or private key files.
-// Trust must already exist for this exact loopback port in OpenSSH known_hosts.
-function sshInvocation({ host, port, user }: SshTarget, remote: string, stream: boolean) {
+// Trust must already exist for this exact host and port in OpenSSH known_hosts.
+function sshInvocation(target: SshTarget, operation: SshOperation, stream: boolean) {
+	const { host, port, user } = target;
+	const remote = remoteCommand(target, operation);
 	const home = homedir();
 	const knownHosts = join(home, ".ssh", "known_hosts");
 	return {
@@ -48,11 +78,19 @@ function sshInvocation({ host, port, user }: SshTarget, remote: string, stream: 
 	};
 }
 
-async function readViaSsh(target: SshTarget) {
-	const { knownHosts, options, args } = sshInvocation(target, "ao remote-host snapshot", false);
+export function snapshotInvocation(target: SshTarget) {
+	const invocation = sshInvocation(target, "snapshot", false);
+	return {
+		...invocation,
+		keyCheck: ["-F", target.port === 22 ? target.host : `[${target.host}]:${target.port}`, "-f", invocation.knownHosts],
+	};
+}
+
+export async function readViaSsh(target: SshTarget, invoke = execute) {
+	const { keyCheck, options, args } = snapshotInvocation(target);
 	if (!options.env.SSH_AUTH_SOCK) throw new Error("SSH agent unavailable");
-	await execute("/usr/bin/ssh-keygen", ["-F", target.port === 22 ? target.host : `[${target.host}]:${target.port}`, "-f", knownHosts], options);
-	const { stdout } = await execute("/usr/bin/ssh", args, options);
+	await invoke("/usr/bin/ssh-keygen", keyCheck, options);
+	const { stdout } = await invoke("/usr/bin/ssh", args, options);
 	return stdout;
 }
 
@@ -65,12 +103,16 @@ type TerminalProcess = {
 
 // The only variable input is the request line: the daemon's identity stays
 // pinned in this process and the session comes from its verified snapshot.
-export function terminalInvocation(target: SshTarget, session: string, expectHost: string, manual?: ManualClaudeTarget) {
-	return streamInvocation(target, terminalCommand, manual ? { manual, expectHost } : { session, expectHost });
+export function terminalInvocation(target: SshTarget, session: string, expectHost: string, manual?: ManualClaudeTarget, shell = false) {
+	if (shell && (manual || isLocalTarget(target) || !isQaShellId(session))) throw new Error("Invalid QA shell");
+	if (manual && !isLocalTarget(target)) throw new Error("Read-only SSH pilot");
+	return { ...streamInvocation(target, "terminal", shell ? { shell: session, expectHost } : manual ? { manual, expectHost } : { session, expectHost }),
+		...(!isLocalTarget(target) ? { readOnlySession: session } : {}),
+	};
 }
 
-function streamInvocation(target: SshTarget, command: string, header: object) {
-	const { options, args } = sshInvocation(target, command, true);
+function streamInvocation(target: SshTarget, operation: "terminal" | "endpoint" | "task", header: object) {
+	const { options, args } = sshInvocation(target, operation, true);
 	return {
 		args,
 		options: { env: options.env, shell: false, stdio: ["pipe", "pipe", "ignore"] as ["pipe", "pipe", "ignore"] },
@@ -125,7 +167,7 @@ async function endpointViaSsh(target: SshTarget, expectHost: string, request: En
 	const payload = JSON.stringify(body) + "\n";
 	if (Buffer.byteLength(payload) > sendLimit) return null;
 	const agentId = "claude-code";
-	const call = streamInvocation(target, "ao remote-host endpoint", { expectHost, agentId, action });
+	const call = streamInvocation(target, "endpoint", { expectHost, agentId, action });
 	const child = launch(call);
 	child.onExit(() => {}); // The stream closes on spawn failure too.
 	const timeout = setTimeout(() => child.kill(), 30000);
@@ -164,27 +206,29 @@ export function createSshBridge(run = readViaSsh) {
 	// The authenticated SSH channel establishes the first AO identity. Keep
 	// the pin across disconnects for this app process, never on disk.
 	const pins = new Map<string, string>();
-	let selected: { key: string; sessions: HostSnapshot["sessions"]; endpointAgent?: string; taskProject?: string } | undefined;
+	let selected: { key: string; sessions: HostSnapshot["sessions"]; shells?: HostSnapshot["shells"]; endpointAgent?: string; taskProject?: string } | undefined;
 	let generation = 0;
 	const disconnect = () => { generation++; selected = undefined; };
-	const pin = (target: unknown) => (isLocalTarget(target) ? pins.get(targetKey(target)) ?? null : null);
+	const pin = (target: unknown) => (isTrustedSshTarget(target) ? pins.get(pinKey(target)) ?? null : null);
 	let busy = false;
 	const read = async (target: unknown) => {
-		if (busy || !isLocalTarget(target)) return null;
+		if (busy || !isTrustedSshTarget(target)) return null;
 		const key = targetKey(target);
 		disconnect();
 		const connection = generation;
 		busy = true;
 		try {
-			const data = verifiedSnapshot(await run(target), pins.get(key));
+			const identityKey = pinKey(target);
+			const data = verifiedSnapshot(await run(target), pins.get(identityKey));
 			if (generation !== connection) return null;
-			pins.set(key, data.hostId);
-			if (terminalReadOnlyFromEnv(process.env)) {
+			pins.set(identityKey, data.hostId);
+			if (!isLocalTarget(target) || terminalReadOnlyFromEnv(process.env)) {
 				delete data.endpointAgent;
 				delete data.taskProject;
 				for (const session of data.sessions) delete session.manual;
 			}
-			selected = { key, sessions: structuredClone(data.sessions), endpointAgent: data.endpointAgent, taskProject: data.taskProject };
+			if (isLocalTarget(target)) delete data.shells;
+			selected = { key, sessions: structuredClone(data.sessions), shells: structuredClone(data.shells), endpointAgent: data.endpointAgent, taskProject: data.taskProject };
 			return data;
 		} catch {
 			return null; // Do not expose stderr, agent details or arbitrary remote output.
@@ -194,6 +238,7 @@ export function createSshBridge(run = readViaSsh) {
 	};
 	const sessionFor = (target: SshTarget, worker: string) =>
 		selected?.key === targetKey(target) ? selected.sessions.find(s => s.id === worker) : undefined;
+	const shellFor = (target: SshTarget, id: string) => !isLocalTarget(target) && selected?.key === targetKey(target) && selected.shells?.some(s => s.id === id);
 	const endpoint = (target: unknown, hostId: string, request: EndpointRequest, launch = openTerminal) => {
 		const current = selected;
 		if (!isLocalTarget(target) || current?.key !== targetKey(target) || current.endpointAgent !== "claude-code"
@@ -205,7 +250,7 @@ export function createSshBridge(run = readViaSsh) {
 		const current = selected;
 		if (starting || !isLocalTarget(target) || current?.key !== targetKey(target) || !current.taskProject || current.taskProject !== projectId || pin(target) !== hostId || terminalReadOnlyFromEnv(process.env) || typeof requestId !== "string" || !/^[a-zA-Z0-9_-]{1,100}$/.test(requestId)) return null;
 		starting = true;
-		const call = streamInvocation(target, "ao remote-host task", { expectHost: hostId, projectId, requestId });
+		const call = streamInvocation(target, "task", { expectHost: hostId, projectId, requestId });
 		let child: TerminalProcess;
 		try { child = launch(call); } catch { starting = false; return null; }
 		child.onExit(() => {});
@@ -228,7 +273,7 @@ export function createSshBridge(run = readViaSsh) {
 		finally { clearTimeout(timeout); child.kill(); starting = false; }
 		return null;
 	};
-	return { read, pin, sessionFor, endpoint, task, disconnect };
+	return { read, pin, sessionFor, shellFor, endpoint, task, disconnect };
 }
 
 export function createSshReader(run = readViaSsh) {
@@ -238,7 +283,7 @@ export function createSshReader(run = readViaSsh) {
 // One SSH process at a time carries one session's terminal frames to the shell.
 export function createSshTerminal(launch = openTerminal) {
 	let next = 0;
-	let live: { id: number; child: TerminalProcess } | null = null;
+	let live: { id: number; child: TerminalProcess; readOnlySession?: string } | null = null;
 	const stop = (child: TerminalProcess) => {
 		child.stdin?.end();
 		child.kill();
@@ -248,7 +293,7 @@ export function createSshTerminal(launch = openTerminal) {
 			const child = launch(call);
 			const id = ++next;
 			if (live) stop(live.child);
-			live = { id, child };
+			live = { id, child, readOnlySession: call.readOnlySession };
 			if (!child.stdin || !child.stdout) {
 				live = null;
 				stop(child);
@@ -290,7 +335,21 @@ export function createSshTerminal(launch = openTerminal) {
 			return id;
 		},
 		send: (id: number, frame: string, fromShell: boolean) => {
-			if (fromShell && live?.id === id && frame.length <= sendLimit && !/[\r\n]/.test(frame)) live.child.stdin?.write(`${frame}\n`);
+			if (!fromShell || live?.id !== id || frame.length > sendLimit || /[\r\n]/.test(frame)) return;
+			// The pilot wrapper is read-only on the host. Also reject input
+			// frames here, even from a compromised or stale renderer.
+			if (live.readOnlySession) {
+				try {
+					const value = JSON.parse(frame);
+					if (value.ch === "system" && value.type === "ping") frame = JSON.stringify({ ch: "system", type: "ping" });
+					else if (value.ch === "terminal" && value.id === live.readOnlySession && ["open", "resize", "close"].includes(value.type)) {
+						// Do not carry data, runtime handles or arbitrary metadata.
+						const grid = (n: unknown) => typeof n === "number" && Number.isInteger(n) && n >= 0 && n <= 2000 ? n : undefined;
+						frame = JSON.stringify({ ch: "terminal", id: live.readOnlySession, type: value.type, cols: grid(value.cols), rows: grid(value.rows) });
+					} else return;
+				} catch { return; }
+			}
+			live.child.stdin?.write(`${frame}\n`);
 		},
 		close: (id: number, fromShell: boolean) => {
 			if (!fromShell || live?.id !== id) return;
@@ -304,7 +363,7 @@ export function createSshTerminal(launch = openTerminal) {
 export function registerSshRead(
 	ipc: IpcMain,
 	shell: () => WebContents | null,
-	{ read, pin, sessionFor, endpoint, task, disconnect }: ReturnType<typeof createSshBridge> = createSshBridge(),
+	{ read, pin, sessionFor, shellFor, endpoint, task, disconnect }: ReturnType<typeof createSshBridge> = createSshBridge(),
 	terminal = createSshTerminal(),
 ) {
 	const fromShell = (event: Pick<IpcMainEvent, "sender" | "senderFrame">) =>
@@ -323,14 +382,15 @@ export function registerSshRead(
 	ipc.handle("local-ssh:terminal", (event, target: unknown, session, mode, ...extra) => {
 		// The host relay bounds the session id the same way.
 		if (extra.length || !fromShell(event) || typeof session !== "string" || session.length > sessionLimit
-			|| !sessionId.test(session) || !isLocalTarget(target)) return null;
+			|| !sessionId.test(session) || !isTrustedSshTarget(target)) return null;
 		const expectHost = pin(target);
-		if (!expectHost || (mode !== undefined && mode !== "manual")) return null;
-		const selected = sessionFor(target, session);
-		if (!selected || (mode === "manual") !== !!selected.manual) return null;
-		const { manual } = selected;
+		if (!expectHost || (mode !== undefined && mode !== "manual" && mode !== "shell") || (mode === "manual" && !isLocalTarget(target))) return null;
+		const shell = mode === "shell";
+		const selected = shell ? undefined : sessionFor(target, session);
+		if (shell ? !shellFor(target, session) : !selected || (mode === "manual") !== !!selected.manual) return null;
+		const manual = selected?.manual;
 		let id = 0;
-		const call = terminalInvocation(target, session, expectHost, manual);
+		const call = terminalInvocation(target, session, expectHost, manual, shell);
 		// Consume the launch action once. Reconnects can only attach to the
 		// generation returned by this host, even if the SSH stream drops.
 		if (manual) manual.start = false;

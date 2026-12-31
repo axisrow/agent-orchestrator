@@ -768,6 +768,7 @@ func TestHooks_ClaudeStopFailureWithoutCauseKeepsFieldsEmpty(t *testing.T) {
 // issue, offline; no request id and no provider text ever crosses.
 func TestHooks_ClaudeStopFailurePassesRefusalCause(t *testing.T) {
 	observedAt := time.Date(2026, 12, 25, 5, 0, 0, 0, time.UTC)
+	const prefix = "API Error: Request rejected (429) · "
 	cases := []struct {
 		name       string
 		details    string
@@ -776,15 +777,16 @@ func TestHooks_ClaudeStopFailurePassesRefusalCause(t *testing.T) {
 		wantReset  time.Time
 	}{
 		{"request rate limit states no reset",
-			`[1302][Rate limit reached for requests][req_91af]`,
+			prefix + `[1302][Rate limit reached for requests][req_91af]`,
 			"rate_limit", 1302, time.Time{}},
 		{"usage window states its reset",
-			`[1308][Usage limit reached for 5 hour. Your limit will reset at 7am (UTC)][req_91af]`,
+			prefix + `[1308][Usage limit reached for 5 hour. Your limit will reset at 7am (UTC)][req_91af]`,
 			"usage_limit", 1308, observedAt.Add(2 * time.Hour)},
 		{"model not on plan offers no reset",
-			`[1311][Your current subscription plan does not yet include access to model-x][req_91af]`,
+			prefix + `[1311][Your current subscription plan does not yet include access to model-x][req_91af]`,
 			"model_unavailable", 1311, time.Time{}},
-		{"unrecognized 429 names no reason", ``, "", 0, time.Time{}},
+		{"direct HTTP usage window", `HTTP 429 / [1308] Usage limit reached for 5 hour. Your limit will reset at 7am (UTC)[req_91af]`, "usage_limit", 1308, observedAt.Add(2 * time.Hour)},
+		{"unrecognized 429 names no reason", prefix, "", 0, time.Time{}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -793,7 +795,7 @@ func TestHooks_ClaudeStopFailurePassesRefusalCause(t *testing.T) {
 			srv, capture := activityServer(t, http.StatusOK, `{"ok":true}`)
 			writeRunFileFor(t, cfg, srv)
 
-			payload := `{"session_id":"native-4","hook_event_name":"StopFailure","error":"api_error","error_details":"API Error: Request rejected (429) · ` + tc.details + `"}`
+			payload := `{"session_id":"native-4","hook_event_name":"StopFailure","error":"api_error","error_details":"` + tc.details + `"}`
 			_, _, err := executeCLI(t, Deps{
 				In:           strings.NewReader(payload),
 				ProcessAlive: func(int) bool { return true },
@@ -2412,5 +2414,54 @@ func TestClaudeHookArtifactNudgeFailsOpen(t *testing.T) {
 	}, "hooks", "claude-code", "pre-tool-use")
 	if err != nil || stdout != "" {
 		t.Fatalf("stdout=%q err=%v", stdout, err)
+	}
+}
+
+func TestHooksBackgroundCIWatch(t *testing.T) {
+	t.Setenv("AO_SESSION_ID", "ao-7")
+	t.Setenv("AO_RUNTIME_LAUNCH_ID", "launch-3")
+	cfg := setConfigEnv(t)
+	srv, capture := activityServer(t, http.StatusOK, `{"ok":true}`)
+	writeRunFileFor(t, cfg, srv)
+	for _, tc := range []struct{ command, task, want string }{
+		{"gh run watch 123 -R acme/app --exit-status", "bg-1", "https://github.com/acme/app/actions/runs/123"},
+		{"echo gh run watch 123 -R acme/app", "bg-1", ""},
+		{"gh run watch 123 -R acme/app", "", ""},
+		{"gh run watch 123 -R acme/app; echo secret", "bg-1", ""},
+	} {
+		input := `{"session_id":"native","tool_name":"Bash","tool_use_id":"tool-1","tool_input":{"command":"` + tc.command + `","run_in_background":true},"tool_response":{"backgroundTaskId":"` + tc.task + `","stdout":"private"}}`
+		_, _, err := executeCLI(t, Deps{In: strings.NewReader(input), ProcessAlive: func(int) bool { return true }}, "hooks", "claude-code", "post-tool-use")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body setActivityAPIRequest
+		if err := json.Unmarshal([]byte(capture.body), &body); err != nil {
+			t.Fatal(err)
+		}
+		if body.State != "active" || body.AgentSessionID != "native" || body.LaunchID != "launch-3" || body.ToolUseID != "tool-1" {
+			t.Fatal("missing interactive hook identity")
+		}
+		if body.CIWatchURL != tc.want || strings.Contains(capture.body, "private") || strings.Contains(capture.body, "bg-1") {
+			t.Fatalf("watch=%q want %q or leaked payload", body.CIWatchURL, tc.want)
+		}
+	}
+}
+
+func TestClaudeDNSHookCause(t *testing.T) {
+	const banner = "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)"
+	for _, tc := range []struct{ details, class, want string }{
+		{banner, "api_error", "enotfound"},
+		{"quoted: " + banner, "api_error", "api_error"},
+		{banner + " elsewhere", "api_error", "api_error"},
+		{banner, "invalid_model", "invalid_model"},
+	} {
+		payload, err := json.Marshal(map[string]string{"error": tc.class, "error_details": tc.details})
+		if err != nil {
+			t.Fatal(err)
+		}
+		class, code, refusal := hookStopFailureCause(payload, time.Now())
+		if class != tc.want || code != 0 || refusal.Reason != "" {
+			t.Fatalf("class=%q code=%d refusal=%+v, want %q", class, code, refusal, tc.want)
+		}
 	}
 }

@@ -9,6 +9,11 @@ with `ao preview <workspace-path>`. Never create or modify `package.json`,
 install dependencies, or introduce npm or another server solely to display
 static files.
 
+For a Markdown report listed in this session’s artifacts, pass its absolute
+artifact path to `ao preview`. AO opens it on the session’s artifact origin.
+If preview fails, stop and report the exact error. Never fall back to a shell
+opener or external application without explicit owner authorization.
+
 ## Workspace file paths
 
 Treat every relative file target as relative to the session workspace root,

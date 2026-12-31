@@ -29,6 +29,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/orphanreap"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	aoprocess "github.com/aoagents/agent-orchestrator/backend/internal/process"
+	"github.com/aoagents/agent-orchestrator/backend/internal/prompttrace"
 	"github.com/aoagents/agent-orchestrator/backend/internal/qa/checkout"
 	"github.com/aoagents/agent-orchestrator/backend/internal/sessionartifacts"
 	"github.com/aoagents/agent-orchestrator/backend/internal/sessionguard"
@@ -337,6 +338,16 @@ type TerminalInputGate interface {
 	BeginInputDrain(terminalID string) (lastInputAt time.Time, release func())
 }
 
+// TerminalInputObserver reads the most recent accepted raw input without draining it.
+type TerminalInputObserver interface {
+	LastInputAt(terminalID string) time.Time
+}
+
+// TerminalInputFencer holds raw input behind the final draft proof and stop write.
+type TerminalInputFencer interface {
+	HoldInput(terminalID string) (lastInputAt time.Time, release func())
+}
+
 // ReviewerTerminator tears down a worker's reviewer pane when the worker leaves
 // its live lifecycle. It is late-bound like ShellTerminalCloser because review
 // services are assembled after the session manager in daemon wiring.
@@ -529,6 +540,7 @@ type Manager struct {
 	taskPreparationsMu          sync.Mutex
 	taskPreparations            map[domain.TaskPreparationToken]*taskPreparation
 	taskNamingSlots             chan struct{}
+	taskNamingBurst             taskNamingBurst
 	taskPreparationTTL          time.Duration
 	// Snapshot before the listener binds; background cleanup must never reclaim
 	// a preparation opened in this daemon after the listener is live.
@@ -617,6 +629,10 @@ type Manager struct {
 	// switchDeliveryAckWait bounds the target generation's prompt-submit hook.
 	// Timeout is an explicit failed/ambiguous delivery, never implicit success.
 	switchDeliveryAckWait time.Duration
+	// turnStops holds, per session, the turn StopTUITurn already interrupted,
+	// so a repeat for that turn is refused.
+	turnStopsMu sync.Mutex
+	turnStops   map[domain.SessionID]tuiTurn
 	// backgroundContext owns asynchronous agent-switch execution independently
 	// of the admitting request. The daemon cancels it before waiting for workers.
 	backgroundContext        context.Context
@@ -817,6 +833,46 @@ func (m *Manager) beginTerminalInputDrain(rec domain.SessionRecord) (lastInputAt
 		return time.Time{}, nil
 	}
 	return gate.BeginInputDrain(handle.ID)
+}
+
+// terminalInputGateFor returns the input gate and terminal id for a TUI
+// session's terminal; gate is nil when the session has none.
+func (m *Manager) terminalInputGateFor(rec domain.SessionRecord) (gate TerminalInputGate, terminalID string) {
+	handle := runtimeHandle(rec.Metadata)
+	if domain.NormalizeSessionMode(rec.Mode) != domain.SessionModeTUI || handle.ID == "" {
+		return nil, ""
+	}
+	m.terminalInputGateMu.Lock()
+	gate = m.terminalInputGate
+	m.terminalInputGateMu.Unlock()
+	return gate, handle.ID
+}
+
+// lastTerminalInputAt reports the newest keystroke AO accepted for a TUI
+// session's terminal, read-only. It is zero when nothing was typed through AO
+// or the gate cannot be read without closing input.
+func (m *Manager) lastTerminalInputAt(rec domain.SessionRecord) time.Time {
+	gate, terminalID := m.terminalInputGateFor(rec)
+	observer, ok := gate.(TerminalInputObserver)
+	if !ok {
+		return time.Time{}
+	}
+	return observer.LastInputAt(terminalID)
+}
+
+// fenceTerminalInput holds a TUI session's terminal write fence so a human
+// keystroke cannot interleave with the pane write the caller is about to make;
+// keystrokes block (not dropped) until release. lastInputAt is the newest
+// keystroke accepted before the fence closed. release is nil when there is
+// nothing to fence (non-TUI, no handle, no gate, or a gate without the fencer
+// capability), in which case the caller proceeds unsynchronized exactly as before.
+func (m *Manager) fenceTerminalInput(rec domain.SessionRecord) (lastInputAt time.Time, release func()) {
+	gate, terminalID := m.terminalInputGateFor(rec)
+	fencer, ok := gate.(TerminalInputFencer)
+	if !ok {
+		return time.Time{}, nil
+	}
+	return fencer.HoldInput(terminalID)
 }
 
 // beginShellTerminalTeardown starts the shell-terminal gate for id ahead of
@@ -1183,6 +1239,7 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 	if err != nil {
 		return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn: %w", err)
 	}
+	m.taskNamingBurst.noteSpawn()
 	ctx, cancelBudget := ports.ExtendSpawnRequestBudget(ctx, postCreateBudget(0, project.Config.PostCreate))
 	defer cancelBudget()
 	standalone := cfg.ProjectID == ""
@@ -5679,7 +5736,10 @@ func semanticMessageAccepted(rec domain.SessionRecord, clientMessageID string) b
 	return clientMessageID != "" && rec.AcceptedCoordinationID() == clientMessageID
 }
 
-// InterruptTUI requests cancellation through the session's owned runtime.
+// InterruptTUI requests cancellation through the session's owned runtime
+// before a report is delivered. It requires semantic acceptance: the report
+// coordinator retries a batch whose delivery is not confirmed, and each retry
+// would interrupt the orchestrator again.
 func (m *Manager) InterruptTUI(ctx context.Context, id domain.SessionID) error {
 	rec, ok, err := m.store.GetSession(ctx, id)
 	if err != nil {
@@ -5698,6 +5758,142 @@ func (m *Manager) InterruptTUI(ctx context.Context, id domain.SessionID) error {
 	return interrupter.Interrupt(ctx, ports.RuntimeHandle{ID: rec.Metadata.RuntimeHandleID})
 }
 
+var (
+	// ErrNoActiveTurn means StopTUITurn found no turn to stop. Ctrl+C on an
+	// idle agent prompt arms "press again to exit", so it is refused.
+	ErrNoActiveTurn = errors.New("session: no active turn")
+	// ErrInterruptUnsupported means the harness has no declared turn interrupt
+	// key or its runtime cannot send it.
+	ErrInterruptUnsupported = errors.New("session: interrupt unsupported")
+	// ErrTurnStopPending means StopTUITurn already interrupted this turn and
+	// the session has not reported a new state since. A second Ctrl+C could
+	// reach an idle prompt and arm "press again to exit".
+	ErrTurnStopPending = errors.New("session: turn stop already requested")
+	// ErrComposerBusy means the terminal holds an unsent operator draft.
+	ErrComposerBusy = errors.New("session: composer has an unsent draft")
+)
+
+// tuiTurn identifies one turn of a TUI session. LastActivityAt alone is not
+// enough, because a stopped turn can stay active (Claude Code reports nothing
+// on Ctrl+C) and a prompt submitted then keeps active without moving it. The
+// prompt facts do move, and coordination prompts set a checkpoint turn ID.
+type tuiTurn struct {
+	activityAt time.Time
+	promptAt   time.Time
+	prompt     string
+	turnID     string
+}
+
+func tuiTurnOf(rec domain.SessionRecord) tuiTurn {
+	return tuiTurn{
+		activityAt: rec.Activity.LastActivityAt,
+		promptAt:   rec.Metadata.LatestUserPromptAt,
+		prompt:     rec.Metadata.LatestUserPrompt,
+		turnID:     rec.Metadata.ConversationCheckpointTurnID,
+	}
+}
+
+func (t tuiTurn) same(o tuiTurn) bool {
+	return t.activityAt.Equal(o.activityAt) && t.promptAt.Equal(o.promptAt) &&
+		t.prompt == o.prompt && t.turnID == o.turnID
+}
+
+// StopTUITurn interrupts a TUI session's active turn on an explicit user
+// request. Unlike InterruptTUI it needs no delivery confirmation, since
+// nothing is sent after it.
+func (m *Manager) StopTUITurn(ctx context.Context, id domain.SessionID) error {
+	release, ok := m.AcquireSessionInput(id)
+	if !ok {
+		return ErrOperationInProgress
+	}
+	defer release()
+	rec, ok, err := m.store.GetSession(ctx, id)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrNotFound
+	}
+	if rec.IsTerminated {
+		return ErrTerminated
+	}
+	if domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeChat {
+		return ErrInterruptUnsupported
+	}
+	if rec.Activity.State == domain.ActivityActive {
+		busy, releaseInput := m.composerBusyCheck()(ctx, rec)
+		if busy {
+			return ErrComposerBusy
+		}
+		if releaseInput != nil {
+			defer releaseInput()
+		}
+		// Provider observations can settle or replace the turn while we probe
+		// the composer. The input fence does not fence those observations.
+		// Revalidate the requested turn before sending its interrupt key.
+		fresh, found, err := m.store.GetSession(ctx, id)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return ErrNotFound
+		}
+		if fresh.IsTerminated {
+			return ErrTerminated
+		}
+		if fresh.Activity.State == domain.ActivityActive &&
+			(fresh.ControllerOwner() != rec.ControllerOwner() ||
+				fresh.Metadata.RuntimeHandleID != rec.Metadata.RuntimeHandleID ||
+				!tuiTurnOf(rec).same(tuiTurnOf(fresh))) {
+			return ErrNoActiveTurn
+		}
+		rec = fresh
+	}
+	turn := tuiTurnOf(rec)
+	m.turnStopsMu.Lock()
+	if rec.Activity.State != domain.ActivityActive {
+		delete(m.turnStops, id)
+		m.turnStopsMu.Unlock()
+		return ErrNoActiveTurn
+	}
+	if stopped, ok := m.turnStops[id]; ok && stopped.same(turn) {
+		m.turnStopsMu.Unlock()
+		return ErrTurnStopPending
+	}
+	if m.agents == nil {
+		m.turnStopsMu.Unlock()
+		return ErrInterruptUnsupported
+	}
+	agent, found := m.agents.Agent(rec.Harness)
+	interrupt, supported := agent.(ports.TurnInterruptKey)
+	if !found || !supported || interrupt.InterruptKey() == "" {
+		m.turnStopsMu.Unlock()
+		return ErrInterruptUnsupported
+	}
+	input, ok := m.runtime.(interface {
+		SendInput(context.Context, ports.RuntimeHandle, string) error
+	})
+	if !ok || rec.Metadata.RuntimeHandleID == "" {
+		m.turnStopsMu.Unlock()
+		return ErrInterruptUnsupported
+	}
+	if m.turnStops == nil {
+		m.turnStops = make(map[domain.SessionID]tuiTurn)
+	}
+	m.turnStops[id] = turn
+	m.turnStopsMu.Unlock()
+	if err := input.SendInput(ctx, ports.RuntimeHandle{ID: rec.Metadata.RuntimeHandleID}, interrupt.InterruptKey()); err != nil {
+		// Nothing reached the agent, so a retry for this turn is allowed.
+		m.turnStopsMu.Lock()
+		if stopped, ok := m.turnStops[id]; ok && stopped.same(turn) {
+			delete(m.turnStops, id)
+		}
+		m.turnStopsMu.Unlock()
+		return err
+	}
+	return nil
+}
+
 // send carries an optional idempotency key used by durable transition-message
 // retries. Ordinary callers leave it empty; the outbox preserves the key across
 // restart, rollback, and even a second overlapping handoff.
@@ -5709,6 +5905,10 @@ func (m *Manager) send(ctx context.Context, id domain.SessionID, message, client
 // sendRelaunching is send, and reports whether the delivery brought an exited
 // agent back before landing.
 func (m *Manager) sendRelaunching(ctx context.Context, id domain.SessionID, message, clientMessageID string, options ports.MessageDeliveryOptions) (relaunched bool, err error) {
+	// A session sender takes precedence over a contradictory human flag.
+	if options.SenderSessionID != "" {
+		options.AuthoredByUser = false
+	}
 	// A controller transition deliberately has a short interval with no writer.
 	// Queue internal/lifecycle sends durably instead of racing either controller
 	// or dropping coordination work; the transition worker drains this outbox
@@ -5732,12 +5932,18 @@ func (m *Manager) sendRelaunching(ctx context.Context, id domain.SessionID, mess
 	}
 
 	deliveryID := ""
-	if _, coordination := domain.CoordinationDeliveryID(message); !coordination && !options.AuthoredByUser && strings.TrimSpace(message) != "" {
+	// A sender session supplies new content, even if it quotes an old
+	// delivery. Only internal sends can already carry the transport envelope.
+	_, coordination := domain.CoordinationDeliveryID(message)
+	if (options.SenderSessionID != "" || !coordination) && !options.AuthoredByUser && strings.TrimSpace(message) != "" {
 		deliveryID = clientMessageID
 		if deliveryID == "" {
 			deliveryID = "session-send:" + m.newLaunchID()
 		}
 		message = domain.WrapSessionDelivery(deliveryID, message)
+		if options.SenderSessionID != "" {
+			m.recordPromptDelivery(id, deliveryID, prompttrace.SessionSend, options.SenderSessionID)
+		}
 	}
 	if options.InteractionAt.IsZero() {
 		options.InteractionAt = m.clock()

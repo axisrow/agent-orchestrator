@@ -774,6 +774,12 @@ type ListWorkspaceFilesResponse struct {
 	Behind *int `json:"behind,omitempty"`
 }
 
+// ArchiveWorkspaceResponse contains only live read-only Git facts.
+type ArchiveWorkspaceResponse struct {
+	SessionID  domain.SessionID         `json:"sessionId"`
+	ArchiveGit *domain.ArchiveWorkspace `json:"archiveGit,omitempty"`
+}
+
 // WorkspaceManifestResponse is the compact, latency-sensitive response used
 // for the initial Changes paint. Complete repository inventory and commit
 // history remain on their dedicated/legacy routes.
@@ -1383,6 +1389,7 @@ type DelegateTaskResponse struct {
 
 // SessionPRFacts is the pull-request read shape returned under session PR routes.
 type SessionPRFacts struct {
+	KanbanColumn   domain.KanbanColumn   `json:"kanbanColumn,omitempty" enum:"validating,needs_review,ready"`
 	URL            string                `json:"url"`
 	Number         int                   `json:"number"`
 	State          string                `json:"state" enum:"draft,open,merged,closed"`
@@ -1734,6 +1741,7 @@ type CancelPRSubscriptionResponse struct {
 // state-only semantics.
 // AgentSessionID may arrive without State on metadata-only SessionStart hooks.
 type SetActivityRequest struct {
+	CIWatchURL                   string                              `json:"ciWatchUrl,omitempty" maxLength:"256" description:"GitHub Actions run explicitly watched by a background shell. Never a command or its output."`
 	ObservedAt                   time.Time                           `json:"observedAt,omitempty" description:"Time the local hook process observed the event, before delivery to the daemon."`
 	State                        string                              `json:"state,omitempty" enum:"active,idle,waiting_input,blocked,exited" description:"Agent activity state reported by an agent hook. Optional for metadata-only hooks."`
 	Event                        string                              `json:"event,omitempty" description:"AO hook sub-command that produced this state (e.g. post-tool-use)."`
@@ -2900,7 +2908,11 @@ func (r *SetChatViewRequest) UnmarshalJSON(data []byte) error {
 
 // SendConversationMessageRequest is a message for a Chat session's agent.
 type SendConversationMessageRequest struct {
-	Text string `json:"text"`
+	// RequireIdle refuses delivery instead of queueing behind another turn.
+	RequireIdle bool `json:"requireIdle,omitempty"`
+	// SenderSessionID identifies an automation sender for idle-only delivery.
+	SenderSessionID string `json:"senderSessionId,omitempty"`
+	Text            string `json:"text"`
 	// ClientMessageID makes delivery idempotent. A retry carrying the same value
 	// must not produce a second provider turn.
 	ClientMessageID string                                `json:"clientMessageId,omitempty"`
@@ -3295,7 +3307,8 @@ type ConversationActivityResponse struct {
 
 // ConversationSnapshotResponse is the durable read model a client bootstraps from.
 type ConversationSnapshotResponse struct {
-	ContinueTurnID string `json:"continueTurnId"`
+	SupportsRequireIdle bool   `json:"supportsRequireIdle,omitempty"`
+	ContinueTurnID      string `json:"continueTurnId"`
 	// SupportsExcerpts advertises daemon-owned source verification separately from
 	// provider capabilities. Older daemons silently ignore the excerpts input.
 	SupportsExcerpts           bool   `json:"supportsExcerpts,omitempty"`

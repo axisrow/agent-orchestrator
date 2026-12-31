@@ -150,6 +150,39 @@ func quotaFixture(t *testing.T) (*quotaDeps, *fakeStore, *Manager, time.Time) {
 	return d, st, m, failedAt
 }
 
+// A rendered screen can explain a parked worker, but it does not authorize
+// the existing quota reconciliation to resume it or retire its review.
+func TestQuotaReconcileScreenEvidenceIsDisplayOnly(t *testing.T) {
+	for _, merged := range []bool{false, true} {
+		name := "open PR"
+		if merged {
+			name = "merged PR"
+		}
+		t.Run(name, func(t *testing.T) {
+			d, st, m, failedAt := quotaFixture(t)
+			rec := st.sessions["mer-1"]
+			failure := *rec.Metadata.TurnFailure
+			failure.Source = domain.TurnFailureSourceScreen
+			failure.ResetAt = nil
+			rec.Metadata.TurnFailure = &failure
+			keepTurnFailureFacts(rec.Harness, &rec.Metadata)
+			st.sessions["mer-1"] = rec
+			if merged {
+				st.prs["mer-1"] = []domain.PullRequest{{URL: quotaPR, Merged: true, HeadSHA: "head-1", MergeCommitSHA: "merge-1", MergedAtProvider: failedAt.Add(time.Minute), LastSeenAt: d.now}}
+			}
+			if err := m.ReconcileQuotaInterruption(ctx, "mer-1"); err != nil {
+				t.Fatal(err)
+			}
+			if d.verifier.calls != 0 || len(d.resumer.sends) != 0 || len(d.retired) != 0 {
+				t.Errorf("screen evidence caused a reconciliation: verification=%d sends=%v retired=%v", d.verifier.calls, d.resumer.sends, d.retired)
+			}
+			if got := storedQuotaFailure(t, st, "mer-1"); got == nil || got.Source != domain.TurnFailureSourceScreen || got.Reconcile != nil {
+				t.Errorf("screen evidence was lost or became a receipt: %+v", got)
+			}
+		})
+	}
+}
+
 // Fork issue #678, acceptance 1: a verified quota reset with actionable work
 // resumes the same session exactly once, through a delivery the session must
 // accept under one stable id. Nothing is sent before the reset, while quota is

@@ -12,6 +12,7 @@ import (
 // PRFacts is the per-session PR snapshot the status derivation reads from the
 // pr table.
 type PRFacts struct {
+	KanbanColumn   KanbanColumn `json:"-"` // Derived per PR on session reads.
 	URL            string
 	Number         int
 	Draft          bool

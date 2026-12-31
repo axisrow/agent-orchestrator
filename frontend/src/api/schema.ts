@@ -3596,6 +3596,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/sessions/{sessionId}/stop-turn": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Stop an active turn without ending the session */
+        post: operations["stopSessionTurn"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/sessions/{sessionId}/switch-agent": {
         parameters: {
             query?: never;
@@ -3607,6 +3624,23 @@ export interface paths {
         put?: never;
         /** Switch a logical AO session to another agent harness */
         post: operations["switchSessionAgent"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/sessions/{sessionId}/workspace/archive-proof": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read live Git facts for a single-repository archive decision */
+        get: operations["readArchiveWorkspace"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -4609,6 +4643,7 @@ export interface components {
         };
         AgentReadinessSnapshot: {
             authentication: components["schemas"]["AgentAuthenticationObservation"];
+            canStopTurn?: boolean;
             /** @enum {string} */
             effectiveReadiness: "ready" | "not_ready" | "unknown";
             id: string;
@@ -5236,6 +5271,10 @@ export interface components {
         ContainerReapConfig: {
             disabled?: boolean;
         };
+        ControllersArchiveWorkspaceResponse: {
+            archiveGit?: components["schemas"]["DomainArchiveWorkspace"];
+            sessionId: string;
+        };
         ControllersGatewayConfigResponse: {
             app: components["schemas"]["GatewayScopeValue"];
             effective: components["schemas"]["GatewayEffective"];
@@ -5351,6 +5390,8 @@ export interface components {
             lastEventAt: string;
             /** Format: date-time */
             lastInteractionAt?: null | string;
+            /** @description Error of the session's latest Chat turn when that turn failed; absent once a newer turn starts. Best effort: also absent when the turn could not be read, so its absence does not prove the latest turn succeeded. */
+            lastTurnError?: string;
             /** Format: date-time */
             lastUserMessageAt?: null | string;
             /** @enum {string} */
@@ -5370,6 +5411,10 @@ export interface components {
             provisionState?: "provisioning" | "ready" | "failed";
             provisionSteps?: components["schemas"]["SessionProvisionStep"][];
             prs: components["schemas"]["SessionPRFacts"][];
+            qaWait?: components["schemas"]["QAWait"];
+            qaWaitUnavailable?: boolean;
+            /** @enum {string} */
+            quotaResetState?: "unknown" | "scheduled" | "elapsed_unconfirmed";
             /** @enum {string} */
             requestedOutput?: "artifact";
             reviewOnly?: boolean;
@@ -5378,6 +5423,7 @@ export interface components {
             reviewerHarness?: "claude-code" | "codex" | "opencode-v2" | "pi" | "agy";
             /** @enum {string} */
             scmStatus?: "pr_open" | "draft" | "ci_failed" | "review_pending" | "merge_blocked" | "changes_requested" | "commented" | "approved" | "mergeable" | "merged";
+            stackMergeGateUrl?: string;
             staleBinary?: components["schemas"]["SessionStaleBinary"];
             /** @enum {string} */
             status: "working" | "pr_open" | "draft" | "ci_failed" | "waiting_for_ci" | "review_pending" | "merge_blocked" | "changes_requested" | "commented" | "approved" | "mergeable" | "merged" | "needs_input" | "exited" | "idle" | "terminated" | "no_signal" | "unknown_error";
@@ -5395,6 +5441,7 @@ export interface components {
             turnToolInflightName?: string;
             /** Format: date-time */
             updatedAt: string;
+            watchedCI?: components["schemas"]["WatchedCI"];
             /** @enum {string} */
             workspaceCleanup?: "pending" | "removed" | "preserved_dirty" | "failed" | "not_applicable";
         };
@@ -5649,6 +5696,7 @@ export interface components {
             sessionId: string;
             settings: components["schemas"]["ConversationTurnSettingsPayload"];
             supportsExcerpts?: boolean;
+            supportsRequireIdle?: boolean;
             threadState?: components["schemas"]["ConversationThreadStatePayload"];
             title?: string;
             turns: components["schemas"]["ConversationTurnResponse"][];
@@ -5866,6 +5914,13 @@ export interface components {
             /** Format: date-time */
             lastActivityAt: string;
             state: string;
+        };
+        DomainArchiveWorkspace: {
+            branch: string;
+            dirty: boolean;
+            headSha: string;
+            originRepository: string;
+            verifiedPrUrl?: string;
         };
         DomainHeadWorker: {
             headSha: string;
@@ -6791,6 +6846,14 @@ export interface components {
             outcome: string;
             title: string;
         };
+        QAWait: {
+            prNumber: number;
+            prUrl: string;
+            qaSessionId: string;
+            runId: string;
+            /** Format: date-time */
+            startedAt: string;
+        };
         ReadyPRRequest: {
             expectedHeadSha: string;
             prUrl: string;
@@ -7040,7 +7103,9 @@ export interface components {
             clientMessageId?: string;
             continuation?: boolean;
             excerpts?: components["schemas"]["ConversationExcerptReferenceRequest"][];
+            requireIdle?: boolean;
             resources?: components["schemas"]["ConversationResourceContentRequest"][];
+            senderSessionId?: string;
             text: string;
         };
         SendConversationMessageResponse: {
@@ -7156,6 +7221,8 @@ export interface components {
         SessionPRFacts: {
             /** @enum {string} */
             ci: "unknown" | "pending" | "passing" | "failing" | "none";
+            /** @enum {string} */
+            kanbanColumn?: "validating" | "needs_review" | "ready";
             /** @enum {string} */
             mergeability: "unknown" | "mergeable" | "conflicting" | "blocked" | "unstable";
             number: number;
@@ -7324,6 +7391,8 @@ export interface components {
         SetActivityRequest: {
             /** @description Native agent session identifier used to resume its transcript. */
             agentSessionId?: string;
+            /** @description GitHub Actions run explicitly watched by a background shell. Never a command or its output. */
+            ciWatchUrl?: string;
             /**
              * @description Whether the main-turn boundary came from a human or AO coordination.
              * @enum {string}
@@ -7951,6 +8020,16 @@ export interface components {
             account?: components["schemas"]["AgentAccountResponse"];
             /** @enum {string} */
             status: "waiting" | "complete" | "duplicate" | "mismatch";
+        };
+        WatchedCI: {
+            headSha: string;
+            name: string;
+            prUrl: string;
+            /** Format: date-time */
+            since: string;
+            /** @enum {string} */
+            state: "pending" | "passing" | "failing" | "cancelled";
+            url: string;
         };
         WorkspaceCommitSummary: {
             author: string;
@@ -21761,6 +21840,63 @@ export interface operations {
             };
         };
     };
+    stopSessionTurn: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Session identifier, e.g. project-1. */
+                sessionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No Content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
     switchSessionAgent: {
         parameters: {
             query?: never;
@@ -21806,6 +21942,56 @@ export interface operations {
             };
             /** @description Conflict */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    readArchiveWorkspace: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Session identifier, e.g. project-1. */
+                sessionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ControllersArchiveWorkspaceResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

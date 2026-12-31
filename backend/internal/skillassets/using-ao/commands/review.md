@@ -22,6 +22,54 @@ AO's review is internal. An AO approval is not a GitHub approval: it does not
 satisfy required or independent-account reviews or branch protection, and it
 does not authorize merging.
 
+## Monitoring worker, reviewer and CI independently
+
+An idle worker is not necessarily stuck. The sidebar timer measures the worker's
+last activity, not the native reviewer's progress. For a PR, inspect
+`ao session get <worker> --json`, `ao review ls <worker> --json` and the SCM/CI
+state on the exact current head. A reviewer can be active while its worker
+waits; CI can be running or awaiting a receipt at the same time. Show the
+separate elapsed times, reason for waiting, responsible party and next action.
+Do not start a duplicate worker or review just because one timer is old. When
+both parties are idle, check whether a permission, user decision, delivery
+acknowledgement, or external gate is actually outstanding.
+
+### Proposed adaptive watchdog contract (issues #596 and #612)
+
+This is the intended monitoring policy, not a claim that AO already implements
+an adaptive p95 detector.
+
+- **Measure progress gaps, not session age.** Use meaningful progress such as
+  new commits or diffs, completed tests, distinct tool results, active reviewer
+  results and exact-head CI events. Track independent timestamps for worker,
+  reviewer and external gate. Token consumption, repeated tool calls and
+  cosmetic UI activity alone do not prove progress.
+- **Learn the normal gap.** The simplest candidate is the empirical p95 of
+  recent progress gaps in successful comparable operations, stratified by
+  user, project, operation/role and harness when sample sizes permit. Require
+  a minimum useful sample (for example 20); fall back to a documented broader
+  comparable cohort or report insufficient data. Explicit user policies and
+  known deadlines take priority. Do not mix model, CI and human-wait times.
+  Exclude paused, scheduled, quota Retry-After, required permission and
+  unavailable-provider periods. Do not learn pathological stalls as normal.
+- **Above p95 is a diagnostic signal, not a kill timeout.** A user's normal
+  workflow may contain productive 12-hour jobs. Check whether meaningful
+  progress continues and whether another gate is working; show elapsed gap,
+  threshold, reason and responsibility. Repeated identical calls/results,
+  errors or A-B-A transitions without progress corroborate a cycle. One
+  diagnostic incident per signature; recheck on meaningful change or bounded
+  backoff rather than notification storms.
+- **Act on the cause.** Route to the existing capable owner; if that session
+  cannot act, make the capability or approval blocker explicit. Never
+  automatically elevate permissions, launch another worker or terminate
+  solely because p95 was exceeded. For new pathological patterns, deduplicate
+  an incident and verify a source-code fix with a regression test.
+- **Acceptance:** productive 12-hour job; idle worker with live reviewer;
+  both idle awaiting a human; above-p95 repeated failure; cold start;
+  head changes; daemon restart; different users with different normal times.
+  Preserve timestamps and avoid duplicate alerts. Reuse existing lifecycle
+  events and loop/stall detection rather than adding a second monitoring stack.
+
 ## Syntax
 
 ```

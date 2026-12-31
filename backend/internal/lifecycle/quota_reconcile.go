@@ -347,6 +347,11 @@ func quotaInterrupted(rec domain.SessionRecord, failure *domain.TurnFailure) boo
 	if failure == nil || rec.IsTerminated || rec.Activity.State != domain.ActivityWaitingInput {
 		return false
 	}
+	// A screen explains why a worker is parked, but only authoritative
+	// provider evidence may enable reconciliation or its side effects.
+	if failure.Source == domain.TurnFailureSourceScreen {
+		return false
+	}
 	if failure.Reason != domain.TurnRefusalRateLimit && failure.Reason != domain.TurnRefusalUsageLimit {
 		return false
 	}

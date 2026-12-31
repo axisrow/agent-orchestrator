@@ -32,6 +32,10 @@ const (
 	// DefaultReviewInterval is the minimum interval between review-thread polls
 	// for a PR whose review state warrants thread refresh.
 	DefaultReviewInterval = 2 * time.Minute
+	// DefaultUnresolvedThreadRecheckInterval bounds re-reads on an open PR
+	// with a stored unresolved thread. Resolving a thread need not move the
+	// PR's updated_at or its review decision.
+	DefaultUnresolvedThreadRecheckInterval = 5 * time.Minute
 	// DefaultCacheMax bounds each in-memory ETag/review cache map.
 	DefaultCacheMax = 512
 	// DefaultPRMaxAge bounds how long a locally-open tracked PR may go without a
@@ -118,6 +122,7 @@ type Store interface {
 	ListWorkspaceRepos(ctx context.Context, projectID string) ([]domain.WorkspaceRepoRecord, error)
 	ListPRsBySession(ctx context.Context, sessionID domain.SessionID) ([]domain.PullRequest, error)
 	ListChecks(ctx context.Context, prURL string) ([]domain.PullRequestCheck, error)
+	ListPRReviewThreads(ctx context.Context, prURL string) ([]domain.PullRequestReviewThread, error)
 	TouchPRSeen(ctx context.Context, prURL string, at time.Time) error
 	WriteSCMObservation(ctx context.Context, pr domain.PullRequest, checks []domain.PullRequestCheck, reviews []domain.PullRequestReview, threads []domain.PullRequestReviewThread, comments []domain.PullRequestComment, reviewMode ports.ReviewWriteMode) error
 	RecordRepositoryRename(ctx context.Context, r domain.RepositoryRename) error
@@ -697,6 +702,15 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 			continue
 		}
 		local := subj.known
+		if staleSameHeadSnapshot(local, obs) {
+			o.recordReadinessFailure(local.URL, now, errStaleSameHeadSnapshot)
+			markRepoRefreshFailed(subj.repo)
+			// Keep the candidate pending. Exclude it from review-only refresh
+			// too, or that fallback could mark the cached PR fresh.
+			delete(observations, key)
+			delete(subjects, key)
+			continue
+		}
 		o.enrichFailureLogs(ctx, &obs, local)
 		observations[key] = obs
 	}
@@ -776,6 +790,12 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 				pendingOpts.preserveLocalReviewHash = true
 			}
 			pr, checks, reviews, threads, comments = domainFromObservation(subj.session.ID, subj.session, prepared, local, pendingOpts, now)
+			if prepared.Changed.Review && opts.reviewFetched && !prepared.PR.Merged && !prepared.PR.Closed {
+				// A quiet PR can persist its last resolved thread without a
+				// provider metadata change. Keep an empty acknowledgement hash
+				// until lifecycle succeeds so restart still forces a review read.
+				pr.ReviewHash = ""
+			}
 		}
 		if err := o.store.WriteSCMObservation(ctx, pr, checks, reviews, threads, comments, reviewMode); err != nil {
 			o.logger.Error("scm observer: DB write failed", "session", subj.session.ID, "pr", pr.URL, "err", err)
@@ -818,6 +838,12 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 			prRefreshOK[key] = true
 		case dispatchFailed:
 			markRepoRefreshFailed(selection.subjectsByPR[key].repo)
+			if reviewModes[key] != ports.ReviewWritePreserve {
+				// The fetched review was not acknowledged. A successful write
+				// can already have made every thread resolved, so the idle
+				// recheck cannot drive the lifecycle retry on its own.
+				o.cacheMarkReviewRefreshFailed(key)
+			}
 		case dispatchApplied:
 			// If this observation came from terminal reconciliation, a
 			// successful terminal persistence (merged/closed transition
@@ -888,6 +914,22 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 		}
 	}
 	return nil
+}
+
+var errStaleSameHeadSnapshot = errors.New("cannot confirm freshness of same-head PR snapshot")
+
+// Once an open head has a provider timestamp, an older or undated
+// snapshot cannot supersede it. Checks can change without moving the PR
+// timestamp, so break ties using the poll clock, including no-op refreshes.
+func staleSameHeadSnapshot(local domain.PullRequest, obs ports.SCMObservation) bool {
+	pr := obs.PR
+	if pr.Merged || pr.Closed || local.HeadSHA == "" || pr.HeadSHA != local.HeadSHA || local.UpdatedAtProvider.IsZero() {
+		return false
+	}
+	if !pr.UpdatedAtProvider.Equal(local.UpdatedAtProvider) {
+		return pr.UpdatedAtProvider.IsZero() || pr.UpdatedAtProvider.Before(local.UpdatedAtProvider)
+	}
+	return !obs.ObservedAt.After(local.ObservedAt) || !obs.ObservedAt.After(local.LastSeenAt)
 }
 
 // dispatchOrder returns observation keys in a deterministic order so lifecycle
@@ -1258,10 +1300,11 @@ func (o *Observer) logProviderRequest(stage, repository string, startedAt time.T
 // It lives only in memory: a daemon restart re-derives readiness from the
 // provider, so durability would buy nothing.
 type readinessFailure struct {
-	attempts     int
-	lastError    string
-	lastFailedAt time.Time
-	nextRetryAt  time.Time
+	attempts      int
+	lastError     string
+	lastFailedAt  time.Time
+	nextRetryAt   time.Time
+	staleSameHead bool
 }
 
 // readinessBackoff returns the retry delay after the nth consecutive failure.
@@ -1289,6 +1332,9 @@ func (o *Observer) recordReadinessFailure(prURL string, now time.Time, err error
 	if f == nil {
 		f = &readinessFailure{}
 		o.readinessFailures[prURL] = f
+	}
+	if errors.Is(err, errStaleSameHeadSnapshot) {
+		f.staleSameHead = true
 	}
 	if f.lastFailedAt.Equal(now) {
 		f.lastError = err.Error()
@@ -1326,6 +1372,15 @@ func (o *Observer) readinessBackoffActive(prURL string, now time.Time) bool {
 	defer o.readinessMu.Unlock()
 	f := o.readinessFailures[prURL]
 	return f != nil && now.Before(f.nextRetryAt) && !f.lastFailedAt.Equal(now)
+}
+
+// staleSnapshotPending keeps review-only fallback from clearing a rejected
+// same-head snapshot before a fresh provider snapshot has been obtained.
+func (o *Observer) staleSnapshotPending(prURL string) bool {
+	o.readinessMu.Lock()
+	defer o.readinessMu.Unlock()
+	f := o.readinessFailures[prURL]
+	return f != nil && f.staleSameHead
 }
 
 // ReadinessFailures reports the PRs whose readiness pipeline keeps failing,
@@ -2133,12 +2188,20 @@ func (o *Observer) refreshReviews(ctx context.Context, subjects map[string]*subj
 		}
 		pkey := keyForTrackedPR(s.known, s.repo)
 		obs, hasObs := observations[pkey]
+		if !hasObs && o.staleSnapshotPending(s.known.URL) {
+			// A review-only observation cannot re-establish failed PR/CI readiness.
+			continue
+		}
 		decision := string(s.known.Review)
 		if hasObs && obs.Review.Decision != "" {
 			decision = obs.Review.Decision
 		}
 		updatedAtProvider := obs.PR.UpdatedAtProvider
-		if !o.needsReviewRefresh(pkey, s.known, decision, hasObs, updatedAtProvider, now) {
+		if o.inRateLimitCooldown(now, s.repo.Provider) {
+			continue
+		}
+		if !o.needsReviewRefresh(pkey, s.known, decision, hasObs, updatedAtProvider, now) &&
+			!o.unresolvedThreadsDue(ctx, pkey, s.known, now) {
 			continue
 		}
 		pending = append(pending, pendingReview{pkey: pkey, s: s, obs: obs, hasObs: hasObs})
@@ -2155,7 +2218,10 @@ func (o *Observer) refreshReviews(ctx context.Context, subjects map[string]*subj
 		review := results[i]
 		if review.Error != nil {
 			o.logger.Error("scm observer: review refresh failed", "pr", p.s.known.URL, "err", review.Error)
-			o.cacheSetBool(o.Cache.ReviewRefreshFailed, &o.Cache.reviewFailedOrder, p.pkey, true)
+			if cooldown, ok := rateLimitCooldown(now, review.Error); ok {
+				o.setRateLimitCooldown(now, p.s.repo.Provider, cooldown)
+			}
+			o.cacheMarkReviewRefreshFailed(p.pkey)
 			if p.hasObs {
 				obs := p.obs
 				obs.Review.Decision = string(p.s.known.Review)
@@ -2286,6 +2352,33 @@ func (o *Observer) needsReviewRefresh(key string, local domain.PullRequest, deci
 	}
 	if hasObs && !updatedAtProvider.IsZero() && updatedAtProvider.After(local.ReviewObservedAt) {
 		return true
+	}
+	return false
+}
+
+// unresolvedThreadsDue is the fallback for a quiet open PR that still has
+// unresolved threads locally. A new process uses the persisted read time;
+// within one process even an unchanged successful read advances the cache.
+func (o *Observer) unresolvedThreadsDue(ctx context.Context, key string, local domain.PullRequest, now time.Time) bool {
+	if local.URL == "" {
+		return false
+	}
+	last := o.Cache.LastReviewPollAt[key]
+	if local.ReviewObservedAt.After(last) {
+		last = local.ReviewObservedAt
+	}
+	if !last.IsZero() && now.Sub(last) < DefaultUnresolvedThreadRecheckInterval {
+		return false
+	}
+	threads, err := o.store.ListPRReviewThreads(ctx, local.URL)
+	if err != nil {
+		o.logger.Warn("scm observer: list stored review threads failed", "pr", local.URL, "err", err)
+		return false
+	}
+	for _, thread := range threads {
+		if !thread.Resolved {
+			return true
+		}
 	}
 	return false
 }
@@ -2901,7 +2994,7 @@ func scrubLine(s string) string {
 	return strings.TrimSpace(s)
 }
 
-// cacheSetString / cacheSetTime / cacheSetBool are thin wrappers around the
+// cacheSetString / cacheSetTime / cacheMarkReviewRefreshFailed are thin wrappers around the
 // generic observe.CacheSet helper, kept on Observer so callers don't need to
 // thread o.Cache.max through every invocation. The single shared
 // implementation lives in the observe package.
@@ -2913,8 +3006,8 @@ func (o *Observer) cacheSetTime(m map[string]time.Time, order *[]string, key str
 	observe.CacheSet(m, order, o.Cache.max, key, value)
 }
 
-func (o *Observer) cacheSetBool(m map[string]bool, order *[]string, key string, value bool) {
-	observe.CacheSet(m, order, o.Cache.max, key, value)
+func (o *Observer) cacheMarkReviewRefreshFailed(key string) {
+	observe.CacheSet(o.Cache.ReviewRefreshFailed, &o.Cache.reviewFailedOrder, o.Cache.max, key, true)
 }
 
 func cacheDelete[V any](m map[string]V, order *[]string, key string) {

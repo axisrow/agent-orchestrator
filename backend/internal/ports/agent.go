@@ -568,6 +568,8 @@ type TerminalActivityDetector interface {
 type TurnEnd struct {
 	At      time.Time
 	Message string
+	// FailureClass is a sanitized adapter-verified diagnostic; never provider text.
+	FailureClass string
 	// Interrupted marks a turn the user interrupted (Esc) rather than one
 	// that ended on an error.
 	Interrupted bool
@@ -591,6 +593,12 @@ type TranscriptTurnEndDetector interface {
 	LastTurnEnd(ctx context.Context, transcriptPath string) (end TurnEnd, ok bool, err error)
 }
 
+// TerminalRefusalDetector extracts sanitized refusal evidence from the same
+// frame that proved waiting_input. It must never return terminal text.
+type TerminalRefusalDetector interface {
+	TerminalRefusal(output string, observedAt time.Time) *domain.TurnFailure
+}
+
 // TerminalActivityOptions lets an adapter declare how the shared observer
 // should read its terminal and which native decision states it can report.
 type TerminalActivityOptions struct {
@@ -601,6 +609,12 @@ type TerminalActivityOptions struct {
 // TerminalActivityOptionsProvider exposes an adapter's terminal observation needs.
 type TerminalActivityOptionsProvider interface {
 	TerminalActivityOptions() TerminalActivityOptions
+}
+
+// TurnInterruptKey declares a key that stops a running turn without exiting
+// the harness. Harnesses without this capability refuse explicit Stop turn.
+type TurnInterruptKey interface {
+	InterruptKey() string
 }
 
 // EmptyComposerDetector is an opt-in safety capability for unsolicited
