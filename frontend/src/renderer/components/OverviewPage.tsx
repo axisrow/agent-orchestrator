@@ -1,3 +1,4 @@
+import { OverviewReview } from "./OverviewReview";
 import { OverviewHosts } from "./OverviewHosts";
 import { StandaloneReviews } from "./StandaloneReviews";
 import { useMemo, useState, type ReactNode } from "react";
@@ -833,6 +834,7 @@ function SessionRow({
 				</Tooltip>
 			)}
 			<span className="flex-1" />
+			{pr && (pr.state === "open" || pr.state === "draft") && <OverviewReview session={session} />}
 			{undelivered > 0 && (
 				<span className="relative z-[1] shrink-0">
 					<BadgeCount count={undelivered} label={t("overview.undeliveredCount", { count: undelivered })} />

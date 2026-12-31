@@ -268,6 +268,80 @@ afterEach(() => {
 });
 
 describe("OverviewPage", () => {
+	it("refreshes on reopen without treating publication as receipt or an unstarted rerun as active", async () => {
+		const url = "https://github.com/acme/payments/pull/9";
+		const worker = session({ id: "payments", prs: [pr({ number: 9, url })] });
+		h.workspaces = [{ ...workspaces()[0]!, sessions: [worker] }];
+		const run = {
+			sessionId: worker.id, prUrl: url, status: "complete", targetSha: "aaa1111",
+			verdict: "changes_requested", publishState: "uncertain", githubReviewState: "APPROVED", autoInjectReview: true,
+		};
+		renderPage();
+		const trigger = screen.getByRole("button", { name: "Review summary · payments" });
+		const user = userEvent.setup();
+		await user.hover(trigger);
+		expect(await screen.findByRole("tooltip")).toHaveTextContent("Review summary · payments");
+		async function check(status: string, latestRun: typeof run & { startedAt?: string; deliveredAt?: string }, expected: string) {
+			const review = { prNumber: 9, prUrl: url, targetSha: latestRun.targetSha, status, latestRun };
+			h.get.mockResolvedValueOnce({ data: { reviews: [review] } });
+			await user.click(trigger);
+			const dialog = await screen.findByRole("dialog");
+			await within(dialog).findByText(expected);
+			expect(dialog).not.toHaveTextContent("GitHub · Approved");
+			await user.keyboard("{Escape}");
+		}
+		await check("changes_requested", run, "GitHub · Unknown");
+		await check("changes_requested", { ...run, publishState: "failed" }, "GitHub · Failed");
+		await check("changes_requested", { ...run, publishState: "published", githubReviewState: "COMMENTED" }, "Awaiting automatic delivery to the worker.");
+		await check("changes_requested", { ...run, autoInjectReview: false }, "Automatic delivery is off. Send the review from the inspector.");
+		await check("changes_requested", { ...run, status: "delivered", deliveredAt: worker.updatedAt }, "Sent to the worker. Receipt unconfirmed.");
+		const rerun = { ...run, targetSha: "bbb2222", status: "running", verdict: "" };
+		await check("running", rerun, "AO review: queued");
+		await check("running", { ...rerun, startedAt: worker.updatedAt }, "AO review: running");
+		await check("up_to_date", { ...rerun, status: "complete", verdict: "approved" }, "AO review: approved");
+	}, 15000);
+
+	it("loads review facts only for the expanded worker and separates same-number PRs by URL and head", async () => {
+		const url = "https://github.com/acme/payments/pull/7";
+		const other = "https://github.com/acme/store/pull/7";
+		const sessions = Array.from({ length: 100 }, (_, i) => session({
+			id: "worker-" + i,
+			prs: i ? [pr({ number: i, url: "https://github.com/acme/other/pull/" + i })]
+				: [pr({ url, number: 7, review: "review_required" }), pr({ url: other, number: 7 })],
+		}));
+		h.workspaces = [{ ...workspaces()[0]!, sessions }];
+		const run = {
+			sessionId: "worker-0", prUrl: url, status: "complete", targetSha: "abc1234",
+			verdict: "approved", publishState: "published", githubReviewState: "COMMENTED",
+			body: "diff --git a/payments b/payments",
+		};
+		const first = { prNumber: 7, prUrl: url, targetSha: run.targetSha, status: "up_to_date", latestRun: run };
+		const second = { ...first, prUrl: other, targetSha: "def5678", latestRun: { ...run, prUrl: other } };
+		h.get.mockClear().mockResolvedValueOnce({ data: { reviews: [second, first] } });
+		const { container } = renderPage();
+		expect(container.querySelectorAll("[data-session-row]")).toHaveLength(100);
+		expect(h.get).not.toHaveBeenCalled();
+		const row = container.querySelector<HTMLElement>('[data-session-id="worker-0"]')!;
+		const trigger = within(row).getByRole("button", { name: "Review summary · worker-0" });
+		trigger.focus();
+		expect(await screen.findByRole("tooltip")).toHaveTextContent("Review summary · worker-0");
+		await userEvent.keyboard("{Enter}");
+		const dialog = await screen.findByRole("dialog", { name: "Review summary · worker-0" });
+		await within(dialog).findByText("AO review: approved");
+		expect(h.get).toHaveBeenCalledTimes(1);
+		expect(h.get).toHaveBeenCalledWith("/api/v1/sessions/{sessionId}/reviews", { params: { path: { sessionId: "worker-0" } } });
+		expect(within(dialog).getByRole("link", { name: /payments/ }).parentElement).toHaveTextContent("GitHub · Commented");
+		expect(within(dialog).getByRole("link", { name: /store/ }).parentElement).toHaveTextContent("Review pending");
+		expect(dialog).not.toHaveTextContent(/diff --git|GitHub · Approved/);
+		await userEvent.keyboard("{Escape}");
+		expect(trigger).toHaveFocus();
+		h.get.mockResolvedValueOnce({ error: "offline" });
+		await userEvent.keyboard("{Enter}");
+		const reopened = await screen.findByRole("dialog", { name: "Review summary · worker-0" });
+		await within(reopened).findByText("Unknown");
+		expect(reopened).not.toHaveTextContent("AO review: approved");
+	}, 15000);
+
 	it("shows only detected local workers and measured load alongside an offline remote", () => {
 		h.workspaces = [];
 		h.remoteHosts = [{ hostId: "test", label: "Lab machine", status: "offline" }];
