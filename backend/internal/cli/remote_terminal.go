@@ -42,6 +42,7 @@ var (
 // arguments, so an SSH account can allow it by its exact command line.
 type remoteTerminalRequest struct {
 	Session    string              `json:"session"`
+	Shell      string              `json:"shell,omitempty"`
 	ExpectHost string              `json:"expectHost"`
 	Manual     *manualClaudeTarget `json:"manual,omitempty"`
 }
@@ -107,6 +108,12 @@ func (c *commandContext) dialTerminalMux(ctx context.Context, request remoteTerm
 	client.Timeout = 0
 	address := fmt.Sprintf("ws://%s:%d/mux", config.LoopbackHost, port)
 	opts := &websocket.DialOptions{HTTPClient: &client, HTTPHeader: make(http.Header)}
+	if request.Shell != "" {
+		address = fmt.Sprintf("ws://%s:%d/internal/ssh-shell/mux", config.LoopbackHost, port)
+		for k, v := range sshShellHeaders(request.ExpectHost) {
+			opts.HTTPHeader.Set(k, v)
+		}
+	}
 	if target := request.Manual; target != nil {
 		address = fmt.Sprintf("ws://%s:%d/internal/manual-claude/%s/mux", config.LoopbackHost, port, url.PathEscape(target.Worker))
 		action := "attach"
@@ -161,6 +168,15 @@ func validTerminalSession(id string) bool {
 // terminalHandle resolves the caller's session on this daemon. Only the daemon
 // maps a session to its runtime handle, and only a live session has one to show.
 func terminalHandle(ctx context.Context, request remoteTerminalRequest, read localRead) (string, error) {
+	if request.Shell != "" {
+		if request.Shell != sshShellAlias(request.ExpectHost) || request.Session != request.Shell || request.Manual != nil || request.ExpectHost == "" {
+			return "", errTerminalRequest
+		}
+		if !sshShellAvailable(ctx, request.ExpectHost, read) {
+			return "", errTerminalUnavailable
+		}
+		return os.Getenv("AO_QA_SHELL_HANDLE"), nil
+	}
 	if !validTerminalSession(request.Session) {
 		return "", errTerminalRequest
 	}
@@ -224,6 +240,12 @@ func terminalHandle(ctx context.Context, request remoteTerminalRequest, read loc
 // relayTerminal streams one session's terminal as newline-delimited mux
 // frames. Only the dedicated, daemon-bound manual mux can receive input.
 func relayTerminal(ctx context.Context, in io.Reader, out *bufio.Writer, request remoteTerminalRequest, read localRead, dial func(context.Context) (muxConn, error)) error {
+	if request.Shell != "" {
+		if request.Session != "" || request.Manual != nil || request.Shell != sshShellAlias(request.ExpectHost) {
+			return errTerminalRequest
+		}
+		request.Session = request.Shell
+	}
 	if request.Manual != nil {
 		if request.Session != "" {
 			return errTerminalRequest

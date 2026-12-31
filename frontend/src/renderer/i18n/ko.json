@@ -311,6 +311,7 @@
 	"home.sshFailed": "포트, 사용자, 신뢰하는 호스트 키, SSH 에이전트 및 AO snapshot 지원을 확인하세요.",
 	"home.sshRead": "SSH · 읽기 전용",
 	"home.sshDisconnect": "연결 해제",
+	"home.sshQaShell": "QA 터미널 (읽기 전용)",
 	"home.sshTerminal": "터미널 열기",
 	"home.sshOpenClaude": "Claude Code 열기",
 	"home.sshManual": "Claude Code · 수동 입력",

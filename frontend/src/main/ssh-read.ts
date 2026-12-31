@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import type { IpcMain, IpcMainEvent, WebContents } from "electron";
-import type { EndpointReply, EndpointRequest, HostSnapshot, ManualClaudeTarget, SshTarget, SshTaskReply } from "../shared/host-snapshot";
+import { isQaShellId, type EndpointReply, type EndpointRequest, type HostSnapshot, type ManualClaudeTarget, type SshTarget, type SshTaskReply } from "../shared/host-snapshot";
 import { terminalReadOnlyFromEnv } from "../shared/launch-env";
 import { verifiedSnapshot } from "./verified-snapshot";
 
@@ -103,9 +103,10 @@ type TerminalProcess = {
 
 // The only variable input is the request line: the daemon's identity stays
 // pinned in this process and the session comes from its verified snapshot.
-export function terminalInvocation(target: SshTarget, session: string, expectHost: string, manual?: ManualClaudeTarget) {
+export function terminalInvocation(target: SshTarget, session: string, expectHost: string, manual?: ManualClaudeTarget, shell = false) {
+	if (shell && (manual || isLocalTarget(target) || !isQaShellId(session))) throw new Error("Invalid QA shell");
 	if (manual && !isLocalTarget(target)) throw new Error("Read-only SSH pilot");
-	return { ...streamInvocation(target, "terminal", manual ? { manual, expectHost } : { session, expectHost }),
+	return { ...streamInvocation(target, "terminal", shell ? { shell: session, expectHost } : manual ? { manual, expectHost } : { session, expectHost }),
 		...(!isLocalTarget(target) ? { readOnlySession: session } : {}),
 	};
 }
@@ -205,7 +206,7 @@ export function createSshBridge(run = readViaSsh) {
 	// The authenticated SSH channel establishes the first AO identity. Keep
 	// the pin across disconnects for this app process, never on disk.
 	const pins = new Map<string, string>();
-	let selected: { key: string; sessions: HostSnapshot["sessions"]; endpointAgent?: string; taskProject?: string } | undefined;
+	let selected: { key: string; sessions: HostSnapshot["sessions"]; shells?: HostSnapshot["shells"]; endpointAgent?: string; taskProject?: string } | undefined;
 	let generation = 0;
 	const disconnect = () => { generation++; selected = undefined; };
 	const pin = (target: unknown) => (isTrustedSshTarget(target) ? pins.get(pinKey(target)) ?? null : null);
@@ -226,7 +227,8 @@ export function createSshBridge(run = readViaSsh) {
 				delete data.taskProject;
 				for (const session of data.sessions) delete session.manual;
 			}
-			selected = { key, sessions: structuredClone(data.sessions), endpointAgent: data.endpointAgent, taskProject: data.taskProject };
+			if (isLocalTarget(target)) delete data.shells;
+			selected = { key, sessions: structuredClone(data.sessions), shells: structuredClone(data.shells), endpointAgent: data.endpointAgent, taskProject: data.taskProject };
 			return data;
 		} catch {
 			return null; // Do not expose stderr, agent details or arbitrary remote output.
@@ -236,6 +238,7 @@ export function createSshBridge(run = readViaSsh) {
 	};
 	const sessionFor = (target: SshTarget, worker: string) =>
 		selected?.key === targetKey(target) ? selected.sessions.find(s => s.id === worker) : undefined;
+	const shellFor = (target: SshTarget, id: string) => !isLocalTarget(target) && selected?.key === targetKey(target) && selected.shells?.some(s => s.id === id);
 	const endpoint = (target: unknown, hostId: string, request: EndpointRequest, launch = openTerminal) => {
 		const current = selected;
 		if (!isLocalTarget(target) || current?.key !== targetKey(target) || current.endpointAgent !== "claude-code"
@@ -270,7 +273,7 @@ export function createSshBridge(run = readViaSsh) {
 		finally { clearTimeout(timeout); child.kill(); starting = false; }
 		return null;
 	};
-	return { read, pin, sessionFor, endpoint, task, disconnect };
+	return { read, pin, sessionFor, shellFor, endpoint, task, disconnect };
 }
 
 export function createSshReader(run = readViaSsh) {
@@ -360,7 +363,7 @@ export function createSshTerminal(launch = openTerminal) {
 export function registerSshRead(
 	ipc: IpcMain,
 	shell: () => WebContents | null,
-	{ read, pin, sessionFor, endpoint, task, disconnect }: ReturnType<typeof createSshBridge> = createSshBridge(),
+	{ read, pin, sessionFor, shellFor, endpoint, task, disconnect }: ReturnType<typeof createSshBridge> = createSshBridge(),
 	terminal = createSshTerminal(),
 ) {
 	const fromShell = (event: Pick<IpcMainEvent, "sender" | "senderFrame">) =>
@@ -381,12 +384,13 @@ export function registerSshRead(
 		if (extra.length || !fromShell(event) || typeof session !== "string" || session.length > sessionLimit
 			|| !sessionId.test(session) || !isTrustedSshTarget(target)) return null;
 		const expectHost = pin(target);
-		if (!expectHost || (mode !== undefined && mode !== "manual") || (mode === "manual" && !isLocalTarget(target))) return null;
-		const selected = sessionFor(target, session);
-		if (!selected || (mode === "manual") !== !!selected.manual) return null;
-		const { manual } = selected;
+		if (!expectHost || (mode !== undefined && mode !== "manual" && mode !== "shell") || (mode === "manual" && !isLocalTarget(target))) return null;
+		const shell = mode === "shell";
+		const selected = shell ? undefined : sessionFor(target, session);
+		if (shell ? !shellFor(target, session) : !selected || (mode === "manual") !== !!selected.manual) return null;
+		const manual = selected?.manual;
 		let id = 0;
-		const call = terminalInvocation(target, session, expectHost, manual);
+		const call = terminalInvocation(target, session, expectHost, manual, shell);
 		// Consume the launch action once. Reconnects can only attach to the
 		// generation returned by this host, even if the SSH stream drops.
 		if (manual) manual.start = false;

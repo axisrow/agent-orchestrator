@@ -44,14 +44,15 @@ const (
 // onExit fires at most once, when the attach loop gives up (runtime dead,
 // attach failure cap) — never on close().
 type attachment struct {
-	id     string
-	handle ports.RuntimeHandle
-	bound  ports.FencedRuntimeRef
-	src    Source
-	log    *slog.Logger
-	onOpen func()
-	onData func(data []byte)
-	onExit func()
+	id      string
+	handle  ports.RuntimeHandle
+	bound   ports.FencedRuntimeRef
+	passive bool // never send or apply a PTY grid
+	src     Source
+	log     *slog.Logger
+	onOpen  func()
+	onData  func(data []byte)
+	onExit  func()
 	// lockInput takes the terminal's write fence (see Manager.lockInputFence);
 	// nil means unfenced.
 	lockInput func() (unlock func())
@@ -146,7 +147,16 @@ func (a *attachment) run(ctx context.Context) {
 		if a.shouldStop(ctx) {
 			return
 		}
-		p, err := a.src.Attach(ctx, a.handle, rows, cols)
+		var p ports.Stream
+		if a.passive {
+			if inspector, ok := a.src.(ports.PassiveTerminalAttacher); ok {
+				p, err = inspector.AttachPassive(ctx, a.handle)
+			} else {
+				err = ports.ErrRuntimeProbeInconclusive
+			}
+		} else {
+			p, err = a.src.Attach(ctx, a.handle, rows, cols)
+		}
 		if a.shouldStop(ctx) {
 			if p != nil {
 				_ = p.Close()
@@ -282,6 +292,9 @@ func (a *attachment) writeLeased(p []byte, release func()) error {
 // at the client's grid instead of the kernel default — the open frame's
 // cols/rows land here before the PTY exists.
 func (a *attachment) resize(rows, cols uint16) error {
+	if a.passive {
+		return nil
+	}
 	a.mu.Lock()
 	a.rows, a.cols = rows, cols
 	pty := a.pty

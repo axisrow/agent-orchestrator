@@ -113,6 +113,7 @@ type termMember struct {
 	cols    uint16
 	rows    uint16
 	primary bool
+	passive bool
 }
 
 // Option configures a Manager.
@@ -345,7 +346,7 @@ func (m *Manager) forget(a *attachment) {
 
 // joinTerminal registers a client (its connection + attach Stream + requested
 // grid + role) as a viewer of terminal id, then reconciles the shared grid.
-func (m *Manager) joinTerminal(id string, c *connState, att *attachment, cols, rows uint16, primary bool) {
+func (m *Manager) joinTerminal(id string, c *connState, att *attachment, cols, rows uint16, primary, passive bool) {
 	m.sharedMu.Lock()
 	defer m.sharedMu.Unlock()
 	s := m.shared[id]
@@ -354,14 +355,19 @@ func (m *Manager) joinTerminal(id string, c *connState, att *attachment, cols, r
 		m.shared[id] = s
 	}
 	previousCols, previousRows := s.authCols, s.authRows
-	s.members[c] = &termMember{att: att, cols: cols, rows: rows, primary: primary}
+	if passive {
+		cols, rows = 0, 0
+	}
+	s.members[c] = &termMember{att: att, cols: cols, rows: rows, primary: primary, passive: passive}
 	m.reconcileLocked(id, s, false)
 	// A follower joining a PTY that is already at its authoritative size wouldn't
 	// be touched by reconciliation. Apply the grid only to its new attachment and
 	// tell that client directly, without re-signalling every existing viewer.
 	if s.authCols > 0 && s.authRows > 0 &&
 		previousCols == s.authCols && previousRows == s.authRows {
-		_ = att.resize(s.authRows, s.authCols)
+		if !passive {
+			_ = att.resize(s.authRows, s.authCols)
+		}
 		c.enqueue(serverMsg{Ch: chTerminal, ID: id, Type: msgResize, Cols: s.authCols, Rows: s.authRows})
 	}
 }
@@ -377,7 +383,7 @@ func (m *Manager) updateTerminalSize(id string, c *connState, cols, rows uint16,
 		return
 	}
 	mem := s.members[c]
-	if mem == nil {
+	if mem == nil || mem.passive {
 		return
 	}
 	if !force && mem.cols == cols && mem.rows == rows {
@@ -422,7 +428,9 @@ func (m *Manager) reconcileLocked(id string, s *sharedTerm, force bool) {
 	}
 	s.authCols, s.authRows = cols, rows
 	for conn, mem := range s.members {
-		_ = mem.att.resize(rows, cols)
+		if !mem.passive {
+			_ = mem.att.resize(rows, cols)
+		}
 		if changed {
 			conn.enqueue(serverMsg{Ch: chTerminal, ID: id, Type: msgResize, Cols: cols, Rows: rows})
 		}
@@ -437,14 +445,14 @@ func (m *Manager) reconcileLocked(id string, s *sharedTerm, force bool) {
 func largestGrid(members map[*connState]*termMember) (cols, rows uint16) {
 	anyPrimary := false
 	for _, mem := range members {
-		if mem.primary && mem.cols > 0 && mem.rows > 0 {
+		if !mem.passive && mem.primary && mem.cols > 0 && mem.rows > 0 {
 			anyPrimary = true
 			break
 		}
 	}
 	bestArea := 0
 	for _, mem := range members {
-		if anyPrimary && !mem.primary {
+		if mem.passive || anyPrimary && !mem.primary {
 			continue
 		}
 		if mem.cols == 0 || mem.rows == 0 {
@@ -461,7 +469,7 @@ func largestGrid(members map[*connState]*termMember) (cols, rows uint16) {
 // client disconnects, or ctx/the manager is cancelled. It owns the single writer
 // goroutine and the heartbeat.
 func (m *Manager) Serve(ctx context.Context, conn wsConn) {
-	m.serve(ctx, conn, ports.FencedRuntimeRef{})
+	m.serve(ctx, conn, ports.FencedRuntimeRef{}, "")
 }
 
 // ServeBound exposes exactly one supervised generation under the worker's
@@ -470,10 +478,20 @@ func (m *Manager) ServeBound(ctx context.Context, conn wsConn, ref ports.FencedR
 	if ref.SessionID == "" || ref.Handle.ID == "" || ref.Generation == "" {
 		return
 	}
-	m.serve(ctx, conn, ref)
+	m.serve(ctx, conn, ref, "")
 }
 
-func (m *Manager) serve(ctx context.Context, conn wsConn, ref ports.FencedRuntimeRef) {
+// ServePassive binds one explicitly approved standalone handle. Passive
+// observers cannot supply input or contribute a grid, including when the
+// primary viewer exits; the runtime must opt into passive output replay.
+func (m *Manager) ServePassive(ctx context.Context, conn wsConn, handle string) {
+	if handle == "" {
+		return
+	}
+	m.serve(ctx, conn, ports.FencedRuntimeRef{}, handle)
+}
+
+func (m *Manager) serve(ctx context.Context, conn wsConn, ref ports.FencedRuntimeRef, passive string) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -486,6 +504,7 @@ func (m *Manager) serve(ctx context.Context, conn wsConn, ref ports.FencedRuntim
 		terms:   map[string]*attachment{},
 		writers: map[string]*inputWriter{},
 		bound:   ref,
+		passive: passive,
 	}
 	defer c.cleanup()
 
@@ -506,12 +525,13 @@ func (m *Manager) serve(ctx context.Context, conn wsConn, ref ports.FencedRuntim
 
 // connState is the per-connection mutable state.
 type connState struct {
-	mgr    *Manager
-	conn   wsConn
-	ctx    context.Context
-	cancel context.CancelFunc
-	out    *outQueue
-	bound  ports.FencedRuntimeRef
+	mgr     *Manager
+	conn    wsConn
+	ctx     context.Context
+	cancel  context.CancelFunc
+	out     *outQueue
+	bound   ports.FencedRuntimeRef
+	passive string
 
 	mu        sync.Mutex
 	terms     map[string]*attachment // terminal id -> this conn's own attach PTY
@@ -609,6 +629,12 @@ func (c *connState) retireWriter(terminalID string) {
 }
 
 func (c *connState) handle(msg clientMsg) {
+	if c.passive != "" && msg.Ch != chSystem {
+		if msg.Ch != chTerminal || msg.ID != c.passive || (msg.Type != msgOpen && msg.Type != msgClose) {
+			return
+		}
+		msg.Cols, msg.Rows, msg.Force = 0, 0, false
+	}
 	if c.bound.Generation != "" && msg.Ch != chSystem {
 		if msg.Ch != chTerminal || msg.ID != string(c.bound.SessionID) {
 			return
@@ -713,6 +739,7 @@ func (c *connState) openTerminal(id string, rows, cols uint16, role string) {
 		},
 		c.mgr.log)
 	a.bound = c.bound
+	a.passive = c.passive != ""
 	a.lockInput = func() func() { return c.mgr.lockInputFence(id) }
 	a.onInputReplay = func(raw []byte) { c.mgr.recordInputAt(id, raw) }
 	if err := c.mgr.track(a); err != nil {
@@ -726,7 +753,7 @@ func (c *connState) openTerminal(id string, rows, cols uint16, role string) {
 	// Register with the shared-terminal arbiter, which sizes the attach Stream to
 	// the authoritative grid (the open frame's rows/cols become this client's
 	// requested size). An empty role means primary — the size-driving client.
-	c.mgr.joinTerminal(id, c, a, cols, rows, role != roleSecondary)
+	c.mgr.joinTerminal(id, c, a, cols, rows, role != roleSecondary && !a.passive, a.passive)
 
 	go func() {
 		a.run(c.mgr.ctx)

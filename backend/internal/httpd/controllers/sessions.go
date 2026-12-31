@@ -149,6 +149,7 @@ type SessionService interface {
 	ReconcileWorkspaceManifest(ctx context.Context, id domain.SessionID) (sessionsvc.WorkspaceManifest, error)
 	GetWorkspaceHistory(ctx context.Context, id domain.SessionID) (sessionsvc.WorkspaceHistory, error)
 	ListWorkspaceFiles(ctx context.Context, id domain.SessionID) (sessionsvc.WorkspaceFiles, error)
+	ReadArchiveWorkspace(ctx context.Context, id domain.SessionID) (*domain.ArchiveWorkspace, error)
 	GetWorkspaceFile(ctx context.Context, id domain.SessionID, path string, section sessionsvc.WorkspaceFileSection) (sessionsvc.WorkspaceFileDetail, error)
 	GetWorkspaceFileAtCommit(ctx context.Context, id domain.SessionID, path, commitSHA string) (sessionsvc.WorkspaceFileDetail, error)
 	UpdateWorkspaceFile(ctx context.Context, id domain.SessionID, input sessionsvc.UpdateWorkspaceFileInput) (sessionsvc.WorkspaceFileDetail, error)
@@ -192,7 +193,7 @@ type PRRefresher interface {
 // opened to its session. It claims in the background, and never takes a PR
 // from another active session.
 type CreatedPRClaimer interface {
-	ClaimCreatedPRs(id domain.SessionID, urls []string)
+	ClaimCreatedPRs(ctx context.Context, id domain.SessionID, urls []string) error
 }
 
 // ManagedPreviewServer is the deterministic server lifecycle attached to a
@@ -308,6 +309,7 @@ func (c *SessionsController) Register(r chi.Router) {
 	r.Get("/sessions/{sessionId}/workspace/manifest", c.getWorkspaceManifest)
 	r.Get("/sessions/{sessionId}/workspace/history", c.getWorkspaceHistory)
 	r.Get("/sessions/{sessionId}/workspace/files", c.listWorkspaceFiles)
+	r.Get("/sessions/{sessionId}/workspace/archive-proof", c.readArchiveWorkspace)
 	r.Get("/sessions/{sessionId}/workspace/file", c.getWorkspaceFile)
 	r.Put("/sessions/{sessionId}/workspace/file", c.updateWorkspaceFile)
 	r.Get("/sessions/{sessionId}/workspace/file/blob", c.getWorkspaceFileBlob)
@@ -1079,6 +1081,20 @@ func previewRawRequested(r *http.Request) bool {
 	}
 	enabled, err := strconv.ParseBool(raw)
 	return err == nil && enabled
+}
+
+func (c *SessionsController) readArchiveWorkspace(w http.ResponseWriter, r *http.Request) {
+	if c.Svc == nil {
+		apispec.NotImplemented(w, r, "GET", "/api/v1/sessions/{sessionId}/workspace/archive-proof")
+		return
+	}
+	id := sessionID(r)
+	proof, err := c.Svc.ReadArchiveWorkspace(r.Context(), id)
+	if err != nil {
+		envelope.WriteError(w, r, err)
+		return
+	}
+	envelope.WriteJSON(w, http.StatusOK, ArchiveWorkspaceResponse{SessionID: id, ArchiveGit: proof})
 }
 
 func (c *SessionsController) listWorkspaceFiles(w http.ResponseWriter, r *http.Request) {
@@ -2726,6 +2742,17 @@ func (c *SessionsController) activity(w http.ResponseWriter, r *http.Request) {
 			sig.RunningSubagentIDs = &running
 		}
 	}
+	// Persist the receipt before the activity projection can commit. This
+	// lets the existing bounded ACTIVITY_PROJECTION_BUSY retry safely replay
+	// the hook. Replaying a receipt is idempotent; replaying an applied Stop
+	// is not, so never return that retry code after the activity commits.
+	if urls := createdPRURLs(in.CreatedPRs); len(urls) > 0 && c.CreatedPRs != nil {
+		if err := c.CreatedPRs.ClaimCreatedPRs(hookCtx, sessionID(r), urls); err != nil {
+			w.Header().Set("Retry-After", "1")
+			envelope.WriteAPIError(w, r, http.StatusServiceUnavailable, "unavailable", "ACTIVITY_PROJECTION_BUSY", "Could not persist PR creation receipt; retry the hook", nil)
+			return
+		}
+	}
 	var activityErr error
 	if c.Activity != nil && (sig.Valid || sig.AgentSessionID != "" || sig.SubagentID != "") {
 		activityErr = c.Activity.ApplyActivitySignal(hookCtx, sessionID(r), sig)
@@ -2824,9 +2851,6 @@ func (c *SessionsController) activity(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.PRMayHaveChanged && c.PRRefresh != nil {
 		c.PRRefresh.RequestSessionRefresh(sessionID(r))
-	}
-	if urls := createdPRURLs(in.CreatedPRs); len(urls) > 0 && c.CreatedPRs != nil {
-		c.CreatedPRs.ClaimCreatedPRs(sessionID(r), urls)
 	}
 	envelope.WriteJSON(w, http.StatusOK, SetActivityResponse{OK: true, SessionID: sessionID(r), State: in.State})
 }
