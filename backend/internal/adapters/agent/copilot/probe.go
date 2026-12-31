@@ -16,6 +16,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/process"
 )
 
+// ErrIncompatible indicates that the discovered binary lacks the required CLI contract.
 var ErrIncompatible = fmt.Errorf("%w: Copilot CLI requires v1 with interactive and resume support", ports.ErrAgentIncompatible)
 var banner = regexp.MustCompile(`(?mi)^\s*(?:(?:GitHub )?Copilot CLI(?: version)?\s+)?v?(1\.\d+\.\d+)\s*$`)
 
@@ -27,7 +28,7 @@ func (b *boundedOutput) Write(p []byte) (int, error) {
 	}
 	return b.Buffer.Write(p)
 }
-func probe(ctx context.Context, binary string, arg string) (string, error) {
+func probe(ctx context.Context, binary, arg string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	cmd := process.CommandContext(ctx, binary, "--no-auto-update", arg)
@@ -67,6 +68,8 @@ func Inspect(ctx context.Context, binary string) (string, error) {
 	}
 	return m[1], nil
 }
+
+// ResolveBinaryPresence locates the path without claiming binary identity was verified.
 func (p *Plugin) ResolveBinaryPresence(ctx context.Context) (string, error) {
 	path, err := ResolveCopilotBinary(ctx)
 	if err != nil {
@@ -74,6 +77,8 @@ func (p *Plugin) ResolveBinaryPresence(ctx context.Context) (string, error) {
 	}
 	return path, ports.ErrAgentBinaryIdentityUnknown
 }
+
+// InstalledVersion verifies the discovered binary identity and version without inference.
 func (p *Plugin) InstalledVersion(ctx context.Context) (string, string, error) {
 	path, err := ResolveCopilotBinary(ctx)
 	if err != nil {

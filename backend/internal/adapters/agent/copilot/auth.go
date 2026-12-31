@@ -16,7 +16,7 @@ import (
 var _ ports.AgentAuthChecker = (*Plugin)(nil)
 var copilotTokenEnvVars = []string{"COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"}
 
-// A local credential is not proof of provider authorization. In particular,
+// AuthStatus reports local credential configuration, not provider authorization. In particular,
 // never invoke gh auth token or read keychain data to infer Copilot readiness.
 func (p *Plugin) AuthStatus(ctx context.Context) (ports.AgentAuthStatus, error) {
 	if _, err := p.ResolveBinary(ctx); err != nil {
@@ -35,12 +35,12 @@ func copilotLocalAuthStatus(ctx context.Context) (ports.AgentAuthStatus, bool, e
 			return ports.AgentAuthStatusConfigured, true, nil
 		}
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return ports.AgentAuthStatusUnknown, false, nil
-	}
 	path := strings.TrimSpace(os.Getenv("COPILOT_HOME"))
 	if path == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return ports.AgentAuthStatusUnknown, false, err
+		}
 		path = filepath.Join(home, ".copilot")
 	}
 	return copilotConfigAuthStatus(filepath.Join(path, "config.json"))

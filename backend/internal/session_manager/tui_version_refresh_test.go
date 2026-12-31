@@ -392,7 +392,9 @@ func TestRefreshCapableHarnessLaunchesAreSupervised(t *testing.T) {
 func TestTerminalRefreshSupportMatrix(t *testing.T) {
 	supported := map[string]bool{}
 	for _, harness := range domain.AllHarnesses {
-		supported[string(harness)] = true
+		// Copilot intentionally withholds unattended native-session restart until
+		// exact-conversation native QA is complete. Discovery/install is not proof.
+		supported[string(harness)] = harness != domain.HarnessCopilot
 	}
 	for _, adapter := range agentregistry.Constructors() {
 		name := adapter.Manifest().ID

@@ -3,13 +3,14 @@ package systeminstall
 import (
 	"context"
 	"errors"
-	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/copilot"
-	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/copilot"
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
 
 func TestCopilotLifecycleGuards(t *testing.T) {

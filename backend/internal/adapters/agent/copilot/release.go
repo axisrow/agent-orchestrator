@@ -24,6 +24,7 @@ const PinnedRelease = "1.0.129"
 const source = "https://github.com/github/copilot-cli/releases/download/v" + PinnedRelease + "/"
 const maxExpanded = 512 << 20
 
+// Artifact identifies one pinned official release archive.
 type Artifact struct {
 	URL, SHA256 string
 	Size        int64
@@ -36,6 +37,7 @@ var releases = map[string]Artifact{
 	"linux/amd64":  {source + "copilot-linux-x64.tar.gz", "b505a3226876543e5f24a20fe00916b80ece8d349a78e7ab6d37dcb368bddf87", 188981323},
 }
 
+// PinnedArtifact returns only an exact supported platform and pinned version.
 func PinnedArtifact(goos, arch, version string) (Artifact, bool) {
 	if version != PinnedRelease {
 		return Artifact{}, false
@@ -79,7 +81,7 @@ func StagePinnedRelease(ctx context.Context, dir, pin string, transport http.Rou
 	if res.ContentLength >= 0 && res.ContentLength != a.Size {
 		return errors.New("copilot: unexpected archive size")
 	}
-	if err = writeVerifiedArchive(dir, res.Body, a); err != nil {
+	if err := writeVerifiedArchive(dir, res.Body, a); err != nil {
 		return err
 	}
 	version, err := Inspect(ctx, filepath.Join(dir, "copilot"))
@@ -89,6 +91,10 @@ func StagePinnedRelease(ctx context.Context, dir, pin string, transport http.Rou
 	return nil
 }
 func writeVerifiedArchive(dir string, r io.Reader, a Artifact) error {
+	return writeVerifiedArchiveBounded(dir, r, a, maxExpanded)
+}
+
+func writeVerifiedArchiveBounded(dir string, r io.Reader, a Artifact, expansionLimit int64) error {
 	archive, err := os.CreateTemp(dir, ".copilot-release-*.tar.gz")
 	if err != nil {
 		return err
@@ -112,7 +118,7 @@ func writeVerifiedArchive(dir string, r io.Reader, a Artifact) error {
 		return err
 	}
 	defer func() { _ = compressed.Close() }()
-	limited := &io.LimitedReader{R: compressed, N: maxExpanded + 1}
+	limited := &io.LimitedReader{R: compressed, N: expansionLimit + 1}
 	entries := tar.NewReader(limited)
 	root, err := os.OpenRoot(dir)
 	if err != nil {
@@ -128,7 +134,7 @@ func writeVerifiedArchive(dir string, r io.Reader, a Artifact) error {
 	}()
 	for count := 0; ; count++ {
 		h, e := entries.Next()
-		if e == io.EOF {
+		if errors.Is(e, io.EOF) {
 			break
 		}
 		if e != nil {
@@ -150,13 +156,13 @@ func writeVerifiedArchive(dir string, r io.Reader, a Artifact) error {
 		if h.Typeflag == tar.TypeDir {
 			continue
 		}
-		if h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeRegA {
+		if h.Typeflag != tar.TypeReg {
 			return errors.New("copilot: links and special files are not allowed")
 		}
 		if clean != "copilot" {
 			continue
 		}
-		if found || h.Size <= 0 || h.Size > maxExpanded {
+		if found || h.Size <= 0 || h.Size > expansionLimit || h.Size >= limited.N {
 			return errors.New("copilot: invalid executable entry")
 		}
 		file, e := root.OpenFile("copilot", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
@@ -164,8 +170,10 @@ func writeVerifiedArchive(dir string, r io.Reader, a Artifact) error {
 			return e
 		}
 		found = true
-		_, e = io.Copy(file, entries)
-		if e = errors.Join(e, file.Close()); e != nil {
+		// Copy exactly the verified entry size under the remaining total expansion
+		// budget; truncated archives and excess data cannot stage an executable.
+		_, copyErr := io.CopyN(file, entries, h.Size)
+		if e := errors.Join(copyErr, file.Close()); e != nil {
 			return e
 		}
 	}
@@ -176,7 +184,7 @@ func writeVerifiedArchive(dir string, r io.Reader, a Artifact) error {
 	if limited.N <= 0 || !found {
 		return errors.New("copilot: archive did not contain exactly one bounded executable")
 	}
-	if err = root.Chmod("copilot", 0o700); err != nil {
+	if err := root.Chmod("copilot", 0o700); err != nil {
 		return err
 	}
 	success = true

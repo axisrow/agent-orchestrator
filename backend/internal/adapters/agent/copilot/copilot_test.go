@@ -506,6 +506,23 @@ func TestCopilotClassicPATIsNotAnAuthorizationSignal(t *testing.T) {
 	}
 }
 
+func TestCopilotMissingHomeDoesNotClaimAuthorization(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("Unix HOME lookup")
+	}
+	clearCopilotAuthEnv(t)
+	t.Setenv("HOME", "")
+	t.Setenv("COPILOT_HOME", "")
+	if status, ok, err := copilotLocalAuthStatus(t.Context()); err == nil || ok || status != ports.AgentAuthStatusUnknown {
+		t.Fatalf("missing HOME = %q,%t,%v; expected unknown error", status, ok, err)
+	}
+	// An explicit Copilot config root does not depend on resolving HOME.
+	t.Setenv("COPILOT_HOME", t.TempDir())
+	if status, ok, err := copilotLocalAuthStatus(t.Context()); err != nil || ok || status != ports.AgentAuthStatusUnknown {
+		t.Fatalf("explicit empty config = %q,%t,%v", status, ok, err)
+	}
+}
+
 func TestCopilotConfigAuthStatusConfiguredWithPlainTextToken(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "config.json")
 	if err := os.WriteFile(configPath, []byte(`{"authToken":"token"}`), 0o600); err != nil {

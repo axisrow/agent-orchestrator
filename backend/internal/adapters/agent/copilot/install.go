@@ -9,5 +9,5 @@ func (p *Plugin) ResolveBinary(ctx context.Context) (string, error) {
 	return p.copilotBinary(ctx)
 }
 
-// Do not claim unattended exact-conversation restart until native QA.
+// SupportsTerminalVersionRefresh remains false until native exact-conversation restart QA.
 func (*Plugin) SupportsTerminalVersionRefresh() bool { return false }

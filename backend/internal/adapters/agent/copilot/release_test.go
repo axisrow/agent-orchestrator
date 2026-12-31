@@ -113,3 +113,27 @@ func TestVerifiedArchiveStagesOnlyBinary(t *testing.T) {
 		t.Fatal(files)
 	}
 }
+
+// A small test-only expansion cap exercises both the executable entry and
+// ignored trailing entries without allocating the production 512 MiB limit.
+func TestVerifiedArchiveRejectsExpansionBeyondBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		entries []testEntry
+		budget  int64
+	}{
+		{"executable", []testEntry{{"copilot", tar.TypeReg, string(make([]byte, 2048))}}, 1024},
+		{"ignored trailing content", []testEntry{{"copilot", tar.TypeReg, "native"}, {"README", tar.TypeReg, string(make([]byte, 2048))}}, 2048},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			b, a := testArchive(t, tc.entries...)
+			if err := writeVerifiedArchiveBounded(dir, bytes.NewReader(b), a, tc.budget); err == nil {
+				t.Fatal("expanded archive accepted")
+			}
+			if files, _ := os.ReadDir(dir); len(files) != 0 {
+				t.Fatal("staged binary remained", files)
+			}
+		})
+	}
+}
