@@ -1358,7 +1358,8 @@ const ProjectItem = memo(function ProjectItem({
 	onProjectDrop,
 }: ProjectItemProps) {
 	const { t } = useTranslation();
-	const nameWithHost = hostLabel ? `${workspace.name} · ${hostLabel}` : workspace.name;
+	const projectLabel = workspace.hostId ? workspace.name.trim() || workspace.id : workspace.name;
+	const nameWithHost = hostLabel ? `${projectLabel} · ${hostLabel}` : projectLabel;
 	const prefersReducedMotion = useReducedMotion();
 	const activeProjectMatches = selection.activeProjectId === workspace.id;
 	const projectHeaderRef = useRef<HTMLDivElement>(null);
@@ -1394,7 +1395,7 @@ const ProjectItem = memo(function ProjectItem({
 	// Menus have no in-place place to confirm, so they toast; the row action
 	// confirms in place via CopyButton instead.
 	const copyProjectName = () => {
-		void aoBridge.clipboard.writeText(workspace.name).then(
+		void aoBridge.clipboard.writeText(projectLabel).then(
 			() => showGlobalToast(t("shell.projectNameCopied"), undefined, { dedupeKey: "sidebar-copy-project-name" }),
 			() =>
 				showGlobalToast(t("shell.projectNameCopyFailed"), undefined, {
@@ -1698,7 +1699,7 @@ const ProjectItem = memo(function ProjectItem({
 									<span className="sidebar-expanded-chrome flex min-w-0 flex-1 items-center gap-1.5 translate-y-px group-data-[collapsible=icon]:hidden">
 										{orchestratorStatus ? <OrchestratorStatusDot session={orchestratorStatus} /> : null}
 										<span className="relative z-[1] min-w-0 flex-1 truncate" data-project-label="">
-											{workspace.name}
+											{projectLabel}
 										</span>
 									</span>
 									{/* The host badge shrinks and truncates in narrow sidebars so it never
@@ -1789,7 +1790,7 @@ const ProjectItem = memo(function ProjectItem({
 									label={t("shell.copyProjectNameFor", {
 										name: nameWithHost,
 									})}
-									text={workspace.name}
+									text={projectLabel}
 								/>
 								<DropdownMenu>
 									<DropdownMenuTrigger asChild>
@@ -1832,7 +1833,7 @@ const ProjectItem = memo(function ProjectItem({
 					</div>
 					{isRemoving ? (
 						<div className="sidebar-expanded-chrome px-5 py-1 text-2xs text-muted-foreground" role="status">
-							{t("shell.removingNamed", { name: workspace.name })}
+							{t("shell.removingNamed", { name: projectLabel })}
 						</div>
 					) : removeError ? (
 						<div className="sidebar-expanded-chrome px-5 py-1 text-2xs text-destructive" role="alert">
@@ -1889,7 +1890,7 @@ const ProjectItem = memo(function ProjectItem({
 						title={t("shell.removeProjectTitle")}
 						description={
 							<>
-								<p className="text-sm font-medium text-foreground">{t("shell.removeProjectLead", { name: workspace.name })}</p>
+								<p className="text-sm font-medium text-foreground">{t("shell.removeProjectLead", { name: projectLabel })}</p>
 								<p className="mt-1 text-xs text-muted-foreground">
 									{workspace.kind === CLOUD_PROJECT_KIND
 										? t("shell.removeCloudProjectBody")
