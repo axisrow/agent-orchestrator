@@ -7,6 +7,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 )
 
 var errQAHomeNotIsolated = errors.New("refusing QA Preview daemon startup: isolated HOME evidence is absent or mismatched")
@@ -29,17 +30,67 @@ func RealUserHome() string {
 	return home
 }
 
+// Only daemon startup can pin a Preview home. Never infer it from a
+// session's mutable environment when preparing a child (#248).
+var previewHome atomic.Pointer[string]
+
+const previewProfile = "superao-qa-preview"
+
+// Match the packaged and development paths set by frontend/src/main.ts.
+// Either profile path still identifies a Preview if its marker was lost.
+func isPreviewPath(path string) bool {
+	dir := filepath.Dir(path)
+	if filepath.Base(dir) == "dev" {
+		dir = filepath.Dir(dir)
+	}
+	return filepath.Base(dir) == previewProfile && filepath.Base(filepath.Dir(dir)) == ".ao"
+}
+
+func previewPathsMatch(home, data, run string) bool {
+	root := filepath.Join(home, ".ao", previewProfile)
+	dir := filepath.Dir(data)
+	if dir != root && dir != filepath.Join(root, "dev") {
+		return false
+	}
+	if data != filepath.Join(dir, "data") || run != filepath.Join(dir, "running.json") {
+		return false
+	}
+	// The profile can be absent on cold start. Reject existing redirects
+	// before config or discovery can follow them into another profile.
+	for _, path := range []string{filepath.Join(home, ".ao"), root, dir, data, run} {
+		info, err := os.Lstat(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil || info.Mode()&os.ModeSymlink != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // RepairForeignHome replaces this process's HOME with RealUserHome when the two
 // disagree, unless the existing QA Preview launch contract proves HOME is an
 // isolated directory. A no-op when the real home cannot be resolved, except
 // that QA Preview fails closed without that identity evidence.
 func RepairForeignHome() (previous string, repaired bool, err error) {
+	previewHome.Store(nil)
 	accountHome := RealUserHome()
 	current, _ := os.LookupEnv("HOME")
 	qaHome, _ := os.LookupEnv("AO_QA_PREVIEW_HOME")
+	data, run := os.Getenv("AO_DATA_DIR"), os.Getenv("AO_RUN_FILE")
+	if qaHome == "" && (isPreviewPath(data) || isPreviewPath(run)) {
+		return "", false, errQAHomeNotIsolated
+	}
 	shouldRepair, err := shouldRepairForeignHome(current, qaHome, accountHome)
 	if err != nil {
 		return "", false, err
+	}
+	if qaHome != "" {
+		if !previewPathsMatch(current, data, run) {
+			return "", false, errQAHomeNotIsolated
+		}
+		previewHome.Store(&current)
 	}
 	if !shouldRepair {
 		return "", false, nil
@@ -96,15 +147,23 @@ func pathIsOutside(base, target string) bool {
 	return relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator))
 }
 
-// StampSessionHome pins the environment's HOME to the OS account's real home
-// unless it already carries one, so a session can never inherit a HOME from
-// whatever process happened to launch it. The tmux server keeps the HOME of the
-// daemon that started it and panes only export what this map carries, so the
-// stamp must not trust even a repaired daemon process (issue #248). An explicit
-// project value wins; case-insensitive so a Windows value under a different
-// case is neither overridden nor duplicated.
+// StampSessionHome pins the validated Preview HOME even over project values.
+// Ordinary sessions keep explicit values (case-insensitive for Windows) and
+// otherwise use the account home, never a foreign daemon environment (#248).
 func StampSessionHome(env map[string]string) {
-	if env == nil || hasEnvKey(env, "HOME") {
+	if env == nil {
+		return
+	}
+	if home := previewHome.Load(); home != nil {
+		for k := range env {
+			if strings.EqualFold(k, "HOME") {
+				delete(env, k)
+			}
+		}
+		env["HOME"] = *home
+		return
+	}
+	if hasEnvKey(env, "HOME") {
 		return
 	}
 	if home := RealUserHome(); home != "" {
