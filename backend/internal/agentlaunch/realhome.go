@@ -1,11 +1,15 @@
 package agentlaunch
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"os/user"
 	"path/filepath"
 	"strings"
 )
+
+var errQAHomeNotIsolated = errors.New("refusing QA Preview daemon startup: isolated HOME evidence is absent or mismatched")
 
 // RealUserHome resolves the OS account's home from the user database (getpwuid)
 // rather than the environment, so a daemon started with a foreign HOME cannot
@@ -26,22 +30,70 @@ func RealUserHome() string {
 }
 
 // RepairForeignHome replaces this process's HOME with RealUserHome when the two
-// disagree, and reports the value it replaced. Children (pty hosts, the tmux
-// server and its panes, chat providers, git) inherit os.Environ(), so a daemon
-// restarted from a shell that pointed HOME at another session's sandbox would
-// hand that sandbox to everything it spawns. A no-op when the real home cannot
-// be resolved.
-func RepairForeignHome() (previous string, repaired bool) {
+// disagree, unless the existing QA Preview launch contract proves HOME is an
+// isolated directory. A no-op when the real home cannot be resolved, except
+// that QA Preview fails closed without that identity evidence.
+func RepairForeignHome() (previous string, repaired bool, err error) {
 	accountHome := RealUserHome()
-	if accountHome == "" {
-		return "", false
-	}
 	current, _ := os.LookupEnv("HOME")
-	if strings.TrimSpace(current) == accountHome {
-		return "", false
+	qaHome, _ := os.LookupEnv("AO_QA_PREVIEW_HOME")
+	shouldRepair, err := shouldRepairForeignHome(current, qaHome, accountHome)
+	if err != nil {
+		return "", false, err
 	}
-	_ = os.Setenv("HOME", accountHome)
-	return current, true
+	if !shouldRepair {
+		return "", false, nil
+	}
+	if err := os.Setenv("HOME", accountHome); err != nil {
+		return "", false, fmt.Errorf("repair daemon HOME: %w", err)
+	}
+	return current, true, nil
+}
+
+func shouldRepairForeignHome(currentHome, qaHome, accountHome string) (bool, error) {
+	if qaHome != "" {
+		// The marker is only a claim; the effective and account homes are
+		// independently resolved and compared before allowing the override.
+		if !qaPreviewHomeIsolated(currentHome, accountHome, qaHome) {
+			return false, errQAHomeNotIsolated
+		}
+		return false, nil
+	}
+	if accountHome == "" || strings.TrimSpace(currentHome) == accountHome {
+		return false, nil
+	}
+	return true, nil
+}
+
+func qaPreviewHomeIsolated(effectiveHome, accountHome, explicitHome string) bool {
+	if !filepath.IsAbs(effectiveHome) || !filepath.IsAbs(accountHome) || !filepath.IsAbs(explicitHome) {
+		return false
+	}
+	isolated, err := filepath.EvalSymlinks(explicitHome)
+	if err != nil {
+		return false
+	}
+	effective, err := filepath.EvalSymlinks(effectiveHome)
+	if err != nil || effective != isolated {
+		return false
+	}
+	account, err := filepath.EvalSymlinks(accountHome)
+	if err != nil {
+		return false
+	}
+	info, err := os.Stat(isolated)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	return pathIsOutside(account, isolated) && pathIsOutside(isolated, account)
+}
+
+func pathIsOutside(base, target string) bool {
+	relative, err := filepath.Rel(base, target)
+	if err != nil || relative == "." || filepath.IsAbs(relative) {
+		return false
+	}
+	return relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator))
 }
 
 // StampSessionHome pins the environment's HOME to the OS account's real home
