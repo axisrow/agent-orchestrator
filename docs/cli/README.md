@@ -66,6 +66,7 @@ addresses change on restart.
 | `ao spawn`                          | Targeted launch ensure, then `POST /api/v1/sessions` |
 | `ao session ls`                     | `GET /api/v1/sessions` plus per-session PR summaries and project reports for idle artifact workers. |
 | `ao session get <id>`               | `GET /api/v1/sessions/{id}` plus project reports for an idle artifact worker. |
+| `ao session interrupt <id>`         | `POST /api/v1/sessions/{id}/stop-turn` (request only; keeps session/workspace) |
 | `ao session kill <id>`              | `POST /api/v1/sessions/{id}/kill`              |
 | `ao session restore <id>`           | `POST /api/v1/sessions/{id}/restore`           |
 | `ao session exit-agent <id>`        | `POST /api/v1/sessions/{id}/exit-agent`        |
