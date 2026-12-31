@@ -179,7 +179,7 @@ npm run dev:web        # Bare Vite renderer dev server (no preview bridge)
 npm run dev            # Full Electron dev app + daemon (only when Electron/native/daemon behavior is needed)
 ```
 
-For a repeatable fleet walkthrough, run `npm run web:demo` from `frontend/` and open the printed loopback URL. Keep the yellow **DEMO** banner visible. Filter the shared sessions board by project and virtual host, then select a card to follow its scripted events. Each step advances the simulation clock by one second. Change the playback speed or pause and resume. Reset or choose a seed to clear filters and pause at step zero. Stop the server with Ctrl+C.
+For a repeatable fleet walkthrough, run `npm run web:demo` from `frontend/` and open the printed loopback URL. Keep the yellow **DEMO** banner visible. Switch between the status board and demo groups by host or project. Click a simulated host (Mac, Windows, Dokku or Linux VPS) to toggle its filter, or filter by project and host state. Select a card to follow its scripted events. Each host runs for 16 steps, then spends eight idle and eight offline. Worker progress freezes during both inactive intervals. Each step advances the simulation clock by one second. Change the playback speed or pause and resume. Reset or choose a seed to clear filters and pause at step zero. Stop the server with Ctrl+C.
 
 This separate static build uses only in-memory fixtures. It has no daemon option, desktop bridge, task sender or model connection. Status lights, receipts, CI and reports are simulated. Rendering 100 cards measures UI behavior only and provides no evidence of real agent throughput.
 

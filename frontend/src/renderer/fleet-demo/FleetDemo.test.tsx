@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { fleetAt } from "./fleet";
 
@@ -14,9 +14,34 @@ it("replays 100 distinct workers from the same seed across all eight phases", ()
 	expect(new Set(start.map(({ id }) => id)).size).toBe(100);
 	expect(fleetAt(0, 1)).toEqual(start);
 	expect(fleetAt(0, 2)).not.toEqual(start);
-	const cycle = Array.from({ length: 32 }, (_, tick) => fleetAt(tick, 1)[0].displayStatus);
+	const cycle = Array.from({ length: 32 }, (_, tick) => fleetAt(tick, 1)[0])
+		.filter((row) => row.hostState === "Active")
+		.map((row) => row.displayStatus);
 	expect(new Set(cycle).size).toBe(8);
 	expect(fleetAt(32, 1).map((w) => w.events)).toEqual(start.map((w) => w.events));
+});
+
+it("rotates host states and freezes the event history during idle and offline steps", () => {
+	for (const seed of [1, 2, 3]) {
+		const cycle = Array.from({ length: 32 }, (_, tick) => fleetAt(tick, seed));
+		for (const frame of cycle) {
+			expect(frame.filter((row) => row.hostState === "Active")).toHaveLength(50);
+			expect(frame.filter((row) => row.hostState === "Idle")).toHaveLength(25);
+			expect(frame.filter((row) => row.hostState === "Offline")).toHaveLength(25);
+		}
+		for (let i = 0; i < 4; i++) {
+			expect(new Set(cycle.map((frame) => frame[i].hostState))).toEqual(
+				new Set(["Active", "Idle", "Offline"]),
+			);
+		}
+	}
+	const last = fleetAt(15, 1)[0];
+	for (const tick of [16, 23, 24, 31]) {
+		const row = fleetAt(tick, 1)[0];
+		expect(row.events).toEqual(last.events);
+		expect(row.updatedAt).toEqual(last.updatedAt);
+		expect(row.displayStatus).toBe(tick < 24 ? "Host idle" : "Host offline");
+	}
 });
 
 it("plays, filters, inspects and resets the board without touching live data or transports", async () => {
@@ -43,12 +68,29 @@ it("plays, filters, inspects and resets the board without touching live data or 
 	fireEvent.click(screen.getByText("Pause"));
 	advance(6000);
 	expect(screen.getByText("Step 1")).toBeVisible();
+	const choose = (label: string, value: string) =>
+		fireEvent.change(screen.getByLabelText(label), { target: { value } });
+	choose("Group by", "host");
+	const groups = () =>
+		screen
+			.getAllByRole("region")
+			.map((section) => within(section).getAllByTestId("board-session-card").length);
+	expect(groups()).toEqual([25, 25, 25, 25]);
+	fireEvent.click(screen.getByRole("button", { name: "Linux VPS Offline" }));
+	expect(groups()).toEqual([25]);
+	choose("Host status", "Active");
+	expect(screen.getByText("No workers match these filters.")).toBeVisible();
+	choose("Host", "");
+	expect(groups()).toEqual([25, 25]);
+	choose("Host status", "");
+	choose("Group by", "project");
+	expect(groups()).toEqual([20, 20, 20, 20, 20]);
 	fireEvent.change(screen.getByLabelText("Project"), { target: { value: "cedar-atlas" } });
 	expect(snapshot()).toHaveLength(20);
-	fireEvent.change(screen.getByLabelText("Host"), { target: { value: "sim-east" } });
+	fireEvent.change(screen.getByLabelText("Host"), { target: { value: "Mac" } });
 	expect(snapshot()).toHaveLength(5);
 	fireEvent.click(screen.getAllByTestId("board-session-card")[0]);
-	expect(screen.getByRole("contentinfo")).toHaveTextContent(/sim-\d+ · cedar-atlas · sim-east.*Queued/);
+	expect(screen.getByRole("contentinfo")).toHaveTextContent(/sim-\d+ · cedar-atlas · Mac.*Queued/);
 	fireEvent.change(screen.getByLabelText("Step duration"), { target: { value: "1" } });
 	fireEvent.click(screen.getByText("Resume"));
 	advance(1000);

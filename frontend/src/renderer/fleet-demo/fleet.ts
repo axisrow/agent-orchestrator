@@ -1,7 +1,7 @@
 import type { BoardSessionPresentation } from "@aoagents/product-ui";
 
 export const projects = ["cedar-atlas", "lumen-tide", "amber-orbit", "mist-garden", "juniper-map"];
-export const hosts = ["sim-east", "sim-west", "sim-north", "sim-south"];
+export const hosts = ["Mac", "Windows", "Dokku", "Linux VPS"];
 const tasks = [
 	"Index map tiles",
 	"Refresh search cache",
@@ -37,28 +37,48 @@ const phases = [
 	["approved", "Report complete"],
 ] as const;
 
+export const hostStates = ["Active", "Idle", "Offline"] as const;
+
+// Each host works for 16 steps, idles for eight, then goes offline for eight.
+// Stagger the clocks so every frame has two active hosts and one in each other state.
+export function hostsAt(tick: number, seed: number) {
+	return hosts.map((name, index) => {
+		const clock = (tick + (index + seed - 1) * 8) % 32;
+		const state = clock < 16 ? "Active" : clock < 24 ? "Idle" : "Offline";
+		return { name, state, clock } as const;
+	});
+}
+
 export function fleetAt(tick: number, seed: number) {
+	const machines = hostsAt(tick, seed);
 	return Array.from({ length: projects.length * tasks.length }, (_, index) => {
 		const project = projects[index % projects.length];
-		const host = hosts[index % hosts.length];
+		const { name: host, state: hostState, clock } = machines[index % machines.length];
 		const id = `sim-${String(index + 1).padStart(3, "0")}`;
-		// Advance a quarter of the fleet per tick. The fixed epoch keeps
-		// board ordering repeatable and independent of the machine clock.
-		const offset = (index * 13 + seed * 7) % (phases.length * 4);
-		const phase = Math.floor((tick + offset) / 4) % phases.length;
+		// Only the active half of the cycle advances work. During downtime
+		// retain the last event and its timestamp until the next active step.
+		const work = Math.min(clock, 15);
+		const offset = (Math.floor(index / machines.length) * 5 + seed * 7) % 16;
+		const phase = Math.floor(((work + offset) % 16) / 2);
 		const [status, displayStatus] = phases[phase];
-		const age = (tick + offset) % 4;
+		const age = clock - work + ((work + offset) % 2);
 		return {
 			id,
 			project,
 			host,
-			status,
-			displayStatus,
+			hostState,
+			status: hostState === "Active" ? status : hostState === "Idle" ? "idle" : "no_signal",
+			displayStatus: hostState === "Active" ? displayStatus : `Host ${hostState.toLowerCase()}`,
 			provider: "simulated",
 			title: tasks[Math.floor(index / projects.length)],
-			branch: `${project} / ${id}`,
+			branch: `${id} · ${project} · ${host}`,
 			updatedAt: new Date(Date.UTC(2025, 0, 1, 9, 0, tick - age)).toISOString(),
 			events: phases.slice(0, phase + 1).map(([, label]) => label),
-		} satisfies BoardSessionPresentation & { project: string; host: string; events: string[] };
+		} satisfies BoardSessionPresentation & {
+			project: string;
+			host: string;
+			hostState: (typeof hostStates)[number];
+			events: string[];
+		};
 	});
 }
