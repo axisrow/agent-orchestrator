@@ -53,6 +53,32 @@ function fakeSsh() {
 	};
 }
 
+it("creates only the explicitly allowed task on the pinned SSH project and prevents simultaneous starts", async () => {
+	const bridge = createSshBridge(async () => JSON.stringify({ ...data, taskProject: "p" }));
+	const child = fakeSsh();
+	const launch = vi.fn().mockReturnValue(child.process);
+	await bridge.read(target);
+	const nonce = "nonce";
+	expect(await bridge.task(target, data.hostId, "wrong", nonce, launch)).toBeNull();
+	expect(await bridge.task(target, "wrong", "p", nonce, launch)).toBeNull();
+	expect(launch).not.toHaveBeenCalled();
+	const pending = bridge.task(target, data.hostId, "p", nonce, launch);
+	expect(await bridge.task(target, data.hostId, "p", nonce, launch)).toBeNull();
+	expect(launch.mock.calls[0][0].args.at(-1)).toBe("ao remote-host task");
+	expect(child.input).toEqual([JSON.stringify({ expectHost: data.hostId, projectId: "p", requestId: nonce }) + "\n"]);
+	child.process.stdout.end(JSON.stringify({ hostId: data.hostId, projectId: "p", sessionId: "p-1" }) + "\n");
+	expect(await pending).toEqual({ sessionId: "p-1" });
+	expect(launch).toHaveBeenCalledTimes(1);
+});
+
+it("does not offer task creation on an ordinary read-only SSH connection", async () => {
+	const bridge = createSshBridge(async () => JSON.stringify(data));
+	const launch = vi.fn();
+	await bridge.read(target);
+	expect(await bridge.task(target, data.hostId, "p", "nonce", launch)).toBeNull();
+	expect(launch).not.toHaveBeenCalled();
+});
+
 function fakeShell() {
 	const handlers = new Map<string, (...args: any[]) => unknown>();
 	const listeners = new Map<string, (...args: any[]) => void>();

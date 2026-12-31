@@ -16,6 +16,7 @@ export function verifiedSnapshot(raw: string, expected?: string): HostSnapshot {
 	return {
 		hostId, apiVersion: 1,
 		...(data.endpointAgent === "claude-code" && { endpointAgent: data.endpointAgent }),
+		...(typeof data.taskProject === "string" && data.projects.some(p => p.id === data.taskProject) && { taskProject: field(data.taskProject) }),
 		projects: data.projects.map(p => ({ id: field(p.id), name: field(p.name) })),
 		sessions: data.sessions.map(s => {
 			const session = { id: field(s.id), projectId: field(s.projectId) };
