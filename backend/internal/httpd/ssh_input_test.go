@@ -13,13 +13,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
+	"github.com/go-chi/chi/v5"
+
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/runtime/ptyexec"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/terminal"
-	"github.com/coder/websocket"
-	"github.com/coder/websocket/wsjson"
-	"github.com/go-chi/chi/v5"
 )
 
 func TestSSHInputGrantOneUseExpiryRevoke(t *testing.T) {
