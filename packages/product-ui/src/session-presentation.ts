@@ -43,6 +43,7 @@ const englishLabels: Record<SessionPresentationMessageKey, string> = {
 	"status.exited": "Exited",
 	"status.no_signal": "No signal",
 	"status.ci_failed": "CI failed",
+	"status.waiting_for_ci": "Waiting for CI",
 	"status.changes_requested": "Changes requested",
 	"status.commented": "Commented",
 	"status.review_pending": "Review pending",
@@ -90,6 +91,7 @@ const englishLabels: Record<SessionPresentationMessageKey, string> = {
 	"displayStatus.reviewFailed": "Review failed",
 	"displayStatus.reviewPending": "Review pending",
 	"displayStatus.draft": "Draft",
+	"displayStatus.waitingForCi": "Waiting for CI",
 	"displayStatus.ciFailing": "CI failing",
 	"displayStatus.commented": "Commented",
 	"displayStatus.changesRequested": "Changes requested",
@@ -121,6 +123,7 @@ export const displayStatusLabelKeys: Record<DisplayStatus, `displayStatus.${stri
 	"Review failed": "displayStatus.reviewFailed",
 	"Review pending": "displayStatus.reviewPending",
 	Draft: "displayStatus.draft",
+	"Waiting for CI": "displayStatus.waitingForCi",
 	"CI failing": "displayStatus.ciFailing",
 	Commented: "displayStatus.commented",
 	"Changes requested": "displayStatus.changesRequested",
@@ -252,6 +255,9 @@ const sessionStatusStyles: Record<SessionStatus, Omit<SessionStatusView, "label"
 	exited: { className: "text-status-exited", dotClassName: "bg-status-exited" },
 	no_signal: { className: "text-status-unknown", dotClassName: "bg-status-unknown" },
 	ci_failed: { className: "text-status-exited", dotClassName: "bg-status-exited" },
+	// Waiting on a watched check run: informational, in the neutral review
+	// tone -- the worker is neither working nor done.
+	waiting_for_ci: { className: "text-status-in-review", dotClassName: "bg-status-in-review" },
 	changes_requested: { className: "text-status-needs-you", dotClassName: "bg-status-needs-you" },
 	commented: { className: "text-status-in-review", dotClassName: "bg-status-in-review" },
 	review_pending: { className: "text-status-in-review", dotClassName: "bg-status-in-review" },
@@ -479,6 +485,7 @@ export function attentionZone(input: SessionStatus | SessionStatusModel): Attent
 		case "unknown":
 			return "action";
 		case "review_pending":
+		case "waiting_for_ci":
 		case "merge_blocked":
 		case "pr_open":
 		case "draft":

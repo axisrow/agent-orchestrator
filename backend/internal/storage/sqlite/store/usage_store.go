@@ -64,6 +64,34 @@ func (s *Store) ListUsageBindingsForSession(ctx context.Context, sessionID domai
 	return out, nil
 }
 
+// ListUsageEventsForSession reads every usage event recorded for a session's
+// bindings, in insertion order. A resume or restart can repeat a source event
+// key under a new binding, so deduplication happens above this read; a NULL
+// created_at comes back as the zero time, which is a missing measurement and
+// not a date.
+func (s *Store) ListUsageEventsForSession(ctx context.Context, sessionID domain.SessionID) ([]domain.ModelUsageEvent, error) {
+	rows, err := s.qr.ListUsageEventsForSession(ctx, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("list usage events for session %s: %w", sessionID, err)
+	}
+	out := make([]domain.ModelUsageEvent, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, domain.ModelUsageEvent{
+			ProviderID:        domain.UsageProviderID(row.ProviderID),
+			BillingProviderID: row.BillingProviderID.String,
+			ModelID:           row.ModelID,
+			MeasurementKind:   domain.UsageMeasurementKind(row.UsageMeasurementKind),
+			Tokens: storedUsageTokens(
+				row.InputTokens, row.CachedInputTokens,
+				row.UncachedInputTokens, row.OutputTokens,
+			),
+			SourceEventKey: row.SourceEventKey,
+			CreatedAt:      row.CreatedAt.Time,
+		})
+	}
+	return out, nil
+}
+
 // FinalizeUsageBindingsForSessionLaunch atomically moves a live session's
 // bindings into finalization only while its durable runtime generation and
 // session revision match the lifecycle observation.

@@ -461,3 +461,46 @@ func (m *Provider) FindOpenPRsByBaseBranch(ctx context.Context, repo ports.SCMRe
 	}
 	return lister.FindOpenPRsByBaseBranch(ctx, repo, base)
 }
+
+// MarkPullRequestReadyForReview dispatches only to providers supporting draft promotion.
+func (m *Provider) MarkPullRequestReadyForReview(ctx context.Context, pr ports.SCMPRRef, expectedHead string) error {
+	p, err := m.resolve(pr.Repo.Provider)
+	if err != nil {
+		return err
+	}
+	marker, ok := p.(ports.SCMReadyMarker)
+	if !ok {
+		return ports.ErrSCMUnsupported
+	}
+	return marker.MarkPullRequestReadyForReview(ctx, pr, expectedHead)
+}
+
+func (m *Provider) reviewSource(ref ports.SCMPRRef) (ports.SCMReviewSource, error) {
+	p, err := m.resolve(ref.Repo.Provider)
+	if err != nil {
+		return nil, err
+	}
+	source, ok := p.(ports.SCMReviewSource)
+	if !ok {
+		return nil, ports.ErrSCMUnsupported
+	}
+	return source, nil
+}
+
+// ReviewTarget reads the open PR from its owning provider.
+func (m *Provider) ReviewTarget(ctx context.Context, ref ports.SCMPRRef) (ports.SCMPRObservation, error) {
+	source, err := m.reviewSource(ref)
+	if err != nil {
+		return ports.SCMPRObservation{}, err
+	}
+	return source.ReviewTarget(ctx, ref)
+}
+
+// ReviewPatch requests a comparison from the provider that verified the PR.
+func (m *Provider) ReviewPatch(ctx context.Context, ref ports.SCMPRRef, base, head string) (string, error) {
+	source, err := m.reviewSource(ref)
+	if err != nil {
+		return "", err
+	}
+	return source.ReviewPatch(ctx, ref, base, head)
+}

@@ -30,6 +30,7 @@ func newAgentProcessSuperviseCommand(ctx *commandContext) *cobra.Command {
 	var reviewID string
 	var activityReviewID string
 	var launchID string
+	var confined bool
 	cmd := &cobra.Command{
 		Use:    "supervise (--session <id>|--review <id>) [--activity-review <id>] --launch <id> -- <command> [args...]",
 		Short:  "Supervise one managed agent process (internal)",
@@ -67,7 +68,10 @@ func newAgentProcessSuperviseCommand(ctx *commandContext) *cobra.Command {
 			if activityReviewID == "" {
 				activityReviewID = reviewID
 			}
-			ctx.runSupervisedProcess(cmd.Context(), sessionID, activityReviewID, launchID, args)
+			if os.Getenv(envStandaloneReviewRunID) != "" && !confined {
+				return fmt.Errorf("standalone review blocked: missing sandbox flag")
+			}
+			ctx.runSupervisedProcess(cmd.Context(), sessionID, activityReviewID, launchID, args, confined)
 			return nil
 		},
 	}
@@ -75,20 +79,41 @@ func newAgentProcessSuperviseCommand(ctx *commandContext) *cobra.Command {
 	cmd.Flags().StringVar(&reviewID, "review", "", "AO review id")
 	cmd.Flags().StringVar(&activityReviewID, "activity-review", "", "AO review id to receive process activity")
 	cmd.Flags().StringVar(&launchID, "launch", "", "AO process launch id")
+	cmd.Flags().BoolVar(&confined, "standalone-sandbox", false, "Require standalone reviewer confinement")
 	return cmd
 }
 
-func (c *commandContext) runSupervisedProcess(ctx context.Context, sessionID, reviewID, launchID string, argv []string) {
-	child := exec.CommandContext(ctx, argv[0], argv[1:]...) //nolint:gosec,forbidigo // interactive CLI child must inherit the caller's console.
+func (c *commandContext) runSupervisedProcess(ctx context.Context, sessionID, reviewID, launchID string, argv []string, confined bool) {
+	var child *exec.Cmd
+	var monitor standaloneMonitor
+	if confined {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		var err error
+		child, err = c.confineReviewer(ctx, launchID, argv, &monitor)
+		if err != nil {
+			monitor.record("setup_failed", 0)
+			_, _ = fmt.Fprintln(c.deps.Err, "ao: standalone sandbox setup failed")
+			return
+		}
+	} else {
+		child = exec.CommandContext(ctx, argv[0], argv[1:]...) //nolint:gosec,forbidigo // interactive CLI child must inherit the caller's console.
+	}
 	child.Stdin = c.deps.In
 	child.Stdout = c.deps.Out
 	child.Stderr = c.deps.Err
 
 	if err := child.Start(); err != nil {
-		_, _ = fmt.Fprintf(c.deps.Err, "ao: start managed agent: %v\n", err)
+		if confined {
+			monitor.record("start_failed", 0)
+			_, _ = fmt.Fprintln(c.deps.Err, "ao: standalone sandbox start failed")
+		} else {
+			_, _ = fmt.Fprintf(c.deps.Err, "ao: start managed agent: %v\n", err)
+		}
 		c.reportSupervisedExit(sessionID, reviewID, launchID)
 		return
 	}
+	monitor.record("started", 0)
 
 	// The child shares the terminal foreground process group and therefore
 	// receives Ctrl-C directly. Consume the supervisor's copy so it remains
@@ -97,11 +122,19 @@ func (c *commandContext) runSupervisedProcess(ctx context.Context, sessionID, re
 	signal.Notify(interrupts, os.Interrupt)
 	_ = child.Wait()
 	signal.Stop(interrupts)
+	if confined {
+		monitor.record("exited", child.ProcessState.ExitCode())
+	}
 
 	c.reportSupervisedExit(sessionID, reviewID, launchID)
 }
 
 func (c *commandContext) reportSupervisedExit(sessionID, reviewID, launchID string) {
+	// The standalone queue probes the exact supervised process. Its terminal
+	// name is not a worker session to which activity can be delivered.
+	if os.Getenv(envStandaloneReviewRunID) != "" {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), supervisedExitReportTimeout)
 	defer cancel()
 	activityID := sessionID

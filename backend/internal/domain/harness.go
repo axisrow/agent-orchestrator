@@ -10,6 +10,7 @@ const (
 	HarnessOpenCodeV2 AgentHarness = "opencode-v2"
 	HarnessAgy        AgentHarness = "agy"
 	HarnessPi         AgentHarness = "pi"
+	HarnessGrok       AgentHarness = "grok"
 	HarnessOMP        AgentHarness = "omp"
 	// HarnessFake is retained for existing test fixtures and historical session
 	// rows, but is not user-selectable.
@@ -20,7 +21,7 @@ const (
 // validate user-supplied harness names (e.g. per-project role overrides).
 var AllHarnesses = []AgentHarness{
 	HarnessClaudeCode, HarnessCodex, HarnessOpenCodeV2,
-	HarnessAgy, HarnessPi, HarnessOMP,
+	HarnessAgy, HarnessPi, HarnessOMP, HarnessGrok,
 }
 
 // IsKnown reports whether h is one of the supported harnesses.
@@ -31,4 +32,15 @@ func (h AgentHarness) IsKnown() bool {
 		}
 	}
 	return false
+}
+
+// HarnessModule is optional, versioned metadata for built-in adapters. Operations
+// describe daemon-owned capabilities, never commands loaded from the network.
+type HarnessModule struct {
+	SchemaVersion    int      `json:"schemaVersion"`
+	AdapterVersion   string   `json:"adapterVersion"`
+	Platforms        []string `json:"platforms"`
+	Source           string   `json:"source"`
+	CompatibleMajors []int    `json:"compatibleMajors"`
+	Operations       []string `json:"operations"`
 }

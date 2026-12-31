@@ -2,17 +2,22 @@ package httpd
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"github.com/go-chi/chi/v5"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/envelope"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	previewutil "github.com/aoagents/agent-orchestrator/backend/internal/preview"
+	sessionmanager "github.com/aoagents/agent-orchestrator/backend/internal/session_manager"
 	"github.com/aoagents/agent-orchestrator/backend/internal/terminal"
 )
 
@@ -53,6 +58,63 @@ func terminalMuxHandler(mgr *terminal.Manager, log *slog.Logger, allowedOrigins 
 		}
 		c.SetReadLimit(terminalMuxReadLimit)
 		mgr.Serve(r.Context(), &terminalMuxConn{c: c})
+	}
+}
+
+// The internal prefix is blocked on the LAN listener. Ordinary /mux never
+// starts an agent, even when passed these headers.
+func manualClaudeMux(mgr *terminal.Manager, log *slog.Logger, deps APIDeps) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := domain.SessionID(chi.URLParam(r, "sessionId"))
+		gen := r.Header.Get("X-AO-Terminal-Generation")
+		action := r.Header.Get("X-AO-Manual-Claude")
+		if !localControlRequest(r) || !terminalMuxRequestAllowed(r, nil) ||
+			deps.HostID == "" || r.Header.Get("X-AO-Expected-Host-ID") != deps.HostID ||
+			gen == "" || (action != "start" && action != "attach") {
+			log.Warn("manual Claude Code terminal refused", "reason", "invalid target or caller")
+			http.Error(w, "manual terminal refused", http.StatusForbidden)
+			return
+		}
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = c.CloseNow() }()
+		c.SetReadLimit(terminalMuxReadLimit)
+		ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+		defer cancel()
+		ref, err := deps.OpenManualClaude(ctx, id, gen, action == "start")
+		if err != nil || ref.SessionID != id || ref.Handle.ID == "" || !strings.HasPrefix(ref.Generation, domain.ManualClaudeLaunchPrefix) ||
+			(action == "attach" && ref.Generation != gen) {
+			reason := "Claude Code could not start on this worker"
+			var launch *sessionmanager.RelaunchError
+			switch {
+			case errors.Is(err, ports.ErrAgentBinaryNotFound):
+				reason = "Claude Code is not installed on this host"
+			case errors.Is(err, ports.ErrAgentAuthRequired):
+				reason = "Claude Code authentication required"
+			case errors.Is(err, sessionmanager.ErrAgentExited):
+				reason = "Claude Code has exited or was replaced"
+			case errors.Is(err, sessionmanager.ErrNotResumable), errors.Is(err, sessionmanager.ErrAgentNotExited):
+				reason = "Worker changed or unavailable. Refresh the host."
+			case errors.Is(err, sessionmanager.ErrInterfaceWorkspaceUnavailable):
+				reason = "Worker workspace unavailable"
+			case errors.Is(err, context.DeadlineExceeded):
+				reason = "Claude Code launch timed out"
+			case errors.Is(err, sessionmanager.ErrResumeInProgress), errors.Is(err, sessionmanager.ErrSwitchInProgress):
+				reason = "Worker is busy. Refresh the host."
+			case errors.As(err, &launch):
+				reason = "Claude Code launch failed during " + launch.Step
+			}
+			log.Warn("manual Claude Code terminal refused", "sessionID", id, "reason", reason)
+			_ = wsjson.Write(r.Context(), c, map[string]string{"ch": "terminal", "type": "error", "id": string(id), "error": reason})
+			return
+		}
+		log.Info("manual Claude Code terminal", "action", action, "sessionID", id, "generation", ref.Generation)
+		if err := wsjson.Write(ctx, c, map[string]string{"ch": "system", "type": "ready", "generation": ref.Generation}); err != nil {
+			return
+		}
+		mgr.ServeBound(r.Context(), &terminalMuxConn{c: c}, ref)
 	}
 }
 

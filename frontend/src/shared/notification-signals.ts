@@ -2,14 +2,9 @@
  * Notification signal policy, shared by the main process (OS toast, sound,
  * dock/taskbar attention) and the renderer (bell and launcher badge counts).
  *
- * AO is quiet by default: only events that need human feedback ring, toast,
- * or badge. Everything else is recorded silently in the NotificationCenter
- * feed. The renderer forwards every `notification_created` event to
- * `notifications:show`, so the type reaching main is always one defined by
- * `backend/internal/domain/notification.go` (or its cloud control-plane
- * counterpart), and every signal decision routes through
- * {@link needsHumanFeedback} here rather than through string literals
- * scattered across call sites.
+ * The renderer forwards notification_created events to the main process.
+ * OS alerts use needsHumanFeedback. The quiet bell uses the row's current
+ * resolution state in panelShowsNotification, independently of those alerts.
  */
 
 /** The notification types defined by `backend/internal/domain/notification.go`. */
@@ -24,8 +19,7 @@ export type NotificationType =
 	| "delivery_died";
 
 /**
- * The only event classes allowed to signal (bell, OS toast, sound, dock
- * bounce, unseen badges) — the decision classes, per the owner's policy
+ * The event classes allowed to signal (OS toast, sound, dock bounce) per the owner's policy
  * decision (fork issue #370, 2026-11-20): an agent session blocked waiting on
  * the user (`needs_input` — the backend creates it from the session's domain
  * waiting-for-input state, not from text heuristics), report deliveries stuck
@@ -99,45 +93,23 @@ export function shouldSignalAttention(type: string | undefined, loud: boolean): 
 	return needsHumanFeedback(type);
 }
 
+type BellNotification = { type?: string; status?: string; resolvedAt?: string | null };
+
 /**
- * Unread rows that the bell and the launcher badge count: quiet mode counts
- * only the human-feedback classes, loud mode counts every unread row like
- * upstream.
+ * The quiet bell tracks decisions, independent of read state (#618). A delivery
+ * incident is diagnostic even before recovery. Escalations reach the user as
+ * their own input request. Keep the explicit orphan cleanup approval and the
+ * cloud failure requiring owner intervention (#370). Loud mode retains history.
  */
-export function bellUnreadCount(items: readonly { type?: string; status?: string }[], loud: boolean): number {
-	return items.filter((item) => item.status === "unread" && (loud || needsHumanFeedback(item.type))).length;
+export function panelShowsNotification(notification: BellNotification, loud: boolean): boolean {
+	if (loud) return true;
+	if (notification.resolvedAt) return false;
+	return notification.type === "needs_input" || notification.type === "orphan_workers" || notification.type === "agent_failed";
 }
 
-/**
- * The notification types the quiet bell panel keeps out of the feed —
- * everything that is not a decision or a failure, per the owner's policy
- * decision (fork issue #370, 2026-11-20, extending fork issue #283): terminal
- * PR/review facts (`pr_merged`, `pr_closed_unmerged`, `review_completed`,
- * `ready_to_merge`) and review findings, which the fork's workers address
- * automatically (`review_changes_requested`; the cloud control plane reports
- * the same verdict as `review_feedback`). The backend keeps creating and
- * recording all of these in the feed; only the bell panel leaves them out.
- * Attention and error types stay listed, and so does anything not named
- * here — a future action-needed class must stay visible by default, so this
- * is a hide-list, not an allow-list.
- */
-const QUIET_PANEL_HIDDEN_TYPES: ReadonlySet<string> = new Set([
-	"pr_merged",
-	"pr_closed_unmerged",
-	"review_completed",
-	"ready_to_merge",
-	"review_changes_requested",
-	// Cloud control-plane type for the same verdict as review_changes_requested.
-	"review_feedback",
-]);
-
-/**
- * Whether the bell panel lists this notification. Quiet mode (the default)
- * hides the informational PR/review outcomes; loud mode
- * (`AO_NO_QUIET_NOTIFICATIONS`) restores the full upstream feed.
- */
-export function panelShowsNotification(notification: { type?: string }, loud: boolean): boolean {
-	return loud || !QUIET_PANEL_HIDDEN_TYPES.has(notification.type ?? "");
+/** Loud mode counts unread history. Quiet mode counts every visible decision. */
+export function bellUnreadCount(items: readonly BellNotification[], loud: boolean): number {
+	return items.filter((item) => loud ? item.status === "unread" : panelShowsNotification(item, false)).length;
 }
 
 /**
