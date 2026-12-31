@@ -5777,6 +5777,26 @@ func (m *Manager) StopTUITurn(ctx context.Context, id domain.SessionID) error {
 		if releaseInput != nil {
 			defer releaseInput()
 		}
+		// Provider observations can settle or replace the turn while we probe
+		// the composer. The input fence does not fence those observations.
+		// Revalidate the requested turn before sending its interrupt key.
+		fresh, found, err := m.store.GetSession(ctx, id)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return ErrNotFound
+		}
+		if fresh.IsTerminated {
+			return ErrTerminated
+		}
+		if fresh.Activity.State == domain.ActivityActive &&
+			(fresh.ControllerOwner() != rec.ControllerOwner() ||
+				fresh.Metadata.RuntimeHandleID != rec.Metadata.RuntimeHandleID ||
+				!tuiTurnOf(rec).same(tuiTurnOf(fresh))) {
+			return ErrNoActiveTurn
+		}
+		rec = fresh
 	}
 	turn := tuiTurnOf(rec)
 	m.turnStopsMu.Lock()

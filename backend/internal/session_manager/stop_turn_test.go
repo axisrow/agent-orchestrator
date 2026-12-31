@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
 type stopKeyAgent struct {
@@ -55,5 +57,54 @@ func TestStopTUITurnPreservesDraftAndAllowsRetry(t *testing.T) {
 	}
 	if len(rt.inputs) != 1 {
 		t.Fatalf("interrupt writes = %q, want one", rt.inputs)
+	}
+}
+
+// A normal provider Stop hook can settle the turn while the composer probe is
+// reading the pane: the input lease fences controller changes, not observations.
+func TestStopTUITurnRefusesTurnThatSettlesDuringProbe(t *testing.T) {
+	ctx := context.Background()
+	probe, rt, _ := draftProbeManager(transitionSurfaceAgent{}, idleTerminalOutput)
+	m, st, _, _ := newManager()
+	m.agents, m.runtime, m.interfaceTransition = probe.agents, rt, fastComposerProbe
+	st.sessions["s1"] = draftProbeRecord(domain.ActivityActive)
+	gate := &fencingInputGate{}
+	m.SetTerminalInputGate(gate)
+	rt.outputForCall = func(call int) string {
+		if call == 2 {
+			if err := m.lcm.ApplyActivitySignal(ctx, "s1", ports.ActivitySignal{Valid: true, State: domain.ActivityIdle, Event: "stop"}); err != nil {
+				t.Fatal(err)
+			}
+			return idleTerminalOutput
+		}
+		return activeTerminalOutput
+	}
+	if err := m.StopTUITurn(ctx, "s1"); !errors.Is(err, ErrNoActiveTurn) || len(rt.inputs) != 0 {
+		t.Fatalf("settled turn: err=%v keys=%q, want no active turn and no input", err, rt.inputs)
+	}
+	if gate.held != 1 || gate.released != 1 {
+		t.Fatalf("fence held=%d released=%d, want 1/1", gate.held, gate.released)
+	}
+}
+
+func TestStopTUITurnRefusesReplacementTurnDuringProbe(t *testing.T) {
+	ctx := context.Background()
+	probe, rt, _ := draftProbeManager(transitionSurfaceAgent{}, activeTerminalOutput)
+	m, st, _, _ := newManager()
+	m.agents, m.runtime, m.interfaceTransition = probe.agents, rt, fastComposerProbe
+	rec := draftProbeRecord(domain.ActivityActive)
+	rec.Metadata.LatestUserPrompt = "old prompt"
+	rec.Metadata.LatestUserPromptAt = time.Now()
+	st.sessions["s1"] = rec
+	rt.outputForCall = func(int) string {
+		// A prompt submitted before the fence closed becomes the next turn.
+		fresh := st.sessions["s1"]
+		fresh.Metadata.LatestUserPrompt = "new prompt"
+		fresh.Metadata.LatestUserPromptAt = rec.Metadata.LatestUserPromptAt.Add(time.Second)
+		st.sessions["s1"] = fresh
+		return activeTerminalOutput
+	}
+	if err := m.StopTUITurn(ctx, "s1"); !errors.Is(err, ErrNoActiveTurn) || len(rt.inputs) != 0 {
+		t.Fatalf("replacement turn: err=%v keys=%q, want no matching active turn and no input", err, rt.inputs)
 	}
 }
