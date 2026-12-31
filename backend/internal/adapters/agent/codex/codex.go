@@ -332,6 +332,7 @@ func validUpdateRollout(ctx context.Context, path, id string) (bool, error) {
 	lines := bufio.NewScanner(file)
 	lines.Buffer(nil, 8<<20)
 	seenMeta := false
+	pending := make(map[string]string)
 	for lines.Scan() {
 		if err := ctx.Err(); err != nil {
 			return false, err
@@ -353,9 +354,38 @@ func validUpdateRollout(ctx context.Context, path, id string) (bool, error) {
 			seenMeta = true
 		} else if !seenMeta {
 			return false, nil
+		} else if row.Type == "response_item" && !trackUpdateCall(row.Payload, pending) {
+			return false, nil
 		}
 	}
-	return seenMeta, lines.Err()
+	return seenMeta && len(pending) == 0, lines.Err()
+}
+
+// An idle runtime can still have a tool effect whose result never reached
+// the rollout. Keep only outstanding IDs and their expected output types.
+func trackUpdateCall(payload json.RawMessage, pending map[string]string) bool {
+	var item struct {
+		Type   string          `json:"type"`
+		CallID string          `json:"call_id"`
+		Output json.RawMessage `json:"output"`
+	}
+	if json.Unmarshal(payload, &item) != nil {
+		return false
+	}
+	switch item.Type {
+	case "function_call", "custom_tool_call":
+		// Defer on ambiguous IDs or unbounded outstanding work.
+		if strings.TrimSpace(item.CallID) == "" || len(item.CallID) > 1024 || len(pending) >= 4096 || pending[item.CallID] != "" {
+			return false
+		}
+		pending[item.CallID] = item.Type + "_output"
+	case "function_call_output", "custom_tool_call_output":
+		if pending[item.CallID] != item.Type || len(item.Output) == 0 || (item.Output[0] != '"' && item.Output[0] != '[') {
+			return false
+		}
+		delete(pending, item.CallID)
+	}
+	return true
 }
 
 func canonicalCodexThreadID(value string) (string, bool) {
