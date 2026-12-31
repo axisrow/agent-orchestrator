@@ -53,8 +53,8 @@ var _ ports.ExactSupervisedProcessInspector = (*hybridRuntime)(nil)
 var _ ports.RuntimeProcessRootInspector = (*hybridRuntime)(nil)
 var _ ports.SupervisedProcessRecordInspector = (*hybridRuntime)(nil)
 
-func newHybridRuntime(legacy, direct routedBackend, log *slog.Logger, platform string) *hybridRuntime {
-	return newHybridRuntimeWithBackend(legacy, direct, log, platform, config.RuntimeBackendTmux)
+func newHybridRuntime(legacy, direct routedBackend, platform string) *hybridRuntime {
+	return newHybridRuntimeWithBackend(legacy, direct, nil, platform, config.RuntimeBackendTmux)
 }
 
 func newHybridRuntimeWithBackend(legacy, direct routedBackend, log *slog.Logger, platform string, backend config.RuntimeBackend) *hybridRuntime {
