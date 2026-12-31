@@ -358,6 +358,9 @@ func New(opts Options) *Runtime {
 	}
 }
 
+// RequiresTmuxForNewSessions is the session prerequisite capability.
+func (*Runtime) RequiresTmuxForNewSessions() bool { return true }
+
 // Create starts a new tmux session in the workspace, running the agent's
 // launch command with a keep-alive shell, and returns a handle to it.
 func (r *Runtime) Create(ctx context.Context, cfg ports.RuntimeConfig) (ports.RuntimeHandle, error) {

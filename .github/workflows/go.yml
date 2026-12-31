@@ -55,10 +55,11 @@ jobs:
           # build.
           cache-dependency-path: backend/go.sum
 
-      - name: Install Cue test shells
+      - name: Install Cue test shells and tmux fixture
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends zsh fish
+          sudo apt-get install -y --no-install-recommends zsh fish tmux
+          tmux -V
 
       - name: Check formatting
         if: matrix.shard == 0

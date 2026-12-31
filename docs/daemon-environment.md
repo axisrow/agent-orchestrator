@@ -250,3 +250,30 @@ correlated prompt hook. A stop is a separate observation: join it by session,
 runtime and provider-turn fingerprints when the harness supplies those IDs;
 without a matching turn ID, do not treat it as proof the delivery completed.
 These files are not uploaded.
+
+## Local terminal backend (new sessions)
+
+On Linux and macOS, SuperAO uses tmux by default. `AO_RUNTIME_BACKEND=tmux`
+is the explicit equivalent. `AO_RUNTIME_BACKEND=native` opts into the detached
+PTY host instead. Windows is unchanged and always uses ConPTY; an explicitly
+unsupported backend or misspelled value is rejected at boot. Set the variable
+in the daemon's launch environment before starting it; it is not a per-agent
+setting. The startup and spawn prerequisite gates follow the selected backend.
+
+This setting applies only to **new** terminal sessions. An existing unprefixed
+runtime handle always routes to its tmux session, and an existing `ptyhost-v1:`
+handle always routes to its native host. Reattach and restart preserve that
+backend; neither create nor restart silently falls back to another backend.
+If tmux cannot start, install/repair the configured tmux executable or
+explicitly select native for a subsequent daemon boot. No live session is
+migrated by changing this setting.
+
+The existing private/default tmux socket and exact session names remain the
+manual SSH attach path (`tmux attach-session -t =<session-id>` on the default
+socket, or `tmux -L <AO_TMUX_SOCKET_NAME> attach-session -t =<session-id>`
+when configured). Remote Desktop passive viewing is currently
+limited to native PTY handles; it intentionally refuses tmux handles rather
+than turning a read-only viewer into an interactive terminal. Existing native
+passive views are unaffected, and operators can explicitly choose native for
+new sessions when that capability is required. Safe remote passive tmux
+transport is a separate task, not part of this default restoration.

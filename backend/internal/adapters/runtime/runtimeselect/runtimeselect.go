@@ -1,6 +1,6 @@
 // Package runtimeselect picks the correct runtime backend by platform. Windows
-// uses ConPTY, while macOS and Linux route legacy handles to tmux while creating
-// new sessions on a detached native PTY host. Other platforms default to tmux.
+// uses ConPTY, while macOS and Linux default new sessions to tmux and support
+// an explicit native PTY host opt-in. Existing handles always keep their backend.
 package runtimeselect
 
 import (
@@ -10,6 +10,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/runtime/conpty"
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/runtime/tmux"
+	"github.com/aoagents/agent-orchestrator/backend/internal/config"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
@@ -39,27 +40,34 @@ type Runtime interface {
 var _ Runtime = (*tmux.Runtime)(nil)
 var _ Runtime = (*conpty.Runtime)(nil)
 
-// New returns the platform runtime. runFilePath is this daemon instance's
-// running.json path and scopes detached-host recovery to that AO instance.
+// New returns the default platform runtime. Daemon wiring uses NewWithBackend
+// to honor the boot-time configuration.
 func New(log *slog.Logger, runFilePath string) Runtime {
-	switch runtime.GOOS {
+	rt, _ := NewWithBackend(log, runFilePath, "") // the zero/default choice is valid on every platform
+	return rt
+}
+
+// NewWithBackend returns a runtime configured for new sessions. Its existing
+// handle routes never change when the operator changes the default at reboot.
+func NewWithBackend(log *slog.Logger, runFilePath string, requested config.RuntimeBackend) (Runtime, error) {
+	return newForPlatform(log, runFilePath, runtime.GOOS, requested)
+}
+
+func newForPlatform(log *slog.Logger, runFilePath, goos string, requested config.RuntimeBackend) (Runtime, error) {
+	backend, err := config.ResolveRuntimeBackend(goos, requested)
+	if err != nil {
+		return nil, err
+	}
+	switch goos {
 	case "windows":
-		return conpty.New(conpty.Options{RunFilePath: runFilePath})
-	case "darwin":
-		return newHybridRuntime(
-			tmux.New(tmux.Options{}),
-			conpty.New(conpty.Options{RunFilePath: runFilePath}),
-			log,
-			"macOS",
-		)
-	case "linux":
-		return newHybridRuntime(
-			tmux.New(tmux.Options{}),
-			conpty.New(conpty.Options{RunFilePath: runFilePath}),
-			log,
-			"Linux",
-		)
+		return conpty.New(conpty.Options{RunFilePath: runFilePath}), nil
+	case "darwin", "linux":
+		platform := "Linux"
+		if goos == "darwin" {
+			platform = "macOS"
+		}
+		return newHybridRuntimeWithBackend(tmux.New(tmux.Options{}), conpty.New(conpty.Options{RunFilePath: runFilePath}), log, platform, backend), nil
 	default:
-		return tmux.New(tmux.Options{})
+		return tmux.New(tmux.Options{}), nil
 	}
 }

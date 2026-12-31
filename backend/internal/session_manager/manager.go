@@ -8246,11 +8246,18 @@ func AugmentRuntimePATHForLaunchBinary(ctx context.Context, env map[string]strin
 }
 
 func (m *Manager) validateRuntimePrerequisites() error {
-	if runtime.GOOS == "windows" || runtime.GOOS == "linux" {
+	// Preserve compatibility for injected runtime adapters that do not expose
+	// their prerequisite. The shipped tmux and hybrid runtime state their actual
+	// selected backend, so Linux default and explicit native opt-in are consistent.
+	required := runtime.GOOS != "windows" && runtime.GOOS != "linux"
+	if selection, ok := m.runtime.(interface{ RequiresTmuxForNewSessions() bool }); ok {
+		required = selection.RequiresTmuxForNewSessions()
+	}
+	if !required {
 		return nil
 	}
 	if resolution, err := tmuxbin.ResolveWith(os.Getenv("AO_TMUX_BINARY"), m.executable, m.lookPath); err != nil || resolution.Path == "" {
-		return fmt.Errorf("%w: tmux required on macOS but AO's configured, bundled, or system tmux was not found", ports.ErrRuntimePrerequisite)
+		return fmt.Errorf("%w: tmux required for the selected runtime but AO's configured, bundled, or system tmux was not found; install tmux or explicitly select native PTY with AO_RUNTIME_BACKEND=native", ports.ErrRuntimePrerequisite)
 	}
 	return nil
 }
