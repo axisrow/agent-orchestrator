@@ -47,6 +47,7 @@ type Store interface {
 	EnqueueBatchIntake(context.Context, []domain.BatchIntakeItem) ([]domain.BatchIntakeItem, error)
 	GetBatchIntakeItem(context.Context, domain.BatchIntakeItemID) (domain.BatchIntakeItem, bool, error)
 	GetBatchIntakeItemByClientRequest(context.Context, string) (domain.BatchIntakeItem, bool, error)
+	ReserveBatchIntakeItem(context.Context, string, time.Time, time.Time, func([]domain.BatchIntakeItem) domain.BatchIntakeItemID) (domain.BatchIntakeItem, bool, error)
 	ClaimNextBatchIntakeItem(context.Context, time.Time, time.Time) (domain.BatchIntakeItem, bool, error)
 	MarkBatchIntakeItemStarted(context.Context, domain.BatchIntakeItemID, int64, domain.SessionID, time.Time) (bool, error)
 	CompleteBatchIntakeItem(context.Context, domain.BatchIntakeItemID, int64, domain.SessionID, time.Time) (bool, error)

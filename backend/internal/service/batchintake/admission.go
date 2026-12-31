@@ -2,6 +2,7 @@ package batchintake
 
 import (
 	"cmp"
+	"context"
 	"maps"
 	"slices"
 	"time"
@@ -93,4 +94,23 @@ func (s *Service) PreviewAdmission(
 		}
 	}
 	return result
+}
+
+// ReserveAdmission leases the first eligible item in one batch for an offline
+// admission pass. Use only on an isolated store without a live drain. Blocked
+// deadlines protect slots during selection but never become dispatch claims.
+// The returned attempt fences release through ReleaseBatchIntakeItem.
+func (s *Service) ReserveAdmission(
+	ctx context.Context, batchID string, now time.Time,
+	timing map[domain.BatchIntakeItemID]BatchTiming,
+	slots map[BatchResource]int,
+) (domain.BatchIntakeItem, bool, error) {
+	return s.store.ReserveBatchIntakeItem(ctx, batchID, now, now.Add(spawnLease), func(items []domain.BatchIntakeItem) domain.BatchIntakeItemID {
+		for _, decision := range s.PreviewAdmission(items, timing, slots) {
+			if decision.Admitted {
+				return decision.ID
+			}
+		}
+		return ""
+	})
 }
