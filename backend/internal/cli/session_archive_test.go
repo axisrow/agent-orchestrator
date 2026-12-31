@@ -219,6 +219,9 @@ func TestSessionArchive_DryRunJudgesWorkersAndMutatesNothing(t *testing.T) {
 		archiveFixture{"w-unverified", "worker", "idle", "idle", "unavailable", 10 * time.Minute, nil, nil, false},
 		archiveFixture{"w-unknown", "worker", "idle", "paused", "ready", 10 * time.Minute, nil, nil, false},
 		archiveWorker("w-pr-failed", "merged", "merged"),
+		archiveWorker("w-pr-partial", "merged", "merged"),
+		archiveWorker("w-pr-missing", "merged", "merged"),
+		archiveWorker("w-pr-swapped", "merged", "merged"),
 		archiveFixture{"w-linked", "worker", "idle", "merged", "ready", 10 * time.Minute, []string{"merged"}, []string{""}, false},
 		archiveFixture{"w-fresh", "worker", "idle", "idle", "ready", 30 * time.Second, nil, nil, false},
 		archiveFixture{"w-no-prompt", "worker", "idle", "idle", "ready", 10 * time.Minute, nil, nil, true},
@@ -227,6 +230,11 @@ func TestSessionArchive_DryRunJudgesWorkersAndMutatesNothing(t *testing.T) {
 	d.change(func(d *archiveDaemon) {
 		delete(d.byID, "w-vanished")
 		d.failPRs["w-pr-failed"] = true
+		// Successful HTTP reads still need both lists and the requested worker's ID.
+		partial := d.prReads["w-pr-partial"][0]
+		d.prReads["w-pr-partial"][0] = strings.Replace(partial, `"linkedPrs":[],`, "", 1)
+		d.prReads["w-pr-missing"][0] = `{"sessionId":"w-pr-missing","linkedPrs":[]}`
+		d.prReads["w-pr-swapped"] = append(d.prReads["w-pr-swapped"], d.prReads["w-done"][0])
 		d.prReads["w-reopened"] = []string{archiveWorker("w-reopened", "idle", "merged").listingJSON(), archiveWorker("w-reopened", "pr_open", "open").listingJSON()}
 		d.byID["w-started"] = archiveFixture{"w-started", "worker", "active", "working", "ready", 0, nil, nil, false}.sessionJSON()
 	})
@@ -250,6 +258,9 @@ func TestSessionArchive_DryRunJudgesWorkersAndMutatesNothing(t *testing.T) {
 		"w-unverified":   "status_unverified",
 		"w-unknown":      "unknown",
 		"w-pr-failed":    "prs_incomplete",
+		"w-pr-partial":   "prs_incomplete",
+		"w-pr-missing":   "prs_incomplete",
+		"w-pr-swapped":   "prs_incomplete",
 		"w-linked":       "pr_state_unknown",
 		"w-fresh":        "not_settled",
 		"w-no-prompt":    "no_prompt",
@@ -278,8 +289,8 @@ func TestSessionArchive_DryRunJudgesWorkersAndMutatesNothing(t *testing.T) {
 	}
 	// The positive control is eligible exactly once, and only a candidate that
 	// passed the first read is read again.
-	if eligible != 1 || rows["w-done"].Eligible != true || rechecked != 4 {
-		t.Fatalf("eligible = %d, rechecked = %d; want 1 and 4:\n%s", eligible, rechecked, out)
+	if eligible != 1 || rows["w-done"].Eligible != true || rechecked != 5 {
+		t.Fatalf("eligible = %d, rechecked = %d; want 1 and 5:\n%s", eligible, rechecked, out)
 	}
 	if detail := rows["w-idle-open"].Detail; detail != archivePRURL(0) {
 		t.Errorf("open_pr detail = %q, want the open pull request's URL", detail)
