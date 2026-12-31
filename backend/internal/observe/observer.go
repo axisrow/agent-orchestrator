@@ -55,14 +55,26 @@ func StartStaggeredTriggeredPollLoop(ctx context.Context, tick, initialOffset ti
 		if initialOffset > 0 {
 			firstWait += initialOffset
 		}
-		timer := time.NewTimer(firstWait)
+		if tick <= 0 {
+			panic("non-positive interval for observer poll loop")
+		}
+		next := time.Now().Add(firstWait)
+		timer := time.NewTimer(time.Until(next))
 		defer timer.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-timer.C:
-				timer.Reset(tick)
+				// Keep the periodic phase anchored even when a poll runs long.
+				// Like a ticker, drop elapsed ticks rather than drifting or
+				// queueing each missed poll.
+				now := time.Now()
+				next = next.Add(tick)
+				if !next.After(now) {
+					next = now.Add(tick - now.Sub(next)%tick)
+				}
+				timer.Reset(time.Until(next))
 			case <-trigger:
 			}
 			if err := poll(ctx); err != nil && !errors.Is(err, context.Canceled) {
