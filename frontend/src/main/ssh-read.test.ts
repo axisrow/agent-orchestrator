@@ -503,3 +503,52 @@ it("refuses shell alias colliding with an agent session", async () => {
  const raw = { ...data, sessions:[{id:"qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",projectId:"p"}],shells:[{id:"qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}] };
  expect(await createSshBridge(async()=>JSON.stringify(raw)).read(windowsPilot)).toBeNull();
 });
+
+it.each(["disconnect", "removed", "rotated", "wrong host", "changed profile"])(
+	"ends only the stale QA shell stream on %s and requires a verified reconnect",
+	async reason => {
+		const ipc = fakeShell();
+		const first = fakeSsh(), second = fakeSsh();
+		const launch = vi.fn().mockReturnValueOnce(first.process).mockReturnValueOnce(second.process);
+		const alias = "qa-shell-" + "a".repeat(64);
+		const snapshot = { ...data, shells: [{ id: alias }] };
+		const run = vi.fn().mockResolvedValue(JSON.stringify(snapshot));
+		registerSshRead(ipc.ipc, () => ipc.sender, createSshBridge(run), createSshTerminal(launch));
+		const read = ipc.handlers.get("local-ssh:read")!;
+		const open = () => ipc.handlers.get("local-ssh:terminal")!(ipc.event(), windowsPilot, alias, "shell");
+		const disconnect = ipc.listeners.get("local-ssh:disconnect")!;
+
+		await read(ipc.event(), windowsPilot);
+		expect(await open()).toBe(1);
+		disconnect(ipc.event({}, {}));
+		await read(ipc.event(), windowsPilot);
+		expect(first.process.kill).not.toHaveBeenCalled();
+		const marker = JSON.stringify({ ch: "terminal", id: alias, type: "data", data: "UUE=" });
+		first.process.stdout.write(marker + "\n");
+		await settled();
+		expect(ipc.sender.send).toHaveBeenCalledWith("local-ssh:terminal:1", marker, undefined);
+
+		if (reason === "disconnect") {
+			// A snapshot already in flight must not restore a dismissed viewer.
+			const pending = read(ipc.event(), windowsPilot);
+			disconnect(ipc.event());
+			expect(await pending).toBeNull();
+		} else {
+			if (reason === "removed") run.mockResolvedValueOnce(JSON.stringify(data));
+			if (reason === "rotated") run.mockResolvedValueOnce(JSON.stringify({ ...data, shells: [{ id: "qa-shell-" + "b".repeat(64) }] }));
+			if (reason === "wrong host") run.mockResolvedValueOnce(JSON.stringify({ ...snapshot, hostId: data.hostId.replace("01234567", "ab123456") }));
+			await read(ipc.event(), reason === "changed profile" ? pilot : windowsPilot);
+		}
+		expect(first.process.kill).toHaveBeenCalledTimes(1);
+		expect(ipc.sender.send).toHaveBeenLastCalledWith("local-ssh:terminal:1", null, undefined);
+		expect(await open()).toBeNull();
+		await read(ipc.event(), windowsPilot);
+		expect(await open()).toBe(2);
+		first.process.stdout.end(marker + "\n");
+		first.exit(0);
+		await settled();
+		expect(ipc.sender.send).toHaveBeenCalledTimes(2);
+		expect(second.process.kill).not.toHaveBeenCalled();
+		disconnect(ipc.event());
+	},
+);

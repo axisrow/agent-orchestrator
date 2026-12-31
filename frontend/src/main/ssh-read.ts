@@ -121,6 +121,7 @@ function streamInvocation(target: SshTarget, operation: "terminal" | "endpoint" 
 }
 
 type TerminalCall = ReturnType<typeof terminalInvocation>;
+type DeliverFrame = (frame: string | null, sshFailed?: boolean) => void;
 
 // A process that could not start failed the way ssh reports it.
 export function terminalProcess(child: Pick<ChildProcess, "stdin" | "stdout" | "kill" | "on">): TerminalProcess {
@@ -283,17 +284,32 @@ export function createSshReader(run = readViaSsh) {
 // One SSH process at a time carries one session's terminal frames to the shell.
 export function createSshTerminal(launch = openTerminal) {
 	let next = 0;
-	let live: { id: number; child: TerminalProcess; readOnlySession?: string } | null = null;
+	let live: {
+		id: number;
+		child: TerminalProcess;
+		readOnlySession?: string;
+		shellStillSelected?: () => boolean;
+		deliver: DeliverFrame;
+	} | null = null;
 	const stop = (child: TerminalProcess) => {
 		child.stdin?.end();
 		child.kill();
 	};
 	return {
-		connect(call: TerminalCall, deliver: (frame: string | null, sshFailed?: boolean) => void): number {
+		// Recheck the active viewer as well as future opens. Detach before
+		// stopping SSH so buffered output and late exit events cannot reach it.
+		revalidateShell() {
+			if (!live?.shellStillSelected || live.shellStillSelected()) return;
+			const { child, deliver } = live;
+			live = null;
+			stop(child);
+			deliver(null);
+		},
+		connect(call: TerminalCall, deliver: DeliverFrame, shellStillSelected?: () => boolean): number {
 			const child = launch(call);
 			const id = ++next;
 			if (live) stop(live.child);
-			live = { id, child, readOnlySession: call.readOnlySession };
+			live = { id, child, readOnlySession: call.readOnlySession, shellStillSelected, deliver };
 			if (!child.stdin || !child.stdout) {
 				live = null;
 				stop(child);
@@ -368,12 +384,16 @@ export function registerSshRead(
 ) {
 	const fromShell = (event: Pick<IpcMainEvent, "sender" | "senderFrame">) =>
 		event.sender === shell() && event.senderFrame === event.sender.mainFrame;
-	ipc.handle("local-ssh:read", (event, target, ...extra) => {
+	ipc.handle("local-ssh:read", async (event, target, ...extra) => {
 		if (extra.length || !fromShell(event)) return null;
-		return read(target);
+		const snapshot = await read(target);
+		terminal.revalidateShell();
+		return snapshot;
 	});
 	ipc.on("local-ssh:disconnect", (event) => {
-		if (fromShell(event)) disconnect();
+		if (!fromShell(event)) return;
+		disconnect();
+		terminal.revalidateShell();
 	});
 	ipc.handle("local-ssh:endpoint", (event, target, hostId, request, ...extra) =>
 		extra.length || !fromShell(event) ? null : endpoint(target, hostId, request));
@@ -408,7 +428,7 @@ export function registerSshRead(
 				if (frame === null) terminal.close(id, true);
 			}
 			if (!event.sender.isDestroyed()) event.sender.send(`local-ssh:terminal:${id}`, frame, sshFailed);
-		});
+		}, shell ? () => !!shellFor(target, session) : undefined);
 		return id;
 	});
 	ipc.on("local-ssh:terminal:send", (event, id, frame) => {
