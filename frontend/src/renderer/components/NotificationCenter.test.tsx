@@ -8,6 +8,8 @@ import {
 	applyNotificationsCleared,
 	type NotificationDTO,
 	type NotificationListStatus,
+	recentNotificationsQueryKey,
+	type NotificationsCache,
 } from "../lib/notifications";
 import { useUiStore } from "../stores/ui-store";
 import { NotificationCenter, NotificationRuntime } from "./NotificationCenter";
@@ -364,6 +366,34 @@ describe("NotificationCenter", () => {
 		expect(badge?.classList.contains("h-3")).toBe(true);
 		expect(badge?.classList.contains("min-w-3")).toBe(true);
 		expect(badge?.classList.contains("text-[7px]")).toBe(true);
+	});
+
+	it("keeps a read decision on an older page when the quiet bell closes (#618)", async () => {
+		const client = new QueryClient();
+		const decision = allNotifications.find((row) => row.id === "ntf_4")!;
+		const outcome = { ...allNotifications[0], status: "read" as const };
+		client.setQueryData<NotificationsCache>(recentNotificationsQueryKey, {
+			pageParams: ["", "older", "oldest"],
+			pages: [
+				{ notifications: [outcome], nextCursor: "older", unreadCount: 0, unresolvedCount: 1 },
+				{ notifications: [decision], nextCursor: "oldest", unreadCount: 0, unresolvedCount: 1 },
+				{ notifications: [{ ...outcome, id: "old" }], unreadCount: 0, unresolvedCount: 1 },
+			],
+		});
+		notificationQueryMock.mockImplementation((status: NotificationListStatus) => ({
+			...notificationQueryResult(status),
+			data: status === "all" ? client.getQueryData(recentNotificationsQueryKey) : undefined,
+		}));
+		renderNotificationCenter(client);
+		await clickOpen();
+		expect(screen.getByText(decision.title)).toBeInTheDocument();
+		await userEvent.keyboard("{Escape}");
+		await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+
+		expect(screen.getByRole("button", { name: "1 unread notifications" })).toBeInTheDocument();
+		expect(client.getQueryData<NotificationsCache>(recentNotificationsQueryKey)?.pageParams).toEqual(["", "older"]);
+		await clickOpen();
+		expect(screen.getByText(decision.title)).toBeInTheDocument();
 	});
 
 	it("opens once on click without a hover/focus remount and dismisses outside", async () => {

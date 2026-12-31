@@ -599,10 +599,12 @@ export function NotificationCenter({ style }: NotificationCenterProps) {
 			setRemoteOlderPages({});
 			setRemoteLoadingEarlierHost(null);
 			setRemoteEarlierError(null);
-			keepLatestNotificationsPage(queryClient, unreadNotificationsQueryKey);
-			keepLatestNotificationsPage(queryClient, recentNotificationsQueryKey);
+			// Closing the quiet panel must not drop a loaded decision beyond page one (#618).
+			const keepDecision = loud ? undefined : (row: NotificationDTO) => panelShowsNotification(row, false);
+			keepLatestNotificationsPage(queryClient, unreadNotificationsQueryKey, keepDecision);
+			keepLatestNotificationsPage(queryClient, recentNotificationsQueryKey, keepDecision);
 		}
-	}, [queryClient]);
+	}, [loud, queryClient]);
 
 	const retryMarkRead = () => {
 		setMarkReadError(null);
