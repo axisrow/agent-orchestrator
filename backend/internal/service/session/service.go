@@ -25,6 +25,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/systeminstall"
 	sessionmanager "github.com/aoagents/agent-orchestrator/backend/internal/session_manager"
 	"github.com/aoagents/agent-orchestrator/backend/internal/sessionartifacts"
+	"github.com/aoagents/agent-orchestrator/backend/internal/tariff"
 	"github.com/aoagents/agent-orchestrator/backend/internal/telemetrymeta"
 	"github.com/aoagents/agent-orchestrator/backend/pkg/agentcreds"
 )
@@ -230,6 +231,10 @@ type outputTypeReconciler interface {
 // session operations to the internal sessionmanager.Manager and owns read-model
 // assembly, including user-facing display status derivation.
 type Service struct {
+	tariffSource  SpawnTariffSource
+	tariffMu      sync.Mutex
+	tariffDenials map[tariff.Scope]tariff.Decision
+
 	ciWatches ciWatchCache
 	manager   commander
 	store     Store
@@ -353,6 +358,8 @@ func New(manager *sessionmanager.Manager, store Store) *Service {
 // path keeps existing tests and callers small; daemon wiring uses NewWithDeps
 // to supply SCM observation for PR claiming.
 type Deps struct {
+	SpawnTariff SpawnTariffSource
+
 	Manager   commander
 	Store     Store
 	PRClaimer ports.PRClaimer
@@ -409,6 +416,7 @@ func NewWithDeps(d Deps) *Service {
 		backgroundContext = context.Background()
 	}
 	s := &Service{manager: d.Manager, store: d.Store, prClaimer: d.PRClaimer, scm: d.SCM, hostID: d.HostID, hostRole: d.HostRole, tracker: d.Tracker, clock: d.Clock, dataDir: d.DataDir, signalCapable: d.SignalCapable, telemetry: d.Telemetry, logger: d.Logger, backgroundContext: backgroundContext, agentReadiness: d.AgentReadiness, githubIdentity: d.GithubIdentity, providerEntries: d.ProviderEntries, endpoints: d.Endpoints, titleRefinementSlots: make(chan struct{}, delegatedTaskTitleConcurrency), titleRefinementCancels: map[domain.SessionID]context.CancelFunc{}, outputTypeReconciler: d.OutputTypeReconciler, artifactDeleter: d.ArtifactDeleter, turnStallAfter: d.TurnStallAfter}
+	s.tariffSource = d.SpawnTariff
 	if s.turnStallAfter <= 0 {
 		s.turnStallAfter = DefaultTurnStallAfter
 	}
@@ -586,6 +594,9 @@ func (s *Service) spawnWithTelemetry(ctx context.Context, cfg ports.SpawnConfig,
 	firstSession, err := s.isFirstSession(ctx)
 	if err != nil {
 		return domain.SessionRecord{}, 0, 0, fmt.Errorf("count sessions: %w", err)
+	}
+	if err := s.admitTariff(ctx, cfg, project); err != nil {
+		return domain.SessionRecord{}, 0, 0, err
 	}
 	rec, promptBytes, systemPromptBytes, err := s.manager.Spawn(ctx, cfg)
 	if err != nil {
