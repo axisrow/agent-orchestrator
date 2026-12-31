@@ -1097,6 +1097,22 @@ func (s *Store) ConversationForSession(
 	return conversationToDomain(row), nil
 }
 
+// ListTurnsForSession reads every durable turn the session handled, across
+// its conversations and branches, oldest first, rolled-back turns excluded.
+// Read-only report input: nothing here aggregates or writes; the same
+// turnToDomain mapping the conversation timeline uses keeps one row shape.
+func (s *Store) ListTurnsForSession(ctx context.Context, session domain.SessionID) ([]domain.ConversationTurn, error) {
+	rows, err := s.qr.ListTurnsForSession(ctx, session)
+	if err != nil {
+		return nil, fmt.Errorf("list turns for session %s: %w", session, err)
+	}
+	out := make([]domain.ConversationTurn, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, turnToDomain(row))
+	}
+	return out, nil
+}
+
 // ListInterruptedSessions reports which of the given sessions had their latest
 // Chat turn interrupted by the person. Sessions without a Chat conversation are
 // absent from the result.
@@ -1115,6 +1131,28 @@ func (s *Store) ListInterruptedSessions(ctx context.Context, ids []domain.Sessio
 	}
 	for _, id := range rows {
 		out[domain.SessionID(id)] = true
+	}
+	return out, nil
+}
+
+// ListFailedLatestTurns returns, for each of the given sessions whose latest
+// Chat turn failed, that turn's error ("" when the provider gave none).
+// Sessions whose latest turn did not fail are absent from the result.
+func (s *Store) ListFailedLatestTurns(ctx context.Context, ids []domain.SessionID) (map[domain.SessionID]string, error) {
+	out := make(map[domain.SessionID]string)
+	if len(ids) == 0 {
+		return out, nil
+	}
+	encoded, err := json.Marshal(ids)
+	if err != nil {
+		return nil, fmt.Errorf("marshal session ids: %w", err)
+	}
+	rows, err := s.qr.ListFailedLatestTurns(ctx, string(encoded))
+	if err != nil {
+		return nil, fmt.Errorf("list failed latest turns: %w", err)
+	}
+	for _, row := range rows {
+		out[domain.SessionID(row.SessionID)] = row.ErrorMessage
 	}
 	return out, nil
 }
@@ -2095,6 +2133,27 @@ func (s *Store) ConversationAccount(ctx context.Context, conversationID string) 
 		return nil, err
 	}
 	return conversationToDomain(row).Account, nil
+}
+
+// HasVerifiedLaunchRetryTurn reports durable provider success after a retry was
+// launched, on its exact controller generation and the current active branch.
+// Missing retry identity or time is not proof; a database error is surfaced.
+// This is an evidence read only: it does not clear account or retry state.
+func (s *Store) HasVerifiedLaunchRetryTurn(ctx context.Context, conversationID string, sessionID domain.SessionID, generation string, after time.Time) (bool, error) {
+	if sessionID == "" || strings.TrimSpace(generation) == "" || after.IsZero() {
+		return false, nil
+	}
+	turn, err := s.conversationReader(ctx).SelectVerifiedAuthenticationTurn(ctx, gen.SelectVerifiedAuthenticationTurnParams{
+		ConversationID: conversationID, Generation: generation, ProviderTurnID: "",
+		AfterAt: timeToNullTime(after),
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return turn.HandledBySessionID == sessionID && !turn.HandledByReviewID.Valid, nil
 }
 
 // ReconcileConversationAuthentication clears a demand only from durable provider

@@ -14,7 +14,7 @@ import (
 
 const getAppSettings = `-- name: GetAppSettings :one
 
-SELECT id, default_session_mode, updated_at, cloud_offering, harness_defaults, version_refresh, codex_proxy_url, process_inventory, scm_proxy_url FROM app_settings WHERE id = 1
+SELECT id, default_session_mode, updated_at, cloud_offering, harness_defaults, version_refresh, codex_proxy_url, process_inventory, scm_proxy_url, background_ci FROM app_settings WHERE id = 1
 `
 
 // Daemon-owned user preferences. One row, seeded by migration 0042, so a read
@@ -32,6 +32,7 @@ func (q *Queries) GetAppSettings(ctx context.Context) (AppSetting, error) {
 		&i.CodexProxyURL,
 		&i.ProcessInventory,
 		&i.ScmProxyURL,
+		&i.BackgroundCI,
 	)
 	return i, err
 }
@@ -50,6 +51,20 @@ type ResetHarnessDefaultParams struct {
 
 func (q *Queries) ResetHarnessDefault(ctx context.Context, arg ResetHarnessDefaultParams) error {
 	_, err := q.db.ExecContext(ctx, resetHarnessDefault, arg.HarnessPath, arg.UpdatedAt)
+	return err
+}
+
+const setBackgroundCI = `-- name: SetBackgroundCI :exec
+UPDATE app_settings SET background_ci = ?, updated_at = ? WHERE id = 1
+`
+
+type SetBackgroundCIParams struct {
+	BackgroundCI bool
+	UpdatedAt    time.Time
+}
+
+func (q *Queries) SetBackgroundCI(ctx context.Context, arg SetBackgroundCIParams) error {
+	_, err := q.db.ExecContext(ctx, setBackgroundCI, arg.BackgroundCI, arg.UpdatedAt)
 	return err
 }
 

@@ -32,6 +32,7 @@ type Store interface {
 	SetVersionRefresh(ctx context.Context, enabled bool, now time.Time) error
 	SetScmProxyURL(ctx context.Context, url string, now time.Time) error
 	SetCodexProxyURL(ctx context.Context, url string, now time.Time) error
+	SetBackgroundCI(ctx context.Context, enabled bool, now time.Time) error
 }
 
 // Snapshot is the current preference set.
@@ -44,9 +45,10 @@ type Snapshot struct {
 	// VersionRefresh moves idle open sessions to a harness release installed
 	// while they ran (Settings, General). On by default.
 	VersionRefresh bool
-	// ScmProxyURL is the user's explicit outbound proxy for the daemon's SCM
-	// clients (Settings, General). Empty keeps the standard environment
-	// behavior; a set value wins over the environment.
+	// BackgroundCI gates PR event subscriptions: the daemon refuses to create
+	// a watch while it is off, so an opt-in-free machine keeps today's
+	// behavior. Existing watches keep running after the switch turns off.
+	BackgroundCI  bool
 	ScmProxyURL   string
 	CodexProxyURL string
 	UpdatedAt     time.Time
@@ -173,6 +175,15 @@ func (s *Service) SetVersionRefresh(ctx context.Context, enabled bool) (Snapshot
 		return Snapshot{}, err
 	}
 	s.cacheVersionRefresh(enabled)
+	return s.Get(ctx)
+}
+
+// SetBackgroundCI flips the PR event subscription gate. Existing watches keep
+// running after the switch turns off; only new ones are refused.
+func (s *Service) SetBackgroundCI(ctx context.Context, enabled bool) (Snapshot, error) {
+	if err := s.store.SetBackgroundCI(ctx, enabled, s.now()); err != nil {
+		return Snapshot{}, err
+	}
 	return s.Get(ctx)
 }
 

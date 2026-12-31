@@ -19,6 +19,9 @@ type Phase string
 
 // The phases distinguish write attempts from confirmed provider activity.
 const (
+	// SessionSend links a cooperative automation sender to its delivery.
+	// Only Attempt and Accepted establish the later write and hook boundaries.
+	SessionSend  Phase = "session_send"
 	Attempt      Phase = "attempt"
 	Retry        Phase = "retry"
 	Accepted     Phase = "accepted"
@@ -27,12 +30,13 @@ const (
 
 // Event contains only metadata, never prompt contents.
 type Event struct {
-	At           time.Time `json:"at"`
-	Phase        Phase     `json:"phase"`
-	Session      string    `json:"session"`
-	Delivery     string    `json:"delivery,omitempty"`
-	Runtime      string    `json:"runtime,omitempty"`
-	ProviderTurn string    `json:"provider_turn,omitempty"`
+	At            time.Time `json:"at"`
+	Phase         Phase     `json:"phase"`
+	Session       string    `json:"session"`
+	SenderSession string    `json:"sender_session,omitempty"`
+	Delivery      string    `json:"delivery,omitempty"`
+	Runtime       string    `json:"runtime,omitempty"`
+	ProviderTurn  string    `json:"provider_turn,omitempty"`
 }
 
 // Journal appends local delivery metadata partitioned by UTC day.
@@ -61,7 +65,7 @@ func (j *Journal) Record(event Event) error {
 		return nil
 	}
 	switch event.Phase {
-	case Attempt, Retry, Accepted:
+	case SessionSend, Attempt, Retry, Accepted:
 		if event.Delivery == "" {
 			return nil
 		}
@@ -76,6 +80,7 @@ func (j *Journal) Record(event Event) error {
 	}
 	event.At = event.At.UTC()
 	event.Session = fingerprint(event.Session)
+	event.SenderSession = fingerprint(event.SenderSession)
 	event.Delivery = fingerprint(event.Delivery)
 	event.Runtime = fingerprint(event.Runtime)
 	event.ProviderTurn = fingerprint(event.ProviderTurn)

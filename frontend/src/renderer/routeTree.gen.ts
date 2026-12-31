@@ -16,6 +16,7 @@ import { Route as ShellSettingsRouteImport } from './routes/_shell.settings'
 import { Route as ShellOverviewRouteImport } from './routes/_shell.overview'
 import { Route as ShellAutomationsRouteImport } from './routes/_shell.automations'
 import { Route as ShellArtifactsRouteImport } from './routes/_shell.artifacts'
+import { Route as ShellSshSshHostRouteImport } from './routes/_shell.ssh.$sshHost'
 import { Route as ShellProjectsProjectIdRouteImport } from './routes/_shell.projects.$projectId'
 import { Route as ShellProjectsProjectIdSettingsRouteImport } from './routes/_shell.projects.$projectId_.settings'
 import { Route as ShellProjectsProjectIdSessionsSessionIdRouteImport } from './routes/_shell.projects.$projectId_.sessions.$sessionId'
@@ -56,6 +57,11 @@ const ShellArtifactsRoute = ShellArtifactsRouteImport.update({
   path: '/artifacts',
   getParentRoute: () => ShellRoute,
 } as any)
+const ShellSshSshHostRoute = ShellSshSshHostRouteImport.update({
+  id: '/ssh/$sshHost',
+  path: '/ssh/$sshHost',
+  getParentRoute: () => ShellRoute,
+} as any)
 const ShellProjectsProjectIdRoute = ShellProjectsProjectIdRouteImport.update({
   id: '/projects/$projectId',
   path: '/projects/$projectId',
@@ -94,6 +100,7 @@ export interface FileRoutesByFullPath {
   '/settings': typeof ShellSettingsRoute
   '/terminals': typeof ShellTerminalsRoute
   '/projects/$projectId': typeof ShellProjectsProjectIdRoute
+  '/ssh/$sshHost': typeof ShellSshSshHostRoute
   '/projects/$projectId/settings': typeof ShellProjectsProjectIdSettingsRoute
   '/host/$hostId/project/$projectId': typeof ShellHostHostIdProjectProjectIdRoute
   '/projects/$projectId/sessions/$sessionId': typeof ShellProjectsProjectIdSessionsSessionIdRoute
@@ -107,6 +114,7 @@ export interface FileRoutesByTo {
   '/terminals': typeof ShellTerminalsRoute
   '/': typeof ShellIndexRoute
   '/projects/$projectId': typeof ShellProjectsProjectIdRoute
+  '/ssh/$sshHost': typeof ShellSshSshHostRoute
   '/projects/$projectId/settings': typeof ShellProjectsProjectIdSettingsRoute
   '/host/$hostId/project/$projectId': typeof ShellHostHostIdProjectProjectIdRoute
   '/projects/$projectId/sessions/$sessionId': typeof ShellProjectsProjectIdSessionsSessionIdRoute
@@ -122,6 +130,7 @@ export interface FileRoutesById {
   '/_shell/terminals': typeof ShellTerminalsRoute
   '/_shell/': typeof ShellIndexRoute
   '/_shell/projects/$projectId': typeof ShellProjectsProjectIdRoute
+  '/_shell/ssh/$sshHost': typeof ShellSshSshHostRoute
   '/_shell/projects/$projectId_/settings': typeof ShellProjectsProjectIdSettingsRoute
   '/_shell/host/$hostId/project/$projectId': typeof ShellHostHostIdProjectProjectIdRoute
   '/_shell/projects/$projectId_/sessions/$sessionId': typeof ShellProjectsProjectIdSessionsSessionIdRoute
@@ -137,6 +146,7 @@ export interface FileRouteTypes {
     | '/settings'
     | '/terminals'
     | '/projects/$projectId'
+    | '/ssh/$sshHost'
     | '/projects/$projectId/settings'
     | '/host/$hostId/project/$projectId'
     | '/projects/$projectId/sessions/$sessionId'
@@ -150,6 +160,7 @@ export interface FileRouteTypes {
     | '/terminals'
     | '/'
     | '/projects/$projectId'
+    | '/ssh/$sshHost'
     | '/projects/$projectId/settings'
     | '/host/$hostId/project/$projectId'
     | '/projects/$projectId/sessions/$sessionId'
@@ -164,6 +175,7 @@ export interface FileRouteTypes {
     | '/_shell/terminals'
     | '/_shell/'
     | '/_shell/projects/$projectId'
+    | '/_shell/ssh/$sshHost'
     | '/_shell/projects/$projectId_/settings'
     | '/_shell/host/$hostId/project/$projectId'
     | '/_shell/projects/$projectId_/sessions/$sessionId'
@@ -225,6 +237,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ShellArtifactsRouteImport
       parentRoute: typeof ShellRoute
     }
+    '/_shell/ssh/$sshHost': {
+      id: '/_shell/ssh/$sshHost'
+      path: '/ssh/$sshHost'
+      fullPath: '/ssh/$sshHost'
+      preLoaderRoute: typeof ShellSshSshHostRouteImport
+      parentRoute: typeof ShellRoute
+    }
     '/_shell/projects/$projectId': {
       id: '/_shell/projects/$projectId'
       path: '/projects/$projectId'
@@ -271,6 +290,7 @@ interface ShellRouteChildren {
   ShellTerminalsRoute: typeof ShellTerminalsRoute
   ShellIndexRoute: typeof ShellIndexRoute
   ShellProjectsProjectIdRoute: typeof ShellProjectsProjectIdRoute
+  ShellSshSshHostRoute: typeof ShellSshSshHostRoute
   ShellProjectsProjectIdSettingsRoute: typeof ShellProjectsProjectIdSettingsRoute
   ShellHostHostIdProjectProjectIdRoute: typeof ShellHostHostIdProjectProjectIdRoute
   ShellProjectsProjectIdSessionsSessionIdRoute: typeof ShellProjectsProjectIdSessionsSessionIdRoute
@@ -285,6 +305,7 @@ const ShellRouteChildren: ShellRouteChildren = {
   ShellTerminalsRoute: ShellTerminalsRoute,
   ShellIndexRoute: ShellIndexRoute,
   ShellProjectsProjectIdRoute: ShellProjectsProjectIdRoute,
+  ShellSshSshHostRoute: ShellSshSshHostRoute,
   ShellProjectsProjectIdSettingsRoute: ShellProjectsProjectIdSettingsRoute,
   ShellHostHostIdProjectProjectIdRoute: ShellHostHostIdProjectProjectIdRoute,
   ShellProjectsProjectIdSessionsSessionIdRoute:

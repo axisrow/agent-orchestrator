@@ -10,6 +10,7 @@ import type { TerminalMux } from "../lib/terminal-mux";
 import type { TerminalTarget } from "../types/terminal";
 import type { WorkspaceSession } from "../types/workspace";
 import { useUiStore } from "../stores/ui-store";
+import { useTerminalResetStore } from "../stores/terminal-reset-store";
 import {
 	cloudTerminalKind,
 	TerminalCacheProvider,
@@ -36,6 +37,7 @@ const {
 	xtermUnmounts,
 	xtermFocusRequests,
 	visibleContentCallback,
+	xtermInitError,
 } = vi.hoisted(
 	() => ({
 		attachMock: vi.fn(() => vi.fn()),
@@ -65,6 +67,7 @@ const {
 		xtermUnmounts: { value: 0 },
 		xtermFocusRequests: { value: 0 },
 		visibleContentCallback: { value: undefined as (() => void) | undefined },
+		xtermInitError: { value: undefined as Error | undefined },
 	}),
 );
 let terminalLinkHandler: ((uri: string) => void) | undefined;
@@ -102,6 +105,7 @@ vi.mock("./XtermTerminal", () => ({
 		isVisible?: boolean;
 		onVisibleContent?: () => void;
 		onLinkOpen?: (uri: string) => void;
+		onError?: (error: unknown) => void;
 		onReady?: (terminal: AttachableTerminal) => void;
 		supportsCursorColorScheme?: boolean;
 	}) => {
@@ -116,6 +120,10 @@ vi.mock("./XtermTerminal", () => ({
 			if (props.focusRequested && props.isVisible !== false) xtermFocusRequests.value += 1;
 		}, [props.focusRequested, props.isVisible]);
 		useEffect(() => {
+			if (xtermInitError.value) {
+				props.onError?.(xtermInitError.value);
+				return;
+			}
 			const disposable = { dispose: vi.fn() };
 			props.onReady?.({
 				cols: 80,
@@ -205,6 +213,7 @@ beforeEach(() => {
 	postMock.mockResolvedValue({ data: {} });
 	bridgeReadOnly.value = false;
 	terminalError.value = undefined;
+	xtermInitError.value = undefined;
 	terminalState.value = "idle";
 	replaySettled.value = true;
 	hasAttached.value = false;
@@ -223,6 +232,7 @@ beforeEach(() => {
 	xtermFocusRequests.value = 0;
 	visibleContentCallback.value = undefined;
 	useUiStore.setState({ inspectorSessions: {} });
+	useTerminalResetStore.setState({ stallNonces: {}, lastStallRebuildAt: {} });
 });
 
 describe("TerminalPane view-only mode", () => {
@@ -336,6 +346,75 @@ describe("cloud terminal routing", () => {
 	});
 });
 
+describe("TerminalPane local reviewer exit", () => {
+	const target = { kind: "reviewer", handleId: "pane-1", harness: "codex", sessionId: worker.id } as const;
+	const surface = { mode: "tui", reviewId: "review-1", handleId: target.handleId, harness: target.harness };
+	const failed = { reviewId: "review-1", status: "failed", verdict: "", body: "reviewer process exited before submitting a result" };
+	const exited = {
+		reviewerHandleId: target.handleId,
+		reviewerSurface: surface,
+		reviewerActivityState: "exited",
+		activeReviewers: [],
+		reviews: [{ status: "needs_review", latestRun: failed }],
+		runs: [{ ...failed, reviewId: "other", body: "other reviewer" }, failed],
+	};
+
+	it("replaces the cursor with the exited reviewer's diagnostic and reattaches on retry", async () => {
+		const view = renderPane(worker, undefined, undefined, target);
+		const update = (data: typeof exited) => act(() => {
+			view.queryClient.setQueryData(["session-reviews", worker.id], data);
+		});
+		try {
+			await screen.findByTestId("xterm");
+			update(exited);
+			expect(await screen.findByText("AO review: failed")).toBeVisible();
+			expect(screen.getByText(failed.body)).toBeVisible();
+			expect(screen.queryByText("other reviewer")).toBeNull();
+			expect(screen.queryByTestId("xterm")).toBeNull();
+
+			update({ ...exited, reviewerActivityState: "active" });
+			expect(await screen.findByTestId("xterm")).toBeVisible();
+			expect(screen.queryByText(failed.body)).toBeNull();
+		} finally {
+			view.restore();
+		}
+	});
+
+	it("shows a generic exit when the selected reviewer has no run, scoped to the session host", async () => {
+		const view = renderPane({ ...worker, hostId: "box-b" }, undefined, undefined, target);
+		try {
+			act(() => { view.queryClient.setQueryData(["session-reviews", worker.id], exited); });
+			expect(await screen.findByTestId("xterm")).toBeVisible();
+			act(() => { view.queryClient.setQueryData(["session-reviews", "box-b", worker.id], {
+				...exited, reviewerSurface: { ...surface, reviewId: "fresh-reviewer" },
+			}); });
+			expect(await screen.findByText("Terminal ended")).toBeVisible();
+			expect(screen.queryByText(failed.body)).toBeNull();
+			expect(screen.queryByTestId("xterm")).toBeNull();
+		} finally {
+			view.restore();
+		}
+	});
+
+	it("scopes exit to the selected handle and never uses an older failure for a cancellation", async () => {
+		const view = renderPane(worker, undefined, undefined, target);
+		try {
+			const key = ["session-reviews", worker.id];
+			act(() => { view.queryClient.setQueryData(key, { ...exited, reviewerHandleId: "another-pane" }); });
+			expect(await screen.findByTestId("xterm")).toBeVisible();
+			act(() => { view.queryClient.setQueryData(key, {
+				...exited,
+				runs: [{ ...failed, status: "cancelled", body: "" }, failed],
+			}); });
+			expect(await screen.findByText("AO review: cancelled")).toBeVisible();
+			expect(screen.queryByText(failed.body)).toBeNull();
+			expect(screen.queryByTestId("xterm")).toBeNull();
+		} finally {
+			view.restore();
+		}
+	});
+});
+
 describe("TerminalPane Cloud reviewer connections", () => {
 	it("dials each Cloud reviewer through the control plane by its own terminal ID", async () => {
 		const cloudSession = { ...worker, cloud: { orgId: "cloud-org" } } as WorkspaceSession;
@@ -431,7 +510,7 @@ function renderCachedPane({
 	focusRequested?: boolean;
 	createMux?: () => TerminalMux;
 }) {
-	const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+	const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
 	queryClient.setQueryData(workspaceQueryKey, workspaceWithSessions(sessions));
 	queryClient.setQueryData(shellTerminalsQueryKey, shellTerminals);
 	const previousAO = window.ao;
@@ -700,6 +779,19 @@ describe("TerminalPane empty states", () => {
 		}
 	});
 
+	it("shows an error message when the terminal fails to initialize", () => {
+		xtermInitError.value = new Error("WebGL is unavailable");
+		const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+		const view = renderPane({ ...worker, terminalHandleId: "term-1" });
+		try {
+			expect(screen.getByText(/Terminal failed to initialize/)).toBeInTheDocument();
+			expect(screen.queryByTestId("xterm")).not.toBeInTheDocument();
+		} finally {
+			view.restore();
+			consoleError.mockRestore();
+		}
+	});
+
 	it("shows a no-selection message when no session is selected", () => {
 		const view = renderPane();
 		try {
@@ -964,6 +1056,76 @@ describe("TerminalCacheProvider", () => {
 			// Transient auth commands may exit before attachment; list pruning must
 			// leave the caller-owned pane mounted to receive the mux exit event.
 			expect(xtermUnmounts.value).toBe(unmounts);
+		} finally {
+			view.restore();
+		}
+	});
+
+	it("reveals a returning retained terminal even when its preparation rejects", async () => {
+		const view = renderCachedPane({ session: sessionA, sessions: [sessionA, sessionB] });
+		try {
+			await waitFor(() => activeXterm());
+			view.show(sessionB);
+			await waitFor(() => expect(screen.getAllByTestId("xterm")).toHaveLength(2));
+
+			// Returning to a retained terminal runs the cached preparation path. A
+			// rejection there must not strand the entry in "preparing", which stays
+			// visibility:hidden and reads as a permanently black pane.
+			prepareForActivationMock.mockRejectedValue(new Error("viewport gone"));
+			view.show(sessionA);
+			await waitFor(() => {
+				const container = document.querySelector<HTMLElement>(
+					`[data-terminal-cache-key^="session:${sessionA.id}:worker|"]`,
+				);
+				expect(container?.dataset.terminalActivationPhase).toBe("visible");
+				expect(container?.style.visibility).not.toBe("hidden");
+			});
+		} finally {
+			view.restore();
+		}
+	});
+
+	it("replaces only the stalled terminal on a write-stall rebuild", async () => {
+		const shell = { createdAt: "2026-09-01T00:00:00Z", handleId: "shell-a", projectId: "proj-1", sessionId: sessionA.id, title: "Shell A", workingDir: "/repo" } satisfies ShellTerminal;
+		const shellTarget = { kind: "shell", handleId: shell.handleId, generation: shell.createdAt, sessionId: sessionA.id, title: shell.title } satisfies TerminalTarget;
+		const view = renderCachedPane({ session: sessionA, sessions: [sessionA], shellTerminals: [shell] });
+		const workerSelector = `[data-terminal-cache-key^="session:${sessionA.id}:worker|"]`;
+		const shellSelector = `[data-terminal-cache-key^="shell:${sessionA.id}:shell-a|"]`;
+		try {
+			await waitFor(() => activeXterm());
+			const workerHost = document.querySelector(workerSelector);
+			view.show(sessionA, shellTarget);
+			await waitFor(() => expect(document.querySelector(shellSelector)).not.toBeNull());
+			const mounts = xtermMounts.value;
+
+			// The session's shell keeps stalling. The rebuild is keyed by the
+			// shell's own handle: the shell is replaced, the parked agent
+			// terminal of the same session is not.
+			act(() => { useTerminalResetStore.getState().rebuildForWriteStall(shell.handleId); });
+			await waitFor(() => expect(xtermMounts.value).toBe(mounts + 1));
+			expect(document.querySelector(workerSelector)).toBe(workerHost);
+
+			// And the other way round: a stalled agent terminal must not remount
+			// the session's healthy shell.
+			const shellHost = document.querySelector(shellSelector);
+			view.show(sessionA);
+			act(() => { useTerminalResetStore.getState().rebuildForWriteStall(sessionA.terminalHandleId); });
+			await waitFor(() => expect(xtermMounts.value).toBe(mounts + 2));
+			expect(document.querySelector(shellSelector)).toBe(shellHost);
+		} finally {
+			view.restore();
+		}
+	});
+
+	it("gives a terminal rebuilt for a write stall a fresh Cloud mux factory", async () => {
+		const cloudSession = { ...sessionA, cloud: { orgId: "cloud-org" } } satisfies WorkspaceSession;
+		const view = renderCachedPane({ session: cloudSession, sessions: [cloudSession] });
+		try {
+			// The rebuilt pane mounts an empty xterm. A factory shared with the
+			// stalled one would resume from its replay cursor and never repaint.
+			const stalledFactory = terminalSessionOptions.at(-1)?.createMux;
+			act(() => { useTerminalResetStore.getState().rebuildForWriteStall(sessionA.terminalHandleId); });
+			await waitFor(() => expect(terminalSessionOptions.at(-1)?.createMux).not.toBe(stalledFactory));
 		} finally {
 			view.restore();
 		}
@@ -1395,6 +1557,19 @@ describe("terminal restore", () => {
 		}
 	});
 
+	it("refreshes stale project eligibility when archival races a restore click", async () => {
+		postMock.mockResolvedValueOnce({ error: { code: "PROJECT_NOT_RESOLVABLE" } });
+		const view = renderPane({ ...worker, status: "terminated", terminalHandleId: "term-1" });
+		const invalidate = vi.spyOn(view.queryClient, "invalidateQueries").mockResolvedValue(undefined);
+		try {
+			await userEvent.click(screen.getByRole("button", { name: "Restore session" }));
+			await waitFor(() => expect(invalidate).toHaveBeenCalledWith({ queryKey: workspaceQueryKey }));
+			expect(postMock).toHaveBeenCalledTimes(1);
+		} finally {
+			view.restore();
+		}
+	});
+
 	// The agent process died but the session row did not. Recovery here is
 	// resume-agent (keeps worktree + native conversation), never restore.
 	describe("agent exited while the session row is alive", () => {
@@ -1659,6 +1834,19 @@ describe("terminal restore", () => {
 		});
 		try {
 			expect(screen.getByText("Automatic retries exhausted; Resume to start it yourself · workspace routing discovery timed out")).toBeInTheDocument();
+		} finally { view.restore(); }
+	});
+
+	it("reports an accepted archive intent instead of exhausting retries", () => {
+		terminalState.value = "exited";
+		const view = renderPane({
+			...worker,
+			activity: { state: "exited", lastActivityAt: "2026-06-10T00:00:00Z" },
+			provisionAttempts: { attempts: 1, limit: 3, lastError: "workspace routing discovery timed out", done: true, archiveRequested: true },
+		});
+		try {
+			expect(screen.getByText("Archive requested; automatic resume paused. Retry Archive or explicitly Resume.")).toBeInTheDocument();
+			expect(screen.queryByText(/Automatic retries exhausted/)).not.toBeInTheDocument();
 		} finally { view.restore(); }
 	});
 

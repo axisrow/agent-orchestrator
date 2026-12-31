@@ -6,7 +6,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -258,5 +260,162 @@ func TestManagedStagingFailureReservesJobUntilPersisted(t *testing.T) {
 	}
 	if record, ok, _ := store.GetAgentInstallJob(context.Background(), string(TargetCodex)); !ok || record.Status != string(StatusSucceeded) {
 		t.Fatalf("retry did not retain its durable record: %+v", record)
+	}
+}
+
+func TestManagedUpdateJournalFullBeforeActivation(t *testing.T) {
+	f := newManagedCodexFixture(t, []domain.SessionRecord{{ID: "codex-1", Harness: domain.HarnessCodex}})
+	s := f.s
+	s.goos = "linux"
+	if job := f.update(t, "1.1.0"); job.Status != StatusSucceeded {
+		t.Fatalf("baseline managed release: %+v", job)
+	}
+	// The initial reservation succeeds, but the next journal write fails.
+	// Keep the volume usable for the failure report and an explicit retry.
+	store := newInstallJobStoreFake()
+	writes := 0
+	var rejected ports.AgentInstallJobRecord
+	s.harnessUseWaitLimit = 100 * time.Millisecond
+	s.jobStore = &installJobStoreFake{upsert: func(ctx context.Context, r ports.AgentInstallJobRecord) error {
+		writes++
+		if writes == 2 {
+			rejected = r
+			if release, err := s.TryBeginHarnessUse(domain.HarnessCodex); err != nil {
+				t.Errorf("launch blocked during journal write: %v", err)
+			} else {
+				release()
+			}
+			return syscall.ENOSPC
+		}
+		return store.UpsertAgentInstallJob(ctx, r)
+	}}
+	job := f.update(t, "1.2.0")
+	launcher := filepath.Join(f.root, "bin", "codex")
+	if got := readFile(launcher); got != "1.1.0\n" {
+		t.Fatalf("launcher after journal failure = %q, want old version", got)
+	}
+	if job.Status != StatusFailed || !strings.Contains(job.Output, syscall.ENOSPC.Error()) || !strings.Contains(job.Error, "journal") {
+		t.Fatalf("missing journal failure: %+v", job)
+	}
+	if rejected.Status != string(StatusInstalling) || !strings.Contains(rejected.Output, "1.1.0") || !strings.Contains(rejected.Output, "1.2.0") {
+		t.Fatalf("missing staged versions: %+v", rejected)
+	}
+	if record, ok := s.readManagedRecord(TargetCodex); !ok || record.Dir != "v1" || f.releases.current[domain.HarnessCodex] != "v1" {
+		t.Fatalf("changed release: %+v, db=%v", record, f.releases.current)
+	}
+	if _, err := os.Stat(filepath.Join(f.root, "codex", "versions", "v2")); !os.IsNotExist(err) {
+		t.Fatalf("staging cleanup: %v", err)
+	}
+	if release, err := s.TryBeginHarnessUse(domain.HarnessCodex); err != nil {
+		t.Fatal(err)
+	} else {
+		release()
+	}
+	if record, ok, _ := store.GetAgentInstallJob(t.Context(), string(TargetCodex)); !ok || record.Status != string(StatusFailed) {
+		t.Fatalf("failure report not persisted: %+v", record)
+	}
+	s.jobStore = store
+	if retry := f.update(t, "1.2.0"); retry.Status != StatusSucceeded || readFile(launcher) != "1.2.0\n" {
+		t.Fatalf("retry after storage recovery: %+v", retry)
+	}
+}
+
+func TestManagedCandidateVerificationFailureKeepsOldRelease(t *testing.T) {
+	for _, failure := range []string{"journal", "verifier", "wrong version", "unexpected newer version"} {
+		t.Run(failure, func(t *testing.T) {
+			f := newManagedCodexFixture(t, nil)
+			s := f.s
+			s.goos = "linux"
+			if job := f.update(t, "1.1.0"); job.Status != StatusSucceeded {
+				t.Fatal(job)
+			}
+			store := newInstallJobStoreFake()
+			s.jobStore = store
+			if failure == "journal" {
+				store.upsertErrForStatus = map[string]error{string(StatusVerifying): syscall.ENOSPC}
+			}
+			verify := s.verifier
+			s.verifier = harnessVerifierFunc(func(ctx context.Context, target Target) (VerifyResult, error) {
+				result, err := verify.Verify(ctx, target)
+				if result.Output == "codex 1.2.0" {
+					switch failure {
+					case "verifier":
+						return result, errors.New("candidate rejected")
+					case "wrong version":
+						result.Output = "codex 1.0.0"
+					case "unexpected newer version":
+						result.Output = "codex 1.3.0"
+					}
+				}
+				return result, err
+			})
+			job := f.update(t, "1.2.0")
+			if job.Status != StatusFailed {
+				t.Fatalf("expected failure: %+v", job)
+			}
+			release, err := s.TryBeginHarnessUse(domain.HarnessCodex)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := verify.Verify(t.Context(), TargetCodex)
+			release()
+			record, ok := s.readManagedRecord(TargetCodex)
+			if err != nil || result.Output != "codex 1.1.0" || !ok || record.Dir != "v1" || record.Version != "1.1.0" || f.releases.current[domain.HarnessCodex] != "v1" {
+				t.Fatalf("failed update left launcher=%q record=%+v db=%v err=%v", result.Output, record, f.releases.current, err)
+			}
+			s.verifier = verify
+			store.upsertErrForStatus = nil
+			if retry := f.update(t, "1.2.0"); retry.Status != StatusSucceeded {
+				t.Fatal(retry)
+			}
+		})
+	}
+}
+
+// A policy-only activation hook (as used by Grok installation/pinning) is
+// independent of the verified-update journal hook. Only the latter should
+// verify the provisional launcher before publishing the managed record.
+func TestManagedActivationPolicyDoesNotEnableStagedVerification(t *testing.T) {
+	for _, allow := range []bool{false, true} {
+		f := newManagedCodexFixture(t, nil)
+		s := f.s
+		if job := f.update(t, "1.1.0"); job.Status != StatusSucceeded {
+			t.Fatal(job)
+		}
+		policyCalls, verifyCalls := 0, 0
+		verify := s.verifier
+		s.verifier = harnessVerifierFunc(func(ctx context.Context, target Target) (VerifyResult, error) {
+			verifyCalls++
+			if record, ok := s.readManagedRecord(target); !ok || record.Version != "1.2.0" {
+				t.Fatalf("policy-only installation verified before publication: %+v", record)
+			}
+			return verify.Verify(ctx, target)
+		})
+		plan := Plan{
+			Target: TargetCodex, Method: "npm", Package: "@openai/codex",
+			managed: true, managedPin: "1.2.0",
+			beforeManagedActivation: func(context.Context) error {
+				policyCalls++
+				if !allow {
+					return errors.New("ownership changed")
+				}
+				return nil
+			},
+		}
+		job := &Job{Target: TargetCodex, Status: StatusInstalling}
+		baseline := &installedBaseline{path: filepath.Join(f.root, "bin", "codex"), version: "1.1.0", expected: "1.2.0", scheme: versionSemver}
+		s.runAgentOperation(t.Context(), plan, AgentOperationUpdate, job, baseline)
+		if policyCalls != 1 {
+			t.Fatalf("policy calls = %d, want 1: %+v", policyCalls, job)
+		}
+		if allow {
+			if job.Status != StatusSucceeded || verifyCalls != 1 ||
+				readFile(filepath.Join(f.root, "bin", "codex")) != "1.2.0\n" {
+				t.Fatalf("policy-only install = %+v, verifier calls = %d", job, verifyCalls)
+			}
+		} else if job.Status != StatusFailed || verifyCalls != 0 ||
+			!strings.Contains(job.Error, "ownership changed") {
+			t.Fatalf("refused install = %+v, verifier calls = %d", job, verifyCalls)
+		}
 	}
 }

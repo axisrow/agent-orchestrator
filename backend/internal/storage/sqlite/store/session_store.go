@@ -282,22 +282,49 @@ func (s *Store) SetSessionProvisionAttempts(
 	attempts *domain.SessionProvisionAttempts,
 	now time.Time,
 ) error {
+	_, err := s.setSessionProvisionAttempts(ctx, id, attempts, now, false)
+	return err
+}
+
+// SetSessionProvisionAttemptsUnlessArchived is used by automatic work only.
+// A concurrent accepted archive request must not be overwritten by a stale
+// scheduled attempt, completion callback, or spawn retry.
+func (s *Store) SetSessionProvisionAttemptsUnlessArchived(ctx context.Context, id domain.SessionID, attempts *domain.SessionProvisionAttempts, now time.Time) (bool, error) {
+	return s.setSessionProvisionAttempts(ctx, id, attempts, now, true)
+}
+
+func (s *Store) setSessionProvisionAttempts(ctx context.Context, id domain.SessionID, attempts *domain.SessionProvisionAttempts, now time.Time, preserveArchiveRequest bool) (bool, error) {
 	var raw []byte
 	if attempts != nil {
 		encoded, err := json.Marshal(attempts)
 		if err != nil {
-			return fmt.Errorf("encode provision attempts for %s: %w", id, err)
+			return false, fmt.Errorf("encode provision attempts for %s: %w", id, err)
 		}
 		raw = encoded
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if _, err := s.qw.SetSessionProvisionAttempts(ctx, gen.SetSessionProvisionAttemptsParams{
-		ProvisionAttempts: sql.NullString{String: string(raw), Valid: len(raw) > 0},
-		UpdatedAt:         now,
-		ID:                id,
+	rows, err := s.qw.SetSessionProvisionAttempts(ctx, gen.SetSessionProvisionAttemptsParams{
+		ProvisionAttempts:      sql.NullString{String: string(raw), Valid: len(raw) > 0},
+		UpdatedAt:              now,
+		ID:                     id,
+		PreserveArchiveRequest: preserveArchiveRequest,
+	})
+	if err != nil {
+		return false, fmt.Errorf("set provision attempts for %s: %w", id, err)
+	}
+	return rows != 0, nil
+}
+
+// RequestSessionLaunchRetryArchive records a stop intent before a fallible
+// teardown read. Missing rows or an already recorded request are benign.
+func (s *Store) RequestSessionLaunchRetryArchive(ctx context.Context, id domain.SessionID, retryLimit int, now time.Time) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if _, err := s.qw.RequestSessionLaunchRetryArchive(ctx, gen.RequestSessionLaunchRetryArchiveParams{
+		RetryLimit: retryLimit, UpdatedAt: now, ID: id,
 	}); err != nil {
-		return fmt.Errorf("set provision attempts for %s: %w", id, err)
+		return fmt.Errorf("record archive retry fence for %s: %w", id, err)
 	}
 	return nil
 }
@@ -553,7 +580,7 @@ func (s *Store) UpdateSessionFromActivitySignal(
 	activity := normalActivity(rec.Activity, rec.UpdatedAt)
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	rows, err := s.qw.UpdateSessionFromActivitySignal(ctx, gen.UpdateSessionFromActivitySignalParams{
+	params := gen.UpdateSessionFromActivitySignalParams{
 		ActivityState:                    activity.State,
 		ActivityLastAt:                   activity.LastActivityAt,
 		FirstSignalAt:                    timeToNullTime(rec.FirstSignalAt),
@@ -580,7 +607,26 @@ func (s *Store) UpdateSessionFromActivitySignal(
 		ExpectedSessionMode:              domain.NormalizeSessionMode(rec.Mode),
 		ExpectedRuntimeLaunchID:          rec.Metadata.RuntimeLaunchID,
 		ExpectedControllerGeneration:     rec.Metadata.ControllerGeneration,
-	})
+	}
+	// The dispatcher may crash before acknowledging its paste. Commit the
+	// matching outbox receipt with the fenced hook projection, before a later
+	// prompt can replace the only checkpoint that identifies the delivery.
+	if key := rec.AcceptedCoordinationID(); key != "" && rec.Metadata.RuntimeLaunchID != "" &&
+		domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeTUI {
+		var applied bool
+		err := s.inTx(ctx, "project transition acceptance", func(q *gen.Queries) error {
+			rows, err := q.UpdateSessionFromActivitySignal(ctx, params)
+			if err != nil || rows == 0 {
+				return err
+			}
+			applied = true
+			return q.AcceptSessionInterfaceTransitionMessage(ctx, gen.AcceptSessionInterfaceTransitionMessageParams{
+				DeliveredAt: timeToNullTime(rec.UpdatedAt), ClientMessageID: key, SessionID: rec.ID,
+			})
+		})
+		return applied && err == nil, err
+	}
+	rows, err := s.qw.UpdateSessionFromActivitySignal(ctx, params)
 	if err != nil {
 		return false, fmt.Errorf("update session %s from activity signal: %w", rec.ID, err)
 	}
@@ -1039,6 +1085,7 @@ func rowToRecord(row gen.GetSessionRow) domain.SessionRecord {
 		ReviewOnly:         row.ReviewOnly,
 		OutputType:         normalizeSessionOutputType(domain.SessionOutputType(row.SessionOutputType)),
 		Metadata: domain.SessionMetadata{
+			TaskRole:                         row.TaskRole,
 			Branch:                           row.Branch,
 			WorkspacePath:                    row.WorkspacePath,
 			WorkspaceRepoPath:                row.WorkspaceRepoPath,
@@ -1063,6 +1110,7 @@ func rowToRecord(row gen.GetSessionRow) domain.SessionRecord {
 			NativeCheckpointEvidence:         row.NativeCheckpointEvidence,
 			ConversationCheckpointUnsettled:  row.ConversationCheckpointUnsettled,
 			NativeTranscriptPath:             row.NativeTranscriptPath,
+			TurnFailure:                      turnFailureFromFacts(row.Harness, row.ClaudeActivityFacts, row.CodexActivityFacts),
 			ClaudeActivityFacts:              row.ClaudeActivityFacts,
 			CodexActivityFacts:               row.CodexActivityFacts,
 			PreviewURL:                       row.PreviewURL,
@@ -1146,6 +1194,24 @@ func getSessionRowToRecord(row gen.GetSessionRow) domain.SessionRecord {
 	return rowToRecord(row)
 }
 
+// turnFailureFromFacts reads the durable failure record out of the harness's
+// hook-fact blob, where lifecycle mirrors it (fork issue #496).
+func turnFailureFromFacts(harness domain.AgentHarness, claudeFacts, codexFacts string) *domain.TurnFailure {
+	blob := claudeFacts
+	switch harness {
+	case domain.HarnessCodex:
+		blob = codexFacts
+	case domain.HarnessClaudeCode:
+	default:
+		return nil
+	}
+	var facts struct {
+		TurnFailure *domain.TurnFailure `json:"turnFailure"`
+	}
+	_ = json.Unmarshal([]byte(blob), &facts)
+	return facts.TurnFailure
+}
+
 func listSessionsByProjectRowToRecord(row gen.ListSessionsByProjectRow) domain.SessionRecord {
 	return rowToRecord(gen.GetSessionRow(row))
 }
@@ -1201,6 +1267,7 @@ func recordToInsert(rec domain.SessionRecord, num int64) gen.InsertSessionParams
 		AutoInjectReview:                 rec.AutoInjectReview,
 		AutoInjectCI:                     rec.AutoInjectCI,
 		ReviewOnly:                       rec.ReviewOnly,
+		TaskRole:                         rec.Metadata.TaskRole,
 		CleanupGeneration:                rec.CleanupGeneration,
 		BrowserCapabilityVerifier:        rec.Metadata.BrowserCapabilityVerifier,
 		ArtifactDir:                      rec.Metadata.ArtifactDir,

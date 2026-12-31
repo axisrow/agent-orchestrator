@@ -84,7 +84,7 @@ func stopFailureWaitsForResend(payload []byte) bool {
 	case "rate_limit", "usage_limit":
 		return true
 	}
-	if claudeRefusedTurnCodeRe.MatchString(p.Error) || claudeRefusedTurnCodeRe.MatchString(p.ErrorDetails) {
+	if domain.ParseTurnErrorStatus(p.ErrorDetails) == 429 || domain.ParseTurnErrorStatus(p.Error) == 429 {
 		return true
 	}
 	low := strings.ToLower(p.ErrorDetails)

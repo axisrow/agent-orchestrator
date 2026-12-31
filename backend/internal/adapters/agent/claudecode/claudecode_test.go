@@ -1260,6 +1260,62 @@ func TestInspectTerminalSurfaceSeparatesClaudeWorkFromComposer(t *testing.T) {
 			wantWork:   ports.TerminalSurfaceWorkIdle,
 			wantEditor: ports.TerminalComposerEmpty,
 		},
+		{
+			// A question long enough to push its selection row out of the recent
+			// tail is still the live frame: only the full output shows it, and
+			// the tail alone would read idle while the question waits (upstream
+			// #13682).
+			name: "long question outside the recent tail is blocked",
+			output: "Which sample color?\n" +
+				"❯ 1. Blue\n" +
+				"  2. Red\n" +
+				"  3. Yellow\n" +
+				"  4. Orange\n" +
+				"  5. Type something else\n" +
+				"     (or describe another color)\n" +
+				"     Extra context row one\n" +
+				"     Extra context row two\n" +
+				"     Extra context row three\n" +
+				"     Extra context row four\n" +
+				"     Extra context row five\n" +
+				"     Extra context row six\n" +
+				"     Extra context row seven\n" +
+				"\n" +
+				"↑/↓ to navigate · enter to select · esc to cancel",
+			wantWork:   ports.TerminalSurfaceWorkBlocked,
+			wantEditor: ports.TerminalComposerUnknown,
+		},
+		{
+			// A selection on the last option of a long menu: the wrapped
+			// description rows between the options must not stop the upward
+			// scan, or the options above them are never counted and the menu
+			// reads idle while a decision waits.
+			name: "long menu counts options above wrapped descriptions",
+			output: "  1. Blue\n" +
+				"     Sample A with a description\n" +
+				"     that wraps onto another row\n" +
+				"  2. Red\n" +
+				"     Sample B\n" +
+				"  3. Yellow\n" +
+				"     Sample C\n" +
+				"  4. Orange\n" +
+				"     Sample D\n" +
+				"❯ 5. Green\n" +
+				"     Sample E\n" +
+				"\n" +
+				"↑/↓ to navigate · enter to select · esc to cancel",
+			wantWork:   ports.TerminalSurfaceWorkBlocked,
+			wantEditor: ports.TerminalComposerUnknown,
+		},
+		{
+			name: "quoted navigation hint above a live composer is not a decision",
+			output: "The notes said: ↑/↓ to navigate · enter to select · esc to cancel\n" +
+				"1. Blue\n" +
+				"2. Red\n" +
+				rule + "\n❯\u00a0\x1b[7m \x1b[0m\n" + rule + "\n⏵⏵ bypass permissions on",
+			wantWork:   ports.TerminalSurfaceWorkIdle,
+			wantEditor: ports.TerminalComposerEmpty,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

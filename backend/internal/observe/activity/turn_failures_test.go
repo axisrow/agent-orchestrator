@@ -496,3 +496,77 @@ func TestTurnFailureObserverRateLimitsTheErrorLog(t *testing.T) {
 		t.Fatalf("error logs = %d, want 1", got)
 	}
 }
+
+// Replay a lost Claude StopFailure through the real transcript reader,
+// observer, lifecycle and SQLite. The marker is synthetic, never a live ID.
+func TestClaudeTranscriptRefusal(t *testing.T) {
+	at := time.Now().UTC().Truncate(time.Minute).Add(-time.Minute)
+	reset := at.Add(2 * time.Hour)
+	for _, tc := range []struct {
+		details string
+		code    int
+		reason  string
+		reset   bool
+	}{
+		{"[1302][Rate limit reached for requests]", 1302, "rate_limit", false},
+		{"[1308][Usage limit reached for 5 hour. Your limit will reset at " + reset.Format("15:04") + " (UTC)]", 1308, "usage_limit", true},
+		{"[1308][Usage limit reached for 5 hour. Your limit will reset at <RESET_AT>]", 1308, "usage_limit", false},
+		{"[1311][Your current subscription plan does not yet include access to model-x]", 1311, "model_unavailable", false},
+		{"[1999][unknown]", 1999, "unknown", false},
+		{"", 0, "unknown", false},
+	} {
+		t.Run(tc.details, func(t *testing.T) {
+			h := newClaudeTurnFailureHarness(t, at.Add(-time.Second))
+			var logs strings.Builder
+			h.observer.logger = slog.New(slog.NewTextHandler(&logs, nil))
+			h.appendRollout(t, `{"type":"assistant","timestamp":"`+at.Format(time.RFC3339)+`","isApiErrorMessage":true,"message":{"model":"<synthetic>","stop_reason":"stop_sequence","content":[{"type":"text","text":"API Error: Request rejected (429) · `+tc.details+`[MASKED_ID]"}]}}`+"\n")
+			got := h.poll(t)
+			f := got.Metadata.TurnFailure
+			if got.Activity.State != domain.ActivityWaitingInput || f == nil || f.Source != domain.TurnFailureSourceTranscript || !f.At.Equal(at) || f.Code != 429 || f.ProviderCode != tc.code || f.Reason != tc.reason {
+				t.Fatalf("state=%s failure=%+v", got.Activity.State, f)
+			}
+			if (f.ResetAt != nil) != tc.reset || (tc.reset && !f.ResetAt.Equal(reset)) {
+				t.Fatalf("unexpected reset %v", f.ResetAt)
+			}
+			if strings.Contains(logs.String()+got.Metadata.ClaudeActivityFacts, "MASKED_ID") {
+				t.Fatal("leaked request identifier")
+			}
+			if err := h.manager.ApplyActivitySignal(h.ctx, h.session.ID, ports.ActivitySignal{Valid: true, State: domain.ActivityIdle, Timestamp: at.Add(time.Second), Event: "stop", LaunchID: "launch-1"}); err != nil {
+				t.Fatal(err)
+			}
+			if next := h.poll(t); next.Metadata.TurnFailure != nil || next.Activity.State != domain.ActivityIdle {
+				t.Fatalf("success retained failure: %+v", next.Metadata.TurnFailure)
+			}
+		})
+	}
+}
+
+// The exact marked DNS boundary is a durable diagnostic, not a successful
+// end_turn or a quota refusal. No real provider or continuation is used.
+func TestClaudeTranscriptDNSFailure(t *testing.T) {
+	at := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
+	h := newClaudeTurnFailureHarness(t, at.Add(-time.Second))
+	var logs strings.Builder
+	h.observer.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	h.appendRollout(t, `{"type":"assistant","timestamp":"`+at.Format(time.RFC3339)+`","isApiErrorMessage":true,"error":"api_error","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)"}]}}`+"\n")
+	got := h.poll(t)
+	f := got.Metadata.TurnFailure
+	if got.Activity.State != domain.ActivityIdle || f == nil || f.Class != "enotfound" || f.Code != 0 || f.Reason != "" || f.Status != domain.TurnDiagIdentified || f.Source != domain.TurnFailureSourceTranscript || !f.At.Equal(at) || f.Reconcile != nil {
+		t.Fatalf("state=%s failure=%+v", got.Activity.State, f)
+	}
+	if !strings.Contains(got.Metadata.ClaudeActivityFacts, `"class":"enotfound"`) {
+		t.Fatal("diagnosis was not persisted in the durable fact")
+	}
+	if strings.Contains(logs.String()+got.Metadata.ClaudeActivityFacts, "Can't reach the API server") {
+		t.Fatal("leaked raw provider text")
+	}
+	if next := h.poll(t); next.Revision != got.Revision || next.Metadata.TurnFailure == nil {
+		t.Fatalf("duplicate poll changed the diagnostic: %+v", next.Metadata.TurnFailure)
+	}
+	if err := h.manager.ApplyActivitySignal(h.ctx, h.session.ID, ports.ActivitySignal{Valid: true, State: domain.ActivityActive, Timestamp: at.Add(time.Second), Event: "user-prompt-submit", LaunchID: "launch-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if next := h.poll(t); next.Metadata.TurnFailure != nil || next.Activity.State != domain.ActivityActive {
+		t.Fatalf("new prompt did not clear the diagnostic: %+v", next.Metadata.TurnFailure)
+	}
+}

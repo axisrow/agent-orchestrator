@@ -119,7 +119,17 @@ test("a pasted image sits inline in the prose, in the composer and in history @T
 		}
 		await route.fulfill({ status: 404, json: { error: { code: "NOT_FOUND", message: "not found" } } });
 	});
-	await page.goto(`/#/projects/fake-proj/sessions/${id}`);
+	// Wait for the cold renderer's conversation response before testing the rendered history.
+	await Promise.all([
+		page.waitForResponse(
+			(response) =>
+				response.request().method() === "GET" &&
+				new URL(response.url()).pathname === `/api/v1/sessions/${id}/conversation` &&
+				response.ok(),
+			{ timeout: 15_000 },
+		),
+		page.goto(`/#/projects/fake-proj/sessions/${id}`),
+	]);
 
 	// History: the path in the prose is a chip that opens the image.
 	const bubble = page.locator(".cursor-chat-human-message");

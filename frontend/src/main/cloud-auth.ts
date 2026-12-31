@@ -17,6 +17,7 @@ import type { CloudAccount } from "../shared/cloud-account";
 // functions, so the static ES cycle is safe at module-init time.
 import { revokeLocalSession } from "./cloud-auth-local";
 import { providerAuthFlow } from "./provider-auth-flow";
+import { isQaPreviewBuild, QA_PREVIEW_CLOUD_DISABLED } from "./qa-preview";
 
 // persistLocalClaudeOAuthToken writes a captured Claude setup-token under the AO
 // data dir so local claude sessions can authenticate with the SAME credential
@@ -86,7 +87,7 @@ const AUTH_STORE_FILE = "cloud-auth.bin";
 const IDENTITY_FILE = "cloud-identity.json";
 const LEGACY_SESSION_FILE = "cloud-session.json";
 const PKCE_TTL_MS = 10 * 60 * 1000;
-const workos = CLIENT_ID ? createWorkOS({ clientId: CLIENT_ID }) : null;
+const workos = !isQaPreviewBuild() && CLIENT_ID ? createWorkOS({ clientId: CLIENT_ID }) : null;
 
 // Set by installCloudIPC so the loopback callback server can push the new
 // session to the renderer exactly like the deep-link path does.
@@ -349,6 +350,7 @@ function isTerminalRefreshFailure(error: unknown): boolean {
 export async function getCloudSession(
   dataDir: string,
 ): Promise<CloudAccount | null> {
+  if (isQaPreviewBuild()) return null;
   const store = await readAuthStore(dataDir);
   // Local (opaque-token) sessions never refresh and do not require WorkOS to be
   // configured; return the stored identity directly.
@@ -392,6 +394,7 @@ export async function getCloudSession(
 export async function getCloudSessionCached(
   dataDir: string,
 ): Promise<CloudAccount | null> {
+  if (isQaPreviewBuild()) return null;
   const identity = await readIdentity(dataDir);
   if (identity) {
     // Mirror getCloudSession's provider gate: a local session needs no WorkOS
@@ -423,6 +426,7 @@ export async function getCloudSessionCached(
 export async function getCloudAccessToken(
   dataDir: string,
 ): Promise<string | null> {
+  if (isQaPreviewBuild()) return null;
   const store = await readAuthStore(dataDir);
   // The local opaque token is returned verbatim (no JWT refresh path).
   if (isLocalSession(store.session)) return store.session.accessToken;
@@ -492,6 +496,7 @@ async function refreshCloudSession(
 }
 
 export async function beginCloudSignIn(dataDir: string): Promise<void> {
+  if (isQaPreviewBuild()) throw new Error(QA_PREVIEW_CLOUD_DISABLED);
   if (!workos) {
     throw new Error("WorkOS is not configured.");
   }
@@ -575,6 +580,7 @@ export async function handleCloudDeepLink(
   rawURL: string,
   dataDir: string,
 ): Promise<CloudAccount | null> {
+  if (isQaPreviewBuild()) return null;
   if (!workos) throw new Error("WorkOS is not configured.");
   const url = new URL(rawURL);
   if (url.protocol !== "ao-app:" || url.hostname !== "callback") return null;
@@ -664,6 +670,7 @@ function startLoopbackCallbackServer(dataDir: string): void {
 }
 
 export async function signOutCloud(dataDir: string): Promise<void> {
+  if (isQaPreviewBuild()) return;
   invalidateAuthOperations(dataDir);
   await withAuthMutation(dataDir, () => removeAuthStore(dataDir));
 }
@@ -717,6 +724,8 @@ export async function showCloudSignInFailure(error: unknown): Promise<void> {
 // set to a bounce page or ao-app://callback) does need the scheme. It claims it
 // for as long as it runs and gives it back when it quits.
 export function registerCloudProtocol(): void {
+  // Preview must neither claim nor remove another installation's global handler.
+  if (isQaPreviewBuild()) return;
   // A dev build is launched as `electron <app dir>`; Windows ties the scheme to
   // that exact command, so every call below names it.
   const devApp: [path?: string, args?: string[]] =
@@ -745,6 +754,7 @@ export function installCloudIPC(
   notifyRenderersFn = notifyRenderers;
   ipcMain.handle("cloud:getSession", () => getCloudSessionCached(getDataDir()));
   ipcMain.handle("cloud:signIn", async () => {
+    if (isQaPreviewBuild()) throw new Error(QA_PREVIEW_CLOUD_DISABLED);
     if (!workos) {
       await dialog.showMessageBox({
         type: "info",
@@ -758,6 +768,7 @@ export function installCloudIPC(
     await beginCloudSignIn(getDataDir());
   });
   ipcMain.handle("cloud:signOut", async () => {
+    if (isQaPreviewBuild()) return;
     const dataDir = getDataDir();
     // A local (opaque-token) session is revoked server-side first, best-effort;
     // WorkOS sessions skip this. Store removal is uniform via signOutCloud.
@@ -779,6 +790,7 @@ export function installCloudIPC(
     }
   });
   ipcMain.handle("cloud:connectProviderAuth", async (_event, input: unknown) => {
+    if (isQaPreviewBuild()) throw new Error(QA_PREVIEW_CLOUD_DISABLED);
     if (typeof input !== "object" || input === null) throw new Error("Invalid Cloud provider login request.");
     const { baseUrl, provider, persistLocalClaudeToken } = input as Record<string, unknown>;
     if (typeof baseUrl !== "string" || typeof provider !== "string") throw new Error("Invalid Cloud provider login request.");
