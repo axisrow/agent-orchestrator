@@ -507,6 +507,13 @@ type GatewayEntry struct {
 	UpdatedAt time.Time
 }
 
+type IncomingPRReceipt struct {
+	PRURL         string
+	Deadline      time.Time
+	InvalidatedAt sql.NullTime
+	Report        string
+}
+
 type ManagedHarnessRelease struct {
 	Harness   string
 	Release   string

@@ -219,8 +219,29 @@ func writePRRows(ctx context.Context, q *gen.Queries, pr domain.PullRequest, che
 				return nil
 			}
 		}
+		// Partial refreshes and transfers must not restart the decision clock.
+		// Prefer the canonical row, then the earliest known alias opening.
+		var opened time.Time
+		for _, existing := range candidates {
+			if at := timeFromNull(existing.CreatedAtProvider); !at.IsZero() && (opened.IsZero() || at.Before(opened)) {
+				opened = at
+			}
+		}
+		if at := timeFromNull(candidates[pr.URL].CreatedAtProvider); !at.IsZero() {
+			opened = at
+		}
+		if !opened.IsZero() {
+			pr.CreatedAtProvider = opened
+		}
 		if err := upsertPRWithIdentity(ctx, q, pr, candidates, rejectReassignment); err != nil {
 			return err
+		}
+		if !pr.CreatedAtProvider.IsZero() {
+			if err := q.EnsureIncomingPRReceipt(ctx, gen.EnsureIncomingPRReceiptParams{
+				PRURL: pr.URL, Deadline: pr.CreatedAtProvider.Add(domain.IncomingPRDecisionWindow),
+			}); err != nil {
+				return fmt.Errorf("persist incoming PR deadline: %w", err)
+			}
 		}
 		if err := recordPassportHead(ctx, q, pr.URL, pr.HeadSHA, pr.Merged, pr.MergedBy); err != nil {
 			return err

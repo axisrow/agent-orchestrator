@@ -6,6 +6,9 @@ import (
 	"time"
 )
 
+// IncomingPRDecisionWindow runs continuously from provider opening.
+const IncomingPRDecisionWindow = 24 * time.Hour
+
 // IncomingPRReport is the latest trusted triage evidence for one PR. The
 // caller supplies the binding and disposition explicitly. Never infer a
 // decision from free text, a worker's done claim or a passed check.
@@ -56,7 +59,7 @@ func (pr PullRequest) IncomingPRAt(now time.Time, report IncomingPRReport) Incom
 		s.Report = report
 	}
 
-	budget := TimeBudget{StartedAt: opened, Budget: 24 * time.Hour}
+	budget := TimeBudget{StartedAt: opened, Budget: IncomingPRDecisionWindow}
 	if s.Report.State == ReportCheckpoint {
 		budget.FinishedAt = s.Report.CreatedAt
 	}
