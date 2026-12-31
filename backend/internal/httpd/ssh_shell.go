@@ -6,9 +6,10 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/aoagents/agent-orchestrator/backend/internal/terminal"
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/terminal"
 )
 
 // The private SSH wrapper carries one operator-selected handle, never a renderer
@@ -126,7 +127,7 @@ func (c *readOnlyShellConn) WriteJSON(ctx context.Context, v any) error {
 		return err
 	}
 	var frame sshShellFrame
-	if err = json.Unmarshal(data, &frame); err != nil {
+	if err := json.Unmarshal(data, &frame); err != nil {
 		return err
 	}
 	if frame.Ch == "system" || (frame.Ch == "terminal" && frame.ID == c.handle) {
