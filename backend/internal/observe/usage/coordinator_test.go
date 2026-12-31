@@ -3,10 +3,13 @@ package usage
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
@@ -369,4 +372,102 @@ func waitForCoordinatorSignal(t *testing.T, signal <-chan struct{}, failure stri
 	case <-time.After(5 * time.Second):
 		t.Fatal(failure)
 	}
+}
+
+// Adapted from OrchestratorInc/agent-orchestrator #12854 (Apache-2.0).
+func TestCoordinatorMissingBurstAndFileReturn(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		const count = 8
+		store := &coordinatorTestStore{}
+		for id := int64(1); id <= count; id++ {
+			store.sources = append(store.sources, watchableTestSource(id, filepath.Join(dir, strconv.FormatInt(id, 10)+".jsonl")))
+		}
+		watcher := newCoordinatorTestWatcher()
+		var ingests [count]atomic.Int64
+		var reconciles atomic.Int64
+		var burst sync.WaitGroup
+		burst.Add(count)
+		ingestor := coordinatorTestIngestor(func(_ context.Context, id int64) (IngestResult, error) {
+			if ingests[id-1].Add(1) > 1 {
+				return IngestResult{}, nil
+			}
+			retry := time.Now().Add(time.Hour)
+			store.mu.Lock()
+			store.sources[id-1].NextRetryAt = &retry
+			store.mu.Unlock()
+			// All failures are durable before the first result reaches the coordinator.
+			burst.Done()
+			burst.Wait()
+			return IngestResult{Reconcile: true, RetryAt: &retry}, errors.New("artifact missing")
+		})
+		cancel, done := startCoordinatorTest(t, store, ingestor, watcher, CoordinatorConfig{
+			Workers: count, Reconcile: func(context.Context) error { reconciles.Add(1); return nil },
+		})
+		defer stopCoordinatorTest(t, cancel, done)
+		synctest.Wait()
+		if r, w := reconciles.Load(), watcher.rebuilds.Load(); r != 2 || w != 2 {
+			t.Errorf("reconciles=%d rebuilds=%d, want startup plus one burst pass", r, w)
+		}
+		time.Sleep(10 * time.Minute)
+		synctest.Wait()
+		for i := range ingests {
+			if n := ingests[i].Load(); n != 1 {
+				t.Fatalf("source %d ingests before return = %d, want 1", i+1, n)
+			}
+		}
+		path := store.sources[2].ArtifactPath
+		if err := os.WriteFile(path, []byte("{}\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		watcher.events <- TranscriptEvent{Path: path}
+		synctest.Wait()
+		for i := range ingests {
+			want := int64(1)
+			if i == 2 {
+				want++
+			}
+			if n := ingests[i].Load(); n != want {
+				t.Errorf("source %d ingests = %d, want %d", i+1, n, want)
+			}
+		}
+	})
+}
+
+func TestCoordinatorBoundsPendingReconcile(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		store := &coordinatorTestStore{sources: []domain.UsageSourceRecord{
+			watchableTestSource(1, filepath.Join(dir, "missing.jsonl")),
+			watchableTestSource(2, filepath.Join(dir, "busy.jsonl")),
+		}}
+		watcher := newCoordinatorTestWatcher()
+		var reconciles atomic.Int64
+		ingestor := coordinatorTestIngestor(func(ctx context.Context, id int64) (IngestResult, error) {
+			if id == 2 {
+				<-ctx.Done()
+				return IngestResult{}, ctx.Err()
+			}
+			retry := time.Now().Add(time.Hour)
+			store.mu.Lock()
+			store.sources[0].NextRetryAt = &retry
+			store.mu.Unlock()
+			return IngestResult{Reconcile: true, SyncWatch: true, RetryAt: &retry}, errors.New("artifact missing")
+		})
+		cancel, done := startCoordinatorTest(t, store, ingestor, watcher, CoordinatorConfig{
+			Workers: 2, Reconcile: func(context.Context) error { reconciles.Add(1); return nil },
+		})
+		defer stopCoordinatorTest(t, cancel, done)
+		synctest.Wait()
+		time.Sleep(29 * time.Second)
+		synctest.Wait()
+		if r, w := reconciles.Load(), watcher.rebuilds.Load(); r != 1 || w != 1 {
+			t.Fatalf("before deadline: reconciles=%d rebuilds=%d, want startup only", r, w)
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if r, w := reconciles.Load(), watcher.rebuilds.Load(); r != 2 || w != 2 {
+			t.Fatalf("at deadline: reconciles=%d rebuilds=%d, want one additional pass", r, w)
+		}
+	})
 }
