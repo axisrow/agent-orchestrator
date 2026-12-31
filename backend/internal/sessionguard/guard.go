@@ -460,6 +460,10 @@ func (g *Guard) sendAdmittedChecked(ctx context.Context, id domain.SessionID, ms
 		g.logger.Info("sessionguard: write suppressed", "sessionID", id, "reason", "terminated")
 		return SuppressedTerminated, nil
 	}
+	if rec.IsManualClaude() {
+		// An exited manual TUI must not trigger send-and-resume, either.
+		return SuppressedStartupPending, ports.ErrAgentAuthRequired
+	}
 	if rec.Activity.State == domain.ActivityExited {
 		g.logger.Info("sessionguard: write suppressed", "sessionID", id, "reason", "agent_exited")
 		return SuppressedExited, nil

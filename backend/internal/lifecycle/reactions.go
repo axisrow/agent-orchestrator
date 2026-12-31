@@ -201,6 +201,13 @@ func (m *Manager) ApplyPRObservation(ctx context.Context, id domain.SessionID, o
 	// PR row before calling lifecycle, so the store already reflects this
 	// transition when sessionComplete reads it.
 	if o.Merged || o.Closed {
+		// A settled PR ends its watches silently: CI is moot for a merged or
+		// closed PR. This runs on every settled observation — the observer
+		// poll and the API merge's synthetic observation alike — so a watch
+		// cannot outlive the PR it watches.
+		if err := m.closePRSubscriptionsOnSettled(ctx, o.URL, prIdentity(o)); err != nil {
+			slog.Default().Warn("lifecycle: close PR watches on settled PR", "pr", o.URL, "err", err)
+		}
 		rec, ok, err := m.store.GetSession(ctx, id)
 		if err != nil || !ok {
 			return err
@@ -249,7 +256,7 @@ func (m *Manager) ApplyPRObservation(ctx context.Context, id domain.SessionID, o
 	// the nudge send loop (returned as rearmErr) so a persist failure here cannot
 	// discard CI/review nudges an unstable PR still queues below.
 	var rearmErr error
-	if mergeabilityClearsConflict(o.Mergeability) {
+	if mergeabilityClearsConflict(o.Mergeability, o.ProviderMergeable, o.ProviderMergeStateStatus) {
 		rearmErr = m.rearmMergeConflict(ctx, o.URL)
 	}
 	// A genuinely dead session — terminated, or its pane already exited to a
@@ -336,7 +343,7 @@ func (m *Manager) ApplyPRObservation(ctx context.Context, id domain.SessionID, o
 
 		if o.Review == domain.ReviewChangesRequest {
 			for _, review := range reviews {
-				if review.State != domain.ReviewChangesRequest || !review.AutoInjectReview {
+				if review.State != domain.ReviewChangesRequest || !review.AutoInjectReview || m.nativeBotReview(o.URL, review.Author, review.IsBot) {
 					continue
 				}
 				msg := formatReviewChangesRequestedMessage(review)
@@ -443,18 +450,30 @@ func mergeConflictKey(prURL string) string { return "merge-conflict:" + prURL }
 // establishes that a PR is no longer conflicting, which is what re-arms its
 // merge-conflict nudge (#4528).
 //
-// Only states the provider actually computed count. `unknown` is the transient
-// GitHub reports while it recomputes mergeability after a push or a retarget;
-// re-arming on it would defeat the dedup entirely, since a conflict that never
-// went away flaps unknown → conflicting and would re-nudge on every poll.
-// `blocked` is excluded on the same grounds even though it is not literally a
-// conflict: the observer synthesizes it locally from draft / failing-CI /
-// changes-requested facts (see mergeabilityFromProviderFacts), so it is reported
-// even while provider mergeability is still unknown and cannot be read as proof
-// the conflict is gone. `mergeable` and `unstable` both require a computed
-// provider rollup that ruled conflicts out first, so both are definitive.
-func mergeabilityClearsConflict(state domain.Mergeability) bool {
-	return state == domain.MergeMergeable || state == domain.MergeUnstable
+// `mergeable` and `unstable` both require a computed provider rollup that ruled
+// conflicts out. `blocked` (draft, failing CI, review_required, changes_requested,
+// branch protection) and `unknown` do not prove a conflict is gone on their own
+// because the observer synthesizes `blocked` even while the provider is still
+// recomputing mergeability (`UNKNOWN` / `checking`); they clear a conflict only
+// when the provider's raw mergeability explicitly confirms a clean merge
+// (GitHub `MERGEABLE`, GitLab `can_be_merged` / `mergeable`) (upstream #13524).
+func mergeabilityClearsConflict(state domain.Mergeability, providerMergeable, providerMergeState string) bool {
+	if state == domain.MergeConflicting {
+		return false
+	}
+	if state == domain.MergeMergeable || state == domain.MergeUnstable {
+		return true
+	}
+	return providerClearsConflict(providerMergeable) || providerClearsConflict(providerMergeState)
+}
+
+func providerClearsConflict(raw string) bool {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "MERGEABLE", "CAN_BE_MERGED":
+		return true
+	default:
+		return false
+	}
 }
 
 // rearmMergeConflict clears the merge-conflict dedup entry for prURL so a later
@@ -541,6 +560,11 @@ func (m *Manager) ApplySCMObservation(ctx context.Context, id domain.SessionID, 
 		return nil
 	}
 	if err := m.ApplyPRObservation(ctx, id, scmToPRObservation(o)); err != nil {
+		return err
+	}
+	// PR watches evaluate on the observer path, which is the only one carrying
+	// per-commit check attribution (CI and PR head SHAs).
+	if err := m.applyPRSubscriptions(ctx, o); err != nil {
 		return err
 	}
 	ready, err := m.scmObservationReadyToMerge(ctx, o)
@@ -671,18 +695,20 @@ func hasUnresolvedSCMComments(threads []ports.SCMReviewThreadObservation) bool {
 
 func scmToPRObservation(o ports.SCMObservation) ports.PRObservation {
 	pr := ports.PRObservation{
-		Fetched:      o.Fetched,
-		URL:          firstSCMNonEmpty(o.PR.URL, o.PR.HTMLURL),
-		Number:       o.PR.Number,
-		Title:        o.PR.Title,
-		SourceBranch: o.PR.SourceBranch,
-		TargetBranch: o.PR.TargetBranch,
-		Draft:        o.PR.Draft,
-		Merged:       o.PR.Merged,
-		Closed:       o.PR.Closed,
-		CI:           domain.CIState(o.CI.Summary),
-		Review:       domain.ReviewDecision(o.Review.Decision),
-		Mergeability: domain.Mergeability(o.Mergeability.State),
+		Fetched:                  o.Fetched,
+		URL:                      firstSCMNonEmpty(o.PR.URL, o.PR.HTMLURL),
+		Number:                   o.PR.Number,
+		Title:                    o.PR.Title,
+		SourceBranch:             o.PR.SourceBranch,
+		TargetBranch:             o.PR.TargetBranch,
+		Draft:                    o.PR.Draft,
+		Merged:                   o.PR.Merged,
+		Closed:                   o.PR.Closed,
+		CI:                       domain.CIState(o.CI.Summary),
+		Review:                   domain.ReviewDecision(o.Review.Decision),
+		Mergeability:             domain.Mergeability(o.Mergeability.State),
+		ProviderMergeable:        o.PR.ProviderMergeable,
+		ProviderMergeStateStatus: o.PR.ProviderMergeStateStatus,
 	}
 	if pr.CI == "" {
 		pr.CI = domain.CIUnknown
@@ -968,6 +994,12 @@ func (m *Manager) reviewCommentNudge(ctx context.Context, o ports.PRObservation)
 	var prAuthor string
 	if pr, ok, err := m.store.GetPR(ctx, o.URL); err == nil && ok {
 		prAuthor = pr.Author
+	}
+	// This identity is delivered exclusively through its verified-origin route.
+	for i, c := range comments {
+		if m.nativeBotReview(o.URL, c.Author, c.IsBot) {
+			comments[i].AutoInjectReview = false
+		}
 	}
 	o.Comments = prCommentObservations(withoutPRAuthorReplies(comments, prAuthor))
 
@@ -1375,4 +1407,15 @@ func reactionKeyTargetsPR(key, prURL string) bool {
 	}
 	rest := parts[1]
 	return rest == prURL || strings.HasPrefix(rest, prURL+":")
+}
+
+type reviewBotActor struct{ prefix, login string }
+
+// SetIndependentReviewBot reserves the named bot feedback for verified executor delivery.
+func (m *Manager) SetIndependentReviewBot(repo, login string) {
+	m.independentBot.Store(&reviewBotActor{"https://github.com/" + strings.ToLower(repo) + "/pull/", strings.TrimSuffix(normalizeCommentAuthor(login), "[bot]")})
+}
+func (m *Manager) nativeBotReview(url, login string, isBot bool) bool {
+	a := m.independentBot.Load()
+	return a != nil && isBot && a.login != "" && strings.HasPrefix(strings.ToLower(url), a.prefix) && strings.TrimSuffix(normalizeCommentAuthor(login), "[bot]") == a.login
 }

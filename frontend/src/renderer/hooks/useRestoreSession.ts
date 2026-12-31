@@ -90,6 +90,10 @@ export function useRestoreSession(): (sessionId: string, hostId?: string) => Pro
 				if (error) {
 					const code = (error as { code?: string }).code;
 					const message = apiErrorMessage(error, "Unable to restore session");
+					if (code === "PROJECT_NOT_RESOLVABLE") {
+						// Archival may have raced the last workspace snapshot.
+						await queryClient.invalidateQueries({ queryKey: workspaceQueryKeyForHost(hostId) });
+					}
 					if (code === "SESSION_NOT_RESUMABLE") {
 						return { status: "not_resumable", message };
 					}

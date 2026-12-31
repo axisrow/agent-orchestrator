@@ -1429,7 +1429,7 @@ func TestMarkPRMergedPreservesObservedFactsAndEmitsCDC(t *testing.T) {
 	}
 
 	mergedAt := now.Add(time.Minute)
-	if err := s.MarkPRMerged(ctx, pr.URL, "merge-sha", mergedAt); err != nil {
+	if err := s.MarkPRMerged(ctx, pr.URL, ports.SCMPRObservation{HeadSHA: pr.HeadSHA, MergeCommitSHA: "merge-sha"}, mergedAt); err != nil {
 		t.Fatal(err)
 	}
 

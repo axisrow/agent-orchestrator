@@ -3,6 +3,7 @@ package github
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -16,15 +17,26 @@ import (
 var _ ports.SCMReviewPublisher = (*Provider)(nil)
 var _ ports.SCMReviewPublicationFinder = (*Provider)(nil)
 
-// PublishReview creates one review on a GitHub pull request: the summary body
-// plus optional inline comments, anchored at the reviewed commit. The daemon
-// owns review publication since #5701; reviewers submit to AO.
+// PublishReview creates a discussion comment for standalone runs and a
+// commit-anchored review for session runs. The daemon owns publication.
 func (p *Provider) PublishReview(ctx context.Context, request ports.SCMReviewPublishRequest) (ports.SCMReviewPublishResult, error) {
 	if p == nil || p.client == nil {
 		return ports.SCMReviewPublishResult{}, fmt.Errorf("github scm: review publisher is not configured")
 	}
 	if request.PR.Number <= 0 || strings.TrimSpace(request.PR.Repo.Owner) == "" || strings.TrimSpace(request.PR.Repo.Name) == "" {
 		return ports.SCMReviewPublishResult{}, fmt.Errorf("github scm: invalid pull request reference")
+	}
+	if request.ConversationComment {
+		path := repoPath(request.PR.Repo.Owner, request.PR.Repo.Name, "issues", strconv.Itoa(request.PR.Number), "comments")
+		resp, err := p.client.doREST(ctx, http.MethodPost, path, nil, map[string]string{"body": request.Body})
+		if resp.StatusCode == http.StatusForbidden && errors.Is(err, ErrAuthFailed) {
+			return ports.SCMReviewPublishResult{}, fmt.Errorf("cannot post the PR comment: %w. Check that your GitHub account can comment on this PR, then resubmit the URL", ports.ErrSCMAccessDenied)
+		}
+		if errors.Is(err, ErrAuthFailed) || errors.Is(err, ErrNotFound) {
+			// A missing credential can fail before the POST has a status code.
+			return ports.SCMReviewPublishResult{}, fmt.Errorf("cannot post the PR comment: %w", standaloneAccessError(resp.StatusCode, err))
+		}
+		return publicationResult(resp, err, true)
 	}
 	// Fork issue #372: GitHub rejects the whole review with 422 "Path could not
 	// be resolved" when any inline anchor names a path outside the PR diff —
@@ -52,6 +64,10 @@ func (p *Provider) PublishReview(ctx context.Context, request ports.SCMReviewPub
 	resp, err := p.client.doREST(ctx, http.MethodPost,
 		repoPath(request.PR.Repo.Owner, request.PR.Repo.Name, "pulls", strconv.Itoa(request.PR.Number), "reviews"),
 		nil, payload)
+	return publicationResult(resp, err, false)
+}
+
+func publicationResult(resp RESTResponse, err error, comment bool) (ports.SCMReviewPublishResult, error) {
 	if err != nil {
 		// A transport failure (status unset) or a 5xx leaves the review's
 		// existence unknown: GitHub may have processed the request before the
@@ -75,8 +91,11 @@ func (p *Provider) PublishReview(ctx context.Context, request ports.SCMReviewPub
 	if err := json.Unmarshal(resp.Body, &created); err != nil {
 		return ports.SCMReviewPublishResult{}, fmt.Errorf("%w: github scm: decode created review: %w", ports.ErrSCMPublishOutcomeUnknown, err)
 	}
-	if created.ID == 0 {
+	if created.ID <= 0 {
 		return ports.SCMReviewPublishResult{}, fmt.Errorf("%w: github scm: created review returned no id", ports.ErrSCMPublishOutcomeUnknown)
+	}
+	if comment {
+		return ports.SCMReviewPublishResult{CommentID: strconv.FormatInt(created.ID, 10), HTMLURL: created.HTMLURL}, nil
 	}
 	return ports.SCMReviewPublishResult{ReviewID: strconv.FormatInt(created.ID, 10), HTMLURL: created.HTMLURL, State: strings.TrimSpace(created.State)}, nil
 }
@@ -103,6 +122,9 @@ func (p *Provider) FindPublishedReview(ctx context.Context, ref ports.SCMPRRef, 
 	}
 	if ref.Number <= 0 || strings.TrimSpace(ref.Repo.Owner) == "" || strings.TrimSpace(ref.Repo.Name) == "" || lookup.BodyMarker == "" {
 		return ports.SCMReviewPublicationMatch{}, false, fmt.Errorf("github scm: invalid review lookup reference")
+	}
+	if lookup.OwnCommentOnly {
+		return p.findPublicationComment(ctx, ref, lookup)
 	}
 	for page := 1; ; page++ {
 		reviews, err := p.listPullRequestReviews(ctx, ref, page)
@@ -161,12 +183,34 @@ func (p *Provider) listPullRequestReviews(ctx context.Context, ref ports.SCMPRRe
 // absence.
 func (p *Provider) findPublicationComment(ctx context.Context, ref ports.SCMPRRef, lookup ports.SCMReviewPublicationLookup) (ports.SCMReviewPublicationMatch, bool, error) {
 	savedBody := strings.TrimSpace(lookup.Body)
+	var author string
+	var authorID int64
+	if lookup.OwnCommentOnly {
+		// GET /user is not an installation-token endpoint. Resolve the
+		// current token's viewer on each reconciliation, including Actions
+		// bots. Never infer the publisher from a runner variable or a login
+		// copied into the comment.
+		data, err := p.client.doGraphQL(ctx, `query { viewer { login databaseId } }`, nil)
+		if errors.Is(err, ErrAuthFailed) {
+			return ports.SCMReviewPublicationMatch{}, false, standaloneAccessError(0, err)
+		}
+		viewer, _ := data["viewer"].(map[string]any)
+		author = strings.TrimSpace(str(viewer["login"]))
+		id := num(viewer["databaseId"])
+		authorID = int64(id)
+		if err != nil || author == "" || authorID <= 0 || float64(authorID) != id || !strings.Contains(savedBody, lookup.BodyMarker) {
+			return ports.SCMReviewPublicationMatch{}, false, fmt.Errorf("%w: cannot verify GitHub comment author or run marker. Check access and resubmit the PR URL to check again without reposting", ports.ErrSCMPublishOutcomeUnknown)
+		}
+	}
 	for page := 1; ; page++ {
 		q := url.Values{"per_page": []string{strconv.Itoa(reviewListPageSize)}, "page": []string{strconv.Itoa(page)}}
 		resp, err := p.client.doREST(ctx, http.MethodGet,
 			repoPath(ref.Repo.Owner, ref.Repo.Name, "issues", strconv.Itoa(ref.Number), "comments"),
 			q, nil)
 		if err != nil {
+			if lookup.OwnCommentOnly {
+				err = standaloneAccessError(resp.StatusCode, err)
+			}
 			if resp.StatusCode == 0 || resp.StatusCode >= 500 {
 				return ports.SCMReviewPublicationMatch{}, false, fmt.Errorf("%w: %w", ports.ErrSCMPublishOutcomeUnknown, err)
 			}
@@ -176,11 +220,20 @@ func (p *Provider) findPublicationComment(ctx context.Context, ref ports.SCMPRRe
 			ID      int64  `json:"id"`
 			HTMLURL string `json:"html_url"`
 			Body    string `json:"body"`
+			User    struct {
+				ID    int64  `json:"id"`
+				Login string `json:"login"`
+			} `json:"user"`
 		}
 		if err := json.Unmarshal(resp.Body, &comments); err != nil {
 			return ports.SCMReviewPublicationMatch{}, false, fmt.Errorf("github scm: decode issue comment list: %w", err)
 		}
 		for _, comment := range comments {
+			// For automatic publication the manual-paste heuristic below is
+			// insufficient. Never infer a verdict from third-party text.
+			if lookup.OwnCommentOnly && (comment.ID <= 0 || comment.User.ID != authorID || !strings.EqualFold(comment.User.Login, author) || comment.Body != lookup.Body) {
+				continue
+			}
 			if strings.Contains(comment.Body, lookup.BodyMarker) || (savedBody != "" && strings.Contains(comment.Body, savedBody)) {
 				return ports.SCMReviewPublicationMatch{ReviewID: strconv.FormatInt(comment.ID, 10), HTMLURL: comment.HTMLURL, Comment: true}, true, nil
 			}

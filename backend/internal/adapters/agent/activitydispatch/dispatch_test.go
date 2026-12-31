@@ -86,3 +86,26 @@ func TestFullySupportsHarnessRequiresCompleteCoverage(t *testing.T) {
 		t.Fatal("FullySupportsHarness(memcode) = true, want false for a cut harness")
 	}
 }
+func TestGrokDerivesClaudeCompatibleActivity(t *testing.T) {
+	tests := []struct {
+		name    string
+		event   string
+		payload string
+		want    domain.ActivityState
+	}{
+		{"permission request", "permission-request", `{}`, domain.ActivityBlocked},
+		{"idle notification", "notification", `{"notification_type":"idle_prompt"}`, domain.ActivityIdle},
+		{"session end", "session-end", `{}`, domain.ActivityExited},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := Derive("grok", tt.event, []byte(tt.payload))
+			if !ok {
+				t.Fatalf("Derive(grok, %q) ok=false, want true", tt.event)
+			}
+			if got != tt.want {
+				t.Fatalf("Derive(grok, %q) = %q, want %q", tt.event, got, tt.want)
+			}
+		})
+	}
+}

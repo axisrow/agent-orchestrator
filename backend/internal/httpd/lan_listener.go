@@ -77,6 +77,7 @@ var lanControlBlockedPrefixes = []string{
 	"/api/v1/dev",
 	"/api/v1/browser",
 	"/api/v1/desktop",
+	"/api/v1/reviews/standalone/submit", // Only the host's isolated reviewer submits a verdict.
 	"/api/v1/system/install",
 	"/api/v1/agents/codex/accounts",
 	"/api/v1/agents/codex/account-switches",
@@ -111,6 +112,9 @@ func isLANControlBlockedRequest(method, path string) bool {
 // beneath it ("/api/v1/mobile/status") but must not catch unrelated siblings
 // such as "/api/v1/mobileapp".
 func isLANControlBlockedPath(path string) bool {
+	if isAgentEndpointPath(path) {
+		return true
+	}
 	if strings.HasPrefix(path, "/api/v1/sessions/") && strings.HasSuffix(strings.TrimSuffix(path, "/"), "/preview/server") {
 		return true
 	}
