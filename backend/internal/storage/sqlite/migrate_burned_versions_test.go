@@ -250,6 +250,7 @@ var shippedMigrations = map[int64]string{
 	20261226153152049: "20261226153152049_pr_passport.sql",
 	20261226175403878: "20261226175403878_passport_head_usage.sql",
 	20261226175438159: "20261226175438159_pr_review_thread_outdated.sql",
+	20261224143900000: "20261224143900000_created_pr_claims.sql",
 	9001:              "9001_add_user_config.sql",
 	9006:              "9006_session_provider_stamp.sql",
 	9011:              "9011_gateway_entries.sql",
