@@ -1,0 +1,129 @@
+# One-time native release drill for the authorized fork PR; no release or publication.
+name: SuperAO headless release candidate (no publication)
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+    paths:
+      - '.github/workflows/headless-release-drill.yml'
+      - 'scripts/package-superao-headless.py'
+      - 'scripts/superao-wrapper.sh.in'
+permissions:
+  contents: read
+jobs:
+  build:
+    if: >-
+      github.repository == 'axisrow/agent-orchestrator' &&
+      github.event.pull_request.head.repo.full_name == 'axisrow/agent-orchestrator' &&
+      github.event.pull_request.head.ref == 'superao/headless-release-drill-65995b2'
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            platform: darwin-arm64
+            node_platform: darwin
+            node_arch: arm64
+          - runner: ubuntu-22.04
+            platform: linux-x64
+            node_platform: linux
+            node_arch: x64
+    runs-on: ${{ matrix.runner }}
+    env:
+      SOURCE_SHA: 65995b2c60bb11918105935240546faa030f5343
+      VERSION: "0.13.0"
+      PACKAGING_SHA: ${{ github.event.pull_request.head.sha }}
+      PLATFORM: ${{ matrix.platform }}
+      NODE_PLATFORM: ${{ matrix.node_platform }}
+      NODE_ARCH: ${{ matrix.node_arch }}
+    steps:
+      - name: Validate inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$PACKAGING_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+      - name: Checkout reviewed packaging scripts
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: packaging
+          persist-credentials: false
+      - name: Checkout exact fork source
+        uses: actions/checkout@v4
+        with:
+          ref: 65995b2c60bb11918105935240546faa030f5343
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: source/backend/go.mod
+          cache: false
+      - name: Verify native target and source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C source rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git -C packaging rev-parse HEAD)" = "$PACKAGING_SHA"
+          test "$(node -p 'process.platform')" = "$NODE_PLATFORM"
+          test "$(node -p 'process.arch')" = "$NODE_ARCH"
+          command -v make
+          command -v pkg-config
+          command -v python3
+          # Leave at least 5 GiB during the native build; conservatively
+          # require 10 GiB before starting the first dependency build.
+          df -h .
+          test "$(df -Pk . | awk 'NR==2 {print $4}')" -ge 10485760
+      - name: Build existing fork CLI host bundle
+        working-directory: source/frontend
+        shell: bash
+        run: |
+          set -euo pipefail
+          node -e 'const fs=require("fs"); const p=require("./package.json"); p.version=process.env.VERSION; fs.writeFileSync("package.json",JSON.stringify(p,null,"\t")+"\n")'
+          check_space() { test "$(df -Pk . | awk 'NR==2 {print $4}')" -ge 5242880; }
+          check_space
+          npm run build:daemon
+          check_space
+          npm run build:tmux
+          check_space
+          npm run build:acp-runtime
+          check_space
+          npm run build:host
+          check_space
+      - name: Native binary version checks (no daemon or agent start)
+        working-directory: source/frontend
+        shell: bash
+        run: |
+          set -euo pipefail
+          export AO_DATA_DIR="$RUNNER_TEMP/superao-version-test/data"
+          export AO_RUN_FILE="$RUNNER_TEMP/superao-version-test/running.json"
+          export AO_PORT=13001
+          output="$(./daemon/ao version)"
+          printf '%s\n' "$output"
+          [[ "$output" == *"$VERSION"* && "$output" == *"${SOURCE_SHA:0:12}"* ]]
+          ./resources/acp-runtime/node/bin/node --version
+          ./tmux/bin/tmux -V
+      - name: Package immutable candidate and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-superao
+          python3 packaging/scripts/package-superao-headless.py \
+            --input "source/frontend/dist-host/ao-host-${PLATFORM}.tar.gz" \
+            --output "dist-superao/superao-host-${PLATFORM}.tar.gz" \
+            --license source/LICENSE \
+            --wrapper packaging/scripts/superao-wrapper.sh.in \
+            --source-sha "$SOURCE_SHA" --packaging-sha "$PACKAGING_SHA" \
+            --version "$VERSION" --platform "$PLATFORM"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: superao-headless-${{ matrix.platform }}
+          path: dist-superao/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
