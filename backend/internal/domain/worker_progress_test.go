@@ -42,3 +42,29 @@ func TestWorkerProgressBusyFailure(t *testing.T) {
 		t.Fatalf("%+v due=%t", p, due)
 	}
 }
+
+func TestWorkerProgressBudgetAfterClockRollback(t *testing.T) {
+	start := time.Unix(100, 0).UTC()
+	deadline := start.Add(45 * time.Minute)
+	rows := []ReportRecord{
+		{State: ReportCheckpoint, Note: ProgressEvent{Plan: []ProgressStage{{"finish", 2700}}}.Note(), CreatedAt: start},
+		{State: ReportCheckpoint, Note: ProgressNotice("finish"), CreatedAt: deadline},
+		{State: ReportCheckpoint, Note: ProgressNotice("wrong stage"), CreatedAt: deadline.Add(time.Hour)},
+	}
+	p := ReplayProgress(rows)
+	for _, tc := range []struct {
+		now  time.Time
+		want int64
+	}{
+		{start, 0},
+		{deadline.Add(time.Minute), -60},
+	} {
+		got, due := p.At(tc.now)
+		if got.State != "overdue" || due || !got.Deadline.Equal(deadline) {
+			t.Fatalf("replayed progress = %+v, due = %t", got, due)
+		}
+		if *got.RemainingSeconds != tc.want {
+			t.Fatalf("remaining seconds = %d, want %d", *got.RemainingSeconds, tc.want)
+		}
+	}
+}

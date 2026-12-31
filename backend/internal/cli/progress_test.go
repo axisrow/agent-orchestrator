@@ -206,7 +206,7 @@ func TestProgressRoundTrip(t *testing.T) {
 			if _, err := svc.CheckProgress(ctx); err != nil {
 				t.Fatal(err)
 			}
-			read(scenario)
+			beforeRestart := read(scenario)
 			server.Close()
 			if err := store.Close(); err != nil {
 				t.Fatal(err)
@@ -221,8 +221,15 @@ func TestProgressRoundTrip(t *testing.T) {
 			if _, err := svc.CheckProgress(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if p := read(scenario); p.Stage != "tick" || !p.Deadline.Equal(start.Add(5*time.Minute)) {
-				t.Fatalf("stage changed after clock rollback: %+v", p)
+			afterRestart := read(scenario)
+			if afterRestart.Stage != "tick" || !afterRestart.Deadline.Equal(start.Add(5*time.Minute)) {
+				t.Fatalf("stage changed after clock rollback: %+v", afterRestart)
+			}
+			if beforeRestart.RemainingSeconds == nil || afterRestart.RemainingSeconds == nil {
+				t.Fatal("missing budget")
+			}
+			if *afterRestart.RemainingSeconds != *beforeRestart.RemainingSeconds {
+				t.Fatalf("remaining seconds changed after clock rollback: %d -> %d", *beforeRestart.RemainingSeconds, *afterRestart.RemainingSeconds)
 			}
 			now = start.Add(48 * time.Minute)
 			if _, err := svc.CheckProgress(ctx); err != nil {

@@ -57,6 +57,7 @@ type WorkerProgress struct {
 	plan             []ProgressStage
 	index            int
 	budget           TimeBudget
+	lastCheckpointAt time.Time
 	verified         VerifiedProgress
 	seen             map[string]bool
 	notified         bool
@@ -113,6 +114,7 @@ func (p *WorkerProgress) Apply(e ProgressEvent, at time.Time) error {
 		}
 		p.plan = e.Plan
 		p.budget = TimeBudget{StartedAt: at, Budget: workerBudget}
+		p.lastCheckpointAt = at
 		p.seen = map[string]bool{}
 		p.advance()
 		return nil
@@ -152,6 +154,9 @@ func (p *WorkerProgress) Apply(e ProgressEvent, at time.Time) error {
 	default:
 		return ErrProgress
 	}
+	if at.After(p.lastCheckpointAt) {
+		p.lastCheckpointAt = at
+	}
 	return nil
 }
 
@@ -167,7 +172,12 @@ func (p WorkerProgress) At(now time.Time) (WorkerProgress, bool) {
 	if len(p.plan) == 0 {
 		return p, false
 	}
-	remaining := int64(p.budget.At(now).Remaining / time.Second)
+	// A clock rollback cannot restore budget already spent at a durable checkpoint.
+	budgetTime := now
+	if budgetTime.Before(p.lastCheckpointAt) {
+		budgetTime = p.lastCheckpointAt
+	}
+	remaining := int64(p.budget.At(budgetTime).Remaining / time.Second)
 	p.RemainingSeconds = &remaining
 	switch {
 	case p.Failure != "":
