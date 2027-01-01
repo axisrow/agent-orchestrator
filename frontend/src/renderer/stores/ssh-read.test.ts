@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
-import { cancelSshRead, disconnectSsh, readSsh, useSshRead } from "./ssh-read";
+import { cancelSshRead, disconnectSsh, invalidateSshWorkerTerminal, readSsh, useSshRead, type SshRead } from "./ssh-read";
+import { effectiveRemoteWorker, type RemoteWorkerTerminalBinding } from "../lib/remote-worker-terminal-invalidation";
 import type { HostSnapshot } from "../../shared/host-snapshot";
 
 it("drops cached projects and ignores late reads after disconnect", async () => {
@@ -123,4 +124,36 @@ it("clears only the retried/disconnected host diagnostic without losing another 
   expect(useSshRead.getState().failures.b).toEqual(fail(b.host));
   disconnectSsh();expect(useSshRead.getState().failures).toEqual({});
  } finally {window.ao=original;disconnectSsh();useSshRead.setState({saved:[],failures:{}});}
+});
+
+it("invalidates only the exact selected worker evidence and preserves raw verified data on refresh", async () => {
+	const hostA = "h_11111111-1111-1111-1111-111111111111", hostB = "h_22222222-2222-2222-2222-222222222222";
+	const first = { host: "a.invalid", port: 22, user: "fixture", profile: "pilot" as const };
+	const second = { ...first, host: "b.invalid" };
+	const data = (hostId: string): HostSnapshot => ({ hostId, apiVersion: 1, projects: [{ id: "p", name: "P" }], sessions: [{ id: "same", projectId: "p", isTerminated: false, statusReadiness: "ready", status: "working", activity: { state: "active" } }] });
+	const a: SshRead = { target: first, snapshot: data(hostA), checkedAt: 123 };
+	const b: SshRead = { target: second, snapshot: data(hostB), checkedAt: 123 };
+	const evidence: RemoteWorkerTerminalBinding = { kind: "worker", connection: a, hostId: hostA, workerId: "same" };
+	const original = window.ao;
+	try {
+		useSshRead.setState({ current: a, connections: { [hostA]: a, [hostB]: b }, saved: [], failures: {}, stale: {} });
+		expect(invalidateSshWorkerTerminal(evidence, evidence)).toBe(true);
+		const after = useSshRead.getState();
+		expect(after.current).toBe(after.connections[hostA]);
+		expect(after.current?.snapshot).toBe(a.snapshot);
+		expect(after.current?.checkedAt).toBe(123);
+		expect(effectiveRemoteWorker(after.connections[hostA], "same")?.activity?.state).toBe("unknown");
+		expect(after.connections[hostB]).toBe(b);
+		expect(effectiveRemoteWorker(b, "same")?.status).toBe("working");
+		window.ao = { ...original!, readSshHost: vi.fn().mockResolvedValue(a.snapshot), listSshHosts: undefined };
+		const now = vi.spyOn(Date, "now").mockReturnValue(123);
+		try { await readSsh(first, hostA); } finally { now.mockRestore(); }
+		const fresh = useSshRead.getState().connections[hostA];
+		expect(fresh.checkedAt).toBe(123);
+		expect(fresh).not.toBe(a);
+		expect(effectiveRemoteWorker(fresh, "same")?.status).toBe("working");
+		expect(invalidateSshWorkerTerminal(evidence, evidence)).toBe(false);
+		expect(useSshRead.getState().connections[hostA]).toBe(fresh);
+		expect(useSshRead.getState().connections[hostB]).toBe(b);
+	} finally { window.ao = original; disconnectSsh(); }
 });
