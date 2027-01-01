@@ -2,13 +2,15 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState, type FormEven
 import { useNavigate } from "@tanstack/react-router";
 import { useTranslation } from "react-i18next";
 import { ChevronDown, ChevronRight } from "lucide-react";
-import type { SshTarget, SshTerminalBridge, SshCatalogEntry, SshHostFailure } from "../../shared/host-snapshot";
+import type { SshTarget, SshTerminalBridge, SshCatalogEntry, SshHostFailure, RemoteSessionSummary } from "../../shared/host-snapshot";
+import { remoteWorkerEnded as workerEnded } from "../../shared/host-snapshot";
 import { useTerminalSession, type AttachableTerminal } from "../hooks/useTerminalSession";
 import { sshTerminalSocket } from "../lib/ssh-terminal-socket";
 import { createTerminalMux } from "../lib/terminal-mux";
 import { cancelSshRead, disconnectSsh, forgetSsh, loadSshHosts, readSsh, selectSshHost, sshConnection, targetForHost, useSshRead, type SshRead } from "../stores/ssh-read";
 import { useSshHostView } from "../stores/ssh-host-view";
 import { LOCAL_HOST } from "../lib/hosts";
+import { getAgentActivityView, getAttentionZoneView, getSessionStatusView } from "../lib/session-presentation";
 import { useResolvedTheme } from "../stores/ui-store";
 import { LazyChunkBoundary } from "./LazyChunkBoundary";
 import { Input } from "./ui/input";
@@ -79,6 +81,28 @@ export function SshForm() {
 	);
 }
 
+function WorkerState({ session, checkedAt, compact = false }: { session: RemoteSessionSummary; checkedAt: number; compact?: boolean }) {
+	const { t } = useTranslation();
+	const ended = workerEnded(session);
+	const ready = session.statusReadiness === "ready";
+	const activity = session.activity;
+	const view = getAgentActivityView(ready && activity?.state ? { state: activity.state, lastActivityAt: activity.lastActivityAt ?? "", turnStalled: activity.turnStalled } : undefined, t);
+	const noSignal = ready && session.status === "no_signal";
+	const stalled = ready && activity?.state === "active" && activity.turnStalled === true;
+	const label = ended === "terminated" ? t("terminal.sessionTerminated") : ended === "exited" && ready ? t("terminal.agentExited")
+		: noSignal ? getSessionStatusView("no_signal", t).label : stalled ? t("remote.sshTurnStalled") : view.label;
+	const indicator = ended === "terminated" ? getSessionStatusView("terminated", t).dotClassName
+		: ended === "exited" && ready ? getSessionStatusView("exited", t).dotClassName
+		: noSignal && !ended ? getAttentionZoneView("no_signal", t).dotClassName : view.dotClassName;
+	const status = ready && session.status && !(stalled && session.status === "working") ? getSessionStatusView(session.status === "unknown_error" ? "unknown" : session.status, t).label : undefined;
+	return <span title={t("shell.updatedAt", { time: new Date(checkedAt).toLocaleString() })} className={compact ? "ml-1 inline-flex items-center gap-1 text-xs text-muted-foreground" : "flex flex-col gap-1 text-xs text-muted-foreground"}>
+		<span className="inline-flex items-center gap-1"><span aria-hidden="true" className={`inline-block size-2 rounded-full ${indicator}`}/>{label}</span>
+		{!compact && ready && !ended && status && status !== label && status !== view.label && <span>{status}</span>}
+		{!compact && ready && activity?.lastActivityAt && <span>{t("remote.sshLastActivity", { time: new Date(activity.lastActivityAt).toLocaleString() })}</span>}
+		{!compact && ready && session.lastEventAt && session.lastEventAt !== activity?.lastActivityAt && <span>{t("remote.sshLastEvent", { time: new Date(session.lastEventAt).toLocaleString() })}</span>}
+	</span>;
+}
+
 export function SshSidebar({ localConfigured = true, catalogReady = true }: { localConfigured?: boolean; catalogReady?: boolean }) {
 	const { t } = useTranslation();
 	const state = useSshRead();
@@ -106,14 +130,14 @@ export function SshSidebar({ localConfigured = true, catalogReady = true }: { lo
 	};
 	const renderProjects = (entry: SshCatalogEntry, connection: SshRead, label: boolean) => connection.snapshot.projects.map(p => <div key={JSON.stringify([entry.hostId, p.id])} className="grid gap-0.5">
 		<button className="truncate rounded px-4 py-1 text-left hover:bg-muted" onClick={() => { selectSshHost(entry.hostId); void navigate(destination(entry.hostId, p.id)); }}>{p.name}{label && <span className="ml-1 text-xs text-muted-foreground"> · {hostLabel(entry)}</span>}</button>
-		{connection.snapshot.sessions.filter(s => s.projectId === p.id).map(s => <button key={JSON.stringify([entry.hostId, p.id, s.id])} className="truncate rounded px-7 py-1 text-left hover:bg-muted" onClick={() => { selectSshHost(entry.hostId); void navigate({ ...destination(entry.hostId, p.id), search: { project: p.id, session: s.id } }); }}>{s.id}</button>)}
+		{connection.snapshot.sessions.filter(s => s.projectId === p.id).map(s => <div key={JSON.stringify([entry.hostId, p.id, s.id])} className="flex min-w-0 items-center"><button className="min-w-0 truncate rounded pl-7 py-1 text-left hover:bg-muted" onClick={() => { selectSshHost(entry.hostId); void navigate({ ...destination(entry.hostId, p.id), search: { project: p.id, session: s.id } }); }}>{s.id}</button><WorkerState session={s} checkedAt={connection.checkedAt} compact /></div>)}
 	</div>);
 	const renderStale = (entry: SshCatalogEntry) => {
 		const previous = state.stale[entry.hostId];
 		if (!previous) return null;
 		return <div key={entry.hostId} className="grid gap-0.5 text-muted-foreground" aria-label={`${hostLabel(entry)} · ${t("remote.sshSavedUnverified")}`}>
 			{previous.projects.map(p => <div key={p.id} className="grid gap-0.5"><span className="truncate px-4 py-1">{p.name} · {hostLabel(entry)} · {t("remote.sshSavedUnverified")}</span>
-			{previous.sessions.filter(s => s.projectId === p.id).map(s => <span key={s.id} className="truncate px-7 py-1">{s.id}</span>)}</div>)}
+			{previous.sessions.filter(s => s.projectId === p.id).map(s => <span key={s.id} className="truncate px-7 py-1">{s.id} · {t("activity.unknown")}</span>)}</div>)}
 		</div>;
 	};
 	return <div className="mb-2 grid gap-1 text-sm group-data-[collapsible=icon]:hidden" aria-label={t("remote.savedHosts")}>
@@ -286,8 +310,22 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 	}
 	if (worker) {
 		// Only a session of the verified snapshot opens; the host resolves the rest.
-		if (!shell && !sessions.some(s => s.id === worker && (!manual || s.manual))) return failed;
-		const grant = !manual && !shell ? sessions.find(s => s.id === worker)?.interactive : undefined;
+		const selectedWorker = sessions.find(s => s.id === worker && (!manual || s.manual));
+		if (!shell && !selectedWorker) return failed;
+		// Ordinary ended workers never start a terminal or advertise input. The
+		// separately opt-in manual QA launch remains reachable only by its explicit click.
+		if (!shell && !manual && selectedWorker && workerEnded(selectedWorker)) return (
+			<main className="flex h-full w-full flex-col gap-4 p-4">
+				<div className="flex items-center gap-3">
+					<Button variant="outline" onClick={() => { setInputGrant(undefined); void navigate(destination(hostId, project)); }}>{t("home.sshTerminalBack")}</Button>
+					<span className="truncate font-mono text-xs">{target.user}@{target.host}:{target.port} · {worker}</span>
+				</div>
+				<WorkerState session={selectedWorker} checkedAt={current.checkedAt} />
+				<p className="text-xs text-muted-foreground">{t("shell.updatedAt", { time: new Date(current.checkedAt).toLocaleString() })}</p>
+				<p className="text-sm text-muted-foreground">{t("remote.sshEndedUnavailable")}</p>
+			</main>
+		);
+		const grant = !manual && !shell ? selectedWorker?.interactive : undefined;
 		const grantKey = grant && target.profile === "pilot" ? JSON.stringify([hostId, worker, grant.generation, grant.grantId, grant.expiresAt]) : undefined;
 		const interactive = !!grantKey && inputGrant === grantKey;
 		const canEnable = !!grant && !!grantKey && consumedInput !== grantKey && Date.parse(grant.expiresAt) > Date.now();
@@ -300,6 +338,7 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 						void navigate(destination(hostId, project));
 					}}>{t("home.sshTerminalBack")}</Button>
 					<span className="truncate font-mono text-xs">{target.user}@{target.host}:{target.port} · {shell ? t("home.sshQaShell") : worker}</span>
+					{!manual && !shell && selectedWorker && <WorkerState session={selectedWorker} checkedAt={current.checkedAt} compact />}
 					<span className="ml-auto text-muted-foreground">{manual ? t("home.sshManual") : interactive ? t("home.sshInteractiveHint") : t("home.sshTerminalHint")}</span>
 					{interactive ? <Button variant="outline" onClick={() => setInputGrant(undefined)}>{t("home.sshDisableInput")}</Button> : canEnable && <Button variant="outline" onClick={(event) => {
 						// The explicit handoff may release this button only. xterm's
@@ -355,12 +394,12 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 				</div>
 				{taskError && <p role="alert" className="text-destructive">{t("home.sshTaskFailed", { defaultValue: "Could not confirm the remote task. Check the host and retry." })} ({taskError})</p>}
 				<ul className="space-y-2">{sessions.map(s => <li className="flex items-center gap-3" key={s.id}>
-					<span className="min-w-0 flex-1 break-all">{s.projectId} · {s.id}</span>
+					<div className="min-w-0 flex-1 break-all"><span>{s.projectId} · {s.id}</span><WorkerState session={s} checkedAt={current.checkedAt} /></div>
 					{s.manual
 						? <Button size="sm" disabled={busy} onClick={() => setManualWorker(s.id)}>{t("home.sshOpenClaude")}</Button>
 						: <Button size="sm" variant="outline" onClick={() => void navigate({
 							to: "/ssh/$sshHost", params: { sshHost: hostId }, search: { project, session: s.id },
-						})}>{t("home.sshTerminal")}</Button>}
+						})}>{t(workerEnded(s) ? "remote.sshWorkerDetails" : "home.sshTerminal")}</Button>}
 				</li>)}</ul>
 			</>}
 		</main>

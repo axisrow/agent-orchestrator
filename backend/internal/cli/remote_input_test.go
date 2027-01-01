@@ -21,7 +21,7 @@ func TestRemoteInputSnapshotExactGeneration(t *testing.T) {
 				case "/api/v1/projects":
 					return json.Unmarshal([]byte(`{"projects":[{"id":"p","name":"P"}]}`), out)
 				case "/api/v1/sessions?active=true":
-					return json.Unmarshal([]byte(`{"sessions":[{"id":"worker","projectId":"p","kind":"worker","mode":"tui","terminalGeneration":"g1","activity":{"state":"active"}},{"id":"other","projectId":"p","kind":"worker","mode":"tui","terminalGeneration":"g1","activity":{"state":"active"}}]}`), out)
+					return json.Unmarshal([]byte(`{"sessions":[{"id":"worker","projectId":"p","kind":"worker","mode":"tui","terminalGeneration":"g1","isTerminated":false,"activity":{"state":"active"}},{"id":"other","projectId":"p","kind":"worker","mode":"tui","terminalGeneration":"g1","isTerminated":false,"activity":{"state":"active"}}]}`), out)
 				case "/internal/ssh-input":
 					if h["X-AO-Expected-Host-ID"] != "A" {
 						t.Fatal("unfenced grant read")

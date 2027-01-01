@@ -106,7 +106,7 @@ it("returns to read-only when the known grant expires without automatically rene
 
 it("shows three distinctly configured remote hosts plus local; collapse is independent, route remains identity-scoped",()=>{
  const hosts=[{...target,hostId,label:"Windows"},{...target,host:"cli.example.invalid",profile:"pilot" as const,hostId:"h_22222222-2222-2222-2222-222222222222",label:"CLIHost"},{...target,host:"vps.example.invalid",profile:"pilot" as const,hostId:"h_33333333-3333-3333-3333-333333333333",label:"VPS"}];
- useSshRead.setState({saved:hosts,connections:Object.fromEntries(hosts.slice(0,2).map((h,i)=>[h.hostId,{target:h,snapshot:{hostId:h.hostId,apiVersion:1,projects:[{id:"p",name:i?"Linux project":"Windows project"}],sessions:[{id:"same",projectId:"p"}]},checkedAt:1}]))});
+ useSshRead.setState({saved:hosts,connections:Object.fromEntries(hosts.slice(0,2).map((h,i)=>[h.hostId,{target:h,snapshot:{hostId:h.hostId,apiVersion:1,projects:[{id:"p",name:i?"Linux project":"Windows project"}],sessions:[{id:"same",projectId:"p",statusReadiness:"ready" as const,status:i?"no_signal" as const:"working" as const,activity:{state:i?"idle" as const:"active" as const}}]},checkedAt:1}]))});
  useSshHostView.setState({grouping:"host",collapsed:[]});
  render(<SshSidebar/>);
  expect(screen.getByRole("button",{name:"This computer"})).toHaveAttribute("aria-expanded","true");
@@ -114,6 +114,9 @@ it("shows three distinctly configured remote hosts plus local; collapse is indep
  fireEvent.click(screen.getByRole("button",{name:"Windows"}));
  expect(screen.queryByText("Windows project")).not.toBeInTheDocument();
  expect(screen.getByText("Linux project")).toBeInTheDocument();
+ expect(screen.getByText("No signal")).toBeInTheDocument();
+ expect(screen.queryByText("Idle")).not.toBeInTheDocument();
+ expect(screen.queryByText("Working")).not.toBeInTheDocument();
  expect(screen.getByRole("button",{name:"VPS"})).toBeInTheDocument();
  expect(useSshRead.getState().connections[hostId]).toBeDefined();
  fireEvent.click(screen.getByRole("button",{name:"same"}));
@@ -142,6 +145,7 @@ it("shows failed host's last known rows without navigable session actions, unaff
  render(<SshSidebar/>);
  expect(screen.getByText(/Old Windows project.*Unverified/)).toBeInTheDocument();
  expect(screen.queryByRole("button",{name:"stale session"})).not.toBeInTheDocument();
+ expect(screen.getByText(/stale session · Unknown/)).toBeInTheDocument();
  fireEvent.click(screen.getByRole("button",{name:"live session"}));
  expect(navigate).toHaveBeenLastCalledWith({to:"/ssh/$sshHost",params:{sshHost:other.hostId},search:{project:"p",session:"live session"}});
 });
@@ -169,4 +173,52 @@ it("selects and connects other hosts while one SSH read stalls, without stale na
   expect(navigate).toHaveBeenLastCalledWith({to:"/ssh/$sshHost",params:{sshHost:hosts[2].hostId},search:{project:undefined,session:undefined}});
   expect(useSshRead.getState().connections[hostId]).toBeDefined();
  } finally {window.ao=original;pending.resolve(data(hostId));}
+});
+
+it("shows authoritative worker state without marking an old or checking snapshot idle",()=>{
+ const snap={...snapshot,projects:[{id:"p",name:"P"}],sessions:[
+  {id:"live",projectId:"p",statusReadiness:"ready",activity:{state:"active",lastActivityAt:"2027-01-01T10:00:00Z"}},
+  {id:"stalled",projectId:"p",statusReadiness:"ready",status:"working",activity:{state:"active",lastActivityAt:"2027-01-01T10:00:00Z",turnStalled:true}},
+  {id:"silent",projectId:"p",statusReadiness:"ready",status:"no_signal",activity:{state:"idle"}},
+  {id:"old",projectId:"p"},
+  {id:"checking",projectId:"p",statusReadiness:"checking",activity:{state:"active"}},
+ ]} as HostSnapshot;
+ useSshRead.setState({current:{target,snapshot:snap,checkedAt:1}});
+ render(<SshProjects hostId={hostId} project="p"/>);
+ expect(within(screen.getByText("p · live").closest("li")!).getByText("Working")).toBeInTheDocument();
+ expect(within(screen.getByText("p · live").closest("li")!).getByText(/Last activity:/)).toBeInTheDocument();
+ const stalledRow=within(screen.getByText("p · stalled").closest("li")!);
+ expect(stalledRow.getByText("No signs of life")).toBeInTheDocument();
+ expect(stalledRow.getByText(/Last activity:/)).toBeInTheDocument();
+ expect(stalledRow.queryByText("Working")).not.toBeInTheDocument();
+ expect(within(screen.getByText("p · silent").closest("li")!).getByText("No signal")).toBeInTheDocument();
+ expect(within(screen.getByText("p · old").closest("li")!).getByText("Unknown")).toBeInTheDocument();
+ expect(within(screen.getByText("p · checking").closest("li")!).getByText("Unknown")).toBeInTheDocument();
+});
+
+it("never opens the terminal or displays input instructions for a known ended worker",()=>{
+ const snap={...snapshot,projects:[{id:"p",name:"P"}],sessions:[
+  {id:"exited",projectId:"p",statusReadiness:"ready",activity:{state:"exited"},interactive:{session:"exited",generation:"g1",grantId:"grant1",expiresAt:new Date(Date.now()+60_000).toISOString()}},
+  {id:"terminated",projectId:"p",isTerminated:true,statusReadiness:"checking",activity:{state:"active"}},
+  {id:"checking-exit",projectId:"p",isTerminated:false,statusReadiness:"checking",activity:{state:"exited"},interactive:{session:"checking-exit",generation:"g1",grantId:"grant2",expiresAt:new Date(Date.now()+60_000).toISOString()}},
+ ]} as HostSnapshot;
+ useSshRead.setState({current:{target:{...target,profile:"pilot"},snapshot:snap,checkedAt:1}});
+ const open=vi.fn();
+ vi.stubGlobal("ao",{sshTerminal:{open}});
+ terminalState.attach.mockClear();
+ const view=render(<SshProjects hostId={hostId} project="p" session="exited"/>);
+ expect(screen.getByText("Agent exited")).toBeInTheDocument();
+ expect(screen.getByText(/Saved output, Resume and Archive are not available/)).toBeInTheDocument();
+ expect(screen.queryByText(/ao remote-host input grant/)).not.toBeInTheDocument();
+ expect(screen.queryByRole("button",{name:"Enable input"})).not.toBeInTheDocument();
+ expect(open).not.toHaveBeenCalled(); expect(terminalState.attach).not.toHaveBeenCalled();
+ view.rerender(<SshProjects hostId={hostId} project="p" session="terminated"/>);
+ expect(screen.getByText("Session terminated")).toBeInTheDocument();
+ expect(open).not.toHaveBeenCalled(); expect(terminalState.attach).not.toHaveBeenCalled();
+ view.rerender(<SshProjects hostId={hostId} project="p" session="checking-exit"/>);
+ expect(screen.getByText("Unknown")).toBeInTheDocument();
+ expect(screen.getByText(/Saved output, Resume and Archive are not available/)).toBeInTheDocument();
+ expect(screen.queryByText(/ao remote-host input grant/)).not.toBeInTheDocument();
+ expect(screen.queryByRole("button",{name:"Enable input"})).not.toBeInTheDocument();
+ expect(open).not.toHaveBeenCalled(); expect(terminalState.attach).not.toHaveBeenCalled();
 });
