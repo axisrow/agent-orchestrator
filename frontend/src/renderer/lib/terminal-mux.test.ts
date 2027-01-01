@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	base64ToBytes,
 	bytesToBase64,
@@ -236,6 +236,41 @@ describe("createTerminalMux client", () => {
 		socket.emitMessage(JSON.stringify({ ch: "terminal", id: "s", type: "error", error: "no such pane" }));
 		expect(errors).toEqual(["no such pane"]);
 		expect(otherErrors).toEqual([]);
+	});
+
+	it("keeps a pane attached when the daemon refuses one write", () => {
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+		const mux = createTerminalMux("ws://x/mux", FakeSocket as unknown as typeof WebSocket);
+		const socket = FakeSocket.instances.at(-1)!;
+		socket.emitOpen();
+		try {
+			const errors: string[] = [];
+			const otherErrors: string[] = [];
+			mux.onError("s", (message) => errors.push(message));
+			mux.onError("other", (message) => otherErrors.push(message));
+			socket.emitMessage(JSON.stringify({ ch: "terminal", id: "s", type: "error", error: "input refused", inputRefused: true }));
+			socket.emitMessage(
+				JSON.stringify({
+					ch: "terminal",
+					id: "s",
+					type: "error",
+					error: "session input is disabled while an exclusive session operation is in progress",
+				}),
+			);
+			expect(errors).toEqual([]);
+			expect(warn).toHaveBeenCalledTimes(2);
+			expect(socket.sent).toEqual([]);
+			mux.sendInput("s", "x");
+			expect(socket.sent).toEqual([dataFrame("s", new TextEncoder().encode("x"))]);
+			// An actual permission/attachment failure is not a refused write.
+			socket.emitMessage(JSON.stringify({ ch: "terminal", id: "s", type: "error", error: "interactive input grant expired" }));
+			expect(errors).toEqual(["interactive input grant expired"]);
+			expect(otherErrors).toEqual([]);
+			expect(socket.sent).toHaveLength(1);
+		} finally {
+			warn.mockRestore();
+			mux.dispose();
+		}
 	});
 
 	it("broadcasts an id-less error frame to every error listener", () => {

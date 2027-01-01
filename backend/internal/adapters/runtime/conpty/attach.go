@@ -58,6 +58,11 @@ func (r *Runtime) Attach(ctx context.Context, handle ports.RuntimeHandle, rows, 
 	if sess == nil {
 		return nil, fmt.Errorf("conpty: session %q not found", handle.ID)
 	}
+	return r.attachCaptured(ctx, handle, sess, rows, cols)
+}
+
+// attachCaptured never chooses a new handle or host descriptor after admission.
+func (r *Runtime) attachCaptured(ctx context.Context, handle ports.RuntimeHandle, sess *hostSession, rows, cols uint16) (ports.Stream, error) {
 	conn, err := dialHost(sess.addr, dialTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("conpty: dial host for %q: %w", handle.ID, err)

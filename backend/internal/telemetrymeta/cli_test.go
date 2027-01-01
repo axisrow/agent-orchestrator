@@ -31,6 +31,8 @@ func TestIsRoutineInternalCLICommandNormalizesLegacyShapes(t *testing.T) {
 func TestCLIActorTypeKeepsKnownLegacyUserCommands(t *testing.T) {
 	for _, commandPath := range []string{
 		"ao agent ls",
+		"ao service",
+		"ao service status",
 		"ao session claim-pr",
 		"ao session switch-agent",
 		"ao session agent-switch",
