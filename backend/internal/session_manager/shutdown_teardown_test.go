@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
@@ -109,4 +110,33 @@ func TestStopAllSessionProcessesReportsUnstoppableRuntime(t *testing.T) {
 		t.Fatal("StopAllSessionProcesses reported success while a runtime survived teardown")
 	}
 	_ = chat
+}
+
+func TestActiveWorkerIDsForShutdown(t *testing.T) {
+	m, st, rt, _, chat := teardownManager()
+	now := time.Now()
+	for _, r := range []domain.SessionRecord{
+		{ID: "z-blocked", Kind: domain.KindWorker, Activity: domain.Activity{State: domain.ActivityBlocked}},
+		{ID: "a-active", Activity: domain.Activity{State: domain.ActivityActive}},
+		{ID: "idle", Activity: domain.Activity{State: domain.ActivityIdle}},
+		{ID: "waiting", Activity: domain.Activity{State: domain.ActivityWaitingInput}},
+		{ID: "exited", Activity: domain.Activity{State: domain.ActivityExited}},
+		{ID: "orchestrator", Kind: domain.KindOrchestrator, Activity: domain.Activity{State: domain.ActivityActive}},
+		{ID: "terminated", IsTerminated: true, Activity: domain.Activity{State: domain.ActivityActive}},
+		{ID: "preparation", IsTaskPreparation: true, Activity: domain.Activity{State: domain.ActivityActive}},
+		{ID: "hibernated", HibernatedAt: &now, Activity: domain.Activity{State: domain.ActivityActive}},
+	} {
+		st.sessions[r.ID] = r
+	}
+	active, err := m.ActiveWorkerIDs(context.Background())
+	if err != nil || !slices.Equal(active, []domain.SessionID{"a-active", "z-blocked"}) {
+		t.Fatalf("active=%v err=%v", active, err)
+	}
+	if len(rt.destroyedIDs) != 0 || len(chat.stopped) != 0 {
+		t.Fatal("guard touched process controls")
+	}
+	st.listAllErr = errors.New("fixture read failure")
+	if ids, err := m.ActiveWorkerIDs(context.Background()); err == nil || ids != nil {
+		t.Fatalf("failed read returned %v %v", ids, err)
+	}
 }

@@ -510,8 +510,13 @@ func readyToMerge(o ports.SCMObservation, review ports.SCMReviewObservation, pub
 // branch dismisses stale reviews, so the approving review's own commit decides.
 // GitLab reports no commit per approval, so its decision stands as read.
 func approvalCoversHead(o ports.SCMObservation, review ports.SCMReviewObservation) bool {
-	if review.Decision != string(domain.ReviewApproved) || !strings.EqualFold(o.Provider, "github") {
+	if !strings.EqualFold(o.Provider, "github") {
 		return true
+	}
+	// Mergeability came from an earlier read. A required or lost approval
+	// on the review refresh must override that earlier mergeable status.
+	if review.Decision != string(domain.ReviewApproved) {
+		return review.Decision == string(domain.ReviewNone) && o.Review.Decision == string(domain.ReviewNone)
 	}
 	for _, r := range review.Reviews {
 		if r.State == string(domain.ReviewApproved) && strings.EqualFold(strings.TrimSpace(r.TargetSHA), o.PR.HeadSHA) {
