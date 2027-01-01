@@ -92,6 +92,51 @@ func TestCodexAuthStatusFromOutputRequiresAffirmativeEvidence(t *testing.T) {
 	}
 }
 
+func TestNativeHistoryReadyForUpdateRequiresPairedToolCalls(t *testing.T) {
+	const id = "019fc430-1234-7abc-8def-0123456789ab"
+	const meta = `{"type":"session_meta","payload":{"id":"` + id + `"}}` + "\n"
+	const call = `{"type":"response_item","payload":{"type":"function_call","call_id":"a","name":"exec_command","arguments":"{}"}}` + "\n"
+	const result = `{"type":"response_item","payload":{"type":"function_call_output","call_id":"a","output":[{"type":"input_text","text":"done"}]}}` + "\n"
+	home := t.TempDir()
+	env := map[string]string{"CODEX_HOME": home}
+	dir := filepath.Join(home, "sessions")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "rollout-2026-08-08T10-00-00-"+id+".jsonl")
+	p := &Plugin{}
+	for _, tc := range []struct {
+		name, rows string
+		ready      bool
+	}{
+		{"no calls", "", true},
+		{"pending", call, false},
+		{"duplicate pending ID", call + call + result, false},
+		{"result before call", result + call + result, false},
+		{"missing ID", strings.Replace(call, `"call_id":"a",`, "", 1) + result, false},
+		{"content items", call + result, true},
+		{"empty response item", `{"type":"response_item","payload":{}}` + "\n", false},
+		{"null response type", `{"type":"response_item","payload":{"type":null}}` + "\n", false},
+		{"unknown call type", `{"type":"response_item","payload":{"type":"future_tool_call","call_id":"new"}}` + "\n", false},
+		{"unknown output type", `{"type":"response_item","payload":{"type":"future_tool_call_output","call_id":"new","output":"ok"}}` + "\n", false},
+		{"known passive history", `{"type":"response_item","payload":{"type":"message","role":"assistant","content":[]}}` + "\n" + `{"type":"response_item","payload":{"type":"reasoning","summary":[]}}` + "\n", true},
+		{"passive item with call identity", `{"type":"response_item","payload":{"type":"message","call_id":"new"}}` + "\n", false},
+		{"passive item with output", `{"type":"response_item","payload":{"type":"message","output":"ok"}}` + "\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(path, []byte(meta+tc.rows), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if ready, err := p.NativeHistoryReadyForUpdate(t.Context(), ports.SessionRef{}, id, env); err != nil || ready != tc.ready {
+				t.Fatalf("update ready=%v, err=%v, want %v", ready, err, tc.ready)
+			}
+			if exists, err := p.NativeConversationExists(t.Context(), ports.SessionRef{}, id, env); err != nil || !exists {
+				t.Fatalf("manual recovery exists=%v, err=%v", exists, err)
+			}
+		})
+	}
+}
+
 func TestNativeConversationExistsRequiresActivePersistedCodexRollout(t *testing.T) {
 	p := &Plugin{}
 	id := "019fc430-1234-7abc-8def-0123456789ab"
