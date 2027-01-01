@@ -187,6 +187,7 @@ type SetupOptions = {
 	waitForInitialOutput?: boolean;
 	exitNotice?: string;
 	daemonReady?: boolean;
+	autoReattach?: boolean;
 	attachedSession?: WorkspaceSession;
 	isVisible?: boolean;
 	inputDisabled?: boolean;
@@ -201,6 +202,7 @@ function setup({
 	waitForInitialOutput = false,
 	exitNotice,
 	daemonReady = true,
+	autoReattach,
 	attachedSession = session as WorkspaceSession | undefined,
 	isVisible = true,
 	inputDisabled = false,
@@ -233,6 +235,7 @@ function setup({
 				waitForInitialOutput,
 				exitNotice,
 				daemonReady: ready,
+				autoReattach,
 				createMux,
 				inputDisabled: blocked,
 				readOnly: viewOnly,
@@ -1505,6 +1508,20 @@ describe("useTerminalSession", () => {
 		expect(muxes[1].opens).toEqual([["handle-1", 80, 24]]);
 		act(() => muxes[1].emitOpened("handle-1"));
 		expect(view.result.current.state).toBe("attached");
+	});
+
+	it("an ordinary SSH worker opt-out opens once but cannot automatically redial after lost evidence", () => {
+		const { view, muxes } = setup({ autoReattach: false, shellTerminalHandleId: "remote-worker" });
+		expect(muxes).toHaveLength(1);
+		expect(muxes[0].opens).toEqual([["remote-worker", 80, 24]]);
+		act(() => muxes[0].emitOpened("remote-worker"));
+		expect(view.result.current.state).toBe("attached");
+		act(() => muxes[0].emitConnection("closed"));
+		expect(view.result.current.state).toBe("reattaching");
+		act(() => void vi.advanceTimersByTime(60_000));
+		view.rerender({ daemonReady: false });
+		view.rerender({ daemonReady: true });
+		expect(muxes).toHaveLength(1);
 	});
 
 	it("ignores stale frames after a reconnect starts", () => {

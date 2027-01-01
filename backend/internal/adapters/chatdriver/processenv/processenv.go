@@ -66,3 +66,21 @@ func merge(environ []string, overlay map[string]string, caseInsensitive bool) []
 	sort.Strings(out)
 	return out
 }
+
+// SplitSession separates the upstream per-thread identifiers/capabilities
+// from the shared provider environment. Every other value remains in the
+// pool compatibility key, including account home, credentials and proxy.
+func SplitSession(env []string) ([]string, map[string]string) {
+	common := make([]string, 0, len(env))
+	session := make(map[string]string)
+	for _, entry := range env {
+		key, value, _ := strings.Cut(entry, "=")
+		switch strings.ToUpper(key) {
+		case "AO_SESSION_ID", "AO_SESSION", "AO_ISSUE_ID", "AO_RUNTIME_LAUNCH_ID", "AO_BROWSER_CAPABILITY", "AO_PREVIEW_CAPABILITY":
+			session[key] = value
+		default:
+			common = append(common, entry)
+		}
+	}
+	return common, session
+}
