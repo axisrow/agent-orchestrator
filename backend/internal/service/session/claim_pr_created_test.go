@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
@@ -113,7 +114,7 @@ func TestCreatedPRClaimWaitsForMatchingObservation(t *testing.T) {
 		t.Fatal(err)
 	}
 	const url = "https://github.com/acme/repo/pull/42"
-	scm := &fakeSCM{obs: ports.SCMObservation{Fetched: true, Provider: "github", Host: "github.com", Repo: "acme/repo"}}
+	scm := &fakeSCM{}
 	svc := NewWithDeps(Deps{Store: st, SCM: scm})
 	svc.SetGitHubRepositoryResolver(&fakeGitHubRepos{repos: map[string]ports.GitHubRepository{
 		"acme/repo":    {ID: 1},
@@ -124,17 +125,33 @@ func TestCreatedPRClaimWaitsForMatchingObservation(t *testing.T) {
 	if err := svc.ClaimCreatedPRs(ctx, rec.ID, []string{url}); err != nil {
 		t.Fatal(err)
 	}
-	for _, pr := range []ports.SCMPRObservation{
-		{Number: 43, URL: url},
-		{Number: 42, URL: "https://github.com/acme/repo/pull/43"},
-		{Number: 42, URL: "https://github.com/acme/other/pull/42"},
+	for _, tc := range []struct {
+		provider, host, repo, url string
+		number                    int
+		closed                    bool
+	}{
+		{"gitlab", "github.com", "acme/repo", url, 42, false},
+		{"github", "other.example", "acme/repo", url, 42, false},
+		{"github", "github.com", "acme/other", url, 42, false},
+		{"", "github.com", "acme/repo", url, 42, false},
+		{"github", "", "acme/repo", url, 42, true},
+		{"github", "github.com", "", url, 42, false},
+		{"github", "github.com", "acme/repo", "", 42, false},
+		{"github", "github.com", "acme/repo", url, 0, false},
+		{"github", "github.com", "acme/repo", url, 43, false},
+		{"github", "github.com", "acme/repo", "https://github.com/acme/repo/pull/43", 42, false},
+		{"github", "github.com", "acme/other", "https://github.com/acme/other/pull/42", 42, false},
 	} {
-		scm.obs.PR = pr
+		scm.obs = ports.SCMObservation{Fetched: true, Provider: tc.provider, Host: tc.host, Repo: tc.repo,
+			PR: ports.SCMPRObservation{Number: tc.number, URL: tc.url, Closed: tc.closed}}
 		if err := svc.RecoverCreatedPRClaims(ctx); err != nil {
 			t.Fatal(err)
 		}
 		if owned, err := st.ListPRsBySession(ctx, rec.ID); err != nil || len(owned) != 0 {
 			t.Fatalf("mismatched observation claimed: %+v, err=%v", owned, err)
+		}
+		if _, err := svc.ClaimPR(ctx, rec.ID, url, ClaimPROptions{}); !errors.Is(err, ErrSCMUnavailable) {
+			t.Fatalf("manual claim with %+v: got %v, want unavailable", tc, err)
 		}
 		if pending, err := st.ListCreatedPRClaims(ctx); err != nil || len(pending) != 1 || pending[0].URL != url {
 			t.Fatalf("receipt lost: %v, err=%v", pending, err)
@@ -142,8 +159,8 @@ func TestCreatedPRClaimWaitsForMatchingObservation(t *testing.T) {
 	}
 	// A verified repository rename still identifies the original PR.
 	const renamed = "https://github.com/acme/renamed/pull/42"
-	scm.obs.Repo = "acme/renamed"
-	scm.obs.PR = ports.SCMPRObservation{Number: 42, URL: renamed}
+	scm.obs = ports.SCMObservation{Fetched: true, Provider: "github", Host: "github.com", Repo: "acme/renamed",
+		PR: ports.SCMPRObservation{Number: 42, URL: renamed}}
 	if err := svc.RecoverCreatedPRClaims(ctx); err != nil {
 		t.Fatal(err)
 	}

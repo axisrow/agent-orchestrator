@@ -124,22 +124,16 @@ func (s *Service) claimPR(ctx context.Context, id domain.SessionID, rec domain.S
 	if err != nil {
 		return ClaimPRResult{}, err
 	}
-	if obs.PR.Number == 0 {
-		obs.PR.Number = number
+	// The request is not evidence of what the provider returned. Validate
+	// before trusting even terminal state, so recovery keeps an uncertain receipt.
+	host, owner, name, observedNumber, err := parsePRURL(obs.PR.URL)
+	if err != nil || observedNumber != number || obs.PR.Number != number ||
+		obs.Provider != repo.Provider || !strings.EqualFold(host, repo.Host) ||
+		!strings.EqualFold(obs.Host, host) || !strings.EqualFold(obs.Repo, owner+"/"+name) {
+		return ClaimPRResult{}, ErrSCMUnavailable
 	}
-	if obs.PR.URL == "" {
-		obs.PR.URL = prURL
-	}
-	if opts.OpenedBySession {
-		// A receipt only proves the requested PR. Keep it pending on an
-		// inconsistent read, even when the other PR is already closed.
-		observedURL, observedNumber, err := normalizePRRef(obs.PR.URL, "")
-		if err != nil || observedNumber != number || obs.PR.Number != number {
-			return ClaimPRResult{}, ErrSCMUnavailable
-		}
-		if !strings.EqualFold(observedURL, prURL) && !s.sameRenamedGitHubRepo(ctx, observedURL, "https://"+repo.Host+"/"+repo.Repo) {
-			return ClaimPRResult{}, ErrSCMUnavailable
-		}
+	if !strings.EqualFold(obs.Repo, repo.Repo) && !s.sameRenamedGitHubRepo(ctx, obs.PR.URL, "https://"+repo.Host+"/"+repo.Repo) {
+		return ClaimPRResult{}, ErrSCMUnavailable
 	}
 	// Draft PRs are still open work: workers must be able to claim them without
 	// first marking the PR ready for review. Only terminal states are rejected;
