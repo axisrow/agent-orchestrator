@@ -821,6 +821,15 @@ describe("prCardPresentation AO review verdict", () => {
 			mergeability: { state: "blocked", reasons: ["draft"], prUrl: aoRun().prUrl, conflictFiles: [] },
 		});
 
+		it("keeps known provider blockers visible during the first AO read", () => {
+			for (const blocked of [
+				{ ...pr, mergeability: { ...pr.mergeability, state: "conflicting" as const } },
+				{ ...pr, ci: { ...pr.ci, state: "failing" as const } },
+			]) {
+				expect(prCardPresentation(blocked, undefined, true).readiness).toEqual(prCardPresentation(blocked).readiness);
+			}
+		});
+
 		it.each(["failed", "cancelled"])("distinguishes a %s retry from a running review after requested changes", (status) => {
 			const card = prCardPresentation(pr, aoReview({
 				status: "needs_review",
