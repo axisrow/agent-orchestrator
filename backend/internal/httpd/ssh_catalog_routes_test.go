@@ -43,6 +43,8 @@ func TestSSHCatalogDesktopElectron(t *testing.T) {
 		t.Skip("set AO_BOUNDARY_ELECTRON to the installed Electron executable")
 	}
 	dir := t.TempDir()
+	// Keep the isolated Electron userData/sessionData paths across both process restarts.
+	profileDir := t.TempDir()
 	const linuxID = "h_11111111-1111-1111-1111-111111111111"
 	const windowsID = "h_22222222-2222-2222-2222-222222222222"
 	linux := sshcatalog.Target{Host: "linux.example.invalid", Port: 2222, User: "fixture", Profile: "pilot"}
@@ -80,7 +82,7 @@ func TestSSHCatalogDesktopElectron(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, binary, args...)
-		cmd.Env = append(os.Environ(), "AO_SSH_CATALOG_URL="+srv.URL, "AO_SSH_CATALOG_DATA="+t.TempDir(), "AO_SSH_CATALOG_PHASE="+phase, "ELECTRON_RUN_AS_NODE=")
+		cmd.Env = append(os.Environ(), "AO_SSH_CATALOG_URL="+srv.URL, "AO_SSH_CATALOG_DATA="+profileDir, "AO_SSH_CATALOG_PHASE="+phase, "ELECTRON_RUN_AS_NODE=")
 		output, err := cmd.CombinedOutput()
 		t.Logf("Electron %s: %s", phase, output)
 		if err != nil || !strings.Contains(string(output), "AO_SSH_CATALOG_RESULT:0") {
@@ -89,6 +91,7 @@ func TestSSHCatalogDesktopElectron(t *testing.T) {
 	}
 	run("register")
 	run("reopen")
+	run("reopen-forget")
 	reopened, err := sshcatalog.Open(dir, verify)
 	if err != nil {
 		t.Fatal(err)
