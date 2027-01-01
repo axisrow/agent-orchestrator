@@ -33,6 +33,7 @@ var (
 	errTerminalHost        = errors.New("unexpected AO host or API version")
 	errTerminalSession     = errors.New("session not found on this host")
 	errTerminalTerminated  = errors.New("session is terminated")
+	errTerminalExited      = errors.New("agent process exited; session is preserved")
 	errTerminalMissing     = errors.New("session has no terminal")
 	errTerminalUnavailable = errors.New("terminal unavailable")
 	errTerminalFrame       = errors.New("invalid terminal frame")
@@ -241,8 +242,10 @@ func terminalHandle(ctx context.Context, request remoteTerminalRequest, read loc
 	switch {
 	case session.ID != request.Session:
 		return "", errTerminalSession
-	case session.IsTerminated || session.Activity.State == "exited":
+	case session.IsTerminated:
 		return "", errTerminalTerminated
+	case session.Activity.State == "exited":
+		return "", errTerminalExited
 	case session.TerminalHandleID == "" || strings.HasPrefix(session.Generation, domain.ManualClaudeLaunchPrefix):
 		// Login screens must not leak to accounts granted only ordinary viewing.
 		return "", errTerminalMissing
@@ -320,7 +323,7 @@ func relayTerminal(ctx context.Context, in io.Reader, out *bufio.Writer, request
 }
 
 func terminalCause(err error) error {
-	for _, known := range []error{errTerminalRequest, errTerminalHost, errTerminalSession, errTerminalTerminated, errTerminalMissing} {
+	for _, known := range []error{errTerminalRequest, errTerminalHost, errTerminalSession, errTerminalTerminated, errTerminalExited, errTerminalMissing} {
 		if errors.Is(err, known) {
 			return known
 		}
