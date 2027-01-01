@@ -57,6 +57,9 @@ func (p *Plugin) AugmentRuntimeEnv(env map[string]string, _ string) {
 // launch. See ports.SubmitActivitySignaler.
 func (p *Plugin) EmitsSubmitActivity() bool { return true }
 
+// InterruptKey uses Ctrl+C to cancel work without closing Codex.
+func (*Plugin) InterruptKey() string { return "\x03" }
+
 // EmitsSemanticMessageAcceptance reports that the Codex prompt hook includes
 // the accepted prompt, allowing AO delivery ids to be correlated semantically.
 func (p *Plugin) EmitsSemanticMessageAcceptance() bool { return true }

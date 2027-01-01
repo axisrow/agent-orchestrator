@@ -466,3 +466,79 @@ it("never opens the remote SSH process without its existing trusted key and agen
 		expect(invoke).not.toHaveBeenCalled();
 	} finally { vi.unstubAllEnvs(); }
 });
+
+it("admits only a pinned explicit QA shell and never sends input or a runtime handle", async () => {
+ const ipc = fakeShell();
+ const child = fakeSsh();
+ const launch = vi.fn(() => child.process);
+ const raw = { ...data, shells: [{ id: "qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", handle: "private", workingDir: "private" }] };
+ const bridge = createSshBridge(async () => JSON.stringify(raw));
+ registerSshRead(ipc.ipc, () => ipc.sender, bridge, createSshTerminal(launch));
+ const open = ipc.handlers.get("local-ssh:terminal")!;
+ expect(await open(ipc.event(), windowsPilot, "qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "shell")).toBeNull();
+ expect(await bridge.read(windowsPilot)).toEqual({ ...data, shells: [{ id: "qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }] });
+ expect(await open(ipc.event(), windowsPilot, "qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")).toBeNull();
+ expect(await open(ipc.event(), windowsPilot, "foreign", "shell")).toBeNull();
+ expect(await open(ipc.event(), target, "qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "shell")).toBeNull();
+ expect(await open(ipc.event(), windowsPilot, "qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "shell")).toBe(1);
+ expect(child.input).toEqual([JSON.stringify({ shell: "qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", expectHost: data.hostId }) + "\n"]);
+ const send = ipc.listeners.get("local-ssh:terminal:send")!;
+ send(ipc.event(),1,'{"ch":"terminal","id":"qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","type":"data","data":"bad"}');
+ send(ipc.event(),1,'{"ch":"terminal","id":"foreign","type":"open"}');
+ send(ipc.event(),1,'{"ch":"terminal","id":"qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","type":"open","cols":80,"rows":24,"role":"primary","force":true}');
+ await settled();
+ expect(child.input.slice(1)).toEqual(['{"ch":"terminal","id":"qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","type":"open","cols":80,"rows":24}\n']);
+ bridge.disconnect();
+ expect(await open(ipc.event(), windowsPilot, "qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "shell")).toBeNull();
+});
+
+it.each([
+ [{ id: "foreign" }],
+ [{ id: "qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, { id: "qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }],
+ null,
+])("refuses forged or malformed shell snapshot %j", async shells => {
+ expect(await createSshBridge(async () => JSON.stringify({ ...data, shells })).read(windowsPilot)).toBeNull();
+});
+it("refuses shell alias colliding with an agent session", async () => {
+ const raw = { ...data, sessions:[{id:"qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",projectId:"p"}],shells:[{id:"qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}] };
+ expect(await createSshBridge(async()=>JSON.stringify(raw)).read(windowsPilot)).toBeNull();
+});
+
+it("uses a verified Linux input grant once, with exact ready and input frames", async () => {
+ const shell = fakeShell(), ssh = fakeSsh();
+ const grant = { session: "s1", generation: "g1", grantId:"grant1", expiresAt: new Date(Date.now()+60_000).toISOString() };
+ const bridge = createSshBridge(async () => JSON.stringify({ ...data, sessions: [{ id: "s1", projectId: "p", interactive: grant }] }));
+ registerSshRead(shell.ipc, () => shell.sender, bridge, createSshTerminal(() => ssh.process));
+ const read = shell.handlers.get("local-ssh:read")!, open = shell.handlers.get("local-ssh:terminal")!;
+ const send = shell.listeners.get("local-ssh:terminal:send")!;
+ await read(shell.event(), pilot);
+ expect(await open(shell.event(), pilot, "unknown", "interactive")).toBeNull();
+ expect(await open(shell.event(), pilot, "s1", "interactive")).toBe(1);
+ expect(ssh.input).toEqual([JSON.stringify({ interactive: grant, expectHost: data.hostId })+"\n"]);
+ const key = '{"ch":"terminal","id":"s1","type":"data","data":"bg=="}';
+ send(shell.event(), 1, key); // no input before the host's exact confirmation
+ expect(ssh.input).toHaveLength(1);
+ ssh.process.stdout.write('{"ch":"system","type":"ready","generation":"g1"}\n');
+ await settled();
+ send(shell.event(), 1, key.replace('"s1"','"other"'));
+ send(shell.event(), 1, key);
+ expect(ssh.input.slice(1)).toEqual([key+'\n']);
+ expect(await open(shell.event(), pilot, "s1", "interactive")).toBeNull();
+ shell.listeners.get("local-ssh:disconnect")!(shell.event());
+ expect(ssh.process.kill).toHaveBeenCalled();
+ send(shell.event(), 1, key);
+ expect(ssh.input).toHaveLength(2);
+});
+
+it("does not accept an interactive grant on Windows or for an expired generation", async () => {
+ const grant = { session: "s1", generation: "g1", grantId:"grant1", expiresAt: new Date(Date.now()-1000).toISOString() };
+ const bridge = createSshBridge(async () => JSON.stringify({ ...data, sessions: [{ id: "s1", projectId: "p", interactive: grant }] }));
+ const shell = fakeShell(), launch = vi.fn(() => fakeSsh().process);
+ registerSshRead(shell.ipc, () => shell.sender, bridge, createSshTerminal(launch));
+ const read = shell.handlers.get("local-ssh:read")!, open = shell.handlers.get("local-ssh:terminal")!;
+ expect(await read(shell.event(), windowsPilot)).toEqual({ ...data, sessions: [{ id: "s1", projectId: "p" }] });
+ expect(await open(shell.event(), windowsPilot, "s1", "interactive")).toBeNull();
+ await read(shell.event(), pilot);
+ expect(await open(shell.event(), pilot, "s1", "interactive")).toBeNull();
+ expect(launch).not.toHaveBeenCalled();
+});

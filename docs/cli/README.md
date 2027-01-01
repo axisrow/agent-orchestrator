@@ -29,6 +29,7 @@ Every product command resolves to a daemon HTTP route. Run `ao <command>
 | `ao start`                    | Open the desktop application, downloading a release if necessary; the app supervises its daemon.                                                                        |
 | `ao stop`                     | Gracefully stop the daemon via loopback `POST /shutdown` after verifying daemon identity.                                         |
 | `ao status` / `--json`        | Report daemon state from `running.json`, process liveness, `/healthz`, and `/readyz`.                                             |
+| `ao service status [--json]` | Inspect the local launchd or systemd user service and daemon independently. A running daemon can exist without an installed service. |
 | `ao doctor` / `--json`        | Check config, data directory, DB-file presence, daemon state, `git`, and (on Darwin/Linux) `tmux`; on Windows conpty is built in. |
 | `ao completion <shell>`       | Generate completions for `bash`, `zsh`, `fish`, or `powershell`.                                                                  |
 | `ao version` / `ao --version` | Print build metadata.                                                                                                             |
@@ -66,6 +67,7 @@ addresses change on restart.
 | `ao spawn`                          | Targeted launch ensure, then `POST /api/v1/sessions` |
 | `ao session ls`                     | `GET /api/v1/sessions` plus per-session PR summaries and project reports for idle artifact workers. |
 | `ao session get <id>`               | `GET /api/v1/sessions/{id}` plus project reports for an idle artifact worker. |
+| `ao session interrupt <id>`         | `POST /api/v1/sessions/{id}/stop-turn` (request only; keeps session/workspace) |
 | `ao session kill <id>`              | `POST /api/v1/sessions/{id}/kill`              |
 | `ao session restore <id>`           | `POST /api/v1/sessions/{id}/restore`           |
 | `ao session exit-agent <id>`        | `POST /api/v1/sessions/{id}/exit-agent`        |
