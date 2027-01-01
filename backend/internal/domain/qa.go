@@ -51,13 +51,13 @@ func ReportVerdict(scenarios []QAScenario) QAVerdict {
 // QAScenario is one user scenario a QA pass walked: the user's action, what
 // was expected, what actually happened, and the evidence for it.
 type QAScenario struct {
-	Title               string                  `json:"title"`
-	Action              string                  `json:"action"`
-	Expected            string                  `json:"expected"`
-	Actual              string                  `json:"actual"`
-	Evidence            string                  `json:"evidence"`
-	Outcome             QAVerdict               `json:"outcome"`
-	IntegrationRequired bool                    `json:"integrationRequired,omitempty"`
+	Title               string                 `json:"title"`
+	Action              string                 `json:"action"`
+	Expected            string                 `json:"expected"`
+	Actual              string                 `json:"actual"`
+	Evidence            string                 `json:"evidence"`
+	Outcome             QAVerdict              `json:"outcome"`
+	IntegrationRequired bool                   `json:"integrationRequired,omitempty"`
 	Integration         QAIntegrationPreflight `json:"integration,omitempty"`
 }
 
@@ -72,21 +72,21 @@ type QAComponentIdentity struct {
 // running component. Compatibility must be declared separately when identities
 // differ.
 type QAComponentPreflight struct {
-	Expected               QAComponentIdentity `json:"expected"`
-	Running                QAComponentIdentity `json:"running"`
-	Compatibility          string              `json:"compatibility,omitempty"`
-	CompatibilityEvidence  string              `json:"compatibilityEvidence,omitempty"`
+	Expected              QAComponentIdentity `json:"expected"`
+	Running               QAComponentIdentity `json:"running"`
+	Compatibility         string              `json:"compatibility,omitempty"`
+	CompatibilityEvidence string              `json:"compatibilityEvidence,omitempty"`
 }
 
 // QAIntegrationPreflight binds component identity evidence to one isolated
 // target. Evidence points to the receipt for the observed running identities.
 type QAIntegrationPreflight struct {
-	ExpectedTarget string                `json:"expectedTarget"`
-	RunningTarget  string                `json:"runningTarget"`
-	Evidence       string                `json:"evidence"`
-	Desktop        QAComponentPreflight  `json:"desktop"`
-	Daemon         QAComponentPreflight  `json:"daemon"`
-	HostAdapter    QAComponentPreflight  `json:"hostAdapter"`
+	ExpectedTarget string               `json:"expectedTarget"`
+	RunningTarget  string               `json:"runningTarget"`
+	Evidence       string               `json:"evidence"`
+	Desktop        QAComponentPreflight `json:"desktop"`
+	Daemon         QAComponentPreflight `json:"daemon"`
+	HostAdapter    QAComponentPreflight `json:"hostAdapter"`
 }
 
 // QARun is one QA acceptance pass against a worker's PR head commit. It is

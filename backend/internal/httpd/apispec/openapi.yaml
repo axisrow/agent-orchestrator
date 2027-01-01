@@ -17051,6 +17051,52 @@ components:
       - verdict
       - matchesHead
       type: object
+    DomainQAComponentIdentity:
+      properties:
+        build:
+          type: string
+        version:
+          type: string
+      required:
+      - version
+      - build
+      type: object
+    DomainQAComponentPreflight:
+      properties:
+        compatibility:
+          type: string
+        compatibilityEvidence:
+          type: string
+        expected:
+          $ref: '#/components/schemas/DomainQAComponentIdentity'
+        running:
+          $ref: '#/components/schemas/DomainQAComponentIdentity'
+      required:
+      - expected
+      - running
+      type: object
+    DomainQAIntegrationPreflight:
+      properties:
+        daemon:
+          $ref: '#/components/schemas/DomainQAComponentPreflight'
+        desktop:
+          $ref: '#/components/schemas/DomainQAComponentPreflight'
+        evidence:
+          type: string
+        expectedTarget:
+          type: string
+        hostAdapter:
+          $ref: '#/components/schemas/DomainQAComponentPreflight'
+        runningTarget:
+          type: string
+      required:
+      - expectedTarget
+      - runningTarget
+      - evidence
+      - desktop
+      - daemon
+      - hostAdapter
+      type: object
     DomainReviewFinding:
       properties:
         body:
@@ -19322,6 +19368,10 @@ components:
           type: string
         expected:
           type: string
+        integration:
+          $ref: '#/components/schemas/DomainQAIntegrationPreflight'
+        integrationRequired:
+          type: boolean
         outcome:
           type: string
         title:

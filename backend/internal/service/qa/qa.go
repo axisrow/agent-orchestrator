@@ -485,7 +485,7 @@ func validateReport(scenarios []domain.QAScenario) error {
 		}
 		if scenario.IntegrationRequired && scenario.Outcome == domain.QAVerdictPassed {
 			if err := validateIntegrationPreflight(i+1, scenario.Integration); err != nil {
-				return fmt.Errorf("%w: %v", ErrQAInvalid, err)
+				return fmt.Errorf("%w: %w", ErrQAInvalid, err)
 			}
 		}
 	}

@@ -5950,6 +5950,24 @@ export interface components {
             targetSha: string;
             verdict: string;
         };
+        DomainQAComponentIdentity: {
+            build: string;
+            version: string;
+        };
+        DomainQAComponentPreflight: {
+            compatibility?: string;
+            compatibilityEvidence?: string;
+            expected: components["schemas"]["DomainQAComponentIdentity"];
+            running: components["schemas"]["DomainQAComponentIdentity"];
+        };
+        DomainQAIntegrationPreflight: {
+            daemon: components["schemas"]["DomainQAComponentPreflight"];
+            desktop: components["schemas"]["DomainQAComponentPreflight"];
+            evidence: string;
+            expectedTarget: string;
+            hostAdapter: components["schemas"]["DomainQAComponentPreflight"];
+            runningTarget: string;
+        };
         DomainReviewFinding: {
             body: string;
             line: number;
@@ -6843,6 +6861,8 @@ export interface components {
             actual: string;
             evidence: string;
             expected: string;
+            integration?: components["schemas"]["DomainQAIntegrationPreflight"];
+            integrationRequired?: boolean;
             outcome: string;
             title: string;
         };

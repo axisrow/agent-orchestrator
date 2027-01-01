@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -507,8 +508,15 @@ func TestSubmitRequiresMatchingIntegratedRuntimeIdentity(t *testing.T) {
 			}
 			scenarios := integratedReport()
 			tc.change(&scenarios[0].Integration)
-			if _, err := svc.Submit(f.ctx, f.worker, pass.Run.ID, prURL, oldSHA, scenarios); !errors.Is(err, qasvc.ErrQAInvalid) || !strings.Contains(err.Error(), tc.wantError) {
+			_, err = svc.Submit(f.ctx, f.worker, pass.Run.ID, prURL, oldSHA, scenarios)
+			if !errors.Is(err, qasvc.ErrQAInvalid) || !strings.Contains(err.Error(), tc.wantError) {
 				t.Fatalf("submit err = %v, want QA_INVALID containing %q", err, tc.wantError)
+			}
+			var causes interface{ Unwrap() []error }
+			if !errors.As(err, &causes) || !slices.ContainsFunc(causes.Unwrap(), func(cause error) bool {
+				return strings.Contains(cause.Error(), tc.wantError)
+			}) {
+				t.Fatalf("submit did not wrap the preflight failure: %v", err)
 			}
 			if run, _, _ := f.store.GetQARun(f.ctx, pass.Run.ID); run.Status != domain.ReviewRunRunning {
 				t.Fatalf("rejected preflight changed the pass: %+v", run)
