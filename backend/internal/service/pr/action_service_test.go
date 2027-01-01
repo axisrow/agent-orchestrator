@@ -122,6 +122,8 @@ func (f *fakeActionWriter) MarkPRReviewThreadResolved(_ context.Context, _ strin
 type fakeSCMAction struct {
 	observation     ports.SCMObservation
 	review          ports.SCMReviewObservation
+	reviewErr       error
+	reviewCalls     int
 	fetchErrs       []error                // scripted per-call failures for FetchPullRequests
 	fetchObs        []ports.SCMObservation // per-call observation overrides for FetchPullRequests
 	fetchCalls      int
@@ -162,7 +164,8 @@ func (f *fakeSCMAction) FetchPullRequests(context.Context, []ports.SCMPRRef) ([]
 }
 
 func (f *fakeSCMAction) FetchReviewThreads(context.Context, ports.SCMPRRef) (ports.SCMReviewObservation, error) {
-	return f.review, nil
+	f.reviewCalls++
+	return f.review, f.reviewErr
 }
 
 func (f *fakeSCMAction) MergePullRequest(_ context.Context, request ports.SCMMergeRequest) (ports.SCMMergeResult, error) {
@@ -531,6 +534,42 @@ func TestActionServiceMerge_RetryFindsAlreadyMergedSucceedsWithoutSecondSquash(t
 	}
 	if lifecycle.calls != 1 || lifecycle.sessionID != pr.SessionID || !lifecycle.obs.PR.Merged || lifecycle.obs.PR.MergeCommitSHA != "abc123merge" {
 		t.Fatalf("lifecycle calls=%d session=%q observation=%+v, want one eager merge notice", lifecycle.calls, lifecycle.sessionID, lifecycle.obs)
+	}
+}
+
+func TestActionServiceMerge_ReviewOutage(t *testing.T) {
+	for _, tc := range []struct {
+		name                               string
+		fetched, merged, changedHead       bool
+		wantErr                            error
+		wantFetch, wantReviews, wantWrites int
+	}{
+		{name: "unknown", merged: true, wantErr: ErrPRNotFound, wantFetch: 1},
+		{name: "open", fetched: true, wantErr: ErrPRProviderUnavailable, wantFetch: 2, wantReviews: 2},
+		{name: "already merged", fetched: true, merged: true, wantFetch: 1, wantWrites: 1},
+		{name: "different head merged", fetched: true, merged: true, changedHead: true, wantErr: ErrPRHeadChanged, wantFetch: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pr, scm := mergeableActionFixture()
+			scm.reviewErr = errors.New("review endpoint unavailable")
+			scm.observation.Fetched = tc.fetched
+			scm.observation.PR.Merged = tc.merged
+			if tc.changedHead {
+				scm.observation.PR.HeadSHA = strings.Repeat("b", 40)
+			}
+			writer := &fakeActionWriter{}
+			svc := NewActionService(ActionDeps{
+				Store: &fakeActionStore{pr: pr, ok: true}, Reader: scm, Merger: scm,
+				MergeWriter: writer, RetryBackoff: time.Millisecond,
+			})
+			result, err := svc.Merge(t.Context(), MergeRequest{PRID: "42", PRURL: pr.URL, ExpectedHeadSHA: pr.HeadSHA})
+			if !errors.Is(err, tc.wantErr) || (err == nil && result.State != domain.PRStateMerged) {
+				t.Fatalf("state=%s err=%v, want error %v", result.State, err, tc.wantErr)
+			}
+			if scm.fetchCalls != tc.wantFetch || scm.reviewCalls != tc.wantReviews || scm.mergeCalls != 0 || writer.writeCalls != tc.wantWrites {
+				t.Fatalf("fetch=%d reviews=%d merges=%d writes=%d", scm.fetchCalls, scm.reviewCalls, scm.mergeCalls, writer.writeCalls)
+			}
+		})
 	}
 }
 

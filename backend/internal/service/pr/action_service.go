@@ -414,6 +414,11 @@ func (s *ActionService) fetchMergeReadiness(ctx context.Context, ref ports.SCMPR
 		}
 		return ports.SCMObservation{}, ports.SCMReviewObservation{}, ErrPRNotFound
 	}
+	// Review readiness gates a new squash. An outage must not hide a
+	// confirmed merge from Merge's exact-head check and reconciliation.
+	if observations[0].PR.Merged {
+		return observations[0], ports.SCMReviewObservation{}, nil
+	}
 	review, err := s.reader.FetchReviewThreads(ctx, ref)
 	if err != nil {
 		if errors.Is(err, ports.ErrSCMNotFound) {
