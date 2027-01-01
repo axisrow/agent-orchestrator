@@ -57,7 +57,7 @@ func (m *Manager) checkSessionHealth(ctx context.Context, rec domain.SessionReco
 	if handle.ID == "" {
 		return m.recordTerminalStoppedAtStartup(ctx, rec)
 	}
-	alive, err := m.runtime.IsAlive(ctx, handle)
+	alive, err := m.sessionRuntimeIsAlive(ctx, rec, handle)
 	if err != nil && !errors.Is(err, ports.ErrRuntimeUnavailable) {
 		return fmt.Errorf("check session %s: %w", rec.ID, err)
 	}
