@@ -190,7 +190,7 @@ const api = {
 	sshTask: ((target, hostId, projectId, requestId) => ipcRenderer.invoke("local-ssh:task", target, hostId, projectId, requestId)) as SshTask,
 	disconnectSsh: () => ipcRenderer.send("local-ssh:disconnect"),
 	sshTerminal: {
-		open: (target: SshTarget, sessionId: string, mode?: "manual" | "shell") =>
+		open: (target: SshTarget, sessionId: string, mode?: "manual" | "shell" | "interactive") =>
 			ipcRenderer.invoke("local-ssh:terminal", target, sessionId, mode) as Promise<number | null>,
 		send: (id: number, frame: string) => {
 			ipcRenderer.send("local-ssh:terminal:send", id, frame);

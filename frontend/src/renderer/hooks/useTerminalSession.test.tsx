@@ -191,6 +191,7 @@ type SetupOptions = {
 	isVisible?: boolean;
 	inputDisabled?: boolean;
 	readOnly?: boolean;
+	manualInputOnly?: boolean;
 	hasMeasuredGrid?: boolean;
 	shellTerminalHandleId?: string;
 };
@@ -204,6 +205,7 @@ function setup({
 	isVisible = true,
 	inputDisabled = false,
 	readOnly = false,
+	manualInputOnly = false,
 	hasMeasuredGrid = true,
 	shellTerminalHandleId,
 }: SetupOptions = {}) {
@@ -234,6 +236,7 @@ function setup({
 				createMux,
 				inputDisabled: blocked,
 				readOnly: viewOnly,
+				manualInputOnly,
 				isVisible: visible,
 				shellTerminalHandleId,
 			}),
@@ -411,6 +414,18 @@ describe("useTerminalSession", () => {
 		// AO's own programmatic delivery (sendUserInput) is not manual input.
 		expect(terminal.sendUserInput("yes\r", "app")).toBe(true);
 		expect(muxes[0].inputs.at(-1)).toEqual(["handle-1", "yes\r"]);
+	});
+
+	it("a remote human-only grant rejects automated protocol and app bytes before and after open", () => {
+		const { terminal, muxes } = setup({ manualInputOnly: true });
+		terminal.protocol("\x1b[?997;1n");
+		act(() => muxes[0].emitOpened("handle-1"));
+		terminal.protocol("\x1b[?997;2n");
+		terminal.wheel("\x1b[<64;1;1M");
+		expect(terminal.sendUserInput("yes\r", "app")).toBe(false);
+		expect(muxes[0].inputs).toEqual([]);
+		terminal.typeKeys("n\r"); terminal.paste("test"); terminal.compose("é"); terminal.shortcut("\x1b[1;5D");
+		expect(muxes[0].inputs).toEqual([["handle-1","n\r"],["handle-1","test"],["handle-1","é"],["handle-1","\x1b[1;5D"]]);
 	});
 
 	it("keeps manual input blocked across a reconnect in view-only mode, and AO's sends flowing", () => {
