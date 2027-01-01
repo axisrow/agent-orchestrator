@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -21,7 +22,8 @@ import (
 )
 
 func TestProgressRoundTrip(t *testing.T) {
-	for _, scenario := range []string{"complete", "failed", "overdue", "verified-overdue", "tied", "late", "long", "rollback", "late-fail", "rollback-wait"} {
+	for _, scenario := range []string{"complete", "failed", "overdue", "verified-overdue", "tied", "late", "long", "rollback", "late-fail", "rollback-wait",
+		"notice-fail", "notice-final", "wait-fail", "wait-final"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := context.Background()
 			cfg := setConfigEnv(t)
@@ -91,6 +93,75 @@ func TestProgressRoundTrip(t *testing.T) {
 				return got
 			}
 			read("unknown")
+			if kind, terminal, ok := strings.Cut(scenario, "-"); ok && (kind == "notice" || kind == "wait") {
+				run("plan", "1m=first", "45m=finish")
+				now = start.Add(30 * time.Second)
+				run("confirm", "first", "result-1")
+				wantVerified := now
+				state := "waiting"
+				now = start.Add(44 * time.Minute)
+				if kind == "notice" {
+					now = start.Add(45 * time.Minute)
+					state = "overdue"
+					if _, err := svc.CheckProgress(ctx); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					run("wait", "finish", "fixture", now.Add(2*time.Minute).Format(time.RFC3339))
+				}
+				wantRemaining := int64(start.Add(45*time.Minute).Sub(now) / time.Second)
+				check := func() {
+					t.Helper()
+					p := read(state)
+					if p.RemainingSeconds == nil || *p.RemainingSeconds != wantRemaining {
+						t.Fatalf("expected %d seconds remaining, got %+v", wantRemaining, p)
+					}
+					if p.VerifiedAt == nil || !p.VerifiedAt.Equal(wantVerified) {
+						t.Fatalf("verified at %v, want %v", p.VerifiedAt, wantVerified)
+					}
+				}
+				records := func() []domain.ReportRecord {
+					t.Helper()
+					rows, err := store.ListProgressReports(ctx)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return rows
+				}
+				before := records()
+				now = start.Add(time.Minute)
+				if _, _, err := executeCLI(t, deps, "progress", id, "confirm", "finish", "result-1"); err == nil {
+					t.Fatal("accepted duplicate result")
+				}
+				forged := domain.ProgressEvent{Stage: "finish", Result: "result-2", VerifiedAt: &now}
+				if _, err := svc.Create(ctx, reportsvc.CreateInput{SessionID: worker.ID, State: domain.ReportCheckpoint, Note: forged.Note()}); err == nil {
+					t.Fatal("accepted a caller-supplied evidence time")
+				}
+				if !reflect.DeepEqual(before, records()) {
+					t.Fatal("rejected result changed durable progress")
+				}
+				check()
+				if terminal == "fail" {
+					run("fail", "finish", "crash")
+					state = "failed"
+				} else {
+					run("confirm", "finish", "result-2")
+					wantVerified, state = now, "completed"
+				}
+				server.Close()
+				if err := store.Close(); err != nil {
+					t.Fatal(err)
+				}
+				store, err = sqlite.Open(db)
+				if err != nil {
+					t.Fatal(err)
+				}
+				connect()
+				check()
+				now = start.Add(2 * time.Hour)
+				check()
+				return
+			}
 			if scenario == "long" {
 				name := strings.Repeat("a", 500)
 				run("plan", "5m="+name)
@@ -270,8 +341,15 @@ func TestProgressRoundTrip(t *testing.T) {
 			if _, err := svc.CheckProgress(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if p := read(scenario); p.Stage != "tick" || !p.Deadline.Equal(start.Add(5*time.Minute)) {
-				t.Fatalf("stage changed after clock rollback: %+v", p)
+			afterRestart := read(scenario)
+			if afterRestart.Stage != "tick" || !afterRestart.Deadline.Equal(start.Add(5*time.Minute)) {
+				t.Fatalf("stage changed after clock rollback: %+v", afterRestart)
+			}
+			if atDeadline.RemainingSeconds == nil || afterRestart.RemainingSeconds == nil {
+				t.Fatal("missing budget")
+			}
+			if *afterRestart.RemainingSeconds != *atDeadline.RemainingSeconds {
+				t.Fatalf("remaining seconds changed after clock rollback: %d -> %d", *atDeadline.RemainingSeconds, *afterRestart.RemainingSeconds)
 			}
 			if scenario == "overdue" {
 				now = checkAt
