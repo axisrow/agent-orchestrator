@@ -1005,3 +1005,67 @@ it("a native warning and its consumed shell-input relay cannot survive renderer 
 	expect(ssh.input).toHaveLength(1);
 	expect(launch).toHaveBeenCalledTimes(1);
 });
+
+it.each(["removed", "rotated", "wrong host", "failed", "changed profile"])("closes only a plain shell on an authoritative %s refresh", async reason => {
+	const ipc = fakeShell(), first = fakeSsh(), second = fakeSsh();
+	const launch = vi.fn().mockReturnValueOnce(first.process).mockReturnValueOnce(second.process);
+	const alias = "qa-shell-" + "a".repeat(64), hostB = { ...windowsPilot, host: "other.example.invalid" };
+	const bId = "h_22222222-2222-2222-2222-222222222222";
+	const snapshot = { ...data, shells: [{ id: alias }] };
+	const run = vi.fn(async (selected: { host: string }) => JSON.stringify(selected.host === hostB.host ? { ...snapshot, hostId: bId } : snapshot));
+	const bridge = createSshBridge(run);
+	registerSshRead(ipc.ipc, () => ipc.sender, bridge, createSshTerminal(launch));
+	const read = ipc.handlers.get("local-ssh:read")!, open = ipc.handlers.get("local-ssh:terminal")!;
+	await read(ipc.event(), windowsPilot);
+	expect(await open(ipc.event(), windowsPilot, alias, "shell")).toBe(1);
+	const marker = JSON.stringify({ ch: "terminal", id: alias, type: "data", data: "UUE=" });
+	let release!: (raw: string) => void;
+	const held = new Promise<string>(resolve => { release = resolve; });
+	run.mockReturnValueOnce(held);
+	const refreshing = read(ipc.event(), windowsPilot);
+	expect(await read(ipc.event(), windowsPilot)).toBeNull(); // busy, not a completed refresh
+	run.mockRejectedValueOnce(new Error("unreachable"));
+	expect(await read(ipc.event(), hostB)).toBeNull();
+	expect(first.process.kill).not.toHaveBeenCalled();
+	first.process.stdout.write(marker + "\n");
+	await settled();
+	expect(ipc.sender.send).toHaveBeenLastCalledWith("local-ssh:terminal:1", marker, undefined);
+	release(JSON.stringify(snapshot));
+	expect(await refreshing).toEqual(snapshot);
+	expect(first.process.kill).not.toHaveBeenCalled(); // same verified alias
+	if (reason === "failed") run.mockRejectedValueOnce(new Error("unreachable"));
+	else if (reason !== "changed profile") run.mockResolvedValueOnce(JSON.stringify(reason === "removed" ? data : reason === "rotated" ? { ...snapshot, shells: [{ id: "qa-shell-" + "b".repeat(64) }] } : { ...snapshot, hostId: bId }));
+	const completed = await read(ipc.event(), reason === "changed profile" ? pilot : windowsPilot);
+	if (reason === "changed profile") expect(completed).toEqual(snapshot);
+	expect(first.process.kill).toHaveBeenCalledTimes(1);
+	expect(ipc.sender.send).toHaveBeenLastCalledWith("local-ssh:terminal:1", null, undefined);
+	expect(await open(ipc.event(), windowsPilot, alias, "shell")).toBeNull();
+	await read(ipc.event(), hostB);
+	expect(await open(ipc.event(), hostB, alias, "shell")).toBe(2);
+	first.process.stdout.end(marker + "\n");
+	first.exit(0);
+	await settled();
+	expect(ipc.sender.send).toHaveBeenCalledTimes(2);
+	expect(second.process.kill).not.toHaveBeenCalled();
+	ipc.listeners.get("local-ssh:disconnect")!(ipc.event(), hostB);
+});
+
+it("closes a plain shell when an authoritative catalog list removes its saved host only", async () => {
+	const ipc = fakeShell(), child = fakeSsh();
+	const alias = "qa-shell-" + "a".repeat(64), saved = { ...windowsPilot, hostId: data.hostId };
+	const snapshot = { ...data, shells: [{ id: alias }] };
+	let rows = [saved];
+	const catalog = { list: vi.fn(async () => rows), register: vi.fn(async () => saved), refresh: vi.fn(async () => saved) };
+	const bridge = createSshBridge(async () => JSON.stringify(snapshot), catalog);
+	registerSshRead(ipc.ipc, () => ipc.sender, bridge, createSshTerminal(() => child.process));
+	const read = ipc.handlers.get("local-ssh:read")!, open = ipc.handlers.get("local-ssh:terminal")!, list = ipc.handlers.get("local-ssh:catalog")!;
+	await read(ipc.event(), windowsPilot, data.hostId);
+	expect(await open(ipc.event(), windowsPilot, alias, "shell")).toBe(1);
+	expect(await list(ipc.event())).toEqual([saved]);
+	expect(child.process.kill).not.toHaveBeenCalled();
+	rows = [];
+	expect(await list(ipc.event())).toEqual([]);
+	expect(child.process.kill).toHaveBeenCalledTimes(1);
+	expect(ipc.sender.send).toHaveBeenLastCalledWith("local-ssh:terminal:1", null, undefined);
+	expect(await open(ipc.event(), windowsPilot, alias, "shell")).toBeNull();
+});

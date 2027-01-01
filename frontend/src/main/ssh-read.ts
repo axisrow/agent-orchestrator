@@ -170,7 +170,7 @@ function streamInvocation(target: SshTarget, operation: "terminal" | "endpoint" 
 	};
 }
 
-type TerminalCall = ReturnType<typeof terminalInvocation> & { shellInputStillCurrent?: () => boolean };
+type TerminalCall = ReturnType<typeof terminalInvocation> & { shellInputStillCurrent?: () => boolean; plainShellStillCurrent?: () => boolean };
 
 // A process that could not start failed the way ssh reports it.
 export function terminalProcess(child: Pick<ChildProcess, "stdin" | "stdout" | "kill" | "on">): TerminalProcess {
@@ -279,14 +279,17 @@ export function createSshBridge(run = readViaSsh, catalog?: SharedSshCatalog, lo
 	};
 	const pin = (target: unknown) => (isTrustedSshTarget(target) ? pins.get(pinKey(target)) ?? null : null);
 	const getFailure = (target: unknown) => isTrustedSshTarget(target) ? failures.get(targetKey(target)) ?? null : null;
-	const list = async () => {
+	const list = async (onInvalidated?: (key: string) => void) => {
 		if (!catalog) return null;
 		try {
 			const before = [...selections.entries()];
 			const entries = await catalog.list();
 			for (const [key, selection] of before) {
 				if (selections.get(key) !== selection) continue;
-				if (!entries.some(entry => targetKey(catalogTarget(entry)) === key && pins.get(pinKey(catalogTarget(entry))) === entry.hostId)) invalidate(key);
+				if (!entries.some(entry => targetKey(catalogTarget(entry)) === key && pins.get(pinKey(catalogTarget(entry))) === entry.hostId)) {
+					invalidate(key);
+					onInvalidated?.(key);
+				}
 			}
 			return entries;
 		} catch { return null; }
@@ -306,7 +309,7 @@ export function createSshBridge(run = readViaSsh, catalog?: SharedSshCatalog, lo
 			return true;
 		} catch { return false; }
 	};
-	const read = async (target: unknown, requestedHostId?: unknown, label?: unknown) => {
+	const read = async (target: unknown, requestedHostId?: unknown, label?: unknown, onSettled?: (key: string) => void) => {
 		if (!isTrustedSshTarget(target) || !validLabel(label) || (requestedHostId !== undefined && (typeof requestedHostId !== "string" || !hostIdPattern.test(requestedHostId)))) return null;
 		const key = targetKey(target), identityKey = pinKey(target);
 		failures.delete(key);
@@ -345,7 +348,10 @@ export function createSshBridge(run = readViaSsh, catalog?: SharedSshCatalog, lo
 			}
 			if ([...pins.entries()].some(([other, id]) => other !== identityKey && id === data.hostId)) return fail("identity-mismatch");
 			pins.set(identityKey, data.hostId);
-			for (const otherKey of selections.keys()) if (otherKey !== key && otherKey.endsWith(`:${identityKey}`)) invalidate(otherKey);
+			for (const otherKey of selections.keys()) if (otherKey !== key && otherKey.endsWith(`:${identityKey}`)) {
+				invalidate(otherKey);
+				onSettled?.(otherKey);
+			}
 			if (!isLocalTarget(target) || terminalReadOnlyFromEnv(process.env)) {
 				delete data.endpointAgent;
 				delete data.taskProject;
@@ -358,7 +364,11 @@ export function createSshBridge(run = readViaSsh, catalog?: SharedSshCatalog, lo
 			failures.delete(key);
 			return data;
 		} catch { return fail("unverified"); }
-		finally { busy.delete(identityKey); }
+		finally {
+			busy.delete(identityKey);
+			// Busy/rejected/superseded reads never revoke another live viewer.
+			if (active()) onSettled?.(key);
+		}
 	};
 	const sessionFor = (target: SshTarget, worker: string) => selections.get(targetKey(target))?.sessions.find(s => s.id === worker);
 	const shellDescriptorFor = (target: SshTarget, id: string) => !isLocalTarget(target) ? selections.get(targetKey(target))?.shells?.find(s => s.id === id) : undefined;
@@ -408,17 +418,24 @@ export function createSshReader(run = readViaSsh) {
 // One SSH process at a time carries one session's terminal frames to the shell.
 export function createSshTerminal(launch = openTerminal) {
 	let next = 0;
-	let live: { id: number; child: TerminalProcess; connectionKey: string; readOnlySession?: string; interactiveSession?: RemoteInputTarget; shellInputSession?: RemoteShellInput; ready?: boolean; shellOpenSent?: boolean; shellOpened?: boolean; shellClosed?: boolean; shellExpiresAt?: number; shellInputStillCurrent?: () => boolean } | null = null;
+	let live: { id: number; child: TerminalProcess; connectionKey: string; readOnlySession?: string; interactiveSession?: RemoteInputTarget; shellInputSession?: RemoteShellInput; ready?: boolean; shellOpenSent?: boolean; shellOpened?: boolean; shellClosed?: boolean; shellExpiresAt?: number; shellInputStillCurrent?: () => boolean; plainShell?: { stillCurrent: () => boolean; deliver: (frame: string | null, sshFailed?: boolean) => void } } | null = null;
 	const stop = (child: TerminalProcess) => {
 		child.stdin?.end();
 		child.kill();
 	};
 	return {
+		revalidatePlainShell(key: string) {
+			if (!live?.plainShell || live.connectionKey !== key || live.plainShell.stillCurrent()) return;
+			const { child, plainShell } = live;
+			live = null;
+			stop(child);
+			plainShell.deliver(null);
+		},
 		connect(call: TerminalCall, deliver: (frame: string | null, sshFailed?: boolean) => void): number {
 			const child = launch(call);
 			const id = ++next;
 			if (live) stop(live.child);
-			live = { id, child, connectionKey: call.connectionKey, readOnlySession: call.readOnlySession, interactiveSession: call.interactiveSession, shellInputSession: call.shellInputSession, shellExpiresAt: call.shellInputSession ? Date.now() + 60 * 60_000 : undefined, shellInputStillCurrent: call.shellInputStillCurrent };
+			live = { id, child, connectionKey: call.connectionKey, readOnlySession: call.readOnlySession, interactiveSession: call.interactiveSession, shellInputSession: call.shellInputSession, shellExpiresAt: call.shellInputSession ? Date.now() + 60 * 60_000 : undefined, shellInputStillCurrent: call.shellInputStillCurrent, plainShell: call.plainShellStillCurrent ? { stillCurrent: call.plainShellStillCurrent, deliver } : undefined };
 			if (!child.stdin || !child.stdout) {
 				live = null;
 				stop(child);
@@ -603,9 +620,9 @@ export function registerSshRead(
 		if (extra.length || !fromShell(event)) return null;
 		cancelShellInput(target);
 		terminal.closeInteractive(target);
-		return read(target, expectedHostId, label);
+		return read(target, expectedHostId, label, terminal.revalidatePlainShell);
 	});
-	ipc.handle("local-ssh:catalog", (event, ...extra) => extra.length || !fromShell(event) ? null : list());
+	ipc.handle("local-ssh:catalog", (event, ...extra) => extra.length || !fromShell(event) ? null : list(terminal.revalidatePlainShell));
 	ipc.handle("local-ssh:failure", (event, target, ...extra) => extra.length || !fromShell(event) ? null : getFailure(target));
 	ipc.handle("local-ssh:forget", async (event, target, hostId, ...extra) => {
 		if (extra.length || !fromShell(event)) return false;
@@ -652,7 +669,8 @@ export function registerSshRead(
 		// closes only the old local shell-input relay, never the remote owned shell.
 		if (!shellInput) cancelShellInput();
 		let id = 0;
-		const call = { ...terminalInvocation(target, session, expectHost, manual, shell, interactive, shellInput), ...(shellInputStillCurrent && { shellInputStillCurrent }) };
+		const plainShellStillCurrent = mode === "shell" ? () => pin(target) === expectHost && shellFor(target, session) : undefined;
+		const call = { ...terminalInvocation(target, session, expectHost, manual, shell, interactive, shellInput), ...(shellInputStillCurrent && { shellInputStillCurrent }), ...(plainShellStillCurrent && { plainShellStillCurrent }) };
 		if (interactive && selected) delete selected.interactive; // no reconnect or replay of this grant
 		// Consume the launch action once. Reconnects can only attach to the
 		// generation returned by this host, even if the SSH stream drops.
