@@ -47,6 +47,10 @@ type conversation struct {
 	proc *process
 	log  *slog.Logger
 
+	shared          bool
+	workspace       string
+	shellEnv        map[string]string
+	activeChildren  map[string]bool
 	threadID        string
 	historyParentID string
 	providerScopeID string
@@ -70,7 +74,8 @@ type conversation struct {
 
 	// activeTurn is the most recent provider turn id, used when a caller asks to
 	// interrupt without naming one.
-	activeTurn string
+	activeTurn        string
+	lastCompletedTurn string
 
 	// contextTokens is the conversation's latest position in the model's context,
 	// and contextWindow the size of that context. Both come from the provider's
@@ -179,6 +184,21 @@ func (c *conversation) pump() {
 			ThreadID string `json:"threadId"`
 		}
 		_ = json.Unmarshal(n.Params, &scope)
+		if c.shared && scope.ThreadID != "" && scope.ThreadID != c.threadID {
+			switch n.Method {
+			case codexproto.MethodTurnStarted:
+				c.mu.Lock()
+				if c.activeChildren == nil {
+					c.activeChildren = make(map[string]bool)
+				}
+				c.activeChildren[scope.ThreadID] = true
+				c.mu.Unlock()
+			case codexproto.MethodTurnCompleted, "thread/closed":
+				c.mu.Lock()
+				delete(c.activeChildren, scope.ThreadID)
+				c.mu.Unlock()
+			}
+		}
 		citations.observeNotification(n, c.threadID)
 
 		// The clock is passed in rather than read inside: a rate-limit reset arrives
@@ -237,6 +257,7 @@ func (c *conversation) pump() {
 			}
 			if ev.Kind == ports.ChatEventTurnCompleted && ev.ProviderTurnID != "" && rootConversation {
 				c.mu.Lock()
+				c.lastCompletedTurn = ev.ProviderTurnID
 				if c.activeTurn == ev.ProviderTurnID {
 					c.activeTurn = ""
 				}
@@ -345,9 +366,7 @@ func (c *conversation) SendTurn(ctx context.Context, msg ports.ChatUserMessage) 
 		return ports.ChatTurnRef{}, fmt.Errorf("turn/start: %w", err)
 	}
 
-	c.mu.Lock()
-	c.activeTurn = resp.Turn.ID
-	c.mu.Unlock()
+	c.recordTurnReply(resp.Turn.ID)
 
 	return ports.ChatTurnRef{ProviderTurnID: c.scopedID(resp.Turn.ID)}, nil
 }
@@ -867,6 +886,9 @@ func (c *conversation) refuseDynamicToolCall(params json.RawMessage) error {
 // the returned list is a convenience for the caller that asked, not the only path by
 // which AO learns the outcome.
 func (c *conversation) ReloadMCPServers(ctx context.Context) (ports.ChatMCPReloadResult, error) {
+	if c.shared {
+		return ports.ChatMCPReloadResult{}, fmt.Errorf("%w: process-wide MCP reload requires an independent Codex host", ports.ErrChatUnsupported)
+	}
 	// config/mcpServer/reload takes no params, verified against a live app-server.
 	if err := c.conn.request(ctx, codexproto.MethodConfigMcpServerReload, map[string]any{}, nil); err != nil {
 		return ports.ChatMCPReloadResult{}, fmt.Errorf("%s: %w", codexproto.MethodConfigMcpServerReload, err)
@@ -979,9 +1001,23 @@ func (c *conversation) Terminate() error {
 	return c.closeErr
 }
 
+func (c *conversation) recordTurnReply(id string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if id != c.lastCompletedTurn {
+		c.activeTurn = id
+	}
+}
+
 // CanHibernate reads Codex's live exec registry, since a settled turn can leave
 // a terminal running and terminating app-server also terminates those commands.
 func (c *conversation) CanHibernate(ctx context.Context) (bool, error) {
+	c.mu.Lock()
+	busy := len(c.activeChildren) > 0 || len(c.pending) > 0 || len(c.pendingInputs) > 0 || c.activeTurn != ""
+	c.mu.Unlock()
+	if busy {
+		return false, nil
+	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	// Subset of Codex 0.160.1's experimental background-terminal response.
