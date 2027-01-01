@@ -273,17 +273,23 @@ func (m *Manager) writeInput(terminalID string, a *attachment, raw []byte, relea
 	m.inputMu.Lock()
 	blocked := m.inputBlocked[terminalID] > 0
 	m.inputMu.Unlock()
-	if blocked {
+	if blocked || !a.inputAllowed() {
 		release()
 		return
 	}
-	if !a.ownsGeneration(m.ctx) {
+	probeCtx := m.ctx
+	if a.inputContext != nil {
+		probeCtx = a.inputContext
+	}
+	if !a.ownsGeneration(probeCtx) {
 		release()
 		a.fail("worker process unavailable")
 		return
 	}
 	_ = a.writeLeased(raw, release)
-	m.recordInputAt(terminalID, raw)
+	if a.inputAllowed() {
+		m.recordInputAt(terminalID, raw)
+	}
 }
 
 // recordInputAt starts the render settle window after input acceptance and
@@ -469,7 +475,7 @@ func largestGrid(members map[*connState]*termMember) (cols, rows uint16) {
 // client disconnects, or ctx/the manager is cancelled. It owns the single writer
 // goroutine and the heartbeat.
 func (m *Manager) Serve(ctx context.Context, conn wsConn) {
-	m.serve(ctx, conn, ports.FencedRuntimeRef{}, "")
+	m.serve(ctx, conn, ports.FencedRuntimeRef{}, "", false, nil)
 }
 
 // ServeBound exposes exactly one supervised generation under the worker's
@@ -478,7 +484,7 @@ func (m *Manager) ServeBound(ctx context.Context, conn wsConn, ref ports.FencedR
 	if ref.SessionID == "" || ref.Handle.ID == "" || ref.Generation == "" {
 		return
 	}
-	m.serve(ctx, conn, ref, "")
+	m.serve(ctx, conn, ref, "", false, nil)
 }
 
 // ServePassive binds one explicitly approved standalone handle. Passive
@@ -488,23 +494,34 @@ func (m *Manager) ServePassive(ctx context.Context, conn wsConn, handle string) 
 	if handle == "" {
 		return
 	}
-	m.serve(ctx, conn, ports.FencedRuntimeRef{}, handle)
+	m.serve(ctx, conn, ports.FencedRuntimeRef{}, handle, false, nil)
 }
 
-func (m *Manager) serve(ctx context.Context, conn wsConn, ref ports.FencedRuntimeRef, passive string) {
+// ServeRevocableBound is for short-lived host grants, not ordinary local panes.
+// Queued input is discarded instead of drained on expiry, revoke or disconnect.
+func (m *Manager) ServeRevocableBound(ctx context.Context, conn wsConn, ref ports.FencedRuntimeRef) {
+	if ref.SessionID == "" || ref.Handle.ID == "" || ref.Generation == "" {
+		return
+	}
+	m.serve(ctx, conn, ref, "", true, nil)
+}
+
+func (m *Manager) serve(ctx context.Context, conn wsConn, ref ports.FencedRuntimeRef, passive string, revocable bool, standalone Source) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	c := &connState{
-		mgr:     m,
-		conn:    conn,
-		ctx:     ctx,
-		cancel:  cancel,
-		out:     newOutQueue(),
-		terms:   map[string]*attachment{},
-		writers: map[string]*inputWriter{},
-		bound:   ref,
-		passive: passive,
+		mgr:        m,
+		conn:       conn,
+		ctx:        ctx,
+		cancel:     cancel,
+		out:        newOutQueue(),
+		terms:      map[string]*attachment{},
+		writers:    map[string]*inputWriter{},
+		bound:      ref,
+		passive:    passive,
+		revocable:  revocable,
+		standalone: standalone,
 	}
 	defer c.cleanup()
 
@@ -525,13 +542,16 @@ func (m *Manager) serve(ctx context.Context, conn wsConn, ref ports.FencedRuntim
 
 // connState is the per-connection mutable state.
 type connState struct {
-	mgr     *Manager
-	conn    wsConn
-	ctx     context.Context
-	cancel  context.CancelFunc
-	out     *outQueue
-	bound   ports.FencedRuntimeRef
-	passive string
+	mgr              *Manager
+	conn             wsConn
+	ctx              context.Context
+	cancel           context.CancelFunc
+	out              *outQueue
+	bound            ports.FencedRuntimeRef
+	passive          string
+	revocable        bool
+	standalone       Source
+	standaloneOpened bool // one attachment only; read-loop owned
 
 	mu        sync.Mutex
 	terms     map[string]*attachment // terminal id -> this conn's own attach PTY
@@ -596,12 +616,24 @@ func (c *connState) queueInput(terminalID string, in queuedInput) {
 		c.writers[terminalID] = next
 		w = next
 	}
+	if c.revocable {
+		select {
+		case w.queue <- in:
+		case <-c.ctx.Done():
+			releaseInput(in.release)
+		}
+		return
+	}
 	w.queue <- in
 }
 
 // closeAfterInput closes a once the keystrokes this connection queued for it
 // are written, so a client that types and then switches away keeps its keys.
 func (c *connState) closeAfterInput(terminalID string, a *attachment) {
+	if c.revocable {
+		a.close()
+		return
+	}
 	if w := c.writers[terminalID]; w == nil || w.retired {
 		a.close()
 		return
@@ -629,6 +661,29 @@ func (c *connState) retireWriter(terminalID string) {
 }
 
 func (c *connState) handle(msg clientMsg) {
+	if c.standalone != nil && msg.Ch != chSystem {
+		if msg.Ch != chTerminal || msg.ID != string(c.bound.SessionID) {
+			return
+		}
+		switch msg.Type {
+		case msgOpen:
+			if c.standaloneOpened {
+				return
+			}
+			c.standaloneOpened = true
+		case msgData:
+			if !c.standaloneOpened || len(msg.Data) > 64<<10 || !standaloneInputReady(c.lookup(c.bound.Handle.ID)) {
+				return
+			}
+		case msgClose:
+			if !c.standaloneOpened {
+				return
+			}
+		default:
+			return // no resize, force, arbitrary channels or second attachment
+		}
+		msg.Cols, msg.Rows, msg.Force, msg.Role = 0, 0, false, roleSecondary
+	}
 	if c.passive != "" && msg.Ch != chSystem {
 		if msg.Ch != chTerminal || msg.ID != c.passive || (msg.Type != msgOpen && msg.Type != msgClose) {
 			return
@@ -713,7 +768,11 @@ func (c *connState) openTerminal(id string, rows, cols uint16, role string) {
 	// a is captured by onExit before assignment; safe because the attach loop —
 	// the only thing that fires onExit — starts after the registration below.
 	var a *attachment
-	a = newAttachment(id, ports.RuntimeHandle{ID: id}, c.mgr.src,
+	src := c.mgr.src
+	if c.standalone != nil {
+		src = c.standalone
+	}
+	a = newAttachment(id, ports.RuntimeHandle{ID: id}, src,
 		func() {
 			c.enqueue(serverMsg{Ch: chTerminal, ID: id, Type: msgOpened})
 		},
@@ -732,14 +791,19 @@ func (c *connState) openTerminal(id string, rows, cols uint16, role string) {
 			}
 			c.mu.Unlock()
 			c.mgr.leaveTerminal(id, c)
-			if c.bound.Generation != "" {
+			if c.bound.Generation != "" && c.standalone == nil {
 				c.mgr.log.Warn("manual Claude Code terminal ended", "sessionID", c.bound.SessionID, "generation", c.bound.Generation)
 			}
 			c.enqueue(serverMsg{Ch: chTerminal, ID: id, Type: msgExited})
 		},
 		c.mgr.log)
 	a.bound = c.bound
+	if c.revocable {
+		a.inputContext = c.ctx
+		a.maxReattach = 0
+	}
 	a.passive = c.passive != ""
+	a.noPendingInput = c.standalone != nil
 	a.lockInput = func() func() { return c.mgr.lockInputFence(id) }
 	a.onInputReplay = func(raw []byte) { c.mgr.recordInputAt(id, raw) }
 	if err := c.mgr.track(a); err != nil {
@@ -756,12 +820,19 @@ func (c *connState) openTerminal(id string, rows, cols uint16, role string) {
 	c.mgr.joinTerminal(id, c, a, cols, rows, role != roleSecondary && !a.passive, a.passive)
 
 	go func() {
-		a.run(c.mgr.ctx)
+		runCtx := c.mgr.ctx
+		if c.revocable {
+			runCtx = c.ctx
+		}
+		a.run(runCtx)
 		c.mgr.forget(a)
 	}()
 }
 
 func (c *connState) closeTerminal(id string) {
+	if c.revocable {
+		c.cancel()
+	}
 	c.mu.Lock()
 	a := c.terms[id]
 	delete(c.terms, id)
@@ -972,6 +1043,9 @@ func (c *connState) heartbeatLoop(ctx context.Context, interval time.Duration) {
 }
 
 func (c *connState) cleanup() {
+	if c.revocable {
+		c.cancel()
+	}
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()

@@ -2,9 +2,11 @@ package sessionmanager
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
 // A slow or unavailable provider must not leave the board loading forever.
@@ -12,8 +14,10 @@ import (
 const statusVerificationLimit = 30 * time.Second
 
 type statusRecovery struct {
-	pending bool
-	failed  *domain.SessionRecord
+	pending                   bool
+	failed                    *domain.SessionRecord
+	directRuntimeUnproven     bool
+	interruptedDirectUnproven bool
 }
 
 // StatusRecoveryRevision fences API snapshots read concurrently with recovery.
@@ -36,7 +40,7 @@ func (m *Manager) SessionStatusReadiness(rec domain.SessionRecord) string {
 		if result.pending {
 			return "checking"
 		}
-		if result.failed != nil && !rec.IsTerminated && rec.Activity.State != domain.ActivityExited &&
+		if result.failed != nil && !rec.IsTerminated && (rec.Activity.State != domain.ActivityExited || result.interruptedDirectUnproven) &&
 			rec.ControllerOwner() == result.failed.ControllerOwner() && rec.Activity == result.failed.Activity {
 			return "unavailable"
 		}
@@ -56,7 +60,9 @@ func (m *Manager) SessionStatusReadiness(rec domain.SessionRecord) string {
 func (m *Manager) beginStatusRecovery(id domain.SessionID) {
 	m.statusRecoveryMu.Lock()
 	defer m.statusRecoveryMu.Unlock()
-	m.statusRecoveries[id] = statusRecovery{pending: true}
+	result := m.statusRecoveries[id]
+	result.pending = true
+	m.statusRecoveries[id] = result
 	m.statusRecoveryRevision++
 }
 
@@ -84,15 +90,49 @@ func (m *Manager) markFreshSessionStatusReady(id domain.SessionID) {
 
 func (m *Manager) finishStatusRecovery(ctx context.Context, before domain.SessionRecord, recoveryErr error) {
 	result := statusRecovery{}
+	observed := before
 	if recoveryErr != nil {
 		current, found, err := m.store.GetSession(ctx, before.ID)
 		if err == nil && found {
 			before = current
 		}
 		result.failed = &before
+		result.directRuntimeUnproven = errors.Is(recoveryErr, ports.ErrPersistedSessionRuntimeUnproven) && samePersistedRuntimeGeneration(observed, before)
+		result.interruptedDirectUnproven = result.directRuntimeUnproven && m.interruptedRecoveryIntentMatches(before)
 	}
 	m.statusRecoveryMu.Lock()
+	prior := m.statusRecoveries[before.ID]
+	if recoveryErr != nil && !result.directRuntimeUnproven && prior.directRuntimeUnproven && prior.failed != nil && samePersistedRuntimeGeneration(*prior.failed, before) {
+		// A later failed operation is not positive runtime evidence. Keep
+		// the prior exact-generation retry fence until verification succeeds.
+		result.directRuntimeUnproven = true
+		result.interruptedDirectUnproven = prior.interruptedDirectUnproven
+	}
 	m.statusRecoveries[before.ID] = result
 	m.statusRecoveryRevision++
 	m.statusRecoveryMu.Unlock()
+}
+
+// samePersistedRuntimeGeneration fences observations by the durable row and
+// runtime identity, not a mutable activity or native hook timestamp. It is
+// not proof of process death or physical host identity.
+func samePersistedRuntimeGeneration(a, b domain.SessionRecord) bool {
+	return a.ID == b.ID && !a.CreatedAt.IsZero() && a.CreatedAt.Equal(b.CreatedAt) &&
+		!a.IsTerminated && !b.IsTerminated &&
+		domain.NormalizeSessionMode(a.Mode) == domain.SessionModeTUI &&
+		domain.NormalizeSessionMode(b.Mode) == domain.SessionModeTUI &&
+		a.Metadata.RuntimeHandleID == b.Metadata.RuntimeHandleID &&
+		a.Metadata.RuntimeLaunchID == b.Metadata.RuntimeLaunchID
+}
+
+// directRuntimeEvidenceUnproven suppresses an automatic retry only for the
+// exact direct generation actually observed as unknown by this daemon.
+// An explicit historical markerless Resume keeps its preexisting affordance;
+// absence of that marker does not establish a deliberate stop or native proof.
+func (m *Manager) directRuntimeEvidenceUnproven(rec domain.SessionRecord) bool {
+	m.statusRecoveryMu.RLock()
+	defer m.statusRecoveryMu.RUnlock()
+	result, ok := m.statusRecoveries[rec.ID]
+	return ok && result.directRuntimeUnproven && result.failed != nil &&
+		samePersistedRuntimeGeneration(*result.failed, rec)
 }

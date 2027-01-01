@@ -240,6 +240,9 @@ type RuntimeConfig struct {
 	WorkspacePath string
 	Argv          []string
 	Env           map[string]string
+	// StandaloneLifetime is an opaque non-secret fence for an ordinary shell.
+	// It is runtime metadata only, never exported to the shell or an agent.
+	StandaloneLifetime string
 	// ExitOnCommandCompletion prevents a recovery shell after Argv exits.
 	// User shell terminals and trusted command terminals enable it; it does
 	// not determine whether a terminal survives an app launch. Agent runtimes

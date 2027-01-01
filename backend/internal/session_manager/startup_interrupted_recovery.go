@@ -6,13 +6,16 @@ package sessionmanager
 // the attempt; this file does not create another restart loop.
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
 const interruptedRecoveryWindow = 24 * time.Hour
@@ -74,7 +77,13 @@ func (m *Manager) noteInterruptedTerminalRecovery(rec domain.SessionRecord) erro
 	return os.Rename(f.Name(), path)
 }
 
-func (m *Manager) interruptedRecovery(rec domain.SessionRecord) bool {
+// interruptedRecoveryIntentMatches verifies the existing durable intent,
+// independent of this daemon's in-memory readiness. A released row without
+// that exact marker is not assumed to be a historical automatic recovery.
+func (m *Manager) interruptedRecoveryIntentMatches(rec domain.SessionRecord) bool {
+	if rec.Activity.State != domain.ActivityExited || !rec.RuntimeReleased() {
+		return false
+	}
 	path := m.interruptedRecoveryPath(rec.ID)
 	if path == "" {
 		return false
@@ -91,6 +100,13 @@ func (m *Manager) interruptedRecovery(rec domain.SessionRecord) bool {
 		rec.Activity.State != domain.ActivityExited || !rec.RuntimeReleased() ||
 		domain.NormalizeSessionMode(rec.Mode) != domain.SessionModeTUI ||
 		rec.Metadata.AgentSessionID == "" {
+		return false
+	}
+	return true
+}
+
+func (m *Manager) interruptedRecovery(rec domain.SessionRecord) bool {
+	if !m.interruptedRecoveryIntentMatches(rec) {
 		return false
 	}
 	// A probe that has not settled must never allow a new provider.
@@ -142,10 +158,73 @@ func (m *Manager) clearInterruptedRecovery(id domain.SessionID) error {
 }
 
 func (m *Manager) launchRetryEligibleWithRecovery(rec domain.SessionRecord) bool {
+	if m.directRuntimeEvidenceUnproven(rec) {
+		return false
+	}
 	if m.interruptedRecovery(rec) {
 		// A startup-owned release differs from manual stop. Every other
 		// eligibility test (mode, kind, terminal state, etc.) is unchanged.
 		rec.Metadata.RuntimeReleasedLaunchID = ""
 	}
 	return launchRetryEligible(rec)
+}
+
+// verifyInterruptedDirectRuntimeStopped protects the exact old interrupted
+// launch before releasing any retry marker or allowing its replacement.
+// Legacy namespaces and deliberately stopped rows without that marker
+// retain their existing policy. A direct host receipt of liveness (even
+// with an exited child) is not proof the old runtime is exclusively absent.
+func (m *Manager) verifyInterruptedDirectRuntimeStopped(ctx context.Context, rec domain.SessionRecord) (bool, error) {
+	if !m.interruptedRecoveryIntentMatches(rec) {
+		return false, nil
+	}
+	ref := ports.FencedRuntimeRef{Handle: runtimeHandle(rec.Metadata), SessionID: rec.ID, Generation: rec.Metadata.RuntimeLaunchID}
+	if ref.Handle.ID == "" {
+		return true, errors.Join(ports.ErrPersistedSessionRuntimeUnproven, ports.ErrRuntimeProbeInconclusive)
+	}
+	facts, handled, err := ports.ReadSessionRuntimeEvidence(ctx, m.runtime, ref)
+	if !handled {
+		return false, nil
+	}
+	if err != nil {
+		return true, errors.Join(ports.ErrPersistedSessionRuntimeUnproven, err)
+	}
+	if facts.Runtime != ports.ProbeDead {
+		return true, errors.Join(ports.ErrPersistedSessionRuntimeUnproven, ports.ErrRuntimeProbeInconclusive)
+	}
+	return true, nil
+}
+
+func (m *Manager) sessionRuntimeIsAlive(ctx context.Context, rec domain.SessionRecord, handle ports.RuntimeHandle) (bool, error) {
+	if handled, err := m.verifyInterruptedDirectRuntimeStopped(ctx, rec); handled {
+		return false, err
+	}
+	return ports.SessionRuntimeIsAlive(ctx, m.runtime, ports.FencedRuntimeRef{Handle: handle, SessionID: rec.ID, Generation: rec.Metadata.RuntimeLaunchID})
+}
+
+// verifyAutomaticDirectRuntimeRetry is the final read-only side-effect fence
+// for a due direct TUI retry. Scheduler polling does not perform this probe.
+// A positive live child is not a retry candidate; an unknown observation is
+// retained for the exact generation so the supervisor cannot rearm it.
+func (m *Manager) verifyAutomaticDirectRuntimeRetry(ctx context.Context, rec domain.SessionRecord) error {
+	if domain.NormalizeSessionMode(rec.Mode) != domain.SessionModeTUI {
+		return nil
+	}
+	ref := ports.FencedRuntimeRef{Handle: runtimeHandle(rec.Metadata), SessionID: rec.ID, Generation: rec.Metadata.RuntimeLaunchID}
+	facts, handled, err := ports.ReadSessionRuntimeEvidence(ctx, m.runtime, ref)
+	if !handled {
+		return nil
+	}
+	if err == nil {
+		switch {
+		case facts.Runtime == ports.ProbeDead || (facts.Runtime == ports.ProbeAlive && facts.Workload == ports.ProbeDead):
+			return nil
+		case facts.Runtime == ports.ProbeAlive && facts.Workload == ports.ProbeAlive:
+			return ErrAgentNotExited
+		}
+		err = ports.ErrRuntimeProbeInconclusive
+	}
+	err = errors.Join(ports.ErrPersistedSessionRuntimeUnproven, err)
+	m.finishStatusRecovery(ctx, rec, err)
+	return err
 }
