@@ -32,6 +32,7 @@ import {
 	type KanbanColumnView,
 	type ProductUITranslator,
 } from "./session-presentation";
+import { defaultLifecycleTranslator, sessionLifecycleState, sessionLifecycleStateView } from "./session-lifecycle";
 import type { KanbanColumn, SessionActivity, SessionStatus } from "./session-models";
 import { UserAvatar } from "./UserAvatar";
 import { cn } from "./utils";
@@ -272,6 +273,11 @@ export function SessionCardView({
 }: SessionCardViewProps) {
 	const translateStatus = translate ?? defaultProductUITranslator;
 	const badge = getSessionStatusView(session.status, translate);
+	const idleUnknownError = isIdleUnknownError(session);
+	const unknownErrorLifecycleLabel = session.status === "unknown_error" && !idleUnknownError
+		? sessionLifecycleStateView(sessionLifecycleState(session), key =>
+			key === "lifecycle.provisioning" ? defaultLifecycleTranslator(key) : translateStatus(key)).label
+		: undefined;
 	const statusPresentation = session.statusPresentation;
 	const needsAttention = boardSessionNeedsAttention(session);
 	const needsAttentionChip = needsAttention;
@@ -290,16 +296,17 @@ export function SessionCardView({
 			: session.statusReadiness === "unavailable"
 				? translateStatus("session.statusUnavailable")
 				: (statusPresentation?.label ??
-					(session.displayStatus && session.status !== "unknown_error"
+					(session.displayStatus && !idleUnknownError
 						? getDisplayStatusLabel(session.displayStatus, translate)
-						: badge.label));
+						: (unknownErrorLifecycleLabel ?? badge.label)));
 	// Hover text for the status line: what the card's zone colour means plus the
 	// agent's live activity. Dropped when a custom presentation overrides the
 	// label or the glue would just repeat the visible text. The working zone's
 	// label would call an idle card "Working", so idle/merged/exited resolve to
 	// their status labels first — same branch as getSessionStatusDotView.
-	const toneLabel =
-		session.status === "idle" || session.status === "merged" || session.status === "exited" || session.status === "unknown_error"
+	const toneLabel = unknownErrorLifecycleLabel !== undefined
+		? (session.displayStatus ? getDisplayStatusLabel(session.displayStatus, translate) : unknownErrorLifecycleLabel)
+		: session.status === "idle" || session.status === "merged" || session.status === "exited" || idleUnknownError
 			? badge.label
 			: getAttentionZoneViewForZone(attentionZone(session.status), translateStatus).label;
 	const statusTooltip = statusPresentation
@@ -457,10 +464,21 @@ export function SessionCardView({
 	);
 }
 
+// A failed idle turn may replace the generic no-PR placeholder, not actual
+// lifecycle activity, termination, or a more specific daemon delivery fact.
+function isIdleUnknownError(session: BoardSessionPresentation): boolean {
+	return session.status === "unknown_error" && sessionLifecycleState(session) === "idle" &&
+		(!session.displayStatus || session.displayStatus === "Awaiting PR");
+}
+
 function boardSessionNeedsAttention(session: BoardSessionPresentation): boolean {
 	if (session.statusReadiness && session.statusReadiness !== "ready") return false;
 	if (session.statusPresentation) return false;
-	if (session.status === "unknown_error") return true;
+	if (isIdleUnknownError(session)) return true;
+	if (session.status === "unknown_error" && !session.displayStatus) {
+		const lifecycle = sessionLifecycleState(session);
+		return lifecycle === "blocked" || lifecycle === "waiting_input";
+	}
 	switch (session.displayStatus) {
 		case "Blocked":
 		case "CI failing":
