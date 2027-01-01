@@ -333,7 +333,7 @@ func (c *Coordinator) deliverProject(ctx context.Context, projectID domain.Proje
 		if errors.Is(err, ports.ErrReportOutcomeUnknown) {
 			// Dispatch may have succeeded. Persist the uncertainty even if
 			// cancellation interrupted the wait for acceptance (#541).
-			settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			settleCtx, cancel := reportSettlementContext(ctx)
 			defer cancel()
 			retired, failErr := c.store.FailReportBatchTerminally(settleCtx, batch.ProjectID, batch.Token, domain.DeliveryEventInjectFailed, err.Error())
 			if failErr != nil {
@@ -508,12 +508,20 @@ func (c *Coordinator) settleAcceptedBatch(ctx context.Context, target domain.Ses
 	return true, nil
 }
 
+// Once a delivery outcome is known, a client disconnect must not strand the
+// claim. Bound the database write independently of the original request.
+func reportSettlementContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+}
+
 // AcceptPiggyback acknowledges reports after the combined user turn is accepted.
 func (c *Coordinator) AcceptPiggyback(ctx context.Context, batch PreparedBatch) error {
 	if len(batch.Reports) == 0 {
 		return nil
 	}
-	return c.ackBatch(ctx, batch.ProjectID, batch.Token)
+	settleCtx, cancel := reportSettlementContext(ctx)
+	defer cancel()
+	return c.ackBatch(settleCtx, batch.ProjectID, batch.Token)
 }
 
 // ReleasePiggyback makes a batch retryable when the combined turn was refused.
@@ -521,7 +529,9 @@ func (c *Coordinator) ReleasePiggyback(ctx context.Context, batch PreparedBatch,
 	if len(batch.Reports) == 0 {
 		return nil
 	}
-	return c.release(ctx, batch, cause)
+	settleCtx, cancel := reportSettlementContext(ctx)
+	defer cancel()
+	return c.release(settleCtx, batch, cause)
 }
 
 func (c *Coordinator) release(ctx context.Context, batch PreparedBatch, cause error) error {
