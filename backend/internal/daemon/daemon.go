@@ -1115,6 +1115,7 @@ func Run() error {
 		qasvc.WithSHAChecker(qasvc.WorkspaceSHAChecker{Commits: sessionSvc}))
 	qasvc.NewCoordinator(store, qaMode, qaSvc, log).Start(ctx)
 	srv, err := httpd.NewWithDeps(cfg, log, termMgr, httpd.APIDeps{
+		ActiveWorkers:      wiredSessMgr.ActiveWorkerIDs,
 		Awake:              awakeSvc,
 		Projects:           projectSvc,
 		ArtifactVersions:   lcStack.ArtifactVersions,
