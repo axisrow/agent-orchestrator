@@ -91,6 +91,34 @@ describe("shell index route", () => {
 		expect(routeMocks.navigate).not.toHaveBeenCalled();
 	});
 
+	it.each([false, true])("opens the actual SSH dialog as fourth action (existing projects: %s)", (hasProjects) => {
+		if (hasProjects) {
+			routeMocks.workspaces = [
+				{ id: "proj-1", name: "Project One", kind: "single_repo", path: "/repo/project-one", sessions: [] },
+			];
+		}
+		const previous = window.ao;
+		const readSshHost = vi.fn(async () => null);
+		try {
+			window.ao = { ...previous!, readSshHost };
+			render(<HomePage />);
+			const remote = screen.getByRole("button", { name: "Connect to a remote host" });
+			expect(remote).toBeEnabled();
+			expect(Array.from(remote.parentElement!.children).indexOf(remote)).toBe(3);
+			fireEvent.click(remote);
+			expect(screen.getByRole("dialog", { name: "Connect to a remote host" })).toBeVisible();
+			expect(screen.getByLabelText("Host")).toHaveValue("127.0.0.1");
+			expect(screen.getByLabelText("Port")).toHaveValue(22);
+			expect(screen.getByLabelText("User")).toBeEnabled();
+			expect(readSshHost).not.toHaveBeenCalled();
+			expect(routeMocks.navigate).not.toHaveBeenCalled();
+			fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+			expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+		} finally {
+			window.ao = previous;
+		}
+	});
+
 	it.each([
 		["Clone a repo", "clone"],
 		["Open a local folder", "local"],
@@ -128,7 +156,9 @@ describe("shell index route", () => {
 
 		expect(screen.getByText("Jump back right in")).toBeInTheDocument();
 		expect(screen.getByRole("button", { name: "Clone to the cloud" })).toBeInTheDocument();
-		expect(screen.queryByRole("button", { name: "Connect to a remote host" })).not.toBeInTheDocument();
+		expect(screen.getByRole("button", { name: "Connect to a remote host" })).toBeEnabled();
+		fireEvent.click(screen.getByRole("button", { name: "Clone to the cloud" }));
+		expect(routeMocks.createProjectFlowProps?.sourceSignal?.source).toBe("cloud");
 		expect(screen.queryByRole("button", { name: "Connect mobile" })).not.toBeInTheDocument();
 		expect(routeMocks.navigate).not.toHaveBeenCalled();
 	});

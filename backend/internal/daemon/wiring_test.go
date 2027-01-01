@@ -1040,6 +1040,8 @@ type fakeSessionLifecycle struct {
 	reapTerminatedCalled      bool
 	reconcileErr              error
 	restoreErr                error
+	interrupted               domain.SessionID
+	interruptErr              error
 }
 
 func (f *fakeSessionLifecycle) Send(context.Context, domain.SessionID, string, *ports.SpawnAttachment) error {
@@ -1048,6 +1050,11 @@ func (f *fakeSessionLifecycle) Send(context.Context, domain.SessionID, string, *
 
 func (f *fakeSessionLifecycle) Kill(_ context.Context, _ domain.SessionID) (bool, error) {
 	return false, nil
+}
+
+func (f *fakeSessionLifecycle) StopTUITurn(_ context.Context, id domain.SessionID) error {
+	f.interrupted = id
+	return f.interruptErr
 }
 
 func (f *fakeSessionLifecycle) Reconcile(_ context.Context) error {
@@ -1121,6 +1128,9 @@ func (f *fakeSessionLifecycle) SetShellTerminalCloser(sessionmanager.ShellTermin
 func (f *fakeSessionLifecycle) OpenManualClaude(context.Context, domain.SessionID, string, bool) (ports.FencedRuntimeRef, error) {
 	panic("unexpected manual launch")
 }
+func (f *fakeSessionLifecycle) OpenRemoteInput(context.Context, domain.SessionID, string) (ports.FencedRuntimeRef, error) {
+	panic("unexpected remote input")
+}
 func (f *fakeSessionLifecycle) SetTerminalInputGate(sessionmanager.TerminalInputGate) {}
 func (f *fakeSessionLifecycle) AcquireSessionInput(domain.SessionID) (func(), bool) {
 	return func() {}, true
@@ -1149,6 +1159,10 @@ func (f *fakeSessionLifecycle) PersistChatEffort(_ context.Context, _ domain.Ses
 
 func (f *fakeSessionLifecycle) StopAllSessionProcesses(context.Context) error {
 	return nil
+}
+
+func (*fakeSessionLifecycle) ActiveWorkerIDs(context.Context) ([]domain.SessionID, error) {
+	return nil, nil
 }
 
 // TestWiring_SessionLifecycleInterfaceInvokedByDaemon asserts the

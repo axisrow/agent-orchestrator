@@ -1797,8 +1797,95 @@ func TestCodexProxyPersistentLaunchAndPrepare(t *testing.T) {
 		}
 		return nil, persistenthost.ErrNotRunning
 	}
-	_, _, _ = d.connectSession(ctx, "proxy-test", t.TempDir(), t.TempDir(), source, func(context.Context) (map[string]string, error) { return source, nil }, "", false)
+	_, _, _ = d.connectSession(ctx, "proxy-test", t.TempDir(), t.TempDir(), source, func(context.Context) (map[string]string, error) { return source, nil }, "", false, false, "")
 	if !called || source["no_proxy"] != "*" || source["HTTPS_PROXY"] != "http://old.test:80" {
 		t.Fatal("launch skipped or original environment changed")
+	}
+}
+
+func TestPooledCodexUsesPreparedSessionEnvironmentAndScopedMCP(t *testing.T) {
+	d, srv := newTestDriver(t)
+	ctx := t.Context()
+	d.persistent = true
+	d.versionProbe = func(context.Context, string) (string, error) { return "codex-cli 0.160.1", nil }
+	proc, err := d.spawn(ctx, "codex", t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{"CODEX_HOME": t.TempDir(), "AO_SESSION_ID": "chat-a", "AO_BROWSER_CAPABILITY": "before"}
+	serverEnv := map[string]string{"AO_SESSION_ID": "chat-a"}
+	d.connectHost = func(ctx context.Context, cfg persistenthost.Config) (*persistenthost.Transport, error) {
+		if !cfg.ShareCodex || cfg.PoolContext == "" {
+			t.Fatal("eligible chat did not select compatible shared host")
+		}
+		prepared, err := cfg.Prepare(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !prepared.ShareCodex || envValue(prepared.Env, "AO_SESSION_ID") != "" || envValue(prepared.Env, "AO_BROWSER_CAPABILITY") != "" || envValue(prepared.Env, "CODEX_HOME") != env["CODEX_HOME"] {
+			t.Fatalf("pool environment contains session material or lost account")
+		}
+		return &persistenthost.Transport{SharedCodex: true, Stdin: proc.stdin, Stdout: proc.stdout}, nil
+	}
+	conv, err := d.Start(ctx, ports.ChatStartConfig{SessionID: "chat-a", DataDir: t.TempDir(), WorkspacePath: t.TempDir(), Env: env, PrepareEnv: func(context.Context) (map[string]string, error) {
+		return map[string]string{"CODEX_HOME": env["CODEX_HOME"], "AO_SESSION_ID": "chat-a", "AO_BROWSER_CAPABILITY": "prepared"}, nil
+	}, MCPServers: []ports.ChatMCPServerConfig{{Name: "ao", Type: "stdio", Env: serverEnv}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conv.Close() }()
+	start := srv.awaitFrame(func(f frame) bool { return f.Method == "thread/start" })
+	var params struct {
+		Config map[string]any `json:"config"`
+	}
+	if err = json.Unmarshal(start.Params, &params); err != nil {
+		t.Fatal(err)
+	}
+	if params.Config["shell_environment_policy.set.AO_SESSION_ID"] != "chat-a" || params.Config["shell_environment_policy.set.AO_BROWSER_CAPABILITY"] != "prepared" {
+		t.Fatalf("thread-specific environment missing")
+	}
+	servers := params.Config["mcp_servers"].(map[string]any)
+	local := servers["ao"].(map[string]any)["env"].(map[string]any)
+	if local["AO_BROWSER_CAPABILITY"] != "prepared" || serverEnv["AO_BROWSER_CAPABILITY"] != "" {
+		t.Fatal("capability escaped or was not injected into owning AO tool")
+	}
+	if _, err := conv.(*conversation).ReloadMCPServers(ctx); !errors.Is(err, ports.ErrChatUnsupported) || srv.sentMethod("config/mcpServer/reload") {
+		t.Fatal("shared session could reload other sessions' tools")
+	}
+}
+
+func TestPooledCodexFallsBackForUnprovenCompatibility(t *testing.T) {
+	for _, tc := range []struct {
+		name, version                                  string
+		readOnly, ephemeral, custom, unmanaged, review bool
+	}{
+		{name: "older", version: "codex-cli 0.159.0"}, {name: "read-only", version: "0.160.1", readOnly: true}, {name: "ephemeral", version: "0.160.1", ephemeral: true}, {name: "custom-mcp", version: "0.160.1", custom: true}, {name: "unmanaged", version: "0.160.1", unmanaged: true}, {name: "review", version: "0.160.1", review: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, _ := newTestDriver(t)
+			d.persistent = true
+			d.versionProbe = func(context.Context, string) (string, error) { return tc.version, nil }
+			env := map[string]string{"CODEX_HOME": t.TempDir(), "AO_SESSION_ID": "chat", "AO_BROWSER_CAPABILITY": "session-only"}
+			if tc.unmanaged {
+				env["CODEX_HOME"] = ""
+			}
+			if tc.review {
+				env["AO_REVIEW_SESSION_ID"] = "review"
+			}
+			var servers []ports.ChatMCPServerConfig
+			if tc.custom {
+				servers = []ports.ChatMCPServerConfig{{Name: "external", Type: "stdio"}}
+			}
+			d.connectHost = func(_ context.Context, cfg persistenthost.Config) (*persistenthost.Transport, error) {
+				if cfg.ShareCodex || envValue(cfg.Env, "AO_BROWSER_CAPABILITY") != "session-only" || envValue(cfg.Env, "AO_SESSION_ID") != "chat" {
+					t.Fatal("unsafe pooling or dedicated environment lost")
+				}
+				return nil, persistenthost.ErrNotRunning
+			}
+			_, err := d.Start(t.Context(), ports.ChatStartConfig{SessionID: "chat", DataDir: t.TempDir(), WorkspacePath: t.TempDir(), ReadOnly: tc.readOnly, Ephemeral: tc.ephemeral, Env: env, MCPServers: servers})
+			if !errors.Is(err, ports.ErrChatHostNotRunning) {
+				t.Fatal(err)
+			}
+		})
 	}
 }

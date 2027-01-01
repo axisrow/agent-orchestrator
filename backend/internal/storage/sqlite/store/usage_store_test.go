@@ -2263,6 +2263,49 @@ func TestTurnUsageReportInterfaceReadOnlyAcceptance(t *testing.T) {
 	}
 }
 
+func TestTurnUsageReportConflictingReplayAcrossBindings(t *testing.T) {
+	s, _ := newUsageTestStore(t)
+	ctx := context.Background()
+	now := time.Unix(1700000000, 0).UTC()
+	sess := seedUsageSession(t, s, domain.HarnessCodex)
+	for i, input := range []int64{100, 130} {
+		id := fmt.Sprintf("resume-%d", i)
+		binding := mustUpsertUsageBinding(t, s, sess, now, domain.UsageBindingRecord{
+			NativeRootID: id, InitialModelID: "gpt-5", State: domain.UsageBindingActive,
+		})
+		source := mustInsertUsageSource(t, s, now, domain.UsageSourceRecord{
+			BindingID: binding.ID, Kind: domain.UsageSourceCodexRollout, NativeSessionID: id,
+			ArtifactPath: "/tmp/codex/" + id + ".jsonl", FileIdentity: id, State: domain.UsageSourcePending,
+		})
+		event := usageEvent("same-event", canonicalUsageTokens(input, 0, input, 7))
+		event.CreatedAt = now.Add(time.Duration(i) * time.Minute)
+		mustNoError(t, s.ApplyUsageChunk(ctx, source.ID, 0, source.UpdatedAt, domain.SourceCursorState{
+			ByteOffset: 10, State: domain.UsageSourceActive, UpdatedAt: now,
+		}, []domain.ModelUsageEvent{event}))
+	}
+
+	events, err := s.ListUsageEventsForSession(ctx, sess.ID)
+	mustNoError(t, err)
+	if len(events) != 2 {
+		t.Fatalf("got %d rows, want both bindings", len(events))
+	}
+	report := session.RenderTurnMetrics(session.ReduceTurnMetrics(nil, events, now, 0))
+	events[0], events[1] = events[1], events[0]
+	reversed := session.RenderTurnMetrics(session.ReduceTurnMetrics(nil, events, now, 0))
+	if report != reversed {
+		t.Fatalf("report depends on replay order:\n%s\nreversed:\n%s", report, reversed)
+	}
+	want := strings.Join([]string{
+		"usage events: 1 counted, 1 duplicates removed",
+		"measurement kinds: native_reported=1",
+		"tokens: input unknown (1 missing), cached input 0 (0 missing), output 7 (0 missing)",
+		"usage span: unknown (1 events missing timestamp)",
+	}, "\n")
+	if !strings.HasSuffix(report, want) {
+		t.Fatalf("report:\n%s\nwant usage:\n%s", report, want)
+	}
+}
+
 // The session turn read scoping: only the session's own durable turns, oldest
 // first, rolled-back work excluded, timestamps round-tripped into the reducer.
 // The read provably writes nothing.

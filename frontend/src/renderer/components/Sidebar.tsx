@@ -138,6 +138,8 @@ import { sessionNavigateTarget } from "../lib/navigate-to-session";
 import { sessionUiKey } from "../lib/hosts";
 import { RemoteHostsSection } from "./RemoteHostsSection";
 import { SshSidebar } from "./SshRead";
+import { loadSshHosts, useSshRead } from "../stores/ssh-read";
+import { useSshHostView } from "../stores/ssh-host-view";
 
 // macOS paints framed chrome: the fixed TitlebarNav cluster carries the
 // sidebar toggle + history arrows above this surface. Windows hangs the sidebar
@@ -632,6 +634,23 @@ export function Sidebar({
 	// Daemon status for the smoke suite's sr-only mirror in the footer. Null when
 	// rendered outside the shell (unit tests) — the mirror simply doesn't render.
 	const daemonStatus = useShellMaybe()?.daemonStatus ?? null;
+	// The child loads on mount and stopped -> ready. A replacement daemon can
+	// also report ready -> ready with a new PID or port; reload its catalog
+	// without remounting the sidebar or discarding an in-flight connection.
+	const catalogDaemonIdentity = daemonStatus?.state === "ready" ? `${daemonStatus.pid ?? ""}:${daemonStatus.port ?? ""}` : null;
+	const previousCatalogDaemonIdentity = useRef<string | null>(null);
+	useEffect(() => {
+		const previous = previousCatalogDaemonIdentity.current;
+		previousCatalogDaemonIdentity.current = catalogDaemonIdentity;
+		if (previous !== null && catalogDaemonIdentity !== null && previous !== catalogDaemonIdentity) {
+			void loadSshHosts();
+		}
+	}, [catalogDaemonIdentity]);
+	const { localEnabled } = useCloudGate();
+	const sshSavedCount = useSshRead(s => s.saved.length || (s.current ? 1 : 0));
+	const sshHostGrouped = useSshHostView(s => s.grouping === "host");
+	const sshLocalCollapsed = useSshHostView(s => s.collapsed.includes("local"));
+	const hideLocalProjects = localEnabled && sshSavedCount > 0 && sshHostGrouped && sshLocalCollapsed;
 	const commandPaletteEnabled = useCommandPaletteEnabled();
 	const settingsPage = useSettingsPage();
 	const setCommandPaletteOpen = useUiStore((s) => s.setCommandPaletteOpen);
@@ -1063,7 +1082,7 @@ export function Sidebar({
 			</div>
 
 			<SidebarContent className="scrollbar-none gap-0 px-2 group-data-[collapsible=icon]:items-center group-data-[collapsible=icon]:px-1.5">
-				<SshSidebar />
+				<SshSidebar localConfigured={localEnabled} catalogReady={!daemonStatus || daemonStatus.state === "ready"} />
 				<SidebarGroup className="min-h-0 flex-1 p-0">
 					{/* Tree (project-sidebar__tree) */}
 					<SidebarGroupContent
@@ -1084,7 +1103,7 @@ export function Sidebar({
 								>
 									<SidebarMenu className="relative gap-0.5 rounded-lg group-data-[collapsible=icon]:gap-1 group-data-[collapsible=icon]:rounded-none">
 										<AnimatePresence initial={false}>
-											{!workspaceError && projectWorkspaces.map((workspace) => (
+											{!workspaceError && !hideLocalProjects && projectWorkspaces.map((workspace) => (
 												<ProjectItem
 													key={workspace.id}
 													workspace={workspace}

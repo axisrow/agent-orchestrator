@@ -1158,6 +1158,113 @@ func TestListWorkspaceFilesReturnsTrackedAndUntrackedStatus(t *testing.T) {
 	}
 }
 
+// #577: the proof uses actual Git state rather than cached file inventory.
+func TestArchiveGitSnapshotRefusesHiddenTrackedChanges(t *testing.T) {
+	for _, flag := range []string{"assume-unchanged", "skip-worktree"} {
+		t.Run(flag, func(t *testing.T) {
+			repo := newWorkspaceRepo(t)
+			ctx := context.Background()
+			runGit(t, repo, "remote", "add", "origin", "https://github.com/acme/widgets.git")
+			if proof := archiveGitSnapshot(ctx, repo); proof == nil || proof.Dirty {
+				t.Fatalf("ordinary clean repository must be verifiable: %+v", proof)
+			}
+			runGit(t, repo, "update-index", "--"+flag, "README.md")
+			writeWorkspaceFile(t, repo, "README.md", "hidden local change\n")
+			status, err := gitWorkspaceOutput(ctx, repo, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+			if err != nil || status != "" {
+				t.Fatalf("fixture must hide the modified tracked file: %q, %v", status, err)
+			}
+			indexBefore, err := gitWorkspaceOutput(ctx, repo, "ls-files", "-v", "-z")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if proof := archiveGitSnapshot(ctx, repo); proof != nil {
+				t.Fatalf("index flag makes local content unverifiable, got %+v", proof)
+			}
+			indexAfter, err := gitWorkspaceOutput(ctx, repo, "ls-files", "-v", "-z")
+			if err != nil || indexAfter != indexBefore {
+				t.Fatalf("read-only proof changed index flags: %q -> %q (%v)", indexBefore, indexAfter, err)
+			}
+			runGit(t, repo, "update-index", "--no-"+flag, "README.md")
+			if proof := archiveGitSnapshot(ctx, repo); proof == nil || !proof.Dirty {
+				t.Fatalf("after unsetting flag, tracked change must be dirty: %+v", proof)
+			}
+		})
+	}
+}
+
+func TestArchiveGitSnapshotTracksRealLocalChanges(t *testing.T) {
+	repo := newWorkspaceRepo(t)
+	ctx := context.Background()
+	st := newFakeStore()
+	runGit(t, repo, "remote", "add", "origin", "https://user:credential@github.com/acme/widgets.git")
+	st.projects["proj"] = domain.ProjectRecord{ID: "proj", Kind: domain.ProjectKindSingleRepo, RepoOriginURL: "git@github.com:acme/widgets.git"}
+	st.sessions["ao-1"] = domain.SessionRecord{ID: "ao-1", ProjectID: "proj", Metadata: domain.SessionMetadata{WorkspacePath: repo}}
+	svc := &Service{store: st}
+	read := func() *domain.ArchiveWorkspace {
+		t.Helper()
+		proof, err := svc.ReadArchiveWorkspace(ctx, "ao-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return proof
+	}
+	clean := read()
+	if clean == nil || clean.Dirty || clean.HeadSHA == "" || clean.Branch == "" || clean.OriginRepository != "github://github.com/acme/widgets" {
+		t.Fatalf("clean Git proof: %+v", clean)
+	}
+	const ownPR = "https://github.com/acme/widgets/pull/42"
+	const foreignPR = "https://github.com/foreign/widgets/pull/42"
+	st.prs["ao-1"] = []domain.PullRequest{{URL: foreignPR, Merged: true, HeadSHA: clean.HeadSHA, SourceBranch: clean.Branch, StateChangedAt: time.Now()}}
+	if proof := read(); proof == nil || proof.VerifiedPRURL != "" {
+		t.Fatalf("foreign merged PR must not prove result: %+v", proof)
+	}
+	st.prs["ao-1"][0].URL = ownPR
+	if proof := read(); proof == nil || proof.VerifiedPRURL != ownPR {
+		t.Fatalf("registered origin PR proof: %+v", proof)
+	}
+	project := st.projects["proj"]
+	project.Config.CanonicalRepoURL = "https://github.com/upstream/widgets"
+	st.projects["proj"] = project
+	const upstreamPR = "https://github.com/upstream/widgets/pull/42"
+	st.prs["ao-1"][0].URL = upstreamPR
+	if proof := read(); proof == nil || proof.VerifiedPRURL != upstreamPR {
+		t.Fatalf("configured canonical repository PR proof: %+v", proof)
+	}
+	runGit(t, repo, "remote", "set-url", "origin", "https://github.com/foreign/widgets.git")
+	if proof := read(); proof != nil {
+		t.Fatalf("foreign worktree origin: %+v", proof)
+	}
+	runGit(t, repo, "remote", "remove", "origin")
+	if proof := read(); proof != nil {
+		t.Fatalf("missing registered workspace origin: %+v", proof)
+	}
+	runGit(t, repo, "remote", "add", "origin", "git@github.com:acme/widgets.git")
+	writeWorkspaceFile(t, repo, "README.md", "modified\n")
+	if dirty := read(); dirty == nil || !dirty.Dirty || dirty.HeadSHA != clean.HeadSHA {
+		t.Fatalf("tracked changes: %+v", dirty)
+	}
+	runGit(t, repo, "add", "README.md")
+	if staged := read(); staged == nil || !staged.Dirty || staged.HeadSHA != clean.HeadSHA {
+		t.Fatalf("staged changes: %+v", staged)
+	}
+	runGit(t, repo, "commit", "-m", "unique commit")
+	if committed := read(); committed == nil || committed.Dirty || committed.HeadSHA == clean.HeadSHA {
+		t.Fatalf("new local head: %+v", committed)
+	}
+	writeWorkspaceFile(t, repo, "new-file.txt", "untracked\n")
+	if proof := read(); proof == nil || !proof.Dirty {
+		t.Fatalf("untracked-only changes: %+v", proof)
+	}
+	st.projects["proj"] = domain.ProjectRecord{ID: "proj", Kind: domain.ProjectKindWorkspace}
+	if proof := read(); proof != nil {
+		t.Fatalf("multi-repo cannot claim complete proof: %+v", proof)
+	}
+	if proof := archiveGitSnapshot(ctx, t.TempDir()); proof != nil {
+		t.Fatalf("missing repo: %+v", proof)
+	}
+}
+
 func TestListWorkspaceFilesRepoUnavailableWrapsSentinel(t *testing.T) {
 	repo := newWorkspaceRepo(t)
 	// Simulate a project whose source repository has been deleted from disk:

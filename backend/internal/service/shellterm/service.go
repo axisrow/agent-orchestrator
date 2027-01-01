@@ -631,14 +631,19 @@ func (s *Service) openTerminal(ctx context.Context, cfg openTerminalConfig) (She
 	// any order, and the list is ordered by creation, so tabs opened in quick
 	// succession must keep the order they were opened in.
 	createdAt := s.now().UTC()
+	var lifetime string
+	if _, supportsInput := s.runtime.(ports.StartedShellInputRuntime); supportsInput && !cfg.transient && cfg.projectID == "" && cfg.sessionID == "" && cfg.env["AO_RUNTIME_LAUNCH_ID"] == "" {
+		lifetime = domain.StandaloneShellInputGeneration(handleID, s.appRunID, createdAt)
+	}
 	// SessionID is the runtime adapters' name for "what to call this PTY"; it
 	// is not a session row and no sessions record is ever created. The
 	// shellterm- prefix keeps the two namespaces disjoint.
 	handle, err := s.runtime.Create(ctx, ports.RuntimeConfig{
-		SessionID:     domain.SessionID(handleID),
-		WorkspacePath: cfg.workingDir,
-		Argv:          cfg.argv,
-		Env:           cfg.env,
+		SessionID:          domain.SessionID(handleID),
+		WorkspacePath:      cfg.workingDir,
+		Argv:               cfg.argv,
+		Env:                cfg.env,
+		StandaloneLifetime: lifetime,
 		// A user shell's exit is final, just like a trusted command's exit.
 		// Durability across app launches is a separate persistence policy.
 		ExitOnCommandCompletion: true,
@@ -794,6 +799,28 @@ func (s *Service) CloseShellTerminal(ctx context.Context, handleID string) error
 			"The shell process is still running; try closing it again in a moment", nil)
 	}
 	return nil
+}
+
+// CanViewSSHShell checks an explicitly selected standalone user shell without
+// listing or pruning terminals. Transient auth and project/session-scoped shells
+// never qualify; unknown liveness (including an unstarted shell) is refused.
+func (s *Service) CanViewSSHShell(ctx context.Context, handle string) bool {
+	if !domain.ValidStandaloneShellHandle(handle) {
+		return false
+	}
+	rec, found, err := s.store.SelectShellTerminalByHandleID(ctx, handle)
+	if err != nil || !found || rec.HandleID != handle || rec.Transient || rec.ProjectID != "" || rec.SessionID != "" {
+		return false
+	}
+	if _, ok := s.runtime.(ports.PassiveTerminalAttacher); !ok {
+		return false
+	}
+	inspector, ok := s.runtime.(ports.RuntimeStartedChildInspector)
+	if !ok {
+		return false
+	}
+	alive, err := inspector.IsStartedChildAlive(ctx, ports.RuntimeHandle{ID: handle})
+	return err == nil && alive
 }
 
 // ListShellTerminalsForCurrentAppRun returns durable shells from every launch
