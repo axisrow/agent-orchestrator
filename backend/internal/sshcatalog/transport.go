@@ -109,26 +109,36 @@ func parseSnapshotIdentity(raw []byte, expected string) (Identity, error) {
 		return Identity{}, ErrUnverified
 	}
 	var snapshot struct {
-		HostID     string           `json:"hostId"`
-		APIVersion int              `json:"apiVersion"`
-		Projects   []ProjectSummary `json:"projects"`
-		Sessions   []SessionSummary `json:"sessions"`
+		HostID     string            `json:"hostId"`
+		APIVersion int               `json:"apiVersion"`
+		Projects   []ProjectSummary  `json:"projects"`
+		Sessions   []json.RawMessage `json:"sessions"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	if dec.Decode(&snapshot) != nil || dec.Decode(new(any)) != io.EOF || !hostIDPattern.MatchString(snapshot.HostID) || snapshot.APIVersion != 1 || (expected != "" && snapshot.HostID != expected) || snapshot.Projects == nil || snapshot.Sessions == nil {
 		return Identity{}, ErrUnverified
 	}
+	projectIDs := make(map[string]bool, len(snapshot.Projects))
 	for _, p := range snapshot.Projects {
-		if !snapshotField(p.ID) || !snapshotField(p.Name) {
+		if !snapshotField(p.ID) || !snapshotField(p.Name) || projectIDs[p.ID] {
 			return Identity{}, ErrUnverified
 		}
+		projectIDs[p.ID] = true
 	}
-	for _, s := range snapshot.Sessions {
-		if !snapshotField(s.ID) || !snapshotField(s.ProjectID) {
+	sessions := make([]SessionSummary, 0, len(snapshot.Sessions))
+	sessionIDs := make(map[string]bool, len(snapshot.Sessions))
+	for _, raw := range snapshot.Sessions {
+		var row struct {
+			ID        string `json:"id"`
+			ProjectID string `json:"projectId"`
+		}
+		if json.Unmarshal(raw, &row) != nil || !snapshotField(row.ID) || !snapshotField(row.ProjectID) || sessionIDs[row.ID] {
 			return Identity{}, ErrUnverified
 		}
+		sessionIDs[row.ID] = true
+		sessions = append(sessions, SessionSummary{ID: row.ID, ProjectID: row.ProjectID, SessionState: ProjectSessionState(raw)})
 	}
-	return Identity{HostID: snapshot.HostID, APIVersion: snapshot.APIVersion, Projection: &SnapshotProjection{Projects: snapshot.Projects, Sessions: snapshot.Sessions}}, nil
+	return Identity{HostID: snapshot.HostID, APIVersion: snapshot.APIVersion, Projection: &SnapshotProjection{Projects: snapshot.Projects, Sessions: sessions}}, nil
 }
 func snapshotField(s string) bool {
 	if strings.TrimSpace(s) == "" || len(s) > 512 {

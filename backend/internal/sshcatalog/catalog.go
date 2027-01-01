@@ -77,6 +77,7 @@ type ProjectSummary struct {
 type SessionSummary struct {
 	ID        string `json:"id"`
 	ProjectID string `json:"projectId"`
+	SessionState
 }
 
 // SnapshotProjection contains only the existing verified SSH read-only fields.
