@@ -20,13 +20,57 @@ export interface RemoteInputTarget {
 	expiresAt: string;
 }
 
+// Optional, verified read-only facts. Missing fields are unknown, not idle.
+export const remoteActivityStates = ["active", "idle", "waiting_input", "blocked", "exited", "unknown"] as const;
+export const remoteSessionStatuses = ["working", "pr_open", "draft", "ci_failed", "waiting_for_ci", "review_pending", "merge_blocked", "changes_requested", "commented", "approved", "mergeable", "merged", "needs_input", "exited", "idle", "terminated", "no_signal", "unknown_error"] as const;
+export const remoteReadinessStates = ["checking", "ready", "unavailable"] as const;
+export const remoteProvisionStates = ["provisioning", "ready", "failed"] as const;
+
+export interface RemoteSessionState {
+	statusReadiness?: typeof remoteReadinessStates[number];
+	status?: typeof remoteSessionStatuses[number];
+	provisionState?: typeof remoteProvisionStates[number];
+	isTerminated?: boolean;
+	activity?: {
+		state?: typeof remoteActivityStates[number];
+		lastActivityAt?: string;
+		turnStalled?: boolean;
+	};
+	lastEventAt?: string;
+}
+
+// Missing, null, malformed and unknown status facts can describe an old
+// read-only row, but they cannot authorize a manual or interactive action.
+export function hasRemoteWorkerAuthority(session: RemoteSessionState): boolean {
+	const state = session.activity?.state;
+	return session.isTerminated === false && state !== undefined && state !== "unknown" && remoteActivityStates.includes(state);
+}
+
+// Raw exited activity fences terminal attachment even while display readiness
+// is being checked. Derived status is only authoritative once ready.
+export function remoteWorkerEnded(session: RemoteSessionState) {
+	if (session.isTerminated === true) return "terminated";
+	if (session.activity?.state === "exited") return "exited";
+	if (session.statusReadiness !== "ready") return undefined;
+	if (session.isTerminated === undefined && session.status === "terminated") return "terminated";
+	if (session.status === "exited") return "exited";
+	return undefined;
+}
+
+export type RemoteSessionSummary = RemoteSessionState & {
+	id: string;
+	projectId: string;
+	manual?: ManualClaudeTarget;
+	interactive?: RemoteInputTarget;
+};
+
 export interface HostSnapshot {
 	hostId: string;
 	endpointAgent?: "claude-code";
 	taskProject?: string;
 	apiVersion: 1;
 	projects: { id: string; name: string }[];
-	sessions: { id: string; projectId: string; manual?: ManualClaudeTarget; interactive?: RemoteInputTarget }[];
+	sessions: RemoteSessionSummary[];
 	shells?: { id: string }[];
 }
 

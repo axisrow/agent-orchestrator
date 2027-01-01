@@ -2,6 +2,7 @@ package sshcatalog
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"reflect"
@@ -116,4 +117,38 @@ func TestFixedRemoteCatalogProfilesUseExactExistingWrapper(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSnapshotWorkerStateProjection(t *testing.T) {
+	raw := []byte(`{"hostId":"` + one + `","apiVersion":1,"projects":[{"id":"p","name":"P"}],"sessions":[
+ {"id":"live","projectId":"p","statusReadiness":"ready","status":"working","provisionState":"ready","isTerminated":false,"turnStalled":false,"activity":{"state":"active","lastActivityAt":"2027-01-01T10:00:00Z","turnStalled":true,"raw":"PRIVATE"},"lastEventAt":"2027-01-01T10:01:00Z","manual":{"worker":"live"},"prompt":"PRIVATE"},
+ {"id":"old","projectId":"p"},{"id":"invalid","projectId":"p","statusReadiness":"PRIVATE","status":"PRIVATE","isTerminated":"true","activity":{"state":"PRIVATE","lastActivityAt":"PRIVATE"},"lastEventAt":"PRIVATE"}]}`)
+	id, err := parseSnapshotIdentity(raw, one)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := json.Marshal(id.Projection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct{ Sessions []map[string]any }
+	if err = json.Unmarshal(out, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Sessions) != 3 || strings.Contains(string(out), "PRIVATE") || strings.Contains(string(out), "manual") {
+		t.Fatalf("unsafe projection %s", out)
+	}
+	live := got.Sessions[0]
+	a, ok := live["activity"].(map[string]any)
+	if live["statusReadiness"] != "ready" || live["status"] != "working" || live["isTerminated"] != false || !ok || a["turnStalled"] != true || a["lastActivityAt"] != "2027-01-01T10:00:00Z" || len(got.Sessions[1]) != 2 || len(got.Sessions[2]) != 2 {
+		t.Fatalf("missing/invalid projection %s", out)
+	}
+	if _, err := parseSnapshotIdentity(raw, "h_00000000-0000-0000-0000-000000000000"); err == nil {
+		t.Fatal("wrong host accepted")
+	}
+	duplicate := []byte(strings.Replace(string(raw), `"id":"old"`, `"id":"live"`, 1))
+	if _, err := parseSnapshotIdentity(duplicate, one); err == nil {
+		t.Fatal("duplicate session accepted")
+	}
+
 }
