@@ -79,15 +79,18 @@ it("explains host-local consent for a pilot worker without a grant",()=>{
  expect(screen.queryByRole("button",{name:"Enable input"})).not.toBeInTheDocument();
 });
 
-it("returns a refused or disconnected interactive grant to read-only without reusing it",async()=>{
+it("retires a refused or disconnected interactive worker grant without auto-opening read-only",async()=>{
  const view=openPilot();
  fireEvent.click(screen.getByRole("button",{name:"Enable input"}));
  terminalState.state="error";
  view.rerender(<SshProjects hostId={hostId} project="p" session="worker"/>);
  await waitFor(()=>expect(screen.getByText(/Interactive permission ended or was refused/)).toBeInTheDocument());
- expect(screen.getByText("Read-only view of this session's terminal. Typing is disabled.")).toBeInTheDocument();
+ expect(screen.getByText("Unknown")).toBeInTheDocument();
+ expect(screen.getByRole("button",{name:"Refresh"})).toBeInTheDocument();
+ expect(screen.queryByText("Read-only view of this session's terminal. Typing is disabled.")).not.toBeInTheDocument();
  expect(screen.queryByRole("button",{name:"Enable input"})).not.toBeInTheDocument();
  expect(screen.queryByRole("button",{name:"Disable input"})).not.toBeInTheDocument();
+ expect(screen.queryByTestId("ssh-xterm")).not.toBeInTheDocument();
 });
 
 it("returns to read-only when the known grant expires without automatically renewing",()=>{
@@ -254,4 +257,82 @@ it("allows only one explicit Windows shell warning per verified attachment and r
 		expect(cancelShellInput).toHaveBeenCalledWith(target);
 		expect(authorizeShellInput).toHaveBeenCalledTimes(1);
 	} finally {vi.unstubAllGlobals();}
+});
+
+it.each(["error", "exited", "reattaching"])("retires only ordinary worker evidence after %s; refresh and human Open are separate", async state => {
+	const hostB = "h_22222222-2222-2222-2222-222222222222";
+	const first = { ...target, profile: "pilot" as const };
+	const second = { ...first, host: "other.example.invalid" };
+	const grant = { session: "same", generation: "g1", grantId: "grant1", expiresAt: new Date(Date.now()+60_000).toISOString() };
+	const a: HostSnapshot = { hostId, apiVersion: 1, projects: [{ id: "p", name: "Project A" }], sessions: [{ id: "same", projectId: "p", statusReadiness: "ready", status: "working", isTerminated: false, activity: { state: "active" }, interactive: grant }] };
+	const b: HostSnapshot = { ...a, hostId: hostB, projects: [{ id: "p", name: "Project B" }] };
+	const ca = { target: first, snapshot: a, checkedAt: 123 };
+	const cb = { target: second, snapshot: b, checkedAt: 123 };
+	const read = vi.fn().mockResolvedValue(a);
+	vi.stubGlobal("ao", { sshTerminal: {}, readSshHost: read });
+	useSshRead.setState({ current: ca, connections: { [hostId]: ca, [hostB]: cb }, saved: [{ ...first, hostId }, { ...second, hostId: hostB }] });
+	terminalState.state = "attached";
+	const tree = () => <><SshSidebar catalogReady={false}/><SshProjects hostId={hostId} project="p" session="same"/></>;
+	const view = render(tree());
+	expect(await screen.findByTestId("ssh-xterm")).toBeInTheDocument();
+	expect(screen.getByRole("button", { name: "Enable input" })).toBeInTheDocument();
+	fireEvent.click(screen.getByRole("button", { name: "Enable input" }));
+	terminalState.state = state;
+	view.rerender(tree());
+	await waitFor(() => expect(screen.queryByTestId("ssh-xterm")).not.toBeInTheDocument());
+	expect(screen.getAllByText("Unknown").length).toBeGreaterThanOrEqual(2);
+	expect(screen.getByText("Working")).toBeInTheDocument(); // Unaffected host B.
+	expect(screen.queryByRole("button", { name: "Enable input" })).not.toBeInTheDocument();
+	expect(screen.queryByRole("button", { name: "Open terminal" })).not.toBeInTheDocument();
+	expect(useSshRead.getState().connections[hostId].snapshot).toBe(a);
+	expect(useSshRead.getState().connections[hostId].checkedAt).toBe(123);
+	expect(useSshRead.getState().connections[hostB]).toBe(cb);
+	expect(read).not.toHaveBeenCalled(); // Evidence loss is not a host probe.
+	terminalState.state = "connecting";
+	const now = vi.spyOn(Date,"now").mockReturnValue(123);
+	try { fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+		await waitFor(() => expect(read).toHaveBeenCalledExactlyOnceWith(first, hostId));
+		expect(await screen.findByRole("button", { name: "Open terminal" })).toBeInTheDocument();
+		expect(screen.queryByTestId("ssh-xterm")).not.toBeInTheDocument();
+		expect(useSshRead.getState().connections[hostId].checkedAt).toBe(123);
+		expect(useSshRead.getState().connections[hostId]).not.toBe(ca);
+		fireEvent.click(screen.getByRole("button", { name: "Open terminal" }));
+		expect(await screen.findByTestId("ssh-xterm")).toBeInTheDocument();
+		expect(screen.getByText("Read-only view of this session's terminal. Typing is disabled.")).toBeInTheDocument();
+		expect(screen.queryByRole("button", { name: "Enable input" })).not.toBeInTheDocument(); // Same consumed grant, no replay.
+	} finally { now.mockRestore(); }
+});
+
+it("retires the still-active pane after a newer equal-time snapshot without invalidating new worker facts", async () => {
+	const first = { ...target, profile: "pilot" as const };
+	const grant = { session: "same", generation: "g1", grantId: "grant1", expiresAt: new Date(Date.now()+60_000).toISOString() };
+	const a: HostSnapshot = { hostId, apiVersion: 1, projects: [{ id: "p", name: "P" }], sessions: [{ id: "same", projectId: "p", statusReadiness: "ready", status: "working", isTerminated: false, activity: { state: "active" }, interactive: grant }] };
+	const old = { target: first, snapshot: a, checkedAt: 123 };
+	const fresh = { target: first, snapshot: { ...a, sessions: a.sessions.map(s => ({ ...s })) }, checkedAt: 123 };
+	const read = vi.fn();
+	vi.stubGlobal("ao", { sshTerminal: {}, readSshHost: read });
+	useSshRead.setState({ current: old, connections: { [hostId]: old } });
+	terminalState.state = "attached";
+	const tree = () => <SshProjects hostId={hostId} project="p" session="same"/>;
+	const view = render(tree());
+	expect(await screen.findByTestId("ssh-xterm")).toBeInTheDocument();
+	fireEvent.click(screen.getByRole("button", { name: "Enable input" }));
+	expect(screen.getByText("Verified interactive input")).toBeInTheDocument();
+	act(() => useSshRead.setState({ current: fresh, connections: { [hostId]: fresh } }));
+	expect(screen.getByTestId("ssh-xterm")).toBeInTheDocument();
+	terminalState.state = "error";
+	view.rerender(tree());
+	await waitFor(() => expect(screen.queryByTestId("ssh-xterm")).not.toBeInTheDocument());
+	expect(screen.getByText("Working")).toBeInTheDocument(); // The newer observation is still authoritative.
+	expect(screen.queryByText("Unknown")).not.toBeInTheDocument();
+	expect(useSshRead.getState().connections[hostId]).toBe(fresh);
+	expect(useSshRead.getState().connections[hostId].snapshot).toBe(fresh.snapshot);
+	expect(read).not.toHaveBeenCalled();
+	expect(screen.queryByRole("button", { name: "Enable input" })).not.toBeInTheDocument();
+	expect(screen.queryByText("Verified interactive input")).not.toBeInTheDocument();
+	terminalState.state = "connecting";
+	fireEvent.click(screen.getByRole("button", { name: "Open terminal" }));
+	expect(await screen.findByTestId("ssh-xterm")).toBeInTheDocument();
+	expect(screen.getByText("Read-only view of this session's terminal. Typing is disabled.")).toBeInTheDocument();
+	expect(screen.queryByRole("button", { name: "Enable input" })).not.toBeInTheDocument();
 });

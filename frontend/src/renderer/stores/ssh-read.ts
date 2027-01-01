@@ -1,7 +1,8 @@
 import { create } from "zustand";
 import type { HostSnapshot, SshCatalogEntry, SshHostFailure, SshTarget } from "../../shared/host-snapshot";
+import { invalidateWorkerTerminal, type RemoteWorkerTerminalBinding } from "../lib/remote-worker-terminal-invalidation";
 
-export type SshRead = { target: SshTarget; snapshot: HostSnapshot; checkedAt: number };
+export type SshRead = { target: SshTarget; snapshot: HostSnapshot; checkedAt: number; invalidatedTerminalWorkerIds?: readonly string[] };
 export type SshReadState = {
 	current: SshRead | null;
 	saved: SshCatalogEntry[];
@@ -13,6 +14,22 @@ export const useSshRead = create<SshReadState>(() => ({ current: null, saved: []
 const endpointKey = (target: SshTarget) => `${target.user}@${target.host.toLowerCase()}:${target.port}`;
 export const targetForHost = ({ host, port, user, profile }: SshCatalogEntry): SshTarget => ({ host, port, user, ...(profile !== undefined && { profile }) });
 export const sshConnection = (state: SshReadState, hostId: string) => state.connections[hostId] ?? (state.current?.snapshot.hostId === hostId ? state.current : undefined);
+
+// Publish only a view marker; the raw verified observation is never rewritten.
+export function invalidateSshWorkerTerminal(active: RemoteWorkerTerminalBinding | undefined, evidence: RemoteWorkerTerminalBinding): boolean {
+	let invalidated = false;
+	useSshRead.setState(state => {
+		const previous = sshConnection(state, evidence.hostId);
+		const next = invalidateWorkerTerminal(active, evidence, previous);
+		if (!next) return state;
+		invalidated = true;
+		return {
+			connections: { ...state.connections, [evidence.hostId]: next },
+			current: state.current === previous ? next : state.current,
+		};
+	});
+	return invalidated;
+}
 
 let sequence = 0;
 let listGeneration = 0;
