@@ -93,8 +93,8 @@ func readLocalSnapshot(ctx context.Context, expected string, read func(context.C
 					}
 				}
 			}
-			if sshShellAvailable(ctx, expected, read) {
-				result.Shells = []snapshotShell{{ID: sshShellAlias(expected)}}
+			if shell := sshShellSnapshot(ctx, expected, read); shell != nil {
+				result.Shells = []snapshotShell{*shell}
 			}
 			break
 		}

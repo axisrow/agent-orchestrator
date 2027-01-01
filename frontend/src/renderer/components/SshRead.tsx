@@ -183,28 +183,28 @@ export function SshSidebar({ localConfigured = true, catalogReady = true }: { lo
 
 type InputEnd = "expired" | "ended";
 
-function SshTerminal({ target, session, manual, shell = false, interactive = false, inputExpiresAt, onInputEnd }: {
-	target: SshTarget; session: string; manual: boolean; shell?: boolean; interactive?: boolean;
+function SshTerminal({ target, session, manual, shell = false, interactive = false, shellInput = false, inputExpiresAt, onInputEnd }: {
+	target: SshTarget; session: string; manual: boolean; shell?: boolean; interactive?: boolean; shellInput?: boolean;
 	inputExpiresAt?: string; onInputEnd?: (reason: InputEnd) => void;
 }) {
 	const { t } = useTranslation();
 	const bridge = window.ao?.sshTerminal;
 	if (!bridge) return <p className="p-6" role="alert">{t("home.sshTerminalUnavailable")}</p>;
-	return <SshAttachment target={target} session={session} manual={manual} shell={shell} interactive={interactive} inputExpiresAt={inputExpiresAt} onInputEnd={onInputEnd} bridge={bridge} refused={t("home.sshTerminalUnavailable")}
+	return <SshAttachment target={target} session={session} manual={manual} shell={shell} interactive={interactive} shellInput={shellInput} inputExpiresAt={inputExpiresAt} onInputEnd={onInputEnd} bridge={bridge} refused={t("home.sshTerminalUnavailable")}
 		unreachable={t("home.sshTerminalUnreachable")} />;
 }
 
-function SshAttachment({ target, session, manual, shell, interactive, inputExpiresAt, onInputEnd, bridge, refused, unreachable }: {
-	target: SshTarget; session: string; manual: boolean; shell: boolean; interactive: boolean; bridge: SshTerminalBridge; refused: string; unreachable: string;
+function SshAttachment({ target, session, manual, shell, interactive, shellInput, inputExpiresAt, onInputEnd, bridge, refused, unreachable }: {
+	target: SshTarget; session: string; manual: boolean; shell: boolean; interactive: boolean; shellInput: boolean; bridge: SshTerminalBridge; refused: string; unreachable: string;
 	inputExpiresAt?: string; onInputEnd?: (reason: InputEnd) => void;
 }) {
 	const { t } = useTranslation();
 	const theme = useResolvedTheme();
 	const createMux = useCallback(() => createTerminalMux(
-		"ssh", sshTerminalSocket(bridge, target, session, refused, unreachable, manual, shell, interactive) as unknown as typeof WebSocket,
-	), [bridge, target, session, manual, shell, interactive, refused, unreachable]);
+		"ssh", sshTerminalSocket(bridge, target, session, refused, unreachable, manual, shell, interactive, shellInput) as unknown as typeof WebSocket,
+	), [bridge, target, session, manual, shell, interactive, shellInput, refused, unreachable]);
 	const { attach, state, error } = useTerminalSession(undefined, {
-		daemonReady: true, readOnly: !manual && !interactive, manualInputOnly: interactive, shellTerminalHandleId: session, createMux,
+		daemonReady: true, readOnly: !manual && !interactive && !shellInput, manualInputOnly: interactive || shellInput, shellTerminalHandleId: session, createMux,
 		// SSH, the host and its daemon all answer before the pane opens.
 		openTimeoutMs: 15000,
 	});
@@ -225,7 +225,7 @@ function SshAttachment({ target, session, manual, shell, interactive, inputExpir
 	// Never renew a consumed grant. Drop this attachment at its known expiry or
 	// the first refusal/disconnect, and let the parent return to read-only.
 	useEffect(() => {
-		if (!interactive || !inputExpiresAt || !onInputEnd) return;
+		if ((!interactive && !shellInput) || !inputExpiresAt || !onInputEnd) return;
 		const expiresAt = Date.parse(inputExpiresAt);
 		const remaining = expiresAt - Date.now();
 		if (!Number.isFinite(remaining) || remaining <= 0) {
@@ -238,7 +238,7 @@ function SshAttachment({ target, session, manual, shell, interactive, inputExpir
 		}
 		const timeout = window.setTimeout(() => onInputEnd("expired"), remaining);
 		return () => window.clearTimeout(timeout);
-	}, [interactive, inputExpiresAt, onInputEnd, state]);
+	}, [interactive, shellInput, inputExpiresAt, onInputEnd, state]);
 	const notice = state === "error"
 		? t("terminal.error", { error: error ?? t("terminal.connectionFailed") })
 		: state === "reattaching" ? t("terminal.reattaching")
@@ -248,10 +248,10 @@ function SshAttachment({ target, session, manual, shell, interactive, inputExpir
 		<div className="terminal-surface relative min-h-0 flex-1 pl-2">
 			<LazyChunkBoundary>
 				<Suspense fallback={null}>
-					<XtermTerminal theme={theme} ariaLabel={t("terminal.sessionAria")} onReady={setTerminal} focusRequested={manual || (interactive && state === "attached")} />
+					<XtermTerminal theme={theme} ariaLabel={t("terminal.sessionAria")} onReady={setTerminal} focusRequested={manual || ((interactive || shellInput) && state === "attached")} />
 				</Suspense>
 			</LazyChunkBoundary>
-			{interactive && state === "attached" && <p role="status" className="absolute top-2 right-3 rounded bg-muted px-2 py-1 text-xs text-foreground">{t("home.sshInteractiveReady")}</p>}
+			{(interactive || shellInput) && state === "attached" && <p role="status" className="absolute top-2 right-3 rounded bg-muted px-2 py-1 text-xs text-foreground">{t("home.sshInteractiveReady")}</p>}
 			{notice && <p role="status" className="absolute bottom-3 left-4 rounded bg-muted px-3 py-2 text-sm text-foreground">{notice}</p>}
 		</div>
 	);
@@ -268,6 +268,24 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 	const [inputGrant, setInputGrant] = useState<string>();
 	const [consumedInput, setConsumedInput] = useState<string>();
 	const [inputEnd, setInputEnd] = useState<InputEnd>();
+	const [shellApproval, setShellApproval] = useState<{ connection: SshRead; alias: string; expiresAt: string }>();
+	const [shellConsumed, setShellConsumed] = useState<string>();
+	const [shellWarning, setShellWarning] = useState(false);
+	const [shellEnd, setShellEnd] = useState<InputEnd>();
+	const shellAttempt = useRef(0);
+	// Changing the selected route or verified snapshot disarms any unanswered
+	// warning and closes that connection-scoped shell input grant.
+	useEffect(() => {
+		setShellApproval(undefined); setShellConsumed(undefined); setShellWarning(false); setShellEnd(undefined);
+		return () => {
+			++shellAttempt.current;
+			if (current) window.ao?.sshTerminal?.cancelShellInput?.(current.target);
+		};
+	}, [hostId, session, project, current]);
+	const onShellInputEnd = useCallback((reason: InputEnd) => {
+		if (current) window.ao?.sshTerminal?.cancelShellInput?.(current.target);
+		setShellApproval(undefined); setShellEnd(reason);
+	}, [current]);
 	useEffect(() => { setInputGrant(undefined); setConsumedInput(undefined); setInputEnd(undefined); setManualWorker(undefined); setSettings(false); setTaskError(undefined); }, [hostId, session]);
 	const onInputEnd = useCallback((reason: InputEnd) => { setInputGrant(undefined); setInputEnd(reason); }, []);
 	const [settings, setSettings] = useState(false);
@@ -292,6 +310,24 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 	const manual = !session && !!manualWorker;
 	const worker = session ?? manualWorker;
 	const shell = !manual && !project && !!snapshot.shells?.some(s => s.id === worker);
+	const shellDescriptor = shell ? snapshot.shells?.find(s => s.id === worker) : undefined;
+	const shellInput = !!shellDescriptor?.inputGeneration && !!shellApproval && shellApproval.connection === current && shellApproval.alias === worker;
+	const shellKey = shellDescriptor?.inputGeneration ? JSON.stringify([hostId, worker, shellDescriptor.inputGeneration, current.checkedAt]) : undefined;
+	const canEnableShell = !!shellKey && shellConsumed !== shellKey && !shellWarning && target.profile === "windows-pilot" && !!window.ao?.sshTerminal?.authorizeShellInput;
+	async function enableShellInput() {
+		if (!canEnableShell || !current || !worker || !shellKey || !window.ao?.sshTerminal?.authorizeShellInput) return;
+		const request = ++shellAttempt.current;
+		setShellWarning(true); setShellEnd(undefined);
+		try {
+			const accepted = await window.ao.sshTerminal.authorizeShellInput(target, worker);
+			if (request !== shellAttempt.current || sshConnection(useSshRead.getState(), hostId) !== current) return;
+			if (accepted) {
+				setShellConsumed(shellKey);
+				setShellApproval({ connection: current, alias: worker, expiresAt: new Date(Date.now() + 60 * 60_000).toISOString() });
+			}
+		} catch { if (request === shellAttempt.current) setShellEnd("ended"); }
+		finally { if (request === shellAttempt.current) setShellWarning(false); }
+	}
 	const taskProject = snapshot.taskProject && (!project || project === snapshot.taskProject) ? snapshot.taskProject : undefined;
 	async function startTask() {
 		if (taskPending.current || !taskProject || !window.ao?.sshTask || !current) return;
@@ -347,11 +383,13 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 					<Button variant="outline" onClick={() => {
 						setManualWorker(undefined);
 						setInputGrant(undefined);
+						if (shell) onShellInputEnd("ended");
 						void navigate(destination(hostId, project));
 					}}>{t("home.sshTerminalBack")}</Button>
-					<span className="truncate font-mono text-xs">{target.user}@{target.host}:{target.port} · {shell ? t("home.sshQaShell") : worker}</span>
+					<span className="truncate font-mono text-xs">{target.user}@{target.host}:{target.port} · {shell ? t(shellInput ? "terminal.sessionAria" : "home.sshQaShell") : worker}</span>
 					{!manual && !shell && selectedWorker && <WorkerState session={selectedWorker} checkedAt={current.checkedAt} compact />}
-					<span className="ml-auto text-muted-foreground">{manual ? t("home.sshManual") : interactive ? t("home.sshInteractiveHint") : t("home.sshTerminalHint")}</span>
+					<span className="ml-auto text-muted-foreground">{manual ? t("home.sshManual") : interactive ? t("home.sshInteractiveHint") : shellInput ? null : t("home.sshTerminalHint")}</span>
+					{shell && (shellInput ? <Button variant="outline" onClick={() => onShellInputEnd("ended")}>{t("home.sshDisableInput")}</Button> : canEnableShell && <Button variant="outline" onClick={() => void enableShellInput()}>{t("home.sshEnableInput")}</Button>)}
 					{interactive ? <Button variant="outline" onClick={() => setInputGrant(undefined)}>{t("home.sshDisableInput")}</Button> : canEnable && <Button variant="outline" onClick={(event) => {
 						// The explicit handoff may release this button only. xterm's
 						// existing autofocus guard still protects other controls/dialogs.
@@ -365,8 +403,9 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 					{inputEnd && <p role="status">{t(inputEnd === "expired" ? "home.sshInputExpired" : "home.sshInputEnded")}</p>}
 					{!canEnable && <p>{t("home.sshInputGrantHelp")}</p>}
 				</div>}
-				<SshTerminal key={JSON.stringify([target, worker, manual, interactive])} target={target} session={worker} manual={manual} shell={shell} interactive={interactive}
-					inputExpiresAt={grant?.expiresAt} onInputEnd={onInputEnd} />
+				{shell && !shellInput && shellEnd && <p role="status" className="border-b px-4 py-2 text-xs">{t(shellEnd === "expired" ? "home.sshInputExpired" : "home.sshInputEnded")}</p>}
+				<SshTerminal key={JSON.stringify([target, worker, manual, interactive, shellInput])} target={target} session={worker} manual={manual} shell={shell} interactive={interactive} shellInput={shellInput}
+					inputExpiresAt={shellInput ? shellApproval?.expiresAt : grant?.expiresAt} onInputEnd={shellInput ? onShellInputEnd : onInputEnd} />
 			</main>
 		);
 	}
