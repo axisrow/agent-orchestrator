@@ -93,7 +93,16 @@ export interface SshCatalogEntry extends SshTarget {
 }
 
 export type ListSshHosts = () => Promise<SshCatalogEntry[] | null>;
-export type SshHostFailure = "agent-unavailable" | "catalog-unavailable" | "identity-mismatch" | "unverified";
+// Only the main process can construct one of these from an exact, bounded
+// locally recognized OpenSSH diagnostic. Details is canonical text, not stderr.
+export interface SshFailureDiagnostic {
+	kind: "diagnostic";
+	stage: "ssh-keygen" | "ssh";
+	exitCode: 1 | 255;
+	details: string;
+}
+
+export type SshHostFailure = "agent-unavailable" | "catalog-unavailable" | "identity-mismatch" | "unverified" | SshFailureDiagnostic;
 export type ReadSshHost = (target: SshTarget, expectedHostId?: string, label?: string) => Promise<HostSnapshot | null>;
 
 export type EndpointInput = components["schemas"]["SetAgentEndpointRequest"];

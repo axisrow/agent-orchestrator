@@ -36,14 +36,17 @@ export function disconnectSsh(hostId?: string) {
 	if (hostId === undefined) {
 		cancelSshRead();
 		window.ao?.disconnectSsh?.();
-		useSshRead.setState({ current: null, connections: {}, stale: {} });
+		useSshRead.setState({ current: null, connections: {}, stale: {}, failures: {} });
 		return;
 	}
 	const state = useSshRead.getState();
 	const saved = state.saved.find(e => e.hostId === hostId);
 	const target = sshConnection(state, hostId)?.target ?? (saved && targetForHost(saved));
 	if (target) { pending.delete(endpointKey(target)); window.ao?.disconnectSsh?.(target); }
-	useSshRead.setState(s => removeConnection(s, hostId));
+	useSshRead.setState(s => {
+		const failures = { ...s.failures }; delete failures[hostId];
+		return { ...removeConnection(s, hostId), failures };
+	});
 }
 
 export async function forgetSsh(hostId: string) {
@@ -64,12 +67,16 @@ export function selectSshHost(hostId: string) {
 	if (current) useSshRead.setState({ current });
 }
 
-export async function readSsh(target: SshTarget, expectedHostId?: string, label?: string) {
+export async function readSsh(target: SshTarget, expectedHostId?: string, label?: string, onFailure?: (failure: SshHostFailure) => void) {
 	const key = endpointKey(target), request = ++sequence;
 	pending.set(key, request);
 	const state = useSshRead.getState();
 	const saved = state.saved.find(e => endpointKey(targetForHost(e)) === key);
 	const expected = expectedHostId ?? saved?.hostId;
+	if (expected && state.failures[expected]) useSshRead.setState(s => {
+		const failures = { ...s.failures }; delete failures[expected];
+		return { failures };
+	});
 	const read = window.ao?.readSshHost;
 	const snapshot = await (label !== undefined ? read?.(target, expected, label) : expected === undefined ? read?.(target) : read?.(target, expected))?.catch(() => null);
 	if (pending.get(key) !== request) return undefined;
@@ -86,6 +93,7 @@ export async function readSsh(target: SshTarget, expectedHostId?: string, label?
 			if (previous && s.saved.some(e => e.hostId === expected)) next.stale[expected] = previous;
 			return { ...next, failures: { ...s.failures, [expected]: failure } };
 		});
+		onFailure?.(failure);
 		return null;
 	}
 	pending.delete(key);

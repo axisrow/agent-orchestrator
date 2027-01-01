@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import type { IpcMain, IpcMainEvent, WebContents } from "electron";
-import { isQaShellId, hasRemoteWorkerAuthority, remoteWorkerEnded, type EndpointReply, type EndpointRequest, type HostSnapshot, type ManualClaudeTarget, type RemoteInputTarget, type SshTarget, type SshTaskReply, type SshCatalogEntry, type SshHostFailure } from "../shared/host-snapshot";
+import { isQaShellId, hasRemoteWorkerAuthority, remoteWorkerEnded, type EndpointReply, type EndpointRequest, type HostSnapshot, type ManualClaudeTarget, type RemoteInputTarget, type SshTarget, type SshTaskReply, type SshCatalogEntry, type SshHostFailure, type SshFailureDiagnostic } from "../shared/host-snapshot";
 import { terminalReadOnlyFromEnv } from "../shared/launch-env";
 import { verifiedSnapshot } from "./verified-snapshot";
 
@@ -87,13 +87,56 @@ export function snapshotInvocation(target: SshTarget) {
 }
 
 class SshAgentUnavailable extends Error {}
+class SshDiagnostic extends Error {
+	constructor(readonly failure: SshFailureDiagnostic) { super(failure.details); }
+}
+
+// Recognize only exact known OpenSSH lines for this selected target. A remote
+// process can write arbitrary stderr, so mixed, oversized, blank/unknown SSH
+// diagnostics stay generic. Never forward raw stderr, stdout, error.message,
+// argv, environment, key fingerprints or home paths.
+function sshDiagnostic(error: unknown, stage: SshFailureDiagnostic["stage"], target: SshTarget, knownHosts: string): SshDiagnostic | undefined {
+	if (!error || typeof error !== "object") return;
+	const { code, stderr } = error as { code?: unknown; stderr?: unknown };
+	if (typeof stderr !== "string" || stderr.length > 4096 || Buffer.byteLength(stderr, "utf8") > 4096 || (code !== 1 && code !== 255)) return;
+	const lines = stderr.split(/\r?\n/).filter(line => line.length !== 0);
+	let details: string | undefined;
+	if (stage === "ssh-keygen") {
+		if (code === 1 && !stderr.trim()) details = "Host key not found in ~/.ssh/known_hosts.";
+		else if (code === 255 && lines.length === 1) {
+			for (const reason of ["No such file or directory", "Permission denied"]) {
+				if (lines[0] === `Cannot stat ${knownHosts}: ${reason}`) details = `Cannot stat ~/.ssh/known_hosts: ${reason}`;
+			}
+		}
+	} else if (code === 255) {
+		const banner = "Connection timed out during banner exchange";
+		const timedOut = `Connection to ${target.host} port ${target.port} timed out`;
+		if (lines.length === 2 && lines[0] === banner && lines[1] === timedOut) details = `${banner}\n${timedOut}`;
+		else if (lines.length === 1) {
+			const allowed = [
+				timedOut,
+				"Host key verification failed.",
+				`${target.user}@${target.host}: Permission denied (publickey).`,
+				...["Operation timed out", "Connection timed out", "Connection refused", "No route to host", "Network is unreachable", "Operation not permitted"].map(reason =>
+					`ssh: connect to host ${target.host} port ${target.port}: ${reason}`),
+				...["nodename nor servname provided, or not known", "Name or service not known", "Temporary failure in name resolution"].map(reason =>
+					`ssh: Could not resolve hostname ${target.host}: ${reason}`),
+			];
+			details = allowed.find(canonical => canonical === lines[0]);
+		}
+	}
+	return details ? new SshDiagnostic({ kind: "diagnostic", stage, exitCode: code, details }) : undefined;
+}
 
 export async function readViaSsh(target: SshTarget, invoke = execute) {
-	const { keyCheck, options, args } = snapshotInvocation(target);
+	const { keyCheck, options, args, knownHosts } = snapshotInvocation(target);
 	if (!options.env.SSH_AUTH_SOCK) throw new SshAgentUnavailable("SSH agent unavailable");
-	await invoke("/usr/bin/ssh-keygen", keyCheck, options);
-	const { stdout } = await invoke("/usr/bin/ssh", args, options);
-	return stdout;
+	try { await invoke("/usr/bin/ssh-keygen", keyCheck, options); }
+	catch (error) { throw sshDiagnostic(error, "ssh-keygen", target, knownHosts) ?? error; }
+	try {
+		const { stdout } = await invoke("/usr/bin/ssh", args, options);
+		return stdout;
+	} catch (error) { throw sshDiagnostic(error, "ssh", target, knownHosts) ?? error; }
 }
 
 type TerminalProcess = {
@@ -227,7 +270,7 @@ export function createSshBridge(run = readViaSsh, catalog?: SharedSshCatalog, lo
 	const failures = new Map<string, SshHostFailure>();
 	const busy = new Set<string>();
 	let sequence = 0;
-	const invalidate = (key: string) => { generations.set(key, ++sequence); selections.delete(key); };
+	const invalidate = (key: string) => { generations.set(key, ++sequence); selections.delete(key); failures.delete(key); };
 	const disconnect = (target?: unknown) => {
 		if (target === undefined) { for (const key of generations.keys()) invalidate(key); return; }
 		if (isTrustedSshTarget(target)) invalidate(targetKey(target));
@@ -264,6 +307,7 @@ export function createSshBridge(run = readViaSsh, catalog?: SharedSshCatalog, lo
 	const read = async (target: unknown, requestedHostId?: unknown, label?: unknown) => {
 		if (!isTrustedSshTarget(target) || !validLabel(label) || (requestedHostId !== undefined && (typeof requestedHostId !== "string" || !hostIdPattern.test(requestedHostId)))) return null;
 		const key = targetKey(target), identityKey = pinKey(target);
+		failures.delete(key);
 		if (!catalog && requestedHostId !== undefined && pins.get(identityKey) !== requestedHostId) return null;
 		if (busy.has(identityKey)) return null;
 		invalidate(key);
@@ -284,7 +328,7 @@ export function createSshBridge(run = readViaSsh, catalog?: SharedSshCatalog, lo
 			}
 			let raw: string;
 			try { raw = await run(target); } catch (error) {
-				return fail(error instanceof SshAgentUnavailable ? "agent-unavailable" : "unverified");
+				return fail(error instanceof SshAgentUnavailable ? "agent-unavailable" : error instanceof SshDiagnostic ? error.failure : "unverified");
 			}
 			if (!active()) return null;
 			let data: HostSnapshot;

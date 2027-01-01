@@ -222,3 +222,14 @@ it("never opens the terminal or displays input instructions for a known ended wo
  expect(screen.queryByRole("button",{name:"Enable input"})).not.toBeInTheDocument();
  expect(open).not.toHaveBeenCalled(); expect(terminalState.attach).not.toHaveBeenCalled();
 });
+
+it("shows a disconnected host's own safe diagnostic in Details without attaching another host",()=>{
+ const other={...target,host:"other.invalid",profile:"pilot" as const,hostId:"h_22222222-2222-2222-2222-222222222222",label:"Other"};
+ const details=`ssh: connect to host ${target.host} port ${target.port}: Connection refused`;
+ useSshRead.setState({saved:[{...target,hostId,label:"Windows"},other],failures:{[hostId]:{kind:"diagnostic",stage:"ssh",exitCode:255,details},[other.hostId]:"unverified"}});
+ render(<SshSidebar catalogReady={false}/>);
+ const row=screen.getByRole("button",{name:"Windows"}).closest("[data-ssh-host-id]")!;
+ expect(within(row as HTMLElement).getByText("Show details")).toBeInTheDocument();
+ expect(within(row as HTMLElement).getByText(details)).toBeInTheDocument();
+ expect(within(screen.getByRole("button",{name:"Other"}).closest("[data-ssh-host-id]")! as HTMLElement).queryByText(details)).not.toBeInTheDocument();
+});

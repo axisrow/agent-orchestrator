@@ -29,6 +29,19 @@ const sshFailureKey = (reason: SshHostFailure | undefined) => reason === "agent-
 	: reason === "catalog-unavailable" ? "remote.sshSavedCatalogUnavailable" as const : "home.sshTerminalUnreachable" as const;
 const hostLabel = (entry: SshCatalogEntry) => entry.label || `${entry.user}@${entry.host}:${entry.port}`;
 
+function SshFailureNotice({ failure, role, expand = false }: { failure: SshHostFailure; role: "alert" | "status"; expand?: boolean }) {
+	const { t } = useTranslation();
+	const diagnostic = typeof failure === "object" && failure.kind === "diagnostic" ? failure : undefined;
+	return <div role={role} className="space-y-1">
+		<p>{t(diagnostic ? "remote.sshSavedUnverified" : sshFailureKey(failure))}</p>
+		{diagnostic && <details open={expand || undefined}>
+			<summary className="cursor-pointer text-muted-foreground">{t("daemon.showDetails")}</summary>
+			<p className="text-xs text-muted-foreground">{t("daemon.details.code", { code:`${diagnostic.stage} (${diagnostic.exitCode})` })}</p>
+			<p className="whitespace-pre-line break-all font-mono text-xs">{diagnostic.details}</p>
+		</details>}
+	</div>;
+}
+
 export function SshForm() {
 	const { t } = useTranslation();
 	const navigate = useNavigate();
@@ -41,12 +54,11 @@ export function SshForm() {
 	async function connect(target: SshTarget, expectedHostId?: string, label?: string) {
 		if (busy) return;
 		setBusy(true); setError(null); pendingTarget.current = target;
-		const data = await readSsh(target, expectedHostId, label);
+		const data = await readSsh(target, expectedHostId, label, setError);
 		pendingTarget.current = undefined;
 		if (data === undefined) return;
 		setBusy(false);
-		if (!data) setError(await window.ao?.sshHostFailure?.(target).catch(() => null) ?? "unverified");
-		else await navigate(destination(data.hostId));
+		if (data) await navigate(destination(data.hostId));
 	}
 	async function submit(event: FormEvent<HTMLFormElement>) {
 		event.preventDefault();
@@ -75,7 +87,7 @@ export function SshForm() {
 				<label className="flex items-center gap-2"><input type="radio" name="sshProfile" value="pilot" defaultChecked />{t("home.sshHostUnix")}</label>
 				<label className="flex items-center gap-2"><input type="radio" name="sshProfile" value="windows-pilot" />{t("home.sshHostWindows")}</label>
 			</fieldset>}
-			{error && <p role="alert">{t(sshFailureKey(error))}</p>}
+			{error && <SshFailureNotice failure={error} role="alert" expand />}
 			<Button type="submit" className="justify-self-start" disabled={busy}>{busy ? t("common.loading") : t("cloudCredential.connect")}</Button>
 		</form>
 	);
@@ -152,7 +164,7 @@ export function SshSidebar({ localConfigured = true, catalogReady = true }: { lo
 					{grouped ? <button className="flex min-w-0 flex-1 items-center gap-1 rounded px-1 py-1 text-left hover:bg-muted" aria-expanded={opened} onClick={() => toggle(entry.hostId)}>{opened ? <ChevronDown size={16}/> : <ChevronRight size={16}/>}<span className="truncate">{label}</span></button> : <button className="min-w-0 flex-1 truncate rounded px-1 py-1 text-left hover:bg-muted" onClick={() => void connect(entry)}>{label}</button>}
 					<span className="text-xs text-muted-foreground">{connecting.has(entry.hostId) ? t("common.loading") : connection ? t("remote.sshSavedOnline") : failure ? t("remote.sshSavedUnverified") : t("remote.sshSavedDisconnected")}</span>
 				</div>}
-				{failure && <p className="text-xs text-error" role="status">{t(sshFailureKey(failure))}</p>}
+				{failure && <div className="text-xs text-error"><SshFailureNotice failure={failure} role="status" /></div>}
 				{(!grouped || opened) && <>
 					<div className="flex flex-wrap gap-1">
 						{connection ? <><Button size="sm" variant="outline" onClick={() => void connect(entry)}>{t("remote.host")}</Button><Button size="sm" variant="outline" onClick={() => disconnectSsh(entry.hostId)}>{t("home.sshDisconnect")}</Button></> : <Button size="sm" variant="outline" disabled={connecting.has(entry.hostId)} onClick={() => void connect(entry)}>{t("cloudCredential.connect")}</Button>}

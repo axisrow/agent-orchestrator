@@ -84,3 +84,43 @@ it("retains only stale display rows during failure, restores same host, and igno
  expect(await readA).toBeUndefined();expect((await readB)?.hostId).toBe("b");
  } finally {window.ao=original;disconnectSsh();}
  });
+
+it("delivers one current diagnostic callback and suppresses a late lookup after cancellation",async()=>{
+ const target={host:"first.invalid",port:22,user:"fixture",profile:"pilot" as const};
+ const diagnostic={kind:"diagnostic",stage:"ssh",exitCode:255,details:"ssh: connect to host first.invalid port 22: Connection refused"} as const;
+ const late=Promise.withResolvers<typeof diagnostic>();
+ const original=window.ao,onFailure=vi.fn();
+ const sshHostFailure=vi.fn().mockResolvedValueOnce(diagnostic).mockReturnValueOnce(late.promise);
+ try {
+  window.ao={...original!,readSshHost:vi.fn(async()=>null),sshHostFailure};
+  expect(await readSsh(target,undefined,undefined,onFailure)).toBeNull();
+  expect(onFailure).toHaveBeenCalledExactlyOnceWith(diagnostic);
+  expect(sshHostFailure).toHaveBeenCalledTimes(1);
+  expect(useSshRead.getState().current).toBeNull();
+  onFailure.mockClear();
+  const retry=readSsh(target,undefined,undefined,onFailure);
+  await vi.waitFor(()=>expect(sshHostFailure).toHaveBeenCalledTimes(2));
+  cancelSshRead(target);
+  late.resolve(diagnostic);
+  expect(await retry).toBeUndefined();
+  expect(onFailure).not.toHaveBeenCalled();
+ } finally {window.ao=original;disconnectSsh();}
+});
+
+it("clears only the retried/disconnected host diagnostic without losing another host's failure",async()=>{
+ const a={host:"a.invalid",port:22,user:"fixture",profile:"pilot" as const},b={...a,host:"b.invalid"};
+ const fail=(host:string)=>({kind:"diagnostic",stage:"ssh",exitCode:255,details:`ssh: connect to host ${host} port 22: Connection refused`} as const);
+ const pending=Promise.withResolvers<null>(),original=window.ao,callback=vi.fn();
+ try {
+  useSshRead.setState({saved:[{...a,hostId:"a"},{...b,hostId:"b"}],failures:{a:fail(a.host),b:fail(b.host)}});
+  window.ao={...original!,readSshHost:vi.fn().mockReturnValueOnce(pending.promise),sshHostFailure:vi.fn(async()=>fail(a.host))};
+  const retry=readSsh(a,"a",undefined,callback);
+  expect(useSshRead.getState().failures.a).toBeUndefined();
+  expect(useSshRead.getState().failures.b).toEqual(fail(b.host));
+  disconnectSsh("a");pending.resolve(null);expect(await retry).toBeUndefined();
+  expect(callback).not.toHaveBeenCalled();
+  expect(useSshRead.getState().failures.a).toBeUndefined();
+  expect(useSshRead.getState().failures.b).toEqual(fail(b.host));
+  disconnectSsh();expect(useSshRead.getState().failures).toEqual({});
+ } finally {window.ao=original;disconnectSsh();useSshRead.setState({saved:[],failures:{}});}
+});

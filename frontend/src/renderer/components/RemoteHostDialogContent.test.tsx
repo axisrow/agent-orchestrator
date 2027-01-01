@@ -146,3 +146,27 @@ it("shows a CLI-registered SSH host and selects its exact identity explicitly", 
 		expect(readSshHost).toHaveBeenCalledWith(target, hostId);
 	} finally { window.ao = previous; }
 });
+
+it("shows the exact recognized banner timeout once, then clears it on a generic retry",async()=>{
+ const previous=window.ao;
+ const details="Connection timed out during banner exchange\nConnection to 192.0.2.10 port 22 timed out";
+ const diagnostic={kind:"diagnostic",stage:"ssh",exitCode:255,details} as const;
+ const readSshHost=vi.fn(async()=>null),sshHostFailure=vi.fn().mockResolvedValueOnce(diagnostic).mockResolvedValueOnce("unverified");
+ try {
+  window.ao={...previous!,readSshHost,sshHostFailure};
+  openSetup(false);
+  fireEvent.change(screen.getByLabelText("Host"),{target:{value:"192.0.2.10"}});
+  fireEvent.change(screen.getByLabelText("User"),{target:{value:"fixture"}});
+  fireEvent.click(screen.getByRole("radio",{name:"Windows"}));
+  expect(sshHostFailure).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button",{name:"Connect"}));
+  expect(await screen.findByText(/Connection timed out during banner exchange/)).toBeVisible();
+  expect(screen.getByRole("alert")).toHaveTextContent("Connection to 192.0.2.10 port 22 timed out");
+  expect(screen.getByRole("alert")).not.toHaveTextContent(/trusted host key/i);
+  expect(sshHostFailure).toHaveBeenCalledTimes(1);
+  fireEvent.click(screen.getByRole("button",{name:"Connect"}));
+  await vi.waitFor(()=>expect(screen.queryByText(/Connection timed out during banner exchange/)).not.toBeInTheDocument());
+  expect(await screen.findByRole("alert")).toHaveTextContent("SSH");
+  expect(sshHostFailure).toHaveBeenCalledTimes(2);
+ } finally {window.ao=previous;}
+});

@@ -713,3 +713,121 @@ it("refuses direct ordinary IPC terminal open for known exited activity while re
  expect(await open(shell.event(),pilot,"s1")).toBeNull();
  expect(launch).not.toHaveBeenCalled();
 });
+
+it("reports only canonical selected-target SSH diagnostics, including the observed banner timeout", async () => {
+ vi.stubEnv("SSH_AUTH_SOCK","/fixture/agent");
+ try {
+  const invoke=vi.fn();
+  const bridge=createSshBridge(t=>readViaSsh(t,invoke));
+  const banner=`Connection timed out during banner exchange\nConnection to ${pilot.host} port ${pilot.port} timed out`;
+  const single=[
+   `ssh: connect to host ${pilot.host} port ${pilot.port}: Operation timed out`,
+   `ssh: connect to host ${pilot.host} port ${pilot.port}: Connection timed out`,
+   `ssh: connect to host ${pilot.host} port ${pilot.port}: Connection refused`,
+   `ssh: connect to host ${pilot.host} port ${pilot.port}: No route to host`,
+   `ssh: connect to host ${pilot.host} port ${pilot.port}: Network is unreachable`,
+   `ssh: connect to host ${pilot.host} port ${pilot.port}: Operation not permitted`,
+   `ssh: Could not resolve hostname ${pilot.host}: nodename nor servname provided, or not known`,
+   `ssh: Could not resolve hostname ${pilot.host}: Name or service not known`,
+   `ssh: Could not resolve hostname ${pilot.host}: Temporary failure in name resolution`,
+   `${pilot.user}@${pilot.host}: Permission denied (publickey).`,
+   "Host key verification failed.",
+   `Connection to ${pilot.host} port ${pilot.port} timed out`,
+  ];
+  for (const details of [banner,...single]) {
+   invoke.mockReset().mockResolvedValueOnce({stdout:"trusted",stderr:""}).mockRejectedValueOnce({code:255,stderr:details.replaceAll("\n","\r\n")+"\r\n",stdout:"PRIVATE",message:"PRIVATE argv"});
+   expect(await bridge.read(pilot)).toBeNull();
+   expect(bridge.getFailure(pilot)).toEqual({kind:"diagnostic",stage:"ssh",exitCode:255,details});
+   expect(invoke.mock.calls.map(x=>x[0])).toEqual(["/usr/bin/ssh-keygen","/usr/bin/ssh"]);
+  }
+  for(const stderr of ["", "PRIVATE", "x".repeat(4097), banner.replace(pilot.host,"wrong.invalid"), banner.replace(`port ${pilot.port}`,"port 65534"), "Connection timed out during banner exchange", single[0]+"\nPRIVATE", single[0]+"\nssh: connect to host other.invalid port 22: Connection refused"]) {
+   invoke.mockReset().mockResolvedValueOnce({stdout:"trusted",stderr:""}).mockRejectedValueOnce({code:255,stderr,stdout:"PRIVATE"});
+   expect(await bridge.read(pilot)).toBeNull();
+   expect(bridge.getFailure(pilot)).toBe("unverified");
+  }
+  invoke.mockReset().mockResolvedValueOnce({stdout:"trusted",stderr:""}).mockRejectedValueOnce({code:1,stderr:single[0]});
+  expect(await bridge.read(pilot)).toBeNull();expect(bridge.getFailure(pilot)).toBe("unverified");
+ } finally {vi.unstubAllEnvs();}
+});
+
+it("reports missing known_hosts evidence with redacted path and never probes the agent",async()=>{
+ vi.stubEnv("SSH_AUTH_SOCK","/fixture/agent");
+ try {
+  const invoke=vi.fn(),bridge=createSshBridge(t=>readViaSsh(t,invoke));
+  const knownHosts=snapshotInvocation(pilot).knownHosts;
+  for(const [code,stderr,details] of [
+   [255,`Cannot stat ${knownHosts}: No such file or directory\n`,"Cannot stat ~/.ssh/known_hosts: No such file or directory"],
+   [255,`Cannot stat ${knownHosts}: Permission denied\n`,"Cannot stat ~/.ssh/known_hosts: Permission denied"],
+   [1,"","Host key not found in ~/.ssh/known_hosts."],
+  ] as const){
+   invoke.mockReset().mockRejectedValueOnce({code,stderr,message:"PRIVATE",stdout:"PRIVATE"});
+   expect(await bridge.read(pilot)).toBeNull();
+   expect(bridge.getFailure(pilot)).toEqual({kind:"diagnostic",stage:"ssh-keygen",exitCode:code,details});
+   expect(invoke.mock.calls.map(x=>x[0])).toEqual(["/usr/bin/ssh-keygen"]);
+  }
+  invoke.mockReset().mockRejectedValueOnce({code:255,stderr:`Cannot stat /other/private: No such file or directory`});
+  expect(await bridge.read(pilot)).toBeNull();expect(bridge.getFailure(pilot)).toBe("unverified");
+  vi.stubEnv("SSH_AUTH_SOCK","");
+  invoke.mockClear();
+  expect(await bridge.read(pilot)).toBeNull();expect(bridge.getFailure(pilot)).toBe("agent-unavailable");expect(invoke).not.toHaveBeenCalled();
+ } finally {vi.unstubAllEnvs();}
+});
+
+it("clears diagnostics on retry/disconnect and fences late failures by exact target generation",async()=>{
+ vi.stubEnv("SSH_AUTH_SOCK","/fixture/agent");
+ try {
+  const invoke=vi.fn(),bridge=createSshBridge(t=>readViaSsh(t,invoke));
+  const other={...pilot,host:"other.invalid"};
+  const refused=(t:typeof pilot)=>`ssh: connect to host ${t.host} port ${t.port}: Connection refused`;
+  for(const t of [pilot,other]){
+   invoke.mockResolvedValueOnce({stdout:"trusted",stderr:""}).mockRejectedValueOnce({code:255,stderr:refused(t)});
+   expect(await bridge.read(t)).toBeNull();
+  }
+  expect(bridge.getFailure(pilot)).toMatchObject({details:refused(pilot)});
+  expect(bridge.getFailure(other)).toMatchObject({details:refused(other)});
+  const pending=Promise.withResolvers<{stdout:string;stderr:string}>();
+  invoke.mockResolvedValueOnce({stdout:"trusted",stderr:""}).mockReturnValueOnce(pending.promise);
+  const retry=bridge.read(pilot);
+  expect(bridge.getFailure(pilot)).toBeNull();
+  await vi.waitFor(()=>expect(invoke).toHaveBeenCalledTimes(6));
+  bridge.disconnect(pilot);
+  pending.reject({code:255,stderr:refused(pilot)});
+  expect(await retry).toBeNull();
+  expect(bridge.getFailure(pilot)).toBeNull();
+  expect(bridge.getFailure(other)).toMatchObject({details:refused(other)});
+  bridge.disconnect();
+  expect(bridge.getFailure(other)).toBeNull();
+ } finally {vi.unstubAllEnvs();}
+});
+
+it("does not invent an Electron SSH diagnostic when the independent Go catalog check refuses",async()=>{
+ vi.stubEnv("SSH_AUTH_SOCK","/fixture/agent");
+ try {
+  const invoke=vi.fn().mockResolvedValueOnce({stdout:"trusted",stderr:""}).mockResolvedValueOnce({stdout:JSON.stringify(data),stderr:""});
+  const catalog={list:vi.fn(async()=>[]),register:vi.fn(async()=>{throw new Error("catalog refused");}),refresh:vi.fn(async()=>{throw new Error("catalog refused");})};
+  const bridge=createSshBridge(t=>readViaSsh(t,invoke),catalog);
+  expect(await bridge.read(pilot)).toBeNull();
+  expect(bridge.getFailure(pilot)).toBe("unverified");
+  expect(invoke.mock.calls.map(x=>x[0])).toEqual(["/usr/bin/ssh-keygen","/usr/bin/ssh"]);
+ } finally {vi.unstubAllEnvs();}
+});
+
+it("never displays a previous profile's failure for a busy reconnect to the same endpoint",async()=>{
+ vi.stubEnv("SSH_AUTH_SOCK","/fixture/agent");
+ try {
+  const invoke=vi.fn(),bridge=createSshBridge(t=>readViaSsh(t,invoke));
+  const refused=`ssh: connect to host ${pilot.host} port ${pilot.port}: Connection refused`;
+  invoke.mockResolvedValueOnce({stdout:"trusted",stderr:""}).mockRejectedValueOnce({code:255,stderr:refused});
+  expect(await bridge.read(windowsPilot)).toBeNull();
+  expect(bridge.getFailure(windowsPilot)).toMatchObject({details:refused});
+  const pending=Promise.withResolvers<{stdout:string;stderr:string}>();
+  invoke.mockResolvedValueOnce({stdout:"trusted",stderr:""}).mockReturnValueOnce(pending.promise);
+  const retry=bridge.read(pilot);
+  expect(await bridge.read(windowsPilot)).toBeNull();
+  expect(bridge.getFailure(windowsPilot)).toBeNull();
+  bridge.disconnect(pilot);
+  pending.reject({code:255,stderr:refused});
+  expect(await retry).toBeNull();
+  expect(bridge.getFailure(pilot)).toBeNull();
+ } finally {vi.unstubAllEnvs();}
+});
