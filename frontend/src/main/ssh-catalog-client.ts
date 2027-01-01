@@ -1,5 +1,5 @@
 import type { SshCatalogEntry, SshTarget } from "../shared/host-snapshot";
-import { isLocalTarget } from "./ssh-read";
+import { isTrustedSshTarget } from "./ssh-read";
 
 type Fetcher = (input: string, init: RequestInit) => Promise<Response>;
 const prefix = "/internal/ssh-catalog";
@@ -9,10 +9,11 @@ const hostIdPattern = /^h_[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 function entry(value: unknown): SshCatalogEntry {
 	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid SSH catalog entry");
 	const row = value as SshCatalogEntry;
-	const { host, port, user, hostId, label } = row;
+	const { host, port, user, profile, hostId, label } = row;
+	const target = { host, port, user, ...(profile !== undefined && { profile }) };
 	const keys = Object.keys(row);
-	if (!keys.every(k => ["host", "port", "user", "hostId", "label"].includes(k)) || !isLocalTarget({ host, port, user }) || typeof hostId !== "string" || !hostIdPattern.test(hostId) || (label !== undefined && (typeof label !== "string" || label.length > 128 || /[\p{Cc}\p{Cf}]/u.test(label)))) throw new Error("Invalid SSH catalog entry");
-	return { host, port, user, hostId, ...(label !== undefined && { label }) };
+	if (!keys.every(k => ["host", "port", "user", "profile", "hostId", "label"].includes(k)) || !isTrustedSshTarget(target) || typeof hostId !== "string" || !hostIdPattern.test(hostId) || (label !== undefined && (typeof label !== "string" || label.length > 128 || /[\p{Cc}\p{Cf}]/u.test(label)))) throw new Error("Invalid SSH catalog entry");
+	return { ...target, hostId, ...(label !== undefined && { label }) };
 }
 
 async function boundedJSON(response: Response): Promise<unknown> {
@@ -42,23 +43,28 @@ export class SshCatalogClient {
 		const body = await this.request("/hosts") as { hosts?: unknown[] };
 		if (!body || !Array.isArray(body.hosts) || body.hosts.length > 256) throw new Error("Invalid SSH catalog list");
 		const hosts = body.hosts.map(entry);
-		if (new Set(hosts.map(h => h.hostId)).size !== hosts.length || new Set(hosts.map(h => `${h.user}@${h.host}:${h.port}`)).size !== hosts.length) throw new Error("Duplicate SSH catalog identity");
+		if (new Set(hosts.map(h => h.hostId)).size !== hosts.length || new Set(hosts.map(h => `${h.user}@${h.host.toLowerCase()}:${h.port}`)).size !== hosts.length) throw new Error("Duplicate SSH catalog identity");
 		return hosts;
 	}
-	async register(target: SshTarget, expectedHostId: string): Promise<SshCatalogEntry> {
-		return this.verify("/register", target, expectedHostId, { ...target, expectedHostId });
+	async register(target: SshTarget, expectedHostId: string, label?: string): Promise<SshCatalogEntry> {
+		return this.verify("/register", target, expectedHostId, { ...target, expectedHostId, ...(label !== undefined && { label }) });
 	}
 	async refresh(target: SshTarget, expectedHostId: string): Promise<SshCatalogEntry> {
 		return this.verify("/refresh", target, expectedHostId, { selector: expectedHostId, expectedTarget: target });
 	}
 	private async verify(path: "/register" | "/refresh", target: SshTarget, expectedHostId: string, input: object): Promise<SshCatalogEntry> {
-		if (!isLocalTarget(target) || !hostIdPattern.test(expectedHostId)) throw new Error("Invalid SSH catalog identity");
+		if (!isTrustedSshTarget(target) || !hostIdPattern.test(expectedHostId)) throw new Error("Invalid SSH catalog identity");
 		const body = await this.request(path, input) as { host?: unknown };
 		const verified = entry(body?.host);
-		if (verified.hostId !== expectedHostId || verified.host !== target.host || verified.port !== target.port || verified.user !== target.user) throw new Error("SSH catalog identity mismatch");
+		if (verified.hostId !== expectedHostId || verified.host !== target.host || verified.port !== target.port || verified.user !== target.user || verified.profile !== target.profile) throw new Error("SSH catalog identity mismatch");
 		return verified;
 	}
-	private async request(path: "/hosts" | "/register" | "/refresh", body?: object): Promise<unknown> {
+	async remove(hostId: string): Promise<boolean> {
+		if (!hostIdPattern.test(hostId)) return false;
+		const body = await this.request("/remove", { hostId }) as { removed?: unknown };
+		return body?.removed === true;
+	}
+	private async request(path: "/hosts" | "/register" | "/refresh" | "/remove", body?: object): Promise<unknown> {
 		const origin = this.origin();
 		if (!origin) throw new Error("SSH catalog daemon unavailable");
 		const base = new URL(origin);

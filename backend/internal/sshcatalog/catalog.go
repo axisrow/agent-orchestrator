@@ -45,12 +45,12 @@ var (
 	numericHostPattern = regexp.MustCompile(`^[0-9.]+$`)
 )
 
-// Target is the literal SSH destination. Transport profile, credentials,
-// command and environment are deliberately not persisted.
+// Target is the literal SSH destination. Only the fixed transport profile is persisted; credentials, commands and environment are never persisted.
 type Target struct {
-	Host string `json:"host"`
-	Port int    `json:"port"`
-	User string `json:"user"`
+	Host    string `json:"host"`
+	Port    int    `json:"port"`
+	User    string `json:"user"`
+	Profile string `json:"profile,omitempty"`
 }
 
 // Entry is one durably pinned, secret-free SSH host record.
@@ -115,6 +115,9 @@ type Catalog struct {
 }
 
 func validTarget(t Target) bool {
+	if (t.Host == "127.0.0.1" && t.Profile != "") || (t.Host != "127.0.0.1" && t.Profile != "pilot" && t.Profile != "windows-pilot") {
+		return false
+	}
 	if t.Port < 1 || t.Port > 65535 || !userPattern.MatchString(t.User) || len(t.Host) > 253 {
 		return false
 	}

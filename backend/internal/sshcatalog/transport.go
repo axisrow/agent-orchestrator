@@ -25,7 +25,7 @@ type commandRunner func(context.Context, string, []string, []string) ([]byte, er
 // NewLocalSnapshotVerifier mirrors the existing Electron local-Docker SSH
 // invocation, and uses the existing host-side ao remote-host snapshot command.
 // The daemon's own already-authorized agent is required; no account or key
-// transfer is attempted. Nonlocal pilot and Windows runtime are not enabled.
+// transfer is attempted. The same existing fixed nonlocal pilot wrappers are selected by validated profile.
 func NewLocalSnapshotVerifier() Verify {
 	home, _ := os.UserHomeDir()
 	return localSnapshotVerifier(runtime.GOOS, home, os.Getenv("SSH_AUTH_SOCK"), runBounded)
@@ -33,7 +33,7 @@ func NewLocalSnapshotVerifier() Verify {
 
 func localSnapshotVerifier(goos, home, agent string, run commandRunner) Verify {
 	return func(ctx context.Context, target Target, expected string) (Identity, error) {
-		if (goos != "darwin" && goos != "linux") || !validTarget(target) || target.Host != "127.0.0.1" || !filepath.IsAbs(home) || strings.ContainsAny(home, "\"\\\r\n") || !filepath.IsAbs(agent) || run == nil || (expected != "" && !hostIDPattern.MatchString(expected)) {
+		if (goos != "darwin" && goos != "linux") || !validTarget(target) || !filepath.IsAbs(home) || strings.ContainsAny(home, "\"\\\r\n") || !filepath.IsAbs(agent) || run == nil || (expected != "" && !hostIDPattern.MatchString(expected)) {
 			return Identity{}, ErrUnverified
 		}
 		ctx, cancel := context.WithTimeout(ctx, sshTimeout)
@@ -51,9 +51,15 @@ func localSnapshotVerifier(goos, home, agent string, run commandRunner) Verify {
 			return Identity{}, ErrUnverified
 		}
 		remote := "ao remote-host snapshot"
-		if expected != "" {
+		switch target.Profile {
+		case "pilot":
+			remote = "~/.local/bin/superao-qa remote-host snapshot"
+		case "windows-pilot":
+			remote = `cmd.exe /d /c call "%USERPROFILE%\.local\bin\superao-qa.cmd" remote-host snapshot`
+		}
+		if expected != "" && target.Profile == "" {
 			remote += " --expect-host " + expected
-		} // validated immutable UUID only
+		} // Local wrapper supports the validated UUID. Fixed pilot wrappers must remain literal; parseSnapshotIdentity checks it locally.
 		args := []string{"-F", "/dev/null", "-T", "-n", "-a", "-x",
 			"-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no",
 			"-o", `UserKnownHostsFile="` + knownHosts + `"`, "-o", "GlobalKnownHostsFile=/dev/null", "-o", "IdentityFile=none",

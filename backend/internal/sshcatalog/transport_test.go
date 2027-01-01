@@ -61,7 +61,7 @@ func TestVerifierFailsClosedBeforeSSH(t *testing.T) {
 		target            Target
 		expected          string
 	}{
-		{"windows", "/fixture", "/agent", local, ""}, {"linux", "/fixture", "", local, ""}, {"linux", "relative", "/agent", local, ""}, {"linux", "/fixture\"bad", "/agent", local, ""}, {"linux", "/fixture", "/agent", other, ""}, {"linux", "/fixture", "/agent", local, "h_bad;cmd"}, {"linux", "/fixture", "/agent", Target{"127.0.0.1", 22, "-x"}, ""},
+		{"windows", "/fixture", "/agent", local, ""}, {"linux", "/fixture", "", local, ""}, {"linux", "relative", "/agent", local, ""}, {"linux", "/fixture\"bad", "/agent", local, ""}, {"linux", "/fixture", "/agent", Target{Host: other.Host, Port: other.Port, User: other.User}, ""}, {"linux", "/fixture", "/agent", local, "h_bad;cmd"}, {"linux", "/fixture", "/agent", Target{"127.0.0.1", 22, "-x", ""}, ""},
 	} {
 		if _, err := localSnapshotVerifier(tc.goos, tc.home, tc.agent, never)(context.Background(), tc.target, tc.expected); !errors.Is(err, ErrUnverified) {
 			t.Fatal("unsafe input accepted")
@@ -92,5 +92,28 @@ func TestSnapshotRefusalAndOutputBound(t *testing.T) {
 	}
 	if _, err := io.Copy(&buf, strings.NewReader("x")); err == nil || !buf.overflow || buf.buf.Len() != snapshotLimit {
 		t.Fatal("output cap bypassed")
+	}
+}
+
+func TestFixedRemoteCatalogProfilesUseExactExistingWrapper(t *testing.T) {
+	for _, tc := range []struct{ profile, command string }{{"pilot", "~/.local/bin/superao-qa remote-host snapshot"}, {"windows-pilot", `cmd.exe /d /c call "%USERPROFILE%\.local\bin\superao-qa.cmd" remote-host snapshot`}} {
+		t.Run(tc.profile, func(t *testing.T) {
+			dst := other
+			dst.Profile = tc.profile
+			var calls []invocation
+			v := localSnapshotVerifier("darwin", "/fixture", "/agent", func(_ context.Context, path string, args, env []string) ([]byte, error) {
+				calls = append(calls, invocation{path, slices.Clone(args), slices.Clone(env)})
+				return snapshotJSON(one), nil
+			})
+			if _, err := v(context.Background(), dst, one); err != nil {
+				t.Fatal(err)
+			}
+			if len(calls) != 2 || calls[1].args[len(calls[1].args)-1] != tc.command || !slices.Contains(calls[1].args, "StrictHostKeyChecking=yes") || !slices.Contains(calls[1].args, "IdentityFile=none") || !slices.Contains(calls[1].args, "ClearAllForwardings=yes") {
+				t.Fatal("fixed profile or strict trust changed")
+			}
+			if _, err := v(context.Background(), dst, two); !errors.Is(err, ErrUnverified) || len(calls) != 4 || calls[3].args[len(calls[3].args)-1] != tc.command {
+				t.Fatal("mismatched reply not rejected locally or fixed wrapper changed")
+			}
+		})
 	}
 }

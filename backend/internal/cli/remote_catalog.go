@@ -34,7 +34,7 @@ func newRemoteCatalogCommand(call catalogCall) *cobra.Command {
 		Label *string `json:"label,omitempty"`
 	}
 	var label string
-	register := &cobra.Command{Use: "register", Short: "Verify and register an already trusted local SSH host", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+	register := &cobra.Command{Use: "register", Short: "Verify and register an already trusted SSH host", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 		if cmd.Flags().Changed("label") {
 			input.Label = &label
 		} else {
@@ -51,9 +51,10 @@ func newRemoteCatalogCommand(call catalogCall) *cobra.Command {
 		}
 		return json.NewEncoder(cmd.OutOrStdout()).Encode(out)
 	}}
-	register.Flags().StringVar(&input.Host, "host", "127.0.0.1", "Trusted local SSH address")
+	register.Flags().StringVar(&input.Host, "host", "127.0.0.1", "Trusted SSH address")
 	register.Flags().IntVar(&input.Port, "port", 22, "SSH port")
 	register.Flags().StringVar(&input.User, "user", "", "SSH user")
+	register.Flags().StringVar(&input.Profile, "profile", "", "Fixed SSH profile: pilot or windows-pilot (nonlocal hosts)")
 	register.Flags().StringVar(&label, "label", "", "Optional display label")
 	_ = register.MarkFlagRequired("user")
 	refresh := &cobra.Command{Use: "refresh <host-id-or-label>", Short: "Verify the selected pinned host", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {

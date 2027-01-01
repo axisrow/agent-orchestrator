@@ -2938,7 +2938,9 @@ const sshCatalog = qaSshOnly ? undefined : new SshCatalogClient(
 	() => daemonStatus.state === "ready" && daemonStatus.port ? `http://127.0.0.1:${daemonStatus.port}` : null,
 	(url, init) => net.fetch(url, init),
 );
-registerSshRead(ipcMain, getShellWebContents, createSshBridge(undefined, sshCatalog));
+const sshLocalIdentity = createLocalHostIdentity(() => daemonStatus.state === "ready" && daemonStatus.port
+	? { port: daemonStatus.port, pid: daemonStatus.pid, generation: daemonAttachmentGeneration } : null);
+registerSshRead(ipcMain, getShellWebContents, createSshBridge(undefined, sshCatalog, sshLocalIdentity));
 registerRemotesIpc(ipcMain, {
 	file: remotesFilePath(),
 	registry: remoteRegistry,

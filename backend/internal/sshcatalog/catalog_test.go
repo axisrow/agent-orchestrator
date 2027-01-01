@@ -17,7 +17,7 @@ const (
 )
 
 var local = Target{Host: "127.0.0.1", Port: 17843, User: "fixture"}
-var other = Target{Host: "qa.example.invalid", Port: 2222, User: "fixture"}
+var other = Target{Host: "qa.example.invalid", Port: 2222, User: "fixture", Profile: "pilot"}
 
 type verification struct {
 	target   Target
@@ -177,7 +177,7 @@ func TestInvalidInputNeverInvokesVerification(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, target := range []Target{{"-oProxyCommand=bad", 22, "fixture"}, {"https://a", 22, "fixture"}, {"127.1", 22, "fixture"}, {"[::1]", 22, "fixture"}, {"127.0.0.1", 0, "fixture"}, {"127.0.0.1", 65536, "fixture"}, {"127.0.0.1", 22, "a@b"}, {"a\n.example", 22, "fixture"}, {"", 22, "fixture"}} {
+	for _, target := range []Target{{"-oProxyCommand=bad", 22, "fixture", ""}, {"https://a", 22, "fixture", ""}, {"127.1", 22, "fixture", ""}, {"[::1]", 22, "fixture", ""}, {"127.0.0.1", 0, "fixture", ""}, {"127.0.0.1", 65536, "fixture", ""}, {"127.0.0.1", 22, "a@b", ""}, {"a\n.example", 22, "fixture", ""}, {"", 22, "fixture", ""}} {
 		if _, err := catalog.Register(context.Background(), target, ""); !errors.Is(err, ErrInvalid) {
 			t.Fatalf("invalid target accepted: %#v", target)
 		}
@@ -365,5 +365,66 @@ func TestRemovedImmutableIDNeverFallsBackToAnotherHostLabel(t *testing.T) {
 	}
 	if got, err := c.Refresh(ctx, two); err != nil || got.HostID != two || calls != before+1 {
 		t.Fatalf("actual immutable identity must still resolve: got=%+v err=%v calls=%d", got, err, calls)
+	}
+}
+
+func TestFourHostsPersistProfilesAndIsolation(t *testing.T) {
+	dir := t.TempDir()
+	targets := []Target{local, other, {Host: "windows.example.invalid", Port: 22, User: "fixture", Profile: "windows-pilot"}, {Host: "vps.example.invalid", Port: 2222, User: "fixture", Profile: "pilot"}}
+	ids := []string{one, two, "h_33333333-3333-3333-3333-333333333333", "h_44444444-4444-4444-4444-444444444444"}
+	unavailable := false
+	var calls []verification
+	verify := func(_ context.Context, target Target, expected string) (Identity, error) {
+		calls = append(calls, verification{target, expected})
+		for i, t := range targets {
+			if target == t {
+				if unavailable && i == 2 {
+					return Identity{}, ErrUnverified
+				}
+				return Identity{HostID: ids[i], APIVersion: 1}, nil
+			}
+		}
+		return Identity{}, ErrUnverified
+	}
+	c, err := Open(dir, verify)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, target := range targets {
+		if got, err := c.Register(context.Background(), target, ids[i]); err != nil || got.HostID != ids[i] {
+			t.Fatalf("register %d: %v", i, err)
+		}
+	}
+	c, err = Open(dir, verify)
+	if err != nil || len(c.List()) != 4 {
+		t.Fatalf("reopen: %v", err)
+	}
+	for i, e := range c.List() {
+		if e.Target != targets[i] || e.HostID != ids[i] {
+			t.Fatal("wrong restored target")
+		}
+	}
+	unavailable = true
+	if _, err = c.Refresh(context.Background(), ids[2]); !errors.Is(err, ErrUnverified) || len(c.List()) != 4 {
+		t.Fatal("offline removed host or accepted wrong identity")
+	}
+	if _, err = c.Refresh(context.Background(), ids[3]); err != nil || calls[len(calls)-1] != (verification{targets[3], ids[3]}) {
+		t.Fatal("independent host not selected")
+	}
+	wrong := targets[2]
+	wrong.Profile = "pilot"
+	previous := len(calls)
+	if _, err = c.Register(context.Background(), wrong, "wrong"); !errors.Is(err, ErrConflict) || len(calls) != previous {
+		t.Fatal("profile replacement contacted SSH")
+	}
+	if err = c.Remove(ids[2]); err != nil {
+		t.Fatal(err)
+	}
+	c, err = Open(dir, verify)
+	if err != nil || len(c.List()) != 3 {
+		t.Fatal("forget not durable")
+	}
+	if _, err = c.Refresh(context.Background(), ids[2]); !errors.Is(err, ErrUnknown) || len(calls) != previous {
+		t.Fatal("forgotten host contacted")
 	}
 }

@@ -35,6 +35,10 @@ func (f *fakeSource) Attach(ctx context.Context, _ ports.RuntimeHandle, rows, co
 	return f.spawner.spawn(rows, cols)
 }
 
+func (f *fakeSource) AttachPassive(ctx context.Context, handle ports.RuntimeHandle) (ports.Stream, error) {
+	return f.Attach(ctx, handle, 0, 0)
+}
+
 func (f *fakeSource) IsAlive(context.Context, ports.RuntimeHandle) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
