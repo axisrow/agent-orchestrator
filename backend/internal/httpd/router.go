@@ -109,7 +109,11 @@ func mountSSHCatalog(r chi.Router, dataDir string) {
 		return
 	}
 	catalog, _ := sshcatalog.Open(dataDir, sshcatalog.NewLocalSnapshotVerifier())
-	handler := sshcatalog.Handler(catalog)
+	mountSSHCatalogHandler(r, sshcatalog.Handler(catalog))
+}
+
+// The production and isolated integration test share exact routes and handler.
+func mountSSHCatalogHandler(r chi.Router, handler http.Handler) {
 	r.Get(sshcatalog.RoutePrefix+"/hosts", handler.ServeHTTP)
 	r.Post(sshcatalog.RoutePrefix+"/register", handler.ServeHTTP)
 	r.Post(sshcatalog.RoutePrefix+"/refresh", handler.ServeHTTP)
