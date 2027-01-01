@@ -631,14 +631,19 @@ func (s *Service) openTerminal(ctx context.Context, cfg openTerminalConfig) (She
 	// any order, and the list is ordered by creation, so tabs opened in quick
 	// succession must keep the order they were opened in.
 	createdAt := s.now().UTC()
+	var lifetime string
+	if _, supportsInput := s.runtime.(ports.StartedShellInputRuntime); supportsInput && !cfg.transient && cfg.projectID == "" && cfg.sessionID == "" && cfg.env["AO_RUNTIME_LAUNCH_ID"] == "" {
+		lifetime = domain.StandaloneShellInputGeneration(handleID, s.appRunID, createdAt)
+	}
 	// SessionID is the runtime adapters' name for "what to call this PTY"; it
 	// is not a session row and no sessions record is ever created. The
 	// shellterm- prefix keeps the two namespaces disjoint.
 	handle, err := s.runtime.Create(ctx, ports.RuntimeConfig{
-		SessionID:     domain.SessionID(handleID),
-		WorkspacePath: cfg.workingDir,
-		Argv:          cfg.argv,
-		Env:           cfg.env,
+		SessionID:          domain.SessionID(handleID),
+		WorkspacePath:      cfg.workingDir,
+		Argv:               cfg.argv,
+		Env:                cfg.env,
+		StandaloneLifetime: lifetime,
 		// A user shell's exit is final, just like a trusted command's exit.
 		// Durability across app launches is a separate persistence policy.
 		ExitOnCommandCompletion: true,
