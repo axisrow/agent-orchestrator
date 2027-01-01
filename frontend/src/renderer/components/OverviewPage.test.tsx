@@ -363,7 +363,8 @@ describe("OverviewPage", () => {
 		expect(panel.getByText("23%")).toBeVisible();
 		expect(panel.getByText("1 GB / 8 GB")).toBeVisible();
 		expect(panel.getByText("Available slots").nextElementSibling).toHaveTextContent("Unknown");
-		expect(panel.queryByRole("button")).toBeNull();
+		expect(panel.getAllByRole("button")).toEqual([panel.getByRole("button", { name: "Connect to a remote host" })]);
+		expect(screen.queryByRole("dialog")).toBeNull();
 	});
 
 	it("keeps incomplete inventory and an unmeasured first CPU sample unknown", () => {
@@ -497,6 +498,31 @@ describe("OverviewPage", () => {
 		expect(counts.getByText("Running (0)")).toBeInTheDocument();
 		expect(screen.queryByRole("button", { name: /Waiting for QA #912/ })).not.toBeInTheDocument();
 		expect(screen.getByRole("link", { name: /PR #884 · Ready/ })).toBeInTheDocument();
+	});
+
+	it("shows a confirmed unclassified failure without overriding live work or confirmed waits", () => {
+		const now = "2026-12-26T01:02:03Z";
+		const activity = (state: NonNullable<WorkspaceSession["activity"]>["state"]) => ({ state, lastActivityAt: now });
+		h.workspaces = [{ ...workspaces()[0], sessions: [
+			session({ id: "failed", status: "unknown_error", displayStatus: "Awaiting PR" }),
+			session({ id: "failed-no-activity", status: "unknown_error", activity: undefined }),
+			session({ id: "working", status: "unknown_error", activity: activity("active") }),
+			session({ id: "gated", status: "unknown_error", activity: activity("blocked") }),
+			session({ id: "quota", status: "unknown_error", activity: activity("waiting_input"), turnFailure: { at: now, reason: "usage_limit", source: "hook", status: "identified" } }),
+			session({ id: "unavailable", status: "unknown_error", statusReadiness: "unavailable" }),
+		] }];
+		renderPage();
+		const row = (id: string) => screen.getByRole("button", { name: id }).closest("[data-session-row]")!;
+		expect(row("failed")).toHaveTextContent("Unknown error");
+		expect(row("failed-no-activity")).toHaveTextContent("Unknown error");
+		expect(row("failed")).not.toHaveTextContent("Awaiting PR");
+		expect(row("working")).toHaveTextContent("Working");
+		expect(row("gated")).toHaveTextContent("Waiting for gate");
+		expect(row("quota")).toHaveTextContent("Waiting for quota");
+		expect(row("unavailable")).not.toHaveTextContent("Unknown error");
+		const counts = within(screen.getByTestId("overview-worker-counts"));
+		expect(counts.getByText("Waiting (4)")).toBeInTheDocument();
+		expect(counts.getByText("Idle (0)")).toBeInTheDocument();
 	});
 
 	it("does not infer a wait from pending CI, a past refusal, or missing QA data", () => {
