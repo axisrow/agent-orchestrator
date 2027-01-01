@@ -941,7 +941,7 @@ func TestRemoteHostCLITerminalReadsRealSessionEnvelope(t *testing.T) {
 				TerminalHandleID: tc.handle,
 			}}
 			if tc.exited {
-				sessions.session.SessionRecord.Activity = domain.Activity{State: domain.ActivityExited}
+				sessions.session.Activity = domain.Activity{State: domain.ActivityExited}
 			}
 			if tc.absent {
 				sessions.err = errors.New("session not found")
