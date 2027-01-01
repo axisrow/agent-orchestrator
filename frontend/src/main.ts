@@ -199,6 +199,7 @@ import { buildLinuxAppMenuTemplate, buildMacAppMenuTemplate, buildWindowsAppMenu
 import { ancestorRepositorySetupWarning, resolveCheckedOutBranch, scanImportFolder } from "./main/import-folder-scan";
 import { parseOpenFolderPathArg } from "./main/open-folder-arg";
 import { createSshBridge, registerSshRead } from "./main/ssh-read";
+import { shellInputWarning } from "./main/ssh-shell-input-warning";
 import { createDesktopSshCatalogClient } from "./main/ssh-catalog-client";
 import { registerDockerSnapshot } from "./main/docker-snapshot";
 import { registerRemotesIpc, remotesFilePath } from "./main/remotes-main";
@@ -2939,7 +2940,13 @@ const sshCatalog = qaSshOnly ? undefined : createDesktopSshCatalogClient(
 );
 const sshLocalIdentity = createLocalHostIdentity(() => daemonStatus.state === "ready" && daemonStatus.port
 	? { port: daemonStatus.port, pid: daemonStatus.pid, generation: daemonAttachmentGeneration } : null);
-registerSshRead(ipcMain, getShellWebContents, createSshBridge(undefined, sshCatalog, sshLocalIdentity));
+registerSshRead(ipcMain, getShellWebContents, createSshBridge(undefined, sshCatalog, sshLocalIdentity), undefined, async target => {
+	const runFile = runFilePath();
+	const settings = runFile ? await readUiSettings(path.dirname(runFile)) : DEFAULT_UI_SETTINGS;
+	const warning = shellInputWarning(settings.locale, target);
+	const result = await dialog.showMessageBox(warning);
+	return result.response === 1;
+});
 registerRemotesIpc(ipcMain, {
 	file: remotesFilePath(),
 	registry: remoteRegistry,
