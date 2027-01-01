@@ -138,7 +138,7 @@ import { sessionNavigateTarget } from "../lib/navigate-to-session";
 import { sessionUiKey } from "../lib/hosts";
 import { RemoteHostsSection } from "./RemoteHostsSection";
 import { SshSidebar } from "./SshRead";
-import { useSshRead } from "../stores/ssh-read";
+import { loadSshHosts, useSshRead } from "../stores/ssh-read";
 import { useSshHostView } from "../stores/ssh-host-view";
 
 // macOS paints framed chrome: the fixed TitlebarNav cluster carries the
@@ -634,6 +634,18 @@ export function Sidebar({
 	// Daemon status for the smoke suite's sr-only mirror in the footer. Null when
 	// rendered outside the shell (unit tests) — the mirror simply doesn't render.
 	const daemonStatus = useShellMaybe()?.daemonStatus ?? null;
+	// The child loads on mount and stopped -> ready. A replacement daemon can
+	// also report ready -> ready with a new PID or port; reload its catalog
+	// without remounting the sidebar or discarding an in-flight connection.
+	const catalogDaemonIdentity = daemonStatus?.state === "ready" ? `${daemonStatus.pid ?? ""}:${daemonStatus.port ?? ""}` : null;
+	const previousCatalogDaemonIdentity = useRef<string | null>(null);
+	useEffect(() => {
+		const previous = previousCatalogDaemonIdentity.current;
+		previousCatalogDaemonIdentity.current = catalogDaemonIdentity;
+		if (previous !== null && catalogDaemonIdentity !== null && previous !== catalogDaemonIdentity) {
+			void loadSshHosts();
+		}
+	}, [catalogDaemonIdentity]);
 	const { localEnabled } = useCloudGate();
 	const sshSavedCount = useSshRead(s => s.saved.length || (s.current ? 1 : 0));
 	const sshHostGrouped = useSshHostView(s => s.grouping === "host");
