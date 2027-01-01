@@ -28,6 +28,8 @@ type ProgressEvent struct {
 	CheckAt    *time.Time      `json:"checkAt,omitempty"`
 	Failure    string          `json:"failure,omitempty"`
 	Overdue    string          `json:"overdue,omitempty"`
+	// VerifiedAt is stamped only by the daemon when CreatedAt was pinned for ordering.
+	VerifiedAt *time.Time `json:"verifiedAt,omitempty"`
 }
 
 // Note encodes the event as a versioned checkpoint report.
@@ -128,7 +130,14 @@ func (p *WorkerProgress) Apply(e ProgressEvent, at time.Time) error {
 	}
 	switch {
 	case strings.TrimSpace(e.Result) != "":
-		next := p.verified.Record(e.Result, at)
+		verifiedAt := at
+		if e.VerifiedAt != nil {
+			if e.VerifiedAt.Before(p.budget.StartedAt) || e.VerifiedAt.After(at) {
+				return ErrProgress
+			}
+			verifiedAt = *e.VerifiedAt
+		}
+		next := p.verified.Record(e.Result, verifiedAt)
 		if p.seen[e.Result] || next == p.verified {
 			return ErrProgress
 		}

@@ -98,6 +98,9 @@ func TestWorkerProgressTerminalBudgetAfterClockRollback(t *testing.T) {
 				{State: ReportCheckpoint, Note: tc.terminal.Note(), CreatedAt: tc.terminalAt},
 			}
 			p := ReplayProgress(rows)
+			if elapsed := p.budget.At(deadline.Add(4 * time.Hour)).Elapsed; elapsed != workerBudget-time.Duration(tc.wantRemaining)*time.Second {
+				t.Fatalf("unexpected frozen elapsed time: %v", elapsed)
+			}
 			for _, now := range []time.Time{start, deadline, deadline.Add(4 * time.Hour)} {
 				got, due := p.At(now)
 				if got.RemainingSeconds == nil {
