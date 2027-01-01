@@ -658,6 +658,51 @@ it("rejects duplicate IDs within one verified host while a different host remain
  expect(bridge.sessionFor(second,"same")).toBeDefined();
 });
 
+it.each(["project", "session"])("clears only an ambiguous %s snapshot without losing either host pin", async kind => {
+	const second = { ...pilot, host: "vps.example.invalid" };
+	const otherId = "h_22222222-2222-2222-2222-222222222222";
+	const valid = { ...data, projects: [...data.projects, { id: "q", name: "demo" }], sessions: [{ id: "same", projectId: "p" }] };
+	const other = { ...valid, hostId: otherId, sessions: [{ id: "same", projectId: "q" }] };
+	let snapshot = valid;
+	const saved = [{ ...pilot, hostId: data.hostId }, { ...second, hostId: otherId }];
+	const catalog = {
+		list: vi.fn(async () => saved),
+		register: vi.fn(async () => saved[0]),
+		refresh: vi.fn(async (t: { host: string }) => saved.find(row => row.host === t.host)!),
+		remove: vi.fn(async () => true),
+	};
+	const run = vi.fn(async (t: { host: string }) => JSON.stringify(t.host === pilot.host ? snapshot : other));
+	const bridge = createSshBridge(run, catalog);
+	expect(await bridge.read(pilot, data.hostId)).toEqual(valid);
+	expect(await bridge.read(second, otherId)).toEqual(other);
+	expect(bridge.sessionFor(pilot, "same")).toEqual(valid.sessions[0]);
+	expect(bridge.sessionFor(second, "same")).toEqual(other.sessions[0]);
+	expect(catalog.refresh).toHaveBeenCalledTimes(2);
+
+	snapshot = kind === "project"
+		? { ...valid, projects: [...valid.projects, { id: "p", name: "duplicate" }] }
+		: { ...valid, sessions: [...valid.sessions, { id: "same", projectId: "q" }] };
+	expect(await bridge.read(pilot, data.hostId)).toBeNull();
+	expect(bridge.sessionFor(pilot, "same")).toBeUndefined();
+	expect(bridge.pin(pilot)).toBe(data.hostId);
+	expect(bridge.sessionFor(second, "same")).toEqual(other.sessions[0]);
+	expect(bridge.pin(second)).toBe(otherId);
+	expect(catalog.refresh).toHaveBeenCalledTimes(2);
+	expect(catalog.register).not.toHaveBeenCalled();
+	expect(catalog.remove).not.toHaveBeenCalled();
+
+	snapshot = valid;
+	expect(await bridge.read(pilot, data.hostId)).toEqual(valid);
+	expect(bridge.sessionFor(pilot, "same")).toEqual(valid.sessions[0]);
+	expect(bridge.sessionFor(second, "same")).toEqual(other.sessions[0]);
+	expect(bridge.pin(pilot)).toBe(data.hostId);
+	expect(bridge.pin(second)).toBe(otherId);
+	expect(catalog.refresh).toHaveBeenCalledTimes(3);
+	expect(catalog.register).not.toHaveBeenCalled();
+	expect(catalog.remove).not.toHaveBeenCalled();
+	expect(run).toHaveBeenCalledTimes(4);
+});
+
 it("disconnection of a different target cannot close the selected host terminal",()=>{
  const child=fakeSsh(),terminal=createSshTerminal(()=>child.process);
  const id=terminal.connect(terminalInvocation(pilot,"s1",data.hostId),()=>{});
