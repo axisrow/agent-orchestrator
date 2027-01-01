@@ -1,4 +1,5 @@
 import { PassThrough } from "node:stream";
+import { EventEmitter } from "node:events";
 import type { ChildProcess } from "node:child_process";
 import type { IpcMain, WebContents } from "electron";
 import { expect, it, vi } from "vitest";
@@ -87,9 +88,10 @@ function fakeShell() {
 		on: (name: string, listener: (...args: any[]) => void) => { listeners.set(name, listener); },
 	} as unknown as IpcMain;
 	const mainFrame = {} as WebContents["mainFrame"];
-	const sender = { isDestroyed: () => false, send: vi.fn(), mainFrame } as unknown as WebContents;
+	const lifecycle = new EventEmitter();
+	const sender = Object.assign(lifecycle, { isDestroyed: () => false, send: vi.fn(), mainFrame }) as unknown as WebContents;
 	return {
-		handlers, listeners, sender, ipc,
+		handlers, listeners, sender, ipc, lifecycle,
 		event: (from: unknown = sender, frame: unknown = mainFrame) => ({ sender: from, senderFrame: frame }),
 	};
 }
@@ -830,4 +832,176 @@ it("never displays a previous profile's failure for a busy reconnect to the same
   expect(await retry).toBeNull();
   expect(bridge.getFailure(pilot)).toBeNull();
  } finally {vi.unstubAllEnvs();}
+});
+
+it("authorizes a Windows standalone shell only after one native warning and exact ready/open", async () => {
+	const shell = fakeShell(), ssh = fakeSsh(), launch = vi.fn(() => ssh.process);
+	const alias = "qa-shell-" + "a".repeat(64), generation = "shell-input-" + "b".repeat(64);
+	const bridge = createSshBridge(async () => JSON.stringify({ ...data, shells: [{ id: alias, inputGeneration: generation }] }));
+	const confirm = vi.fn(async () => true);
+	registerSshRead(shell.ipc, () => shell.sender, bridge, createSshTerminal(launch), confirm);
+	const read = shell.handlers.get("local-ssh:read")!, authorize = shell.handlers.get("local-ssh:shell-input-authorize")!, open = shell.handlers.get("local-ssh:terminal")!, send = shell.listeners.get("local-ssh:terminal:send")!;
+	expect(await authorize(shell.event(), windowsPilot, alias)).toBe(false);
+	await read(shell.event(), windowsPilot);
+	expect(await open(shell.event(), windowsPilot, alias, "shell-input")).toBeNull();
+	expect(await authorize(shell.event({}, {}), windowsPilot, alias)).toBe(false);
+	expect(await authorize(shell.event(), windowsPilot, alias)).toBe(true);
+	expect(confirm).toHaveBeenCalledExactlyOnceWith(windowsPilot);
+	expect(await open(shell.event(), windowsPilot, alias, "shell-input")).toBe(1);
+	expect(await open(shell.event(), windowsPilot, alias, "shell-input")).toBeNull();
+	expect(launch).toHaveBeenCalledTimes(1);
+	expect(ssh.input).toEqual([JSON.stringify({ shellInput: { shell: alias, generation }, expectHost: data.hostId }) + "\n"]);
+	const input = JSON.stringify({ ch: "terminal", id: alias, type: "data", data: "aGk=" });
+	const openFrame = JSON.stringify({ ch: "terminal", id: alias, type: "open", cols: 80, rows: 24, force: true });
+	send(shell.event(), 1, input);
+	send(shell.event(), 1, openFrame);
+	expect(ssh.input).toHaveLength(1);
+	ssh.process.stdout.write(JSON.stringify({ ch: "system", type: "ready", generation }) + "\n");
+	await settled();
+	send(shell.event(), 1, input);
+	expect(ssh.input).toHaveLength(1);
+	send(shell.event(), 1, openFrame);
+	send(shell.event(), 1, openFrame);
+	send(shell.event(), 1, JSON.stringify({ ch: "terminal", id: alias, type: "resize", cols: 90, rows: 25, force: true }));
+	send(shell.event(), 1, input);
+	expect(ssh.input).toHaveLength(2); // Sending open is not an opened receipt.
+	ssh.process.stdout.write(JSON.stringify({ ch: "terminal", id: "qa-shell-" + "c".repeat(64), type: "opened" }) + "\n");
+	await settled();
+	send(shell.event(), 1, input);
+	expect(ssh.input).toHaveLength(2);
+	ssh.process.stdout.write(JSON.stringify({ ch: "terminal", id: alias, type: "opened" }) + "\n");
+	await settled();
+	send(shell.event(), 1, input);
+	expect(ssh.input.slice(1)).toEqual([
+		JSON.stringify({ ch: "terminal", id: alias, type: "open", cols: 0, rows: 0 }) + "\n",
+		input + "\n",
+	]);
+	shell.listeners.get("local-ssh:shell-input-cancel")!(shell.event(), windowsPilot);
+	expect(ssh.process.kill).toHaveBeenCalledTimes(1);
+	send(shell.event(), 1, input);
+	expect(ssh.input).toHaveLength(3);
+});
+
+it("does not grant legacy shells and invalidates a delayed native warning on refresh", async () => {
+	const shell = fakeShell(), launch = vi.fn(() => fakeSsh().process);
+	const alias = "qa-shell-" + "a".repeat(64), generation = "shell-input-" + "b".repeat(64);
+	let rows: {id:string;inputGeneration?:string}[] = [{ id: alias }];
+	const bridge = createSshBridge(async () => JSON.stringify({ ...data, shells: rows }));
+	let resolveWarning!: (accepted: boolean) => void;
+	const pending = new Promise<boolean>(resolve => { resolveWarning = resolve; });
+	const confirm = vi.fn(() => pending);
+	registerSshRead(shell.ipc, () => shell.sender, bridge, createSshTerminal(launch), confirm);
+	const read = shell.handlers.get("local-ssh:read")!, authorize = shell.handlers.get("local-ssh:shell-input-authorize")!, open = shell.handlers.get("local-ssh:terminal")!;
+	await read(shell.event(), windowsPilot);
+	expect(await authorize(shell.event(), windowsPilot, alias)).toBe(false);
+	expect(confirm).not.toHaveBeenCalled();
+	rows = [{ id: alias, inputGeneration: generation }];
+	await read(shell.event(), windowsPilot);
+	const warning = authorize(shell.event(), windowsPilot, alias);
+	expect(confirm).toHaveBeenCalledTimes(1);
+	await read(shell.event(), windowsPilot);
+	resolveWarning(true);
+	expect(await warning).toBe(false);
+	expect(await open(shell.event(), windowsPilot, alias, "shell-input")).toBeNull();
+	expect(launch).not.toHaveBeenCalled();
+});
+
+it("does not allow a cancelled native warning or a wrong ready generation to release shell input", async () => {
+	const shell = fakeShell(), ssh = fakeSsh(), launch = vi.fn(() => ssh.process);
+	const alias = "qa-shell-" + "a".repeat(64), generation = "shell-input-" + "b".repeat(64);
+	const bridge = createSshBridge(async () => JSON.stringify({ ...data, shells: [{ id: alias, inputGeneration: generation }] }));
+	const confirm = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+	registerSshRead(shell.ipc, () => shell.sender, bridge, createSshTerminal(launch), confirm);
+	const authorize = shell.handlers.get("local-ssh:shell-input-authorize")!, open = shell.handlers.get("local-ssh:terminal")!, send = shell.listeners.get("local-ssh:terminal:send")!;
+	await bridge.read(windowsPilot);
+	expect(await authorize(shell.event(), windowsPilot, alias)).toBe(false);
+	expect(await open(shell.event(), windowsPilot, alias, "shell-input")).toBeNull();
+	expect(await authorize(shell.event(), windowsPilot, alias)).toBe(true);
+	expect(await open(shell.event(), windowsPilot, alias, "shell-input")).toBe(1);
+	ssh.process.stdout.write(JSON.stringify({ch:"system",type:"ready",generation:"shell-input-"+"c".repeat(64)})+"\n");
+	await settled();
+	send(shell.event(),1,JSON.stringify({ch:"terminal",id:alias,type:"open"}));
+	send(shell.event(),1,JSON.stringify({ch:"terminal",id:alias,type:"data",data:"aGk="}));
+	expect(ssh.process.kill).toHaveBeenCalledTimes(1);
+	expect(ssh.input).toHaveLength(1);
+});
+
+it("switching verified hosts cannot reuse an old warning, ready receipt, or human input for the same shell alias", async () => {
+	const shell = fakeShell(), firstB = fakeSsh(), sshA = fakeSsh(), secondB = fakeSsh();
+	const launch = vi.fn().mockReturnValueOnce(firstB.process).mockReturnValueOnce(sshA.process).mockReturnValueOnce(secondB.process);
+	const alias = "qa-shell-" + "a".repeat(64), generation = "shell-input-" + "b".repeat(64);
+	const hostA = windowsPilot, hostB = { ...windowsPilot, host: "other.example.invalid" };
+	const hostBId = "h_22222222-2222-2222-2222-222222222222";
+	const bridge = createSshBridge(async selected => JSON.stringify({ ...data, hostId: selected.host === hostA.host ? data.hostId : hostBId, shells: [{ id: alias, inputGeneration: generation }] }));
+	let resolveWarning!: (accepted: boolean) => void;
+	const pending = new Promise<boolean>(resolve => { resolveWarning = resolve; });
+	const confirm = vi.fn().mockReturnValueOnce(pending).mockResolvedValueOnce(true);
+	registerSshRead(shell.ipc, () => shell.sender, bridge, createSshTerminal(launch), confirm);
+	const read = shell.handlers.get("local-ssh:read")!, authorize = shell.handlers.get("local-ssh:shell-input-authorize")!, open = shell.handlers.get("local-ssh:terminal")!, send = shell.listeners.get("local-ssh:terminal:send")!;
+	await read(shell.event(), hostA);
+	await read(shell.event(), hostB);
+	const delayedA = authorize(shell.event(), hostA, alias);
+	expect(await open(shell.event(), hostB, alias, "shell")).toBe(1);
+	resolveWarning(true);
+	expect(await delayedA).toBe(false);
+	expect(await open(shell.event(), hostB, alias, "shell-input")).toBeNull();
+	expect(await open(shell.event(), hostA, alias, "shell-input")).toBeNull();
+	expect(await authorize(shell.event(), hostA, alias)).toBe(true);
+	expect(await open(shell.event(), hostA, alias, "shell-input")).toBe(2);
+	const ready = JSON.stringify({ ch: "system", type: "ready", generation }) + "\n";
+	const opened = JSON.stringify({ ch: "terminal", id: alias, type: "opened" }) + "\n";
+	const openFrame = JSON.stringify({ ch: "terminal", id: alias, type: "open" });
+	const input = JSON.stringify({ ch: "terminal", id: alias, type: "data", data: "aGk=" });
+	sshA.process.stdout.write(ready);
+	await settled();
+	send(shell.event(), 2, openFrame);
+	sshA.process.stdout.write(opened);
+	await settled();
+	send(shell.event(), 2, input);
+	send(shell.event(), 2, input);
+	expect(sshA.input.slice(2)).toEqual([input + "\n", input + "\n"]);
+	expect(confirm).toHaveBeenCalledTimes(2); // Not once per keystroke.
+	expect(await open(shell.event(), hostB, alias, "shell")).toBe(3);
+	expect(sshA.process.kill).toHaveBeenCalledTimes(1); // Local SSH relay only.
+	expect(sshA.input).toHaveLength(4); // No remote Close/force/stop frame.
+	sshA.process.stdout.write(ready + opened);
+	await settled();
+	send(shell.event(), 2, input);
+	send(shell.event(), 3, input);
+	expect(sshA.input).toHaveLength(4);
+	expect(secondB.input).toEqual([JSON.stringify({ shell: alias, expectHost: hostBId }) + "\n"]);
+	expect(await open(shell.event(), hostB, alias, "shell-input")).toBeNull();
+	expect(launch).toHaveBeenCalledTimes(3);
+});
+
+it("a native warning and its consumed shell-input relay cannot survive renderer reload or owner replacement", async () => {
+	const shell = fakeShell(), replacement = fakeShell(), ssh = fakeSsh();
+	let owner = shell.sender;
+	const launch = vi.fn(() => ssh.process);
+	const alias = "qa-shell-" + "a".repeat(64), generation = "shell-input-" + "b".repeat(64);
+	const bridge = createSshBridge(async () => JSON.stringify({ ...data, shells: [{ id: alias, inputGeneration: generation }] }));
+	let resolveWarning!: (accepted: boolean) => void;
+	const pending = new Promise<boolean>(resolve => { resolveWarning = resolve; });
+	const confirm = vi.fn().mockReturnValueOnce(pending).mockResolvedValue(true);
+	registerSshRead(shell.ipc, () => owner, bridge, createSshTerminal(launch), confirm);
+	const read = shell.handlers.get("local-ssh:read")!, authorize = shell.handlers.get("local-ssh:shell-input-authorize")!, open = shell.handlers.get("local-ssh:terminal")!, send = shell.listeners.get("local-ssh:terminal:send")!;
+	await read(shell.event(), windowsPilot);
+	const delayed = authorize(shell.event(), windowsPilot, alias);
+	shell.lifecycle.emit("did-start-navigation");
+	resolveWarning(true);
+	expect(await delayed).toBe(false);
+	expect(await open(shell.event(), windowsPilot, alias, "shell-input")).toBeNull();
+	expect(await authorize(shell.event(), windowsPilot, alias)).toBe(true);
+	owner = replacement.sender;
+	expect(await open(replacement.event(), windowsPilot, alias, "shell-input")).toBeNull();
+	expect(await authorize(replacement.event(), windowsPilot, alias)).toBe(true);
+	replacement.lifecycle.emit("did-start-navigation");
+	expect(await open(replacement.event(), windowsPilot, alias, "shell-input")).toBeNull();
+	expect(await authorize(replacement.event(), windowsPilot, alias)).toBe(true);
+	expect(await open(replacement.event(), windowsPilot, alias, "shell-input")).toBe(1);
+	replacement.lifecycle.emit("render-process-gone");
+	send(replacement.event(), 1, JSON.stringify({ ch: "terminal", id: alias, type: "data", data: "aGk=" }));
+	expect(ssh.process.kill).toHaveBeenCalledTimes(1);
+	expect(ssh.input).toHaveLength(1);
+	expect(launch).toHaveBeenCalledTimes(1);
 });

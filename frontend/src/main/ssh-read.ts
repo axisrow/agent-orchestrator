@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import type { IpcMain, IpcMainEvent, WebContents } from "electron";
-import { isQaShellId, hasRemoteWorkerAuthority, remoteWorkerEnded, type EndpointReply, type EndpointRequest, type HostSnapshot, type ManualClaudeTarget, type RemoteInputTarget, type SshTarget, type SshTaskReply, type SshCatalogEntry, type SshHostFailure, type SshFailureDiagnostic } from "../shared/host-snapshot";
+import { isQaShellId, isShellInputGeneration, type RemoteShellInput, hasRemoteWorkerAuthority, remoteWorkerEnded, type EndpointReply, type EndpointRequest, type HostSnapshot, type ManualClaudeTarget, type RemoteInputTarget, type SshTarget, type SshTaskReply, type SshCatalogEntry, type SshHostFailure, type SshFailureDiagnostic } from "../shared/host-snapshot";
 import { terminalReadOnlyFromEnv } from "../shared/launch-env";
 import { verifiedSnapshot } from "./verified-snapshot";
 
@@ -148,12 +148,14 @@ type TerminalProcess = {
 
 // The only variable input is the request line: the daemon's identity stays
 // pinned in this process and the session comes from its verified snapshot.
-export function terminalInvocation(target: SshTarget, session: string, expectHost: string, manual?: ManualClaudeTarget, shell = false, interactive?: RemoteInputTarget) {
+export function terminalInvocation(target: SshTarget, session: string, expectHost: string, manual?: ManualClaudeTarget, shell = false, interactive?: RemoteInputTarget, shellInput?: RemoteShellInput) {
+	if (shellInput && (!shell || manual || interactive || target.profile !== "windows-pilot" || shellInput.shell !== session || !isShellInputGeneration(shellInput.generation))) throw new Error("Invalid shell input");
 	if (shell && (manual || isLocalTarget(target) || !isQaShellId(session))) throw new Error("Invalid QA shell");
 	if (manual && !isLocalTarget(target)) throw new Error("Read-only SSH pilot");
 	if (interactive && (manual || shell || target.profile !== "pilot" || interactive.session !== session || Date.parse(interactive.expiresAt) <= Date.now())) throw new Error("Invalid remote input grant");
-	return { ...streamInvocation(target, "terminal", shell ? { shell: session, expectHost } : manual ? { manual, expectHost } : interactive ? { interactive, expectHost } : { session, expectHost }),
-		...(!isLocalTarget(target) && !interactive ? { readOnlySession: session } : {}),
+	return { ...streamInvocation(target, "terminal", shellInput ? { shellInput, expectHost } : shell ? { shell: session, expectHost } : manual ? { manual, expectHost } : interactive ? { interactive, expectHost } : { session, expectHost }),
+		...(!isLocalTarget(target) && !interactive && !shellInput ? { readOnlySession: session } : {}),
+		...(shellInput ? { shellInputSession: shellInput } : {}),
 		...(interactive ? { interactiveSession: interactive } : {}),
 	};
 }
@@ -168,7 +170,7 @@ function streamInvocation(target: SshTarget, operation: "terminal" | "endpoint" 
 	};
 }
 
-type TerminalCall = ReturnType<typeof terminalInvocation>;
+type TerminalCall = ReturnType<typeof terminalInvocation> & { shellInputStillCurrent?: () => boolean };
 
 // A process that could not start failed the way ssh reports it.
 export function terminalProcess(child: Pick<ChildProcess, "stdin" | "stdout" | "kill" | "on">): TerminalProcess {
@@ -350,6 +352,7 @@ export function createSshBridge(run = readViaSsh, catalog?: SharedSshCatalog, lo
 				for (const session of data.sessions) delete session.manual;
 			}
 			if (isLocalTarget(target)) delete data.shells;
+			else if (target.profile !== "windows-pilot" || terminalReadOnlyFromEnv(process.env)) for (const shell of data.shells ?? []) delete shell.inputGeneration;
 			if (target.profile !== "pilot" || terminalReadOnlyFromEnv(process.env)) for (const session of data.sessions) delete session.interactive;
 			selections.set(key, { sessions: structuredClone(data.sessions), shells: structuredClone(data.shells), endpointAgent: data.endpointAgent, taskProject: data.taskProject });
 			failures.delete(key);
@@ -358,7 +361,8 @@ export function createSshBridge(run = readViaSsh, catalog?: SharedSshCatalog, lo
 		finally { busy.delete(identityKey); }
 	};
 	const sessionFor = (target: SshTarget, worker: string) => selections.get(targetKey(target))?.sessions.find(s => s.id === worker);
-	const shellFor = (target: SshTarget, id: string) => !isLocalTarget(target) && selections.get(targetKey(target))?.shells?.some(s => s.id === id);
+	const shellDescriptorFor = (target: SshTarget, id: string) => !isLocalTarget(target) ? selections.get(targetKey(target))?.shells?.find(s => s.id === id) : undefined;
+	const shellFor = (target: SshTarget, id: string) => !!shellDescriptorFor(target, id);
 	const endpoint = (target: unknown, hostId: string, request: EndpointRequest, launch = openTerminal) => {
 		if (!isLocalTarget(target)) return null;
 		const key = targetKey(target), current = selections.get(key);
@@ -394,7 +398,7 @@ export function createSshBridge(run = readViaSsh, catalog?: SharedSshCatalog, lo
 		finally { clearTimeout(timeout); child.kill(); starting = false; }
 		return null;
 	};
-	return { read, list, forget, getFailure, pin, sessionFor, shellFor, endpoint, task, disconnect };
+	return { read, list, forget, getFailure, pin, sessionFor, shellFor, shellDescriptorFor, endpoint, task, disconnect };
 }
 
 export function createSshReader(run = readViaSsh) {
@@ -404,7 +408,7 @@ export function createSshReader(run = readViaSsh) {
 // One SSH process at a time carries one session's terminal frames to the shell.
 export function createSshTerminal(launch = openTerminal) {
 	let next = 0;
-	let live: { id: number; child: TerminalProcess; connectionKey: string; readOnlySession?: string; interactiveSession?: RemoteInputTarget; ready?: boolean } | null = null;
+	let live: { id: number; child: TerminalProcess; connectionKey: string; readOnlySession?: string; interactiveSession?: RemoteInputTarget; shellInputSession?: RemoteShellInput; ready?: boolean; shellOpenSent?: boolean; shellOpened?: boolean; shellClosed?: boolean; shellExpiresAt?: number; shellInputStillCurrent?: () => boolean } | null = null;
 	const stop = (child: TerminalProcess) => {
 		child.stdin?.end();
 		child.kill();
@@ -414,7 +418,7 @@ export function createSshTerminal(launch = openTerminal) {
 			const child = launch(call);
 			const id = ++next;
 			if (live) stop(live.child);
-			live = { id, child, connectionKey: call.connectionKey, readOnlySession: call.readOnlySession, interactiveSession: call.interactiveSession };
+			live = { id, child, connectionKey: call.connectionKey, readOnlySession: call.readOnlySession, interactiveSession: call.interactiveSession, shellInputSession: call.shellInputSession, shellExpiresAt: call.shellInputSession ? Date.now() + 60 * 60_000 : undefined, shellInputStillCurrent: call.shellInputStillCurrent };
 			if (!child.stdin || !child.stdout) {
 				live = null;
 				stop(child);
@@ -447,6 +451,14 @@ export function createSshTerminal(launch = openTerminal) {
 					deliver(null);
 					return;
 				}
+				if (live.shellInputSession) {
+					try {
+						const value = JSON.parse(line);
+						if (!live.ready) live.ready = value.ch === "system" && value.type === "ready" && value.generation === live.shellInputSession.generation;
+						else if (live.shellOpenSent && !live.shellClosed && value.ch === "terminal" && value.id === live.shellInputSession.shell && value.type === "opened") live.shellOpened = true;
+						else if (value.ch === "terminal" && value.id === live.shellInputSession.shell && ["error", "exit", "exited", "closed"].includes(value.type)) live.shellClosed = true;
+					} catch { /* No input until the exact shell generation and opened receipt answer. */ }
+				}
 				if (live.interactiveSession && !live.ready) {
 					try { const first = JSON.parse(line); live.ready = first.ch === "system" && first.type === "ready" && first.generation === live.interactiveSession.generation; } catch { /* No input before confirmed bound ready. */ }
 				}
@@ -462,6 +474,24 @@ export function createSshTerminal(launch = openTerminal) {
 			if (!fromShell || live?.id !== id || frame.length > sendLimit || /[\r\n]/.test(frame)) return;
 			// The pilot wrapper is read-only on the host. Also reject input
 			// frames here, even from a compromised or stale renderer.
+			if (live.shellInputSession) {
+				if (live.shellInputStillCurrent && !live.shellInputStillCurrent()) { const child = live.child; live = null; stop(child); return; }
+				if (!live.ready || live.shellClosed || (live.shellExpiresAt ?? 0) <= Date.now()) return;
+				const alias = live.shellInputSession.shell;
+				try {
+					const value = JSON.parse(frame);
+					if (value.ch === "system" && value.type === "ping") frame = JSON.stringify({ ch: "system", type: "ping" });
+					else if (value.ch === "terminal" && value.id === alias && value.type === "open" && !live.shellOpenSent) {
+						live.shellOpenSent = true;
+						frame = JSON.stringify({ ch: "terminal", id: alias, type: "open", cols: 0, rows: 0 });
+					} else if (value.ch === "terminal" && value.id === alias && value.type === "data" && live.shellOpened && typeof value.data === "string" && /^[A-Za-z0-9+/]+={0,2}$/.test(value.data)) {
+						frame = JSON.stringify({ ch: "terminal", id: alias, type: "data", data: value.data });
+					} else if (value.ch === "terminal" && value.id === alias && value.type === "close" && live.shellOpenSent) {
+						live.shellClosed = true;
+						frame = JSON.stringify({ ch: "terminal", id: alias, type: "close" });
+					} else return;
+				} catch { return; }
+			}
 			if (live.interactiveSession) {
 				if (!live.ready || Date.parse(live.interactiveSession.expiresAt) <= Date.now()) return;
 				try {
@@ -487,6 +517,9 @@ export function createSshTerminal(launch = openTerminal) {
 			}
 			live.child.stdin?.write(`${frame}\n`);
 		},
+		closeShellInput: (target?: unknown) => {
+			if (live?.shellInputSession && (target === undefined || isTrustedSshTarget(target) && live.connectionKey.endsWith(`:${pinKey(target)}`))) { const child = live.child; live = null; stop(child); }
+		},
 		closeInteractive: (target?: unknown) => {
 			if (live?.interactiveSession && (target === undefined || isTrustedSshTarget(target) && live.connectionKey === targetKey(target))) { const child = live.child; live = null; stop(child); }
 		},
@@ -505,13 +538,70 @@ export function createSshTerminal(launch = openTerminal) {
 export function registerSshRead(
 	ipc: IpcMain,
 	shell: () => WebContents | null,
-	{ read, list, forget, getFailure, pin, sessionFor, shellFor, endpoint, task, disconnect }: ReturnType<typeof createSshBridge> = createSshBridge(),
+	{ read, list, forget, getFailure, pin, sessionFor, shellFor, shellDescriptorFor, endpoint, task, disconnect }: ReturnType<typeof createSshBridge> = createSshBridge(),
 	terminal = createSshTerminal(),
+	confirmShellInput: (target: SshTarget) => Promise<boolean> = async () => false,
 ) {
 	const fromShell = (event: Pick<IpcMainEvent, "sender" | "senderFrame">) =>
 		event.sender === shell() && event.senderFrame === event.sender.mainFrame;
+	// One explicit native warning grants only one open of this exact verified shell.
+	type ShellOwner = { sender: WebContents; frame: IpcMainEvent["senderFrame"]; epoch: number };
+	const ownerEpoch = new WeakMap<WebContents, number>();
+	let consent: { key: string; shell: string; generation: string; hostId: string; expiresAt: number; owner: ShellOwner } | undefined;
+	let warning: { key: string; request: number; owner: ShellOwner } | undefined;
+	let activeShellOwner: { key: string; owner: ShellOwner } | undefined;
+	let consentSequence = 0;
+	const ownerCurrent = (owner: ShellOwner) => shell() === owner.sender && !owner.sender.isDestroyed() &&
+		owner.sender.mainFrame === owner.frame && ownerEpoch.get(owner.sender) === owner.epoch;
+	const captureOwner = (event: Pick<IpcMainEvent, "sender" | "senderFrame">): ShellOwner => {
+		const sender = event.sender;
+		if (!ownerEpoch.has(sender)) {
+			ownerEpoch.set(sender, 0);
+			const retire = () => {
+				ownerEpoch.set(sender, (ownerEpoch.get(sender) ?? 0) + 1);
+				if (consent?.owner.sender === sender) consent = undefined;
+				if (warning?.owner.sender === sender) { warning = undefined; ++consentSequence; }
+				if (activeShellOwner?.owner.sender === sender) { activeShellOwner = undefined; terminal.closeShellInput(); }
+			};
+			// A frame object may survive navigation; never inherit a prior consent
+			// across reload, renderer loss, or destruction of the warning's owner.
+			sender.on("did-start-navigation", retire);
+			sender.on("render-process-gone", retire);
+			sender.once("destroyed", retire);
+		}
+		return { sender, frame: event.senderFrame, epoch: ownerEpoch.get(sender)! };
+	};
+	const cancelShellInput = (target?: unknown) => {
+		if (target !== undefined && !isTrustedSshTarget(target)) return;
+		const endpoint = target === undefined ? undefined : pinKey(target);
+		const matches = (key?: string) => endpoint === undefined || !!key && key.endsWith(`:${endpoint}`);
+		if (matches(consent?.key)) consent = undefined;
+		if (matches(warning?.key)) { warning = undefined; ++consentSequence; }
+		if (matches(activeShellOwner?.key)) activeShellOwner = undefined;
+		terminal.closeShellInput(target);
+	};
+	ipc.handle("local-ssh:shell-input-authorize", async (event, target: unknown, alias: unknown, ...extra) => {
+		if (extra.length || !fromShell(event) || !event.senderFrame || warning || !isTrustedSshTarget(target) || target.profile !== "windows-pilot" || !isQaShellId(alias) || terminalReadOnlyFromEnv(process.env)) return false;
+		const key = targetKey(target), hostId = pin(target), descriptor = shellDescriptorFor(target, alias);
+		if (!hostId || !descriptor || !isShellInputGeneration(descriptor.inputGeneration)) return false;
+		const generation = descriptor.inputGeneration;
+		consent = undefined;
+		const request = ++consentSequence;
+		const owner = captureOwner(event);
+		warning = { key, request, owner };
+		try {
+			if (!await confirmShellInput(target) || warning?.request !== request || !ownerCurrent(owner) || pin(target) !== hostId || shellDescriptorFor(target, alias) !== descriptor || descriptor.inputGeneration !== generation) return false;
+			consent = { key, shell: alias, generation, hostId, expiresAt: Date.now() + 15_000, owner };
+			return true;
+		} catch { return false; }
+		finally { if (warning?.request === request) warning = undefined; }
+	});
+	ipc.on("local-ssh:shell-input-cancel", (event, target, ...extra) => {
+		if (!extra.length && fromShell(event) && isTrustedSshTarget(target)) cancelShellInput(target);
+	});
 	ipc.handle("local-ssh:read", (event, target, expectedHostId, label, ...extra) => {
 		if (extra.length || !fromShell(event)) return null;
+		cancelShellInput(target);
 		terminal.closeInteractive(target);
 		return read(target, expectedHostId, label);
 	});
@@ -520,12 +610,13 @@ export function registerSshRead(
 	ipc.handle("local-ssh:forget", async (event, target, hostId, ...extra) => {
 		if (extra.length || !fromShell(event)) return false;
 		if (!isTrustedSshTarget(target)) return false;
+		cancelShellInput(target);
 		const removed = await forget(target, hostId);
 		if (removed) terminal.closeConnection(target);
 		return removed;
 	});
 	ipc.on("local-ssh:disconnect", (event, target, ...extra) => {
-		if (!extra.length && fromShell(event)) { terminal.closeConnection(target); disconnect(target); }
+		if (!extra.length && fromShell(event)) { cancelShellInput(target); terminal.closeConnection(target); disconnect(target); }
 	});
 	ipc.handle("local-ssh:endpoint", (event, target, hostId, request, ...extra) =>
 		extra.length || !fromShell(event) ? null : endpoint(target, hostId, request));
@@ -536,8 +627,8 @@ export function registerSshRead(
 		if (extra.length || !fromShell(event) || typeof session !== "string" || session.length > sessionLimit
 			|| !sessionId.test(session) || !isTrustedSshTarget(target)) return null;
 		const expectHost = pin(target);
-		if (!expectHost || (mode !== undefined && mode !== "manual" && mode !== "shell" && mode !== "interactive") || (mode === "manual" && !isLocalTarget(target))) return null;
-		const shell = mode === "shell";
+		if (!expectHost || (mode !== undefined && mode !== "manual" && mode !== "shell" && mode !== "interactive" && mode !== "shell-input") || (mode === "manual" && !isLocalTarget(target))) return null;
+		const shell = mode === "shell" || mode === "shell-input";
 		const selected = shell ? undefined : sessionFor(target, session);
 		if (shell ? !shellFor(target, session) : !selected || (mode === "manual") !== !!selected.manual) return null;
 		// The main process never relies on renderer state to authorize a grant.
@@ -546,20 +637,34 @@ export function registerSshRead(
 		const manual = selected?.manual;
 		const interactive = mode === "interactive" ? selected?.interactive : undefined;
 		if (mode === "interactive" && (!interactive || target.profile !== "pilot" || terminalReadOnlyFromEnv(process.env) || Date.parse(interactive.expiresAt) <= Date.now())) return null;
+		let shellInput: RemoteShellInput | undefined;
+		let shellInputStillCurrent: (() => boolean) | undefined;
+		if (mode === "shell-input") {
+			const grant = consent;
+			consent = undefined; // Consume even on refusal; never replay an authorization.
+			const descriptor = shellDescriptorFor(target, session);
+			if (!grant || grant.owner.sender !== event.sender || grant.owner.frame !== event.senderFrame || !ownerCurrent(grant.owner) || grant.key !== targetKey(target) || grant.shell !== session || grant.hostId !== expectHost || grant.expiresAt <= Date.now() || descriptor?.inputGeneration !== grant.generation || target.profile !== "windows-pilot" || terminalReadOnlyFromEnv(process.env)) return null;
+			shellInput = { shell: session, generation: grant.generation };
+			activeShellOwner = { key: grant.key, owner: grant.owner };
+			shellInputStillCurrent = () => ownerCurrent(grant.owner) && pin(target) === expectHost && shellDescriptorFor(target, session) === descriptor && !terminalReadOnlyFromEnv(process.env);
+		}
+		// Moving to any other verified terminal invalidates unanswered consent and
+		// closes only the old local shell-input relay, never the remote owned shell.
+		if (!shellInput) cancelShellInput();
 		let id = 0;
-		const call = terminalInvocation(target, session, expectHost, manual, shell, interactive);
+		const call = { ...terminalInvocation(target, session, expectHost, manual, shell, interactive, shellInput), ...(shellInputStillCurrent && { shellInputStillCurrent }) };
 		if (interactive && selected) delete selected.interactive; // no reconnect or replay of this grant
 		// Consume the launch action once. Reconnects can only attach to the
 		// generation returned by this host, even if the SSH stream drops.
 		if (manual) manual.start = false;
-		let awaitingReady = !!manual || !!interactive;
+		let awaitingReady = !!manual || !!interactive || !!shellInput;
 		id = terminal.connect(call, (frame, sshFailed) => {
 			if (awaitingReady && frame) {
 				awaitingReady = false;
 				try {
 					const first = JSON.parse(frame);
 					if (first.ch === "system" && first.type === "ready" && typeof first.generation === "string"
-						&& ((manual && /^manual-claude-[a-zA-Z0-9_-]{1,100}$/.test(first.generation)) || (interactive && first.generation === interactive.generation))) {
+						&& ((manual && /^manual-claude-[a-zA-Z0-9_-]{1,100}$/.test(first.generation)) || (interactive && first.generation === interactive.generation) || (shellInput && first.generation === shellInput.generation))) {
 						if (manual) manual.generation = first.generation;
 					} else if (first.ch !== "terminal" || first.type !== "error") frame = null;
 				} catch { frame = null; }
