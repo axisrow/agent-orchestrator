@@ -514,7 +514,7 @@ func (s *Service) checkCodexSandbox(ctx context.Context, binary string) error {
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(dir)
+	defer func() { _ = os.RemoveAll(dir) }()
 	home := filepath.Join(dir, ".install-home")
 	if err := os.Mkdir(home, 0o700); err != nil {
 		return err

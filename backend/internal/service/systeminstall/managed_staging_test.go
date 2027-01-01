@@ -430,11 +430,13 @@ func TestManagedCodexStagedSandbox(t *testing.T) {
 			}
 			runner := f.s.installCommands
 			probes := 0
+			var probeDir string
 			f.s.installCommands = installCommandRunnerFunc(func(ctx context.Context, cmd ports.InstallCommand, stdout, stderr io.Writer) error {
 				if cmd.Argv[1] != "sandbox" {
 					return runner.RunInstall(ctx, cmd, stdout, stderr)
 				}
 				probes++
+				probeDir = cmd.Dir
 				if !cmd.Isolated || len(cmd.Argv) != 9 || cmd.Argv[0] != filepath.Join(f.root, "codex", "versions", "v2", "bin", "codex") || strings.Join(cmd.Argv[1:7], " ") != "sandbox -P :read-only --include-managed-config -- /bin/sh" {
 					t.Errorf("unexpected probe: %v", cmd.Argv)
 				}
@@ -458,6 +460,9 @@ func TestManagedCodexStagedSandbox(t *testing.T) {
 			job := f.update(t, "1.2.0")
 			if probes != 1 {
 				t.Fatalf("got %d probes, job %s, current %s", probes, job.Status, f.releases.current[domain.HarnessCodex])
+			}
+			if _, err := os.Lstat(probeDir); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected sandbox probe directory %q to be removed, got %v", probeDir, err)
 			}
 			if outcome == "read only" {
 				if job.Status != StatusSucceeded || f.releases.current[domain.HarnessCodex] != "v2" {
