@@ -75,6 +75,7 @@ func NewWithDeps(cfg config.Config, log *slog.Logger, termMgr *terminal.Manager,
 	srv.http = &http.Server{
 		Handler: NewRouterWithControl(cfg, log, termMgr, deps, ControlDeps{
 			RequestShutdown:             srv.requestShutdown,
+			ActiveWorkers:               deps.ActiveWorkers,
 			RequestShutdownWithTeardown: srv.requestShutdownWithTeardown,
 		}),
 		// ReadHeaderTimeout guards against slow-loris even on loopback;

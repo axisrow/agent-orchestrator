@@ -34,9 +34,11 @@ export class SshTerminalSocket {
 		private unreachable: string,
 		manual = false,
 		shell = false,
+		interactive = false,
+		shellInput = false,
 	) {
 		this.bridge = bridge;
-		bridge.open(target, sessionId, shell ? "shell" : manual ? "manual" : undefined).then(
+		bridge.open(target, sessionId, shellInput ? "shell-input" : shell ? "shell" : manual ? "manual" : interactive ? "interactive" : undefined).then(
 			(id) => {
 				// Closed while the main process was still answering.
 				if (this.readyState !== 0) {
@@ -119,10 +121,12 @@ export function sshTerminalSocket(
 	unreachable: string,
 	manual = false,
 	shell = false,
+	interactive = false,
+	shellInput = false,
 ) {
 	return class extends SshTerminalSocket {
 		constructor() {
-			super(bridge, target, sessionId, refused, unreachable, manual, shell);
+			super(bridge, target, sessionId, refused, unreachable, manual, shell, interactive, shellInput);
 		}
 	};
 }
