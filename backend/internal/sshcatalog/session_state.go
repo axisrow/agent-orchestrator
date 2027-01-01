@@ -17,6 +17,7 @@ type SessionState struct {
 	LastEventAt     string           `json:"lastEventAt,omitempty"`
 }
 
+// SessionActivity is the allowlisted activity fact carried by the read-only snapshot.
 type SessionActivity struct {
 	State          string `json:"state,omitempty"`
 	LastActivityAt string `json:"lastActivityAt,omitempty"`

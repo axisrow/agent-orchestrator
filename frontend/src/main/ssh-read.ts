@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import type { IpcMain, IpcMainEvent, WebContents } from "electron";
-import { isQaShellId, type EndpointReply, type EndpointRequest, type HostSnapshot, type ManualClaudeTarget, type RemoteInputTarget, type SshTarget, type SshTaskReply, type SshCatalogEntry, type SshHostFailure } from "../shared/host-snapshot";
+import { isQaShellId, hasRemoteWorkerAuthority, remoteWorkerEnded, type EndpointReply, type EndpointRequest, type HostSnapshot, type ManualClaudeTarget, type RemoteInputTarget, type SshTarget, type SshTaskReply, type SshCatalogEntry, type SshHostFailure } from "../shared/host-snapshot";
 import { terminalReadOnlyFromEnv } from "../shared/launch-env";
 import { verifiedSnapshot } from "./verified-snapshot";
 
@@ -496,6 +496,9 @@ export function registerSshRead(
 		const shell = mode === "shell";
 		const selected = shell ? undefined : sessionFor(target, session);
 		if (shell ? !shellFor(target, session) : !selected || (mode === "manual") !== !!selected.manual) return null;
+		// The main process never relies on renderer state to authorize a grant.
+		if (selected && (mode === "manual" || mode === "interactive") && !hasRemoteWorkerAuthority(selected)) return null;
+		if (selected && mode !== "manual" && remoteWorkerEnded(selected)) return null;
 		const manual = selected?.manual;
 		const interactive = mode === "interactive" ? selected?.interactive : undefined;
 		if (mode === "interactive" && (!interactive || target.profile !== "pilot" || terminalReadOnlyFromEnv(process.env) || Date.parse(interactive.expiresAt) <= Date.now())) return null;

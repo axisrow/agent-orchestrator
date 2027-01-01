@@ -196,7 +196,7 @@ it("reports a process that could not start as a failed SSH connection", () => {
 it("takes the manual worker from the latest verified snapshot and consumes start exactly once", async () => {
 	const shell = fakeShell();
 	const manual = { worker: "s1", generation: "old", start: true };
-	const run = vi.fn(async () => JSON.stringify({ ...data, sessions: [{ id: "s1", projectId: "p", manual }] }));
+	const run = vi.fn(async () => JSON.stringify({ ...data, sessions: [{ id: "s1", projectId: "p", isTerminated:false, activity:{state:"exited"}, manual }] }));
 	const opened: ReturnType<typeof fakeSsh>[] = [];
 	registerSshRead(shell.ipc, () => shell.sender, createSshBridge(run), createSshTerminal(() => {
 		const ssh = fakeSsh();
@@ -219,7 +219,7 @@ it("takes the manual worker from the latest verified snapshot and consumes start
 	expect(await open(shell.event(), target, "s1", "manual")).toBe(2);
 	expect(JSON.parse(opened[1]!.input[0]!)).toEqual({ expectHost: data.hostId,
 		manual: { worker: "s1", generation: "manual-claude-new", start: false } });
-	run.mockResolvedValueOnce(JSON.stringify({ ...data, sessions: [{ id: "s2", projectId: "p", manual }] }));
+	run.mockResolvedValueOnce(JSON.stringify({ ...data, sessions: [{ id: "s2", projectId: "p", isTerminated:false, activity:{state:"exited"}, manual }] }));
 	expect(await read(shell.event(), target)).toBeNull();
 	expect(await open(shell.event(), target, "s1", "manual")).toBeNull();
 });
@@ -273,7 +273,7 @@ it("keeps a view-only Desktop from starting a manual worker", async () => {
 	vi.stubEnv("AO_TERMINAL_READ_ONLY", "1");
 	try {
 		const bridge = createSshBridge(async () => JSON.stringify({ ...data, sessions: [
-			{ id: "s1", projectId: "p", manual: { worker: "s1", generation: "old", start: true } },
+			{ id: "s1", projectId: "p", isTerminated:false, activity:{state:"exited"}, manual: { worker: "s1", generation: "old", start: true } },
 		] }));
 		expect((await bridge.read(target))?.sessions[0]?.manual).toBeUndefined();
 		expect(bridge.sessionFor(target, "s1")?.manual).toBeUndefined();
@@ -414,13 +414,13 @@ it.each([pilot, windowsPilot])("strips remote endpoint, task and manual capabili
 	const shell = fakeShell();
 	const ssh = fakeSsh();
 	const launch = vi.fn(() => ssh.process);
-	const manual = { worker: "s1", generation: "old", start: true };
-	const bridge = createSshBridge(async () => JSON.stringify({ ...data, endpointAgent: "claude-code", taskProject: "p", sessions: [{ id: "s1", projectId: "p", manual }] }));
+	const manual = { worker: "s1", generation: "manual-claude-old", start: false };
+	const bridge = createSshBridge(async () => JSON.stringify({ ...data, endpointAgent: "claude-code", taskProject: "p", sessions: [{ id: "s1", projectId: "p", isTerminated:false, activity:{state:"active"}, manual }] }));
 	registerSshRead(shell.ipc, () => shell.sender, bridge, createSshTerminal(launch));
 	const open = shell.handlers.get("local-ssh:terminal")!;
 	const endpoint = shell.handlers.get("local-ssh:endpoint")!;
 	const read = shell.handlers.get("local-ssh:read")!;
-	const verified = { ...data, sessions: [{ id: "s1", projectId: "p" }] };
+	const verified = { ...data, sessions: [{ id: "s1", projectId: "p", isTerminated:false, activity:{state:"active"} }] };
 	expect(await read(shell.event(), pilot)).toEqual(verified);
 	expect(bridge.sessionFor(pilot, "s1")).toEqual(verified.sessions[0]);
 	expect(await endpoint(shell.event(), pilot, data.hostId, { action: "get" })).toBeNull();
@@ -507,7 +507,7 @@ it("refuses shell alias colliding with an agent session", async () => {
 it("uses a verified Linux input grant once, with exact ready and input frames", async () => {
  const shell = fakeShell(), ssh = fakeSsh();
  const grant = { session: "s1", generation: "g1", grantId:"grant1", expiresAt: new Date(Date.now()+60_000).toISOString() };
- const bridge = createSshBridge(async () => JSON.stringify({ ...data, sessions: [{ id: "s1", projectId: "p", interactive: grant }] }));
+ const bridge = createSshBridge(async () => JSON.stringify({ ...data, sessions: [{ id: "s1", projectId: "p", isTerminated:false, activity:{state:"active"}, interactive: grant }] }));
  registerSshRead(shell.ipc, () => shell.sender, bridge, createSshTerminal(() => ssh.process));
  const read = shell.handlers.get("local-ssh:read")!, open = shell.handlers.get("local-ssh:terminal")!;
  const send = shell.listeners.get("local-ssh:terminal:send")!;
@@ -532,11 +532,11 @@ it("uses a verified Linux input grant once, with exact ready and input frames", 
 
 it("does not accept an interactive grant on Windows or for an expired generation", async () => {
  const grant = { session: "s1", generation: "g1", grantId:"grant1", expiresAt: new Date(Date.now()-1000).toISOString() };
- const bridge = createSshBridge(async () => JSON.stringify({ ...data, sessions: [{ id: "s1", projectId: "p", interactive: grant }] }));
+ const bridge = createSshBridge(async () => JSON.stringify({ ...data, sessions: [{ id: "s1", projectId: "p", isTerminated:false, activity:{state:"active"}, interactive: grant }] }));
  const shell = fakeShell(), launch = vi.fn(() => fakeSsh().process);
  registerSshRead(shell.ipc, () => shell.sender, bridge, createSshTerminal(launch));
  const read = shell.handlers.get("local-ssh:read")!, open = shell.handlers.get("local-ssh:terminal")!;
- expect(await read(shell.event(), windowsPilot)).toEqual({ ...data, sessions: [{ id: "s1", projectId: "p" }] });
+ expect(await read(shell.event(), windowsPilot)).toEqual({ ...data, sessions: [{ id: "s1", projectId: "p", isTerminated:false, activity:{state:"active"} }] });
  expect(await open(shell.event(), windowsPilot, "s1", "interactive")).toBeNull();
  await read(shell.event(), pilot);
  expect(await open(shell.event(), pilot, "s1", "interactive")).toBeNull();
@@ -676,3 +676,40 @@ it("disconnection of a different target cannot close the selected host terminal"
  expect(await bridge.read(pilot,"h_22222222-2222-2222-2222-222222222222")).toBeNull();
  expect(run).toHaveBeenCalledTimes(2);
  });
+
+it("legacy capability facts never reach selected IPC authority or start SSH terminal", async () => {
+ const shape = [
+  {activity:{state:"exited"}},
+  {isTerminated:null,activity:{state:"exited"}},
+  {isTerminated:"false",activity:{state:"exited"}},
+  {isTerminated:false},
+  {isTerminated:false,activity:null},
+  {isTerminated:false,activity:{state:"unknown"}},
+ ];
+ for (const mode of ["manual","interactive"] as const) {
+  for (const facts of shape) {
+   const capability = mode==="manual" ? {manual:{worker:"s1",generation:"g1",start:true}} : {interactive:{session:"s1",generation:"g1",grantId:"grant1",expiresAt:new Date(Date.now()+60_000).toISOString()}};
+   const selectedTarget=mode==="manual"?target:pilot;
+   const shell=fakeShell();
+   const bridge=createSshBridge(async()=>JSON.stringify({...data,sessions:[{id:"s1",projectId:"p",...facts,...capability}]}));
+   const launch=vi.fn(()=>fakeSsh().process);
+   registerSshRead(shell.ipc,()=>shell.sender,bridge,createSshTerminal(launch));
+   const read=shell.handlers.get("local-ssh:read")!,open=shell.handlers.get("local-ssh:terminal")!;
+   expect(await read(shell.event(),selectedTarget)).not.toBeNull();
+   expect(bridge.sessionFor(selectedTarget,"s1")?.manual).toBeUndefined();
+   expect(bridge.sessionFor(selectedTarget,"s1")?.interactive).toBeUndefined();
+   expect(await open(shell.event(),selectedTarget,"s1",mode)).toBeNull();
+   expect(launch).not.toHaveBeenCalled();
+  }
+ }
+});
+
+it("refuses direct ordinary IPC terminal open for known exited activity while readiness is checking",async()=>{
+ const shell=fakeShell(),launch=vi.fn(()=>fakeSsh().process);
+ const bridge=createSshBridge(async()=>JSON.stringify({...data,sessions:[{id:"s1",projectId:"p",statusReadiness:"checking",isTerminated:false,activity:{state:"exited"}}]}));
+ registerSshRead(shell.ipc,()=>shell.sender,bridge,createSshTerminal(launch));
+ const read=shell.handlers.get("local-ssh:read")!,open=shell.handlers.get("local-ssh:terminal")!;
+ expect(await read(shell.event(),pilot)).not.toBeNull();
+ expect(await open(shell.event(),pilot,"s1")).toBeNull();
+ expect(launch).not.toHaveBeenCalled();
+});

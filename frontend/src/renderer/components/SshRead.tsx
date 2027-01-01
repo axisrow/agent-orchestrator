@@ -3,6 +3,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { useTranslation } from "react-i18next";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import type { SshTarget, SshTerminalBridge, SshCatalogEntry, SshHostFailure, RemoteSessionSummary } from "../../shared/host-snapshot";
+import { remoteWorkerEnded as workerEnded } from "../../shared/host-snapshot";
 import { useTerminalSession, type AttachableTerminal } from "../hooks/useTerminalSession";
 import { sshTerminalSocket } from "../lib/ssh-terminal-socket";
 import { createTerminalMux } from "../lib/terminal-mux";
@@ -78,17 +79,6 @@ export function SshForm() {
 			<Button type="submit" className="justify-self-start" disabled={busy}>{busy ? t("common.loading") : t("cloudCredential.connect")}</Button>
 		</form>
 	);
-}
-
-function workerEnded(session: RemoteSessionSummary) {
-	if (session.isTerminated === true) return "terminated";
-	// A persisted exited activity is a terminal fence even while the daemon
-	// rechecks the display status. Readiness controls the label, not the fence.
-	if (session.activity?.state === "exited") return "exited";
-	if (session.statusReadiness !== "ready") return undefined;
-	if (session.isTerminated === undefined && session.status === "terminated") return "terminated";
-	if (session.status === "exited") return "exited";
-	return undefined;
 }
 
 function WorkerState({ session, checkedAt, compact = false }: { session: RemoteSessionSummary; checkedAt: number; compact?: boolean }) {

@@ -39,6 +39,24 @@ export interface RemoteSessionState {
 	lastEventAt?: string;
 }
 
+// Missing, null, malformed and unknown status facts can describe an old
+// read-only row, but they cannot authorize a manual or interactive action.
+export function hasRemoteWorkerAuthority(session: RemoteSessionState): boolean {
+	const state = session.activity?.state;
+	return session.isTerminated === false && state !== undefined && state !== "unknown" && remoteActivityStates.includes(state);
+}
+
+// Raw exited activity fences terminal attachment even while display readiness
+// is being checked. Derived status is only authoritative once ready.
+export function remoteWorkerEnded(session: RemoteSessionState) {
+	if (session.isTerminated === true) return "terminated";
+	if (session.activity?.state === "exited") return "exited";
+	if (session.statusReadiness !== "ready") return undefined;
+	if (session.isTerminated === undefined && session.status === "terminated") return "terminated";
+	if (session.status === "exited") return "exited";
+	return undefined;
+}
+
 export type RemoteSessionSummary = RemoteSessionState & {
 	id: string;
 	projectId: string;

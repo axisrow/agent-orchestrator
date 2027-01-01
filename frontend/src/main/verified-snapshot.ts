@@ -1,4 +1,4 @@
-import { isQaShellId, remoteActivityStates, remoteSessionStatuses, remoteReadinessStates, remoteProvisionStates, type RemoteSessionState, type HostSnapshot } from "../shared/host-snapshot";
+import { isQaShellId, hasRemoteWorkerAuthority, remoteWorkerEnded, remoteActivityStates, remoteSessionStatuses, remoteReadinessStates, remoteProvisionStates, type RemoteSessionState, type HostSnapshot } from "../shared/host-snapshot";
 
 function field(value: unknown): string {
 	if (typeof value !== "string" || !value.trim() || value.length > 512 || /[\p{Cc}\p{Cf}]/u.test(value)) {
@@ -65,12 +65,14 @@ export function verifiedSnapshot(raw: string, expected?: string): HostSnapshot {
 			if (s.interactive !== undefined) {
 				const { session: worker, generation, grantId, expiresAt } = s.interactive;
 				if (s.manual !== undefined || worker !== session.id || typeof generation !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(generation) || typeof grantId !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(grantId) || typeof expiresAt !== "string" || !Number.isFinite(Date.parse(expiresAt))) throw new Error("Unverified interactive worker");
+				if (!hasRemoteWorkerAuthority(session) || remoteWorkerEnded(session)) return session;
 				return { ...session, interactive: { session: worker, generation, grantId, expiresAt } };
 			}
 			if (s.manual === undefined) return session;
 			const { worker, generation, start } = s.manual;
 			if (worker !== session.id || typeof start !== "boolean" || typeof generation !== "string"
 				|| !/^[a-zA-Z0-9_-]{1,128}$/.test(generation)) throw new Error("Unverified Claude Code worker");
+			if (!hasRemoteWorkerAuthority(session) || start !== (session.activity?.state === "exited")) return session;
 			return { ...session, manual: { worker, generation, start } };
 		}),
 	};
