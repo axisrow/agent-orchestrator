@@ -50,7 +50,11 @@ type skillsListResponse struct {
 // provider will not run.
 func (c *conversation) ListSkills(ctx context.Context) ([]ports.ChatSkill, error) {
 	var resp skillsListResponse
-	if err := c.conn.request(ctx, "skills/list", map[string]any{}, &resp); err != nil {
+	params := map[string]any{}
+	if c.workspace != "" {
+		params["cwds"] = []string{c.workspace}
+	}
+	if err := c.conn.request(ctx, "skills/list", params, &resp); err != nil {
 		return nil, fmt.Errorf("skills/list: %w", err)
 	}
 
