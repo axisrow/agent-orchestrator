@@ -796,6 +796,28 @@ func (s *Service) CloseShellTerminal(ctx context.Context, handleID string) error
 	return nil
 }
 
+// CanViewSSHShell checks an explicitly selected standalone user shell without
+// listing or pruning terminals. Transient auth and project/session-scoped shells
+// never qualify; unknown liveness (including an unstarted shell) is refused.
+func (s *Service) CanViewSSHShell(ctx context.Context, handle string) bool {
+	if !domain.ValidStandaloneShellHandle(handle) {
+		return false
+	}
+	rec, found, err := s.store.SelectShellTerminalByHandleID(ctx, handle)
+	if err != nil || !found || rec.HandleID != handle || rec.Transient || rec.ProjectID != "" || rec.SessionID != "" {
+		return false
+	}
+	if _, ok := s.runtime.(ports.PassiveTerminalAttacher); !ok {
+		return false
+	}
+	inspector, ok := s.runtime.(ports.RuntimeStartedChildInspector)
+	if !ok {
+		return false
+	}
+	alive, err := inspector.IsStartedChildAlive(ctx, ports.RuntimeHandle{ID: handle})
+	return err == nil && alive
+}
+
 // ListShellTerminalsForCurrentAppRun returns durable shells from every launch
 // plus the current launch's trusted auth terminals,
 // closing any whose child exited (the user typed `exit`, or the machine

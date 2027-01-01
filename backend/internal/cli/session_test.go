@@ -87,6 +87,8 @@ func sessionCommandServer(t *testing.T) (*httptest.Server, *sessionRequestLog) {
 			_, _ = io.WriteString(w, `{"ok":true,"cleaned":["demo-old","demo-orch"],"skipped":[]}`)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/sessions/demo-1/kill":
 			_, _ = io.WriteString(w, `{"ok":true,"sessionId":"demo-1","freed":true}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/sessions/demo-1/stop-turn":
+			w.WriteHeader(http.StatusNoContent)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/sessions/demo-1/restore":
 			_, _ = io.WriteString(w, `{"ok":true,"sessionId":"demo-1","session":`+sessionJSON("demo-1", "demo", "worker", "idle", false)+`}`)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/sessions/demo-1/exit-agent":
@@ -509,6 +511,26 @@ func TestSessionKill_SuccessWithProjectScope(t *testing.T) {
 		t.Fatalf("unexpected kill output:\n%s", out)
 	}
 	want := []string{"GET /api/v1/sessions/demo-1", "POST /api/v1/sessions/demo-1/kill"}
+	if got := log.all(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("requests = %#v, want %#v", got, want)
+	}
+}
+
+func TestSessionInterrupt_SuccessWithProjectScope(t *testing.T) {
+	cfg := setConfigEnv(t)
+	srv, log := sessionCommandServer(t)
+	writeRunFileFor(t, cfg, srv)
+
+	out, errOut, err := executeCLI(t, Deps{
+		ProcessAlive: func(int) bool { return true },
+	}, "session", "interrupt", "demo-1", "--project", "demo")
+	if err != nil {
+		t.Fatalf("session interrupt failed: %v\nstderr=%s", err, errOut)
+	}
+	if out != "interrupt requested for session demo-1\n" {
+		t.Fatalf("unexpected interrupt output: %q", out)
+	}
+	want := []string{"GET /api/v1/sessions/demo-1", "POST /api/v1/sessions/demo-1/stop-turn"}
 	if got := log.all(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("requests = %#v, want %#v", got, want)
 	}
@@ -958,7 +980,7 @@ func TestSessionRename_OrchestratorRefusalIsRuntimeError(t *testing.T) {
 
 func TestSessionCommands_MissingIDIsUsageError(t *testing.T) {
 	setConfigEnv(t)
-	for _, sub := range []string{"get", "kill", "restore", "exit-agent", "respawn", "resume", "resume-agent"} {
+	for _, sub := range []string{"get", "kill", "interrupt", "restore", "exit-agent", "respawn", "resume", "resume-agent"} {
 		t.Run(sub, func(t *testing.T) {
 			_, _, err := executeCLI(t, Deps{}, "session", sub)
 			if err == nil {
@@ -1331,5 +1353,50 @@ func TestSessionDNSDiagnosisKeepsActivityAndPRSeparate(t *testing.T) {
 	sess.StatusReadiness = "checking"
 	if sessionActivityLabel(sess) != "idle" {
 		t.Fatal("unconfirmed state displayed a live diagnosis")
+	}
+}
+
+// A provider error that arrived as a JSON body reads as its message in the
+// text view; anything that is not such a body is shown unchanged.
+func TestReadableTurnError(t *testing.T) {
+	for _, tc := range []struct{ raw, want string }{
+		{`{"type":"error","status":400,"error":{"type":"invalid_request_error","message":"The 'model-x' model is not supported.","code":"model_not_found"}}`, "The 'model-x' model is not supported. (model_not_found)"},
+		{"{\"error\":{\"message\":\"The 'model-x' model is not supported.\",\"code\":\"model_not_found\"}}\n\nChoose another model.", "The 'model-x' model is not supported. (model_not_found) Choose another model."},
+		{`{"message":"rate limited"}`, "rate limited"},
+		{`{"error":{"message":"model_not_found: bad model","code":"model_not_found"}}`, "model_not_found: bad model"},
+		{"model_not_found: 'model-x' is not supported", "model_not_found: 'model-x' is not supported"},
+		{`{"unexpected":true}`, `{"unexpected":true}`},
+		{`{not json`, `{not json`},
+		{"  spaced  ", "spaced"},
+		{"", ""},
+	} {
+		if got := readableTurnError(tc.raw); got != tc.want {
+			t.Errorf("readableTurnError(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestLatestFailedTurnActivityAndListReadModel(t *testing.T) {
+	for _, tc := range []struct {
+		state, readiness, message string
+		terminated                bool
+		want                      string
+	}{
+		{"idle", "ready", "boom", false, "turn failed"},
+		{"active", "ready", "boom", false, "active"},
+		{"exited", "ready", "boom", false, "exited"},
+		{"idle", "checking", "boom", false, "idle"},
+		{"idle", "unavailable", "boom", false, "idle"},
+		{"idle", "ready", "boom", true, "idle"},
+		{"idle", "ready", "", false, "idle"},
+	} {
+		sess := sessionDTO{LastTurnError: tc.message, StatusReadiness: tc.readiness, IsTerminated: tc.terminated}
+		sess.Activity.State = tc.state
+		if got := sessionActivityLabel(sess); got != tc.want {
+			t.Errorf("%+v: label=%q want %q", tc, got, tc.want)
+		}
+		if got := sessionListEntries([]sessionDTO{sess}, nil)[0].LastTurnError; got != tc.message {
+			t.Errorf("list lost error: %q, want %q", got, tc.message)
+		}
 	}
 }

@@ -3,7 +3,7 @@ import type { ChildProcess } from "node:child_process";
 import type { IpcMain, WebContents } from "electron";
 import { expect, it, vi } from "vitest";
 import {
-	createSshBridge, createSshReader, createSshTerminal, isLocalTarget, registerSshRead, terminalInvocation, terminalProcess,
+	createSshBridge, createSshReader, createSshTerminal, isLocalTarget, isTrustedSshTarget, readViaSsh, registerSshRead, snapshotInvocation, terminalInvocation, terminalProcess,
 } from "./ssh-read";
 
 const target = { host: "127.0.0.1", port: 24817, user: "fixture" };
@@ -196,7 +196,7 @@ it("reports a process that could not start as a failed SSH connection", () => {
 it("takes the manual worker from the latest verified snapshot and consumes start exactly once", async () => {
 	const shell = fakeShell();
 	const manual = { worker: "s1", generation: "old", start: true };
-	const run = vi.fn(async () => JSON.stringify({ ...data, sessions: [{ id: "s1", projectId: "p", manual }] }));
+	const run = vi.fn(async () => JSON.stringify({ ...data, sessions: [{ id: "s1", projectId: "p", isTerminated:false, activity:{state:"exited"}, manual }] }));
 	const opened: ReturnType<typeof fakeSsh>[] = [];
 	registerSshRead(shell.ipc, () => shell.sender, createSshBridge(run), createSshTerminal(() => {
 		const ssh = fakeSsh();
@@ -219,7 +219,7 @@ it("takes the manual worker from the latest verified snapshot and consumes start
 	expect(await open(shell.event(), target, "s1", "manual")).toBe(2);
 	expect(JSON.parse(opened[1]!.input[0]!)).toEqual({ expectHost: data.hostId,
 		manual: { worker: "s1", generation: "manual-claude-new", start: false } });
-	run.mockResolvedValueOnce(JSON.stringify({ ...data, sessions: [{ id: "s2", projectId: "p", manual }] }));
+	run.mockResolvedValueOnce(JSON.stringify({ ...data, sessions: [{ id: "s2", projectId: "p", isTerminated:false, activity:{state:"exited"}, manual }] }));
 	expect(await read(shell.event(), target)).toBeNull();
 	expect(await open(shell.event(), target, "s1", "manual")).toBeNull();
 });
@@ -273,7 +273,7 @@ it("keeps a view-only Desktop from starting a manual worker", async () => {
 	vi.stubEnv("AO_TERMINAL_READ_ONLY", "1");
 	try {
 		const bridge = createSshBridge(async () => JSON.stringify({ ...data, sessions: [
-			{ id: "s1", projectId: "p", manual: { worker: "s1", generation: "old", start: true } },
+			{ id: "s1", projectId: "p", isTerminated:false, activity:{state:"exited"}, manual: { worker: "s1", generation: "old", start: true } },
 		] }));
 		expect((await bridge.read(target))?.sessions[0]?.manual).toBeUndefined();
 		expect(bridge.sessionFor(target, "s1")?.manual).toBeUndefined();
@@ -327,4 +327,507 @@ it("opens a terminal only for a verified host, a session id and the shell frame"
 	expect(await shell.handlers.get("local-ssh:read")!(shell.event(), target)).toBeNull();
 	expect(await open(shell.event(), target, "s1")).toBeNull();
 	expect(opened).toHaveLength(1);
+});
+
+
+const pilot = { host: "qa.example.invalid", port: 2222, user: "fixture", profile: "pilot" as const };
+const windowsPilot = { ...pilot, profile: "windows-pilot" as const };
+
+it("uses fixed Windows cmd wrapper only, with the same strict agent-only SSH contract", () => {
+	expect(isTrustedSshTarget(windowsPilot)).toBe(true);
+	expect(isLocalTarget(windowsPilot)).toBe(false);
+	const snapshot = snapshotInvocation(windowsPilot);
+	expect(snapshot.args.at(-1)).toBe('cmd.exe /d /c call "%USERPROFILE%\\.local\\bin\\superao-qa.cmd" remote-host snapshot');
+	expect(snapshot.args).toEqual(expect.arrayContaining(["-F", "/dev/null", "-T", "BatchMode=yes", "StrictHostKeyChecking=yes", "UpdateHostKeys=no", "IdentityFile=none", "ClearAllForwardings=yes", "PreferredAuthentications=publickey"]));
+	expect(snapshot.options.shell).toBe(false);
+	const terminal = terminalInvocation(windowsPilot, "s1", data.hostId);
+	expect(terminal.args.at(-1)).toBe('cmd.exe /d /c call "%USERPROFILE%\\.local\\bin\\superao-qa.cmd" remote-host terminal');
+	expect(terminal.readOnlySession).toBe("s1");
+	expect(() => terminalInvocation(windowsPilot, "s1", data.hostId, {worker: "s1", generation: "old", start: true})).toThrow("Read-only SSH pilot");
+	expect(isTrustedSshTarget({ ...windowsPilot, command: "other" })).toBe(false);
+	expect(isTrustedSshTarget({ ...windowsPilot, host: "127.0.0.1" })).toBe(false);
+});
+
+it("pins the same remote AO identity across platform profile changes", async () => {
+	const read = vi.fn().mockResolvedValueOnce(JSON.stringify(data))
+		.mockResolvedValueOnce(JSON.stringify({ ...data, hostId: data.hostId.replace("01234567", "ab123456") }))
+		.mockResolvedValueOnce(JSON.stringify(data));
+	const bridge = createSshBridge(read);
+	expect(await bridge.read(pilot)).toEqual(data);
+	bridge.disconnect();
+	expect(await bridge.read(windowsPilot)).toBeNull();
+	expect(bridge.pin(windowsPilot)).toBe(data.hostId);
+	expect(await bridge.read(windowsPilot)).toEqual(data);
+});
+
+it.each(["qa.example.invalid", "host-1", "192.0.2.10"])("uses only the fixed pilot wrapper with strict SSH trust (%s)", host => {
+	const target = { ...pilot, host };
+	expect(isTrustedSshTarget(target)).toBe(true);
+	expect(isLocalTarget(target)).toBe(false);
+	const snapshot = snapshotInvocation(target);
+	expect(snapshot.args.slice(-5)).toEqual(["2222", "-l", "fixture", host, "~/.local/bin/superao-qa remote-host snapshot"]);
+	expect(snapshot.keyCheck.slice(0, 2)).toEqual(["-F", `[${host}]:2222`]);
+	expect(snapshot.options.shell).toBe(false);
+	expect(snapshot.args).toEqual(expect.arrayContaining(["-F", "/dev/null", "-T", "-a", "-x", "BatchMode=yes", "StrictHostKeyChecking=yes", "UpdateHostKeys=no", "IdentityFile=none", "ClearAllForwardings=yes", "PreferredAuthentications=publickey"]));
+	expect(terminalInvocation(target, "s1", data.hostId).args.at(-1)).toBe("~/.local/bin/superao-qa remote-host terminal");
+	expect(() => terminalInvocation(target, "s1", data.hostId, { worker: "s1", generation: "old", start: true })).toThrow("Read-only SSH pilot");
+});
+
+it.each([
+	"-oProxyCommand=fixture", "host name", "user@host", "host:22", "https://host", "[::1]", "host;echo", "host\n",
+	"host/other", ".host", "host.", "bad-.host", "-bad.host", "host..name", "256.0.0.1", "123", "host_*", "h".repeat(64),
+])("rejects malformed or option-like pilot host %j before executing", async host => {
+	const run = vi.fn();
+	const target = { ...pilot, host };
+	expect(isTrustedSshTarget(target)).toBe(false);
+	expect(await createSshReader(run)(target)).toBeNull();
+	expect(run).not.toHaveBeenCalled();
+	expect(() => snapshotInvocation(target)).toThrow("Untrusted SSH target");
+});
+
+it.each([
+	{ ...pilot, user: "-o" }, { ...pilot, user: "x y" }, { ...pilot, port: 0 },
+	{ ...pilot, profile: "other" }, { ...pilot, command: "other" }, { ...pilot, binary: "/old/ao" },
+	{ ...pilot, profile: undefined }, { ...pilot, host: "127.0.0.1" },
+])("rejects non-enumerated pilot profile, user or port %j", async target => {
+	const run = vi.fn();
+	expect(await createSshReader(run)(target)).toBeNull();
+	expect(run).not.toHaveBeenCalled();
+});
+
+it("never falls back to local AO and pins the same remote pilot identity across reconnects", async () => {
+	const run = vi.fn().mockRejectedValueOnce(new Error("SSH key refused"))
+		.mockResolvedValueOnce(JSON.stringify(data))
+		.mockResolvedValueOnce(JSON.stringify({ ...data, hostId: data.hostId.replace("01234567", "ab123456") }));
+	const bridge = createSshBridge(run);
+	expect(await bridge.read(pilot)).toBeNull();
+	expect(run.mock.calls).toEqual([[pilot]]);
+	expect(await bridge.read(pilot)).toEqual(data);
+	bridge.disconnect();
+	expect(await bridge.read(pilot)).toBeNull();
+	expect(bridge.pin(pilot)).toBe(data.hostId);
+	expect(bridge.sessionFor(pilot, "s1")).toBeUndefined();
+	expect(run.mock.calls).toEqual([[pilot], [pilot], [pilot]]);
+});
+
+it.each([pilot, windowsPilot])("strips remote endpoint, task and manual capabilities, refusing forged requests and terminal input (%j)", async pilot => {
+	const shell = fakeShell();
+	const ssh = fakeSsh();
+	const launch = vi.fn(() => ssh.process);
+	const manual = { worker: "s1", generation: "manual-claude-old", start: false };
+	const bridge = createSshBridge(async () => JSON.stringify({ ...data, endpointAgent: "claude-code", taskProject: "p", sessions: [{ id: "s1", projectId: "p", isTerminated:false, activity:{state:"active"}, manual }] }));
+	registerSshRead(shell.ipc, () => shell.sender, bridge, createSshTerminal(launch));
+	const open = shell.handlers.get("local-ssh:terminal")!;
+	const endpoint = shell.handlers.get("local-ssh:endpoint")!;
+	const read = shell.handlers.get("local-ssh:read")!;
+	const verified = { ...data, sessions: [{ id: "s1", projectId: "p", isTerminated:false, activity:{state:"active"} }] };
+	expect(await read(shell.event(), pilot)).toEqual(verified);
+	expect(bridge.sessionFor(pilot, "s1")).toEqual(verified.sessions[0]);
+	expect(await endpoint(shell.event(), pilot, data.hostId, { action: "get" })).toBeNull();
+	expect(await shell.handlers.get("local-ssh:task")!(shell.event(), pilot, data.hostId, "p", "nonce")).toBeNull();
+	expect(await bridge.task(pilot, data.hostId, "p", "nonce", launch)).toBeNull();
+	expect(await open(shell.event(), pilot, "s1", "manual")).toBeNull();
+	expect(await open(shell.event(), pilot, "unknown")).toBeNull();
+	expect(await open(shell.event(), target, "s1")).toBeNull();
+	expect(launch).not.toHaveBeenCalled();
+	expect(await open(shell.event(), pilot, "s1")).toBe(1);
+	expect(launch).toHaveBeenCalledExactlyOnceWith(terminalInvocation(pilot, "s1", data.hostId));
+	expect(ssh.input).toEqual([`{"session":"s1","expectHost":"${data.hostId}"}\n`]);
+	const send = shell.listeners.get("local-ssh:terminal:send")!;
+	for (const frame of [
+		'{"ch":"terminal","id":"s1","type":"data","data":"aGk="}',
+		'{"ch":"terminal","id":"other","type":"open"}',
+		'{"ch":"terminal","id":"s1","type":"subscribe"}',
+		'{"ch":"terminal","id":"s1","type":"open","cols":80,"rows":24,"data":"aGk=","force":true}',
+		'{"ch":"system","type":"ping","data":"private"}',
+	]) send(shell.event(), 1, frame);
+	await settled();
+	expect(ssh.input.slice(1)).toEqual([
+		'{"ch":"terminal","id":"s1","type":"open","cols":80,"rows":24}\n',
+		'{"ch":"system","type":"ping"}\n',
+	]);
+});
+
+
+it("never opens the remote SSH process without its existing trusted key and agent", async () => {
+	const invoke = vi.fn().mockRejectedValueOnce(new Error("unknown host key"));
+	vi.stubEnv("SSH_AUTH_SOCK", "/fixture/agent");
+	try {
+		await expect(readViaSsh(pilot, invoke)).rejects.toThrow("unknown host key");
+		expect(invoke).toHaveBeenCalledTimes(1);
+		expect(invoke.mock.calls[0]?.[0]).toBe("/usr/bin/ssh-keygen");
+		invoke.mockReset();
+		invoke.mockResolvedValueOnce({ stdout: "trusted", stderr: "" }).mockResolvedValueOnce({ stdout: JSON.stringify(data), stderr: "" });
+		expect(await readViaSsh(pilot, invoke)).toBe(JSON.stringify(data));
+		expect(invoke.mock.calls.map(call => call[0])).toEqual(["/usr/bin/ssh-keygen", "/usr/bin/ssh"]);
+		vi.stubEnv("SSH_AUTH_SOCK", "");
+		invoke.mockClear();
+		await expect(readViaSsh(pilot, invoke)).rejects.toThrow("SSH agent unavailable");
+		expect(invoke).not.toHaveBeenCalled();
+	} finally { vi.unstubAllEnvs(); }
+});
+
+it("admits only a pinned explicit QA shell and never sends input or a runtime handle", async () => {
+ const ipc = fakeShell();
+ const child = fakeSsh();
+ const launch = vi.fn(() => child.process);
+ const raw = { ...data, shells: [{ id: "qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", handle: "private", workingDir: "private" }] };
+ const bridge = createSshBridge(async () => JSON.stringify(raw));
+ registerSshRead(ipc.ipc, () => ipc.sender, bridge, createSshTerminal(launch));
+ const open = ipc.handlers.get("local-ssh:terminal")!;
+ expect(await open(ipc.event(), windowsPilot, "qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "shell")).toBeNull();
+ expect(await bridge.read(windowsPilot)).toEqual({ ...data, shells: [{ id: "qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }] });
+ expect(await open(ipc.event(), windowsPilot, "qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")).toBeNull();
+ expect(await open(ipc.event(), windowsPilot, "foreign", "shell")).toBeNull();
+ expect(await open(ipc.event(), target, "qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "shell")).toBeNull();
+ expect(await open(ipc.event(), windowsPilot, "qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "shell")).toBe(1);
+ expect(child.input).toEqual([JSON.stringify({ shell: "qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", expectHost: data.hostId }) + "\n"]);
+ const send = ipc.listeners.get("local-ssh:terminal:send")!;
+ send(ipc.event(),1,'{"ch":"terminal","id":"qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","type":"data","data":"bad"}');
+ send(ipc.event(),1,'{"ch":"terminal","id":"foreign","type":"open"}');
+ send(ipc.event(),1,'{"ch":"terminal","id":"qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","type":"open","cols":80,"rows":24,"role":"primary","force":true}');
+ await settled();
+ expect(child.input.slice(1)).toEqual(['{"ch":"terminal","id":"qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","type":"open","cols":80,"rows":24}\n']);
+ bridge.disconnect();
+ expect(await open(ipc.event(), windowsPilot, "qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "shell")).toBeNull();
+});
+
+it.each([
+ [{ id: "foreign" }],
+ [{ id: "qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, { id: "qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }],
+ null,
+])("refuses forged or malformed shell snapshot %j", async shells => {
+ expect(await createSshBridge(async () => JSON.stringify({ ...data, shells })).read(windowsPilot)).toBeNull();
+});
+it("refuses shell alias colliding with an agent session", async () => {
+ const raw = { ...data, sessions:[{id:"qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",projectId:"p"}],shells:[{id:"qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}] };
+ expect(await createSshBridge(async()=>JSON.stringify(raw)).read(windowsPilot)).toBeNull();
+});
+
+it("uses a verified Linux input grant once, with exact ready and input frames", async () => {
+ const shell = fakeShell(), ssh = fakeSsh();
+ const grant = { session: "s1", generation: "g1", grantId:"grant1", expiresAt: new Date(Date.now()+60_000).toISOString() };
+ const bridge = createSshBridge(async () => JSON.stringify({ ...data, sessions: [{ id: "s1", projectId: "p", isTerminated:false, activity:{state:"active"}, interactive: grant }] }));
+ registerSshRead(shell.ipc, () => shell.sender, bridge, createSshTerminal(() => ssh.process));
+ const read = shell.handlers.get("local-ssh:read")!, open = shell.handlers.get("local-ssh:terminal")!;
+ const send = shell.listeners.get("local-ssh:terminal:send")!;
+ await read(shell.event(), pilot);
+ expect(await open(shell.event(), pilot, "unknown", "interactive")).toBeNull();
+ expect(await open(shell.event(), pilot, "s1", "interactive")).toBe(1);
+ expect(ssh.input).toEqual([JSON.stringify({ interactive: grant, expectHost: data.hostId })+"\n"]);
+ const key = '{"ch":"terminal","id":"s1","type":"data","data":"bg=="}';
+ send(shell.event(), 1, key); // no input before the host's exact confirmation
+ expect(ssh.input).toHaveLength(1);
+ ssh.process.stdout.write('{"ch":"system","type":"ready","generation":"g1"}\n');
+ await settled();
+ send(shell.event(), 1, key.replace('"s1"','"other"'));
+ send(shell.event(), 1, key);
+ expect(ssh.input.slice(1)).toEqual([key+'\n']);
+ expect(await open(shell.event(), pilot, "s1", "interactive")).toBeNull();
+ shell.listeners.get("local-ssh:disconnect")!(shell.event());
+ expect(ssh.process.kill).toHaveBeenCalled();
+ send(shell.event(), 1, key);
+ expect(ssh.input).toHaveLength(2);
+});
+
+it("does not accept an interactive grant on Windows or for an expired generation", async () => {
+ const grant = { session: "s1", generation: "g1", grantId:"grant1", expiresAt: new Date(Date.now()-1000).toISOString() };
+ const bridge = createSshBridge(async () => JSON.stringify({ ...data, sessions: [{ id: "s1", projectId: "p", isTerminated:false, activity:{state:"active"}, interactive: grant }] }));
+ const shell = fakeShell(), launch = vi.fn(() => fakeSsh().process);
+ registerSshRead(shell.ipc, () => shell.sender, bridge, createSshTerminal(launch));
+ const read = shell.handlers.get("local-ssh:read")!, open = shell.handlers.get("local-ssh:terminal")!;
+ expect(await read(shell.event(), windowsPilot)).toEqual({ ...data, sessions: [{ id: "s1", projectId: "p", isTerminated:false, activity:{state:"active"} }] });
+ expect(await open(shell.event(), windowsPilot, "s1", "interactive")).toBeNull();
+ await read(shell.event(), pilot);
+ expect(await open(shell.event(), pilot, "s1", "interactive")).toBeNull();
+ expect(launch).not.toHaveBeenCalled();
+});
+
+it("selects a CLI-registered host through the shared catalog and verifies the exact pin", async () => {
+	const saved = { ...target, hostId: data.hostId, label: "CLI QA" };
+	const catalog = { list: vi.fn(async () => [saved]), register: vi.fn(async () => saved), refresh: vi.fn(async () => saved) };
+	const run = vi.fn(async () => JSON.stringify(data));
+	const bridge = createSshBridge(run, catalog);
+	expect(await bridge.list()).toEqual([saved]);
+	expect(await bridge.read(target, data.hostId)).toEqual(data);
+	expect(catalog.refresh).toHaveBeenCalledWith(target, data.hostId);
+	expect(catalog.register).not.toHaveBeenCalled();
+	expect(bridge.pin(target)).toBe(data.hostId);
+});
+
+it("does not contact SSH or fall back on unavailable or stale shared catalog", async () => {
+	const saved = { ...target, hostId: data.hostId };
+	const run = vi.fn(async () => JSON.stringify(data));
+	const catalog = { list: vi.fn<() => Promise<typeof saved[]>>().mockRejectedValueOnce(new Error("unavailable")).mockResolvedValueOnce([]), register: vi.fn(async () => saved), refresh: vi.fn(async () => saved) };
+	const bridge = createSshBridge(run, catalog);
+	expect(await bridge.read(target)).toBeNull();
+	expect(await bridge.read(target, data.hostId)).toBeNull();
+	expect(run).not.toHaveBeenCalled();
+	expect(catalog.register).not.toHaveBeenCalled();
+});
+
+it("does not select a host if the Desktop snapshot or daemon acknowledgement disagrees", async () => {
+	const saved = { ...target, hostId: data.hostId };
+	const other = "h_22222222-2222-2222-2222-222222222222";
+	const catalog = { list: vi.fn().mockResolvedValueOnce([saved]).mockResolvedValueOnce([]), register: vi.fn(async () => ({ ...saved, hostId: other })), refresh: vi.fn(async () => saved) };
+	const run = vi.fn().mockResolvedValueOnce(JSON.stringify({ ...data, hostId: other })).mockResolvedValueOnce(JSON.stringify(data));
+	const bridge = createSshBridge(run, catalog);
+	expect(await bridge.read(target, data.hostId)).toBeNull();
+	expect(catalog.register).not.toHaveBeenCalled();
+	expect(await bridge.read(target)).toBeNull();
+	expect(catalog.register).toHaveBeenCalledTimes(1);
+	expect(bridge.pin(target)).toBeNull();
+});
+
+it("does not recreate a removed catalog pin on refresh", async () => {
+	const saved = { ...target, hostId: data.hostId };
+	const catalog = { list: vi.fn().mockResolvedValueOnce([saved]).mockResolvedValueOnce([]), register: vi.fn(async () => saved), refresh: vi.fn(async () => saved) };
+	const run = vi.fn(async () => JSON.stringify(data));
+	const bridge = createSshBridge(run, catalog);
+	expect(await bridge.read(target)).toEqual(data);
+	expect(await bridge.read(target)).toBeNull();
+	expect(run).toHaveBeenCalledTimes(1);
+	expect(catalog.refresh).toHaveBeenCalledTimes(1);
+	expect(catalog.register).not.toHaveBeenCalled();
+});
+
+it("does not re-add a host removed by CLI while the Desktop SSH read is in flight", async () => {
+	const saved = { ...target, hostId: data.hostId };
+	let hosts = [saved];
+	const catalog = {
+		list: vi.fn(async () => [...hosts]),
+		register: vi.fn(async () => { hosts = [saved]; return saved; }),
+		refresh: vi.fn(async () => {
+			if (!hosts.length) throw new Error("host removed");
+			return saved;
+		}),
+	};
+	const run = vi.fn(async () => { hosts = []; return JSON.stringify(data); });
+	const bridge = createSshBridge(run, catalog);
+	expect(await bridge.read(target, data.hostId)).toBeNull();
+	expect(run).toHaveBeenCalledTimes(1);
+	expect(catalog.refresh).toHaveBeenCalledWith(target, data.hostId);
+	expect(catalog.register).not.toHaveBeenCalled();
+	expect(await bridge.list()).toEqual([]);
+	expect(bridge.pin(target)).toBeNull();
+});
+
+it("registers only a first explicit connection to an unregistered target", async () => {
+	const saved = { ...target, hostId: data.hostId };
+	const catalog = { list: vi.fn(async () => []), register: vi.fn(async () => saved), refresh: vi.fn() };
+	const bridge = createSshBridge(async () => JSON.stringify(data), catalog);
+	expect(await bridge.read(target)).toEqual(data);
+	expect(catalog.register).toHaveBeenCalledWith(target, data.hostId);
+	expect(catalog.refresh).not.toHaveBeenCalled();
+});
+
+it("retains three independently verified remote targets across catalog-backed reconnect, rejects stale profile and disconnects only one", async () => {
+ const targets = [pilot, {...windowsPilot,host:"windows.example.invalid"}, {...pilot,host:"vps.example.invalid"}];
+ const ids = [data.hostId,"h_22222222-2222-2222-2222-222222222222","h_33333333-3333-3333-3333-333333333333"];
+ let rows=targets.map((target,i)=>({...target,hostId:ids[i]}));
+ const catalog={list:vi.fn(async()=>rows),register:vi.fn(),refresh:vi.fn(async (target)=>rows.find(r=>r.host===target.host)!),remove:vi.fn(async hostId=>{rows=rows.filter(r=>r.hostId!==hostId);return true;})};
+ const run=vi.fn(async (target)=>JSON.stringify({...data,hostId:ids[targets.findIndex(t=>t.host===target.host)],sessions:[{id:"same",projectId:"p"}]}));
+ const bridge=createSshBridge(run,catalog);
+ await Promise.all(targets.map((target,i)=>bridge.read(target,ids[i])));
+ for(const target of targets) expect(bridge.sessionFor(target,"same")?.id).toBe("same");
+ bridge.disconnect(targets[1]);
+ expect(bridge.sessionFor(targets[1],"same")).toBeUndefined();
+ expect(bridge.sessionFor(targets[0],"same")).toBeDefined();
+ expect(bridge.sessionFor(targets[2],"same")).toBeDefined();
+ expect(await bridge.read({...targets[0],profile:"windows-pilot"},ids[0])).toBeNull();
+ expect(await bridge.read(targets[1],ids[1])).toBeTruthy();
+ expect(await bridge.forget(targets[1],ids[1])).toBe(true);
+ expect(await bridge.read(targets[1],ids[1])).toBeNull();
+ expect(await bridge.list()).toHaveLength(2);
+ expect(bridge.sessionFor(targets[2],"same")).toBeDefined();
+ // A catalog entry removed via another client cannot keep stale session authority.
+ rows=rows.filter(r=>r.hostId!==ids[0]);
+ await bridge.list();
+ expect(bridge.sessionFor(targets[0],"same")).toBeUndefined();
+ expect(bridge.sessionFor(targets[2],"same")).toBeDefined();
+ expect(await bridge.read(targets[0],ids[0])).toBeNull();
+});
+
+it("rejects duplicate IDs within one verified host while a different host remains usable",async()=>{
+ const bridge=createSshBridge(async t=>JSON.stringify({...data,hostId:t.host===pilot.host?data.hostId:"h_22222222-2222-2222-2222-222222222222",projects:t.host===pilot.host?[{id:"p",name:"P"},{id:"p",name:"Q"}]:data.projects,sessions:[{id:"same",projectId:"p"}]}));
+ const second={...pilot,host:"vps.example.invalid"};
+ expect(await bridge.read(second)).toBeTruthy();
+ expect(await bridge.read(pilot)).toBeNull();
+ expect(bridge.sessionFor(second,"same")).toBeDefined();
+});
+
+it("disconnection of a different target cannot close the selected host terminal",()=>{
+ const child=fakeSsh(),terminal=createSshTerminal(()=>child.process);
+ const id=terminal.connect(terminalInvocation(pilot,"s1",data.hostId),()=>{});
+ terminal.closeConnection({...pilot,host:"other.invalid"});
+ expect(child.process.kill).not.toHaveBeenCalled();
+ terminal.closeConnection(pilot);
+ expect(child.process.kill).toHaveBeenCalledTimes(1);
+ terminal.close(id,true);
+ expect(child.process.kill).toHaveBeenCalledTimes(1);
+});
+
+ it("allows explicit ephemeral refresh only for its previously verified immutable pin",async()=>{
+ const run=vi.fn(async()=>JSON.stringify(data));
+ const bridge=createSshBridge(run);
+ expect(await bridge.read(pilot,data.hostId)).toBeNull();expect(run).not.toHaveBeenCalled();
+ expect(await bridge.read(pilot)).toBeTruthy();
+ expect(await bridge.read(pilot,data.hostId)).toBeTruthy();
+ expect(await bridge.read(pilot,"h_22222222-2222-2222-2222-222222222222")).toBeNull();
+ expect(run).toHaveBeenCalledTimes(2);
+ });
+
+it("legacy capability facts never reach selected IPC authority or start SSH terminal", async () => {
+ const shape = [
+  {activity:{state:"exited"}},
+  {isTerminated:null,activity:{state:"exited"}},
+  {isTerminated:"false",activity:{state:"exited"}},
+  {isTerminated:false},
+  {isTerminated:false,activity:null},
+  {isTerminated:false,activity:{state:"unknown"}},
+ ];
+ for (const mode of ["manual","interactive"] as const) {
+  for (const facts of shape) {
+   const capability = mode==="manual" ? {manual:{worker:"s1",generation:"g1",start:true}} : {interactive:{session:"s1",generation:"g1",grantId:"grant1",expiresAt:new Date(Date.now()+60_000).toISOString()}};
+   const selectedTarget=mode==="manual"?target:pilot;
+   const shell=fakeShell();
+   const bridge=createSshBridge(async()=>JSON.stringify({...data,sessions:[{id:"s1",projectId:"p",...facts,...capability}]}));
+   const launch=vi.fn(()=>fakeSsh().process);
+   registerSshRead(shell.ipc,()=>shell.sender,bridge,createSshTerminal(launch));
+   const read=shell.handlers.get("local-ssh:read")!,open=shell.handlers.get("local-ssh:terminal")!;
+   expect(await read(shell.event(),selectedTarget)).not.toBeNull();
+   expect(bridge.sessionFor(selectedTarget,"s1")?.manual).toBeUndefined();
+   expect(bridge.sessionFor(selectedTarget,"s1")?.interactive).toBeUndefined();
+   expect(await open(shell.event(),selectedTarget,"s1",mode)).toBeNull();
+   expect(launch).not.toHaveBeenCalled();
+  }
+ }
+});
+
+it("refuses direct ordinary IPC terminal open for known exited activity while readiness is checking",async()=>{
+ const shell=fakeShell(),launch=vi.fn(()=>fakeSsh().process);
+ const bridge=createSshBridge(async()=>JSON.stringify({...data,sessions:[{id:"s1",projectId:"p",statusReadiness:"checking",isTerminated:false,activity:{state:"exited"}}]}));
+ registerSshRead(shell.ipc,()=>shell.sender,bridge,createSshTerminal(launch));
+ const read=shell.handlers.get("local-ssh:read")!,open=shell.handlers.get("local-ssh:terminal")!;
+ expect(await read(shell.event(),pilot)).not.toBeNull();
+ expect(await open(shell.event(),pilot,"s1")).toBeNull();
+ expect(launch).not.toHaveBeenCalled();
+});
+
+it("reports only canonical selected-target SSH diagnostics, including the observed banner timeout", async () => {
+ vi.stubEnv("SSH_AUTH_SOCK","/fixture/agent");
+ try {
+  const invoke=vi.fn();
+  const bridge=createSshBridge(t=>readViaSsh(t,invoke));
+  const banner=`Connection timed out during banner exchange\nConnection to ${pilot.host} port ${pilot.port} timed out`;
+  const single=[
+   `ssh: connect to host ${pilot.host} port ${pilot.port}: Operation timed out`,
+   `ssh: connect to host ${pilot.host} port ${pilot.port}: Connection timed out`,
+   `ssh: connect to host ${pilot.host} port ${pilot.port}: Connection refused`,
+   `ssh: connect to host ${pilot.host} port ${pilot.port}: No route to host`,
+   `ssh: connect to host ${pilot.host} port ${pilot.port}: Network is unreachable`,
+   `ssh: connect to host ${pilot.host} port ${pilot.port}: Operation not permitted`,
+   `ssh: Could not resolve hostname ${pilot.host}: nodename nor servname provided, or not known`,
+   `ssh: Could not resolve hostname ${pilot.host}: Name or service not known`,
+   `ssh: Could not resolve hostname ${pilot.host}: Temporary failure in name resolution`,
+   `${pilot.user}@${pilot.host}: Permission denied (publickey).`,
+   "Host key verification failed.",
+   `Connection to ${pilot.host} port ${pilot.port} timed out`,
+  ];
+  for (const details of [banner,...single]) {
+   invoke.mockReset().mockResolvedValueOnce({stdout:"trusted",stderr:""}).mockRejectedValueOnce({code:255,stderr:details.replaceAll("\n","\r\n")+"\r\n",stdout:"PRIVATE",message:"PRIVATE argv"});
+   expect(await bridge.read(pilot)).toBeNull();
+   expect(bridge.getFailure(pilot)).toEqual({kind:"diagnostic",stage:"ssh",exitCode:255,details});
+   expect(invoke.mock.calls.map(x=>x[0])).toEqual(["/usr/bin/ssh-keygen","/usr/bin/ssh"]);
+  }
+  for(const stderr of ["", "PRIVATE", "x".repeat(4097), banner.replace(pilot.host,"wrong.invalid"), banner.replace(`port ${pilot.port}`,"port 65534"), "Connection timed out during banner exchange", single[0]+"\nPRIVATE", single[0]+"\nssh: connect to host other.invalid port 22: Connection refused"]) {
+   invoke.mockReset().mockResolvedValueOnce({stdout:"trusted",stderr:""}).mockRejectedValueOnce({code:255,stderr,stdout:"PRIVATE"});
+   expect(await bridge.read(pilot)).toBeNull();
+   expect(bridge.getFailure(pilot)).toBe("unverified");
+  }
+  invoke.mockReset().mockResolvedValueOnce({stdout:"trusted",stderr:""}).mockRejectedValueOnce({code:1,stderr:single[0]});
+  expect(await bridge.read(pilot)).toBeNull();expect(bridge.getFailure(pilot)).toBe("unverified");
+ } finally {vi.unstubAllEnvs();}
+});
+
+it("reports missing known_hosts evidence with redacted path and never probes the agent",async()=>{
+ vi.stubEnv("SSH_AUTH_SOCK","/fixture/agent");
+ try {
+  const invoke=vi.fn(),bridge=createSshBridge(t=>readViaSsh(t,invoke));
+  const knownHosts=snapshotInvocation(pilot).knownHosts;
+  for(const [code,stderr,details] of [
+   [255,`Cannot stat ${knownHosts}: No such file or directory\n`,"Cannot stat ~/.ssh/known_hosts: No such file or directory"],
+   [255,`Cannot stat ${knownHosts}: Permission denied\n`,"Cannot stat ~/.ssh/known_hosts: Permission denied"],
+   [1,"","Host key not found in ~/.ssh/known_hosts."],
+  ] as const){
+   invoke.mockReset().mockRejectedValueOnce({code,stderr,message:"PRIVATE",stdout:"PRIVATE"});
+   expect(await bridge.read(pilot)).toBeNull();
+   expect(bridge.getFailure(pilot)).toEqual({kind:"diagnostic",stage:"ssh-keygen",exitCode:code,details});
+   expect(invoke.mock.calls.map(x=>x[0])).toEqual(["/usr/bin/ssh-keygen"]);
+  }
+  invoke.mockReset().mockRejectedValueOnce({code:255,stderr:`Cannot stat /other/private: No such file or directory`});
+  expect(await bridge.read(pilot)).toBeNull();expect(bridge.getFailure(pilot)).toBe("unverified");
+  vi.stubEnv("SSH_AUTH_SOCK","");
+  invoke.mockClear();
+  expect(await bridge.read(pilot)).toBeNull();expect(bridge.getFailure(pilot)).toBe("agent-unavailable");expect(invoke).not.toHaveBeenCalled();
+ } finally {vi.unstubAllEnvs();}
+});
+
+it("clears diagnostics on retry/disconnect and fences late failures by exact target generation",async()=>{
+ vi.stubEnv("SSH_AUTH_SOCK","/fixture/agent");
+ try {
+  const invoke=vi.fn(),bridge=createSshBridge(t=>readViaSsh(t,invoke));
+  const other={...pilot,host:"other.invalid"};
+  const refused=(t:typeof pilot)=>`ssh: connect to host ${t.host} port ${t.port}: Connection refused`;
+  for(const t of [pilot,other]){
+   invoke.mockResolvedValueOnce({stdout:"trusted",stderr:""}).mockRejectedValueOnce({code:255,stderr:refused(t)});
+   expect(await bridge.read(t)).toBeNull();
+  }
+  expect(bridge.getFailure(pilot)).toMatchObject({details:refused(pilot)});
+  expect(bridge.getFailure(other)).toMatchObject({details:refused(other)});
+  const pending=Promise.withResolvers<{stdout:string;stderr:string}>();
+  invoke.mockResolvedValueOnce({stdout:"trusted",stderr:""}).mockReturnValueOnce(pending.promise);
+  const retry=bridge.read(pilot);
+  expect(bridge.getFailure(pilot)).toBeNull();
+  await vi.waitFor(()=>expect(invoke).toHaveBeenCalledTimes(6));
+  bridge.disconnect(pilot);
+  pending.reject({code:255,stderr:refused(pilot)});
+  expect(await retry).toBeNull();
+  expect(bridge.getFailure(pilot)).toBeNull();
+  expect(bridge.getFailure(other)).toMatchObject({details:refused(other)});
+  bridge.disconnect();
+  expect(bridge.getFailure(other)).toBeNull();
+ } finally {vi.unstubAllEnvs();}
+});
+
+it("does not invent an Electron SSH diagnostic when the independent Go catalog check refuses",async()=>{
+ vi.stubEnv("SSH_AUTH_SOCK","/fixture/agent");
+ try {
+  const invoke=vi.fn().mockResolvedValueOnce({stdout:"trusted",stderr:""}).mockResolvedValueOnce({stdout:JSON.stringify(data),stderr:""});
+  const catalog={list:vi.fn(async()=>[]),register:vi.fn(async()=>{throw new Error("catalog refused");}),refresh:vi.fn(async()=>{throw new Error("catalog refused");})};
+  const bridge=createSshBridge(t=>readViaSsh(t,invoke),catalog);
+  expect(await bridge.read(pilot)).toBeNull();
+  expect(bridge.getFailure(pilot)).toBe("unverified");
+  expect(invoke.mock.calls.map(x=>x[0])).toEqual(["/usr/bin/ssh-keygen","/usr/bin/ssh"]);
+ } finally {vi.unstubAllEnvs();}
+});
+
+it("never displays a previous profile's failure for a busy reconnect to the same endpoint",async()=>{
+ vi.stubEnv("SSH_AUTH_SOCK","/fixture/agent");
+ try {
+  const invoke=vi.fn(),bridge=createSshBridge(t=>readViaSsh(t,invoke));
+  const refused=`ssh: connect to host ${pilot.host} port ${pilot.port}: Connection refused`;
+  invoke.mockResolvedValueOnce({stdout:"trusted",stderr:""}).mockRejectedValueOnce({code:255,stderr:refused});
+  expect(await bridge.read(windowsPilot)).toBeNull();
+  expect(bridge.getFailure(windowsPilot)).toMatchObject({details:refused});
+  const pending=Promise.withResolvers<{stdout:string;stderr:string}>();
+  invoke.mockResolvedValueOnce({stdout:"trusted",stderr:""}).mockReturnValueOnce(pending.promise);
+  const retry=bridge.read(pilot);
+  expect(await bridge.read(windowsPilot)).toBeNull();
+  expect(bridge.getFailure(windowsPilot)).toBeNull();
+  bridge.disconnect(pilot);
+  pending.reject({code:255,stderr:refused});
+  expect(await retry).toBeNull();
+  expect(bridge.getFailure(pilot)).toBeNull();
+ } finally {vi.unstubAllEnvs();}
 });

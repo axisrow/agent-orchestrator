@@ -88,7 +88,7 @@ func (s *Service) DelegateTask(ctx context.Context, in DelegateTaskInput) (Deleg
 	}
 
 	effort, effortOverride := optionalTuningValue(in.Effort)
-	worker, _, _, err := s.spawnWithTelemetry(ctx, ports.SpawnConfig{
+	cfg := ports.SpawnConfig{
 		ClientRequestID:   in.ClientRequestID,
 		ClientRequestHash: in.ClientRequestHash,
 		ProjectID:         in.ProjectID,
@@ -110,7 +110,13 @@ func (s *Service) DelegateTask(ctx context.Context, in DelegateTaskInput) (Deleg
 		// finishes starting in the background.
 		Async:           true,
 		TaskPreparation: in.TaskPreparation,
-	}, project)
+	}
+	// Delegate is another worker-launch entrypoint. Apply the same existing
+	// host-role guard as Spawn before any workspace or agent can be created.
+	if err := s.guardRoute(cfg); err != nil {
+		return DelegateTaskOutcome{}, err
+	}
+	worker, _, _, err := s.spawnWithTelemetry(ctx, cfg, project)
 	if err != nil {
 		return DelegateTaskOutcome{}, toSpawnAPIError(err)
 	}

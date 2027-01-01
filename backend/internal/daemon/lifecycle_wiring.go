@@ -97,10 +97,10 @@ func startLifecycle(ctx context.Context, dataDir string, store *sqlite.Store, ru
 	lcm := lifecycle.New(store, messenger, append(options, extra...)...)
 	reaperStart := make(chan struct{})
 	rp := reaper.New(lcm, store, runtime, reaper.Config{Logger: logger, StartAfter: reaperStart})
-	activityPoller := activityobserver.New(store, lcm, runtime, agents, activityobserver.Config{Logger: logger})
+	activityPoller := activityobserver.New(store, lcm, runtime, agents, activityobserver.Config{Logger: logger, StartDelay: 11 * time.Second})
 	turnFailurePoller := activityobserver.NewTurnFailureObserver(store, lcm, agents, activityobserver.TurnFailureConfig{Logger: logger})
 	artifactVersions := artifactversions.New(store, dataDir, logger)
-	artifactsPoller := artifactsobserver.New(store, lcm, artifactVersions, artifactsobserver.Config{Logger: logger})
+	artifactsPoller := artifactsobserver.New(store, lcm, artifactVersions, artifactsobserver.Config{Logger: logger, StartDelay: 6 * time.Second})
 	return &lifecycleStack{
 		LCM:              lcm,
 		ArtifactVersions: artifactVersions,
@@ -240,6 +240,7 @@ func (l *lifecycleStack) Stop() {
 // the method here is a visible, reviewable interface change.
 type sessionLifecycle interface {
 	OpenManualClaude(ctx context.Context, id domain.SessionID, generation string, start bool) (ports.FencedRuntimeRef, error)
+	OpenRemoteInput(ctx context.Context, id domain.SessionID, generation string) (ports.FencedRuntimeRef, error)
 	Reconcile(ctx context.Context) error
 	ReconcileStartupSafety(ctx context.Context) error
 	ReconnectAwakeAgent(ctx context.Context, target domain.AwakeAgentTarget) error
@@ -279,6 +280,7 @@ type sessionLifecycle interface {
 	// notification: a fresh evidence scan and the kill, nothing else.
 	ReapOrphanWorkers(ctx context.Context) ([]string, error)
 	Kill(ctx context.Context, id domain.SessionID) (bool, error)
+	StopTUITurn(ctx context.Context, id domain.SessionID) error
 	Send(ctx context.Context, id domain.SessionID, message string, attachment *ports.SpawnAttachment) error
 	// StopAllSessionProcesses ends every live session's runtime process
 	// without terminating the session rows. Like SaveAndTeardownAll's absence
@@ -287,6 +289,7 @@ type sessionLifecycle interface {
 	// issue #35) calls it; SIGTERM and the desktop app's daemon replacement
 	// never do, so sessions keep surviving an ordinary daemon restart.
 	StopAllSessionProcesses(ctx context.Context) error
+	ActiveWorkerIDs(ctx context.Context) ([]domain.SessionID, error)
 	// SetShellTerminalCloser late-binds Kill/Cleanup to close a session's
 	// scoped shell terminals before its worktree is torn down. shellterm.Service
 	// is built after Session Manager during boot (see startShellTerminals), so
@@ -929,18 +932,18 @@ func (c chatLauncher) StopChat(ctx context.Context, id domain.SessionID) error {
 // createdPRClaimer hands the pull requests an agent just opened to the session
 // service, which claims them in the background. The chat service starts before
 // the session service exists, so it holds this late-bound handle; a report that
-// arrives before Bind is dropped, leaving the PR to branch attribution and the
-// agent's own claim.
+// arrives before Bind fails rather than acknowledging a lost receipt.
 type createdPRClaimer struct {
 	sessions atomic.Pointer[sessionsvc.Service]
 }
 
 func (c *createdPRClaimer) Bind(svc *sessionsvc.Service) { c.sessions.Store(svc) }
 
-func (c *createdPRClaimer) ClaimCreatedPRs(id domain.SessionID, urls []string) {
+func (c *createdPRClaimer) ClaimCreatedPRs(ctx context.Context, id domain.SessionID, urls []string) error {
 	if svc := c.sessions.Load(); svc != nil {
-		svc.ClaimCreatedPRs(id, urls)
+		return svc.ClaimCreatedPRs(ctx, id, urls)
 	}
+	return errors.New("created PR claim service not bound")
 }
 
 // reviewPRRefresher lets a review trigger fetch a worker's PR fresh from the

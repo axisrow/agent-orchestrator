@@ -29,6 +29,7 @@ Every product command resolves to a daemon HTTP route. Run `ao <command>
 | `ao start`                    | Open the desktop application, downloading a release if necessary; the app supervises its daemon.                                                                        |
 | `ao stop`                     | Gracefully stop the daemon via loopback `POST /shutdown` after verifying daemon identity.                                         |
 | `ao status` / `--json`        | Report daemon state from `running.json`, process liveness, `/healthz`, and `/readyz`.                                             |
+| `ao service status [--json]` | Inspect the local launchd or systemd user service and daemon independently. A running daemon can exist without an installed service. |
 | `ao doctor` / `--json`        | Check config, data directory, DB-file presence, daemon state, `git`, and (on Darwin/Linux) `tmux`; on Windows conpty is built in. |
 | `ao completion <shell>`       | Generate completions for `bash`, `zsh`, `fish`, or `powershell`.                                                                  |
 | `ao version` / `ao --version` | Print build metadata.                                                                                                             |
@@ -64,8 +65,9 @@ addresses change on restart.
 | `ao automation create/list/get/update/delete/runs` | `POST/GET/PATCH/DELETE /api/v1/automations` |
 | `ao cue create/list`                | `POST/GET /api/v1/projects/{id}/cues`         |
 | `ao spawn`                          | Targeted launch ensure, then `POST /api/v1/sessions` |
-| `ao session ls`                     | `GET /api/v1/sessions` plus per-session PR summaries; shows branch, PR, CI, review, unresolved threads, activity, and age. |
-| `ao session get <id>`               | `GET /api/v1/sessions/{id}`                    |
+| `ao session ls`                     | `GET /api/v1/sessions` plus per-session PR summaries and project reports for idle artifact workers. |
+| `ao session get <id>`               | `GET /api/v1/sessions/{id}` plus project reports for an idle artifact worker. |
+| `ao session interrupt <id>`         | `POST /api/v1/sessions/{id}/stop-turn` (request only; keeps session/workspace) |
 | `ao session kill <id>`              | `POST /api/v1/sessions/{id}/kill`              |
 | `ao session restore <id>`           | `POST /api/v1/sessions/{id}/restore`           |
 | `ao session exit-agent <id>`        | `POST /api/v1/sessions/{id}/exit-agent`        |
@@ -85,6 +87,14 @@ addresses change on restart.
 | `ao preview start/status/stop`      | `POST/GET/DELETE /api/v1/sessions/{id}/preview/server` |
 | `ao browser ...`                    | `GET /api/v1/browser/status`, `POST /api/v1/browser/commands` |
 | `ao hooks <agent> <event>`          | `POST /api/v1/sessions/{id}/activity` (hidden) |
+
+With a compatible local daemon, `ao send --session <id> --message '…' --wait --json`
+sends to a ready **Chat-mode** session and returns the reply correlated to that
+Chat turn. A busy session is refused, not queued; failures and timeouts exit
+nonzero. A timeout does not cancel the accepted turn: do not resend automatically.
+`--timeout` defaults to 10 minutes. Terminal-mode sessions and reviewer panes
+still support ordinary `ao send`, but do not support waiting for a reply in this
+fork. `--wait` does not combine with steering or recovery.
 
 `ao agent ls` asks the daemon to ensure display readiness, then prints the
 existing table or legacy JSON projection. The daemon alone decides whether a
@@ -215,13 +225,22 @@ column: the session shows artifact output once a file exists in its artifact
 directory. Any other value exits 2; the API rejects unknown `requestedOutput` values
 with `400 INVALID_REQUESTED_OUTPUT`.
 
+For idle workers with artifact output and no PR, `ao session get` and
+`ao session ls` consult `GET /api/v1/reports?projectId=…`. When the latest
+report is an acknowledged `--done` with an artifact, the CLI shows a
+reported outcome of `completed` (`reportedOutcome` in JSON). A newer human
+prompt clears the indication. The session's status and activity stay intact.
+If the report lookup fails, the CLI omits the outcome.
+
 `ao preview` resolves its session from the `AO_SESSION_ID` environment variable
 (it is meant to run inside a session), not a flag. With no argument it
 autodetects an `index.html` in the session workspace. Relative file targets are
 resolved from the session workspace root, regardless of the shell's current
-directory, and served through AO's confined loopback preview origin. Absolute
-paths and `file://` URLs must resolve inside that workspace; explicit HTTP and
-HTTPS targets remain regular browser URLs.
+directory, and served through AO's confined loopback preview origin. An absolute
+path to a listed Markdown report opens on this session's artifact origin.
+Other absolute paths and `file://` URLs must resolve inside the workspace.
+HTTP and HTTPS targets remain regular browser URLs. If preview fails, report
+the error and stop. An external application requires explicit owner approval.
 
 `ao preview start [configuration]` loads `.ao/launch.json` from the session
 workspace, starts that exact command under a session-owned supervisor, selects

@@ -2,7 +2,9 @@ package cli
 
 import (
 	"bufio"
+	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -48,7 +50,8 @@ type sessionRenameRequest struct {
 }
 
 type sessionDTO struct {
-	TurnFailure *domain.TurnFailure `json:"turnFailure,omitempty"`
+	TurnFailure   *domain.TurnFailure `json:"turnFailure,omitempty"`
+	LastTurnError string              `json:"lastTurnError,omitempty"`
 
 	ID           string          `json:"id"`
 	ProjectID    string          `json:"projectId"`
@@ -77,6 +80,9 @@ type sessionDTO struct {
 	LastUserMessageAt *time.Time `json:"lastUserMessageAt,omitempty"`
 	// TerminalHandleID is the runtime terminal this session's pane attaches to.
 	TerminalHandleID string `json:"terminalHandleId,omitempty"`
+
+	OutputType      string `json:"outputType,omitempty"`
+	ReportedOutcome string `json:"reportedOutcome,omitempty"`
 }
 
 type sessionActivity struct {
@@ -185,7 +191,8 @@ type claimPRResponse struct {
 }
 
 type sessionListEntry struct {
-	TurnFailure *domain.TurnFailure `json:"turnFailure,omitempty"`
+	TurnFailure   *domain.TurnFailure `json:"turnFailure,omitempty"`
+	LastTurnError string              `json:"lastTurnError,omitempty"`
 
 	ID             string          `json:"id"`
 	ProjectID      string          `json:"projectId"`
@@ -203,6 +210,8 @@ type sessionListEntry struct {
 	LastActivityAt *time.Time      `json:"lastActivityAt,omitempty"`
 	CreatedAt      time.Time       `json:"createdAt"`
 	UpdatedAt      time.Time       `json:"updatedAt"`
+
+	ReportedOutcome string `json:"reportedOutcome,omitempty"`
 }
 
 type sessionListPR struct {
@@ -230,6 +239,7 @@ func newSessionCommand(ctx *commandContext) *cobra.Command {
 	cmd.AddCommand(newSessionAuditCommand(ctx))
 	cmd.AddCommand(newSessionGetCommand(ctx))
 	cmd.AddCommand(newSessionKillCommand(ctx))
+	cmd.AddCommand(newSessionInterruptCommand(ctx))
 	cmd.AddCommand(newSessionRestoreCommand(ctx))
 	cmd.AddCommand(newSessionExitAgentCommand(ctx))
 	cmd.AddCommand(newSessionRestartAllCommand(ctx))
@@ -294,6 +304,24 @@ func newSessionKillCommand(ctx *commandContext) *cobra.Command {
 				return err
 			}
 			return ctx.killSession(cmd.Context(), cmd, id, opts)
+		},
+	}
+	addSessionProjectFlag(cmd.Flags(), &opts.project, "Project id to scope the lookup")
+	return cmd
+}
+
+func newSessionInterruptCommand(ctx *commandContext) *cobra.Command {
+	var opts sessionOptions
+	cmd := &cobra.Command{
+		Use:   "interrupt <id>",
+		Short: "Interrupt an active turn without terminating the session",
+		Args:  oneSessionIDArg,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			id, err := normalizeSessionID(args[0])
+			if err != nil {
+				return err
+			}
+			return ctx.interruptSession(cmd.Context(), cmd, id, opts)
 		},
 	}
 	addSessionProjectFlag(cmd.Flags(), &opts.project, "Project id to scope the lookup")
@@ -560,6 +588,7 @@ func (c *commandContext) listSessions(ctx context.Context, cmd *cobra.Command, o
 		hiddenTerminatedCount = terminatedCount
 		hiddenOrchestratorCount += terminatedOrchestratorCount
 	}
+	c.addArtifactOutcomes(ctx, sessions)
 	prSummaries, err := c.listSessionPRSummaries(ctx, sessions)
 	if err != nil {
 		return err
@@ -640,6 +669,9 @@ func (c *commandContext) getSession(ctx context.Context, cmd *cobra.Command, id 
 	if err != nil {
 		return err
 	}
+	sessions := []sessionDTO{sess}
+	c.addArtifactOutcomes(ctx, sessions)
+	sess = sessions[0]
 	if opts.json {
 		return writeJSON(cmd.OutOrStdout(), sessionResponse{Session: sess})
 	}
@@ -667,6 +699,19 @@ func (c *commandContext) killSession(ctx context.Context, cmd *cobra.Command, id
 	// freed=false: the workspace was preserved (e.g. uncommitted changes) — the
 	// session is terminated either way, but the worktree is left for inspection.
 	_, err := fmt.Fprintf(cmd.OutOrStdout(), "session %s killed (workspace preserved)\n", res.SessionID)
+	return err
+}
+
+func (c *commandContext) interruptSession(ctx context.Context, cmd *cobra.Command, id string, opts sessionOptions) error {
+	if opts.project != "" {
+		if _, err := c.fetchScopedSession(ctx, id, opts.project); err != nil {
+			return err
+		}
+	}
+	if err := c.postJSON(ctx, "sessions/"+url.PathEscape(id)+"/stop-turn", struct{}{}, nil); err != nil {
+		return err
+	}
+	_, err := fmt.Fprintf(cmd.OutOrStdout(), "interrupt requested for session %s\n", id)
 	return err
 }
 
@@ -943,6 +988,7 @@ func sessionListEntries(sessions []sessionDTO, summaries map[string][]sessionPRS
 			Status:         sess.Status,
 			Activity:       sess.Activity.State,
 			TurnFailure:    sess.TurnFailure,
+			LastTurnError:  sess.LastTurnError,
 			IssueID:        sess.IssueID,
 			Harness:        sess.Harness,
 			Model:          sess.Model,
@@ -953,6 +999,8 @@ func sessionListEntries(sessions []sessionDTO, summaries map[string][]sessionPRS
 			LastActivityAt: last,
 			CreatedAt:      sess.CreatedAt,
 			UpdatedAt:      sess.UpdatedAt,
+
+			ReportedOutcome: sess.ReportedOutcome,
 		})
 	}
 	return entries
@@ -1010,7 +1058,44 @@ func sessionActivityLabel(s sessionDTO) string {
 		f.Code == 0 && f.Reason == "" {
 		return "Needs attention (ENOTFOUND)"
 	}
+	if !s.IsTerminated && (s.StatusReadiness == "" || s.StatusReadiness == "ready") && s.LastTurnError != "" && s.Activity.State == "idle" {
+		return "turn failed"
+	}
 	return s.Activity.State
+}
+
+// readableTurnError shortens a provider error that arrived as a JSON body,
+// such as {"type":"error","error":{"message":"..."}}, to its message for the
+// text view. --json keeps the raw value; anything else is shown as is.
+func readableTurnError(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if !strings.HasPrefix(raw, "{") {
+		return raw
+	}
+	var body struct {
+		Message string `json:"message"`
+		Error   struct {
+			Message string `json:"message"`
+			Code    string `json:"code"`
+		} `json:"error"`
+	}
+	// The daemon may append its own advice after the body, so decode only the
+	// leading JSON value and keep what follows.
+	dec := json.NewDecoder(strings.NewReader(raw))
+	if err := dec.Decode(&body); err != nil {
+		return raw
+	}
+	message := strings.TrimSpace(cmp.Or(body.Error.Message, body.Message))
+	if message == "" {
+		return raw
+	}
+	if code := strings.TrimSpace(body.Error.Code); code != "" && !strings.Contains(message, code) {
+		message += " (" + code + ")"
+	}
+	if rest := strings.Join(strings.Fields(raw[dec.InputOffset():]), " "); rest != "" {
+		message += " " + rest
+	}
+	return message
 }
 
 func writeSessionList(cmd *cobra.Command, sessions []sessionDTO, summaries map[string][]sessionPRSummaryDTO, hiddenTerminatedCount, hiddenOrchestratorCount int, now time.Time) error {
@@ -1038,7 +1123,11 @@ func writeSessionList(cmd *cobra.Command, sessions []sessionDTO, summaries map[s
 				}
 			}
 			pr, ci, review, threads := sessionPRColumns(sess, summaries[sess.ID])
-			if _, err := fmt.Fprintf(table, "  %s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", sess.ID, sessionRole(sess), emptyDash(sess.Harness), emptyDash(sess.Model), emptyDash(sess.Effort), emptyDash(sess.Branch), pr, ci, review, threads, emptyDash(sessionActivityLabel(sess)), sessionAge(now, sess.Activity.LastActivityAt)); err != nil {
+			activity := emptyDash(sessionActivityLabel(sess))
+			if sess.ReportedOutcome != "" {
+				activity += " (reported " + sess.ReportedOutcome + ")"
+			}
+			if _, err := fmt.Fprintf(table, "  %s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", sess.ID, sessionRole(sess), emptyDash(sess.Harness), emptyDash(sess.Model), emptyDash(sess.Effort), emptyDash(sess.Branch), pr, ci, review, threads, activity, sessionAge(now, sess.Activity.LastActivityAt)); err != nil {
 				return err
 			}
 		}
@@ -1108,6 +1197,8 @@ func writeSessionDetails(cmd *cobra.Command, sess sessionDTO) error {
 		{"role", sessionRole(sess)},
 		{"status", sess.Status},
 		{"activity", sessionActivityLabel(sess)},
+		{"last turn failed", readableTurnError(sess.LastTurnError)},
+		{"reported outcome", sess.ReportedOutcome},
 		{"harness", sess.Harness},
 		{"model", sess.Model},
 		{"effort", sess.Effort},

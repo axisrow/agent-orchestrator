@@ -79,7 +79,12 @@ func TestClaimCreatedPRsAttachesEachWithoutTakingOver(t *testing.T) {
 	svc.runBackground = runInline
 	// perf/* branches are outside the session namespace, so only the command's
 	// own output ties these PRs to the session.
-	svc.ClaimCreatedPRs(worker, []string{pr(2), pr(3), pr(5), pr(6), pr(1), "https://github.com/other/repo/pull/9", pr(4)})
+	if err := svc.ClaimCreatedPRs(ctx, worker, []string{pr(2), pr(3), pr(5), pr(6), pr(1), "https://github.com/other/repo/pull/9", pr(4)}); err != nil {
+		t.Fatal(err)
+	}
+	if claims, err := st.ListCreatedPRClaims(ctx); err != nil || len(claims) != 0 {
+		t.Fatalf("definitive claims left pending: %v %v", claims, err)
+	}
 
 	if got, want := owned(worker), []string{pr(1), pr(2), pr(3)}; !slices.Equal(got, want) {
 		t.Fatalf("worker PRs = %v, want %v", got, want)

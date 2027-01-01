@@ -36,6 +36,7 @@ type fakeStore struct {
 	workspaceRepos map[string][]domain.WorkspaceRepoRecord
 	prs            map[domain.SessionID][]domain.PullRequest
 	checks         map[string][]domain.PullRequestCheck
+	threads        map[string][]domain.PullRequestReviewThread
 	seenAt         map[string]time.Time
 	writeErr       error
 
@@ -131,6 +132,12 @@ func (s *fakeStore) ListChecks(_ context.Context, prURL string) ([]domain.PullRe
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]domain.PullRequestCheck(nil), s.checks[prURL]...), nil
+}
+
+func (s *fakeStore) ListPRReviewThreads(_ context.Context, url string) ([]domain.PullRequestReviewThread, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]domain.PullRequestReviewThread(nil), s.threads[url]...), nil
 }
 
 func (s *fakeStore) TouchPRSeen(_ context.Context, prURL string, at time.Time) error {
@@ -2096,7 +2103,7 @@ func TestPoll_SuccessfulReviewRefreshClearsRetryCacheSlot(t *testing.T) {
 	}
 	obs := newTestObserver(store, provider, nil, time.Unix(350, 0).UTC())
 	obs.Cache.RepoPRListETag[prKey(testRepo, 0)] = "repo"
-	obs.cacheSetBool(obs.Cache.ReviewRefreshFailed, &obs.Cache.reviewFailedOrder, prKey(testRepo, 1), true)
+	obs.cacheMarkReviewRefreshFailed(prKey(testRepo, 1))
 
 	if err := obs.Poll(context.Background()); err != nil {
 		t.Fatal(err)
@@ -4006,7 +4013,7 @@ func TestPoll_CompletenessUpgradePersistsWithUnchangedReviewContent(t *testing.T
 	obs := newTestObserver(store, provider, nil, time.Unix(300, 0).UTC())
 	// Force a review retry without touching any content: the retry cache slot
 	// is what a failed-fetch recovery or a post-upgrade poll would hit.
-	obs.cacheSetBool(obs.Cache.ReviewRefreshFailed, &obs.Cache.reviewFailedOrder, prKey(testRepo, 1), true)
+	obs.cacheMarkReviewRefreshFailed(prKey(testRepo, 1))
 	if err := obs.Poll(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -4675,4 +4682,29 @@ func TestPoll_PreservesFactsOfDetachedPRs(t *testing.T) {
 			t.Fatalf("terminal detached PR must not be refetched: batches=%#v writes=%d", provider.fetchBatches, len(store.writes))
 		}
 	})
+}
+
+func TestStaleSameHeadSnapshot(t *testing.T) {
+	local := knownPR(1)
+	local.UpdatedAtProvider = time.Unix(100, 0).UTC()
+	local.ObservedAt = time.Unix(110, 0).UTC()
+	local.LastSeenAt = time.Unix(120, 0).UTC()
+	obs := testObs(1)
+	obs.PR.UpdatedAtProvider = local.UpdatedAtProvider
+	obs.ObservedAt = local.LastSeenAt
+	if !staleSameHeadSnapshot(local, obs) {
+		t.Fatal("tied provider and poll times cannot establish freshness")
+	}
+	obs.ObservedAt = local.LastSeenAt.Add(time.Second)
+	if staleSameHeadSnapshot(local, obs) {
+		t.Fatal("later CI rerun may have the same PR timestamp")
+	}
+	obs.PR.UpdatedAtProvider = local.UpdatedAtProvider.Add(-time.Second)
+	if !staleSameHeadSnapshot(local, obs) {
+		t.Fatal("later poll must not override older provider time")
+	}
+	obs.PR.HeadSHA = "new-head"
+	if staleSameHeadSnapshot(local, obs) {
+		t.Fatal("previous head's timestamp must not suppress a new head")
+	}
 }
