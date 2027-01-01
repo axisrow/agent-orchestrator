@@ -100,6 +100,42 @@ func TestReduceTurnMetricsDedupsUsageAndKeepsUnknownExplicit(t *testing.T) {
 	}
 }
 
+func TestReduceTurnMetricsConflictingReplays(t *testing.T) {
+	now := time.Unix(1700000000, 0).UTC()
+	input, output := int64(10), int64(7)
+	original := domain.ModelUsageEvent{
+		SourceEventKey: "evt", CreatedAt: now, ModelID: "a", ProviderID: domain.UsageProviderOpenAI,
+		MeasurementKind: domain.UsageMeasurementNativeReported,
+		Tokens:          domain.UsageTokenMetrics{InputTokens: &input, OutputTokens: &output},
+	}
+	partial := original
+	partial.Tokens.OutputTokens = nil
+	keyless := domain.ModelUsageEvent{Tokens: domain.UsageTokenMetrics{OutputTokens: &output}}
+	events := []domain.ModelUsageEvent{original, keyless, partial, original, keyless}
+	m := ReduceTurnMetrics(nil, events, now, 0)
+	if m.UsageEvents != 3 || m.UsageDuplicates != 2 || m.InputTokens != 10 ||
+		m.OutputTokens != 14 || m.EventsMissingOutputTokens != 1 || events[0].Tokens.OutputTokens == nil {
+		t.Fatalf("want one partial replay group and two independent keyless events, got %+v", m)
+	}
+
+	for _, field := range []string{"provider", "model", "measurement"} {
+		other := original
+		switch field {
+		case "provider":
+			other.ProviderID = domain.UsageProviderAnthropic
+		case "model":
+			other.ModelID = "b"
+		case "measurement":
+			other.MeasurementKind = domain.UsageMeasurementAOEstimated
+		}
+		m = ReduceTurnMetrics(nil, []domain.ModelUsageEvent{original, other, original}, now, 0)
+		if m.UsageByMeasurement[domain.UsageMeasurementUnknown] != 1 ||
+			m.EventsMissingInputTokens != 1 || m.EventsMissingOutputTokens != 1 || !m.UsageSpanStart.Equal(now) {
+			t.Errorf("%s conflict should keep only the agreed timestamp, got %+v", field, m)
+		}
+	}
+}
+
 // A zero threshold falls back to the shipped default, so a caller without a
 // tuned policy still gets the same stall line as the live read.
 func TestReduceTurnMetricsDefaultsStallThreshold(t *testing.T) {

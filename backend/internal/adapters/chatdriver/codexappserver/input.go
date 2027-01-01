@@ -182,7 +182,11 @@ func (c *conversation) ResolveInput(ctx context.Context, requestID string, respo
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	requestID = c.nativeID(requestID)
+	// Only the projected request ID identifies this owner. Legacy scopes have an empty prefix.
+	requestID, ok := strings.CutPrefix(requestID, c.scopePrefix())
+	if !ok {
+		return ports.ErrChatRequestNotPending
+	}
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()

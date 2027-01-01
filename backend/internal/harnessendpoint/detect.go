@@ -28,6 +28,9 @@ func (s *Store) ListModels(ctx context.Context, agent string, in Input) ([]strin
 	if s == nil {
 		return nil, ErrUnavailable
 	}
+	if spec.ModelsPath == "" {
+		return nil, ErrNoModelListing
+	}
 	mode, err := storageMode(in.StorageMode)
 	if err != nil {
 		return nil, err
@@ -74,12 +77,14 @@ func (s *Store) ListModels(ctx context.Context, agent string, in Input) ([]strin
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.BaseURL+"/v1/models", http.NoBody)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.BaseURL+spec.ModelsPath, http.NoBody)
 	if err != nil {
 		return nil, ErrListingFailed
 	}
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("anthropic-version", "2023-06-01")
+	for header, value := range spec.ModelsHeaders {
+		req.Header.Set(header, value)
+	}
 	if p.AuthStyle == AuthAPIKey {
 		req.Header.Set("x-api-key", key)
 	} else {
