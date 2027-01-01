@@ -2,7 +2,9 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"time"
 
@@ -80,11 +82,10 @@ func (c *commandContext) requestShutdown(ctx context.Context, port int) error {
 	reqCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 
-	// The teardown marker is what separates `ao stop` from every other daemon
-	// shutdown (desktop app quit, daemon replacement): only the CLI asks the
-	// daemon to end its child session processes after draining (issue #35).
+	// Explicit CLI stop must inspect active workers. Unlike daemon replacement,
+	// it can be refused, but it never requests unverified child teardown.
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost,
-		fmt.Sprintf("http://%s:%d/shutdown?teardown=children", config.LoopbackHost, port), http.NoBody)
+		fmt.Sprintf("http://%s:%d/shutdown?checkActiveWorkers=true", config.LoopbackHost, port), http.NoBody)
 	if err != nil {
 		return err
 	}
@@ -94,6 +95,11 @@ func (c *commandContext) requestShutdown(ctx context.Context, port int) error {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		var apiErr apiError
+		if json.Unmarshal(body, &apiErr) == nil && apiErr.Message != "" {
+			return apiResponseError{StatusCode: resp.StatusCode, ErrorBody: apiErr}
+		}
 		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	return nil

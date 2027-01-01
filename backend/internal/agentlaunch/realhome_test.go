@@ -118,6 +118,71 @@ func TestShouldRepairForeignHomeRequiresIsolatedQAIdentity(t *testing.T) {
 	}
 }
 
+func TestPathIsOutsideRequiresDisjointPhysicalDirectories(t *testing.T) {
+	root := t.TempDir()
+	account := filepath.Join(root, "account")
+	nested := filepath.Join(account, "nested")
+	preview := filepath.Join(root, "preview")
+	for _, dir := range []string{nested, preview} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	alias := filepath.Join(root, "alias")
+	if err := os.Symlink(account, alias); err != nil {
+		t.Fatal(err)
+	}
+	for _, pair := range [][2]string{
+		{account, alias},
+		{alias, account},
+		{account, filepath.Join(alias, "nested")},
+		{alias, nested},
+		{account, filepath.Join(root, "missing")},
+		{filepath.Join(root, "missing"), preview},
+	} {
+		if pathIsOutside(pair[0], pair[1]) {
+			t.Fatalf("physical alias or unknown directory accepted: %q, %q", pair[0], pair[1])
+		}
+	}
+	if !pathIsOutside(account, preview) || !pathIsOutside(preview, account) {
+		t.Fatal("disjoint directories refused")
+	}
+	if !qaPreviewHomeIsolated(preview, account, preview) {
+		t.Fatal("disjoint Preview HOME refused")
+	}
+
+	// On a case-insensitive filesystem, this spelling resolves to the same
+	// directory without a symlink. On a case-sensitive filesystem it does
+	// not exist yet; a distinct directory must not be mistaken for an alias.
+	caseAlias := filepath.Join(root, "ACCOUNT")
+	info, err := os.Stat(caseAlias)
+	if err == nil {
+		accountInfo, err := os.Stat(account)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !os.SameFile(accountInfo, info) {
+			t.Fatal("unexpected distinct existing directory in fixture")
+		}
+		if qaPreviewHomeIsolated(caseAlias, account, caseAlias) || qaPreviewHomeIsolated(account, caseAlias, account) {
+			t.Fatal("case-insensitive account alias accepted")
+		}
+		nestedAlias := filepath.Join(caseAlias, "nested")
+		if qaPreviewHomeIsolated(nestedAlias, account, nestedAlias) || qaPreviewHomeIsolated(account, nestedAlias, account) {
+			t.Fatal("case-insensitive nested alias accepted")
+		}
+	} else if os.IsNotExist(err) {
+		if err := os.Mkdir(caseAlias, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if !qaPreviewHomeIsolated(caseAlias, account, caseAlias) {
+			t.Fatal("distinct case-sensitive directory refused")
+		}
+	} else {
+		t.Fatal(err)
+	}
+}
+
 func TestStampSessionHome(t *testing.T) {
 	accountHome := RealUserHome()
 	env := map[string]string{"AO_SESSION_ID": "s-1"}

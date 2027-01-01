@@ -144,7 +144,26 @@ func pathIsOutside(base, target string) bool {
 	if err != nil || relative == "." || filepath.IsAbs(relative) {
 		return false
 	}
-	return relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator))
+	if relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return false
+	}
+
+	// Lexically different paths can refer to the same directory on a
+	// case-insensitive volume (including macOS). Compare actual directory
+	// identities along the entire target ancestry before accepting it.
+	baseInfo, err := os.Stat(base)
+	if err != nil || !baseInfo.IsDir() {
+		return false
+	}
+	for path := target; ; path = filepath.Dir(path) {
+		info, err := os.Stat(path)
+		if err != nil || !info.IsDir() || os.SameFile(baseInfo, info) {
+			return false
+		}
+		if filepath.Dir(path) == path {
+			return true
+		}
+	}
 }
 
 // StampSessionHome pins the validated Preview HOME even over project values.
