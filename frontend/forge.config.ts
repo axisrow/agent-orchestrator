@@ -170,7 +170,16 @@ if (qaPreview && (isForgePublishCommand(process.argv) || macSecurity.osxSign || 
 	throw new Error("QA Preview is a local-only package; release signing and publishing are disabled.");
 }
 
+// The local rebuild stages its final package beside the installed app. Other
+// Forge paths retain their existing output directory.
+const localRebuildOutDir = process.env.AO_LOCAL_REBUILD_OUT_DIR;
+if (localRebuildOutDir && (!path.isAbsolute(localRebuildOutDir)
+	|| path.basename(localRebuildOutDir) !== "out"
+	|| !path.basename(path.dirname(localRebuildOutDir)).startsWith(".ao-rebuild."))) {
+	throw new Error("AO_LOCAL_REBUILD_OUT_DIR must be a dedicated absolute rebuild staging directory");
+}
 const config: ForgeConfig = {
+	outDir: localRebuildOutDir || undefined,
 	packagerConfig: {
 		asar: true,
 		// The Vite plugin normally packages only .vite. better-sqlite3 must stay
