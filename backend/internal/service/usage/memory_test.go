@@ -489,3 +489,30 @@ func TestSystemMemoryCoalescesConcurrentReads(t *testing.T) {
 		t.Fatalf("host read %d times for %d concurrent callers; want one shared read", got, callers)
 	}
 }
+
+func TestSharedChatProviderMeasuredOnlyInAggregate(t *testing.T) {
+	recs := []domain.SessionRecord{
+		{ID: "shared-a", Mode: domain.SessionModeChat},
+		{ID: "shared-b", Mode: domain.SessionModeChat},
+		{ID: "s-chat", Mode: domain.SessionModeChat},
+	}
+	var snapshots int
+	r := newTestMemoryReader(t, recs, &snapshots)
+	r.deps.SharedChatHostPID = func(id domain.SessionID) (int, bool) {
+		if id == "shared-a" || id == "shared-b" {
+			return 200, true
+		}
+		return 0, false
+	}
+	items, err := r.ListMemory(context.Background(), "")
+	if err != nil || len(items) != 1 || items[0].SessionID != "s-chat" || items[0].RSSBytes != 2500*1024 {
+		t.Fatalf("per-session attribution included pooled process: %+v, %v", items, err)
+	}
+	app, err := r.AppMemory(context.Background())
+	if err != nil || app.ProcessCount != 3 || app.RSSBytes != (3000+1600000+2500)*1024 {
+		t.Fatalf("aggregate missed or double-counted shared host: %+v, %v", app, err)
+	}
+	if app.Own.ProcessCount != 2 || app.Own.RSSBytes != (3000+1600000)*1024 {
+		t.Fatalf("shared infrastructure not separately accounted from exclusive session: %+v", app.Own)
+	}
+}

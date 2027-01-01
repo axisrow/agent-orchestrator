@@ -1556,33 +1556,48 @@ describe("startRemoteProxy when the upstream fails", () => {
 	});
 
 	it("answers 502 unreachable for a host it can't reach or that never answers, unverified for one that answers otherwise", async () => {
-		const gone = createNetServer();
+		// Keep the fixture port allocated for the entire test. A closed ephemeral
+		// port can be reused by an HTTP listener (including our own proxy), which
+		// is correctly an identity failure, not an unreachable daemon.
+		let disconnected = 0;
+		const gone = createNetServer((socket) => { disconnected++; socket.destroy(); });
 		await new Promise<void>((resolve) => gone.listen(0, "127.0.0.1", resolve));
 		const port = (gone.address() as AddressInfo).port;
-		await new Promise<void>((resolve) => gone.close(() => resolve()));
 		// A captive portal answers, with a redirect.
 		const portal = await startUpstream(() => ({ status: 302, body: "", headers: { location: "http://portal.invalid/" } }));
 		// Or the identity probe gets no answer in time.
-		let stall = false;
+		let probeFailure: "none" | "timeout" | "refused" = "none";
 		const realFetch = globalThis.fetch;
-		vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => stall && String(input).endsWith("/api/v1/identity")
-			? Promise.reject(new DOMException("The operation was aborted due to timeout", "TimeoutError"))
-			: realFetch(input, init));
+		vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+			if (String(input).endsWith("/api/v1/identity")) {
+				if (probeFailure === "timeout") return Promise.reject(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+				// Check the explicit refusal classification without releasing the
+				// real allocated TCP fixture port and recreating the race.
+				if (probeFailure === "refused") return Promise.reject(new TypeError("fetch failed", { cause: Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }) }));
+			}
+			return realFetch(input, init);
+		});
 		const answers: string[] = [];
-		for (const [url, stalls] of [
-			[`https://127.0.0.1:${port}`, false],
-			[`http://127.0.0.1:${port}`, false],
-			[`https://127.0.0.1:${port}`, true],
-			[`http://127.0.0.1:${portal.port}`, false],
-		] as const) {
-			stall = stalls;
-			proxy = await startRemoteProxy(daemonEntry(url), undefined, fast);
-			const response = await fetch(`${proxy.base}/api/v1/projects`);
-			answers.push(`${response.status} ${(await response.json()).code}`);
-			await proxy.close();
-			proxy = undefined;
+		try {
+			for (const [url, failure] of [
+				[`https://127.0.0.1:${port}`, "none"],
+				[`http://127.0.0.1:${port}`, "none"],
+				[`https://127.0.0.1:${port}`, "timeout"],
+				[`http://127.0.0.1:${port}`, "refused"],
+				[`http://127.0.0.1:${portal.port}`, "none"],
+			] as const) {
+				probeFailure = failure;
+				proxy = await startRemoteProxy(daemonEntry(url), undefined, fast);
+				const response = await fetch(`${proxy.base}/api/v1/projects`);
+				answers.push(`${response.status} ${(await response.json()).code}`);
+				await proxy.close();
+				proxy = undefined;
+			}
+		} finally {
+			await new Promise<void>((resolve) => gone.close(() => resolve()));
 		}
-		expect(answers).toEqual(["502 UPSTREAM_UNAVAILABLE", "502 UPSTREAM_UNAVAILABLE", "502 UPSTREAM_UNAVAILABLE", "502 HOST_IDENTITY_UNVERIFIED"]);
+		expect(answers).toEqual(["502 UPSTREAM_UNAVAILABLE", "502 UPSTREAM_UNAVAILABLE", "502 UPSTREAM_UNAVAILABLE", "502 UPSTREAM_UNAVAILABLE", "502 HOST_IDENTITY_UNVERIFIED"]);
+		expect(disconnected).toBeGreaterThanOrEqual(2);
 		// What failed, not only "fetch failed".
 		expect(warned).toContainEqual(expect.stringContaining("(fetch failed: ECONNREFUSED); answering 502"));
 		expect(warned.filter((line) => line.includes("identity check failed"))).toEqual([expect.stringContaining("(fetch failed: unexpected redirect)")]);

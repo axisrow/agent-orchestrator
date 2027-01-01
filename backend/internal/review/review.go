@@ -2308,7 +2308,7 @@ func (e *Engine) Cancel(ctx stdctx.Context, workerID domain.SessionID) (CancelRe
 	if len(reviewers) == 0 {
 		return CancelResult{}, fmt.Errorf("%w: reviewer for worker session %q", ErrNotFound, workerID)
 	}
-	cancelledHarness := make(map[domain.ReviewerHarness]bool, len(reviewers))
+	const userCancelBody = "cancelled by user"
 	for _, review := range reviewers {
 		if err := e.launcher.Cancel(ctx, review.ReviewerHandleID, review.Harness); err != nil {
 			alive, aliveErr := e.launcher.Alive(ctx, review.ReviewerHandleID, review.ReviewerLaunchID)
@@ -2319,32 +2319,22 @@ func (e *Engine) Cancel(ctx stdctx.Context, workerID domain.SessionID) (CancelRe
 				return CancelResult{}, err
 			}
 		}
-		if _, err := e.store.CancelRunningReviewRunsBySessionAndHarness(ctx, workerID, review.Harness, "cancelled by user"); err != nil {
+		if _, err := e.store.CancelRunningReviewRunsBySessionAndHarness(ctx, workerID, review.Harness, userCancelBody); err != nil {
 			return CancelResult{}, err
 		}
-		cancelledHarness[review.Harness] = true
 	}
 	primary := reviewers[0]
 	// Legacy rows have no harness; they belong to the reported reviewer.
+	targeted := make(map[string]bool, len(running))
 	hasLegacy := false
 	for _, run := range running {
+		targeted[run.ID] = true
 		hasLegacy = hasLegacy || run.Harness == ""
 	}
 	if hasLegacy {
-		if _, err := e.store.CancelRunningReviewRunsBySessionAndHarness(ctx, workerID, "", "cancelled by user"); err != nil {
+		if _, err := e.store.CancelRunningReviewRunsBySessionAndHarness(ctx, workerID, "", userCancelBody); err != nil {
 			return CancelResult{}, err
 		}
-	}
-	cancelled := make([]domain.ReviewRun, 0, len(running))
-	for _, run := range running {
-		if run.Harness != "" && !cancelledHarness[run.Harness] {
-			continue
-		}
-		run.Status = domain.ReviewRunCancelled
-		run.Verdict = domain.VerdictNone
-		run.Body = "cancelled by user"
-		run.GithubReviewID = ""
-		cancelled = append(cancelled, run)
 	}
 	prs, err := e.prs.ListPRsBySession(ctx, workerID)
 	if err != nil {
@@ -2353,6 +2343,14 @@ func (e *Engine) Cancel(ctx stdctx.Context, workerID domain.SessionID) (CancelRe
 	runs, err := e.store.ListReviewRunsBySession(ctx, workerID)
 	if err != nil {
 		return CancelResult{}, err
+	}
+	// A verdict or another terminal transition can win while the launcher
+	// interrupts the reviewer. Report only cancellations the store recorded.
+	cancelled := make([]domain.ReviewRun, 0, len(running))
+	for _, run := range runs {
+		if targeted[run.ID] && run.Status == domain.ReviewRunCancelled && run.Body == userCancelBody {
+			cancelled = append(cancelled, run)
+		}
 	}
 	return CancelResult{ReviewerHandleID: primary.ReviewerHandleID, Reviews: Plan(prs, runs), CancelledRuns: cancelled}, nil
 }
