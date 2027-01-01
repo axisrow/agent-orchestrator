@@ -19,6 +19,7 @@ type WorkerWait struct {
 	State       string            `json:"state" enum:"pending,resolved"`
 }
 
+// These reasons describe what a worker needs before it can continue.
 const (
 	SessionWaitQuestion    SessionWaitReason = "user_input"
 	SessionWaitInstruction SessionWaitReason = "instruction"
