@@ -122,6 +122,12 @@ func daemonShutdownContext() (ctx context.Context, cancelWorkers, stopSignals co
 // Run starts the daemon and blocks until it exits. SIGINT/SIGTERM drive
 // graceful shutdown through the HTTP server and background workers.
 func Run() error {
+	// Validate a Preview's isolated HOME before config loading can discover
+	// harnesses, authenticate providers, or write daemon state.
+	leakedHome, homeRepaired, err := agentlaunch.RepairForeignHome()
+	if err != nil {
+		return err
+	}
 	cfg, err := config.Load()
 	if err != nil {
 		return err
@@ -141,9 +147,9 @@ func Run() error {
 	// would hand that HOME to every child it spawns: pty hosts and the tmux
 	// server inherit os.Environ(), and their panes inherit the server's env
 	// (issue #248). Repair the process env before any child can start.
-	if leaked, repaired := agentlaunch.RepairForeignHome(); repaired {
+	if homeRepaired {
 		log.Warn("daemon environment carried a foreign HOME; reset to the account home",
-			"previous", leaked, "home", agentlaunch.RealUserHome())
+			"previous", leakedHome, "home", agentlaunch.RealUserHome())
 	}
 	var browserRuntimeToken string
 	if os.Getenv(browserruntime.RuntimeTokenStdinEnv) == "1" {
@@ -588,6 +594,7 @@ func Run() error {
 		ChatHostPID: func(id domain.SessionID) (int, bool) {
 			return persistenthost.HostPID(cfg.DataDir, string(id))
 		},
+		SharedChatHostPID: func(id domain.SessionID) (int, bool) { return persistenthost.SharedHostPID(cfg.DataDir, string(id)) },
 		// The desktop shell spawns an app-owned daemon, so its parent is
 		// the Electron main process and that tree is the rest of AO. Once
 		// Electron dies the daemon is reparented to init, whose tree is the
@@ -1115,6 +1122,7 @@ func Run() error {
 		qasvc.WithSHAChecker(qasvc.WorkspaceSHAChecker{Commits: sessionSvc}))
 	qasvc.NewCoordinator(store, qaMode, qaSvc, log).Start(ctx)
 	srv, err := httpd.NewWithDeps(cfg, log, termMgr, httpd.APIDeps{
+		ActiveWorkers:      wiredSessMgr.ActiveWorkerIDs,
 		Awake:              awakeSvc,
 		Projects:           projectSvc,
 		ArtifactVersions:   lcStack.ArtifactVersions,
@@ -1130,6 +1138,7 @@ func Run() error {
 		Installer:          systemInstall,
 		Sessions:           sessionSvc,
 		OpenManualClaude:   wiredSessMgr.OpenManualClaude,
+		OpenRemoteInput:    wiredSessMgr.OpenRemoteInput,
 		PushWatch:          pushDetector,
 		Automations:        automationSvc,
 		BatchIntake:        batchIntakeSvc,

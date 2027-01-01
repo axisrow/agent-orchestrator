@@ -85,6 +85,19 @@ func (r *hybridRuntime) Create(ctx context.Context, cfg ports.RuntimeConfig) (po
 	return fallback, nil
 }
 
+// CreateNativeContextIfAbsent keeps the existing legacy namespace. Unlike
+// Create, it never creates a direct host or falls back across backends.
+func (r *hybridRuntime) CreateNativeContextIfAbsent(ctx context.Context, ref ports.FencedRuntimeRef, cfg ports.RuntimeConfig) (ports.RuntimeHandle, error) {
+	if IsDirectHandle(ref.Handle.ID) {
+		return ports.RuntimeHandle{}, ports.ErrRuntimeProbeInconclusive
+	}
+	creator, ok := r.legacy.(ports.NativeContextExclusiveCreator)
+	if !ok {
+		return ports.RuntimeHandle{}, ports.ErrRuntimeProbeInconclusive
+	}
+	return creator.CreateNativeContextIfAbsent(ctx, ref, cfg)
+}
+
 func (r *hybridRuntime) Destroy(ctx context.Context, handle ports.RuntimeHandle) error {
 	backend, raw := r.route(handle)
 	return backend.Destroy(ctx, raw)

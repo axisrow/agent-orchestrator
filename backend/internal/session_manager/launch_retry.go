@@ -310,7 +310,7 @@ func (m *Manager) runLaunchAttempt(id domain.SessionID, attempt int, lastError s
 		return
 	}
 	if (startupRecovery && (!m.interruptedRecovery(rec) || !m.launchRetryEligibleWithRecovery(rec))) ||
-		(!startupRecovery && !launchRetryEligible(rec)) || (rec.ProvisionAttempts != nil && rec.ProvisionAttempts.Done) {
+		(!startupRecovery && (!launchRetryEligible(rec) || m.directRuntimeEvidenceUnproven(rec))) || (rec.ProvisionAttempts != nil && rec.ProvisionAttempts.Done) {
 		// The session recovered, was terminated, or was stopped on purpose
 		// while we waited; nothing to do.
 		m.releaseLaunchAttempt(id)
@@ -381,6 +381,12 @@ func (m *Manager) runLaunchAttempt(id domain.SessionID, attempt int, lastError s
 		// recovered, not because it failed. Clear the counter so the healthy
 		// session carries no stale attempt state.
 		_, _ = m.store.SetSessionProvisionAttemptsUnlessArchived(ctx, id, nil, m.clock())
+		return
+	}
+	if errors.Is(err, ports.ErrPersistedSessionRuntimeUnproven) {
+		// No provider was launched. Preserve the existing episode and let the
+		// exact evidence fence prevent the supervisor from rearming it.
+		m.releaseLaunchAttempt(id)
 		return
 	}
 	if errors.Is(err, ErrResumeInProgress) || errors.Is(err, context.Canceled) {

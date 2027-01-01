@@ -327,6 +327,12 @@ func (s *Service) execute(ctx context.Context, j *domain.StandaloneReview, m *me
 		return ErrOwner
 	}
 	j.Routing = "blocked"
+	if m.LookupOnly {
+		// Manual reconciliation records publication only. Leave delivery
+		// to an explicit retry, which revalidates the original executor.
+		j.Phase = "blocked"
+		return nil
+	}
 	if s.executor == nil {
 		return ErrOwner
 	}

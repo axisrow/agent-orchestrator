@@ -101,14 +101,28 @@ func ReduceTurnMetrics(turns []domain.ConversationTurn, events []domain.ModelUsa
 			}
 		}
 	}
-	seen := map[string]bool{}
-	for _, event := range events {
-		if key := event.SourceEventKey; key != "" {
-			if seen[key] {
-				m.UsageDuplicates++
-				continue
-			}
-			seen[key] = true
+	// Replay checks in storage are scoped to a single binding. Group indexes
+	// across bindings before summing so insertion order cannot pick a winner.
+	first := make(map[string]int)
+	replays := make(map[int][]int)
+	for i := range events {
+		key := events[i].SourceEventKey
+		if key == "" {
+			continue
+		}
+		if j, ok := first[key]; ok {
+			replays[j] = append(replays[j], i)
+			m.UsageDuplicates++
+		} else {
+			first[key] = i
+		}
+	}
+	for i, event := range events {
+		if j, ok := first[event.SourceEventKey]; ok && j != i {
+			continue
+		}
+		for _, j := range replays[i] {
+			mergeUsageReplay(&event, events[j])
 		}
 		m.UsageEvents++
 		kind := event.MeasurementKind
@@ -143,6 +157,30 @@ func ReduceTurnMetrics(turns []domain.ConversationTurn, events []domain.ModelUsa
 		}
 	}
 	return m
+}
+
+// mergeUsageReplay keeps only facts shared by every copy of a keyed event.
+// A different provider, model or measurement kind makes even numerically
+// equal counters ambiguous. The timestamp can be verified independently.
+func mergeUsageReplay(event *domain.ModelUsageEvent, replay domain.ModelUsageEvent) {
+	if !event.CreatedAt.Equal(replay.CreatedAt) {
+		event.CreatedAt = time.Time{}
+	}
+	if event.ProviderID != replay.ProviderID || event.ModelID != replay.ModelID || event.MeasurementKind != replay.MeasurementKind {
+		event.MeasurementKind = domain.UsageMeasurementUnknown
+		event.Tokens = domain.UsageTokenMetrics{}
+		return
+	}
+	event.Tokens.InputTokens = agreedTokens(event.Tokens.InputTokens, replay.Tokens.InputTokens)
+	event.Tokens.CachedInputTokens = agreedTokens(event.Tokens.CachedInputTokens, replay.Tokens.CachedInputTokens)
+	event.Tokens.OutputTokens = agreedTokens(event.Tokens.OutputTokens, replay.Tokens.OutputTokens)
+}
+
+func agreedTokens(a, b *int64) *int64 {
+	if a == nil || b == nil || *a != *b {
+		return nil
+	}
+	return a
 }
 
 // RenderTurnMetrics formats the summary as a local report consumer prints it.

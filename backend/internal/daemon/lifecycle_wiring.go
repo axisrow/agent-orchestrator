@@ -240,6 +240,7 @@ func (l *lifecycleStack) Stop() {
 // the method here is a visible, reviewable interface change.
 type sessionLifecycle interface {
 	OpenManualClaude(ctx context.Context, id domain.SessionID, generation string, start bool) (ports.FencedRuntimeRef, error)
+	OpenRemoteInput(ctx context.Context, id domain.SessionID, generation string) (ports.FencedRuntimeRef, error)
 	Reconcile(ctx context.Context) error
 	ReconcileStartupSafety(ctx context.Context) error
 	ReconnectAwakeAgent(ctx context.Context, target domain.AwakeAgentTarget) error
@@ -288,6 +289,7 @@ type sessionLifecycle interface {
 	// issue #35) calls it; SIGTERM and the desktop app's daemon replacement
 	// never do, so sessions keep surviving an ordinary daemon restart.
 	StopAllSessionProcesses(ctx context.Context) error
+	ActiveWorkerIDs(ctx context.Context) ([]domain.SessionID, error)
 	// SetShellTerminalCloser late-binds Kill/Cleanup to close a session's
 	// scoped shell terminals before its worktree is torn down. shellterm.Service
 	// is built after Session Manager during boot (see startShellTerminals), so

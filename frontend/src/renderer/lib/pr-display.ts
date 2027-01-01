@@ -175,7 +175,7 @@ export function prStatusRows(pr: SessionPRSummary): PRStatusRow[] {
  * The detailed three-row presentation remains available for dense reports,
  * but cards should not repeat the same blocker under Merge and Review.
  */
-export function prCardPresentation(pr: SessionPRSummary, aoReview?: PRReviewState): PRCardPresentation {
+export function prCardPresentation(pr: SessionPRSummary, aoReview?: PRReviewState, aoReviewLoading = false): PRCardPresentation {
 	const stale = prFactsStale(pr);
 	const aoHold = aoReviewHoldsMerge(pr, aoReview);
 	let primary: PRCardStatus;
@@ -318,7 +318,7 @@ export function prCardPresentation(pr: SessionPRSummary, aoReview?: PRReviewStat
 				tone: "neutral",
 			} };
 		}
-		const checkingReadiness = pr.ci.state === "pending" || pr.ci.state === "unknown" || pr.mergeability.state === "unknown";
+		const checkingProvider = pr.ci.state === "pending" || pr.ci.state === "unknown" || pr.mergeability.state === "unknown";
 		// An approved, settled draft with nothing else in the way: the provider
 		// blocks the merge only because the PR is a draft, so the verdict names
 		// that instead of reading as a failure, and says what unblocks it and
@@ -327,14 +327,17 @@ export function prCardPresentation(pr: SessionPRSummary, aoReview?: PRReviewStat
 		// "draft" keep the plain not-mergeable verdict, matching the merge row
 		// that links those reasons. An empty list (older daemons) passes.
 		const providerOnlyBlocksDraft = pr.state === "draft"
-			&& !checkingReadiness
+			&& !checkingProvider
 			&& reviewAllowsMerge(pr.review.decision)
 			&& !pr.review.hasUnresolvedHumanComments
 			&& !pr.readinessCheck
 			&& pr.mergeability.state !== "conflicting"
 			&& visibleMergeReasons(pr).every((reason) => reason === "draft")
 			&& (pr.ci.state === "passing" || pr.ci.state === "none");
-		if (providerOnlyBlocksDraft) {
+		// A cached draft summary can arrive before the first AO verdict.
+		// Wait before claiming draft-only readiness, but keep known blockers visible.
+		const checkingReadiness = checkingProvider || (providerOnlyBlocksDraft && aoReviewLoading);
+		if (providerOnlyBlocksDraft && !aoReviewLoading) {
 			// A provider decision of "none" waives a requirement, it isn't an
 			// approval. Only an existing AO hold can require a re-review.
 			const approved = aoApprovedHead(pr, aoReview);
