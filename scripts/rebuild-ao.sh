@@ -45,15 +45,21 @@ export PATH="${node_dir}/bin:${PATH}"
 [[ "$cache_root" = /* && -d "$cache_root" && -O "$cache_root" && ! -L "$cache_root" ]] ||
 	fail "standard AO cache is missing or not owned by this user"
 cli_path="$(command -v ao || true)"
-check_install() {
-	[[ "$cli_path" = /* && -L "$cli_path" && -O "$cli_path" &&
+standard_cli_matches() {
+	local resolved
+	hash -r
+	resolved="$(command -v ao || true)"
+	[[ "$resolved" == "$cli_path" && "$cli_path" = /* && -L "$cli_path" && -O "$cli_path" &&
 		-f "$cache_bin" && -x "$cache_bin" && ! -L "$cache_bin" && -O "$cache_bin" &&
-		"$cli_path" -ef "$cache_bin" && "$(readlink "$cli_path")" == "$cache_bin" ]] ||
-		fail "ao must resolve to the existing standard daemon-build cache link"
-	[[ -d "$installed_app" && ! -L "$installed_app" && -O "$installed_app" ]] ||
-		fail "existing app is missing or its ownership is unclear"
-	[[ "$(plutil -extract CFBundleIdentifier raw -o - "$installed_app/Contents/Info.plist")" == dev.agent-orchestrator.desktop ]] ||
-		fail "existing app bundle identifier does not match"
+		"$cli_path" -ef "$cache_bin" && "$(readlink "$cli_path")" == "$cache_bin" ]]
+}
+standard_app_matches() {
+	[[ -d "$installed_app" && ! -L "$installed_app" && -O "$installed_app" &&
+		"$(plutil -extract CFBundleIdentifier raw -o - "$installed_app/Contents/Info.plist")" == dev.agent-orchestrator.desktop ]]
+}
+check_install() {
+	standard_cli_matches || fail "ao must resolve to the existing standard daemon-build cache link"
+	standard_app_matches || fail "existing app is missing or its ownership or bundle identity is unclear"
 }
 check_install
 
@@ -66,6 +72,8 @@ quit_requested=0
 publish_started=0
 old_cli_id=""
 old_app_id=""
+old_cli_digest=""
+old_app_digest=""
 new_cli_id=""
 new_app_id=""
 rename_excl=""
@@ -184,6 +192,23 @@ rollback() {
 	return "$failed"
 }
 
+# Even a rollback with no backup moves can be unsafe: an uncooperative
+# writer may have changed the old installation while the app was quitting.
+# Only the original standard link, identities and recorded contents count
+# as verified restoration; mere presence (or no rename attempted) does not.
+previous_pair_matches() {
+	[[ -n "$old_cli_id" && -n "$old_app_id" && -n "$old_cli_digest" && -n "$old_app_digest" ]] || return 1
+	standard_cli_matches && standard_app_matches || return 1
+	[[ "$(file_id "$cache_bin")" == "$old_cli_id" && "$(file_id "$installed_app")" == "$old_app_id" &&
+		"$(shasum -a 256 "$cache_bin")" == "$old_cli_digest" &&
+		"$(shasum -a 256 "$installed_app/Contents/Info.plist" "$installed_app/Contents/Resources/daemon/ao")" == "$old_app_digest" ]]
+}
+recovery_required() {
+	printf 'rebuild-ao: rollback incomplete or previous pair could not be verified; do not delete recovery directories:\n  %s\n  %s\n' "$app_stage" "$cli_stage" >&2
+	# Leave the lock in place until the owner reconciles both paths.
+	exit 1
+}
+
 finish() {
 	local status=$?
 	trap - EXIT
@@ -191,21 +216,20 @@ finish() {
 	set +e
 	if [[ "$committed" != 1 ]]; then
 		[[ "$status" != 0 ]] || status=1
-		if rollback; then
-			printf 'rebuild-ao: installation not committed; previous binaries retained/restored\n' >&2
-			if [[ "$quit_requested" == 1 && "$was_running" == 1 ]]; then
-				if check_old_resources_idle; then
-					open "$installed_app" || printf 'rebuild-ao: previous app restored but reopening it failed\n' >&2
-				else
-					printf 'rebuild-ao: previous binaries retained/restored, but live or unverified resources prevent automatically reopening the app\n' >&2
-				fi
+		rollback && previous_pair_matches || recovery_required
+		if [[ "$quit_requested" == 1 && "$was_running" == 1 ]]; then
+			if check_old_resources_idle; then
+				# Process inspection can take time. Recheck the original pair
+				# immediately before allowing LaunchServices to open it.
+				previous_pair_matches || recovery_required
+				open "$installed_app" || printf 'rebuild-ao: previous app restored but reopening it failed\n' >&2
+			else
+				previous_pair_matches || recovery_required
+				printf 'rebuild-ao: previous binaries retained/restored, but live or unverified resources prevent automatically reopening the app\n' >&2
 			fi
-		else
-			status=1
-			printf 'rebuild-ao: rollback incomplete; do not delete recovery directories:\n  %s\n  %s\n' "$app_stage" "$cli_stage" >&2
-			# Leave the lock in place until the owner reconciles both paths.
-			exit "$status"
 		fi
+		previous_pair_matches || recovery_required
+		printf 'rebuild-ao: installation not committed; previous binaries retained/restored\n' >&2
 	fi
 	rmdir "$lock" || status=1
 	# Keep exact old backups and any failed candidate. They are never
@@ -218,6 +242,14 @@ trap finish EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+check_install
+# Detect a replacement that ignored the install lock before publishing.
+old_cli_id="$(file_id "$cache_bin")"
+old_app_id="$(file_id "$installed_app")"
+old_cli_digest="$(shasum -a 256 "$cache_bin")"
+old_app_digest="$(shasum -a 256 "$installed_app/Contents/Info.plist" "$installed_app/Contents/Resources/daemon/ao")"
+previous_pair_matches || fail "could not verify original installation"
 
 # Do not let prepackage overwrite generated resources or rebuild a native
 # module used by a development Electron/daemon process.
@@ -247,11 +279,6 @@ source_status="$(git -C "$repo_root" status --porcelain --untracked-files=normal
 app_version="$(cd "$repo_root/frontend" && node -p "require('./package.json').version")"
 [[ -n "$app_version" ]] || fail "could not determine application version"
 
-# Detect a replacement that ignored the install lock before publishing.
-old_cli_id="$(file_id "$cache_bin")"
-old_app_id="$(file_id "$installed_app")"
-old_cli_digest="$(shasum -a 256 "$cache_bin")"
-old_app_digest="$(shasum -a 256 "$installed_app/Contents/Info.plist" "$installed_app/Contents/Resources/daemon/ao")"
 app_stage="$(mktemp -d "$app_parent/.ao-rebuild.XXXXXX")"
 cli_stage="$(mktemp -d "$(dirname "$cache_bin")/.ao-rebuild.XXXXXX")"
 rename_excl="$cli_stage/rename-excl"
@@ -299,9 +326,7 @@ source_status="$(git -C "$repo_root" status --porcelain --untracked-files=normal
 [[ "$current_revision" == "$revision" && -z "$source_status" ]] ||
 	fail "checkout changed during packaging"
 check_install
-[[ "$(file_id "$cache_bin")" == "$old_cli_id" && "$(file_id "$installed_app")" == "$old_app_id" &&
-	"$(shasum -a 256 "$cache_bin")" == "$old_cli_digest" &&
-	"$(shasum -a 256 "$installed_app/Contents/Info.plist" "$installed_app/Contents/Resources/daemon/ao")" == "$old_app_digest" ]] ||
+previous_pair_matches ||
 	fail "installed app or CLI changed during packaging"
 
 running="$(processes)" || fail "could not inspect running processes before replacement"
@@ -323,9 +348,7 @@ if ! check_old_resources_idle; then
 	fail "app/CLI processes still reference the installed files, or inspection failed; binaries were not replaced"
 fi
 check_install
-[[ "$(file_id "$cache_bin")" == "$old_cli_id" && "$(file_id "$installed_app")" == "$old_app_id" &&
-	"$(shasum -a 256 "$cache_bin")" == "$old_cli_digest" &&
-	"$(shasum -a 256 "$installed_app/Contents/Info.plist" "$installed_app/Contents/Resources/daemon/ao")" == "$old_app_digest" ]] ||
+previous_pair_matches ||
 	fail "installed app or CLI changed before commit"
 
 new_cli_id="$(file_id "$cli_stage/new-ao")"

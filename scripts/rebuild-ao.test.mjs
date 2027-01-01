@@ -114,7 +114,7 @@ n="$(cat "$STATE/moves")"
 n=$((n + 1))
 printf '%s\n' "$n" > "$STATE/moves"
 if [[ "$n" == 1 ]]; then assert_old; fi
-if [[ "$PHASE" == "move$n" || ( "$PHASE" == rollback-fail && ( "$n" == 4 || "$n" == 6 ) ) ||
+if [[ "$PHASE" == "move$n" || ( "$PHASE" == reopen-verified && "$n" == 2 ) || ( "$PHASE" == rollback-fail && ( "$n" == 4 || "$n" == 6 ) ) ||
 	( "$PHASE" == race-rollback && "$n" == 4 ) ]]; then exit 36; fi
 # Emulate kernel no-clobber after an external writer races the shell precheck.
 if [[ ( "$PHASE" == race-cli && "$n" == 2 ) || ( "$PHASE" == race-rollback && "$n" == 6 ) ]]; then
@@ -155,6 +155,20 @@ elif [[ "$PHASE" == delayed-daemon || "$PHASE" == timeout-daemon ]]; then
 	printf '%s\n' "$APP/Contents/Resources/daemon/ao serve" > "$STATE/processes"
 elif [[ "$PHASE" == inspection-after-quit ]]; then
 	touch "$STATE/inspection-failed"
+elif [[ "$PHASE" == foreign-app-after-quit || "$PHASE" == missing-app-after-quit ]]; then
+	/bin/mv "$APP" "$STATE/original-app"
+	if [[ "$PHASE" == foreign-app-after-quit ]]; then
+		mkdir -p "$(dirname "$DAEMON")"
+		printf 'foreign-app-daemon\n' > "$DAEMON"
+		chmod +x "$DAEMON"
+		printf 'foreign-plist\n' > "$APP/Contents/Info.plist"
+	fi
+	: > "$STATE/processes"
+elif [[ "$PHASE" == foreign-cli-after-quit ]]; then
+	/bin/mv "$CLI" "$STATE/original-cli"
+	printf 'foreign-cli\n' > "$CLI"
+	chmod +x "$CLI"
+	: > "$STATE/processes"
 else
 	: > "$STATE/processes"
 fi
@@ -209,7 +223,7 @@ RENAME
 	*) exit 97 ;;
 esac
 `);
-	if (["keep-helper", "quit-success", "delayed-daemon", "timeout-daemon", "inspection-after-quit"].includes(phase)) write(join(state, "processes"), app + "/Contents/MacOS/ao\n");
+	if (["keep-helper", "quit-success", "delayed-daemon", "timeout-daemon", "inspection-after-quit", "foreign-app-after-quit", "missing-app-after-quit", "foreign-cli-after-quit", "reopen-verified"].includes(phase)) write(join(state, "processes"), app + "/Contents/MacOS/ao\n");
 	if (phase === "live-cli") write(join(state, "processes"), cli + " ptyhost\n");
 	if (phase === "dev-live") write(join(state, "processes"), repo + "/frontend/daemon/ao serve\n");
 	if (phase === "dev-module") write(join(repo, "frontend", "node_modules", "better-sqlite3", "build", "Release", "better_sqlite3.node"), "fake-native-module");
@@ -293,6 +307,45 @@ for (const phase of ["race-cli", "race-app", "race-rollback"]) {
 			assert.equal(f.read(f.cli), "foreign\n");
 			assert.equal(f.read(f.daemon), old);
 			assert.ok(readdirSync(dirname(f.cli)).some(name => name.startsWith(".ao-rebuild.") && existsSync(join(dirname(f.cli), name, "previous-ao"))));
+		}
+	});
+}
+
+test("verified rollback may safely reopen a normally quit original app", t => {
+	const f = fixture(t, "reopen-verified");
+	const r = f.run();
+	assert.notEqual(r.status, 0, output(r));
+	f.assertOld();
+	assert.match(output(r), /previous binaries retained\/restored/);
+	assert.equal(f.read(join(f.state, "events")), "quit\nopen\n");
+	assert.equal(existsSync(f.lock), false);
+});
+
+// A concurrent external writer can race even before the first publish
+// rename. No backup being present is not evidence that the old pair survived.
+for (const phase of ["foreign-app-after-quit", "missing-app-after-quit", "foreign-cli-after-quit"]) {
+	test("zero-move precommit external replacement retains recovery lock: " + phase, t => {
+		const f = fixture(t, phase);
+		const r = f.run();
+		assert.notEqual(r.status, 0, output(r));
+		assert.match(output(r), /previous pair could not be verified/);
+		assert.doesNotMatch(output(r), /previous binaries retained\/restored/);
+		assert.equal(f.read(join(f.state, "moves")), "0\n");
+		assert.equal(f.read(join(f.state, "events")), "quit\n");
+		assert.equal(existsSync(f.lock), true);
+		if (phase === "foreign-cli-after-quit") {
+			assert.equal(f.read(f.cli), "foreign-cli\n");
+			assert.equal(f.read(join(f.state, "original-cli")), old);
+			assert.equal(f.read(f.daemon), old);
+		} else {
+			assert.equal(f.read(f.cli), old);
+			assert.equal(f.read(join(f.state, "original-app", "Contents", "Resources", "daemon", "ao")), old);
+			if (phase === "foreign-app-after-quit") {
+				assert.equal(f.read(f.daemon), "foreign-app-daemon\n");
+				assert.equal(f.read(join(f.app, "Contents", "Info.plist")), "foreign-plist\n");
+			} else {
+				assert.equal(existsSync(f.app), false);
+			}
 		}
 	});
 }
