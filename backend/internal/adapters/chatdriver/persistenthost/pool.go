@@ -69,6 +69,7 @@ type providerPool struct {
 	mu        sync.Mutex
 	sessions  map[string]*pooledSession
 	threads   map[string]*pooledSession
+	claims    map[string]codexThreadClaim
 	active    map[string]string
 	approvals map[string]codexApproval
 	retired   map[string]codexRetirement
@@ -94,7 +95,7 @@ type pooledSession struct {
 func newProviderPool(owner *host, dir string, d Descriptor) *providerPool {
 	p := &providerPool{
 		owner: owner, dir: dir, desc: d,
-		sessions: make(map[string]*pooledSession), threads: make(map[string]*pooledSession),
+		sessions: make(map[string]*pooledSession), threads: make(map[string]*pooledSession), claims: make(map[string]codexThreadClaim),
 		calls: make(map[int64]codexCall), active: make(map[string]string), approvals: make(map[string]codexApproval), retired: make(map[string]codexRetirement), unsubs: make(map[int64]string), forks: make(map[string]*pooledSession),
 	}
 	time.AfterFunc(startupTimeout, func() {

@@ -61,6 +61,9 @@ func TestProviderHelper(t *testing.T) {
 	scanner := bufio.NewScanner(os.Stdin)
 	var lateUnsubscribe int64
 	var unsubscribedButLoaded bool
+	resumeAttempts := map[string]int{}
+	pendingResumes := map[string]int64{}
+	pendingStopUnsubs := map[string]int64{}
 	for scanner.Scan() {
 		var frame struct {
 			ID     int64  `json:"id"`
@@ -72,7 +75,70 @@ func TestProviderHelper(t *testing.T) {
 		if json.Unmarshal(scanner.Bytes(), &frame) != nil {
 			continue
 		}
+		if frame.Method == "thread/resume" {
+			thread := frame.Params.ThreadID
+			if thread == "resume-stop-pending-ok" || thread == "resume-stop-pending-fail" {
+				resumeAttempts[thread]++
+				if resumeAttempts[thread] == 1 {
+					pendingResumes[thread] = frame.ID
+				} else {
+					_, _ = fmt.Fprintf(os.Stdout, `{"id":%d,"result":{"thread":{"id":%q}}}`+"\n", frame.ID, thread)
+				}
+				continue
+			}
+
+			switch thread {
+			case "resume-repeat", "resume-initial-fail", "resume-overlap-ok", "resume-overlap-fail", "resume-close-ok", "resume-close-fail":
+				resumeAttempts[thread]++
+				attempt := resumeAttempts[thread]
+				if (thread == "resume-close-ok" || thread == "resume-close-fail") && attempt == 2 {
+					pendingResumes[thread] = frame.ID
+					_, _ = fmt.Fprintf(os.Stdout, `{"method":"thread/closed","params":{"threadId":%q}}`+"\n", thread)
+					continue
+				}
+
+				if (thread == "resume-overlap-ok" || thread == "resume-overlap-fail") && attempt == 1 {
+					pendingResumes[thread] = frame.ID
+					continue
+				}
+				if (thread == "resume-initial-fail" && attempt == 1) || ((thread == "resume-repeat" || thread == "resume-overlap-ok" || thread == "resume-overlap-fail") && attempt == 2) {
+					_, _ = fmt.Fprintf(os.Stdout, `{"id":%d,"error":{"code":-32600,"message":"fixture refused resume"}}`+"\n", frame.ID)
+				} else {
+					_, _ = fmt.Fprintf(os.Stdout, `{"id":%d,"result":{"thread":{"id":%q}}}`+"\n", frame.ID, thread)
+				}
+				continue
+			}
+		}
+		if frame.Method == "model/list" {
+			for thread, id := range pendingStopUnsubs {
+				_, _ = fmt.Fprintf(os.Stdout, `{"id":%d,"result":{"status":"unsubscribed"}}`+"\n", id)
+				_, _ = fmt.Fprintf(os.Stdout, `{"method":"thread/closed","params":{"threadId":%q}}`+"\n", thread)
+				delete(pendingStopUnsubs, thread)
+			}
+			for thread, id := range pendingResumes {
+				if thread == "resume-overlap-fail" || thread == "resume-close-fail" || thread == "resume-stop-pending-fail" {
+					_, _ = fmt.Fprintf(os.Stdout, `{"id":%d,"error":{"code":-32600,"message":"fixture refused resume"}}`+"\n", id)
+				} else {
+					_, _ = fmt.Fprintf(os.Stdout, `{"id":%d,"result":{"thread":{"id":%q}}}`+"\n", id, thread)
+				}
+				delete(pendingResumes, thread)
+			}
+		}
 		if frame.Method == "thread/unsubscribe" {
+			if (frame.Params.ThreadID == "resume-stop-pending-ok" || frame.Params.ThreadID == "resume-stop-pending-fail") && pendingResumes[frame.Params.ThreadID] != 0 {
+				// Refuse the unsafe ordering: this refers only to the earlier
+				// unloaded state, not the resume that remains pending.
+				_, _ = fmt.Fprintf(os.Stdout, `{"id":%d,"result":{"status":"notLoaded"}}`+"\n", frame.ID)
+				continue
+			}
+
+			if frame.Params.ThreadID == "resume-stop-pending-ok" {
+				// Late resume was successful; only a subsequent real provider
+				// acknowledgement and close (triggered by model/list) can prove stop.
+				pendingStopUnsubs[frame.Params.ThreadID] = frame.ID
+				continue
+			}
+
 			if frame.Params.ThreadID == "not-subscribed" {
 				unsubscribedButLoaded = true
 				_, _ = fmt.Fprintf(os.Stdout, `{"id":%d,"result":{"status":"notSubscribed"}}`+"\n", frame.ID)
@@ -1427,5 +1493,224 @@ func TestPooledCodexUnconfirmedDetachCannotPoisonOtherThread(t *testing.T) {
 	}
 	if pid != requestProviderPID(t, b, 11, "model/list") {
 		t.Fatal("NotSubscribed cleanup killed healthy provider")
+	}
+}
+
+func TestPooledCodexResumeErrorKeepsProvenOrPendingOwnership(t *testing.T) {
+	for _, tc := range []struct {
+		name, thread                  string
+		overlap, initialFail, allFail bool
+	}{
+		{name: "confirmed retry fails", thread: "resume-repeat"},
+		{name: "initial rejection releases claim", thread: "resume-initial-fail", initialFail: true},
+		{name: "overlap retains pending then success", thread: "resume-overlap-ok", overlap: true},
+		{name: "overlap retains pending then all fail", thread: "resume-overlap-fail", overlap: true, allFail: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			defer cancel()
+			dir := t.TempDir()
+			cfg := Config{ShareCodex: true, PoolContext: "normal", DataDir: dir, Workdir: t.TempDir(), Env: append(os.Environ(), "AO_CHAT_HOST_PROVIDER_HELPER=1"), Argv: []string{os.Args[0], "-test.run=TestProviderHelper"}}
+			open := func(id string) *Transport {
+				t.Helper()
+				sessionConfig := cfg
+				sessionConfig.SessionID = id
+				tr, err := ConnectOrStart(ctx, sessionConfig)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = tr.Stdin.Close(); _ = Shutdown(context.Background(), dir, id) })
+				_ = tr.Stdin.(net.Conn).SetReadDeadline(time.Now().Add(5 * time.Second))
+				return tr
+			}
+			a, b := open("resume-a"), open("resume-b")
+			send := func(tr *Transport, id int, method string) {
+				t.Helper()
+				sendFrame(t, tr, fmt.Sprintf(`{"id":%d,"method":%q,"params":{"threadId":%q}}`, id, method, tc.thread))
+			}
+			expect := func(tr *Transport, id int, contains string) {
+				t.Helper()
+				got := readFrame(t, tr.Stdout.(*bufio.Reader))
+				var response struct {
+					ID int `json:"id"`
+				}
+				if json.Unmarshal(got, &response) != nil || response.ID != id || !bytes.Contains(got, []byte(contains)) {
+					t.Fatalf("id %d expected %s, got %s", id, contains, got)
+				}
+			}
+			send(a, 1, "thread/resume")
+			if tc.initialFail {
+				expect(a, 1, "fixture refused resume")
+				send(b, 1, "thread/resume")
+				expect(b, 1, `"result"`)
+				return
+			}
+			if !tc.overlap {
+				expect(a, 1, `"result"`)
+			}
+			send(a, 2, "thread/resume")
+			expect(a, 2, "fixture refused resume")
+			send(b, 1, "thread/resume")
+			expect(b, 1, "already has an active writer")
+			if tc.overlap {
+				send(a, 9, "thread/name/set")
+				expect(a, 9, "not owned or confirmed")
+
+				sendFrame(t, a, `{"id":3,"method":"model/list"}`)
+				if tc.allFail {
+					expect(a, 1, "fixture refused resume")
+				} else {
+					expect(a, 1, `"result"`)
+				}
+				expect(a, 3, `"result"`)
+			}
+			send(b, 2, "thread/resume")
+			if tc.allFail {
+				expect(b, 2, `"result"`)
+				return
+			}
+			expect(b, 2, "already has an active writer")
+			send(a, 4, "thread/name/set")
+			expect(a, 4, `"result"`)
+		})
+	}
+}
+
+func TestPooledCodexCloseKeepsInFlightResumeClaim(t *testing.T) {
+	for _, tc := range []struct {
+		thread string
+		fail   bool
+	}{{"resume-close-ok", false}, {"resume-close-fail", true}} {
+		t.Run(tc.thread, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			defer cancel()
+			dir := t.TempDir()
+			cfg := Config{ShareCodex: true, PoolContext: "normal", DataDir: dir, Workdir: t.TempDir(), Env: append(os.Environ(), "AO_CHAT_HOST_PROVIDER_HELPER=1"), Argv: []string{os.Args[0], "-test.run=TestProviderHelper"}}
+			open := func(id string) *Transport {
+				t.Helper()
+				sessionConfig := cfg
+				sessionConfig.SessionID = id
+				tr, err := ConnectOrStart(ctx, sessionConfig)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = tr.Stdin.Close(); _ = Shutdown(context.Background(), dir, id) })
+				_ = tr.Stdin.(net.Conn).SetReadDeadline(time.Now().Add(5 * time.Second))
+				return tr
+			}
+			a, b := open("resume-a"), open("resume-b")
+			resume := func(tr *Transport, id int) {
+				t.Helper()
+				sendFrame(t, tr, fmt.Sprintf(`{"id":%d,"method":"thread/resume","params":{"threadId":%q}}`, id, tc.thread))
+			}
+			expect := func(tr *Transport, contains string) {
+				t.Helper()
+				got := readFrame(t, tr.Stdout.(*bufio.Reader))
+				if !bytes.Contains(got, []byte(contains)) {
+					t.Fatalf("expected %s, got %s", contains, got)
+				}
+			}
+			resume(a, 1)
+			expect(a, `"result"`)
+			resume(a, 2)
+			expect(a, "thread/closed")
+			// The old load ended, but the provider has received a still-unanswered
+			// resume on the same thread. A sibling cannot steal that pending claim.
+			resume(b, 1)
+			expect(b, "already has an active writer")
+			sendFrame(t, a, `{"id":3,"method":"model/list"}`)
+			if tc.fail {
+				expect(a, "fixture refused resume")
+			} else {
+				expect(a, `"result"`)
+			}
+			expect(a, `"result"`)
+			resume(b, 2)
+			if tc.fail {
+				expect(b, `"result"`)
+			} else {
+				expect(b, "already has an active writer")
+			}
+		})
+	}
+}
+
+func TestPooledCodexStoppedPendingResumeCannotReportSuccess(t *testing.T) {
+	for _, thread := range []string{"resume-stop-pending-ok", "resume-stop-pending-fail"} {
+		t.Run(thread, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			defer cancel()
+			dir := t.TempDir()
+			cfg := Config{ShareCodex: true, PoolContext: "normal", DataDir: dir, Workdir: t.TempDir(), Env: append(os.Environ(), "AO_CHAT_HOST_PROVIDER_HELPER=1"), Argv: []string{os.Args[0], "-test.run=TestProviderHelper"}}
+			open := func(id string) *Transport {
+				t.Helper()
+				sessionConfig := cfg
+				sessionConfig.SessionID = id
+				tr, err := ConnectOrStart(ctx, sessionConfig)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = tr.Stdin.Close(); _ = Shutdown(context.Background(), dir, id) })
+				_ = tr.Stdin.(net.Conn).SetReadDeadline(time.Now().Add(8 * time.Second))
+				return tr
+			}
+			a, b := open("resume-stop-a"), open("resume-stop-b")
+			pid := requestProviderPID(t, b, 1, "model/list")
+			sendFrame(t, a, fmt.Sprintf(`{"id":1,"method":"thread/resume","params":{"threadId":%q}}`, thread))
+			sendFrame(t, a, `{"id":2,"method":"account/read"}`)
+			_ = readFrame(t, a.Stdout.(*bufio.Reader))
+			_ = readFrame(t, a.Stdout.(*bufio.Reader))
+			_ = readFrame(t, b.Stdout.(*bufio.Reader))
+			// Provider accepted the pending resume before account/read, but has not
+			// answered. An unsubscribe now would merely report the earlier notLoaded.
+			if err := Shutdown(ctx, dir, "resume-stop-a"); !errors.Is(err, ErrOwnershipInconclusive) {
+				t.Fatalf("stop reported success while resume was still pending: %v", err)
+			}
+			if d, err := readDescriptor(dir, "resume-stop-a"); err != nil || !d.StopUnconfirmed {
+				t.Fatalf("lost ownership while resume pending: %v", err)
+			}
+			sendFrame(t, b, fmt.Sprintf(`{"id":2,"method":"thread/resume","params":{"threadId":%q}}`, thread))
+			if got := readFrame(t, b.Stdout.(*bufio.Reader)); !bytes.Contains(got, []byte("already has an active writer")) {
+				t.Fatalf("other owner bypassed stopped pending claim: %s", got)
+			}
+			// The fake app-server finishes the earlier resume only now, on model/list.
+			// Late success requires a new unload proof; explicit all-failed initial
+			// resume releases only the provisional claim. The B process never changes.
+			if requestProviderPID(t, b, 3, "model/list") != pid {
+				t.Fatal("pending shutdown killed healthy sibling")
+			}
+			if thread == "resume-stop-pending-ok" {
+				if _, err := readDescriptor(dir, "resume-stop-a"); err != nil {
+					t.Fatalf("successful late resume released before new unsubscribe proof: %v", err)
+				}
+				sendFrame(t, b, fmt.Sprintf(`{"id":31,"method":"thread/resume","params":{"threadId":%q}}`, thread))
+				if got := readFrame(t, b.Stdout.(*bufio.Reader)); !bytes.Contains(got, []byte("already has an active writer")) {
+					t.Fatalf("sibling acquired thread before new unload proof: %s", got)
+				}
+				if requestProviderPID(t, b, 32, "model/list") != pid {
+					t.Fatal("late unsubscribe killed healthy sibling")
+				}
+			}
+			deadline := time.Now().Add(2 * time.Second)
+			for {
+				_, descErr := readDescriptor(dir, "resume-stop-a")
+				path, _ := lockPath(dir, "resume-stop-a")
+				_, lockErr := os.Stat(path)
+				if errors.Is(descErr, os.ErrNotExist) && errors.Is(lockErr, os.ErrNotExist) {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("settled resume retained stopped ownership: %v,%v", descErr, lockErr)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			sendFrame(t, b, fmt.Sprintf(`{"id":4,"method":"thread/resume","params":{"threadId":%q}}`, thread))
+			if got := readFrame(t, b.Stdout.(*bufio.Reader)); !bytes.Contains(got, []byte(`"result"`)) {
+				t.Fatalf("confirmed stop did not permit new owner: %s", got)
+			}
+			if requestProviderPID(t, b, 5, "model/list") != pid {
+				t.Fatal("settled stop killed healthy sibling")
+			}
+		})
 	}
 }

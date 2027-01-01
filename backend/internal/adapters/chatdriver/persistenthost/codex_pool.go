@@ -9,10 +9,18 @@ import (
 )
 
 type codexCall struct {
-	session *pooledSession
-	id      json.RawMessage
-	method  string
-	thread  string
+	session     *pooledSession
+	id          json.RawMessage
+	method      string
+	thread      string
+	resumeClaim int64
+}
+
+// A resume provisionally reserves a thread before its provider response.
+// The claim generation survives overlapping resume IDs, but not a proven close.
+type codexThreadClaim struct {
+	generation int64
+	confirmed  bool
 }
 
 // A logical thread cannot be assigned to a new controller until the provider
@@ -44,7 +52,7 @@ type codexApproval struct {
 
 func (p *providerPool) releaseThreads(s *pooledSession) []byte {
 	for id, call := range p.calls {
-		if call.session == s && call.method != "thread/start" && call.method != "thread/fork" {
+		if call.session == s && call.method != "thread/start" && call.method != "thread/fork" && call.method != "thread/resume" {
 			delete(p.calls, id)
 		}
 	}
@@ -57,15 +65,33 @@ func (p *providerPool) releaseThreads(s *pooledSession) []byte {
 	}
 	for thread, owner := range p.threads {
 		if owner == s {
-			if turn := p.active[thread]; turn != "" {
-				p.next++
-				_ = json.NewEncoder(&frames).Encode(map[string]any{"id": p.next, "method": "turn/interrupt", "params": map[string]string{"threadId": thread, "turnId": turn}})
-				delete(p.active, thread)
-			}
-			p.unsubscribe(&frames, thread, s)
+			p.releaseThreadWhenSettledLocked(&frames, thread, s)
 		}
 	}
 	return frames.Bytes()
+}
+
+// Do not unsubscribe a thread before an already-issued resume settles. An
+// earlier notLoaded is not proof that a pending resume cannot load it again.
+// This also ensures there is only one matching unsubscribe/close proof.
+func (p *providerPool) releaseThreadWhenSettledLocked(w io.Writer, thread string, owner *pooledSession) {
+	if p.threads[thread] != owner || p.hasPendingResumeLocked(thread, owner, p.claims[thread].generation) {
+		return
+	}
+	if retirement, ok := p.retired[thread]; ok && retirement.acknowledged {
+		return
+	}
+	for _, pending := range p.unsubs {
+		if pending == thread {
+			return
+		}
+	}
+	if turn := p.active[thread]; turn != "" {
+		p.next++
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": p.next, "method": "turn/interrupt", "params": map[string]string{"threadId": thread, "turnId": turn}})
+		delete(p.active, thread)
+	}
+	p.unsubscribe(w, thread, owner)
 }
 
 func (p *providerPool) unsubscribe(w io.Writer, id string, owner *pooledSession) {
@@ -122,7 +148,7 @@ func (s *pooledSession) writeCodex(data []byte) (int, error) {
 		p.mu.Unlock()
 		return 0, errors.New(message)
 	}
-	var callID int64
+	var callID, resumeClaim int64
 	if f.Method == "" {
 		approval, ok := p.approvals[string(f.ID)]
 		if !ok || approval.session != s || p.threads[approval.thread] != s {
@@ -168,21 +194,25 @@ func (s *pooledSession) writeCodex(data []byte) (int, error) {
 			}
 			switch f.Method {
 			case "thread/resume":
-				p.threads[id] = s
+				if owner == nil {
+					p.threads[id] = s
+					p.claims[id] = codexThreadClaim{generation: p.next + 1}
+				}
+				resumeClaim = p.claims[id].generation
 			case "thread/read": // Native ancestor history is read-only within the same account.
 			case "thread/delete":
-				if owner != s && p.forks[id] != s {
+				if (owner != s || !p.claims[id].confirmed) && p.forks[id] != s {
 					return reject("thread is not owned by this controller")
 				}
 			default:
-				if owner != s {
-					return reject("thread is not owned by this controller")
+				if owner != s || !p.claims[id].confirmed {
+					return reject("thread is not owned or confirmed by this controller")
 				}
 			}
 		}
 		p.next++
 		callID = p.next
-		p.calls[callID] = codexCall{session: s, id: f.ID, method: f.Method, thread: id}
+		p.calls[callID] = codexCall{session: s, id: f.ID, method: f.Method, thread: id, resumeClaim: resumeClaim}
 		f.ID = json.RawMessage(strconv.FormatInt(callID, 10))
 	}
 	p.mu.Unlock()
@@ -191,15 +221,62 @@ func (s *pooledSession) writeCodex(data []byte) (int, error) {
 			p.mu.Lock()
 			call := p.calls[callID]
 			delete(p.calls, callID)
-			if call.method == "thread/resume" && p.threads[call.thread] == s {
+			if call.method == "thread/resume" && p.matchesResumeClaim(call) && !p.claims[call.thread].confirmed {
+				// A failed pipe write is not proof the provider never received
+				// the request. Retain the old owner for shutdown confirmation.
 				p.retired[call.thread] = codexRetirement{owner: s}
-				delete(p.threads, call.thread)
 			}
 			p.mu.Unlock()
 		}
 		return 0, err
 	}
 	return len(data), nil
+}
+
+// The exact resume generation, rather than a local request ID alone, owns
+// the provisional claim. A failed retry cannot erase a previously loaded thread.
+func (p *providerPool) matchesResumeClaim(call codexCall) bool {
+	claim := p.claims[call.thread]
+	return call.resumeClaim != 0 && claim.generation == call.resumeClaim && p.threads[call.thread] == call.session
+}
+func (p *providerPool) confirmThreadLocked(id string, owner *pooledSession) {
+	claim := p.claims[id]
+	if claim.generation == 0 {
+		p.next++
+		claim.generation = p.next
+	}
+	claim.confirmed = true
+	p.threads[id] = owner
+	p.claims[id] = claim
+}
+func (p *providerPool) hasPendingResumeLocked(id string, owner *pooledSession, generation int64) bool {
+	for _, pending := range p.calls {
+		if pending.method == "thread/resume" && pending.session == owner && pending.thread == id && pending.resumeClaim == generation {
+			return true
+		}
+	}
+	return false
+}
+func (p *providerPool) settleResumeLocked(call codexCall, success bool) bool {
+	if !p.matchesResumeClaim(call) {
+		return false
+	}
+	if success {
+		p.confirmThreadLocked(call.thread, call.session)
+		return true
+	}
+	if p.claims[call.thread].confirmed || p.isRetired(call.thread) {
+		return true
+	}
+	if p.hasPendingResumeLocked(call.thread, call.session, call.resumeClaim) {
+		return true
+	}
+	// No successful response, actual thread event, uncertain write, or other
+	// in-flight attempt remains for this generation: an explicit rejection may
+	// release this provisional reservation.
+	delete(p.threads, call.thread)
+	delete(p.claims, call.thread)
+	return true
 }
 
 // Only authoritative closure/unload plus the matching unsubscribe ACK can
@@ -234,13 +311,21 @@ func (p *providerPool) maybeDrainedLocked(s *pooledSession) {
 
 func (p *providerPool) closeThreadLocked(id string) {
 	owner := p.threads[id]
-	delete(p.threads, id)
 	delete(p.active, id)
 	for key, approval := range p.approvals {
 		if approval.thread == id {
 			delete(p.approvals, key)
 		}
 	}
+	if claim := p.claims[id]; owner != nil && p.hasPendingResumeLocked(id, owner, claim.generation) {
+		// The earlier load has closed but an already-issued resume may load the
+		// same thread again. Keep its provisional reservation until the reply.
+		claim.confirmed = false
+		p.claims[id] = claim
+		return
+	}
+	delete(p.threads, id)
+	delete(p.claims, id)
 	p.maybeDrainedLocked(owner)
 }
 
@@ -297,8 +382,16 @@ func (p *providerPool) dispatchCodex(data []byte) {
 			return
 		}
 		delete(p.calls, id)
-		if call.method == "thread/resume" && len(f.Error) > 0 && p.threads[call.thread] == call.session {
-			delete(p.threads, call.thread)
+		if call.method == "thread/resume" {
+			success := len(f.Error) == 0
+			if !p.settleResumeLocked(call, success) && success {
+				f.Result = nil
+				f.Error = json.RawMessage(`{"code":-32600,"message":"thread resume no longer owns this claim"}`)
+			}
+			if !p.liveSession(call.session) {
+				p.releaseThreadWhenSettledLocked(&outbound, call.thread, call.session)
+			}
+
 		}
 		if call.method == "thread/start" || call.method == "thread/fork" {
 			var result struct {
@@ -317,7 +410,7 @@ func (p *providerPool) dispatchCodex(data []byte) {
 					}
 					p.unsubscribe(&outbound, thread, call.session)
 				} else {
-					p.threads[thread] = call.session
+					p.confirmThreadLocked(thread, call.session)
 				}
 			}
 		}
@@ -345,7 +438,8 @@ func (p *providerPool) dispatchCodex(data []byte) {
 		id = params.Thread.ID
 		if owner := p.threads[params.Thread.Parent]; owner != nil && id != "" && p.threads[id] == nil && !p.isRetired(id) {
 			if p.liveSession(owner) {
-				p.threads[id] = owner
+				p.confirmThreadLocked(params.Thread.Parent, owner)
+				p.confirmThreadLocked(id, owner)
 			} else {
 				p.unsubscribe(&outbound, id, owner)
 			}
@@ -355,6 +449,11 @@ func (p *providerPool) dispatchCodex(data []byte) {
 		p.settleRetirement(id, false, true)
 	}
 	if owner := p.threads[id]; owner != nil {
+		if f.Method != "thread/closed" {
+			// A real thread-scoped provider event is evidence it loaded, even
+			// when the response to resume has not reached the controller yet.
+			p.confirmThreadLocked(id, owner)
+		}
 		if len(f.ID) > 0 {
 			key := string(f.ID)
 			if old, exists := p.approvals[key]; exists && (old.session != owner || old.thread != id) {
