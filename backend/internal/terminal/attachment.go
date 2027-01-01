@@ -44,15 +44,16 @@ const (
 // onExit fires at most once, when the attach loop gives up (runtime dead,
 // attach failure cap) — never on close().
 type attachment struct {
-	id      string
-	handle  ports.RuntimeHandle
-	bound   ports.FencedRuntimeRef
-	passive bool // never send or apply a PTY grid
-	src     Source
-	log     *slog.Logger
-	onOpen  func()
-	onData  func(data []byte)
-	onExit  func()
+	id           string
+	handle       ports.RuntimeHandle
+	bound        ports.FencedRuntimeRef
+	inputContext context.Context // nil keeps ordinary local drain behavior; remote grant cancellation discards queued input
+	passive      bool            // never send or apply a PTY grid
+	src          Source
+	log          *slog.Logger
+	onOpen       func()
+	onData       func(data []byte)
+	onExit       func()
 	// lockInput takes the terminal's write fence (see Manager.lockInputFence);
 	// nil means unfenced.
 	lockInput func() (unlock func())
@@ -213,6 +214,8 @@ func (a *attachment) run(ctx context.Context) {
 	}
 }
 
+func (a *attachment) inputAllowed() bool { return a.inputContext == nil || a.inputContext.Err() == nil }
+
 func (a *attachment) ownsGeneration(ctx context.Context) bool {
 	if a.bound.Generation == "" {
 		return true
@@ -270,7 +273,7 @@ func (a *attachment) writeLeased(p []byte, release func()) error {
 	chunk := append([]byte(nil), p...)
 
 	a.mu.Lock()
-	if a.closed || a.exited {
+	if a.closed || a.exited || !a.inputAllowed() {
 		a.mu.Unlock()
 		releaseInput(release)
 		return errors.New("terminal: attachment closed")
@@ -366,8 +369,16 @@ func (a *attachment) flushPendingInput(p ports.Stream) error {
 	pending := a.pendingInput
 	a.pendingInput = nil
 	a.mu.Unlock()
+	if !a.inputAllowed() {
+		releasePendingInput(pending)
+		return context.Canceled
+	}
 	if a.bound.Generation != "" {
-		probeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		parent := context.Background()
+		if a.inputContext != nil {
+			parent = a.inputContext
+		}
+		probeCtx, cancel := context.WithTimeout(parent, 2*time.Second)
 		owns := a.ownsGeneration(probeCtx)
 		cancel()
 		if !owns {
@@ -376,6 +387,10 @@ func (a *attachment) flushPendingInput(p ports.Stream) error {
 		}
 	}
 	for i, input := range pending {
+		if !a.inputAllowed() {
+			releasePendingInput(pending[i:])
+			return context.Canceled
+		}
 		n, err := p.Write(input.data)
 		if n > 0 && a.onInputReplay != nil {
 			a.onInputReplay(input.data)

@@ -96,6 +96,8 @@ export type UseTerminalSessionOptions = {
 	inputDisabled?: boolean;
 	/** View-only mode: refuse manual input (typing, paste, shortcuts, mouse reports) while output, scrolling, and AO's own sends continue. */
 	readOnly?: boolean;
+	/** Explicit remote input grants allow only deliberate human input. */
+	manualInputOnly?: boolean;
 	/** Coalesce and cover the initial replay. Disable for non-retained reviewer panes. */
 	coverInitialReplay?: boolean;
 	/** Keep the initial cover up until the terminal emits its first bytes. */
@@ -958,6 +960,7 @@ export function useTerminalSession(session: WorkspaceSession | undefined, option
 		);
 		const flushQueuedProtocolInputs = () => {
 			if (!isCurrentAttachment(generation, handle, mux) || !r.inputReady) return;
+			if (optionsRef.current.manualInputOnly) { r.queuedProtocolInputs = []; return; }
 			for (const queued of r.queuedProtocolInputs) {
 				mux.sendInput(handle, queued);
 			}
@@ -967,6 +970,8 @@ export function useTerminalSession(session: WorkspaceSession | undefined, option
 			if (!isCurrentAttachment(generation, handle, mux)) {
 				return false;
 			}
+			// A remote human-only grant must never forward automatic terminal reports or app input.
+			if (optionsRef.current.manualInputOnly && !MANUAL_INPUT_SOURCES.has(source)) return false;
 			// Protocol replies must bypass visibility and ownership gates so hidden panes stay connected.
 			if (source === "protocol") {
 				if (!r.inputReady) {

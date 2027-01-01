@@ -1128,6 +1128,9 @@ func (f *fakeSessionLifecycle) SetShellTerminalCloser(sessionmanager.ShellTermin
 func (f *fakeSessionLifecycle) OpenManualClaude(context.Context, domain.SessionID, string, bool) (ports.FencedRuntimeRef, error) {
 	panic("unexpected manual launch")
 }
+func (f *fakeSessionLifecycle) OpenRemoteInput(context.Context, domain.SessionID, string) (ports.FencedRuntimeRef, error) {
+	panic("unexpected remote input")
+}
 func (f *fakeSessionLifecycle) SetTerminalInputGate(sessionmanager.TerminalInputGate) {}
 func (f *fakeSessionLifecycle) AcquireSessionInput(domain.SessionID) (func(), bool) {
 	return func() {}, true
