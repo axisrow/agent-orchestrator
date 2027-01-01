@@ -805,7 +805,7 @@ func (l *agentLauncher) runtimeEnv(ctx context.Context, spec LaunchSpec, argv []
 	// pinnedDir is whichever directory ends up at the head of PATH here, so the
 	// launch-binary prepend below can put it back rather than letting a foreign
 	// `ao` beside the agent binary win a bare `ao` inside the reviewer pane.
-	pinnedDir := ""
+	var pinnedDir string
 	path, err := sessionmanager.HookPATH(l.executable, os.Getenv, env, l.dataDir)
 	if err == nil {
 		env["PATH"] = path
