@@ -28,6 +28,8 @@ type ProgressEvent struct {
 	CheckAt    *time.Time      `json:"checkAt,omitempty"`
 	Failure    string          `json:"failure,omitempty"`
 	Overdue    string          `json:"overdue,omitempty"`
+	// VerifiedAt is stamped only by the daemon when CreatedAt was pinned for ordering.
+	VerifiedAt *time.Time `json:"verifiedAt,omitempty"`
 }
 
 // Note encodes the event as a versioned checkpoint report.
@@ -57,6 +59,7 @@ type WorkerProgress struct {
 	plan             []ProgressStage
 	index            int
 	budget           TimeBudget
+	lastCheckpointAt time.Time
 	verified         VerifiedProgress
 	seen             map[string]bool
 	notified         bool
@@ -113,6 +116,7 @@ func (p *WorkerProgress) Apply(e ProgressEvent, at time.Time) error {
 		}
 		p.plan = e.Plan
 		p.budget = TimeBudget{StartedAt: at, Budget: workerBudget}
+		p.lastCheckpointAt = at
 		p.seen = map[string]bool{}
 		p.advance()
 		return nil
@@ -126,7 +130,14 @@ func (p *WorkerProgress) Apply(e ProgressEvent, at time.Time) error {
 	}
 	switch {
 	case strings.TrimSpace(e.Result) != "":
-		next := p.verified.Record(e.Result, at)
+		verifiedAt := at
+		if e.VerifiedAt != nil {
+			if e.VerifiedAt.Before(p.budget.StartedAt) || e.VerifiedAt.After(at) {
+				return ErrProgress
+			}
+			verifiedAt = *e.VerifiedAt
+		}
+		next := p.verified.Record(e.Result, verifiedAt)
 		if p.seen[e.Result] || next == p.verified {
 			return ErrProgress
 		}
@@ -137,20 +148,26 @@ func (p *WorkerProgress) Apply(e ProgressEvent, at time.Time) error {
 		p.WaitingFor, p.CheckAt = "", nil
 		if p.index == len(p.plan) {
 			p.Stage, p.Deadline = "", nil
-			p.budget.FinishedAt = at
 		} else {
 			p.advance()
 		}
 	case strings.TrimSpace(e.Failure) != "":
 		p.Failure = e.Failure
 		p.WaitingFor, p.CheckAt = "", nil
-		p.budget.FinishedAt = at
 	case strings.TrimSpace(e.WaitingFor) != "" && e.CheckAt != nil && e.CheckAt.After(at):
 		p.WaitingFor, p.CheckAt = e.WaitingFor, e.CheckAt
 	case e.Overdue == p.Stage && !at.Before(*p.Deadline):
 		p.notified = true
 	default:
 		return ErrProgress
+	}
+	if at.After(p.lastCheckpointAt) {
+		p.lastCheckpointAt = at
+	}
+	// Freeze terminal budgets at the latest accepted checkpoint, not a
+	// rolled-back wall clock. Keep the actual evidence timestamp unchanged.
+	if p.Failure != "" || p.Stage == "" {
+		p.budget.FinishedAt = p.lastCheckpointAt
 	}
 	return nil
 }
@@ -167,8 +184,19 @@ func (p WorkerProgress) At(now time.Time) (WorkerProgress, bool) {
 	if len(p.plan) == 0 {
 		return p, false
 	}
-	remaining := int64(p.budget.At(now).Remaining / time.Second)
+	// A clock rollback cannot restore budget already spent at a durable checkpoint.
+	budgetTime := now
+	if budgetTime.Before(p.lastCheckpointAt) {
+		budgetTime = p.lastCheckpointAt
+	}
+	remaining := int64(p.budget.At(budgetTime).Remaining / time.Second)
 	p.RemainingSeconds = &remaining
+	// A wait expires independently of the stage deadline. Its expiry alone
+	// does not prove that work has resumed.
+	expiredWait := p.CheckAt != nil && !now.Before(*p.CheckAt)
+	if expiredWait {
+		p.WaitingFor, p.CheckAt = "", nil
+	}
 	switch {
 	case p.Failure != "":
 		p.State = "failed"
@@ -179,12 +207,8 @@ func (p WorkerProgress) At(now time.Time) (WorkerProgress, bool) {
 		p.State = "overdue"
 		return p, !p.notified
 	case p.CheckAt != nil:
-		if now.Before(*p.CheckAt) {
-			p.State = "waiting"
-		} else {
-			p.WaitingFor, p.CheckAt = "", nil
-		}
-	case !p.verified.Empty():
+		p.State = "waiting"
+	case !expiredWait && !p.verified.Empty():
 		p.State = "working"
 	}
 	return p, false

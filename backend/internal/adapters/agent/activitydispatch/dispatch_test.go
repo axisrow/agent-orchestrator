@@ -66,6 +66,7 @@ func TestSignalCoverageForHarness(t *testing.T) {
 		want    SignalCoverage
 	}{
 		{domain.HarnessClaudeCode, SignalCoverageComplete},
+		{domain.HarnessCopilot, SignalCoveragePartial},
 		{"fx", SignalCoverageNone},
 	}
 

@@ -520,3 +520,31 @@ func TestUserInputOtherPreservesOptionAndNote(t *testing.T) {
 		t.Fatalf("option or additional text lost: %#v", reply)
 	}
 }
+
+func TestUserInputRejectsLegacyIDAfterScopeChange(t *testing.T) {
+	ctx := context.Background()
+	d, srv := newTestDriver(t)
+	conv, err := d.Start(ctx, ports.ChatStartConfig{WorkspacePath: "/tmp/ws", ProviderScopeID: "new", ProviderIDsScoped: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conv.Close() }()
+
+	// A new provider process can reuse a previous unscoped request number.
+	srv.push(`{"id":0,"method":"item/tool/requestUserInput","params":` + inputParams + `}`)
+	ev := nextEvent(t, conv.Events(), ports.ChatEventInputRequested)
+	responder := conv.(ports.ChatInputResponder)
+	answer := ports.ChatInputResponse{Action: ports.ChatInputActionAccept, Content: map[string]any{"first_value": "Native"}}
+	for _, stale := range []string{"0", "codex:3:old0"} {
+		if err := responder.ResolveInput(ctx, stale, answer); !errors.Is(err, ports.ErrChatRequestNotPending) {
+			t.Fatalf("stale request %q for %q returned %v", stale, ev.RequestID, err)
+		}
+	}
+	if err := responder.ResolveInput(ctx, ev.RequestID, answer); err != nil {
+		t.Fatal(err)
+	}
+	reply := srv.awaitFrame(func(f frame) bool { return f.ID != nil && string(*f.ID) == "0" && f.Method == "" })
+	if string(reply.Result) != `{"answers":{"first_value":{"answers":["Native"]}}}` {
+		t.Fatalf("native reply = %s", reply.Result)
+	}
+}

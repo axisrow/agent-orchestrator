@@ -92,9 +92,17 @@ func TestTerminalStoppedForUpdateSurvivesTheReaperAndResumes(t *testing.T) {
 		t.Fatalf("stopped before rollout: %v, %v", stopped, err)
 	}
 	const meta = `{"type":"session_meta","payload":{"id":"` + thread + `"}}`
+	const running = meta + "\n" + `{"type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{}","call_id":"shell"}}`
+	const parallel = running + "\n" + `{"type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","input":"patch","call_id":"edit"}}`
+	const partial = parallel + "\n" + `{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"edit","output":"done"}}`
+	const complete = partial + "\n" + `{"type":"response_item","payload":{"type":"function_call_output","call_id":"shell","output":"exit 0"}}`
 	for _, bad := range []string{
 		"{", `{"type":"session_meta"}`, `{"type":"session_meta","payload":{"id":"019fc430-1234-7abc-8def-0123456789ac"}}`,
 		meta + "\n{", meta + "\nnull",
+		running, partial,
+		running + "\n" + `{"type":"response_item","payload":{"type":"function_call_output","call_id":"other","output":"done"}}`,
+		running + "\n" + `{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"shell","output":"done"}}`,
+		running + "\n" + `{"type":"response_item","payload":{"type":"function_call_output","call_id":"shell","output":null}}`,
 	} {
 		if err := os.WriteFile(rollout, []byte(bad), 0600); err != nil {
 			t.Fatal(err)
@@ -106,7 +114,7 @@ func TestTerminalStoppedForUpdateSurvivesTheReaperAndResumes(t *testing.T) {
 			t.Fatalf("stopped on invalid rollout: %v, %v", stopped, err)
 		}
 	}
-	if err := os.WriteFile(rollout, []byte(meta+"\n"), 0600); err != nil {
+	if err := os.WriteFile(rollout, []byte(complete+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	stopped, err := m.StopHarnessSessions(ctx, domain.HarnessCodex)
