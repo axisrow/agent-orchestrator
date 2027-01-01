@@ -4115,6 +4115,9 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 	var delivery ports.PromptDeliveryStrategy
 	var mode RestoreMode
 	if restorer, ok := agent.(ports.AgentInteractiveNativeRestorer); ok && !forceFresh {
+		if nativeContextOnlyOperation(operation) {
+			return RestoreResult{}, fmt.Errorf("native context interactive initialization is not fenced: %w", ErrNotResumable)
+		}
 		identityUnverified := rec.Metadata.RuntimeLaunchID != "" && rec.Metadata.AgentSessionIDLaunchID != rec.Metadata.RuntimeLaunchID
 		if identityUnverified && requireNativeHistory {
 			err = ErrNotResumable
@@ -4127,9 +4130,6 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 				pinReviewOnlyRestorePolicy(&restoreCfg)
 			}
 			initialization, err = restorer.PrepareNativeRestore(ctx, restoreCfg)
-			if err == nil && nativeContextOnlyOperation(operation) && (initialization == nil || initialization.TargetID() != rec.Metadata.AgentSessionID) {
-				err = ErrNotResumable
-			}
 			if err == nil {
 				argv = initialization.Argv()
 				for key, value := range initialization.LaunchEnv() {
@@ -4235,13 +4235,21 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 		ExitOnCommandCompletion: manual,
 	}
 	var handle ports.RuntimeHandle
-	if restartHandle == nil {
+	if nativeContextOnlyOperation(operation) {
+		creator, ok := m.runtime.(ports.NativeContextExclusiveCreator)
+		if !ok || restartHandle == nil {
+			return RestoreResult{}, ErrNotResumable
+		}
+		handle, err = creator.CreateNativeContextIfAbsent(ctx, ports.FencedRuntimeRef{Handle: *restartHandle, SessionID: rec.ID, Generation: rec.Metadata.RuntimeLaunchID, NativeIdentity: rec.Metadata.AgentSessionID}, runtimeCfg)
+	} else if restartHandle == nil {
 		handle, err = m.runtime.Create(ctx, runtimeCfg)
 	} else {
 		handle, err = m.restartRuntime(ctx, *restartHandle, runtimeCfg)
 	}
 	if err != nil {
-		m.cleanupSystemPromptDir(rec.ID)
+		if !nativeContextOnlyOperation(operation) {
+			m.cleanupSystemPromptDir(rec.ID)
+		}
 		return RestoreResult{}, relaunchFailed("runtime", fmt.Errorf("%s %s: runtime: %w", operation, rec.ID, agentlaunch.RedactError(err, env)))
 	}
 	// Ordinary relaunch retains the legacy superseded-tree cleanup (#115).
@@ -4305,8 +4313,10 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 		metadata.AgentSessionIDLaunchID = launchID
 	}
 	if err := m.lcm.MarkSpawned(ctx, rec.ID, metadata); err != nil {
-		m.destroySpawnRuntimeAfterFailure(ctx, handle)
-		m.cleanupSystemPromptDir(rec.ID)
+		if !nativeContextOnlyOperation(operation) {
+			m.destroySpawnRuntimeAfterFailure(ctx, handle)
+			m.cleanupSystemPromptDir(rec.ID)
+		}
 		return RestoreResult{}, relaunchFailed("record launch", fmt.Errorf("%s %s: completed: %w", operation, rec.ID, err))
 	}
 	if initialization != nil {

@@ -93,6 +93,29 @@ func newNativeContextFixture(t *testing.T, agent ports.Agent, rt runtimeControll
 	return m, st
 }
 
+// The adapter boundary is exclusive: a same-name pane that exists at this
+// instant must win, including one created after the manager's final probe.
+type exclusiveContextFixtureRuntime struct {
+	*fakeRestartRuntime
+	beforeExclusive func()
+	failure         error
+	attempts        int
+}
+
+func (r *exclusiveContextFixtureRuntime) CreateNativeContextIfAbsent(ctx context.Context, ref ports.FencedRuntimeRef, cfg ports.RuntimeConfig) (ports.RuntimeHandle, error) {
+	r.attempts++
+	if r.beforeExclusive != nil {
+		r.beforeExclusive()
+	}
+	if r.failure != nil {
+		return ports.RuntimeHandle{}, r.failure
+	}
+	if r.aliveByHandle[ref.Handle.ID] {
+		return ports.RuntimeHandle{}, ports.ErrRuntimeProbeInconclusive
+	}
+	return r.fakeRestartRuntime.Create(ctx, cfg)
+}
+
 func TestNativeContextResumeSameHistoryOnce(t *testing.T) {
 	history := filepath.Join(t.TempDir(), "native-history.json")
 	original := []byte(`{"id":"agent-x","decision":"keep prior decision","completedActions":["action-already-completed"]}`)
@@ -100,13 +123,13 @@ func TestNativeContextResumeSameHistoryOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := &nativeContextFixtureAgent{historyFile: history, exists: true}
-	rt := &fakeRestartRuntime{fakeRuntime: &fakeRuntime{aliveByHandle: map[string]bool{"tmux-mer-1": true}}}
+	rt := &exclusiveContextFixtureRuntime{fakeRestartRuntime: &fakeRestartRuntime{fakeRuntime: &fakeRuntime{}}}
 	m, st := newNativeContextFixture(t, a, rt)
 	result, err := m.ResumeAgentNativeContext(t.Context(), "mer-1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Mode != RestoreModeNative || a.launches != 0 || a.restores != 1 || a.restoredID != "agent-x" || a.restoredPrompt != "" || rt.restarted != 1 || !reflect.DeepEqual(rt.lastCfg.Argv, []string{"resume", "agent-x"}) {
+	if result.Mode != RestoreModeNative || a.launches != 0 || a.restores != 1 || a.restoredID != "agent-x" || a.restoredPrompt != "" || rt.created != 1 || rt.restarted != 0 || !reflect.DeepEqual(rt.lastCfg.Argv, []string{"resume", "agent-x"}) {
 		t.Fatal("not a single native context resume")
 	}
 	got := st.sessions["mer-1"]
@@ -117,7 +140,7 @@ func TestNativeContextResumeSameHistoryOnce(t *testing.T) {
 		t.Fatalf("duplicate resume: %v", err)
 	}
 	b, err := os.ReadFile(history)
-	if err != nil || !reflect.DeepEqual(b, original) || rt.restarted != 1 || a.launches != 0 || a.restores != 1 {
+	if err != nil || !reflect.DeepEqual(b, original) || rt.created != 1 || rt.restarted != 0 || a.launches != 0 || a.restores != 1 {
 		t.Fatal("native context/action journal changed or replayed")
 	}
 }
@@ -133,7 +156,7 @@ func TestNativeContextResumeRejectsUnprovenSource(t *testing.T) {
 			if name == "missing-probe" {
 				agent = fakeAgent{}
 			}
-			rt := &fakeRestartRuntime{fakeRuntime: &fakeRuntime{}}
+			rt := &exclusiveContextFixtureRuntime{fakeRestartRuntime: &fakeRestartRuntime{fakeRuntime: &fakeRuntime{}}}
 			m, st := newNativeContextFixture(t, agent, rt)
 			rec := st.sessions["mer-1"]
 			switch name {
@@ -229,5 +252,47 @@ func TestNativeContextDoesNotChangeColdTmuxStartupRecovery(t *testing.T) {
 	}
 	if result.Mode != RestoreModeNative || rt.created != 1 || rt.restarted != 0 || agent.launches != 0 || agent.restores != 1 {
 		t.Fatalf("startup did not restore native conversation once: mode=%s created=%d restarted=%d launches=%d restores=%d", result.Mode, rt.created, rt.restarted, agent.launches, agent.restores)
+	}
+}
+
+func TestNativeContextExclusiveCreateNeverReplacesForeignPane(t *testing.T) {
+	for _, name := range []string{"preexisting", "appears-at-boundary", "uncertain-create", "unsupported"} {
+		t.Run(name, func(t *testing.T) {
+			history := filepath.Join(t.TempDir(), "history.json")
+			if err := os.WriteFile(history, []byte(`{"id":"agent-x","decision":"keep prior decision","completedActions":["action-already-completed"]}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			a := &nativeContextFixtureAgent{historyFile: history, exists: true}
+			base := &fakeRestartRuntime{fakeRuntime: &fakeRuntime{aliveByHandle: map[string]bool{}}}
+			r := &exclusiveContextFixtureRuntime{fakeRestartRuntime: base}
+			var runtime runtimeController = r
+			if name == "unsupported" {
+				runtime = base
+			}
+			m, st := newNativeContextFixture(t, a, runtime)
+			rec := st.sessions["mer-1"]
+			switch name {
+			case "preexisting":
+				base.aliveByHandle[rec.Metadata.RuntimeHandleID] = true
+			case "appears-at-boundary":
+				r.beforeExclusive = func() { base.aliveByHandle[rec.Metadata.RuntimeHandleID] = true }
+			case "uncertain-create":
+				r.failure = context.DeadlineExceeded
+			}
+			if _, err := m.ResumeAgentNativeContext(t.Context(), rec.ID); err == nil {
+				t.Fatal("unconfirmed exclusive create reported success")
+			}
+			if base.created != 0 || base.restarted != 0 || base.destroyed != 0 || a.launches != 0 {
+				t.Fatal("unsafe runtime creation/replacement/cleanup")
+			}
+			if name == "appears-at-boundary" || name == "preexisting" {
+				if !base.aliveByHandle[rec.Metadata.RuntimeHandleID] {
+					t.Fatal("foreign pane removed")
+				}
+			}
+			if got := st.sessions[rec.ID]; got.Metadata.RuntimeLaunchID != rec.Metadata.RuntimeLaunchID || got.Metadata.AgentSessionID != rec.Metadata.AgentSessionID {
+				t.Fatal("old generation replaced despite failed exclusive create")
+			}
+		})
 	}
 }

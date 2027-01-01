@@ -45,6 +45,9 @@ func (m *Manager) checkNativeContextSource(ctx context.Context, _ string, rec do
 	if pending || launchReservationOpen(rec.ProvisionAttempts) || m.interruptedRecovery(rec) {
 		return fmt.Errorf("native context recovery already owns this session: %w", ErrNotResumable)
 	}
+	if _, ok := m.runtime.(ports.NativeContextExclusiveCreator); !ok {
+		return fmt.Errorf("exclusive native context creation is unsupported: %w", ErrNotResumable)
+	}
 	meta := rec.Metadata
 	if strings.TrimSpace(meta.AgentSessionID) == "" || meta.AgentSessionID != strings.TrimSpace(meta.AgentSessionID) || strings.TrimSpace(meta.RuntimeHandleID) == "" ||
 		strings.TrimSpace(meta.RuntimeLaunchID) == "" || meta.AgentSessionIDLaunchID != meta.RuntimeLaunchID {
