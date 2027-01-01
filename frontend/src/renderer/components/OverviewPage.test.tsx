@@ -425,6 +425,31 @@ describe("OverviewPage", () => {
 		expect(screen.getByRole("link", { name: /PR #884 · Ready/ })).toBeInTheDocument();
 	});
 
+	it("shows a confirmed unclassified failure without overriding live work or confirmed waits", () => {
+		const now = "2026-12-26T01:02:03Z";
+		const activity = (state: NonNullable<WorkspaceSession["activity"]>["state"]) => ({ state, lastActivityAt: now });
+		h.workspaces = [{ ...workspaces()[0], sessions: [
+			session({ id: "failed", status: "unknown_error", displayStatus: "Awaiting PR" }),
+			session({ id: "failed-no-activity", status: "unknown_error", activity: undefined }),
+			session({ id: "working", status: "unknown_error", activity: activity("active") }),
+			session({ id: "gated", status: "unknown_error", activity: activity("blocked") }),
+			session({ id: "quota", status: "unknown_error", activity: activity("waiting_input"), turnFailure: { at: now, reason: "usage_limit", source: "hook", status: "identified" } }),
+			session({ id: "unavailable", status: "unknown_error", statusReadiness: "unavailable" }),
+		] }];
+		renderPage();
+		const row = (id: string) => screen.getByRole("button", { name: id }).closest("[data-session-row]")!;
+		expect(row("failed")).toHaveTextContent("Unknown error");
+		expect(row("failed-no-activity")).toHaveTextContent("Unknown error");
+		expect(row("failed")).not.toHaveTextContent("Awaiting PR");
+		expect(row("working")).toHaveTextContent("Working");
+		expect(row("gated")).toHaveTextContent("Waiting for gate");
+		expect(row("quota")).toHaveTextContent("Waiting for quota");
+		expect(row("unavailable")).not.toHaveTextContent("Unknown error");
+		const counts = within(screen.getByTestId("overview-worker-counts"));
+		expect(counts.getByText("Waiting (4)")).toBeInTheDocument();
+		expect(counts.getByText("Idle (0)")).toBeInTheDocument();
+	});
+
 	it("does not infer a wait from pending CI, a past refusal, or missing QA data", () => {
 		const now = "2026-12-26T01:02:03Z";
 		h.workspaces = [{

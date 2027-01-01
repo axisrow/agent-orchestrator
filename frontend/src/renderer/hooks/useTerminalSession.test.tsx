@@ -187,10 +187,12 @@ type SetupOptions = {
 	waitForInitialOutput?: boolean;
 	exitNotice?: string;
 	daemonReady?: boolean;
+	autoReattach?: boolean;
 	attachedSession?: WorkspaceSession;
 	isVisible?: boolean;
 	inputDisabled?: boolean;
 	readOnly?: boolean;
+	manualInputOnly?: boolean;
 	hasMeasuredGrid?: boolean;
 	shellTerminalHandleId?: string;
 };
@@ -200,10 +202,12 @@ function setup({
 	waitForInitialOutput = false,
 	exitNotice,
 	daemonReady = true,
+	autoReattach,
 	attachedSession = session as WorkspaceSession | undefined,
 	isVisible = true,
 	inputDisabled = false,
 	readOnly = false,
+	manualInputOnly = false,
 	hasMeasuredGrid = true,
 	shellTerminalHandleId,
 }: SetupOptions = {}) {
@@ -231,9 +235,11 @@ function setup({
 				waitForInitialOutput,
 				exitNotice,
 				daemonReady: ready,
+				autoReattach,
 				createMux,
 				inputDisabled: blocked,
 				readOnly: viewOnly,
+				manualInputOnly,
 				isVisible: visible,
 				shellTerminalHandleId,
 			}),
@@ -411,6 +417,18 @@ describe("useTerminalSession", () => {
 		// AO's own programmatic delivery (sendUserInput) is not manual input.
 		expect(terminal.sendUserInput("yes\r", "app")).toBe(true);
 		expect(muxes[0].inputs.at(-1)).toEqual(["handle-1", "yes\r"]);
+	});
+
+	it("a remote human-only grant rejects automated protocol and app bytes before and after open", () => {
+		const { terminal, muxes } = setup({ manualInputOnly: true });
+		terminal.protocol("\x1b[?997;1n");
+		act(() => muxes[0].emitOpened("handle-1"));
+		terminal.protocol("\x1b[?997;2n");
+		terminal.wheel("\x1b[<64;1;1M");
+		expect(terminal.sendUserInput("yes\r", "app")).toBe(false);
+		expect(muxes[0].inputs).toEqual([]);
+		terminal.typeKeys("n\r"); terminal.paste("test"); terminal.compose("é"); terminal.shortcut("\x1b[1;5D");
+		expect(muxes[0].inputs).toEqual([["handle-1","n\r"],["handle-1","test"],["handle-1","é"],["handle-1","\x1b[1;5D"]]);
 	});
 
 	it("keeps manual input blocked across a reconnect in view-only mode, and AO's sends flowing", () => {
@@ -1490,6 +1508,20 @@ describe("useTerminalSession", () => {
 		expect(muxes[1].opens).toEqual([["handle-1", 80, 24]]);
 		act(() => muxes[1].emitOpened("handle-1"));
 		expect(view.result.current.state).toBe("attached");
+	});
+
+	it("an ordinary SSH worker opt-out opens once but cannot automatically redial after lost evidence", () => {
+		const { view, muxes } = setup({ autoReattach: false, shellTerminalHandleId: "remote-worker" });
+		expect(muxes).toHaveLength(1);
+		expect(muxes[0].opens).toEqual([["remote-worker", 80, 24]]);
+		act(() => muxes[0].emitOpened("remote-worker"));
+		expect(view.result.current.state).toBe("attached");
+		act(() => muxes[0].emitConnection("closed"));
+		expect(view.result.current.state).toBe("reattaching");
+		act(() => void vi.advanceTimersByTime(60_000));
+		view.rerender({ daemonReady: false });
+		view.rerender({ daemonReady: true });
+		expect(muxes).toHaveLength(1);
 	});
 
 	it("ignores stale frames after a reconnect starts", () => {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"os/exec"
@@ -56,11 +57,14 @@ func (claimContractSCM) FetchReviewThreads(context.Context, ports.SCMPRRef) (por
 // serialization and CLI decoding, while the command leaves the real workspace
 // branch and HEAD alone.
 func TestE2E_ClaimPRMetadataOnlyContract(t *testing.T) {
+	const prURL = "https://github.com/acme/repo/pull/7"
 	for _, tc := range []struct {
-		name  string
-		spawn bool
+		name         string
+		spawn        bool
+		loseResponse bool
 	}{
 		{name: "session claim-pr"},
+		{name: "session claim-pr lost response and replay", loseResponse: true},
 		{name: "spawn --claim-pr", spawn: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -115,7 +119,7 @@ func TestE2E_ClaimPRMetadataOnlyContract(t *testing.T) {
 					Host:     "github.com",
 					Repo:     "acme/repo",
 					PR: ports.SCMPRObservation{
-						URL:          "https://github.com/acme/repo/pull/7",
+						URL:          prURL,
 						Number:       7,
 						SourceBranch: "pr-topic",
 						HeadSHA:      prHead,
@@ -132,6 +136,8 @@ func TestE2E_ClaimPRMetadataOnlyContract(t *testing.T) {
 			}
 
 			var responseBody []byte
+			lost := errors.New("simulated claim response loss")
+			posts := 0
 			transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				resp, err := http.DefaultTransport.RoundTrip(req)
 				if err != nil || req.Method != http.MethodPost || !strings.HasSuffix(req.URL.Path, "/pr/claim") {
@@ -142,24 +148,53 @@ func TestE2E_ClaimPRMetadataOnlyContract(t *testing.T) {
 				if readErr != nil {
 					return nil, readErr
 				}
+				// Drop only a completed, successful POST, after SQLite committed.
+				posts++
+				if tc.loseResponse && posts == 1 && resp.StatusCode == http.StatusOK {
+					return nil, lost
+				}
 				responseBody = body
 				resp.Body = io.NopCloser(bytes.NewReader(responseBody))
 				return resp, nil
 			})
 			var out bytes.Buffer
-			root := NewRootCommand(Deps{
+			deps := Deps{
 				Out:          &out,
 				Err:          &out,
 				HTTPClient:   &http.Client{Transport: transport},
 				ProcessAlive: func(int) bool { return true },
-			})
-			args := []string{"session", "claim-pr", string(session.ID), "https://github.com/acme/repo/pull/7"}
-			if tc.spawn {
-				args = []string{"spawn", "--project", "demo", "--agent", "codex", "--name", "worker", "--skip-agent-check", "--claim-pr", "https://github.com/acme/repo/pull/7"}
 			}
-			root.SetArgs(args)
-			if err := root.Execute(); err != nil {
+			args := []string{"session", "claim-pr", string(session.ID), prURL}
+			if tc.spawn {
+				args = []string{"spawn", "--project", "demo", "--agent", "codex", "--name", "worker", "--skip-agent-check", "--claim-pr", prURL}
+			}
+			execute := func() error {
+				out.Reset()
+				root := NewRootCommand(deps)
+				root.SetArgs(args)
+				return root.Execute()
+			}
+			checkOwner := func() {
+				t.Helper()
+				prs, err := store.ListPRsBySession(ctx, session.ID)
+				if err != nil || len(prs) != 1 || prs[0].URL != prURL || prs[0].HeadSHA != prHead {
+					t.Fatalf("after %d POSTs, want one owned PR at %s, got %+v, err=%v", posts, prHead, prs, err)
+				}
+			}
+			if tc.loseResponse {
+				if err := execute(); !errors.Is(err, lost) {
+					t.Fatalf("expected lost claim response, got %v", err)
+				}
+				checkOwner()
+			}
+			if err := execute(); err != nil {
 				t.Fatalf("execute: %v\noutput: %s", err, out.String())
+			}
+			if tc.loseResponse {
+				if posts != 2 {
+					t.Fatalf("claim POSTs = %d, want initial claim and one replay", posts)
+				}
+				checkOwner()
 			}
 
 			if want := "  checkout: not performed; workspace unchanged\n"; !strings.Contains(out.String(), want) {
