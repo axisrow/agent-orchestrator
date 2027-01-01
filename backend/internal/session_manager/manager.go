@@ -2250,7 +2250,7 @@ func (m *Manager) refreshDefaultBranchesBestEffort(ctx context.Context, project 
 		}
 	}
 
-	// Resolve every canonical ref before starting network I/O. This preserves
+	// Resolve every canonical ref before the separate fetch pass. This preserves
 	// each repository's own inferred origin/HEAD even if an earlier fetch uses
 	// the entire shared refresh budget.
 	for i := range targets {
@@ -2275,7 +2275,7 @@ func (m *Manager) refreshDefaultBranchesBestEffort(ctx context.Context, project 
 	fetchCtx, cancel := context.WithTimeout(ctx, m.defaultBranchRefreshTimeout)
 	defer cancel()
 	for _, target := range targets {
-		if target.resolved.BaseRef == "" {
+		if target.resolved.BaseRef == "" || target.resolved.Fetched {
 			continue
 		}
 		if err := refresher.FetchDefaultBranch(fetchCtx, target.repoPath, target.resolved); err != nil {
