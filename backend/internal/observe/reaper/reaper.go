@@ -265,6 +265,14 @@ func (r *Reaper) probeOne(ctx context.Context, sess domain.SessionRecord, now ti
 		r.warnMissingHandleOnce(sess.ID)
 		return ports.RuntimeFacts{}, false
 	}
+	if evidence, handled, err := ports.ReadSessionRuntimeEvidence(ctx, r.runtime, ports.FencedRuntimeRef{Handle: handle, SessionID: sess.ID, Generation: sess.Metadata.RuntimeLaunchID}); handled {
+		if err != nil {
+			r.logger.Debug("reaper: direct session runtime evidence inconclusive", "session", sess.ID, "err", err)
+		}
+		evidence.ObservedAt = now
+		evidence.LaunchID = sess.Metadata.RuntimeLaunchID
+		return evidence, true
+	}
 	alive, probeErr := r.runtime.IsAlive(ctx, handle)
 	facts := ports.RuntimeFacts{ObservedAt: now, LaunchID: sess.Metadata.RuntimeLaunchID, Workload: ports.ProbeFailed}
 	switch {

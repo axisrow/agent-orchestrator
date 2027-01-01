@@ -108,7 +108,7 @@ func (s *Store) ListBatchIntakeItems(ctx context.Context, batchID string) ([]dom
 	}
 	byItem := make(map[domain.BatchIntakeItemID]*domain.BatchIntakePlanFacts, len(plans))
 	for _, row := range plans {
-		facts := batchIntakePlanFactsFromGen(gen.GetBatchIntakePlanFactsByItemRow{
+		facts, err := batchIntakePlanFactsFromGen(gen.GetBatchIntakePlanFactsByItemRow{
 			Repository:     row.Repository,
 			Revision:       row.Revision,
 			Harness:        row.Harness,
@@ -121,9 +121,10 @@ func (s *Store) ListBatchIntakeItems(ctx context.Context, batchID string) ([]dom
 			Heavy:          row.Heavy,
 			UnknownOutcome: row.UnknownOutcome,
 		})
-		if facts != nil {
-			byItem[domain.BatchIntakeItemID(row.ItemID)] = facts
+		if err != nil {
+			return nil, fmt.Errorf("list batch intake plan facts for item %s: %w", row.ItemID, err)
 		}
+		byItem[domain.BatchIntakeItemID(row.ItemID)] = facts
 	}
 	items := make([]domain.BatchIntakeItem, 0, len(rows))
 	for _, row := range rows {
@@ -147,19 +148,23 @@ func batchIntakeStoredPlanFacts(ctx context.Context, q *gen.Queries, id domain.B
 	if err != nil {
 		return nil, fmt.Errorf("get batch intake plan facts %s: %w", id, err)
 	}
-	return batchIntakePlanFactsFromGen(row), nil
+	facts, err := batchIntakePlanFactsFromGen(row)
+	if err != nil {
+		return nil, fmt.Errorf("decode batch intake plan facts for item %s: %w", id, err)
+	}
+	return facts, nil
 }
 
-// batchIntakePlanFactsFromGen decodes one persisted plan-facts row; a
-// malformed JSON payload decodes to nil so the row stays fail-closed held.
-func batchIntakePlanFactsFromGen(row gen.GetBatchIntakePlanFactsByItemRow) *domain.BatchIntakePlanFacts {
+// A missing plan is valid for legacy items. Returning nil for corrupt facts
+// would silently drop host and dependency constraints during a claim.
+func batchIntakePlanFactsFromGen(row gen.GetBatchIntakePlanFactsByItemRow) (*domain.BatchIntakePlanFacts, error) {
 	var allowed []string
 	var needs []domain.TaskDependency
 	if err := json.Unmarshal([]byte(row.AllowedHosts), &allowed); err != nil {
-		return nil
+		return nil, fmt.Errorf("decode allowed_hosts: %w", err)
 	}
 	if err := json.Unmarshal([]byte(row.Needs), &needs); err != nil {
-		return nil
+		return nil, fmt.Errorf("decode needs: %w", err)
 	}
 	return &domain.BatchIntakePlanFacts{
 		Repository:     row.Repository,
@@ -173,7 +178,7 @@ func batchIntakePlanFactsFromGen(row gen.GetBatchIntakePlanFactsByItemRow) *doma
 		Worktree:       row.Worktree,
 		Heavy:          row.Heavy != 0,
 		UnknownOutcome: row.UnknownOutcome != 0,
-	}
+	}, nil
 }
 
 // ClaimNextBatchIntakeItem leases the oldest eligible item: pending, or
