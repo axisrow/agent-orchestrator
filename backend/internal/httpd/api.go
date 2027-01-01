@@ -29,6 +29,7 @@ import (
 
 // APIDeps bundles every service the API layer's controllers depend on.
 type APIDeps struct {
+	ActiveWorkers     func(context.Context) ([]domain.SessionID, error)
 	Awake             controllers.AwakeService
 	Agents            controllers.AgentCatalog
 	CodexAccounts     controllers.CodexAccountService
@@ -37,6 +38,7 @@ type APIDeps struct {
 	UserConfig        userconfigsvc.Manager
 	Sessions          controllers.SessionService
 	OpenManualClaude  func(context.Context, domain.SessionID, string, bool) (ports.FencedRuntimeRef, error)
+	OpenRemoteInput   func(context.Context, domain.SessionID, string) (ports.FencedRuntimeRef, error)
 	ArtifactVersions  controllers.ArtifactVersionService
 	Automations       controllers.AutomationService
 	BatchIntake       controllers.BatchIntakeService
