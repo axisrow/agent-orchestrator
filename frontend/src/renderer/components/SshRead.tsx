@@ -84,7 +84,8 @@ export function SshSidebar({ localConfigured = true, catalogReady = true }: { lo
 	const state = useSshRead();
 	const { grouping, collapsed, setGrouping, toggle } = useSshHostView();
 	const navigate = useNavigate();
-	const [connecting, setConnecting] = useState<string>();
+	const connectingRef = useRef(new Set<string>());
+	const [connecting, setConnecting] = useState<Set<string>>(new Set());
 	const [confirmForget, setConfirmForget] = useState<string>();
 	const [forgetFailed, setForgetFailed] = useState<string>();
 	useEffect(() => { if (catalogReady) void loadSshHosts(); }, [catalogReady]);
@@ -93,13 +94,15 @@ export function SshSidebar({ localConfigured = true, catalogReady = true }: { lo
 	if (!catalog.length) return null;
 	const grouped = multi && grouping === "host";
 	const connect = async (entry: SshCatalogEntry) => {
-		if (connecting) return;
+		if (connectingRef.current.has(entry.hostId)) return;
 		if (sshConnection(useSshRead.getState(), entry.hostId)) {
 			selectSshHost(entry.hostId); void navigate(destination(entry.hostId)); return;
 		}
-		setConnecting(entry.hostId);
-		try { const data = await readSsh(targetForHost(entry), entry.hostId); if (data) void navigate(destination(entry.hostId)); }
-		finally { setConnecting(undefined); }
+		connectingRef.current.add(entry.hostId); setConnecting(new Set(connectingRef.current));
+		try {
+			const data = await readSsh(targetForHost(entry), entry.hostId);
+			if (data && useSshRead.getState().current?.snapshot.hostId === entry.hostId) void navigate(destination(entry.hostId));
+		} finally { connectingRef.current.delete(entry.hostId); setConnecting(new Set(connectingRef.current)); }
 	};
 	const renderProjects = (entry: SshCatalogEntry, connection: SshRead, label: boolean) => connection.snapshot.projects.map(p => <div key={JSON.stringify([entry.hostId, p.id])} className="grid gap-0.5">
 		<button className="truncate rounded px-4 py-1 text-left hover:bg-muted" onClick={() => { selectSshHost(entry.hostId); void navigate(destination(entry.hostId, p.id)); }}>{p.name}{label && <span className="ml-1 text-xs text-muted-foreground"> · {hostLabel(entry)}</span>}</button>
@@ -123,12 +126,12 @@ export function SshSidebar({ localConfigured = true, catalogReady = true }: { lo
 			return <div key={entry.hostId} data-ssh-host-id={entry.hostId} className="grid gap-1">
 				{(multi || !connection) && <div className="flex items-center gap-1">
 					{grouped ? <button className="flex min-w-0 flex-1 items-center gap-1 rounded px-1 py-1 text-left hover:bg-muted" aria-expanded={opened} onClick={() => toggle(entry.hostId)}>{opened ? <ChevronDown size={16}/> : <ChevronRight size={16}/>}<span className="truncate">{label}</span></button> : <button className="min-w-0 flex-1 truncate rounded px-1 py-1 text-left hover:bg-muted" onClick={() => void connect(entry)}>{label}</button>}
-					<span className="text-xs text-muted-foreground">{connecting === entry.hostId ? t("common.loading") : connection ? t("remote.sshSavedOnline") : failure ? t("remote.sshSavedUnverified") : t("remote.sshSavedDisconnected")}</span>
+					<span className="text-xs text-muted-foreground">{connecting.has(entry.hostId) ? t("common.loading") : connection ? t("remote.sshSavedOnline") : failure ? t("remote.sshSavedUnverified") : t("remote.sshSavedDisconnected")}</span>
 				</div>}
 				{failure && <p className="text-xs text-error" role="status">{t(sshFailureKey(failure))}</p>}
 				{(!grouped || opened) && <>
 					<div className="flex flex-wrap gap-1">
-						{connection ? <><Button size="sm" variant="outline" onClick={() => void connect(entry)}>{t("remote.host")}</Button><Button size="sm" variant="outline" onClick={() => disconnectSsh(entry.hostId)}>{t("home.sshDisconnect")}</Button></> : <Button size="sm" variant="outline" disabled={!!connecting} onClick={() => void connect(entry)}>{t("cloudCredential.connect")}</Button>}
+						{connection ? <><Button size="sm" variant="outline" onClick={() => void connect(entry)}>{t("remote.host")}</Button><Button size="sm" variant="outline" onClick={() => disconnectSsh(entry.hostId)}>{t("home.sshDisconnect")}</Button></> : <Button size="sm" variant="outline" disabled={connecting.has(entry.hostId)} onClick={() => void connect(entry)}>{t("cloudCredential.connect")}</Button>}
 						{window.ao?.forgetSshHost && <Button size="sm" variant="ghost" onClick={() => setConfirmForget(entry.hostId)}>{t("remote.removeHost", { label })}</Button>}
 					</div>
 					{confirmForget === entry.hostId && <div className="grid gap-1 rounded border p-1"><p>{t("remote.removeDescription")}</p><div className="flex gap-1"><Button size="sm" variant="outline" onClick={async () => { const ok = await forgetSsh(entry.hostId); setForgetFailed(ok ? undefined : entry.hostId); setConfirmForget(undefined); }}>{t("remote.removeHost", { label })}</Button><Button size="sm" variant="ghost" onClick={() => setConfirmForget(undefined)}>{t("confirm.cancel")}</Button></div></div>}

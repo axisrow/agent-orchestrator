@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { SshProjects, SshSidebar } from "./SshRead";
 import { useSshHostView } from "../stores/ssh-host-view";
@@ -144,4 +144,29 @@ it("shows failed host's last known rows without navigable session actions, unaff
  expect(screen.queryByRole("button",{name:"stale session"})).not.toBeInTheDocument();
  fireEvent.click(screen.getByRole("button",{name:"live session"}));
  expect(navigate).toHaveBeenLastCalledWith({to:"/ssh/$sshHost",params:{sshHost:other.hostId},search:{project:"p",session:"live session"}});
+});
+
+
+it("selects and connects other hosts while one SSH read stalls, without stale navigation", async()=>{
+ const hosts=[{...target,hostId,label:"Windows"},{...target,host:"cli.example.invalid",profile:"pilot" as const,hostId:"h_22222222-2222-2222-2222-222222222222",label:"CLIHost"},{...target,host:"vps.example.invalid",profile:"pilot" as const,hostId:"h_33333333-3333-3333-3333-333333333333",label:"VPS"}];
+ const pending=Promise.withResolvers<HostSnapshot>();
+ const data=(id:string):HostSnapshot=>({hostId:id,apiVersion:1,projects:[],sessions:[]});
+ const original=window.ao;
+ try {
+  window.ao={...original!,readSshHost:vi.fn((t:SshTarget)=>t.host===target.host?pending.promise:Promise.resolve(data(hosts[2].hostId)))};
+  useSshRead.setState({saved:hosts,connections:{[hosts[1].hostId]:{target:hosts[1],snapshot:data(hosts[1].hostId),checkedAt:1}}});
+  useSshHostView.setState({grouping:"host",collapsed:[]});
+  const view=render(<SshSidebar/>);
+  const row=(i:number)=>within(view.container.querySelector(`[data-ssh-host-id="${hosts[i].hostId}"]`)! as HTMLElement);
+  fireEvent.click(row(0).getByRole("button",{name:"Connect"}));
+  expect(row(0).getByRole("button",{name:"Connect"})).toBeDisabled();
+  fireEvent.click(row(1).getByRole("button",{name:"Host"}));
+  expect(navigate).toHaveBeenLastCalledWith({to:"/ssh/$sshHost",params:{sshHost:hosts[1].hostId},search:{project:undefined,session:undefined}});
+  expect(row(2).getByRole("button",{name:"Connect"})).toBeEnabled();
+  fireEvent.click(row(2).getByRole("button",{name:"Connect"}));
+  await waitFor(()=>expect(navigate).toHaveBeenLastCalledWith({to:"/ssh/$sshHost",params:{sshHost:hosts[2].hostId},search:{project:undefined,session:undefined}}));
+  await act(async()=>{pending.resolve(data(hostId));await pending.promise;});
+  expect(navigate).toHaveBeenLastCalledWith({to:"/ssh/$sshHost",params:{sshHost:hosts[2].hostId},search:{project:undefined,session:undefined}});
+  expect(useSshRead.getState().connections[hostId]).toBeDefined();
+ } finally {window.ao=original;pending.resolve(data(hostId));}
 });

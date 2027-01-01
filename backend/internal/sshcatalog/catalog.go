@@ -107,11 +107,28 @@ type diskCatalog struct {
 // Catalog has exactly one owner: the local daemon for a data directory.
 // CLI/Desktop callers use that daemon, not this file directly. Its methods
 // serialize mutations, and memory is updated only after an atomic save.
+// Remote verification is serialized only per canonical endpoint, never under mu.
 type Catalog struct {
 	mu     sync.Mutex
 	path   string
 	verify Verify
 	hosts  []Entry
+	gates  map[Target]*targetGate
+}
+
+// A gate is retained while an endpoint has an active or waiting operation.
+// Remove advances the epoch, fencing older waiters and verification results.
+type targetGate struct {
+	done    chan struct{}
+	refs    int
+	epoch   uint64
+	removed map[string]struct{}
+}
+
+type catalogOperation struct {
+	key   Target
+	gate  *targetGate
+	epoch uint64
 }
 
 func validTarget(t Target) bool {
@@ -139,6 +156,82 @@ func validTarget(t Target) bool {
 // but refuse registering the same destination under case-only aliases.
 func sameTarget(a, b Target) bool {
 	return strings.EqualFold(a.Host, b.Host) && a.Port == b.Port && a.User == b.User
+}
+
+// Use the same identity as sameTarget; a different profile or DNS casing
+// cannot start a second verification against the same SSH endpoint.
+func endpointKey(t Target) Target {
+	t.Host = strings.ToLower(t.Host)
+	t.Profile = ""
+	return t
+}
+
+// beginLocked consumes the caller's lock, waiting for this endpoint only.
+// A waiter never holds the catalog lock and cancellation never starts SSH.
+func (c *Catalog) beginLocked(ctx context.Context, target Target) (catalogOperation, error) {
+	if ctx.Err() != nil {
+		c.mu.Unlock()
+		return catalogOperation{}, ErrUnverified
+	}
+	key := endpointKey(target)
+	if c.gates == nil {
+		c.gates = make(map[Target]*targetGate)
+	}
+	gate := c.gates[key]
+	if gate == nil {
+		gate = &targetGate{}
+		c.gates[key] = gate
+	}
+	gate.refs++
+	op := catalogOperation{key: key, gate: gate, epoch: gate.epoch}
+	for gate.done != nil {
+		done := gate.done
+		c.mu.Unlock()
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+		c.mu.Lock()
+		if !op.validLocked(ctx, "") {
+			c.dropGateLocked(op)
+			c.mu.Unlock()
+			return catalogOperation{}, ErrUnverified
+		}
+	}
+	gate.done = make(chan struct{})
+	gate.removed = make(map[string]struct{})
+	c.mu.Unlock()
+	return op, nil
+}
+
+func (op catalogOperation) validLocked(ctx context.Context, hostID string) bool {
+	_, removed := op.gate.removed[hostID]
+	return ctx.Err() == nil && op.gate.epoch == op.epoch && !removed
+}
+
+func (c *Catalog) dropGateLocked(op catalogOperation) {
+	op.gate.refs--
+	if op.gate.refs == 0 {
+		delete(c.gates, op.key)
+	}
+}
+
+func (c *Catalog) finish(op catalogOperation) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	close(op.gate.done)
+	op.gate.done = nil
+	op.gate.removed = nil
+	c.dropGateLocked(op)
+}
+
+func (c *Catalog) targetIndex(target Target) int {
+	for i, e := range c.hosts {
+		if sameTarget(e.Target, target) {
+			return i
+		}
+	}
+	return -1
 }
 
 func validLabel(s string) bool {
@@ -274,31 +367,54 @@ func (c *Catalog) RegisterExpected(ctx context.Context, target Target, label *st
 		return Entry{}, ErrInvalid
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	var expected string
-	index := -1
-	for i, e := range c.hosts {
-		if sameTarget(e.Target, target) {
-			if e.Target != target {
-				return Entry{}, ErrConflict
-			}
-			expected, index = e.HostID, i
-			break
+	op, err := c.beginLocked(ctx, target)
+	if err != nil {
+		return Entry{}, err
+	}
+	defer c.finish(op)
+	c.mu.Lock()
+	if !op.validLocked(ctx, "") {
+		c.mu.Unlock()
+		return Entry{}, ErrUnverified
+	}
+	var previous *Entry
+	expected := expectedHostID
+	index := c.targetIndex(target)
+	if index >= 0 {
+		current := c.hosts[index]
+		if current.Target != target || (expectedHostID != "" && current.HostID != expectedHostID) {
+			c.mu.Unlock()
+			return Entry{}, ErrConflict
 		}
-	}
-	if expected != "" && expectedHostID != "" && expected != expectedHostID {
-		return Entry{}, ErrConflict
-	}
-	if expected == "" {
-		expected = expectedHostID
-	}
-	if index < 0 && len(c.hosts) >= maxHosts {
+		previous = &current
+		expected = current.HostID
+	} else if len(c.hosts) >= maxHosts {
+		c.mu.Unlock()
 		return Entry{}, ErrStorage
 	}
+	c.mu.Unlock()
 	id, err := c.check(ctx, target, expected)
 	if err != nil {
 		return Entry{}, err
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !op.validLocked(ctx, id.HostID) {
+		return Entry{}, ErrUnverified
+	}
+	// Other endpoints may have changed the slice or registered this identity.
+	// Re-resolve the exact original target before the single atomic save.
+	index = c.targetIndex(target)
+	if previous != nil {
+		if index < 0 || c.hosts[index] != *previous {
+			return Entry{}, ErrConflict
+		}
+	} else if index >= 0 {
+		return Entry{}, ErrConflict
+	} else if len(c.hosts) >= maxHosts {
+		return Entry{}, ErrStorage
+	}
+
 	for i, e := range c.hosts {
 		if i != index && e.HostID == id.HostID {
 			return Entry{}, ErrConflict
@@ -332,21 +448,55 @@ func (c *Catalog) Refresh(ctx context.Context, selector string) (Entry, error) {
 	return c.refresh(ctx, selector, nil)
 }
 
-func (c *Catalog) refresh(ctx context.Context, selector string, expectedTarget *Target) (Entry, error) {
+// selectedOperation captures the identity/target under the same lock as its
+// gate entry. It revalidates after a same-endpoint wait, before contacting SSH.
+func (c *Catalog) selectedOperation(ctx context.Context, selector string, expectedTarget *Target) (Entry, catalogOperation, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	i, err := c.resolve(selector)
+	if err != nil {
+		c.mu.Unlock()
+		return Entry{}, catalogOperation{}, err
+	}
+	e := c.hosts[i]
+	if expectedTarget != nil && e.Target != *expectedTarget {
+		c.mu.Unlock()
+		return Entry{}, catalogOperation{}, ErrConflict
+	}
+	op, err := c.beginLocked(ctx, e.Target)
+	if err != nil {
+		return Entry{}, catalogOperation{}, err
+	}
+	c.mu.Lock()
+	valid := c.selectedStillLocked(ctx, op, selector, e)
+	c.mu.Unlock()
+	if !valid {
+		c.finish(op)
+		return Entry{}, catalogOperation{}, ErrUnverified
+	}
+	return e, op, nil
+}
+
+func (c *Catalog) selectedStillLocked(ctx context.Context, op catalogOperation, selector string, e Entry) bool {
+	if !op.validLocked(ctx, e.HostID) {
+		return false
+	}
+	i, err := c.resolve(selector)
+	return err == nil && c.hosts[i] == e
+}
+
+func (c *Catalog) refresh(ctx context.Context, selector string, expectedTarget *Target) (Entry, error) {
+	e, op, err := c.selectedOperation(ctx, selector, expectedTarget)
 	if err != nil {
 		return Entry{}, err
 	}
-	e := c.hosts[i]
-	// Desktop may have selected this ID before a concurrent remove and
-	// re-registration. Compare under the same lock before contacting SSH.
-	if expectedTarget != nil && e.Target != *expectedTarget {
-		return Entry{}, ErrConflict
-	}
+	defer c.finish(op)
 	if _, err := c.check(ctx, e.Target, e.HostID); err != nil {
 		return Entry{}, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.selectedStillLocked(ctx, op, selector, e) {
+		return Entry{}, ErrUnverified
 	}
 	return e, nil
 }
@@ -354,15 +504,18 @@ func (c *Catalog) refresh(ctx context.Context, selector string, expectedTarget *
 // ReadSnapshot returns only the verified project/session projection from the
 // selected pinned host. It does not update the catalog or contact another host.
 func (c *Catalog) ReadSnapshot(ctx context.Context, selector string) (Snapshot, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	i, err := c.resolve(selector)
+	e, op, err := c.selectedOperation(ctx, selector, nil)
 	if err != nil {
 		return Snapshot{}, err
 	}
-	e := c.hosts[i]
+	defer c.finish(op)
 	id, err := c.check(ctx, e.Target, e.HostID)
 	if err != nil || id.Projection == nil || id.Projection.Projects == nil || id.Projection.Sessions == nil {
+		return Snapshot{}, ErrUnverified
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.selectedStillLocked(ctx, op, selector, e) {
 		return Snapshot{}, ErrUnverified
 	}
 	return Snapshot{HostID: id.HostID, APIVersion: id.APIVersion, SnapshotProjection: SnapshotProjection{Projects: slices.Clone(id.Projection.Projects), Sessions: slices.Clone(id.Projection.Sessions)}}, nil
@@ -382,6 +535,16 @@ func (c *Catalog) Remove(hostID string) error {
 			return err
 		}
 		c.hosts = next
+		// Removal must not wait on SSH, but all older proofs of this endpoint
+		// or this host identity must fail before returning or persisting.
+		if gate := c.gates[endpointKey(e.Target)]; gate != nil {
+			gate.epoch++
+		}
+		for _, gate := range c.gates {
+			if gate.done != nil {
+				gate.removed[hostID] = struct{}{}
+			}
+		}
 		return nil
 	}
 	return ErrUnknown

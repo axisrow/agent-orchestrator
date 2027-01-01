@@ -8,7 +8,9 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 const (
@@ -426,5 +428,221 @@ func TestFourHostsPersistProfilesAndIsolation(t *testing.T) {
 	}
 	if _, err = c.Refresh(context.Background(), ids[2]); !errors.Is(err, ErrUnknown) || len(calls) != previous {
 		t.Fatal("forgotten host contacted")
+	}
+}
+
+func TestStalledHostDoesNotBlockIndependentCatalogOperations(t *testing.T) {
+	for _, operation := range []string{"register", "refresh", "snapshot"} {
+		t.Run(operation, func(t *testing.T) {
+			ctx := context.Background()
+			var stall atomic.Bool
+			entered, release := make(chan struct{}), make(chan struct{})
+			var releaseOnce sync.Once
+			unblock := func() { releaseOnce.Do(func() { close(release) }) }
+			defer unblock()
+			third := Target{Host: "third.example.invalid", Port: 22, User: "fixture", Profile: "pilot"}
+			thirdID := "h_33333333-3333-3333-3333-333333333333"
+			c, err := Open(t.TempDir(), func(_ context.Context, target Target, _ string) (Identity, error) {
+				id := one
+				switch target {
+				case local:
+					if stall.Load() {
+						close(entered)
+						<-release
+					}
+				case other:
+					id = two
+				case third:
+					id = thirdID
+				default:
+					return Identity{}, ErrUnverified
+				}
+				return Identity{HostID: id, APIVersion: 1, Projection: &SnapshotProjection{Projects: []ProjectSummary{}, Sessions: []SessionSummary{}}}, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = c.Register(ctx, local, "A"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = c.Register(ctx, other, "B"); err != nil {
+				t.Fatal(err)
+			}
+			stall.Store(true)
+			a := make(chan error, 1)
+			go func() {
+				switch operation {
+				case "register":
+					_, err := c.Register(ctx, local, "Renamed A")
+					a <- err
+				case "refresh":
+					_, err := c.Refresh(ctx, one)
+					a <- err
+				case "snapshot":
+					_, err := c.ReadSnapshot(ctx, one)
+					a <- err
+				}
+			}()
+			<-entered
+			b := make(chan error, 1)
+			go func() {
+				if len(c.List()) != 2 {
+					b <- errors.New("list lost registered hosts")
+					return
+				}
+				if _, err := c.Refresh(ctx, two); err != nil {
+					b <- err
+					return
+				}
+				if _, err := c.ReadSnapshot(ctx, two); err != nil {
+					b <- err
+					return
+				}
+				if _, err := c.Register(ctx, third, "C"); err != nil {
+					b <- err
+					return
+				}
+				if err := c.Remove(two); err != nil {
+					b <- err
+					return
+				}
+				b <- c.Remove(one)
+			}()
+			select {
+			case err := <-b:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(time.Second):
+				unblock()
+				<-a
+				<-b
+				t.Fatal("independent list/refresh/snapshot/register/remove blocked behind host A")
+			}
+			unblock()
+			if err := <-a; err == nil {
+				t.Fatal("stale A verification survived explicit removal")
+			}
+			entries := c.List()
+			if len(entries) != 1 || entries[0].HostID != thirdID {
+				t.Fatalf("stale A resurrected or B/C state lost: %+v", entries)
+			}
+		})
+	}
+}
+
+func TestSameEndpointWaitersCancelAndCannotResurrectForgottenHost(t *testing.T) {
+	ctx := context.Background()
+	var calls atomic.Int32
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	defer unblock()
+	c, err := Open(t.TempDir(), func(_ context.Context, _ Target, _ string) (Identity, error) {
+		if calls.Add(1) == 2 {
+			close(entered)
+			<-release
+		}
+		return Identity{HostID: one, APIVersion: 1}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = c.Register(ctx, local, "A"); err != nil {
+		t.Fatal(err)
+	}
+	active := make(chan error, 1)
+	go func() { _, err := c.Register(ctx, local, "old active"); active <- err }()
+	<-entered
+	waitRefs := func(want int) {
+		t.Helper()
+		deadline := time.After(time.Second)
+		for {
+			c.mu.Lock()
+			gate := c.gates[endpointKey(local)]
+			n := 0
+			if gate != nil {
+				n = gate.refs
+			}
+			c.mu.Unlock()
+			if n == want {
+				return
+			}
+			select {
+			case <-deadline:
+				t.Fatalf("gate refs=%d want %d", n, want)
+			default:
+				runtime.Gosched()
+			}
+		}
+	}
+	canceledCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	canceled := make(chan error, 1)
+	go func() { _, err := c.Register(canceledCtx, local, "canceled"); canceled <- err }()
+	waitRefs(2)
+	cancel()
+	select {
+	case err := <-canceled:
+		if !errors.Is(err, ErrUnverified) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("same-target canceled waiter blocked")
+	}
+	waitRefs(1)
+	old := make(chan error, 1)
+	go func() { _, err := c.Register(ctx, local, "old queued"); old <- err }()
+	waitRefs(2)
+	if err = c.Remove(one); err != nil {
+		t.Fatal(err)
+	}
+	next := make(chan error, 1)
+	go func() { _, err := c.Register(ctx, local, "explicit new"); next <- err }()
+	waitRefs(3)
+	unblock()
+	if err = <-active; !errors.Is(err, ErrUnverified) {
+		t.Fatalf("old active accepted: %v", err)
+	}
+	if err = <-old; !errors.Is(err, ErrUnverified) {
+		t.Fatalf("old waiter accepted: %v", err)
+	}
+	if err = <-next; err != nil {
+		t.Fatalf("explicit post-forget registration failed: %v", err)
+	}
+	entries := c.List()
+	if calls.Load() != 3 || len(entries) != 1 || entries[0].Label != "explicit new" {
+		t.Fatalf("duplicate or stale verification: calls=%d rows=%+v", calls.Load(), entries)
+	}
+}
+
+func TestRemovedIdentityFencesAnotherTargetInFlight(t *testing.T) {
+	ctx := context.Background()
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	defer unblock()
+	c, err := Open(t.TempDir(), func(_ context.Context, target Target, _ string) (Identity, error) {
+		if target == other {
+			close(entered)
+			<-release
+		}
+		return Identity{HostID: one, APIVersion: 1}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = c.Register(ctx, local, "A"); err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	go func() { _, err := c.RegisterExpected(ctx, other, nil, one); result <- err }()
+	<-entered
+	if err = c.Remove(one); err != nil {
+		t.Fatal(err)
+	}
+	unblock()
+	if err = <-result; !errors.Is(err, ErrUnverified) || len(c.List()) != 0 {
+		t.Fatal("identity removed during verification reappeared at another target")
 	}
 }
