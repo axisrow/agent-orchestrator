@@ -25,9 +25,10 @@ type snapshotProjects struct {
 	} `json:"projects"`
 }
 type snapshotSession struct {
-	ID        string              `json:"id"`
-	ProjectID string              `json:"projectId"`
-	Manual    *manualClaudeTarget `json:"manual,omitempty"`
+	ID          string              `json:"id"`
+	ProjectID   string              `json:"projectId"`
+	Manual      *manualClaudeTarget `json:"manual,omitempty"`
+	Interactive *remoteInputTarget  `json:"interactive,omitempty"`
 }
 
 type snapshotSessions struct {
@@ -65,6 +66,7 @@ func newRemoteSnapshotCommand(c *commandContext) *cobra.Command {
 
 func readLocalSnapshot(ctx context.Context, expected string, read func(context.Context, string, string, any, any, map[string]string) error) (*localSnapshot, error) {
 	var result localSnapshot
+	eligible := map[string]string{}
 	if os.Getenv("AO_SSH_ENDPOINT_AGENT") == remoteEndpointAgent {
 		result.EndpointAgent = remoteEndpointAgent
 	}
@@ -79,6 +81,15 @@ func readLocalSnapshot(ctx context.Context, expected string, read func(context.C
 		expected = identity.HostID
 		result.localIdentity = identity
 		if path == "" {
+			if len(eligible) != 0 {
+				if grant := readRemoteInput(ctx, expected, read); grant != nil && eligible[grant.Session] == grant.Generation {
+					for i := range result.Sessions {
+						if result.Sessions[i].ID == grant.Session && result.Sessions[i].Manual == nil {
+							result.Sessions[i].Interactive = grant
+						}
+					}
+				}
+			}
 			if sshShellAvailable(ctx, expected, read) {
 				result.Shells = []snapshotShell{{ID: sshShellAlias(expected)}}
 			}
@@ -118,6 +129,9 @@ func readLocalSnapshot(ctx context.Context, expected string, read func(context.C
 					!s.IsTerminated && !s.ReviewOnly && s.TerminalGeneration != "" &&
 					(start || strings.HasPrefix(s.TerminalGeneration, domain.ManualClaudeLaunchPrefix)) {
 					item.Manual = &manualClaudeTarget{Worker: s.ID, Generation: s.TerminalGeneration, Start: start}
+				}
+				if item.Manual == nil && !start && s.Kind == "worker" && s.Mode == "tui" && !s.IsTerminated && !s.ReviewOnly && validTerminalSession(s.TerminalGeneration) && !strings.HasPrefix(s.TerminalGeneration, domain.ManualClaudeLaunchPrefix) {
+					eligible[s.ID] = s.TerminalGeneration
 				}
 				result.Sessions = append(result.Sessions, item)
 			}
