@@ -27,11 +27,30 @@ export function endpointOrigin(baseUrl: string | undefined): string {
 	}
 }
 
+// Match the daemon's net/url RawPath check instead of accepting a repaired
+// WHATWG path. Unreserved and path-safe ASCII must not be percent-escaped;
+// other bytes need their canonical uppercase escape, without decoded CR/LF/TAB.
+function canonicalEndpointPath(path: string): boolean {
+	const safeByte = /^[A-Za-z0-9._~/:@&=+$,;\-]$/;
+	for (let i = 0; i < path.length; i++) {
+		if (safeByte.test(path[i])) continue;
+		if (path[i] !== "%" || !/^[0-9A-F]{2}$/.test(path.slice(i + 1, i + 3))) return false;
+		const decoded = String.fromCharCode(parseInt(path.slice(i + 1, i + 3), 16));
+		if (safeByte.test(decoded) || /[\r\n\t]/.test(decoded)) return false;
+		i += 2;
+	}
+	return true;
+}
+
 function validEndpointBaseUrl(value: string): boolean {
 	const baseUrl = value.trim();
-	if (!baseUrl || baseUrl.length > 2048 || /[?#\\\r\n\t]/.test(baseUrl)) return false;
-	// Check the raw authority before WHATWG URL repairs slashes or drops empty userinfo.
-	if (!/^https?:\/\/[^/@]+(?:\/|$)/i.test(baseUrl)) return false;
+	if (!baseUrl || baseUrl.length > 2048 || /[?#\\\x00-\x1f\x7f]/.test(baseUrl)) return false;
+	// Check the raw authority/path before WHATWG repairs them. Go's endpoint
+	// validation parses the submitted URL, not the browser's canonical form.
+	const raw = /^https?:\/\/([^/@]+)(\/.*)?$/i.exec(baseUrl);
+	if (!raw || /%[0-7][0-9a-f]/i.test(raw[1])) return false;
+	const path = (raw[2] ?? "").replace(/\/+$/, "");
+	if (!canonicalEndpointPath(path) || path.endsWith("/v1")) return false;
 	let url: URL;
 	try {
 		url = new URL(baseUrl);
@@ -39,15 +58,18 @@ function validEndpointBaseUrl(value: string): boolean {
 		return false;
 	}
 	if (!url.hostname || url.username || url.password || url.search || url.hash || url.port === "0") return false;
-	const path = url.pathname.replace(/\/+$/, "");
-	if (path.endsWith("/v1")) return false;
 	if (url.protocol === "https:") return true;
 	if (url.protocol !== "http:") return false;
+	const rawHost = raw[1].startsWith("[") ? raw[1].slice(0, raw[1].indexOf("]") + 1) : raw[1].split(":")[0];
 	const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-	if (host === "localhost" || host === "::1") return true;
+	// Go net.ParseIP does not accept WHATWG's abbreviated, octal, hex or
+	// integer IPv4 aliases. Compare the raw spelling before permitting HTTP.
+	if (rawHost.startsWith("[")) return host === "::1" || /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(host);
+	if (rawHost.toLowerCase() !== host) return false;
+	if (host === "localhost") return true;
 	const octets = host.split(".");
 	return octets.length === 4 && octets[0] === "127" &&
-		octets.every(octet => /^\d+$/.test(octet) && Number(octet) <= 255);
+		octets.every(octet => /^(?:0|[1-9]\d*)$/.test(octet) && Number(octet) <= 255);
 }
 
 const tiers = ["haiku", "sonnet", "opus", "subagent"] as const;
@@ -160,6 +182,9 @@ export function CustomEndpointMethod({ remote, onLogin }: { remote?: EndpointTar
 	const choices = models.map(value => ({ value, label: value }));
 	return <form className="space-y-3 rounded-lg border p-4 text-sm" autoComplete="off" onSubmit={event => {
 		event.preventDefault();
+		// Let the URL-specific inline explanation handle malformed origins first.
+		// Keep the browser constraints on every other field for a valid origin.
+		if (validEndpointBaseUrl(draft.baseUrl) && !event.currentTarget.reportValidity()) return;
 		void apply("save");
 	}} noValidate>
 		<div className="flex flex-wrap items-center justify-between gap-2">

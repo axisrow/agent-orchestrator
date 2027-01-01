@@ -67,6 +67,8 @@ it.each([
 	"http://localhost:8080",
 	"http://127.0.0.1:8080",
 	"http://[::1]:8080",
+	"http://[::ffff:127.0.0.1]:8080",
+	"https://provider.invalid/a%20b/%3F",
 ])("saves a hostEnv profile at %s without any key", async baseUrl => {
 	const { call, user } = show({ ...endpoint, baseUrl, credentialMode: "hostEnv", hasApiKey: false, credentialHeld: false });
 	const key = await screen.findByLabelText("API key");
@@ -99,6 +101,18 @@ it.each([
 	"https:/provider.invalid",
 	"https:///provider.invalid",
 	"https://@provider.invalid",
+	"http://127.1",
+	"http://0x7f000001",
+	"http://2130706433",
+	"http://0177.0.0.1",
+	"https://%70rovider.invalid",
+	"https://provider.invalid/a%2Fb",
+	"https://provider.invalid/%41",
+	"https://provider.invalid/a%0Ab",
+	"https://provider.invalid/a%0Db",
+	"https://provider.invalid/a%09b",
+	"https://provider.invalid/a%3fb",
+	"https://provider.invalid/a b",
 ].flatMap(url => ["Save", "Load models"].map(button => ({ url, button }))))("blocks $button for $url before sending a request", async ({ url, button }) => {
 	const { user, call } = show();
 	const baseUrl = await screen.findByLabelText("Base URL");
@@ -112,6 +126,36 @@ it.each([
 	expect(baseUrl).toHaveAttribute("aria-describedby", error.id);
 	expect(screen.getByDisplayValue("first, second")).toBeInTheDocument();
 	expect(screen.getByRole("button", { name: "Default model" })).toHaveTextContent("second");
+});
+
+it.each([
+	{ field: "Context (tokens)", other: "Compaction (tokens)", value: "0" },
+	{ field: "Context (tokens)", other: "Compaction (tokens)", value: "10000001" },
+	{ field: "Context (tokens)", other: "Compaction (tokens)", value: "1000000.5" },
+	{ field: "Compaction (tokens)", other: "Context (tokens)", value: "99999" },
+	{ field: "Compaction (tokens)", other: "Context (tokens)", value: "10000001" },
+	{ field: "Compaction (tokens)", other: "Context (tokens)", value: "1000000.5" },
+])("preserves native number validity for $field=$value on Save", async ({ field, other, value }) => {
+	const { call, user } = show();
+	const input = await screen.findByLabelText(field) as HTMLInputElement;
+	// Avoid masking the native constraint with AO's cross-field comparison.
+	fireEvent.change(screen.getByLabelText(other), { target: { value: "" } });
+	fireEvent.change(input, { target: { value } });
+	expect(input.checkValidity()).toBe(false);
+	await user.click(screen.getByRole("button", { name: "Save" }));
+	expect(call.mock.calls.map(([, , request]) => request.action)).toEqual(["get"]);
+	expect(screen.queryByText(/Enter a full HTTPS URL/)).not.toBeInTheDocument();
+});
+
+it("shows the malformed Base URL explanation even when another field is invalid", async () => {
+	const { user, call } = show();
+	const baseUrl = await screen.findByLabelText("Base URL");
+	fireEvent.change(screen.getByLabelText("Compaction (tokens)"), { target: { value: "99999" } });
+	fireEvent.change(baseUrl, { target: { value: "ttps://provider.invalid" } });
+	await user.click(screen.getByRole("button", { name: "Save" }));
+	expect(screen.getByRole("alert")).toHaveTextContent("Enter a full HTTPS URL");
+	expect(baseUrl).toHaveAttribute("aria-invalid", "true");
+	expect(call.mock.calls.map(([, , request]) => request.action)).toEqual(["get"]);
 });
 
 it("refuses a stale target without falling back to the local daemon", async () => {
