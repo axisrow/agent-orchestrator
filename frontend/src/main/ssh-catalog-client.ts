@@ -77,3 +77,9 @@ export class SshCatalogClient {
 		return boundedJSON(response);
 	}
 }
+
+// Use Node fetch for the native control API. Chromium net.fetch adds
+// browser metadata and correctly receives 403 from the daemon boundary.
+export function createDesktopSshCatalogClient(origin: () => string | null) {
+	return new SshCatalogClient(origin);
+}
