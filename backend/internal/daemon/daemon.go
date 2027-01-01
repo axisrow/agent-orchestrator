@@ -1130,6 +1130,7 @@ func Run() error {
 		Installer:          systemInstall,
 		Sessions:           sessionSvc,
 		OpenManualClaude:   wiredSessMgr.OpenManualClaude,
+		OpenRemoteInput:    wiredSessMgr.OpenRemoteInput,
 		PushWatch:          pushDetector,
 		Automations:        automationSvc,
 		BatchIntake:        batchIntakeSvc,
