@@ -908,7 +908,7 @@ describe("SessionInspector PR section", () => {
       linkedPrs: [],
     }));
 
-    expect(section.getByText("merged")).toBeInTheDocument();
+    expect(await section.findByText("merged")).toBeInTheDocument();
     expect(section.queryByRole("button", { name: "Merge PR #7" })).not.toBeInTheDocument();
   });
 
