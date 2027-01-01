@@ -70,13 +70,22 @@ func (s *Store) TouchPRSeen(ctx context.Context, prURL string, at time.Time) err
 			return err
 		}
 		opened := timeFromNull(pr.CreatedAtProvider)
-		if opened.IsZero() || opened.After(at) {
+		if !validIncomingPROpening(opened, timeFromNull(pr.ObservedAt), pr.UpdatedAt) || opened.After(at) {
 			return nil
 		}
 		return q.EnsureIncomingPRReceipt(ctx, gen.EnsureIncomingPRReceiptParams{
 			PRURL: pr.URL, Deadline: opened.Add(domain.IncomingPRDecisionWindow),
 		})
 	})
+}
+
+// validIncomingPROpening validates evidence against the recorded observation,
+// not the wall clock on a later refresh. Never invent an opening timestamp.
+func validIncomingPROpening(opened, observed, updated time.Time) bool {
+	if observed.IsZero() {
+		observed = updated
+	}
+	return !opened.IsZero() && !observed.IsZero() && !opened.After(observed)
 }
 
 // MarkPRMerged records the authoritative success returned by the provider's
@@ -237,18 +246,23 @@ func writePRRows(ctx context.Context, q *gen.Queries, pr domain.PullRequest, che
 			}
 		}
 		// Partial refreshes and transfers must not restart the decision clock.
-		// Prefer the canonical row, then the earliest known alias opening.
+		// Prefer the canonical row, then the earliest valid alias opening.
+		// A future provider timestamp must not become an immutable receipt.
 		var opened time.Time
 		for _, existing := range candidates {
-			if at := timeFromNull(existing.CreatedAtProvider); !at.IsZero() && (opened.IsZero() || at.Before(opened)) {
+			at := timeFromNull(existing.CreatedAtProvider)
+			if validIncomingPROpening(at, timeFromNull(existing.ObservedAt), existing.UpdatedAt) && (opened.IsZero() || at.Before(opened)) {
 				opened = at
 			}
 		}
-		if at := timeFromNull(candidates[pr.URL].CreatedAtProvider); !at.IsZero() {
+		canonical := candidates[pr.URL]
+		if at := timeFromNull(canonical.CreatedAtProvider); validIncomingPROpening(at, timeFromNull(canonical.ObservedAt), canonical.UpdatedAt) {
 			opened = at
 		}
 		if !opened.IsZero() {
 			pr.CreatedAtProvider = opened
+		} else if !validIncomingPROpening(pr.CreatedAtProvider, pr.ObservedAt, pr.UpdatedAt) {
+			pr.CreatedAtProvider = time.Time{}
 		}
 		if err := upsertPRWithIdentity(ctx, q, pr, candidates, rejectReassignment); err != nil {
 			return err

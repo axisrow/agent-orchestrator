@@ -81,4 +81,12 @@ INSERT INTO sessions (id, project_id, num, activity_last_at, created_at, updated
 		t.Fatal(err)
 	}
 	check(seen.Add(time.Minute))
+	// A future provider timestamp must remain unknown even after the clock
+	// passes it; only a corrected provider observation can establish opening.
+	if err := s.TouchPRSeen(ctx, future, seen.Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := s.IncomingPRStatus(ctx, future, seen.Add(2*time.Hour)); err != nil || ok {
+		t.Fatalf("future opening became valid without corrected evidence: %v %v", ok, err)
+	}
 }

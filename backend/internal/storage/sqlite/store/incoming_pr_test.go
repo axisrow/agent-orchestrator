@@ -10,6 +10,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
+	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
 )
 
 func TestIncomingPRReceiptAcrossRestart(t *testing.T) {
@@ -106,4 +107,51 @@ func TestIncomingPRReceiptAcrossRestart(t *testing.T) {
 	pr.ClosedAtProvider = pr.ObservedAt
 	observe()
 	check(pr.ObservedAt, domain.PRStateClosed, false, empty)
+}
+
+func TestIncomingPRReceiptRejectsFutureOpeningThenAcceptsCorrection(t *testing.T) {
+	ctx := t.Context()
+	s := sqlitetest.MustOpen(t)
+	seedProject(t, s, "repo")
+	session, err := s.CreateSession(ctx, sampleRecord("repo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	observed := time.Date(2026, 8, 2, 2, 3, 4, 123, time.UTC)
+	opened := observed.Add(-time.Hour)
+	const url = "https://github.com/example/repo/pull/42"
+	pr := domain.PullRequest{
+		URL: url, Number: 42, SessionID: session.ID,
+		Provider: "github", Host: "github.com", Repo: "example/repo", ProviderID: "PR_42",
+		HeadSHA: strings.Repeat("a", 40), CreatedAtProvider: observed.Add(time.Hour), UpdatedAt: observed, ObservedAt: observed,
+	}
+	write := func() {
+		t.Helper()
+		if err := s.WriteSCMObservation(ctx, pr, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write()
+	if _, ok, err := s.IncomingPRStatus(ctx, url, observed); err != nil || ok {
+		t.Fatalf("future opening created a receipt: found=%v err=%v", ok, err)
+	}
+	stored, ok, err := s.GetPR(ctx, url)
+	if err != nil || !ok || !stored.CreatedAtProvider.IsZero() {
+		t.Fatalf("future opening persisted as fact: %+v found=%v err=%v", stored, ok, err)
+	}
+	pr.CreatedAtProvider = opened
+	pr.ObservedAt, pr.UpdatedAt = observed.Add(time.Minute), observed.Add(time.Minute)
+	write()
+	check := func() {
+		t.Helper()
+		got, ok, err := s.IncomingPRStatus(ctx, url, pr.ObservedAt)
+		if err != nil || !ok || !got.Deadline.Equal(opened.Add(domain.IncomingPRDecisionWindow)) {
+			t.Fatalf("corrected opening receipt: %+v found=%v err=%v", got, ok, err)
+		}
+	}
+	check()
+	pr.ObservedAt, pr.UpdatedAt = observed.Add(2*time.Minute), observed.Add(2*time.Minute)
+	pr.CreatedAtProvider = observed.Add(time.Hour)
+	write()
+	check()
 }
