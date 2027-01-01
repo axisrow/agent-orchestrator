@@ -82,11 +82,9 @@ type archiveDaemon struct {
 	onPRRead func()
 }
 
-// archiveMutation reports whether a request could change anything. The root
-// command's own telemetry ping, which every ao invocation sends before its
-// command runs, is the one non-read it lets through.
+// The archive preview must use only GET, including during CLI startup.
 func archiveMutation(request string) bool {
-	return !strings.HasPrefix(request, "GET ") && !strings.Contains(request, "/internal/telemetry/")
+	return !strings.HasPrefix(request, "GET ")
 }
 
 func newArchiveDaemon(t *testing.T, fixtures ...archiveFixture) (*archiveDaemon, *httptest.Server) {
