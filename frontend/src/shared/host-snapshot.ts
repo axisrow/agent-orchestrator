@@ -13,6 +13,11 @@ export interface ManualClaudeTarget {
 
 export const isQaShellId = (id: unknown): id is string => typeof id === "string" && /^qa-shell-[a-f0-9]{64}$/.test(id);
 
+export const isShellInputGeneration = (value: unknown): value is string => typeof value === "string" && /^shell-input-[a-f0-9]{64}$/.test(value);
+
+export interface RemoteShellSummary { id: string; inputGeneration?: string }
+export interface RemoteShellInput { shell: string; generation: string }
+
 export interface RemoteInputTarget {
 	session: string;
 	generation: string;
@@ -71,7 +76,7 @@ export interface HostSnapshot {
 	apiVersion: 1;
 	projects: { id: string; name: string }[];
 	sessions: RemoteSessionSummary[];
-	shells?: { id: string }[];
+	shells?: RemoteShellSummary[];
 }
 
 export interface LocalDocker {
@@ -115,7 +120,9 @@ export type SshTask = (target: SshTarget, hostId: string, projectId: string, req
 
 // One opened bridge carries one session's terminal frames in both directions.
 export interface SshTerminalBridge {
-	open(target: SshTarget, sessionId: string, mode?: "manual" | "shell" | "interactive"): Promise<number | null>;
+	open(target: SshTarget, sessionId: string, mode?: "manual" | "shell" | "interactive" | "shell-input"): Promise<number | null>;
+	authorizeShellInput?(target: SshTarget, shellId: string): Promise<boolean>;
+	cancelShellInput?(target: SshTarget): void;
 	send(id: number, frame: string): void;
 	close(id: number): void;
 	/** A null frame means the SSH channel ended; sshFailed is set when ssh itself reported the failure. */

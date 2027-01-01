@@ -44,16 +44,17 @@ const (
 // onExit fires at most once, when the attach loop gives up (runtime dead,
 // attach failure cap) — never on close().
 type attachment struct {
-	id           string
-	handle       ports.RuntimeHandle
-	bound        ports.FencedRuntimeRef
-	inputContext context.Context // nil keeps ordinary local drain behavior; remote grant cancellation discards queued input
-	passive      bool            // never send or apply a PTY grid
-	src          Source
-	log          *slog.Logger
-	onOpen       func()
-	onData       func(data []byte)
-	onExit       func()
+	id             string
+	handle         ports.RuntimeHandle
+	bound          ports.FencedRuntimeRef
+	inputContext   context.Context // nil keeps ordinary local drain behavior; remote grant cancellation discards queued input
+	passive        bool            // never send or apply a PTY grid
+	noPendingInput bool            // standalone grant: no input buffer or replay before ready
+	src            Source
+	log            *slog.Logger
+	onOpen         func()
+	onData         func(data []byte)
+	onExit         func()
 	// lockInput takes the terminal's write fence (see Manager.lockInputFence);
 	// nil means unfenced.
 	lockInput func() (unlock func())
@@ -280,6 +281,11 @@ func (a *attachment) writeLeased(p []byte, release func()) error {
 	}
 	pty := a.pty
 	if pty == nil || !a.inputReady {
+		if a.noPendingInput {
+			a.mu.Unlock()
+			releaseInput(release)
+			return errors.New("terminal: standalone attachment not ready")
+		}
 		a.pendingInput = append(a.pendingInput, pendingInput{data: chunk, release: release})
 		a.mu.Unlock()
 		return nil
@@ -323,7 +329,7 @@ func (a *attachment) size() (rows, cols uint16) {
 // here; the replay (Resize) converges the late case.
 func (a *attachment) setPTY(p ports.Stream) bool {
 	a.mu.Lock()
-	if a.closed || a.exited {
+	if a.closed || a.exited || (a.noPendingInput && !a.inputAllowed()) {
 		a.mu.Unlock()
 		return false
 	}
@@ -335,6 +341,20 @@ func (a *attachment) setPTY(p ports.Stream) bool {
 		a.opened = true
 	}
 	onOpen := a.onOpen
+	if a.noPendingInput {
+		// Standalone input is ready before the opened ACK. Never replay data
+		// gathered before this exact stream became ready, even if a future
+		// caller bypasses the standalone admission filter.
+		pending := a.pendingInput
+		a.pendingInput = nil
+		a.inputReady = true
+		a.mu.Unlock()
+		releasePendingInput(pending)
+		if shouldOpen && onOpen != nil {
+			onOpen()
+		}
+		return true
+	}
 	a.mu.Unlock()
 	if rows > 0 && cols > 0 {
 		_ = p.Resize(rows, cols)

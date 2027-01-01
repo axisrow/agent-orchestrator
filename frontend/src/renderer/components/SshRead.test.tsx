@@ -233,3 +233,25 @@ it("shows a disconnected host's own safe diagnostic in Details without attaching
  expect(within(row as HTMLElement).getByText(details)).toBeInTheDocument();
  expect(within(screen.getByRole("button",{name:"Other"}).closest("[data-ssh-host-id]")! as HTMLElement).queryByText(details)).not.toBeInTheDocument();
 });
+
+it("allows only one explicit Windows shell warning per verified attachment and returns to read-only", async () => {
+	const inputGeneration="shell-input-"+"b".repeat(64), authorizeShellInput=vi.fn(async()=>true), cancelShellInput=vi.fn();
+	const snap={...snapshot,shells:[{id:shellId,inputGeneration}]};
+	const original=window.ao;
+	try {
+		vi.stubGlobal("ao",{...original,sshTerminal:{...original?.sshTerminal,authorizeShellInput,cancelShellInput}});
+		useSshRead.setState({current:{target,snapshot:snap,checkedAt:1}});
+		render(<SshProjects hostId={hostId} session={shellId}/>);
+		expect(authorizeShellInput).not.toHaveBeenCalled();
+		expect(screen.getByText("Read-only view of this session's terminal. Typing is disabled.")).toBeInTheDocument();
+		fireEvent.click(screen.getByRole("button",{name:"Enable input"}));
+		expect(await screen.findByRole("button",{name:"Disable input"})).toBeInTheDocument();
+		expect(authorizeShellInput).toHaveBeenCalledExactlyOnceWith(target,shellId);
+		expect(screen.queryByRole("button",{name:"Enable input"})).not.toBeInTheDocument();
+		fireEvent.click(screen.getByRole("button",{name:"Disable input"}));
+		expect(screen.getByText("Read-only view of this session's terminal. Typing is disabled.")).toBeInTheDocument();
+		expect(screen.queryByRole("button",{name:"Enable input"})).not.toBeInTheDocument();
+		expect(cancelShellInput).toHaveBeenCalledWith(target);
+		expect(authorizeShellInput).toHaveBeenCalledTimes(1);
+	} finally {vi.unstubAllGlobals();}
+});

@@ -193,8 +193,10 @@ const api = {
 	forgetSshHost: (target: SshTarget, hostId: string) => ipcRenderer.invoke("local-ssh:forget", target, hostId) as Promise<boolean>,
 	sshHostFailure: (target: SshTarget) => ipcRenderer.invoke("local-ssh:failure", target) as Promise<SshHostFailure | null>,
 	sshTerminal: {
-		open: (target: SshTarget, sessionId: string, mode?: "manual" | "shell" | "interactive") =>
+		open: (target: SshTarget, sessionId: string, mode?: "manual" | "shell" | "interactive" | "shell-input") =>
 			ipcRenderer.invoke("local-ssh:terminal", target, sessionId, mode) as Promise<number | null>,
+		authorizeShellInput: (target: SshTarget, shellId: string) => ipcRenderer.invoke("local-ssh:shell-input-authorize", target, shellId) as Promise<boolean>,
+		cancelShellInput: (target: SshTarget) => ipcRenderer.send("local-ssh:shell-input-cancel", target),
 		send: (id: number, frame: string) => {
 			ipcRenderer.send("local-ssh:terminal:send", id, frame);
 		},

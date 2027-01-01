@@ -55,3 +55,12 @@ it("retains confirmed manual launch, manual reconnect and live interactive only"
  expect(rows[2]?.interactive?.session).toBe("s3");
  expect(rows[3]?.interactive).toBeUndefined();
 });
+
+it("retains only a valid standalone shell input generation and drops malformed capability fields", () => {
+	const id = "qa-shell-" + "a".repeat(64), inputGeneration = "shell-input-" + "b".repeat(64);
+	const base = { hostId, apiVersion: 1, projects: [], sessions: [] };
+	expect(verifiedSnapshot(JSON.stringify({...base,shells:[{id,inputGeneration,handle:"PRIVATE"}]}), hostId).shells).toEqual([{id,inputGeneration}]);
+	for (const bad of [null, "", "shell-input-"+"B".repeat(64), "PRIVATE", {token:inputGeneration}]) {
+		expect(verifiedSnapshot(JSON.stringify({...base,shells:[{id,inputGeneration:bad}]}),hostId).shells).toEqual([{id}]);
+	}
+});

@@ -1,4 +1,4 @@
-import { isQaShellId, hasRemoteWorkerAuthority, remoteWorkerEnded, remoteActivityStates, remoteSessionStatuses, remoteReadinessStates, remoteProvisionStates, type RemoteSessionState, type HostSnapshot } from "../shared/host-snapshot";
+import { isQaShellId, isShellInputGeneration, hasRemoteWorkerAuthority, remoteWorkerEnded, remoteActivityStates, remoteSessionStatuses, remoteReadinessStates, remoteProvisionStates, type RemoteSessionState, type HostSnapshot } from "../shared/host-snapshot";
 
 function field(value: unknown): string {
 	if (typeof value !== "string" || !value.trim() || value.length > 512 || /[\p{Cc}\p{Cf}]/u.test(value)) {
@@ -55,7 +55,7 @@ export function verifiedSnapshot(raw: string, expected?: string): HostSnapshot {
 		throw new Error("Unverified QA shell");
 	}
 	return {
-		...(data.shells?.length ? { shells: data.shells.map(shell => ({ id: shell.id })) } : {}),
+		...(data.shells?.length ? { shells: data.shells.map(shell => ({ id: shell.id, ...(isShellInputGeneration(shell.inputGeneration) && { inputGeneration: shell.inputGeneration }) })) } : {}),
 		hostId, apiVersion: 1,
 		...(data.endpointAgent === "claude-code" && { endpointAgent: data.endpointAgent }),
 		...(typeof data.taskProject === "string" && data.projects.some(p => p.id === data.taskProject) && { taskProject: field(data.taskProject) }),
