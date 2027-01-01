@@ -537,7 +537,7 @@ func TestEndpointCatalogProtocolFoundation(t *testing.T) {
 				} else if req.Header.Get("x-api-key") != token || req.Header.Get("Authorization") != "" {
 					t.Error("wrong header-only fixture authentication")
 				}
-				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"data":[{"id":"fixture-model"},{"id":"fixture-model"}]}`)), Header: make(http.Header)}, nil
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"data":[{"id":"fixture-model"},{"id":"fixture-model"}]}`)), Header: make(http.Header)}, nil
 			})}}
 			ids, err := s.ListModels(t.Context(), tc.agent, Input{Profile: Profile{BaseURL: tc.base, AuthStyle: tc.style}, APIKey: token, StorageMode: CredentialModeSession})
 			if err != nil || requests != 1 || !slices.Equal(ids, []string{"fixture-model"}) {
