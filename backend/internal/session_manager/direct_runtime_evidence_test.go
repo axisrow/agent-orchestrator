@@ -19,6 +19,33 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
 )
 
+// directEvidenceSeedStore uses the actual store allocator and persists the
+// runtime handle only after the allocated session ID is known.
+type directEvidenceSeedStore interface {
+	CreateSession(context.Context, domain.SessionRecord) (domain.SessionRecord, error)
+	UpdateSession(context.Context, domain.SessionRecord) error
+	GetSession(context.Context, domain.SessionID) (domain.SessionRecord, bool, error)
+}
+
+func seedDirectEvidenceSession(t *testing.T, st directEvidenceSeedStore, seed domain.SessionRecord) domain.SessionRecord {
+	t.Helper()
+	created, err := st.CreateSession(t.Context(), seed)
+	if err != nil || created.ID == "" {
+		t.Fatalf("allocate direct fixture session: id=%q err=%v", created.ID, err)
+	}
+	created.Metadata.RuntimeHandleID = string(created.ID)
+	if err := st.UpdateSession(t.Context(), created); err != nil {
+		t.Fatalf("bind allocated runtime handle: %v", err)
+	}
+	persisted, found, err := st.GetSession(t.Context(), created.ID)
+	if err != nil || !found || persisted.ID != created.ID || persisted.Metadata.RuntimeHandleID != string(created.ID) ||
+		persisted.Metadata.RuntimeLaunchID != seed.Metadata.RuntimeLaunchID || persisted.Metadata.AgentSessionID != seed.Metadata.AgentSessionID ||
+		persisted.Metadata.AgentSessionIDLaunchID != seed.Metadata.AgentSessionIDLaunchID || persisted.Metadata.Prompt != seed.Metadata.Prompt {
+		t.Fatalf("persisted fixture identity mismatch: %+v found=%v err=%v", persisted, found, err)
+	}
+	return persisted
+}
+
 // Exercise real ConPTY registry resolution, SQLite, startup reconciliation,
 // the daemon's periodic reaper and the unavailable-session Resume retry.
 // No PTY host/provider is spawned, and no existing AO paths are read.
@@ -48,24 +75,23 @@ func TestDirectRegistryMissingStartupReaperAndResumePreserveNativeIdentity(t *te
 	if err := st.UpsertProject(ctx, domain.ProjectRecord{ID: "mer", Path: "/repo", Config: testRoleAgents(), RegisteredAt: now}); err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range []domain.SessionID{"mer-idle", "mer-active"} {
+	ids := map[string]domain.SessionID{}
+	for _, label := range []string{"mer-idle", "mer-active"} {
 		state := domain.ActivityIdle
-		if id == "mer-active" {
+		if label == "mer-active" {
 			state = domain.ActivityActive
 		}
-		launch := "launch-" + string(id)
-		_, err := st.CreateSession(ctx, domain.SessionRecord{
-			ID: id, ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode, Mode: domain.SessionModeTUI,
+		launch := "launch-" + label
+		created := seedDirectEvidenceSession(t, st, domain.SessionRecord{
+			ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode, Mode: domain.SessionModeTUI,
 			Activity:      domain.Activity{State: state, LastActivityAt: now.Add(-time.Hour)},
 			FirstSignalAt: now, CreatedAt: now, UpdatedAt: now,
-			Metadata: domain.SessionMetadata{WorkspacePath: "/ws/" + string(id), Branch: "ao/" + string(id),
-				RuntimeHandleID: string(id), RuntimeLaunchID: launch, AgentSessionID: "native-" + string(id), AgentSessionIDLaunchID: launch,
+			Metadata: domain.SessionMetadata{WorkspacePath: "/ws/" + label, Branch: "ao/" + label,
+				RuntimeLaunchID: launch, AgentSessionID: "native-" + label, AgentSessionIDLaunchID: launch,
 				Prompt: "historical task must never be replayed"},
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if alive, err := runtime.IsAlive(ctx, ports.RuntimeHandle{ID: string(id)}); alive || err != nil {
+		ids[label] = created.ID
+		if alive, err := runtime.IsAlive(ctx, ports.RuntimeHandle{ID: string(created.ID)}); alive || err != nil {
 			t.Fatalf("legacy absence control = %v, %v", alive, err)
 		}
 	}
@@ -74,30 +100,35 @@ func TestDirectRegistryMissingStartupReaperAndResumePreserveNativeIdentity(t *te
 	// Exited+released. Only its exact durable recovery marker distinguishes
 	// it from a deliberately stopped session. Keep that marker across failed
 	// explicit Resume attempts; do not authorize an automatic launch.
-	for _, id := range []domain.SessionID{"mer-historical", "mer-deliberate", "mer-aged", "mer-unreleased"} {
-		launch := "launch-" + string(id)
+	for _, label := range []string{"mer-historical", "mer-deliberate", "mer-aged", "mer-unreleased"} {
+		launch := "launch-" + label
 		lastActivity := now.Add(-time.Hour)
-		if id == "mer-aged" {
+		if label == "mer-unreleased" {
+			// This exit is inside the actual retry window: due=0 must be
+			// caused by the new evidence fence, not an already-aged row.
+			lastActivity = now.Add(-time.Minute)
+		}
+		if label == "mer-aged" {
 			lastActivity = now.Add(-25 * time.Hour)
 		}
-		created := lastActivity.Add(-time.Hour)
-		if _, err := st.CreateSession(ctx, domain.SessionRecord{
-			ID: id, ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode, Mode: domain.SessionModeTUI,
-			Activity: domain.Activity{State: domain.ActivityExited, LastActivityAt: lastActivity}, FirstSignalAt: created, CreatedAt: created, UpdatedAt: now,
-			Metadata: domain.SessionMetadata{WorkspacePath: "/ws/" + string(id), Branch: "ao/" + string(id), RuntimeHandleID: string(id), RuntimeLaunchID: launch, AgentSessionID: "native-" + string(id), AgentSessionIDLaunchID: launch, Prompt: "historical task must never be replayed"},
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if id != "mer-unreleased" {
+		createdAt := lastActivity.Add(-time.Hour)
+		created := seedDirectEvidenceSession(t, st, domain.SessionRecord{
+			ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode, Mode: domain.SessionModeTUI,
+			Activity: domain.Activity{State: domain.ActivityExited, LastActivityAt: lastActivity}, FirstSignalAt: createdAt, CreatedAt: createdAt, UpdatedAt: now,
+			Metadata: domain.SessionMetadata{WorkspacePath: "/ws/" + label, Branch: "ao/" + label, RuntimeLaunchID: launch, AgentSessionID: "native-" + label, AgentSessionIDLaunchID: launch, Prompt: "historical task must never be replayed"},
+		})
+		id := created.ID
+		ids[label] = id
+		if label != "mer-unreleased" {
 			if applied, err := st.SetSessionRuntimeReleased(ctx, id, launch); err != nil || !applied {
 				t.Fatalf("seed release %s: %v %v", id, applied, err)
 			}
 		}
-		if id == "mer-historical" || id == "mer-aged" {
+		if label == "mer-historical" || label == "mer-aged" {
 			if err := os.MkdirAll(filepath.Join(dataDir, "startup-interrupted"), 0o700); err != nil {
 				t.Fatal(err)
 			}
-			marker, err := json.Marshal(interruptedRecoveryIntent{CreatedAt: created, LaunchID: launch, LastActivityAt: lastActivity})
+			marker, err := json.Marshal(interruptedRecoveryIntent{CreatedAt: created.CreatedAt, LaunchID: launch, LastActivityAt: created.Activity.LastActivityAt})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -118,12 +149,13 @@ func TestDirectRegistryMissingStartupReaperAndResumePreserveNativeIdentity(t *te
 	if err := reaper.New(lcm, st, runtime, reaper.Config{}).Tick(ctx); err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range []domain.SessionID{"mer-idle", "mer-active"} {
+	for _, label := range []string{"mer-idle", "mer-active"} {
+		id := ids[label]
 		want := domain.ActivityIdle
-		if id == "mer-active" {
+		if label == "mer-active" {
 			want = domain.ActivityActive
 		}
-		launch := "launch-" + string(id)
+		launch := "launch-" + label
 		if _, err := m.ResumeAgentWithMode(ctx, id); !errors.Is(err, ports.ErrRuntimeProbeInconclusive) {
 			t.Fatalf("unavailable Resume must not relaunch: %v", err)
 		}
@@ -131,53 +163,53 @@ func TestDirectRegistryMissingStartupReaperAndResumePreserveNativeIdentity(t *te
 		if err != nil || !found {
 			t.Fatalf("read preserved session %s: %v", id, err)
 		}
-		if rec.IsTerminated || rec.Activity.State != want || rec.Metadata.RuntimeReleasedLaunchID != "" || rec.Metadata.RuntimeHandleID != string(id) || rec.Metadata.RuntimeLaunchID != launch || rec.Metadata.AgentSessionID != "native-"+string(id) || rec.Metadata.AgentSessionIDLaunchID != launch || rec.Metadata.Prompt != "historical task must never be replayed" || m.SessionStatusReadiness(rec) != "unavailable" {
+		if rec.IsTerminated || rec.Activity.State != want || rec.Metadata.RuntimeReleasedLaunchID != "" || rec.Metadata.RuntimeHandleID != string(id) || rec.Metadata.RuntimeLaunchID != launch || rec.Metadata.AgentSessionID != "native-"+label || rec.Metadata.AgentSessionIDLaunchID != launch || rec.Metadata.Prompt != "historical task must never be replayed" || m.SessionStatusReadiness(rec) != "unavailable" {
 			t.Fatalf("preserved session changed: %+v", rec)
 		}
 		if _, err := os.Stat(filepath.Join(dataDir, "startup-interrupted", string(id))); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("unknown runtime unexpectedly reserved automatic recovery: %v", err)
 		}
 	}
-	old, found, err := st.GetSession(ctx, "mer-historical")
+	old, found, err := st.GetSession(ctx, ids["mer-historical"])
 	if err != nil || !found || !m.interruptedRecoveryIntentMatches(old) || m.interruptedRecovery(old) || m.dueLaunchAttempt(old) != 0 || m.SessionStatusReadiness(old) != "unavailable" {
 		t.Fatalf("historical recovery not fenced: %+v found=%v err=%v", old, found, err)
 	}
-	markerPath := filepath.Join(dataDir, "startup-interrupted", "mer-historical")
+	markerPath := filepath.Join(dataDir, "startup-interrupted", string(ids["mer-historical"]))
 	marker, err := os.ReadFile(markerPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for range 2 {
-		if _, err := m.ResumeAgentWithMode(ctx, "mer-historical"); !errors.Is(err, ports.ErrPersistedSessionRuntimeUnproven) {
+		if _, err := m.ResumeAgentWithMode(ctx, ids["mer-historical"]); !errors.Is(err, ports.ErrPersistedSessionRuntimeUnproven) {
 			t.Fatalf("historical Resume = %v", err)
 		}
 		if after, err := os.ReadFile(markerPath); err != nil || string(after) != string(marker) {
 			t.Fatal("failed Resume cleared the exact recovery marker")
 		}
 	}
-	old, found, err = st.GetSession(ctx, "mer-historical")
-	if err != nil || !found || old.IsTerminated || old.Activity.State != domain.ActivityExited || old.Metadata.RuntimeReleasedLaunchID != "launch-mer-historical" || old.Metadata.RuntimeLaunchID != "launch-mer-historical" || old.Metadata.AgentSessionID != "native-mer-historical" || old.Metadata.AgentSessionIDLaunchID != old.Metadata.RuntimeLaunchID || m.dueLaunchAttempt(old) != 0 {
+	old, found, err = st.GetSession(ctx, ids["mer-historical"])
+	if err != nil || !found || old.IsTerminated || old.Activity.State != domain.ActivityExited || old.Metadata.RuntimeHandleID != string(ids["mer-historical"]) || old.Metadata.RuntimeReleasedLaunchID != "launch-mer-historical" || old.Metadata.RuntimeLaunchID != "launch-mer-historical" || old.Metadata.AgentSessionID != "native-mer-historical" || old.Metadata.AgentSessionIDLaunchID != old.Metadata.RuntimeLaunchID || m.dueLaunchAttempt(old) != 0 {
 		t.Fatalf("historical identity changed: %+v err=%v", old, err)
 	}
 	// Markerless and aged historical rows are indistinguishable from an
 	// ordinary release. This test preserves the old explicit affordance; it
 	// does NOT prove that any such row was deliberately stopped.
-	stopped, found, err := st.GetSession(ctx, "mer-deliberate")
+	stopped, found, err := st.GetSession(ctx, ids["mer-deliberate"])
 	if err != nil || !found || m.interruptedRecoveryIntentMatches(stopped) || m.SessionStatusReadiness(stopped) != "ready" || m.dueLaunchAttempt(stopped) != 0 {
 		t.Fatalf("deliberate released row changed: %+v err=%v", stopped, err)
 	}
 	if handled, err := m.verifyInterruptedDirectRuntimeStopped(ctx, stopped); handled || err != nil {
 		t.Fatalf("new historical gate wrongly covers ordinary deliberate release: %v %v", handled, err)
 	}
-	aged, found, err := st.GetSession(ctx, "mer-aged")
+	aged, found, err := st.GetSession(ctx, ids["mer-aged"])
 	if err != nil || !found || m.interruptedRecoveryIntentMatches(aged) || m.SessionStatusReadiness(aged) != "ready" || m.dueLaunchAttempt(aged) != 0 {
 		t.Fatalf("aged marker unexpectedly reclassified: %+v err=%v", aged, err)
 	}
 	// The old startup would release an already-Exited, unreleased missing
 	// runtime, suppressing the ordinary retry. We must not introduce a new
 	// automatic retry merely because strict observation leaves that row intact.
-	unreleased, found, err := st.GetSession(ctx, "mer-unreleased")
-	if err != nil || !found || unreleased.Metadata.RuntimeReleasedLaunchID != "" || !launchRetryEligible(unreleased) || !m.directRuntimeEvidenceUnproven(unreleased) || m.dueLaunchAttempt(unreleased) != 0 {
+	unreleased, found, err := st.GetSession(ctx, ids["mer-unreleased"])
+	if err != nil || !found || unreleased.Metadata.RuntimeReleasedLaunchID != "" || !launchRetryEligible(unreleased) || unreleased.ProvisionAttempts != nil || unreleased.Activity.LastActivityAt.IsZero() || m.clock().Sub(unreleased.Activity.LastActivityAt) > launchRestartWindow || !m.directRuntimeEvidenceUnproven(unreleased) || m.dueLaunchAttempt(unreleased) != 0 {
 		t.Fatalf("markerless newly observed uncertainty could retry: %+v err=%v", unreleased, err)
 	}
 	if _, err := m.resumeAgentWithOperation(ctx, unreleased.ID, false, "launch retry", false); !errors.Is(err, ports.ErrPersistedSessionRuntimeUnproven) {
@@ -213,14 +245,21 @@ func TestAutomaticDirectRetryRechecksRegistryAfterPositiveStartup(t *testing.T) 
 		return "", 0, errors.New("unexpected fixture spawn")
 	}})
 	t.Cleanup(func() { ptyregistry.SetRunFilePath("") })
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	launch := "launch-race"
+	if err := st.UpsertProject(ctx, domain.ProjectRecord{ID: "mer", Path: "/repo", Config: testRoleAgents(), RegisteredAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	created := seedDirectEvidenceSession(t, st, domain.SessionRecord{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode, Mode: domain.SessionModeTUI,
+		Activity: domain.Activity{State: domain.ActivityExited, LastActivityAt: now}, FirstSignalAt: now, CreatedAt: now, UpdatedAt: now,
+		Metadata: domain.SessionMetadata{WorkspacePath: "/ws/race", Branch: "ao/race", RuntimeLaunchID: launch, AgentSessionID: "native-race", AgentSessionIDLaunchID: launch, Prompt: "never replay this task"},
+	})
+	id := created.ID
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	now := time.Now().UTC().Truncate(time.Millisecond)
-	id := domain.SessionID("mer-race")
-	launch := "launch-race"
 	entry := ptyregistry.Entry{SessionID: string(id), LaunchID: launch, PtyHostPID: os.Getpid(), PipePath: ln.Addr().String(), RegisteredAt: now.Format(time.RFC3339)}
 	data, err := json.Marshal([]ptyregistry.Entry{entry})
 	if err != nil {
@@ -258,15 +297,6 @@ func TestAutomaticDirectRetryRechecksRegistryAfterPositiveStartup(t *testing.T) 
 		_, err = conn.Write(frame)
 		done <- err
 	}()
-	if err := st.UpsertProject(ctx, domain.ProjectRecord{ID: "mer", Path: "/repo", Config: testRoleAgents(), RegisteredAt: now}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st.CreateSession(ctx, domain.SessionRecord{ID: id, ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode, Mode: domain.SessionModeTUI,
-		Activity: domain.Activity{State: domain.ActivityExited, LastActivityAt: now}, FirstSignalAt: now, CreatedAt: now, UpdatedAt: now,
-		Metadata: domain.SessionMetadata{WorkspacePath: "/ws/race", Branch: "ao/race", RuntimeHandleID: string(id), RuntimeLaunchID: launch, AgentSessionID: "native-race", AgentSessionIDLaunchID: launch, Prompt: "never replay this task"},
-	}); err != nil {
-		t.Fatal(err)
-	}
 	ws := &fakeWorkspace{}
 	m := New(Deps{Runtime: rt, Agents: singleAgent{agent: launchArgvAgent{argv: []string{"fixture"}}}, Workspace: ws, Store: st, Messenger: &fakeMessenger{}, Lifecycle: lifecycle.New(st, nil), DataDir: t.TempDir()})
 	rec, found, err := st.GetSession(ctx, id)
@@ -295,7 +325,7 @@ func TestAutomaticDirectRetryRechecksRegistryAfterPositiveStartup(t *testing.T) 
 		t.Fatalf("fresh automatic Resume: %v", err)
 	}
 	current, found, err := st.GetSession(ctx, id)
-	if err != nil || !found || current.Metadata.RuntimeLaunchID != launch || current.Metadata.AgentSessionID != "native-race" || current.Metadata.RuntimeReleasedLaunchID != "" || !m.directRuntimeEvidenceUnproven(current) || m.dueLaunchAttempt(current) != 0 || spawns != 0 || len(ws.restoreConfigs) != 0 {
+	if err != nil || !found || current.Metadata.RuntimeHandleID != string(id) || current.Metadata.RuntimeLaunchID != launch || current.Metadata.AgentSessionID != "native-race" || current.Metadata.RuntimeReleasedLaunchID != "" || !m.directRuntimeEvidenceUnproven(current) || m.dueLaunchAttempt(current) != 0 || spawns != 0 || len(ws.restoreConfigs) != 0 {
 		t.Fatalf("race changed generation or spawned: %+v err=%v spawns=%d", current, err, spawns)
 	}
 }

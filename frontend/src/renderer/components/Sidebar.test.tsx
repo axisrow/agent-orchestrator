@@ -28,6 +28,7 @@ import {
 import { agentReadinessQueryKey } from "../hooks/useAgentReadinessQuery";
 import { agentReadiness } from "../test/agent-readiness-fixtures";
 import { sessionInterfaceTransitionStatus } from "../test/interface-transition-fixtures";
+import { ShellProvider } from "../lib/shell-context";
 import { useSshRead } from "../stores/ssh-read";
 import { useSshHostView } from "../stores/ssh-host-view";
 import { useUiStore } from "../stores/ui-store";
@@ -573,6 +574,62 @@ afterEach(() => {
 });
 
 describe("Sidebar", () => {
+	it("reloads the persisted SSH host list when a ready daemon is replaced without resetting a pending connect", async () => {
+		const hostId = "h_01234567-1234-1234-1234-123456789abc";
+		const entry = { host: "192.0.2.10", port: 22, user: "fixture", profile: "pilot" as const, hostId, label: "Restarted host" };
+		const list = vi.fn().mockResolvedValueOnce(null).mockResolvedValue([entry]);
+		const pending = Promise.withResolvers<null>();
+		const read = vi.fn(() => pending.promise);
+		const original = window.ao;
+		window.ao = { ...original!, listSshHosts: list, readSshHost: read };
+		const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		const noop = vi.fn().mockResolvedValue(undefined);
+		const tree = (pid: number, port: number, state: "ready" | "stopped" = "ready") => (
+			<QueryClientProvider client={queryClient}>
+				<TooltipProvider>
+					<ShellProvider value={{ daemonStatus: { state, pid, port }, workspaceStartupState: "ready", createProject: noop, cloneProject: noop, initializeProjectRepository: noop, openRemoteProjectSettings: noop }}>
+						<SidebarProvider defaultOpen>
+							<Sidebar workspaces={[workspace]} onCloneProject={noop} onCreateProject={noop} onInitializeProject={noop} onRemoveProject={noop} onCreateRemoteProject={noop} onInitializeRemoteProject={noop} />
+						</SidebarProvider>
+					</ShellProvider>
+				</TooltipProvider>
+			</QueryClientProvider>
+		);
+		try {
+			const view = render(tree(123, 3001));
+			await waitFor(() => expect(list).toHaveBeenCalledTimes(1));
+			expect(screen.queryByText("Restarted host")).not.toBeInTheDocument();
+			view.rerender(tree(123, 3001));
+			expect(list).toHaveBeenCalledTimes(1);
+			view.rerender(tree(456, 3002));
+			await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+			expect(await screen.findByText("Restarted host")).toBeInTheDocument();
+			expect(screen.getByText(workspace.name)).toBeInTheDocument();
+			view.rerender(tree(456, 3002));
+			expect(list).toHaveBeenCalledTimes(2);
+
+			fireEvent.click(screen.getByRole("button", { name: /^Connect$/ }));
+			expect(read).toHaveBeenCalledTimes(1);
+			expect(screen.getByRole("button", { name: /^Connect$/ })).toBeDisabled();
+			view.rerender(tree(789, 3003));
+			await waitFor(() => expect(list).toHaveBeenCalledTimes(3));
+			expect(screen.getByRole("button", { name: /^Connect$/ })).toBeDisabled();
+			fireEvent.click(screen.getByRole("button", { name: /^Connect$/ }));
+			expect(read).toHaveBeenCalledTimes(1);
+			await act(async () => { pending.resolve(null); await pending.promise; });
+
+			view.rerender(tree(789, 3003, "stopped"));
+			expect(list).toHaveBeenCalledTimes(3);
+			view.rerender(tree(790, 3003));
+			await waitFor(() => expect(list).toHaveBeenCalledTimes(4));
+			view.rerender(tree(790, 3003));
+			expect(list).toHaveBeenCalledTimes(4);
+		} finally {
+			window.ao = original;
+			pending.resolve(null);
+		}
+	});
+
 	it("collapses local SSH host parent independently from its remote sibling", () => {
 		const hostId = "h_01234567-1234-1234-1234-123456789abc";
 		const target = { host: "192.0.2.10", port: 22, user: "fixture", profile: "pilot" as const };

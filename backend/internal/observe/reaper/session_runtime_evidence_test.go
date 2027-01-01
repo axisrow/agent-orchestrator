@@ -9,7 +9,6 @@ import (
 )
 
 type directEvidenceRuntime struct {
-	fakeRuntime
 	facts                                   ports.RuntimeFacts
 	err                                     error
 	ref                                     ports.FencedRuntimeRef
