@@ -29,7 +29,11 @@ func TestRepairForeignHome_ResetsForeignSandbox(t *testing.T) {
 		t.Skip("platform cannot resolve the account home (pure-Go user database)")
 	}
 	t.Setenv("HOME", foreignSandboxHome)
-	previous, repaired := RepairForeignHome()
+	t.Setenv("AO_QA_PREVIEW_HOME", "")
+	previous, repaired, err := RepairForeignHome()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !repaired {
 		t.Fatalf("RepairForeignHome reported no repair for HOME=%q", foreignSandboxHome)
 	}
@@ -47,7 +51,10 @@ func TestRepairForeignHome_KeepsAccountHome(t *testing.T) {
 		t.Skip("platform cannot resolve the account home (pure-Go user database)")
 	}
 	t.Setenv("HOME", accountHome)
-	if _, repaired := RepairForeignHome(); repaired {
+	t.Setenv("AO_QA_PREVIEW_HOME", "")
+	if _, repaired, err := RepairForeignHome(); err != nil {
+		t.Fatal(err)
+	} else if repaired {
 		t.Fatalf("RepairForeignHome repaired a HOME already at the account home %q", accountHome)
 	}
 }
@@ -57,7 +64,11 @@ func TestRepairForeignHome_FillsMissingHome(t *testing.T) {
 		t.Skip("platform cannot resolve the account home (pure-Go user database)")
 	}
 	t.Setenv("HOME", "")
-	previous, repaired := RepairForeignHome()
+	t.Setenv("AO_QA_PREVIEW_HOME", "")
+	previous, repaired, err := RepairForeignHome()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !repaired {
 		t.Fatal("RepairForeignHome did not fill an absent HOME")
 	}
@@ -66,6 +77,109 @@ func TestRepairForeignHome_FillsMissingHome(t *testing.T) {
 	}
 	if os.Getenv("HOME") != RealUserHome() {
 		t.Fatalf("process HOME = %q, want %q", os.Getenv("HOME"), RealUserHome())
+	}
+}
+
+func TestShouldRepairForeignHomeRequiresIsolatedQAIdentity(t *testing.T) {
+	root := t.TempDir()
+	account := filepath.Join(root, "account")
+	qa := filepath.Join(root, "qa")
+	nested := filepath.Join(account, "nested")
+	for _, dir := range []string{account, qa, nested} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	alias := filepath.Join(root, "account-alias")
+	if err := os.Symlink(account, alias); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name, current, explicit, account string
+		wantRepair                       bool
+		wantErr                          bool
+	}{
+		{name: "valid isolated preview", current: qa, explicit: qa, account: account},
+		{name: "ordinary foreign HOME keeps the #248 repair", current: qa, account: account, wantRepair: true},
+		{name: "preview marker does not match HOME", current: account, explicit: qa, account: account, wantErr: true},
+		{name: "malformed preview marker fails closed", current: qa, explicit: " ", account: account, wantErr: true},
+		{name: "nested preview home fails closed", current: nested, explicit: nested, account: account, wantErr: true},
+		{name: "symlink alias fails closed", current: alias, explicit: alias, account: account, wantErr: true},
+		{name: "missing OS identity home fails closed", current: qa, explicit: qa, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repair, err := shouldRepairForeignHome(tt.current, tt.explicit, tt.account)
+			if (err != nil) != tt.wantErr || repair != tt.wantRepair {
+				t.Fatalf("shouldRepairForeignHome() = (%t, %v), want repair=%t error=%t", repair, err, tt.wantRepair, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestPathIsOutsideRequiresDisjointPhysicalDirectories(t *testing.T) {
+	root := t.TempDir()
+	account := filepath.Join(root, "account")
+	nested := filepath.Join(account, "nested")
+	preview := filepath.Join(root, "preview")
+	for _, dir := range []string{nested, preview} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	alias := filepath.Join(root, "alias")
+	if err := os.Symlink(account, alias); err != nil {
+		t.Fatal(err)
+	}
+	for _, pair := range [][2]string{
+		{account, alias},
+		{alias, account},
+		{account, filepath.Join(alias, "nested")},
+		{alias, nested},
+		{account, filepath.Join(root, "missing")},
+		{filepath.Join(root, "missing"), preview},
+	} {
+		if pathIsOutside(pair[0], pair[1]) {
+			t.Fatalf("physical alias or unknown directory accepted: %q, %q", pair[0], pair[1])
+		}
+	}
+	if !pathIsOutside(account, preview) || !pathIsOutside(preview, account) {
+		t.Fatal("disjoint directories refused")
+	}
+	if !qaPreviewHomeIsolated(preview, account, preview) {
+		t.Fatal("disjoint Preview HOME refused")
+	}
+
+	// On a case-insensitive filesystem, this spelling resolves to the same
+	// directory without a symlink. On a case-sensitive filesystem it does
+	// not exist yet; a distinct directory must not be mistaken for an alias.
+	caseAlias := filepath.Join(root, "ACCOUNT")
+	info, err := os.Stat(caseAlias)
+	if err == nil {
+		accountInfo, err := os.Stat(account)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !os.SameFile(accountInfo, info) {
+			t.Fatal("unexpected distinct existing directory in fixture")
+		}
+		if qaPreviewHomeIsolated(caseAlias, account, caseAlias) || qaPreviewHomeIsolated(account, caseAlias, account) {
+			t.Fatal("case-insensitive account alias accepted")
+		}
+		nestedAlias := filepath.Join(caseAlias, "nested")
+		if qaPreviewHomeIsolated(nestedAlias, account, nestedAlias) || qaPreviewHomeIsolated(account, nestedAlias, account) {
+			t.Fatal("case-insensitive nested alias accepted")
+		}
+	} else if os.IsNotExist(err) {
+		if err := os.Mkdir(caseAlias, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if !qaPreviewHomeIsolated(caseAlias, account, caseAlias) {
+			t.Fatal("distinct case-sensitive directory refused")
+		}
+	} else {
+		t.Fatal(err)
 	}
 }
 
