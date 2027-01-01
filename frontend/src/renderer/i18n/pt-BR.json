@@ -2621,6 +2621,7 @@
 	"endpoint.failed": "Falha ao carregar. Seleção preservada.",
 	"endpoint.vault": "Desbloqueie o chaveiro do host ou ative o Secret Service.",
 	"endpoint.invalid": "Confira a URL, os modelos, as atribuições e os limites de contexto e compactação.",
+	"endpoint.baseUrlInvalid": "Informe uma URL HTTPS completa; HTTP só é permitido em loopback. Não inclua credenciais, consulta, fragmento nem /v1 no final.",
 	"endpoint.unavailable": "Não foi possível verificar o host, a instalação ou o perfil.",
 	"endpoint.enterKey": "Informe a URL base e uma chave para esta origem.",
 	"endpoint.storage": "Armazenamento da credencial",

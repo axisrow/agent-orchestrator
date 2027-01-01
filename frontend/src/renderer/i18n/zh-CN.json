@@ -2641,6 +2641,7 @@
 	"endpoint.failed": "加载失败，已保留所选模型。",
 	"endpoint.vault": "请解锁主机钥匙串或启用 Secret Service。",
 	"endpoint.invalid": "请检查 URL、模型 ID、映射、上下文和压缩限制。",
+	"endpoint.baseUrlInvalid": "请输入完整的 HTTPS URL；HTTP 仅允许用于回环地址。请勿包含凭据、查询参数、片段或末尾的 /v1。",
 	"endpoint.unavailable": "无法验证主机、安装状态或配置。",
 	"endpoint.enterKey": "请输入基础 URL 和此地址的密钥。",
 	"endpoint.storage": "凭据存储方式",
