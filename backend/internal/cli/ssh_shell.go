@@ -16,7 +16,8 @@ func sshShellAlias(host string) string {
 }
 
 type snapshotShell struct {
-	ID string `json:"id"`
+	ID              string `json:"id"`
+	InputGeneration string `json:"inputGeneration,omitempty"`
 }
 
 func sshShellHeaders(host string) map[string]string {
@@ -27,12 +28,24 @@ func sshShellHeaders(host string) map[string]string {
 // the same handle again on the mux handshake. A denied or unavailable optional
 // shell must not make an otherwise valid agent snapshot unusable.
 func sshShellAvailable(ctx context.Context, host string, read localRead) bool {
+	return sshShellSnapshot(ctx, host, read) != nil
+}
+
+func sshShellSnapshot(ctx context.Context, host string, read localRead) *snapshotShell {
 	handle := os.Getenv("AO_QA_SHELL_HANDLE")
 	if host == "" || !domain.ValidStandaloneShellHandle(handle) {
-		return false
+		return nil
 	}
 	var result struct {
-		Available bool `json:"available"`
+		Available       bool   `json:"available"`
+		InputGeneration string `json:"inputGeneration"`
 	}
-	return read(ctx, http.MethodGet, "/internal/ssh-shell", nil, &result, sshShellHeaders(host)) == nil && result.Available
+	if read(ctx, http.MethodGet, "/internal/ssh-shell", nil, &result, sshShellHeaders(host)) != nil || !result.Available {
+		return nil
+	}
+	shell := &snapshotShell{ID: sshShellAlias(host)}
+	if domain.ValidStandaloneShellInputGeneration(result.InputGeneration) {
+		shell.InputGeneration = result.InputGeneration
+	}
+	return shell
 }
