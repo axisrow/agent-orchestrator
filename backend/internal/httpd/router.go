@@ -76,7 +76,7 @@ func NewRouterWithControl(cfg config.Config, log *slog.Logger, termMgr *terminal
 
 	mountHealth(r, cfg, deps.Readiness, deps.UsageHookMetrics)
 	mountTerminalMux(r, termMgr, log, cfg.AllowedOrigins)
-	if runtime.GOOS == "linux" && termMgr != nil && deps.OpenRemoteInput != nil {
+	if supportsSSHInputOS(runtime.GOOS) && termMgr != nil && deps.OpenRemoteInput != nil {
 		mountSSHInput(r, termMgr, deps)
 	}
 	if cfg.HostRole == domain.HostRoleQAOnly && termMgr != nil {

@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useTranslation } from "react-i18next";
-import type { SshTarget, SshTerminalBridge } from "../../shared/host-snapshot";
+import { supportsRemoteInputProfile, type SshTarget, type SshTerminalBridge } from "../../shared/host-snapshot";
 import { useTerminalSession, type AttachableTerminal } from "../hooks/useTerminalSession";
 import { sshTerminalSocket } from "../lib/ssh-terminal-socket";
 import { createTerminalMux } from "../lib/terminal-mux";
@@ -191,7 +191,7 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 		// Only a session of the verified snapshot opens; the host resolves the rest.
 		if (!shell && !sessions.some(s => s.id === worker && (!manual || s.manual))) return failed;
 		const grant = !manual && !shell ? sessions.find(s => s.id === worker)?.interactive : undefined;
-		const grantKey = grant && target.profile === "pilot" ? JSON.stringify([hostId, worker, grant.generation, grant.grantId, grant.expiresAt]) : undefined;
+		const grantKey = grant && supportsRemoteInputProfile(target.profile) ? JSON.stringify([hostId, worker, grant.generation, grant.grantId, grant.expiresAt]) : undefined;
 		const interactive = !!grantKey && inputGrant === grantKey;
 		const canEnable = !!grant && !!grantKey && consumedInput !== grantKey && Date.parse(grant.expiresAt) > Date.now();
 		return (

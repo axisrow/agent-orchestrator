@@ -32,10 +32,10 @@ it("does not show an unadvertised shell or open a stale deep link",()=>{
  expect(screen.queryByText("QA shell (read-only)")).not.toBeInTheDocument();
 });
 
-it("requires a deliberate click before enabling a scoped Linux terminal input grant",()=>{
+it.each(["pilot", "windows-pilot"] as const)("requires a deliberate click before enabling a scoped remote terminal input grant (%s)",(profile)=>{
  const interactive={session:"worker",generation:"g1",grantId:"grant1",expiresAt:new Date(Date.now()+60_000).toISOString()};
  const snap:HostSnapshot={...snapshot,projects:[{id:"p",name:"P"}],sessions:[{id:"worker",projectId:"p",interactive}]};
- useSshRead.setState({current:{target:{...target,profile:"pilot"},snapshot:snap,checkedAt:1}});
+ useSshRead.setState({current:{target:{...target,profile},snapshot:snap,checkedAt:1}});
  render(<SshProjects hostId={hostId} project="p" session="worker"/>);
  expect(screen.getByText("Read-only view of this session's terminal. Typing is disabled.")).toBeInTheDocument();
  fireEvent.click(screen.getByRole("button",{name:"Enable input"}));

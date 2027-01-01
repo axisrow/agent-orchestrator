@@ -23,6 +23,17 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/terminal"
 )
 
+func TestSSHInputPlatformScope(t *testing.T) {
+	for _, tc := range []struct {
+		os   string
+		want bool
+	}{{"linux", true}, {"windows", true}, {"darwin", false}, {"freebsd", false}, {"", false}} {
+		if got := supportsSSHInputOS(tc.os); got != tc.want {
+			t.Fatalf("platform %q: supported=%v, want %v", tc.os, got, tc.want)
+		}
+	}
+}
+
 func TestSSHInputGrantOneUseExpiryRevoke(t *testing.T) {
 	now := time.Now()
 	g := &sshInputGrants{}

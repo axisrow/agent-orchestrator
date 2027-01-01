@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import type { IpcMain, IpcMainEvent, WebContents } from "electron";
-import { isQaShellId, type EndpointReply, type EndpointRequest, type HostSnapshot, type ManualClaudeTarget, type RemoteInputTarget, type SshTarget, type SshTaskReply } from "../shared/host-snapshot";
+import { isQaShellId, supportsRemoteInputProfile, type EndpointReply, type EndpointRequest, type HostSnapshot, type ManualClaudeTarget, type RemoteInputTarget, type SshTarget, type SshTaskReply } from "../shared/host-snapshot";
 import { terminalReadOnlyFromEnv } from "../shared/launch-env";
 import { verifiedSnapshot } from "./verified-snapshot";
 
@@ -106,7 +106,7 @@ type TerminalProcess = {
 export function terminalInvocation(target: SshTarget, session: string, expectHost: string, manual?: ManualClaudeTarget, shell = false, interactive?: RemoteInputTarget) {
 	if (shell && (manual || isLocalTarget(target) || !isQaShellId(session))) throw new Error("Invalid QA shell");
 	if (manual && !isLocalTarget(target)) throw new Error("Read-only SSH pilot");
-	if (interactive && (manual || shell || target.profile !== "pilot" || interactive.session !== session || Date.parse(interactive.expiresAt) <= Date.now())) throw new Error("Invalid remote input grant");
+	if (interactive && (manual || shell || !supportsRemoteInputProfile(target.profile) || interactive.session !== session || Date.parse(interactive.expiresAt) <= Date.now())) throw new Error("Invalid remote input grant");
 	return { ...streamInvocation(target, "terminal", shell ? { shell: session, expectHost } : manual ? { manual, expectHost } : interactive ? { interactive, expectHost } : { session, expectHost }),
 		...(!isLocalTarget(target) && !interactive ? { readOnlySession: session } : {}),
 		...(interactive ? { interactiveSession: interactive } : {}),
@@ -230,7 +230,7 @@ export function createSshBridge(run = readViaSsh) {
 				for (const session of data.sessions) delete session.manual;
 			}
 			if (isLocalTarget(target)) delete data.shells;
-			if (target.profile !== "pilot" || terminalReadOnlyFromEnv(process.env)) for (const session of data.sessions) delete session.interactive;
+			if (!supportsRemoteInputProfile(target.profile) || terminalReadOnlyFromEnv(process.env)) for (const session of data.sessions) delete session.interactive;
 			selected = { key, sessions: structuredClone(data.sessions), shells: structuredClone(data.shells), endpointAgent: data.endpointAgent, taskProject: data.taskProject };
 			return data;
 		} catch {
@@ -412,7 +412,7 @@ export function registerSshRead(
 		if (shell ? !shellFor(target, session) : !selected || (mode === "manual") !== !!selected.manual) return null;
 		const manual = selected?.manual;
 		const interactive = mode === "interactive" ? selected?.interactive : undefined;
-		if (mode === "interactive" && (!interactive || target.profile !== "pilot" || terminalReadOnlyFromEnv(process.env) || Date.parse(interactive.expiresAt) <= Date.now())) return null;
+		if (mode === "interactive" && (!interactive || !supportsRemoteInputProfile(target.profile) || terminalReadOnlyFromEnv(process.env) || Date.parse(interactive.expiresAt) <= Date.now())) return null;
 		let id = 0;
 		const call = terminalInvocation(target, session, expectHost, manual, shell, interactive);
 		if (interactive && selected) delete selected.interactive; // no reconnect or replay of this grant

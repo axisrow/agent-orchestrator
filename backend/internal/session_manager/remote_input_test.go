@@ -1,14 +1,50 @@
 package sessionmanager
 
 import (
+	"context"
+	"errors"
 	"testing"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
+type remoteInputStartedRuntime struct {
+	*fakeRuntime
+	started bool
+	err     error
+}
+
+func (r *remoteInputStartedRuntime) IsStartedChildAlive(context.Context, ports.RuntimeHandle) (bool, error) {
+	return r.started, r.err
+}
+
+func TestRemoteInputRequiresStartedChildEvidence(t *testing.T) {
+	_, _, rt, rec := newProviderSwitchWorker()
+	handle := runtimeHandle(rec.Metadata)
+	if remoteInputStarted(t.Context(), rt, handle) {
+		t.Fatal("runtime without started-child evidence was accepted")
+	}
+	for _, tc := range []struct {
+		name    string
+		started bool
+		err     error
+		want    bool
+	}{
+		{"started", true, nil, true}, {"deferred PID zero", false, nil, false}, {"probe error", true, errors.New("unavailable"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := &remoteInputStartedRuntime{fakeRuntime: rt, started: tc.started, err: tc.err}
+			if got := remoteInputStarted(t.Context(), fixture, handle); got != tc.want {
+				t.Fatalf("started proof=%v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestRemoteInputResolvesOnlyExistingOrdinaryLiveGeneration(t *testing.T) {
 	m, st, rt, rec := newProviderSwitchWorker()
+	m.runtime = &remoteInputStartedRuntime{fakeRuntime: rt, started: true}
 	rec.Harness = domain.HarnessAgy
 	st.sessions[rec.ID] = rec
 	ref, err := m.OpenRemoteInput(t.Context(), rec.ID, rec.Metadata.RuntimeLaunchID)
