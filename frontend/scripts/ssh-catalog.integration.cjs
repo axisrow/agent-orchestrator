@@ -9,6 +9,7 @@ require.extensions[".ts"] = (module, filename) => module._compile(ts.transpileMo
  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true } },
 ).outputText, filename);
 const { createDesktopSshCatalogClient, SshCatalogClient } = require("../src/main/ssh-catalog-client.ts");
+const { createSshBridge } = require("../src/main/ssh-read.ts");
 const base = process.env.AO_SSH_CATALOG_URL;
 assert.equal(new URL(base).hostname, "127.0.0.1");
 app.setPath("userData", path.join(process.env.AO_SSH_CATALOG_DATA, "electron"));
@@ -27,6 +28,15 @@ app.whenReady().then(async () => {
  console.log("Chromium catalog GET/register/refresh/remove refused as expected");
  assert.match(fs.readFileSync(path.join(__dirname,"../src/main.ts"),"utf8"),/const sshCatalog\s*=\s*qaSshOnly\s*\?\s*undefined\s*:\s*createDesktopSshCatalogClient\(/);
  const native=createDesktopSshCatalogClient(()=>base);
+ let reads=0;
+ // Only the remote transport is synthetic. The production bridge reads and
+ // mutates the real persisted catalog through the native main-process client.
+ const bridge=createSshBridge(async target => {
+  reads++;
+  const entry=target.host===linux.host?linuxEntry:target.host===windows.host?windowsEntry:null;
+  if (!entry || target.port!==entry.port || target.user!==entry.user || target.profile!==entry.profile) throw new Error("unexpected fixture target");
+  return JSON.stringify({hostId:entry.hostId,apiVersion:1,projects:[{id:"same-project",name:entry.label}],sessions:[{id:"same-worker",projectId:"same-project"}]});
+ },native);
  switch (process.env.AO_SSH_CATALOG_PHASE) {
  case "register":
   assert.deepEqual(await native.list(),[]);
@@ -41,10 +51,37 @@ app.whenReady().then(async () => {
   break;
  case "reopen":
   assert.deepEqual(await native.list(),[linuxEntry,windowsEntry]);
-  assert.deepEqual(await native.refresh(linux,linuxId),linuxEntry);
-  assert.deepEqual(await native.refresh(windows,windowsId),windowsEntry);
-  assert.equal(await native.remove(linuxId),true);
-  assert.deepEqual(await native.list(),[windowsEntry]);
+  assert.equal(await bridge.read(linux,linuxId).then(x=>x?.hostId),linuxId);
+  assert.equal(await bridge.read(windows,windowsId).then(x=>x?.hostId),windowsId);
+  assert.equal(bridge.sessionFor(linux,"same-worker")?.projectId,"same-project");
+  assert.equal(bridge.sessionFor(windows,"same-worker")?.projectId,"same-project");
+  {
+   const before=reads;
+   bridge.disconnect(linux);
+   assert.equal(bridge.sessionFor(linux,"same-worker"),undefined);
+   assert.equal(bridge.sessionFor(windows,"same-worker")?.projectId,"same-project");
+   assert.deepEqual(await native.list(),[linuxEntry,windowsEntry]);
+   assert.equal(reads,before,"disconnect must not dial or change the durable catalog");
+   assert.equal(await bridge.read(linux,linuxId).then(x=>x?.hostId),linuxId);
+   assert.equal(reads,before+1);
+   assert.deepEqual(await native.list(),[linuxEntry,windowsEntry]);
+  }
+  break;
+ case "reopen-forget":
+  // Second process restart: both entries survived the first disconnect and exit.
+  assert.deepEqual(await native.list(),[linuxEntry,windowsEntry]);
+  assert.equal(await bridge.read(linux,linuxId).then(x=>x?.hostId),linuxId);
+  assert.equal(await bridge.read(windows,windowsId).then(x=>x?.hostId),windowsId);
+  {
+   const before=reads;
+   assert.equal(await bridge.forget(linux,linuxId),true);
+   assert.equal(bridge.sessionFor(linux,"same-worker"),undefined);
+   assert.equal(bridge.pin(linux),null);
+   assert.equal(bridge.sessionFor(windows,"same-worker")?.projectId,"same-project");
+   assert.equal(bridge.pin(windows),windowsId);
+   assert.deepEqual(await native.list(),[windowsEntry]);
+   assert.equal(reads,before,"forget must not dial either host");
+  }
   break;
  default: throw new Error("Missing catalog integration phase");
  }
