@@ -115,6 +115,13 @@ func TestNativeHistoryReadyForUpdateRequiresPairedToolCalls(t *testing.T) {
 		{"result before call", result + call + result, false},
 		{"missing ID", strings.Replace(call, `"call_id":"a",`, "", 1) + result, false},
 		{"content items", call + result, true},
+		{"empty response item", `{"type":"response_item","payload":{}}` + "\n", false},
+		{"null response type", `{"type":"response_item","payload":{"type":null}}` + "\n", false},
+		{"unknown call type", `{"type":"response_item","payload":{"type":"future_tool_call","call_id":"new"}}` + "\n", false},
+		{"unknown output type", `{"type":"response_item","payload":{"type":"future_tool_call_output","call_id":"new","output":"ok"}}` + "\n", false},
+		{"known passive history", `{"type":"response_item","payload":{"type":"message","role":"assistant","content":[]}}` + "\n" + `{"type":"response_item","payload":{"type":"reasoning","summary":[]}}` + "\n", true},
+		{"passive item with call identity", `{"type":"response_item","payload":{"type":"message","call_id":"new"}}` + "\n", false},
+		{"passive item with output", `{"type":"response_item","payload":{"type":"message","output":"ok"}}` + "\n", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := os.WriteFile(path, []byte(meta+tc.rows), 0o600); err != nil {

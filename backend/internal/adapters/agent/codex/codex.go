@@ -386,6 +386,12 @@ func trackUpdateCall(payload json.RawMessage, pending map[string]string) bool {
 			return false
 		}
 		delete(pending, item.CallID)
+	case "message", "agent_message", "reasoning", "additional_tools", "compaction", "context_compaction", "configuration_update":
+		// These known history items carry no tool result or call identity.
+		return item.CallID == "" && len(item.Output) == 0
+	default:
+		// Unknown or missing types may represent an effect we cannot pair.
+		return false
 	}
 	return true
 }
