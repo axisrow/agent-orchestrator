@@ -559,7 +559,10 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		// already reviewing one. Reconciliation above has proved the reviewer
 		// terminal is still alive, so do not append work to its active batch. A
 		// later sweep can start the remaining PR after the current run terminates.
-		if hadRunningReviewer {
+		// Reconcile stale runs first, but don't mark a reviewer active for
+		// an automatic batch blocked by drafts or confirmed conflicts.
+		blockedAuto := source == domain.ReviewTriggerAuto && blockedPRReviewReason(prs) != ""
+		if hadRunningReviewer || blockedAuto {
 			// A person's rerun reuses the pass already running for this reviewer;
 			// an agent asked for new work and must hear that none started.
 			if opts.Rerun && source == domain.ReviewTriggerAgent {

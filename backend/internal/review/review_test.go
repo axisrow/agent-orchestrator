@@ -3426,6 +3426,9 @@ func TestAutoTriggerRevalidatesIneligiblePRBeforeRunCreation(t *testing.T) {
 				prs.prs[0].Mergeability = state.mergeability
 				before := len(store.runs)
 				res, err := triggerWithSource(context.Background(), eng, "mer-1", tt.harness, tt.config, domain.ReviewTriggerAuto)
+				if store.upsertCalls != 0 {
+					t.Fatalf("review upserts = %d, want 0", store.upsertCalls)
+				}
 				if err != nil || res.Created || len(res.CreatedRuns) != 0 || len(store.runs) != before || launcher.spawned || launcher.notified {
 					t.Fatalf("ineligible PR created automatic work: result=%+v runs=%+v launcher=%+v error=%v", res, store.runs, launcher, err)
 				}
