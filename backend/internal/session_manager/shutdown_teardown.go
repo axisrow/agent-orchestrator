@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
 
 // StopAllSessionProcesses conclusively stops every live session's runtime
@@ -44,4 +47,25 @@ func (m *Manager) StopAllSessionProcesses(ctx context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// ActiveWorkerIDs returns the sorted IDs of active or blocked workers. A
+// task preparation or hibernated worker has no active controller. Legacy rows
+// without an explicit Kind remain workers, matching the upstream #12479 guard.
+func (m *Manager) ActiveWorkerIDs(ctx context.Context) ([]domain.SessionID, error) {
+	records, err := m.store.ListAllSessions(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list active workers: %w", err)
+	}
+	var active []domain.SessionID
+	for _, rec := range records {
+		if rec.IsTerminated || rec.IsTaskPreparation || rec.HibernatedAt != nil || rec.Kind == domain.KindOrchestrator {
+			continue
+		}
+		if rec.Activity.State == domain.ActivityActive || rec.Activity.State == domain.ActivityBlocked {
+			active = append(active, rec.ID)
+		}
+	}
+	slices.Sort(active)
+	return active, nil
 }

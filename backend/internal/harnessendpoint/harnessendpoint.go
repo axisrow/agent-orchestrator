@@ -42,11 +42,28 @@ type Spec struct {
 	// it away from BaseURLEnv. Without this a subscription token from a bound
 	// account or the daemon's environment could reach the custom endpoint.
 	ClearEnv []string
+	// ModelsPath is the harness-specific catalog path below the user's base
+	// URL. Listing is explicit and read-only; empty means no catalog.
+	ModelsPath string
+	// ModelsHeaders are fixed registry headers for the listing beside the key.
+	// They never come from the user's endpoint profile.
+	ModelsHeaders map[string]string
 	// ReservedModelIDs are names the harness resolves as its own model
 	// aliases, compared without case. One can never name an endpoint model:
 	// the harness would pick its own model for it, so a save refuses it and
 	// ModelList leaves it out, as the harness's launch does.
 	ReservedModelIDs []string
+}
+
+// apiVersionSegment is the leading path segment the harness puts before every
+// request path, such as "/v1" for ModelsPath "/v1/models", or "" when its
+// requests start right under the base URL.
+func (s Spec) apiVersionSegment() string {
+	segment, rest, ok := strings.Cut(strings.TrimPrefix(s.ModelsPath, "/"), "/")
+	if !ok || segment == "" || rest == "" {
+		return ""
+	}
+	return "/" + segment
 }
 
 // reservedModel reports whether id is one of the harness's own model aliases.
@@ -93,6 +110,8 @@ var specs = map[string]Spec{
 		},
 		DefaultAuthStyle: AuthBearer,
 		ModelEnv:         "ANTHROPIC_MODEL",
+		ModelsPath:       "/v1/models",
+		ModelsHeaders:    map[string]string{"anthropic-version": "2023-06-01"},
 		// Claude Code's model aliases, as its chat driver lists them.
 		ReservedModelIDs: []string{"default", "sonnet", "opus", "haiku", "fable", "opus[1m]"},
 	},
@@ -187,8 +206,12 @@ func normalizeTarget(spec Spec, in Profile) (Profile, error) {
 			return Profile{}, &ValidationError{"Invalid endpoint port."}
 		}
 	}
-	if strings.HasSuffix(u.Path, "/v1") {
-		return Profile{}, &ValidationError{"Remove the trailing /v1. Claude Code adds it automatically."}
+	if version := spec.apiVersionSegment(); version != "" && strings.HasSuffix(u.Path, version) {
+		// Preserve the fork's existing Claude error text and behavior.
+		if spec.AgentID == "claude-code" && version == "/v1" {
+			return Profile{}, &ValidationError{"Remove the trailing /v1. Claude Code adds it automatically."}
+		}
+		return Profile{}, &ValidationError{fmt.Sprintf("Remove %s from the end of the base URL. This harness adds it automatically.", version)}
 	}
 	if p.AuthStyle == "" {
 		p.AuthStyle = spec.DefaultAuthStyle

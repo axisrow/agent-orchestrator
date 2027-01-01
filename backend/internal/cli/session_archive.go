@@ -33,6 +33,7 @@ type sessionPRStateDTO struct {
 // sessionPRListingDTO mirrors GET /sessions/{id}/pr: the tracked pull requests
 // with their state, and the reported ones AO does not track.
 type sessionPRListingDTO struct {
+	SessionID string              `json:"sessionId"`
 	PRs       []sessionPRStateDTO `json:"prs"`
 	LinkedPRs []sessionPRStateDTO `json:"linkedPrs"`
 }
@@ -158,6 +159,11 @@ func archiveFacts(sess sessionDTO, observedAt time.Time) domain.ArchiveFacts {
 func (c *commandContext) archivePRs(ctx context.Context, id string) ([]domain.ArchivePR, bool) {
 	var res sessionPRListingDTO
 	if err := c.getJSON(ctx, "sessions/"+url.PathEscape(id)+"/pr", &res); err != nil {
+		return nil, false
+	}
+	// The daemon sends empty arrays for known-empty lists. Missing or null lists
+	// cannot establish that every association was checked for this worker.
+	if res.SessionID != id || res.PRs == nil || res.LinkedPRs == nil {
 		return nil, false
 	}
 	prs := make([]domain.ArchivePR, 0, len(res.PRs)+len(res.LinkedPRs))
