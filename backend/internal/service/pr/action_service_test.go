@@ -292,6 +292,32 @@ func TestActionServiceMerge_MergesAPRThatNeedsNoReview(t *testing.T) {
 	}
 }
 
+func TestActionServiceMerge_RequiresTerminalSuccessfulCI(t *testing.T) {
+	for _, tc := range []struct {
+		summary string
+		wantErr error
+		calls   int
+	}{
+		{string(domain.CIPassing), nil, 1},
+		{string(domain.CINone), nil, 1},
+		{string(domain.CIFailing), ErrPRPreconditions, 0},
+		{string(domain.CIPending), ErrPRPreconditions, 0},
+		{string(domain.CIUnknown), ErrPRPreconditions, 0},
+		{"", ErrPRPreconditions, 0},
+		{"cancelled", ErrPRPreconditions, 0},
+	} {
+		t.Run("summary="+tc.summary, func(t *testing.T) {
+			pr, scm := mergeableActionFixture()
+			scm.observation.CI.Summary = tc.summary
+			svc := NewActionService(ActionDeps{Store: &fakeActionStore{pr: pr, ok: true}, Reader: scm, Merger: scm})
+			_, err := svc.Merge(context.Background(), MergeRequest{PRID: "42", PRURL: pr.URL, ExpectedHeadSHA: pr.HeadSHA})
+			if !errors.Is(err, tc.wantErr) || scm.mergeCalls != tc.calls {
+				t.Fatalf("err = %v, calls = %d, want %v and %d", err, scm.mergeCalls, tc.wantErr, tc.calls)
+			}
+		})
+	}
+}
+
 func TestActionServiceMerge_FailsClosedForStaleHeadOrReadiness(t *testing.T) {
 	pr, scm := mergeableActionFixture()
 	svc := NewActionService(ActionDeps{Store: &fakeActionStore{pr: pr, ok: true}, Reader: scm, Merger: scm})
