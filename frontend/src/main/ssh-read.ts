@@ -112,7 +112,6 @@ export function terminalInvocation(target: SshTarget, session: string, expectHos
 	return { ...streamInvocation(target, "terminal", shell ? { shell: session, expectHost } : manual ? { manual, expectHost } : interactive ? { interactive, expectHost } : { session, expectHost }),
 		...(!isLocalTarget(target) && !interactive ? { readOnlySession: session } : {}),
 		...(interactive ? { interactiveSession: interactive } : {}),
-		connectionKey: targetKey(target),
 	};
 }
 
@@ -122,6 +121,7 @@ function streamInvocation(target: SshTarget, operation: "terminal" | "endpoint" 
 		args,
 		options: { env: options.env, shell: false, stdio: ["pipe", "pipe", "ignore"] as ["pipe", "pipe", "ignore"] },
 		request: `${JSON.stringify(header)}\n`,
+		connectionKey: targetKey(target),
 	};
 }
 

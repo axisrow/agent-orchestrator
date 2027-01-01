@@ -6,7 +6,7 @@ import type { SshTarget, SshTerminalBridge, SshCatalogEntry, SshHostFailure } fr
 import { useTerminalSession, type AttachableTerminal } from "../hooks/useTerminalSession";
 import { sshTerminalSocket } from "../lib/ssh-terminal-socket";
 import { createTerminalMux } from "../lib/terminal-mux";
-import { cancelSshRead, disconnectSsh, forgetSsh, loadSshHosts, readSsh, selectSshHost, sshConnection, targetForHost, useSshRead } from "../stores/ssh-read";
+import { cancelSshRead, disconnectSsh, forgetSsh, loadSshHosts, readSsh, selectSshHost, sshConnection, targetForHost, useSshRead, type SshRead } from "../stores/ssh-read";
 import { useSshHostView } from "../stores/ssh-host-view";
 import { LOCAL_HOST } from "../lib/hosts";
 import { useResolvedTheme } from "../stores/ui-store";
@@ -131,7 +131,7 @@ export function SshSidebar({ localConfigured = true, catalogReady = true }: { lo
 						{connection ? <><Button size="sm" variant="outline" onClick={() => void connect(entry)}>{t("remote.host")}</Button><Button size="sm" variant="outline" onClick={() => disconnectSsh(entry.hostId)}>{t("home.sshDisconnect")}</Button></> : <Button size="sm" variant="outline" disabled={!!connecting} onClick={() => void connect(entry)}>{t("cloudCredential.connect")}</Button>}
 						{window.ao?.forgetSshHost && <Button size="sm" variant="ghost" onClick={() => setConfirmForget(entry.hostId)}>{t("remote.removeHost", { label })}</Button>}
 					</div>
-					{confirmForget === entry.hostId && <div className="grid gap-1 rounded border p-1"><p>{t("remote.removeDescription")}</p><div className="flex gap-1"><Button size="sm" variant="outline" onClick={async () => { const ok = await forgetSsh(entry.hostId); setForgetFailed(ok ? undefined : entry.hostId); setConfirmForget(undefined); }}>{t("remote.removeHost", { label })}</Button><Button size="sm" variant="ghost" onClick={() => setConfirmForget(undefined)}>{t("common.cancel")}</Button></div></div>}
+					{confirmForget === entry.hostId && <div className="grid gap-1 rounded border p-1"><p>{t("remote.removeDescription")}</p><div className="flex gap-1"><Button size="sm" variant="outline" onClick={async () => { const ok = await forgetSsh(entry.hostId); setForgetFailed(ok ? undefined : entry.hostId); setConfirmForget(undefined); }}>{t("remote.removeHost", { label })}</Button><Button size="sm" variant="ghost" onClick={() => setConfirmForget(undefined)}>{t("confirm.cancel")}</Button></div></div>}
 					{forgetFailed === entry.hostId && <p role="alert">{t("remote.removeHostFailed")}</p>}
 					{grouped && (connection ? renderProjects(entry, connection, false) : renderStale(entry))}
 				</>}
