@@ -36,6 +36,15 @@ func (r *Runtime) CreateNativeContextIfAbsent(ctx context.Context, ref ports.Fen
 	if probe := r.ProbeFencedRuntime(ctx, ref); probe.Liveness != ports.FencedDead || probe.Reason != ports.FencedReasonExactAbsent {
 		return ports.RuntimeHandle{}, ports.ErrRuntimeProbeInconclusive
 	}
+	// Only the already verified bundled server release supports this strict
+	// command/receipt contract. System 3.6 actually rejected the receipt in
+	// hosted testing; later format fixes are not proof for other versions.
+	// Query the selected server, not a cached client version. Unsupported or
+	// unknown versions fail before launching anything.
+	version, err := r.runOnSocket(ctx, socket, "display-message", "-p", "#{version}")
+	if err != nil || strings.TrimSpace(string(version)) != nativeContextVerifiedTmuxVersion {
+		return ports.RuntimeHandle{}, fmt.Errorf("exclusive native context requires verified tmux %s: %w", nativeContextVerifiedTmuxVersion, ports.ErrRuntimeProbeInconclusive)
+	}
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return ports.RuntimeHandle{}, ports.ErrRuntimeProbeInconclusive
@@ -55,8 +64,9 @@ func (r *Runtime) CreateNativeContextIfAbsent(ctx context.Context, ref ports.Fen
 }
 
 const nativeContextCreateMarker = "AO_NATIVE_CONTEXT_CREATE"
+const nativeContextVerifiedTmuxVersion = "3.6b"
 
-var nativeContextSessionID = regexp.MustCompile(`^\$[0-9]+$`)
+var nativeContextSessionID = regexp.MustCompile(`^\$\d+$`)
 
 // tmux 3.6b detached new-session does not update the queue's default target.
 // A duplicate aborts the same command group. After its new-session hook, the
@@ -69,15 +79,15 @@ func nativeContextCreateArgs(id, cwd, command, marker string) []string {
 	target := "=" + id + ":"
 	args := newSessionArgs(id, cwd, "/bin/sh", command)
 	args = slices.Insert(args, 2, "-e", nativeContextCreateMarker+"="+marker)
-	condition := "#{&&:#{==:#{session_name}," + id + "},#{==:#{" + nativeContextCreateMarker + "}," + marker + "}}"
+	condition := "#{&&:#{==:#{version}," + nativeContextVerifiedTmuxVersion + "},#{&&:#{==:#{session_name}," + id + "},#{==:#{" + nativeContextCreateMarker + "}," + marker + "}}}"
 	set := "set-option -t " + target + " detach-on-destroy on"
-	format := "#{" + nativeContextCreateMarker + "}\t#{session_name}\t#{session_id}\t#{detach-on-destroy}\t#{pane_current_path}"
+	format := "#{" + nativeContextCreateMarker + "}\t#{session_name}\t#{session_id}\t#{detach-on-destroy}\t#{pane_current_path}\t#{version}"
 	return append(args, ";", "if-shell", "-F", "-t", target, condition, set, ";", "display-message", "-p", "-t", target, format)
 }
 
 func verifyNativeContextCreateReceipt(out []byte, id, cwd, marker string) error {
 	fields := strings.Split(strings.TrimSuffix(string(out), "\n"), "\t")
-	if len(fields) != 5 || fields[0] != marker || fields[1] != id || !nativeContextSessionID.MatchString(fields[2]) || fields[3] != "on" || strings.ContainsAny(fields[4], "\r\n\x00") || !sameDirectory(fields[4], cwd) {
+	if len(fields) != 6 || fields[5] != nativeContextVerifiedTmuxVersion || fields[0] != marker || fields[1] != id || !nativeContextSessionID.MatchString(fields[2]) || fields[3] != "on" || strings.ContainsAny(fields[4], "\r\n\x00") || !sameDirectory(fields[4], cwd) {
 		return ports.ErrRuntimeProbeInconclusive
 	}
 	return nil

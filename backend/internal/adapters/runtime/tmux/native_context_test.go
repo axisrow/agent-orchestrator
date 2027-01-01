@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"slices"
 	"strings"
@@ -22,6 +23,16 @@ func (f *nativeContextCommandRunner) Run(ctx context.Context, env []string, name
 	f.calls = append(f.calls, runnerCall{env: env, name: name, args: append([]string(nil), args...)})
 	if len(f.calls) == 1 {
 		return []byte("can't find session: sess-1"), &exec.ExitError{}
+	}
+	if len(f.calls) == 2 {
+		switch f.mode {
+		case "unsupported-version":
+			return []byte("3.6\n"), nil
+		case "unknown-version":
+			return nil, context.DeadlineExceeded
+		default:
+			return []byte(nativeContextVerifiedTmuxVersion + "\n"), nil
+		}
 	}
 	if f.mode == "duplicate-at-create" {
 		return nil, errors.New("duplicate session")
@@ -45,7 +56,11 @@ func (f *nativeContextCommandRunner) Run(ctx context.Context, env []string, name
 	if f.mode == "missing-receipt" {
 		return nil, nil
 	}
-	receipt := fmt.Sprintf("%s\tsess-1\t$12\t%s\t/tmp/ws\n", marker, guard)
+	receiptVersion := nativeContextVerifiedTmuxVersion
+	if f.mode == "changed-version" {
+		receiptVersion = "3.6"
+	}
+	receipt := fmt.Sprintf("%s\tsess-1\t$12\t%s\t/tmp/ws\t%s\n", marker, guard, receiptVersion)
 	if f.mode == "wrong-cwd" {
 		receipt = strings.ReplaceAll(receipt, "/tmp/ws", "/unknown")
 	}
@@ -56,7 +71,7 @@ func (f *nativeContextCommandRunner) Run(ctx context.Context, env []string, name
 }
 
 func TestNativeContextExclusiveNewSessionBoundary(t *testing.T) {
-	for _, name := range []string{"absent-success", "duplicate-at-create", "uncertain-create", "guard-off", "wrong-marker", "missing-receipt", "wrong-cwd", "extra-output"} {
+	for _, name := range []string{"absent-success", "duplicate-at-create", "uncertain-create", "guard-off", "wrong-marker", "missing-receipt", "wrong-cwd", "extra-output", "unsupported-version", "unknown-version", "changed-version"} {
 		t.Run(name, func(t *testing.T) {
 			r, _ := newTestRuntime(0)
 			fr := &nativeContextCommandRunner{mode: name}
@@ -71,11 +86,17 @@ func TestNativeContextExclusiveNewSessionBoundary(t *testing.T) {
 			} else if err == nil || h.ID != "" {
 				t.Fatal("claimed uncertain creation")
 			}
-			if len(fr.calls) != 2 {
+			if name == "unsupported-version" || name == "unknown-version" {
+				if len(fr.calls) != 2 {
+					t.Fatalf("unverified version attempted create: %d calls", len(fr.calls))
+				}
+				return
+			}
+			if len(fr.calls) != 3 {
 				t.Fatalf("unexpected targeted setup or cleanup: %d calls", len(fr.calls))
 			}
-			args := strings.Join(fr.calls[1].args, " ")
-			if !strings.Contains(args, "new-session -d -e "+nativeContextCreateMarker+"=") || !strings.Contains(args, "-s sess-1") || !strings.Contains(args, "if-shell -F -t =sess-1:") || !strings.Contains(args, "#{==:#{session_name},sess-1}") || !strings.Contains(args, "set-option -t =sess-1: detach-on-destroy on") || slices.Contains(fr.calls[1].args, "-A") || strings.Contains(args, "respawn-pane") || strings.Contains(args, "kill-session") {
+			args := strings.Join(fr.calls[2].args, " ")
+			if !strings.Contains(args, "new-session -d -e "+nativeContextCreateMarker+"=") || !strings.Contains(args, "-s sess-1") || !strings.Contains(args, "if-shell -F -t =sess-1:") || !strings.Contains(args, "#{==:#{session_name},sess-1}") || !strings.Contains(args, "set-option -t =sess-1: detach-on-destroy on") || slices.Contains(fr.calls[2].args, "-A") || strings.Contains(args, "respawn-pane") || strings.Contains(args, "kill-session") {
 				t.Fatalf("not guarded exclusive creation: %q", args)
 			}
 		})
@@ -88,6 +109,9 @@ func TestNativeContextExclusiveNewSessionBoundary(t *testing.T) {
 func TestNativeContextExclusiveCreateTmuxIntegration(t *testing.T) {
 	bin, err := exec.LookPath("tmux")
 	if err != nil {
+		if os.Getenv("AO_REQUIRE_NATIVE_CONTEXT_TMUX") == "1" {
+			t.Fatalf("required pinned tmux unavailable: %v", err)
+		}
 		t.Skip("tmux unavailable; native guard test not executed")
 	}
 	version, err := exec.CommandContext(t.Context(), bin, "-V").CombinedOutput()
@@ -111,6 +135,26 @@ func TestNativeContextExclusiveCreateTmuxIntegration(t *testing.T) {
 	cwd := t.TempDir()
 	cfg := ports.RuntimeConfig{SessionID: "restore-target", WorkspacePath: cwd, Argv: []string{"/bin/sh", "-c", "sleep 60"}}
 	ref := ports.FencedRuntimeRef{Handle: ports.RuntimeHandle{ID: "restore-target"}, SessionID: "restore-target", Generation: "old"}
+	// General CI may run with a system tmux. It must prove refusal BEFORE
+	// creation, not skip or weaken the pinned positive case. The dedicated
+	// gate explicitly requires the verified version and cannot accept this
+	// negative branch after a bundle pin change.
+	if strings.TrimSpace(string(version)) != "tmux "+nativeContextVerifiedTmuxVersion {
+		if os.Getenv("AO_REQUIRE_NATIVE_CONTEXT_TMUX") == "1" {
+			t.Fatalf("required pinned positive tmux case unavailable: %s", strings.TrimSpace(string(version)))
+		}
+		if _, err := r.CreateNativeContextIfAbsent(t.Context(), ref, cfg); !errors.Is(err, ports.ErrRuntimeProbeInconclusive) {
+			t.Fatalf("unsupported version must refuse: %v", err)
+		}
+		if out, err := run("has-session", "-t", "=restore-target"); err == nil || !sessionMissingOutput(string(out)) {
+			t.Fatalf("unsupported version target absence not confirmed: %v %q", err, out)
+		}
+		out, err := run("display-message", "-p", "-t", "=unrelated:", "#{detach-on-destroy}")
+		if err != nil || strings.TrimSpace(string(out)) != "off" {
+			t.Fatalf("foreign session changed: %v %q", err, out)
+		}
+		return
+	}
 	if _, err := r.CreateNativeContextIfAbsent(t.Context(), ref, cfg); err != nil {
 		t.Fatal(err)
 	}

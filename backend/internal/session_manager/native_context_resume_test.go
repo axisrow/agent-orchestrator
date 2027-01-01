@@ -113,7 +113,7 @@ func (r *exclusiveContextFixtureRuntime) CreateNativeContextIfAbsent(ctx context
 	if r.aliveByHandle[ref.Handle.ID] {
 		return ports.RuntimeHandle{}, ports.ErrRuntimeProbeInconclusive
 	}
-	return r.fakeRestartRuntime.Create(ctx, cfg)
+	return r.Create(ctx, cfg)
 }
 
 func TestNativeContextResumeSameHistoryOnce(t *testing.T) {

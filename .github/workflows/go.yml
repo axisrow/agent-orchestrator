@@ -116,7 +116,7 @@ jobs:
           echo "Native context test using $actual"
           test "$actual" = "$expected"
           receipt="$RUNNER_TEMP/native-context-tmux.json"
-          go test -race -count=1 -timeout=5m -json -run '^TestNativeContextExclusiveCreateTmuxIntegration$' ./internal/adapters/runtime/tmux | tee "$receipt"
+          AO_REQUIRE_NATIVE_CONTEXT_TMUX=1 go test -race -count=1 -timeout=5m -json -run '^TestNativeContextExclusiveCreateTmuxIntegration$' ./internal/adapters/runtime/tmux | tee "$receipt"
           # Go exits zero for skipped/no-match tests. Require the exact case
           # to pass, and treat any skip for it as a failure.
           jq -s -e 'any(.[]; .Action == "pass" and .Test == "TestNativeContextExclusiveCreateTmuxIntegration") and all(.[]; .Action != "skip" or .Test != "TestNativeContextExclusiveCreateTmuxIntegration")' "$receipt"
