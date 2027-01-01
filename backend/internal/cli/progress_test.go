@@ -195,10 +195,11 @@ func TestProgressRoundTrip(t *testing.T) {
 				return
 			}
 			checkAt := start.Add(6 * time.Minute)
-			if scenario == "failed" {
+			switch scenario {
+			case "failed":
 				run("fail", "tick", "Lua crashed")
 				read("failed")
-			} else if scenario == "overdue" {
+			case "overdue":
 				run("wait", "tick", "test-7", checkAt.Format(time.RFC3339))
 			}
 			now = start.Add(4 * time.Minute)
