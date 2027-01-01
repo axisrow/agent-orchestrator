@@ -608,13 +608,13 @@ describe("Sidebar", () => {
 			view.rerender(tree(456, 3002));
 			expect(list).toHaveBeenCalledTimes(2);
 
-			fireEvent.click(screen.getByRole("button", { name: "Connect", exact: true }));
+			fireEvent.click(screen.getByRole("button", { name: /^Connect$/ }));
 			expect(read).toHaveBeenCalledTimes(1);
-			expect(screen.getByRole("button", { name: "Connect", exact: true })).toBeDisabled();
+			expect(screen.getByRole("button", { name: /^Connect$/ })).toBeDisabled();
 			view.rerender(tree(789, 3003));
 			await waitFor(() => expect(list).toHaveBeenCalledTimes(3));
-			expect(screen.getByRole("button", { name: "Connect", exact: true })).toBeDisabled();
-			fireEvent.click(screen.getByRole("button", { name: "Connect", exact: true }));
+			expect(screen.getByRole("button", { name: /^Connect$/ })).toBeDisabled();
+			fireEvent.click(screen.getByRole("button", { name: /^Connect$/ }));
 			expect(read).toHaveBeenCalledTimes(1);
 			await act(async () => { pending.resolve(null); await pending.promise; });
 
