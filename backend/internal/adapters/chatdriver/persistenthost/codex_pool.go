@@ -127,7 +127,7 @@ func (s *pooledSession) writeCodex(data []byte) (int, error) {
 		approval, ok := p.approvals[string(f.ID)]
 		if !ok || approval.session != s || p.threads[approval.thread] != s {
 			p.mu.Unlock()
-			return 0, errors.New("Codex approval belongs to another or retired thread")
+			return 0, errors.New("codex approval belongs to another or retired thread")
 		}
 		delete(p.approvals, string(f.ID))
 	} else if len(f.ID) == 0 {
@@ -266,7 +266,7 @@ func (p *providerPool) dispatchCodex(data []byte) {
 	defer func() {
 		p.mu.Unlock()
 		if outbound.Len() > 0 {
-			_, _ = p.write(outbound.Bytes())
+			_ = p.write(outbound.Bytes())
 		}
 	}()
 	if f.Method == "" {

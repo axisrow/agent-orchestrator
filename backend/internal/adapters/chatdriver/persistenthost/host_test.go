@@ -1215,9 +1215,9 @@ func TestSharedCodexIsolatesApprovalReplayAndThreadShutdown(t *testing.T) {
 	cfg := Config{ShareCodex: true, PoolContext: "normal", DataDir: dir, Workdir: work, Env: append(os.Environ(), "AO_CHAT_HOST_PROVIDER_HELPER=1", "CODEX_HOME="+t.TempDir()), Argv: []string{os.Args[0], "-test.run=TestProviderHelper"}}
 	open := func(id string) *Transport {
 		t.Helper()
-		copy := cfg
-		copy.SessionID = id
-		tr, err := ConnectOrStart(ctx, copy)
+		sessionConfig := cfg
+		sessionConfig.SessionID = id
+		tr, err := ConnectOrStart(ctx, sessionConfig)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1318,9 +1318,9 @@ func TestPooledCodexUnconfirmedDetachCannotPoisonOtherThread(t *testing.T) {
 	cfg := Config{ShareCodex: true, PoolContext: "normal", DataDir: dir, Workdir: t.TempDir(), Env: append(os.Environ(), "AO_CHAT_HOST_PROVIDER_HELPER=1"), Argv: []string{os.Args[0], "-test.run=TestProviderHelper"}}
 	open := func(id string) *Transport {
 		t.Helper()
-		copy := cfg
-		copy.SessionID = id
-		tr, err := ConnectOrStart(ctx, copy)
+		sessionConfig := cfg
+		sessionConfig.SessionID = id
+		tr, err := ConnectOrStart(ctx, sessionConfig)
 		if err != nil {
 			t.Fatal(err)
 		}

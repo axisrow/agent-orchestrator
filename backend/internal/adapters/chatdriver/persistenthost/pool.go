@@ -275,7 +275,7 @@ func (p *providerPool) remove(s *pooledSession) {
 	p.maybeDrainedLocked(s)
 	p.mu.Unlock()
 	if len(frames) > 0 {
-		go func() { _, _ = p.write(frames) }()
+		go func() { _ = p.write(frames) }()
 	}
 	ctx, cancel := context.WithTimeout(p.owner.ctx, 3*time.Second)
 	defer cancel()
@@ -333,10 +333,11 @@ func (s *pooledSession) Write(data []byte) (int, error) {
 
 // Serialize complete provider frames, including asynchronous per-session drain.
 // No catalog/session mutex is held while a provider pipe may block.
-func (p *providerPool) write(data []byte) (int, error) {
+func (p *providerPool) write(data []byte) error {
 	p.writeMu.Lock()
 	defer p.writeMu.Unlock()
-	return p.owner.stdin.Write(data)
+	_, err := p.owner.stdin.Write(data)
+	return err
 }
 
 func (p *providerPool) dispatch(data []byte) { p.dispatchCodex(data) }
