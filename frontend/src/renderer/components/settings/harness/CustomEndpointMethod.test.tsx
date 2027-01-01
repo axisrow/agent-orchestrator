@@ -61,14 +61,20 @@ it("saves an explicit session-only profile and explains that a restart drops the
 	expect(body).toEqual({ ...restarted, configured: undefined, hasApiKey: undefined, credentialMode: undefined, credentialHeld: undefined, storageMode: "session", apiKey: "synthetic-only" });
 });
 
-it("saves a hostEnv profile without any key", async () => {
-	const { call, user } = show({ ...endpoint, credentialMode: "hostEnv", hasApiKey: false, credentialHeld: false });
+it.each([
+	endpoint.baseUrl,
+	"HTTPS://provider.invalid:8443/proxy/@team/",
+	"http://localhost:8080",
+	"http://127.0.0.1:8080",
+	"http://[::1]:8080",
+])("saves a hostEnv profile at %s without any key", async baseUrl => {
+	const { call, user } = show({ ...endpoint, baseUrl, credentialMode: "hostEnv", hasApiKey: false, credentialHeld: false });
 	const key = await screen.findByLabelText("API key");
 	expect(key).not.toBeRequired();
 	await user.click(screen.getByRole("button", { name: "Save" }));
 	await waitFor(() => expect(call).toHaveBeenCalledTimes(2));
 	const [, , { body }] = call.mock.calls[1];
-	expect(body).toEqual({ ...endpoint, configured: undefined, hasApiKey: undefined, credentialMode: undefined, credentialHeld: undefined, storageMode: "hostEnv", apiKey: undefined });
+	expect(body).toEqual({ ...endpoint, baseUrl, configured: undefined, hasApiKey: undefined, credentialMode: undefined, credentialHeld: undefined, storageMode: "hostEnv", apiKey: undefined });
 });
 
 it("previews a reordered catalog, keeps manual IDs, preserves the default and exposes errors", async () => {
@@ -87,22 +93,25 @@ it("previews a reordered catalog, keeps manual IDs, preserves the default and ex
 	expect(call.mock.calls.slice(1).every(([, , request]) => request.action === "models" && request.body.model === "second")).toBe(true);
 });
 
-it("shows a field-specific URL error and sends neither save nor catalog requests for a malformed URL", async () => {
+it.each([
+	"ttps://provider.invalid",
+	"https:provider.invalid",
+	"https:/provider.invalid",
+	"https:///provider.invalid",
+	"https://@provider.invalid",
+].flatMap(url => ["Save", "Load models"].map(button => ({ url, button }))))("blocks $button for $url before sending a request", async ({ url, button }) => {
 	const { user, call } = show();
 	const baseUrl = await screen.findByLabelText("Base URL");
-	fireEvent.change(baseUrl, { target: { value: "ttps://provider.invalid" } });
+	fireEvent.change(baseUrl, { target: { value: url } });
 
-	await user.click(screen.getByRole("button", { name: "Load models" }));
-	const error = await screen.findByRole("alert");
+	await user.click(screen.getByRole("button", { name: button }));
+	expect(call.mock.calls.map(([, , request]) => request.action)).toEqual(["get"]);
+	const error = screen.getByRole("alert");
 	expect(error).toHaveTextContent("Enter a full HTTPS URL");
 	expect(baseUrl).toHaveAttribute("aria-invalid", "true");
 	expect(baseUrl).toHaveAttribute("aria-describedby", error.id);
 	expect(screen.getByDisplayValue("first, second")).toBeInTheDocument();
 	expect(screen.getByRole("button", { name: "Default model" })).toHaveTextContent("second");
-
-	await user.click(screen.getByRole("button", { name: "Save" }));
-	expect(call).toHaveBeenCalledTimes(1);
-	expect(call.mock.calls[0][2]).toEqual({ action: "get" });
 });
 
 it("refuses a stale target without falling back to the local daemon", async () => {

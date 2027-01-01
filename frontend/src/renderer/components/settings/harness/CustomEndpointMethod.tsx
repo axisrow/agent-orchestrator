@@ -30,6 +30,8 @@ export function endpointOrigin(baseUrl: string | undefined): string {
 function validEndpointBaseUrl(value: string): boolean {
 	const baseUrl = value.trim();
 	if (!baseUrl || baseUrl.length > 2048 || /[?#\\\r\n\t]/.test(baseUrl)) return false;
+	// Check the raw authority before WHATWG URL repairs slashes or drops empty userinfo.
+	if (!/^https?:\/\/[^/@]+(?:\/|$)/i.test(baseUrl)) return false;
 	let url: URL;
 	try {
 		url = new URL(baseUrl);
