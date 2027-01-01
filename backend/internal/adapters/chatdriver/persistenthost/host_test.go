@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -25,8 +26,8 @@ func TestMain(m *testing.M) {
 		protocol := ProtocolRaw
 		fingerprint := ""
 		separator := 5
-		if len(os.Args) > 5 && os.Args[5] == string(ProtocolACP) {
-			protocol = ProtocolACP
+		if len(os.Args) > 5 && (os.Args[5] == string(ProtocolACP) || os.Args[5] == string(ProtocolCodexPool)) {
+			protocol = Protocol(os.Args[5])
 			if len(os.Args) > 6 {
 				fingerprint = os.Args[6]
 			}
@@ -58,12 +59,71 @@ func TestProviderHelper(t *testing.T) {
 		return
 	}
 	scanner := bufio.NewScanner(os.Stdin)
+	var lateUnsubscribe int64
+	var unsubscribedButLoaded bool
 	for scanner.Scan() {
 		var frame struct {
 			ID     int64  `json:"id"`
 			Method string `json:"method"`
+			Params struct {
+				ThreadID string `json:"threadId"`
+			} `json:"params"`
 		}
 		if json.Unmarshal(scanner.Bytes(), &frame) != nil {
+			continue
+		}
+		if frame.Method == "thread/unsubscribe" {
+			if frame.Params.ThreadID == "not-subscribed" {
+				unsubscribedButLoaded = true
+				_, _ = fmt.Fprintf(os.Stdout, `{"id":%d,"result":{"status":"notSubscribed"}}`+"\n", frame.ID)
+				continue
+			}
+
+			if frame.Params.ThreadID == "late" {
+				lateUnsubscribe = frame.ID
+				continue
+			}
+			if frame.Params.ThreadID == "stalled" {
+				continue
+			}
+			_, _ = fmt.Fprintf(os.Stdout, `{"id":%d,"result":{"status":"unsubscribed"}}`+"\n", frame.ID)
+			_, _ = fmt.Fprintf(os.Stdout, `{"method":"thread/closed","params":{"threadId":%q}}`+"\n", frame.Params.ThreadID)
+			continue
+		}
+		if frame.Method == "thread/name/set" && frame.Params.ThreadID == "a" {
+			_, _ = fmt.Fprintf(os.Stdout, `{"id":%d,"result":{}}`+"\n", frame.ID)
+			_, _ = fmt.Fprintln(os.Stdout, `{"id":701,"method":"item/commandExecution/requestApproval","params":{"threadId":"a","turnId":"turn-a"}}`)
+			continue
+		}
+		if frame.Method == "" && frame.ID == 701 {
+			_, _ = fmt.Fprintln(os.Stdout, `{"method":"approval/received","params":{"threadId":"a"}}`)
+			continue
+		}
+		if frame.Method == "thread/name/set" && frame.Params.ThreadID == "b" {
+			if unsubscribedButLoaded {
+				_, _ = fmt.Fprintln(os.Stdout, `{"method":"thread/closed","params":{"threadId":"not-subscribed"}}`)
+				unsubscribedButLoaded = false
+			}
+
+			if lateUnsubscribe != 0 {
+				// Both confirmation orderings are valid; here close arrives before ACK.
+				_, _ = fmt.Fprintln(os.Stdout, `{"method":"thread/closed","params":{"threadId":"late"}}`)
+				_, _ = fmt.Fprintf(os.Stdout, `{"id":%d,"result":{"status":"unsubscribed"}}`+"\n", lateUnsubscribe)
+				lateUnsubscribe = 0
+			}
+
+			_, _ = fmt.Fprintln(os.Stdout, `{"method":"turn/completed","params":{"threadId":"stalled","turn":{"id":"stale-turn"}}}`)
+			_, _ = fmt.Fprintf(os.Stdout, `{"id":%d,"result":{}}`+"\n", frame.ID)
+			continue
+		}
+		if frame.Method == "turn/start" && frame.Params.ThreadID == "b" {
+			_, _ = fmt.Fprintf(os.Stdout, `{"id":%d,"result":{}}`+"\n", frame.ID)
+			_, _ = fmt.Fprintln(os.Stdout, `{"method":"turn/completed","params":{"threadId":"b","turn":{"id":"b-turn"}}}`)
+			continue
+		}
+		if frame.Method == "account/read" {
+			_, _ = fmt.Fprintf(os.Stdout, `{"id":%d,"result":{}}`+"\n", frame.ID)
+			_, _ = fmt.Fprintln(os.Stdout, `{"method":"account/updated","params":{}}`)
 			continue
 		}
 		if frame.Method == "emit-later" {
@@ -1146,4 +1206,226 @@ func TestDetachedLimitCountsOnlyDetachedTime(t *testing.T) {
 		wait(detachedLimit-time.Minute, false)
 		wait(2*time.Minute, true)
 	})
+}
+
+func TestSharedCodexIsolatesApprovalReplayAndThreadShutdown(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	dir, work := t.TempDir(), t.TempDir()
+	cfg := Config{ShareCodex: true, PoolContext: "normal", DataDir: dir, Workdir: work, Env: append(os.Environ(), "AO_CHAT_HOST_PROVIDER_HELPER=1", "CODEX_HOME="+t.TempDir()), Argv: []string{os.Args[0], "-test.run=TestProviderHelper"}}
+	open := func(id string) *Transport {
+		t.Helper()
+		copy := cfg
+		copy.SessionID = id
+		tr, err := ConnectOrStart(ctx, copy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = tr.Stdin.Close(); _ = Shutdown(context.Background(), dir, id) })
+		if !tr.SharedCodex {
+			t.Fatal("dedicated server")
+		}
+		_ = tr.Stdin.(net.Conn).SetReadDeadline(time.Now().Add(5 * time.Second))
+		return tr
+	}
+	a, b := open("chat-a"), open("chat-b")
+	var sharedHost int
+	for _, id := range []string{"chat-a", "chat-b"} {
+		if pid, owned := HostPID(dir, id); owned || pid != 0 {
+			t.Fatalf("shared provider masquerades as exclusive per-session PID: %d", pid)
+		}
+		pid, shared := SharedHostPID(dir, id)
+		if !shared || pid <= 0 || (sharedHost > 0 && sharedHost != pid) {
+			t.Fatalf("aggregate shared host mismatch %d, %v", pid, shared)
+		}
+		sharedHost = pid
+	}
+
+	read := func(tr *Transport, contains string) {
+		t.Helper()
+		got := readFrame(t, tr.Stdout.(*bufio.Reader))
+		if !bytes.Contains(got, []byte(contains)) {
+			t.Fatalf("got %s, want %s", got, contains)
+		}
+	}
+	sendFrame(t, a, `{"id":1,"method":"thread/resume","params":{"threadId":"a"}}`)
+	sendFrame(t, b, `{"id":1,"method":"thread/resume","params":{"threadId":"b"}}`)
+	read(a, `"id":1`)
+	read(b, `"id":1`)
+	pid := requestProviderPID(t, a, 2, "model/list")
+	if pid != requestProviderPID(t, b, 2, "model/list") {
+		t.Fatal("compatible chats have distinct providers")
+	}
+	sendFrame(t, a, `{"id":3,"method":"account/read"}`)
+	read(a, `"id":3`)
+	read(a, "account/updated")
+	read(b, "account/updated")
+	sendFrame(t, a, `{"id":4,"method":"thread/name/set","params":{"threadId":"a"}}`)
+	read(a, `"id":4`)
+	read(a, "requestApproval")
+	_ = a.Stdin.Close()
+	sendFrame(t, b, `{"id":3,"method":"thread/resume","params":{"threadId":"a"}}`)
+	read(b, "already has an active writer")
+	sendFrame(t, b, `{"id":4,"method":"turn/start","params":{"threadId":"unknown"}}`)
+	read(b, "not owned")
+	sendFrame(t, b, `{"id":5,"method":"config/mcpServer/reload"}`)
+	read(b, "independent Codex host")
+	sendFrame(t, b, `{"id":701,"result":{"decision":"accept"}}`)
+	if _, err := b.Stdout.(*bufio.Reader).ReadByte(); !errors.Is(err, io.EOF) {
+		t.Fatalf("foreign approval response allowed: %v", err)
+	}
+	b = open("chat-b")
+	a = open("chat-a")
+	if !a.Reconnected || !b.Reconnected {
+		t.Fatal("did not reattach")
+	}
+	read(a, "requestApproval")
+	sendFrame(t, a, `{"id":701,"result":{"decision":"decline"}}`)
+	read(a, "approval/received")
+	if err := Shutdown(ctx, dir, "chat-a"); err != nil {
+		t.Fatal(err)
+	}
+	sendFrame(t, b, `{"id":6,"method":"turn/start","params":{"threadId":"b"}}`)
+	read(b, `"id":6`)
+	read(b, "b-turn")
+	if pid != requestProviderPID(t, b, 7, "model/list") {
+		t.Fatal("stopping A killed B")
+	}
+	// Confirmed unsubscribe permits a new controller of the thread, on the same
+	// compatible provider; the former owner can no longer receive or replay it.
+	reassigned := open("chat-reassigned")
+	sendFrame(t, reassigned, `{"id":1,"method":"thread/resume","params":{"threadId":"a"}}`)
+	read(reassigned, `"result"`)
+	if pid != requestProviderPID(t, reassigned, 2, "model/list") {
+		t.Fatal("confirmed thread reattach did not reuse provider")
+	}
+	cfg.Env = append(cfg.Env, "CODEX_HOME="+t.TempDir())
+	c := open("chat-c")
+	if pid == requestProviderPID(t, c, 1, "model/list") {
+		t.Fatal("different account shared provider")
+	}
+	cfg.PoolContext = "different-security-context"
+	d := open("chat-d")
+	if requestProviderPID(t, c, 2, "model/list") == requestProviderPID(t, d, 2, "model/list") {
+		t.Fatal("different security context shared provider")
+	}
+}
+
+func TestPooledCodexUnconfirmedDetachCannotPoisonOtherThread(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	cfg := Config{ShareCodex: true, PoolContext: "normal", DataDir: dir, Workdir: t.TempDir(), Env: append(os.Environ(), "AO_CHAT_HOST_PROVIDER_HELPER=1"), Argv: []string{os.Args[0], "-test.run=TestProviderHelper"}}
+	open := func(id string) *Transport {
+		t.Helper()
+		copy := cfg
+		copy.SessionID = id
+		tr, err := ConnectOrStart(ctx, copy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = tr.Stdin.Close(); _ = Shutdown(context.Background(), dir, id) })
+		_ = tr.Stdin.(net.Conn).SetReadDeadline(time.Now().Add(8 * time.Second))
+		return tr
+	}
+	a, b := open("blocked"), open("healthy")
+	sendFrame(t, a, `{"id":1,"method":"thread/resume","params":{"threadId":"stalled"}}`)
+	_ = readFrame(t, a.Stdout.(*bufio.Reader))
+	sendFrame(t, b, `{"id":1,"method":"thread/resume","params":{"threadId":"b"}}`)
+	_ = readFrame(t, b.Stdout.(*bufio.Reader))
+	pid := requestProviderPID(t, b, 2, "model/list")
+	stopped := make(chan error, 1)
+	go func() { stopped <- Shutdown(ctx, dir, "blocked") }()
+	// The fake provider never acknowledges unsubscribe for stalled. A different
+	// connected session still gets a real response without waiting for drain.
+	_ = b.Stdin.(net.Conn).SetReadDeadline(time.Now().Add(time.Second))
+	if pid != requestProviderPID(t, b, 3, "model/list") {
+		t.Fatal("healthy provider changed during stalled drain")
+	}
+	_ = b.Stdin.(net.Conn).SetReadDeadline(time.Now().Add(8 * time.Second))
+	if err := <-stopped; !errors.Is(err, ErrOwnershipInconclusive) {
+		t.Fatalf("unconfirmed stop must not report success: %v", err)
+	}
+	if d, err := readDescriptor(dir, "blocked"); err != nil || !d.StopUnconfirmed {
+		t.Fatalf("unconfirmed stop released ownership descriptor or failed to mark it: %v", err)
+	}
+	cfg.SessionID = "blocked"
+	if tr, err := ConnectOrStart(ctx, cfg); !errors.Is(err, ErrOwnershipInconclusive) {
+		if tr != nil {
+			_ = tr.Stdin.Close()
+		}
+		t.Fatalf("new controller could replace unconfirmed stopped session: %v", err)
+	}
+
+	sendFrame(t, b, `{"id":4,"method":"thread/resume","params":{"threadId":"stalled"}}`)
+	if got := readFrame(t, b.Stdout.(*bufio.Reader)); !bytes.Contains(got, []byte("already has an active writer")) {
+		t.Fatalf("unconfirmed thread became available: %s", got)
+	}
+	sendFrame(t, b, `{"id":5,"method":"thread/name/set","params":{"threadId":"b"}}`)
+	if got := readFrame(t, b.Stdout.(*bufio.Reader)); !bytes.Contains(got, []byte(`"id":5`)) {
+		t.Fatalf("stale retired turn crossed sessions: %s", got)
+	}
+	late := open("late-owner")
+	sendFrame(t, late, `{"id":1,"method":"thread/resume","params":{"threadId":"late"}}`)
+	_ = readFrame(t, late.Stdout.(*bufio.Reader))
+	if err := Shutdown(ctx, dir, "late-owner"); !errors.Is(err, ErrOwnershipInconclusive) {
+		t.Fatalf("expected unconfirmed late stop: %v", err)
+	}
+	_ = b.Stdin.(net.Conn).SetReadDeadline(time.Now().Add(5 * time.Second))
+	sendFrame(t, b, `{"id":6,"method":"thread/name/set","params":{"threadId":"b"}}`)
+	_ = readFrame(t, b.Stdout.(*bufio.Reader))
+	// The provider finally reports both unsubscribe ACK and closure. Only
+	// now may the old receipt disappear and a new controller claim the thread.
+	deadline := time.Now().Add(time.Second)
+	for {
+		_, descErr := readDescriptor(dir, "late-owner")
+		path, _ := lockPath(dir, "late-owner")
+		_, lockErr := os.Stat(path)
+		if errors.Is(descErr, os.ErrNotExist) && errors.Is(lockErr, os.ErrNotExist) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("confirmed late stop retained ownership: %v, %v", descErr, lockErr)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	sendFrame(t, b, `{"id":7,"method":"thread/resume","params":{"threadId":"late"}}`)
+	if got := readFrame(t, b.Stdout.(*bufio.Reader)); !bytes.Contains(got, []byte(`"result"`)) {
+		t.Fatalf("confirmed late stop did not permit new owner: %s", got)
+	}
+	if pid != requestProviderPID(t, b, 8, "model/list") {
+		t.Fatal("late stop killed healthy provider")
+	}
+	notSubscribed := open("not-subscribed-owner")
+	sendFrame(t, notSubscribed, `{"id":1,"method":"thread/resume","params":{"threadId":"not-subscribed"}}`)
+	_ = readFrame(t, notSubscribed.Stdout.(*bufio.Reader))
+	if err := Shutdown(ctx, dir, "not-subscribed-owner"); !errors.Is(err, ErrOwnershipInconclusive) {
+		t.Fatalf("NotSubscribed without provider closure is not stop proof: %v", err)
+	}
+	if d, err := readDescriptor(dir, "not-subscribed-owner"); err != nil || !d.StopUnconfirmed {
+		t.Fatalf("NotSubscribed released still-loaded thread: %v", err)
+	}
+	_ = b.Stdin.(net.Conn).SetReadDeadline(time.Now().Add(5 * time.Second))
+	sendFrame(t, b, `{"id":9,"method":"thread/name/set","params":{"threadId":"b"}}`)
+	_ = readFrame(t, b.Stdout.(*bufio.Reader))
+	deadline = time.Now().Add(time.Second)
+	for {
+		_, descErr := readDescriptor(dir, "not-subscribed-owner")
+		path, _ := lockPath(dir, "not-subscribed-owner")
+		_, lockErr := os.Stat(path)
+		if errors.Is(descErr, os.ErrNotExist) && errors.Is(lockErr, os.ErrNotExist) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("NotSubscribed followed by actual close retained ownership: %v, %v", descErr, lockErr)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	sendFrame(t, b, `{"id":10,"method":"thread/resume","params":{"threadId":"not-subscribed"}}`)
+	if got := readFrame(t, b.Stdout.(*bufio.Reader)); !bytes.Contains(got, []byte(`"result"`)) {
+		t.Fatalf("closed loaded thread did not permit new owner: %s", got)
+	}
+	if pid != requestProviderPID(t, b, 11, "model/list") {
+		t.Fatal("NotSubscribed cleanup killed healthy provider")
+	}
 }
