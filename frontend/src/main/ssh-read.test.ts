@@ -503,3 +503,42 @@ it("refuses shell alias colliding with an agent session", async () => {
  const raw = { ...data, sessions:[{id:"qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",projectId:"p"}],shells:[{id:"qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}] };
  expect(await createSshBridge(async()=>JSON.stringify(raw)).read(windowsPilot)).toBeNull();
 });
+
+it("uses a verified Linux input grant once, with exact ready and input frames", async () => {
+ const shell = fakeShell(), ssh = fakeSsh();
+ const grant = { session: "s1", generation: "g1", grantId:"grant1", expiresAt: new Date(Date.now()+60_000).toISOString() };
+ const bridge = createSshBridge(async () => JSON.stringify({ ...data, sessions: [{ id: "s1", projectId: "p", interactive: grant }] }));
+ registerSshRead(shell.ipc, () => shell.sender, bridge, createSshTerminal(() => ssh.process));
+ const read = shell.handlers.get("local-ssh:read")!, open = shell.handlers.get("local-ssh:terminal")!;
+ const send = shell.listeners.get("local-ssh:terminal:send")!;
+ await read(shell.event(), pilot);
+ expect(await open(shell.event(), pilot, "unknown", "interactive")).toBeNull();
+ expect(await open(shell.event(), pilot, "s1", "interactive")).toBe(1);
+ expect(ssh.input).toEqual([JSON.stringify({ interactive: grant, expectHost: data.hostId })+"\n"]);
+ const key = '{"ch":"terminal","id":"s1","type":"data","data":"bg=="}';
+ send(shell.event(), 1, key); // no input before the host's exact confirmation
+ expect(ssh.input).toHaveLength(1);
+ ssh.process.stdout.write('{"ch":"system","type":"ready","generation":"g1"}\n');
+ await settled();
+ send(shell.event(), 1, key.replace('"s1"','"other"'));
+ send(shell.event(), 1, key);
+ expect(ssh.input.slice(1)).toEqual([key+'\n']);
+ expect(await open(shell.event(), pilot, "s1", "interactive")).toBeNull();
+ shell.listeners.get("local-ssh:disconnect")!(shell.event());
+ expect(ssh.process.kill).toHaveBeenCalled();
+ send(shell.event(), 1, key);
+ expect(ssh.input).toHaveLength(2);
+});
+
+it("does not accept an interactive grant on Windows or for an expired generation", async () => {
+ const grant = { session: "s1", generation: "g1", grantId:"grant1", expiresAt: new Date(Date.now()-1000).toISOString() };
+ const bridge = createSshBridge(async () => JSON.stringify({ ...data, sessions: [{ id: "s1", projectId: "p", interactive: grant }] }));
+ const shell = fakeShell(), launch = vi.fn(() => fakeSsh().process);
+ registerSshRead(shell.ipc, () => shell.sender, bridge, createSshTerminal(launch));
+ const read = shell.handlers.get("local-ssh:read")!, open = shell.handlers.get("local-ssh:terminal")!;
+ expect(await read(shell.event(), windowsPilot)).toEqual({ ...data, sessions: [{ id: "s1", projectId: "p" }] });
+ expect(await open(shell.event(), windowsPilot, "s1", "interactive")).toBeNull();
+ await read(shell.event(), pilot);
+ expect(await open(shell.event(), pilot, "s1", "interactive")).toBeNull();
+ expect(launch).not.toHaveBeenCalled();
+});
