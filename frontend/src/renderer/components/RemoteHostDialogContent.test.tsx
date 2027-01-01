@@ -129,3 +129,20 @@ it("selects the fixed Windows read-only pilot only when Windows is explicitly se
 		window.ao = previous;
 	}
 });
+
+it("shows a CLI-registered SSH host and selects its exact identity explicitly", async () => {
+	const previous = window.ao;
+	const hostId = "h_11111111-1111-1111-1111-111111111111";
+	const target = { host: "127.0.0.1", port: 24817, user: "fixture" };
+	const listSshHosts = vi.fn(async () => [{ ...target, hostId, label: "CLI QA" }]);
+	const readSshHost = vi.fn(async () => null);
+	try {
+		window.ao = { ...previous!, listSshHosts, readSshHost };
+		openSetup(false);
+		const saved = await screen.findByRole("button", { name: /CLI QA/ });
+		expect(readSshHost).not.toHaveBeenCalled();
+		fireEvent.click(saved);
+		expect(await screen.findByRole("alert")).toHaveTextContent("SSH");
+		expect(readSshHost).toHaveBeenCalledWith(target, hostId);
+	} finally { window.ao = previous; }
+});

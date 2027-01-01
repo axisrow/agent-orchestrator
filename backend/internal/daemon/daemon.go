@@ -588,6 +588,7 @@ func Run() error {
 		ChatHostPID: func(id domain.SessionID) (int, bool) {
 			return persistenthost.HostPID(cfg.DataDir, string(id))
 		},
+		SharedChatHostPID: func(id domain.SessionID) (int, bool) { return persistenthost.SharedHostPID(cfg.DataDir, string(id)) },
 		// The desktop shell spawns an app-owned daemon, so its parent is
 		// the Electron main process and that tree is the rest of AO. Once
 		// Electron dies the daemon is reparented to init, whose tree is the
@@ -1115,6 +1116,7 @@ func Run() error {
 		qasvc.WithSHAChecker(qasvc.WorkspaceSHAChecker{Commits: sessionSvc}))
 	qasvc.NewCoordinator(store, qaMode, qaSvc, log).Start(ctx)
 	srv, err := httpd.NewWithDeps(cfg, log, termMgr, httpd.APIDeps{
+		ActiveWorkers:      wiredSessMgr.ActiveWorkerIDs,
 		Awake:              awakeSvc,
 		Projects:           projectSvc,
 		ArtifactVersions:   lcStack.ArtifactVersions,
