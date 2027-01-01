@@ -44,9 +44,9 @@ test("Markdown file content and error copy can be drag-selected and copied @T0",
 });
 
 test("dragging across a sidebar session row selects nothing and the row still opens on click @T0", async ({ page }) => {
-	await page.goto("/#/projects/ao-demo");
-	// The kanban board is gone in this fork: a project lands on its live
-	// orchestrator (#260), so the row dragged below is not the active session.
+	// Start at the live orchestrator (#260) directly. The async project-board
+	// redirect is not part of this test, and the worker row below is inactive.
+	await page.goto("/#/projects/ao-demo/sessions/ao-demo-orchestrator");
 	// The row is app chrome — a drag across it must select nothing, and the
 	// row must still open its session. The drag itself is a sort gesture, not
 	// a click, so the open happens on the row's click.
