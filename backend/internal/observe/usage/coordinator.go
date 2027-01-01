@@ -3,6 +3,7 @@ package usage
 import (
 	"context"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -12,6 +13,7 @@ import (
 )
 
 const (
+	pendingReconcileWait          = 30 * time.Second
 	defaultWorkerCount            = 2
 	defaultWorkQueueSize          = 256
 	defaultCoordinatorRetry       = 30 * time.Second
@@ -236,7 +238,7 @@ func (c *Coordinator) run(ctx context.Context) {
 			live[source.ID] = struct{}{}
 			path := canonicalTranscriptPath(source.ArtifactPath)
 			nextPaths[path] = append(nextPaths[path], source.ID)
-			if source.NextRetryAt != nil && source.NextRetryAt.After(now) {
+			if source.NextRetryAt != nil && source.NextRetryAt.After(now) && !missingTranscriptReturned(source) {
 				scheduleRetry(source.ID, *source.NextRetryAt)
 				continue
 			}
@@ -292,12 +294,51 @@ func (c *Coordinator) run(ctx context.Context) {
 
 	events := c.watcher.Events()
 	watcherErrors := c.watcher.Errors()
+	// Adapted from OrchestratorInc/agent-orchestrator #12854 (Apache-2.0).
+	running := 0
+	// A burst of missing sources asks for one reconcile and watch rebuild once
+	// the queue drains, not one per source (#12847).
+	reconcilePending, syncWatchPending := false, false
+	// Steady ingestion can keep the queue from draining; pending work waits at
+	// most pendingReconcileWait for it.
+	var pendingTimer *time.Timer
+	settlePending := func() {
+		if pendingTimer != nil {
+			stopTimer(pendingTimer)
+			pendingTimer = nil
+		}
+		if reconcilePending {
+			reconcilePending, syncWatchPending = false, false
+			refreshInventory(true)
+			return
+		}
+		if !syncWatchPending {
+			return
+		}
+		syncWatchPending = false
+		sourcePaths := make([]string, 0, len(paths))
+		for path := range paths {
+			sourcePaths = append(sourcePaths, path)
+		}
+		if err := c.watcher.Rebuild(ctx, sourcePaths); err != nil && ctx.Err() == nil {
+			c.logger.Warn("restore usage transcript watch failed", "err", err)
+			scheduleRetry(refreshRetryID, c.now().UTC().Add(c.retryDelay))
+		}
+	}
+
 	for {
+		if len(ready) == 0 && running == 0 {
+			settlePending()
+		}
 		var workOut chan int64
 		var nextSourceID int64
 		if len(ready) > 0 {
 			workOut = work
 			nextSourceID = ready[0]
+		}
+		var pendingC <-chan time.Time
+		if pendingTimer != nil {
+			pendingC = pendingTimer.C
 		}
 		retryC := armRetryTimer(&retryTimer, retries, c.now().UTC())
 
@@ -306,13 +347,21 @@ func (c *Coordinator) run(ctx context.Context) {
 			if retryTimer != nil {
 				stopTimer(retryTimer)
 			}
+			if pendingTimer != nil {
+				stopTimer(pendingTimer)
+			}
 			return
+		case <-pendingC:
+			pendingTimer = nil
+			settlePending()
 		case workOut <- nextSourceID:
+			running++
 			ready = ready[1:]
 			state := states[nextSourceID]
 			state.queued = false
 			state.running = true
 		case completed := <-results:
+			running--
 			state := states[completed.sourceID]
 			if state == nil {
 				state = &sourceWorkState{}
@@ -327,15 +376,11 @@ func (c *Coordinator) run(ctx context.Context) {
 			} else if completed.err != nil && ctx.Err() == nil {
 				scheduleRetry(completed.sourceID, c.now().UTC().Add(c.retryDelay))
 			}
+			if (completed.result.SyncWatch || completed.result.Reconcile) && pendingTimer == nil {
+				pendingTimer = time.NewTimer(pendingReconcileWait)
+			}
 			if completed.result.SyncWatch {
-				sourcePaths := make([]string, 0, len(paths))
-				for path := range paths {
-					sourcePaths = append(sourcePaths, path)
-				}
-				if err := c.watcher.Rebuild(ctx, sourcePaths); err != nil && ctx.Err() == nil {
-					c.logger.Warn("restore usage transcript watch failed", "err", err)
-					scheduleRetry(refreshRetryID, c.now().UTC().Add(c.retryDelay))
-				}
+				syncWatchPending = true
 			}
 			if completed.result.ReconcilePath != "" && c.reconcilePath != nil {
 				if err := c.reconcilePath(ctx, completed.result.ReconcilePath); err != nil && ctx.Err() == nil {
@@ -345,7 +390,7 @@ func (c *Coordinator) run(ctx context.Context) {
 				}
 			}
 			if completed.result.Reconcile {
-				refreshInventory(true)
+				reconcilePending = true
 			} else if completed.result.Refresh {
 				refreshInventory(false)
 			}
@@ -390,7 +435,8 @@ func (c *Coordinator) run(ctx context.Context) {
 			}
 			recoverWatcher(err)
 		case <-c.refresh:
-			refreshInventory(true)
+			reconcilePending = true
+			settlePending()
 		case <-c.inventory:
 			refreshInventory(false)
 		case <-retryC:
@@ -422,6 +468,23 @@ func canonicalTranscriptPath(path string) string {
 		return filepath.Join(parent, filepath.Base(path))
 	}
 	return path
+}
+
+// A missed watcher event must not hide a returned transcript during backoff.
+// Probe only registered missing files during an existing inventory refresh.
+func missingTranscriptReturned(source domain.UsageSourceRecord) bool {
+	if source.LastErrorCode != domain.UsageErrorArtifactMissing || source.ArtifactPath == "" {
+		return false
+	}
+	if info, err := os.Stat(source.ArtifactPath); err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	file, err := os.Open(source.ArtifactPath) //nolint:gosec // Path validated at registration.
+	if err != nil {
+		return false
+	}
+	_ = file.Close()
+	return true
 }
 
 func armRetryTimer(timer **time.Timer, retries map[int64]time.Time, now time.Time) <-chan time.Time {
