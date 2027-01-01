@@ -487,6 +487,7 @@ type fakeLauncher struct {
 	onRestore        func(LaunchSpec)
 	onNotify         func(string, LaunchSpec)
 	onPreflight      func()
+	onCancel         func()
 	messagedHandle   string
 	messages         []string
 	messageErr       error
@@ -569,6 +570,9 @@ func (f *fakeLauncher) Reusable(domain.ReviewerHarness) bool {
 	return true
 }
 func (f *fakeLauncher) Cancel(_ context.Context, handleID string, harness domain.ReviewerHarness) error {
+	if f.onCancel != nil {
+		f.onCancel()
+	}
 	f.cancelled = true
 	f.cancelledHandle = handleID
 	f.cancelledHarness = harness
@@ -1582,6 +1586,36 @@ func TestCancelInterruptsReviewerAndCancelsRunningRuns(t *testing.T) {
 	}
 	if res.Reviews[0].Status == ReviewStateRunning {
 		t.Fatalf("review state still running: %+v", res.Reviews[0])
+	}
+}
+
+func TestCancelReportsOnlyPersistedUserCancellations(t *testing.T) {
+	ctx := context.Background()
+	store := &fakeStore{
+		review: &domain.Review{ID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerCodex, ReviewerHandleID: "review-mer-1"},
+		runs: []domain.ReviewRun{
+			{ID: "submitted", ReviewID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerCodex, PRURL: "https://github.com/o/r/pull/1", TargetSHA: "sha1", Status: domain.ReviewRunRunning},
+			{ID: "pending", ReviewID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerCodex, PRURL: "https://github.com/o/r/pull/2", TargetSHA: "sha2", Status: domain.ReviewRunRunning},
+		},
+	}
+	// The verdict wins the race after Cancel lists running passes but before
+	// the guarded store update. Only the sibling can still be cancelled.
+	launcher := &fakeLauncher{onCancel: func() {
+		ok, err := store.UpdateReviewRunResult(ctx, "submitted", domain.ReviewRunComplete, domain.VerdictApproved, "approved", "", "123", false)
+		if err != nil || !ok {
+			t.Fatalf("submit during cancel: updated=%v err=%v", ok, err)
+		}
+	}}
+	eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prAt("sha1"), fakeProjects{}, launcher)
+	res, err := eng.Cancel(ctx, "mer-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := store.runs[0]; got.Status != domain.ReviewRunComplete || got.Verdict != domain.VerdictApproved || got.GithubReviewID != "123" {
+		t.Fatalf("lost submitted review: %+v", got)
+	}
+	if got := res.CancelledRuns; len(got) != 1 || got[0].ID != "pending" || got[0].Body != "cancelled by user" {
+		t.Fatalf("reported cancellations = %+v, want pending only", got)
 	}
 }
 
