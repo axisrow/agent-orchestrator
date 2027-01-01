@@ -66,7 +66,7 @@ func Plan(prs []domain.PullRequest, runs []domain.ReviewRun) []PRReviewState {
 			switch {
 			case run.Status == domain.ReviewRunRunning:
 				review.Status = ReviewStateRunning
-			case run.Verdict == domain.VerdictApproved:
+			case run.Verdict == domain.VerdictApproved && reviewCompleted(run.Status):
 				review.Status = ReviewStateUpToDate
 			case run.Verdict == domain.VerdictChangesRequested:
 				review.Status = ReviewStateChangesRequested
@@ -111,6 +111,10 @@ func PlanAuto(prs []domain.PullRequest, runs []domain.ReviewRun) []PRReviewState
 	return reviews
 }
 
+func reviewCompleted(status domain.ReviewRunStatus) bool {
+	return status == domain.ReviewRunComplete || status == domain.ReviewRunDelivered
+}
+
 func latestCompletedRun(runs []domain.ReviewRun, prURL, targetSHA string, sameHead bool) (domain.ReviewRun, bool) {
 	if prURL == "" || targetSHA == "" {
 		return domain.ReviewRun{}, false
@@ -121,7 +125,7 @@ func latestCompletedRun(runs []domain.ReviewRun, prURL, targetSHA string, sameHe
 		if run.PRURL != prURL || run.TargetSHA == "" || (run.TargetSHA == targetSHA) != sameHead {
 			continue
 		}
-		if run.Status != domain.ReviewRunComplete && run.Status != domain.ReviewRunDelivered {
+		if !reviewCompleted(run.Status) {
 			continue
 		}
 		if run.Verdict != domain.VerdictApproved && run.Verdict != domain.VerdictChangesRequested {

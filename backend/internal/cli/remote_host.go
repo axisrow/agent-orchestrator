@@ -1,9 +1,11 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"strconv"
 
 	"github.com/spf13/cobra"
@@ -36,6 +38,14 @@ func newRemoteHostCommand(ctx *commandContext) *cobra.Command {
 	root.AddCommand(newRemoteEndpointCommand(ctx))
 	root.AddCommand(newRemoteTaskCommand(ctx))
 	root.AddCommand(newRemoteInputCommand(ctx))
+	// Catalog commands always call this daemon's fixed loopback API, with redirects refused.
+	root.AddCommand(newRemoteCatalogCommand(func(callCtx context.Context, method, path string, body, out any) error {
+		local := commandContext{deps: ctx.deps}
+		client := *ctx.deps.HTTPClient
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		local.deps.HTTPClient = &client
+		return local.doJSONPath(callCtx, method, path, body, out)
+	}))
 	var tunnel, tunnelOnly bool
 	for _, action := range []struct {
 		name, method, path string

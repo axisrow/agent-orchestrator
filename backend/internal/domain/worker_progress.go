@@ -191,6 +191,12 @@ func (p WorkerProgress) At(now time.Time) (WorkerProgress, bool) {
 	}
 	remaining := int64(p.budget.At(budgetTime).Remaining / time.Second)
 	p.RemainingSeconds = &remaining
+	// A wait expires independently of the stage deadline. Its expiry alone
+	// does not prove that work has resumed.
+	expiredWait := p.CheckAt != nil && !now.Before(*p.CheckAt)
+	if expiredWait {
+		p.WaitingFor, p.CheckAt = "", nil
+	}
 	switch {
 	case p.Failure != "":
 		p.State = "failed"
@@ -201,12 +207,8 @@ func (p WorkerProgress) At(now time.Time) (WorkerProgress, bool) {
 		p.State = "overdue"
 		return p, !p.notified
 	case p.CheckAt != nil:
-		if now.Before(*p.CheckAt) {
-			p.State = "waiting"
-		} else {
-			p.WaitingFor, p.CheckAt = "", nil
-		}
-	case !p.verified.Empty():
+		p.State = "waiting"
+	case !expiredWait && !p.verified.Empty():
 		p.State = "working"
 	}
 	return p, false
