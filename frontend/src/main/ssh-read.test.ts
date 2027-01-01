@@ -542,3 +542,137 @@ it("does not accept an interactive grant on Windows or for an expired generation
  expect(await open(shell.event(), pilot, "s1", "interactive")).toBeNull();
  expect(launch).not.toHaveBeenCalled();
 });
+
+it("selects a CLI-registered host through the shared catalog and verifies the exact pin", async () => {
+	const saved = { ...target, hostId: data.hostId, label: "CLI QA" };
+	const catalog = { list: vi.fn(async () => [saved]), register: vi.fn(async () => saved), refresh: vi.fn(async () => saved) };
+	const run = vi.fn(async () => JSON.stringify(data));
+	const bridge = createSshBridge(run, catalog);
+	expect(await bridge.list()).toEqual([saved]);
+	expect(await bridge.read(target, data.hostId)).toEqual(data);
+	expect(catalog.refresh).toHaveBeenCalledWith(target, data.hostId);
+	expect(catalog.register).not.toHaveBeenCalled();
+	expect(bridge.pin(target)).toBe(data.hostId);
+});
+
+it("does not contact SSH or fall back on unavailable or stale shared catalog", async () => {
+	const saved = { ...target, hostId: data.hostId };
+	const run = vi.fn(async () => JSON.stringify(data));
+	const catalog = { list: vi.fn<() => Promise<typeof saved[]>>().mockRejectedValueOnce(new Error("unavailable")).mockResolvedValueOnce([]), register: vi.fn(async () => saved), refresh: vi.fn(async () => saved) };
+	const bridge = createSshBridge(run, catalog);
+	expect(await bridge.read(target)).toBeNull();
+	expect(await bridge.read(target, data.hostId)).toBeNull();
+	expect(run).not.toHaveBeenCalled();
+	expect(catalog.register).not.toHaveBeenCalled();
+});
+
+it("does not select a host if the Desktop snapshot or daemon acknowledgement disagrees", async () => {
+	const saved = { ...target, hostId: data.hostId };
+	const other = "h_22222222-2222-2222-2222-222222222222";
+	const catalog = { list: vi.fn().mockResolvedValueOnce([saved]).mockResolvedValueOnce([]), register: vi.fn(async () => ({ ...saved, hostId: other })), refresh: vi.fn(async () => saved) };
+	const run = vi.fn().mockResolvedValueOnce(JSON.stringify({ ...data, hostId: other })).mockResolvedValueOnce(JSON.stringify(data));
+	const bridge = createSshBridge(run, catalog);
+	expect(await bridge.read(target, data.hostId)).toBeNull();
+	expect(catalog.register).not.toHaveBeenCalled();
+	expect(await bridge.read(target)).toBeNull();
+	expect(catalog.register).toHaveBeenCalledTimes(1);
+	expect(bridge.pin(target)).toBeNull();
+});
+
+it("does not recreate a removed catalog pin on refresh", async () => {
+	const saved = { ...target, hostId: data.hostId };
+	const catalog = { list: vi.fn().mockResolvedValueOnce([saved]).mockResolvedValueOnce([]), register: vi.fn(async () => saved), refresh: vi.fn(async () => saved) };
+	const run = vi.fn(async () => JSON.stringify(data));
+	const bridge = createSshBridge(run, catalog);
+	expect(await bridge.read(target)).toEqual(data);
+	expect(await bridge.read(target)).toBeNull();
+	expect(run).toHaveBeenCalledTimes(1);
+	expect(catalog.refresh).toHaveBeenCalledTimes(1);
+	expect(catalog.register).not.toHaveBeenCalled();
+});
+
+it("does not re-add a host removed by CLI while the Desktop SSH read is in flight", async () => {
+	const saved = { ...target, hostId: data.hostId };
+	let hosts = [saved];
+	const catalog = {
+		list: vi.fn(async () => [...hosts]),
+		register: vi.fn(async () => { hosts = [saved]; return saved; }),
+		refresh: vi.fn(async () => {
+			if (!hosts.length) throw new Error("host removed");
+			return saved;
+		}),
+	};
+	const run = vi.fn(async () => { hosts = []; return JSON.stringify(data); });
+	const bridge = createSshBridge(run, catalog);
+	expect(await bridge.read(target, data.hostId)).toBeNull();
+	expect(run).toHaveBeenCalledTimes(1);
+	expect(catalog.refresh).toHaveBeenCalledWith(target, data.hostId);
+	expect(catalog.register).not.toHaveBeenCalled();
+	expect(await bridge.list()).toEqual([]);
+	expect(bridge.pin(target)).toBeNull();
+});
+
+it("registers only a first explicit connection to an unregistered target", async () => {
+	const saved = { ...target, hostId: data.hostId };
+	const catalog = { list: vi.fn(async () => []), register: vi.fn(async () => saved), refresh: vi.fn() };
+	const bridge = createSshBridge(async () => JSON.stringify(data), catalog);
+	expect(await bridge.read(target)).toEqual(data);
+	expect(catalog.register).toHaveBeenCalledWith(target, data.hostId);
+	expect(catalog.refresh).not.toHaveBeenCalled();
+});
+
+it("retains three independently verified remote targets across catalog-backed reconnect, rejects stale profile and disconnects only one", async () => {
+ const targets = [pilot, {...windowsPilot,host:"windows.example.invalid"}, {...pilot,host:"vps.example.invalid"}];
+ const ids = [data.hostId,"h_22222222-2222-2222-2222-222222222222","h_33333333-3333-3333-3333-333333333333"];
+ let rows=targets.map((target,i)=>({...target,hostId:ids[i]}));
+ const catalog={list:vi.fn(async()=>rows),register:vi.fn(),refresh:vi.fn(async (target)=>rows.find(r=>r.host===target.host)!),remove:vi.fn(async hostId=>{rows=rows.filter(r=>r.hostId!==hostId);return true;})};
+ const run=vi.fn(async (target)=>JSON.stringify({...data,hostId:ids[targets.findIndex(t=>t.host===target.host)],sessions:[{id:"same",projectId:"p"}]}));
+ const bridge=createSshBridge(run,catalog);
+ await Promise.all(targets.map((target,i)=>bridge.read(target,ids[i])));
+ for(const target of targets) expect(bridge.sessionFor(target,"same")?.id).toBe("same");
+ bridge.disconnect(targets[1]);
+ expect(bridge.sessionFor(targets[1],"same")).toBeUndefined();
+ expect(bridge.sessionFor(targets[0],"same")).toBeDefined();
+ expect(bridge.sessionFor(targets[2],"same")).toBeDefined();
+ expect(await bridge.read({...targets[0],profile:"windows-pilot"},ids[0])).toBeNull();
+ expect(await bridge.read(targets[1],ids[1])).toBeTruthy();
+ expect(await bridge.forget(targets[1],ids[1])).toBe(true);
+ expect(await bridge.read(targets[1],ids[1])).toBeNull();
+ expect(await bridge.list()).toHaveLength(2);
+ expect(bridge.sessionFor(targets[2],"same")).toBeDefined();
+ // A catalog entry removed via another client cannot keep stale session authority.
+ rows=rows.filter(r=>r.hostId!==ids[0]);
+ await bridge.list();
+ expect(bridge.sessionFor(targets[0],"same")).toBeUndefined();
+ expect(bridge.sessionFor(targets[2],"same")).toBeDefined();
+ expect(await bridge.read(targets[0],ids[0])).toBeNull();
+});
+
+it("rejects duplicate IDs within one verified host while a different host remains usable",async()=>{
+ const bridge=createSshBridge(async t=>JSON.stringify({...data,hostId:t.host===pilot.host?data.hostId:"h_22222222-2222-2222-2222-222222222222",projects:t.host===pilot.host?[{id:"p",name:"P"},{id:"p",name:"Q"}]:data.projects,sessions:[{id:"same",projectId:"p"}]}));
+ const second={...pilot,host:"vps.example.invalid"};
+ expect(await bridge.read(second)).toBeTruthy();
+ expect(await bridge.read(pilot)).toBeNull();
+ expect(bridge.sessionFor(second,"same")).toBeDefined();
+});
+
+it("disconnection of a different target cannot close the selected host terminal",()=>{
+ const child=fakeSsh(),terminal=createSshTerminal(()=>child.process);
+ const id=terminal.connect(terminalInvocation(pilot,"s1",data.hostId),()=>{});
+ terminal.closeConnection({...pilot,host:"other.invalid"});
+ expect(child.process.kill).not.toHaveBeenCalled();
+ terminal.closeConnection(pilot);
+ expect(child.process.kill).toHaveBeenCalledTimes(1);
+ terminal.close(id,true);
+ expect(child.process.kill).toHaveBeenCalledTimes(1);
+});
+
+ it("allows explicit ephemeral refresh only for its previously verified immutable pin",async()=>{
+ const run=vi.fn(async()=>JSON.stringify(data));
+ const bridge=createSshBridge(run);
+ expect(await bridge.read(pilot,data.hostId)).toBeNull();expect(run).not.toHaveBeenCalled();
+ expect(await bridge.read(pilot)).toBeTruthy();
+ expect(await bridge.read(pilot,data.hostId)).toBeTruthy();
+ expect(await bridge.read(pilot,"h_22222222-2222-2222-2222-222222222222")).toBeNull();
+ expect(run).toHaveBeenCalledTimes(2);
+ });

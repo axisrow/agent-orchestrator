@@ -43,7 +43,14 @@ export interface SshTarget {
 	profile?: "pilot" | "windows-pilot";
 }
 
-export type ReadSshHost = (target: SshTarget) => Promise<HostSnapshot | null>;
+export interface SshCatalogEntry extends SshTarget {
+	hostId: string;
+	label?: string;
+}
+
+export type ListSshHosts = () => Promise<SshCatalogEntry[] | null>;
+export type SshHostFailure = "agent-unavailable" | "catalog-unavailable" | "identity-mismatch" | "unverified";
+export type ReadSshHost = (target: SshTarget, expectedHostId?: string, label?: string) => Promise<HostSnapshot | null>;
 
 export type EndpointInput = components["schemas"]["SetAgentEndpointRequest"];
 export type EndpointStatus = components["schemas"]["AgentEndpointStatus"];

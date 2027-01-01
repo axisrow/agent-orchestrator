@@ -28,6 +28,8 @@ import {
 import { agentReadinessQueryKey } from "../hooks/useAgentReadinessQuery";
 import { agentReadiness } from "../test/agent-readiness-fixtures";
 import { sessionInterfaceTransitionStatus } from "../test/interface-transition-fixtures";
+import { useSshRead } from "../stores/ssh-read";
+import { useSshHostView } from "../stores/ssh-host-view";
 import { useUiStore } from "../stores/ui-store";
 import { useSidebarOrderStore } from "../stores/sidebar-order-store";
 import { sessionInterfaceTransitionQueryKey } from "../hooks/useSessionInterfaceTransition";
@@ -488,6 +490,8 @@ function fireDrag(
 
 beforeEach(() => {
 	window.localStorage.clear();
+	useSshRead.setState({ current: null, saved: [], connections: {}, failures: {}, stale: {} });
+	useSshHostView.setState({ grouping: "project", collapsed: [] });
 	useSidebarOrderStore.setState({ projectOrder: [], pendingCreatedProjectIds: [], sessionOrders: {} });
 	dragEnds.clear();
 	dragOvers.clear();
@@ -569,6 +573,26 @@ afterEach(() => {
 });
 
 describe("Sidebar", () => {
+	it("collapses local SSH host parent independently from its remote sibling", () => {
+		const hostId = "h_01234567-1234-1234-1234-123456789abc";
+		const target = { host: "192.0.2.10", port: 22, user: "fixture", profile: "pilot" as const };
+		useSshRead.setState({ saved: [{ ...target, hostId, label: "Fixture host" }], connections: { [hostId]: { target, snapshot: { hostId, apiVersion: 1, projects: [{ id: "p", name: "Fixture remote project" }], sessions: [] }, checkedAt: 1 } } });
+		useSshHostView.setState({ grouping: "host", collapsed: [] });
+		renderSidebar();
+		const local = screen.getByRole("button", { name: /this computer/i });
+		const remote = screen.getByRole("button", { name: "Fixture host" });
+		expect(screen.getByText(workspace.name)).toBeInTheDocument();
+		fireEvent.click(local);
+		expect(local).toHaveAttribute("aria-expanded", "false");
+		expect(screen.queryByText(workspace.name)).not.toBeInTheDocument();
+		expect(screen.getByText("Fixture remote project")).toBeInTheDocument();
+		fireEvent.click(remote);
+		expect(remote).toHaveAttribute("aria-expanded", "false");
+		fireEvent.click(local);
+		expect(screen.getByText(workspace.name)).toBeInTheDocument();
+		expect(screen.queryByText("Fixture remote project")).not.toBeInTheDocument();
+		expect(JSON.parse(localStorage.getItem("ao.ssh-host-view")!)).toEqual({ grouping: "host", collapsed: [hostId] });
+	});
 	it("creates local or remote projects from the header button", async () => {
 		const user = userEvent.setup();
 		renderSidebar({

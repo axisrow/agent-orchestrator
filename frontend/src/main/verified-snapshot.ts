@@ -13,6 +13,7 @@ export function verifiedSnapshot(raw: string, expected?: string): HostSnapshot {
 	if (!/^h_[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(hostId)
 		|| (expected && hostId !== expected) || data.apiVersion !== 1 || !Array.isArray(data.projects)
 		|| !Array.isArray(data.sessions)) throw new Error("Unverified AO installation");
+	if (new Set(data.projects.map(p => p.id)).size !== data.projects.length || new Set(data.sessions.map(s => s.id)).size !== data.sessions.length) throw new Error("Unverified duplicate AO identity");
 	if (data.shells !== undefined && (!Array.isArray(data.shells) || data.shells.length > 1 ||
 		data.shells.some(s => !isQaShellId(s?.id)) || data.sessions.some(s => data.shells?.some(shell => shell.id === s.id)))) {
 		throw new Error("Unverified QA shell");

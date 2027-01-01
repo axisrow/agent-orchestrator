@@ -198,7 +198,8 @@ import {
 import { buildLinuxAppMenuTemplate, buildMacAppMenuTemplate, buildWindowsAppMenuTemplate } from "./main/menu";
 import { ancestorRepositorySetupWarning, resolveCheckedOutBranch, scanImportFolder } from "./main/import-folder-scan";
 import { parseOpenFolderPathArg } from "./main/open-folder-arg";
-import { registerSshRead } from "./main/ssh-read";
+import { createSshBridge, registerSshRead } from "./main/ssh-read";
+import { createDesktopSshCatalogClient } from "./main/ssh-catalog-client";
 import { registerDockerSnapshot } from "./main/docker-snapshot";
 import { registerRemotesIpc, remotesFilePath } from "./main/remotes-main";
 import { createLocalHostIdentity } from "./main/remote-request";
@@ -2931,7 +2932,14 @@ const remoteRegistry = new RemoteRegistry((entry) => {
 	return startRemoteProxy(entry, devUrl ? new URL(devUrl).origin : RENDERER_ORIGIN);
 });
 registerDockerSnapshot(ipcMain, getShellWebContents);
-registerSshRead(ipcMain, getShellWebContents);
+// The explicit SSH-only QA Preview deliberately has no local daemon and keeps
+// its existing ephemeral mode. A regular shell never falls back to it.
+const sshCatalog = qaSshOnly ? undefined : createDesktopSshCatalogClient(
+	() => daemonStatus.state === "ready" && daemonStatus.port ? `http://127.0.0.1:${daemonStatus.port}` : null,
+);
+const sshLocalIdentity = createLocalHostIdentity(() => daemonStatus.state === "ready" && daemonStatus.port
+	? { port: daemonStatus.port, pid: daemonStatus.pid, generation: daemonAttachmentGeneration } : null);
+registerSshRead(ipcMain, getShellWebContents, createSshBridge(undefined, sshCatalog, sshLocalIdentity));
 registerRemotesIpc(ipcMain, {
 	file: remotesFilePath(),
 	registry: remoteRegistry,

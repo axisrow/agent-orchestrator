@@ -1,11 +1,14 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useTranslation } from "react-i18next";
-import type { SshTarget, SshTerminalBridge } from "../../shared/host-snapshot";
+import { ChevronDown, ChevronRight } from "lucide-react";
+import type { SshTarget, SshTerminalBridge, SshCatalogEntry, SshHostFailure } from "../../shared/host-snapshot";
 import { useTerminalSession, type AttachableTerminal } from "../hooks/useTerminalSession";
 import { sshTerminalSocket } from "../lib/ssh-terminal-socket";
 import { createTerminalMux } from "../lib/terminal-mux";
-import { cancelSshRead, disconnectSsh, readSsh, useSshRead } from "../stores/ssh-read";
+import { cancelSshRead, disconnectSsh, forgetSsh, loadSshHosts, readSsh, selectSshHost, sshConnection, targetForHost, useSshRead, type SshRead } from "../stores/ssh-read";
+import { useSshHostView } from "../stores/ssh-host-view";
+import { LOCAL_HOST } from "../lib/hosts";
 import { useResolvedTheme } from "../stores/ui-store";
 import { LazyChunkBoundary } from "./LazyChunkBoundary";
 import { Input } from "./ui/input";
@@ -19,32 +22,47 @@ const destination = (hostId: string, project?: string) => ({
 	to: "/ssh/$sshHost" as const, params: { sshHost: hostId }, search: { project, session: undefined },
 });
 
+const sshFailureKey = (reason: SshHostFailure | undefined) => reason === "agent-unavailable" ? "remote.sshSavedAgentUnavailable" as const
+	: reason === "identity-mismatch" ? "remote.sshSavedIdentityMismatch" as const
+	: reason === "catalog-unavailable" ? "remote.sshSavedCatalogUnavailable" as const : "home.sshTerminalUnreachable" as const;
+const hostLabel = (entry: SshCatalogEntry) => entry.label || `${entry.user}@${entry.host}:${entry.port}`;
+
 export function SshForm() {
 	const { t } = useTranslation();
 	const navigate = useNavigate();
 	const [busy, setBusy] = useState(false);
-	const [error, setError] = useState(false);
+	const [error, setError] = useState<SshHostFailure | null>(null);
 	const [host, setHost] = useState("127.0.0.1");
-	useEffect(() => () => cancelSshRead(), []);
-	async function submit(event: FormEvent<HTMLFormElement>) {
-		event.preventDefault();
+	const saved = useSshRead(s => s.saved);
+	const pendingTarget = useRef<SshTarget | undefined>(undefined);
+	useEffect(() => { void loadSshHosts(); return () => { if (pendingTarget.current) cancelSshRead(pendingTarget.current); }; }, []);
+	async function connect(target: SshTarget, expectedHostId?: string, label?: string) {
 		if (busy) return;
-		const fields = new FormData(event.currentTarget);
-		setBusy(true);
-		setError(false);
-		const address = String(fields.get("host"));
-		const profile = fields.get("sshProfile") === "windows-pilot" ? "windows-pilot" : "pilot";
-		const data = await readSsh({ host: address, port: Number(fields.get("port")), user: String(fields.get("user")),
-			...(address === "127.0.0.1" ? {} : { profile }),
-		});
+		setBusy(true); setError(null); pendingTarget.current = target;
+		const data = await readSsh(target, expectedHostId, label);
+		pendingTarget.current = undefined;
 		if (data === undefined) return;
 		setBusy(false);
-		if (!data) setError(true);
+		if (!data) setError(await window.ao?.sshHostFailure?.(target).catch(() => null) ?? "unverified");
 		else await navigate(destination(data.hostId));
+	}
+	async function submit(event: FormEvent<HTMLFormElement>) {
+		event.preventDefault();
+		const fields = new FormData(event.currentTarget);
+		const address = String(fields.get("host"));
+		const profile = fields.get("sshProfile") === "windows-pilot" ? "windows-pilot" : "pilot";
+		const label = String(fields.get("label") ?? "").trim();
+		await connect({ host: address, port: Number(fields.get("port")), user: String(fields.get("user")), ...(address === "127.0.0.1" ? {} : { profile }) }, undefined, label || undefined);
 	}
 	return (
 		<form className="grid gap-3 text-sm" onSubmit={submit}>
 			<p className="text-muted-foreground">{t("home.sshHint")}</p>
+			{saved.length > 0 && <div className="grid gap-1" aria-label={t("remote.savedHosts")}>
+				<span className="text-muted-foreground">{t("remote.savedHosts")}</span>
+				{saved.map(entry => <Button key={entry.hostId} type="button" variant="outline" disabled={busy}
+					onClick={() => void connect(targetForHost(entry), entry.hostId)}>{hostLabel(entry)}</Button>)}
+			</div>}
+			<label>{t("remote.name")}<Input name="label" maxLength={128} disabled={busy} /></label>
 			<div className="grid grid-cols-[1fr_6rem] gap-3">
 				<label>{t("remote.host")}<Input name="host" value={host} onChange={event => setHost(event.target.value)} required maxLength={253} disabled={busy} /></label>
 				<label>{t("home.sshPort")}<Input name="port" type="number" defaultValue="22" min={1} max={65535} required disabled={busy} /></label>
@@ -55,26 +73,76 @@ export function SshForm() {
 				<label className="flex items-center gap-2"><input type="radio" name="sshProfile" value="pilot" defaultChecked />{t("home.sshHostUnix")}</label>
 				<label className="flex items-center gap-2"><input type="radio" name="sshProfile" value="windows-pilot" />{t("home.sshHostWindows")}</label>
 			</fieldset>}
-			{error && <p role="alert">{t("home.sshFailed")}</p>}
+			{error && <p role="alert">{t(sshFailureKey(error))}</p>}
 			<Button type="submit" className="justify-self-start" disabled={busy}>{busy ? t("common.loading") : t("cloudCredential.connect")}</Button>
 		</form>
 	);
 }
 
-export function SshSidebar() {
-	const current = useSshRead(s => s.current);
+export function SshSidebar({ localConfigured = true, catalogReady = true }: { localConfigured?: boolean; catalogReady?: boolean }) {
+	const { t } = useTranslation();
+	const state = useSshRead();
+	const { grouping, collapsed, setGrouping, toggle } = useSshHostView();
 	const navigate = useNavigate();
-	if (!current) return null;
-	const { snapshot, target } = current;
-	return (
-		<div className="mb-2 grid max-h-48 gap-1 overflow-auto text-sm group-data-[collapsible=icon]:hidden">
-			<button className="truncate rounded p-2 text-left hover:bg-muted" onClick={() => void navigate(destination(snapshot.hostId))}>
-				{target.user}@{target.host}:{target.port}
-			</button>
-			{snapshot.projects.map(p => <button key={p.id} className="truncate rounded px-4 py-1 text-left hover:bg-muted"
-				onClick={() => void navigate(destination(snapshot.hostId, p.id))}>{p.name}</button>)}
-		</div>
-	);
+	const connectingRef = useRef(new Set<string>());
+	const [connecting, setConnecting] = useState<Set<string>>(new Set());
+	const [confirmForget, setConfirmForget] = useState<string>();
+	const [forgetFailed, setForgetFailed] = useState<string>();
+	useEffect(() => { if (catalogReady) void loadSshHosts(); }, [catalogReady]);
+	const catalog = state.saved.length ? state.saved : state.current ? [{ ...state.current.target, hostId: state.current.snapshot.hostId }] : [];
+	const multi = catalog.length + (localConfigured ? 1 : 0) > 1;
+	if (!catalog.length) return null;
+	const grouped = multi && grouping === "host";
+	const connect = async (entry: SshCatalogEntry) => {
+		if (connectingRef.current.has(entry.hostId)) return;
+		if (sshConnection(useSshRead.getState(), entry.hostId)) {
+			selectSshHost(entry.hostId); void navigate(destination(entry.hostId)); return;
+		}
+		connectingRef.current.add(entry.hostId); setConnecting(new Set(connectingRef.current));
+		try {
+			const data = await readSsh(targetForHost(entry), entry.hostId);
+			if (data && useSshRead.getState().current?.snapshot.hostId === entry.hostId) void navigate(destination(entry.hostId));
+		} finally { connectingRef.current.delete(entry.hostId); setConnecting(new Set(connectingRef.current)); }
+	};
+	const renderProjects = (entry: SshCatalogEntry, connection: SshRead, label: boolean) => connection.snapshot.projects.map(p => <div key={JSON.stringify([entry.hostId, p.id])} className="grid gap-0.5">
+		<button className="truncate rounded px-4 py-1 text-left hover:bg-muted" onClick={() => { selectSshHost(entry.hostId); void navigate(destination(entry.hostId, p.id)); }}>{p.name}{label && <span className="ml-1 text-xs text-muted-foreground"> · {hostLabel(entry)}</span>}</button>
+		{connection.snapshot.sessions.filter(s => s.projectId === p.id).map(s => <button key={JSON.stringify([entry.hostId, p.id, s.id])} className="truncate rounded px-7 py-1 text-left hover:bg-muted" onClick={() => { selectSshHost(entry.hostId); void navigate({ ...destination(entry.hostId, p.id), search: { project: p.id, session: s.id } }); }}>{s.id}</button>)}
+	</div>);
+	const renderStale = (entry: SshCatalogEntry) => {
+		const previous = state.stale[entry.hostId];
+		if (!previous) return null;
+		return <div key={entry.hostId} className="grid gap-0.5 text-muted-foreground" aria-label={`${hostLabel(entry)} · ${t("remote.sshSavedUnverified")}`}>
+			{previous.projects.map(p => <div key={p.id} className="grid gap-0.5"><span className="truncate px-4 py-1">{p.name} · {hostLabel(entry)} · {t("remote.sshSavedUnverified")}</span>
+			{previous.sessions.filter(s => s.projectId === p.id).map(s => <span key={s.id} className="truncate px-7 py-1">{s.id}</span>)}</div>)}
+		</div>;
+	};
+	return <div className="mb-2 grid gap-1 text-sm group-data-[collapsible=icon]:hidden" aria-label={t("remote.savedHosts")}>
+		{multi && <div className="flex gap-1" role="group" aria-label={t("remote.hosts")}>
+			<Button size="sm" variant={grouped ? "primary" : "outline"} aria-pressed={grouped} onClick={() => setGrouping("host")}>{t("remote.sshGroupHost")}</Button>
+			<Button size="sm" variant={grouped ? "outline" : "primary"} aria-pressed={!grouped} onClick={() => setGrouping("project")}>{t("remote.sshGroupProject")}</Button>
+		</div>}
+		{catalog.map(entry => {
+			const connection = sshConnection(state, entry.hostId), opened = !collapsed.includes(entry.hostId), failure = state.failures[entry.hostId], label = hostLabel(entry);
+			return <div key={entry.hostId} data-ssh-host-id={entry.hostId} className="grid gap-1">
+				{(multi || !connection) && <div className="flex items-center gap-1">
+					{grouped ? <button className="flex min-w-0 flex-1 items-center gap-1 rounded px-1 py-1 text-left hover:bg-muted" aria-expanded={opened} onClick={() => toggle(entry.hostId)}>{opened ? <ChevronDown size={16}/> : <ChevronRight size={16}/>}<span className="truncate">{label}</span></button> : <button className="min-w-0 flex-1 truncate rounded px-1 py-1 text-left hover:bg-muted" onClick={() => void connect(entry)}>{label}</button>}
+					<span className="text-xs text-muted-foreground">{connecting.has(entry.hostId) ? t("common.loading") : connection ? t("remote.sshSavedOnline") : failure ? t("remote.sshSavedUnverified") : t("remote.sshSavedDisconnected")}</span>
+				</div>}
+				{failure && <p className="text-xs text-error" role="status">{t(sshFailureKey(failure))}</p>}
+				{(!grouped || opened) && <>
+					<div className="flex flex-wrap gap-1">
+						{connection ? <><Button size="sm" variant="outline" onClick={() => void connect(entry)}>{t("remote.host")}</Button><Button size="sm" variant="outline" onClick={() => disconnectSsh(entry.hostId)}>{t("home.sshDisconnect")}</Button></> : <Button size="sm" variant="outline" disabled={connecting.has(entry.hostId)} onClick={() => void connect(entry)}>{t("cloudCredential.connect")}</Button>}
+						{window.ao?.forgetSshHost && <Button size="sm" variant="ghost" onClick={() => setConfirmForget(entry.hostId)}>{t("remote.removeHost", { label })}</Button>}
+					</div>
+					{confirmForget === entry.hostId && <div className="grid gap-1 rounded border p-1"><p>{t("remote.removeDescription")}</p><div className="flex gap-1"><Button size="sm" variant="outline" onClick={async () => { const ok = await forgetSsh(entry.hostId); setForgetFailed(ok ? undefined : entry.hostId); setConfirmForget(undefined); }}>{t("remote.removeHost", { label })}</Button><Button size="sm" variant="ghost" onClick={() => setConfirmForget(undefined)}>{t("confirm.cancel")}</Button></div></div>}
+					{forgetFailed === entry.hostId && <p role="alert">{t("remote.removeHostFailed")}</p>}
+					{grouped && (connection ? renderProjects(entry, connection, false) : renderStale(entry))}
+				</>}
+			</div>;
+		})}
+		{!grouped && catalog.flatMap(entry => { const connection = sshConnection(state, entry.hostId); return connection ? renderProjects(entry, connection, multi) : [renderStale(entry)]; })}
+		{grouped && localConfigured && <button data-ssh-host-id={LOCAL_HOST} aria-expanded={!collapsed.includes(LOCAL_HOST)} className="flex items-center gap-1 rounded px-1 py-1 text-left hover:bg-muted" onClick={() => toggle(LOCAL_HOST)}>{collapsed.includes(LOCAL_HOST) ? <ChevronRight size={16}/> : <ChevronDown size={16}/>}<span>{t("remote.thisComputer")}</span></button>}
+	</div>;
 }
 
 type InputEnd = "expired" | "ended";
@@ -156,25 +224,28 @@ function SshAttachment({ target, session, manual, shell, interactive, inputExpir
 export function SshProjects({ hostId, project, session }: { hostId: string; project?: string; session?: string }) {
 	const { t } = useTranslation();
 	const navigate = useNavigate();
-	const current = useSshRead(s => s.current);
+	const current = useSshRead(s => sshConnection(s, hostId));
+	const savedHost = useSshRead(s => s.saved.find(e => e.hostId === hostId));
 	const [busy, setBusy] = useState(false);
 	// A route or deep link can only open a read-only viewer. Launch requires a click.
 	const [manualWorker, setManualWorker] = useState<string>();
 	const [inputGrant, setInputGrant] = useState<string>();
 	const [consumedInput, setConsumedInput] = useState<string>();
 	const [inputEnd, setInputEnd] = useState<InputEnd>();
-	useEffect(() => { setInputGrant(undefined); setConsumedInput(undefined); setInputEnd(undefined); }, [hostId, session]);
+	useEffect(() => { setInputGrant(undefined); setConsumedInput(undefined); setInputEnd(undefined); setManualWorker(undefined); setSettings(false); setTaskError(undefined); }, [hostId, session]);
 	const onInputEnd = useCallback((reason: InputEnd) => { setInputGrant(undefined); setInputEnd(reason); }, []);
 	const [settings, setSettings] = useState(false);
 	const [taskError, setTaskError] = useState<string>();
 	const taskPending = useRef(false);
+	const activeHost = useRef(hostId); activeHost.current = hostId;
 	const taskRequest = useRef<{ hostId: string; projectId: string; id: string } | undefined>(undefined);
 	function leave() {
-		disconnectSsh();
+		disconnectSsh(hostId);
 		void navigate({ to: "/", replace: true });
 	}
 	const failed = (
 		<div className="p-6"><p role="alert">{t("home.sshFailed")}</p>
+			{savedHost && <Button onClick={async () => { const data = await readSsh(targetForHost(savedHost), hostId); if (data) selectSshHost(hostId); }}>{t("cloudCredential.connect")}</Button>}
 			<Button onClick={() => void navigate({ to: "/", replace: true })}>{t("common.close")}</Button>
 		</div>
 	);
@@ -196,12 +267,13 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 		taskRequest.current = { hostId, projectId: taskProject, id };
 		try {
 			const reply = await window.ao.sshTask(target, hostId, taskProject, id);
-			if (useSshRead.getState().current !== current) return;
+			if (activeHost.current !== hostId || sshConnection(useSshRead.getState(), hostId) !== current) return;
 			if (!reply || !("sessionId" in reply)) {
 				setTaskError(reply && "code" in reply ? reply.code : "REMOTE_TASK_UNCONFIRMED");
 				return;
 			}
-			const refreshed = await readSsh(target);
+			const refreshed = await readSsh(target, hostId);
+			if (activeHost.current !== hostId) return;
 			if (!refreshed || refreshed.hostId !== hostId || !refreshed.sessions.some(s => s.id === reply.sessionId && s.projectId === taskProject && s.manual)) {
 				setTaskError("REMOTE_TASK_UNCONFIRMED");
 				return;
@@ -258,7 +330,7 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 			<div className="flex gap-3">
 				<Button variant="outline" disabled={busy} onClick={async () => {
 					setBusy(true);
-					await readSsh(target);
+					await readSsh(target, hostId);
 					setBusy(false);
 				}}>{busy ? t("common.loading") : t("settings.project.refresh")}</Button>
 				{snapshot.endpointAgent && <Button variant="outline" disabled={busy} aria-expanded={settings} onClick={() => setSettings(!settings)}>{t("settings.title")} · {t("settings.project.agents")}</Button>}

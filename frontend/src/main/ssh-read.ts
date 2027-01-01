@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import type { IpcMain, IpcMainEvent, WebContents } from "electron";
-import { isQaShellId, type EndpointReply, type EndpointRequest, type HostSnapshot, type ManualClaudeTarget, type RemoteInputTarget, type SshTarget, type SshTaskReply } from "../shared/host-snapshot";
+import { isQaShellId, type EndpointReply, type EndpointRequest, type HostSnapshot, type ManualClaudeTarget, type RemoteInputTarget, type SshTarget, type SshTaskReply, type SshCatalogEntry, type SshHostFailure } from "../shared/host-snapshot";
 import { terminalReadOnlyFromEnv } from "../shared/launch-env";
 import { verifiedSnapshot } from "./verified-snapshot";
 
@@ -42,7 +42,7 @@ export function isLocalTarget(value: unknown): value is SshTarget {
 	return isTrustedSshTarget(value) && value.host === "127.0.0.1";
 }
 
-const pinKey = ({ host, port, user }: SshTarget) => `${user}@${host}:${port}`;
+const pinKey = ({ host, port, user }: SshTarget) => `${user}@${host.toLowerCase()}:${port}`;
 const targetKey = (target: SshTarget) => `${target.profile ?? "local"}:${pinKey(target)}`;
 
 // All command profiles are immutable literals. The remote pilot's wrapper
@@ -86,9 +86,11 @@ export function snapshotInvocation(target: SshTarget) {
 	};
 }
 
+class SshAgentUnavailable extends Error {}
+
 export async function readViaSsh(target: SshTarget, invoke = execute) {
 	const { keyCheck, options, args } = snapshotInvocation(target);
-	if (!options.env.SSH_AUTH_SOCK) throw new Error("SSH agent unavailable");
+	if (!options.env.SSH_AUTH_SOCK) throw new SshAgentUnavailable("SSH agent unavailable");
 	await invoke("/usr/bin/ssh-keygen", keyCheck, options);
 	const { stdout } = await invoke("/usr/bin/ssh", args, options);
 	return stdout;
@@ -119,6 +121,7 @@ function streamInvocation(target: SshTarget, operation: "terminal" | "endpoint" 
 		args,
 		options: { env: options.env, shell: false, stdio: ["pipe", "pipe", "ignore"] as ["pipe", "pipe", "ignore"] },
 		request: `${JSON.stringify(header)}\n`,
+		connectionKey: targetKey(target),
 	};
 }
 
@@ -204,26 +207,99 @@ async function endpointViaSsh(target: SshTarget, expectHost: string, request: En
 	return null;
 }
 
-export function createSshBridge(run = readViaSsh) {
-	// The authenticated SSH channel establishes the first AO identity. Keep
-	// the pin across disconnects for this app process, never on disk.
+type SharedSshCatalog = {
+	list(): Promise<SshCatalogEntry[]>;
+	register(target: SshTarget, expectedHostId: string, label?: string): Promise<SshCatalogEntry>;
+	refresh(target: SshTarget, expectedHostId: string): Promise<SshCatalogEntry>;
+	remove?(hostId: string): Promise<boolean>;
+};
+const hostIdPattern = /^h_[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const catalogTarget = ({ host, port, user, profile }: SshCatalogEntry): SshTarget => ({ host, port, user, ...(profile !== undefined && { profile }) });
+const validLabel = (label: unknown): label is string | undefined => label === undefined || (typeof label === "string" && label.trim() === label && label.length <= 128 && !/[\p{Cc}\p{Cf}]/u.test(label));
+
+export function createSshBridge(run = readViaSsh, catalog?: SharedSshCatalog, localIdentity?: () => Promise<string | null>) {
+	// Catalog owns the durable pins. Each in-memory connection has its own generation
+	// and exact target, independently of another host with the same project/session IDs.
 	const pins = new Map<string, string>();
-	let selected: { key: string; sessions: HostSnapshot["sessions"]; shells?: HostSnapshot["shells"]; endpointAgent?: string; taskProject?: string } | undefined;
-	let generation = 0;
-	const disconnect = () => { generation++; selected = undefined; };
+	type Selection = { sessions: HostSnapshot["sessions"]; shells?: HostSnapshot["shells"]; endpointAgent?: string; taskProject?: string };
+	const selections = new Map<string, Selection>();
+	const generations = new Map<string, number>();
+	const failures = new Map<string, SshHostFailure>();
+	const busy = new Set<string>();
+	let sequence = 0;
+	const invalidate = (key: string) => { generations.set(key, ++sequence); selections.delete(key); };
+	const disconnect = (target?: unknown) => {
+		if (target === undefined) { for (const key of generations.keys()) invalidate(key); return; }
+		if (isTrustedSshTarget(target)) invalidate(targetKey(target));
+	};
 	const pin = (target: unknown) => (isTrustedSshTarget(target) ? pins.get(pinKey(target)) ?? null : null);
-	let busy = false;
-	const read = async (target: unknown) => {
-		if (busy || !isTrustedSshTarget(target)) return null;
-		const key = targetKey(target);
-		disconnect();
-		const connection = generation;
-		busy = true;
+	const getFailure = (target: unknown) => isTrustedSshTarget(target) ? failures.get(targetKey(target)) ?? null : null;
+	const list = async () => {
+		if (!catalog) return null;
 		try {
-			const identityKey = pinKey(target);
-			const data = verifiedSnapshot(await run(target), pins.get(identityKey));
-			if (generation !== connection) return null;
+			const before = [...selections.entries()];
+			const entries = await catalog.list();
+			for (const [key, selection] of before) {
+				if (selections.get(key) !== selection) continue;
+				if (!entries.some(entry => targetKey(catalogTarget(entry)) === key && pins.get(pinKey(catalogTarget(entry))) === entry.hostId)) invalidate(key);
+			}
+			return entries;
+		} catch { return null; }
+	};
+	const forget = async (target: unknown, hostId: unknown) => {
+		if (!catalog?.remove || !isTrustedSshTarget(target) || typeof hostId !== "string" || !hostIdPattern.test(hostId)) return false;
+		const key = targetKey(target);
+		try {
+			const entries = await catalog.list();
+			const saved = entries.find(e => e.hostId === hostId);
+			if (!saved || targetKey(catalogTarget(saved)) !== key) return false;
+			invalidate(key);
+			if (!await catalog.remove(hostId)) return false;
+			// Explicit Forget removes the catalog pin only; OpenSSH trust is untouched.
+			pins.delete(pinKey(target));
+			failures.delete(key);
+			return true;
+		} catch { return false; }
+	};
+	const read = async (target: unknown, requestedHostId?: unknown, label?: unknown) => {
+		if (!isTrustedSshTarget(target) || !validLabel(label) || (requestedHostId !== undefined && (typeof requestedHostId !== "string" || !hostIdPattern.test(requestedHostId)))) return null;
+		const key = targetKey(target), identityKey = pinKey(target);
+		if (!catalog && requestedHostId !== undefined && pins.get(identityKey) !== requestedHostId) return null;
+		if (busy.has(identityKey)) return null;
+		invalidate(key);
+		const connection = generations.get(key);
+		const active = () => generations.get(key) === connection;
+		const fail = (reason: SshHostFailure) => { if (active()) failures.set(key, reason); return null; };
+		busy.add(identityKey);
+		try {
+			let expected = pins.get(identityKey);
+			if (catalog) {
+				const entries = await catalog.list().catch(() => null);
+				if (!active()) return null;
+				if (!entries) return fail("catalog-unavailable");
+				const registered = entries.find(e => pinKey(catalogTarget(e)) === identityKey);
+				if (registered && (targetKey(catalogTarget(registered)) !== key || registered.host !== target.host)) return fail("identity-mismatch");
+				if ((requestedHostId && registered?.hostId !== requestedHostId) || (expected && registered?.hostId !== expected)) return fail("identity-mismatch");
+				expected = registered?.hostId ?? expected;
+			}
+			let raw: string;
+			try { raw = await run(target); } catch (error) {
+				return fail(error instanceof SshAgentUnavailable ? "agent-unavailable" : "unverified");
+			}
+			if (!active()) return null;
+			let data: HostSnapshot;
+			try { data = verifiedSnapshot(raw, expected); } catch { return fail("identity-mismatch"); }
+			if (localIdentity && data.hostId === await localIdentity()) return fail("identity-mismatch");
+			if (!active()) return null;
+			if (catalog) {
+				// Refresh refuses an entry removed in flight; never recreate a previously pinned host.
+				const registered = await (expected ? catalog.refresh(target, expected) : label === undefined ? catalog.register(target, data.hostId) : catalog.register(target, data.hostId, label)).catch(() => null);
+				if (!active()) return null;
+				if (!registered || registered.hostId !== data.hostId || targetKey(catalogTarget(registered)) !== key) return fail("unverified");
+			}
+			if ([...pins.entries()].some(([other, id]) => other !== identityKey && id === data.hostId)) return fail("identity-mismatch");
 			pins.set(identityKey, data.hostId);
+			for (const otherKey of selections.keys()) if (otherKey !== key && otherKey.endsWith(`:${identityKey}`)) invalidate(otherKey);
 			if (!isLocalTarget(target) || terminalReadOnlyFromEnv(process.env)) {
 				delete data.endpointAgent;
 				delete data.taskProject;
@@ -231,27 +307,25 @@ export function createSshBridge(run = readViaSsh) {
 			}
 			if (isLocalTarget(target)) delete data.shells;
 			if (target.profile !== "pilot" || terminalReadOnlyFromEnv(process.env)) for (const session of data.sessions) delete session.interactive;
-			selected = { key, sessions: structuredClone(data.sessions), shells: structuredClone(data.shells), endpointAgent: data.endpointAgent, taskProject: data.taskProject };
+			selections.set(key, { sessions: structuredClone(data.sessions), shells: structuredClone(data.shells), endpointAgent: data.endpointAgent, taskProject: data.taskProject });
+			failures.delete(key);
 			return data;
-		} catch {
-			return null; // Do not expose stderr, agent details or arbitrary remote output.
-		} finally {
-			busy = false;
-		}
+		} catch { return fail("unverified"); }
+		finally { busy.delete(identityKey); }
 	};
-	const sessionFor = (target: SshTarget, worker: string) =>
-		selected?.key === targetKey(target) ? selected.sessions.find(s => s.id === worker) : undefined;
-	const shellFor = (target: SshTarget, id: string) => !isLocalTarget(target) && selected?.key === targetKey(target) && selected.shells?.some(s => s.id === id);
+	const sessionFor = (target: SshTarget, worker: string) => selections.get(targetKey(target))?.sessions.find(s => s.id === worker);
+	const shellFor = (target: SshTarget, id: string) => !isLocalTarget(target) && selections.get(targetKey(target))?.shells?.some(s => s.id === id);
 	const endpoint = (target: unknown, hostId: string, request: EndpointRequest, launch = openTerminal) => {
-		const current = selected;
-		if (!isLocalTarget(target) || current?.key !== targetKey(target) || current.endpointAgent !== "claude-code"
-			|| pin(target) !== hostId || terminalReadOnlyFromEnv(process.env)) return null;
-		return endpointViaSsh(target, hostId, request, () => current === selected, launch);
+		if (!isLocalTarget(target)) return null;
+		const key = targetKey(target), current = selections.get(key);
+		if (current?.endpointAgent !== "claude-code" || pin(target) !== hostId || terminalReadOnlyFromEnv(process.env)) return null;
+		return endpointViaSsh(target, hostId, request, () => current === selections.get(key), launch);
 	};
 	let starting = false;
 	const task = async (target: unknown, hostId: string, projectId: string, requestId: string, launch = openTerminal): Promise<SshTaskReply | null> => {
-		const current = selected;
-		if (starting || !isLocalTarget(target) || current?.key !== targetKey(target) || !current.taskProject || current.taskProject !== projectId || pin(target) !== hostId || terminalReadOnlyFromEnv(process.env) || typeof requestId !== "string" || !/^[a-zA-Z0-9_-]{1,100}$/.test(requestId)) return null;
+		if (!isLocalTarget(target)) return null;
+		const key = targetKey(target), current = selections.get(key);
+		if (starting || !current?.taskProject || current.taskProject !== projectId || pin(target) !== hostId || terminalReadOnlyFromEnv(process.env) || typeof requestId !== "string" || !/^[a-zA-Z0-9_-]{1,100}$/.test(requestId)) return null;
 		starting = true;
 		const call = streamInvocation(target, "task", { expectHost: hostId, projectId, requestId });
 		let child: TerminalProcess;
@@ -265,7 +339,7 @@ export function createSshBridge(run = readViaSsh) {
 			let buffer = "";
 			for await (const chunk of child.stdout) {
 				buffer += chunk;
-				if (Buffer.byteLength(buffer) > sendLimit || current !== selected) return null;
+				if (Buffer.byteLength(buffer) > sendLimit || current !== selections.get(key)) return null;
 				if (!buffer.includes("\n")) continue;
 				const reply = JSON.parse(buffer);
 				if (reply.hostId !== hostId || reply.projectId !== projectId) return null;
@@ -276,7 +350,7 @@ export function createSshBridge(run = readViaSsh) {
 		finally { clearTimeout(timeout); child.kill(); starting = false; }
 		return null;
 	};
-	return { read, pin, sessionFor, shellFor, endpoint, task, disconnect };
+	return { read, list, forget, getFailure, pin, sessionFor, shellFor, endpoint, task, disconnect };
 }
 
 export function createSshReader(run = readViaSsh) {
@@ -286,7 +360,7 @@ export function createSshReader(run = readViaSsh) {
 // One SSH process at a time carries one session's terminal frames to the shell.
 export function createSshTerminal(launch = openTerminal) {
 	let next = 0;
-	let live: { id: number; child: TerminalProcess; readOnlySession?: string; interactiveSession?: RemoteInputTarget; ready?: boolean } | null = null;
+	let live: { id: number; child: TerminalProcess; connectionKey: string; readOnlySession?: string; interactiveSession?: RemoteInputTarget; ready?: boolean } | null = null;
 	const stop = (child: TerminalProcess) => {
 		child.stdin?.end();
 		child.kill();
@@ -296,7 +370,7 @@ export function createSshTerminal(launch = openTerminal) {
 			const child = launch(call);
 			const id = ++next;
 			if (live) stop(live.child);
-			live = { id, child, readOnlySession: call.readOnlySession, interactiveSession: call.interactiveSession };
+			live = { id, child, connectionKey: call.connectionKey, readOnlySession: call.readOnlySession, interactiveSession: call.interactiveSession };
 			if (!child.stdin || !child.stdout) {
 				live = null;
 				stop(child);
@@ -369,8 +443,11 @@ export function createSshTerminal(launch = openTerminal) {
 			}
 			live.child.stdin?.write(`${frame}\n`);
 		},
-		closeInteractive: () => {
-			if (live?.interactiveSession) { const child = live.child; live = null; stop(child); }
+		closeInteractive: (target?: unknown) => {
+			if (live?.interactiveSession && (target === undefined || isTrustedSshTarget(target) && live.connectionKey === targetKey(target))) { const child = live.child; live = null; stop(child); }
+		},
+		closeConnection: (target?: unknown) => {
+			if (live && (target === undefined || isTrustedSshTarget(target) && live.connectionKey === targetKey(target))) { const child = live.child; live = null; stop(child); }
 		},
 		close: (id: number, fromShell: boolean) => {
 			if (!fromShell || live?.id !== id) return;
@@ -384,18 +461,27 @@ export function createSshTerminal(launch = openTerminal) {
 export function registerSshRead(
 	ipc: IpcMain,
 	shell: () => WebContents | null,
-	{ read, pin, sessionFor, shellFor, endpoint, task, disconnect }: ReturnType<typeof createSshBridge> = createSshBridge(),
+	{ read, list, forget, getFailure, pin, sessionFor, shellFor, endpoint, task, disconnect }: ReturnType<typeof createSshBridge> = createSshBridge(),
 	terminal = createSshTerminal(),
 ) {
 	const fromShell = (event: Pick<IpcMainEvent, "sender" | "senderFrame">) =>
 		event.sender === shell() && event.senderFrame === event.sender.mainFrame;
-	ipc.handle("local-ssh:read", (event, target, ...extra) => {
+	ipc.handle("local-ssh:read", (event, target, expectedHostId, label, ...extra) => {
 		if (extra.length || !fromShell(event)) return null;
-		terminal.closeInteractive();
-		return read(target);
+		terminal.closeInteractive(target);
+		return read(target, expectedHostId, label);
 	});
-	ipc.on("local-ssh:disconnect", (event) => {
-		if (fromShell(event)) { terminal.closeInteractive(); disconnect(); }
+	ipc.handle("local-ssh:catalog", (event, ...extra) => extra.length || !fromShell(event) ? null : list());
+	ipc.handle("local-ssh:failure", (event, target, ...extra) => extra.length || !fromShell(event) ? null : getFailure(target));
+	ipc.handle("local-ssh:forget", async (event, target, hostId, ...extra) => {
+		if (extra.length || !fromShell(event)) return false;
+		if (!isTrustedSshTarget(target)) return false;
+		const removed = await forget(target, hostId);
+		if (removed) terminal.closeConnection(target);
+		return removed;
+	});
+	ipc.on("local-ssh:disconnect", (event, target, ...extra) => {
+		if (!extra.length && fromShell(event)) { terminal.closeConnection(target); disconnect(target); }
 	});
 	ipc.handle("local-ssh:endpoint", (event, target, hostId, request, ...extra) =>
 		extra.length || !fromShell(event) ? null : endpoint(target, hostId, request));
