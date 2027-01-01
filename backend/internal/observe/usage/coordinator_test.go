@@ -79,6 +79,10 @@ func TestCoordinatorFilesystemEventPreemptsPersistedRetry(t *testing.T) {
 	retryAt := time.Now().UTC().Add(time.Hour)
 	source := watchableTestSource(3, path)
 	source.State = domain.UsageSourceError
+	source.LastErrorCode = domain.UsageErrorSourceReadFailed
+	if err := os.WriteFile(path, []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	source.NextRetryAt = &retryAt
 	store := &coordinatorTestStore{sources: []domain.UsageSourceRecord{source}}
 	watcher := newCoordinatorTestWatcher()
@@ -394,6 +398,8 @@ func TestCoordinatorMissingBurstAndFileReturn(t *testing.T) {
 			}
 			retry := time.Now().Add(time.Hour)
 			store.mu.Lock()
+			store.sources[id-1].State = domain.UsageSourceError
+			store.sources[id-1].LastErrorCode = domain.UsageErrorArtifactMissing
 			store.sources[id-1].NextRetryAt = &retry
 			store.mu.Unlock()
 			// All failures are durable before the first result reaches the coordinator.
@@ -442,14 +448,19 @@ func TestCoordinatorBoundsPendingReconcile(t *testing.T) {
 			watchableTestSource(2, filepath.Join(dir, "busy.jsonl")),
 		}}
 		watcher := newCoordinatorTestWatcher()
-		var reconciles atomic.Int64
+		var reconciles, attempts atomic.Int64
 		ingestor := coordinatorTestIngestor(func(ctx context.Context, id int64) (IngestResult, error) {
 			if id == 2 {
 				<-ctx.Done()
 				return IngestResult{}, ctx.Err()
 			}
-			retry := time.Now().Add(time.Hour)
+			if attempts.Add(1) > 1 {
+				return IngestResult{SyncWatch: true}, nil
+			}
+			retry := time.Now().Add(retryDelay(4))
 			store.mu.Lock()
+			store.sources[0].State = domain.UsageSourceError
+			store.sources[0].LastErrorCode = domain.UsageErrorArtifactMissing
 			store.sources[0].NextRetryAt = &retry
 			store.mu.Unlock()
 			return IngestResult{Reconcile: true, SyncWatch: true, RetryAt: &retry}, errors.New("artifact missing")
@@ -464,10 +475,22 @@ func TestCoordinatorBoundsPendingReconcile(t *testing.T) {
 		if r, w := reconciles.Load(), watcher.rebuilds.Load(); r != 1 || w != 1 {
 			t.Fatalf("before deadline: reconciles=%d rebuilds=%d, want startup only", r, w)
 		}
+		// The transcript returns without a watcher event during the five-minute backoff.
+		if err := os.WriteFile(store.sources[0].ArtifactPath, []byte("{}\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
 		time.Sleep(time.Second)
 		synctest.Wait()
 		if r, w := reconciles.Load(), watcher.rebuilds.Load(); r != 2 || w != 2 {
 			t.Fatalf("at deadline: reconciles=%d rebuilds=%d, want one additional pass", r, w)
+		}
+		if got := attempts.Load(); got != 2 {
+			t.Fatalf("attempts at 30s = %d, want initial failure and one recovery", got)
+		}
+		time.Sleep(5 * time.Minute)
+		synctest.Wait()
+		if r, n := reconciles.Load(), attempts.Load(); r != 2 || n != 2 {
+			t.Fatalf("after original retry deadline: reconciles=%d attempts=%d, want no repeated work", r, n)
 		}
 	})
 }

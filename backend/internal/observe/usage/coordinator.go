@@ -3,6 +3,7 @@ package usage
 import (
 	"context"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -237,7 +238,7 @@ func (c *Coordinator) run(ctx context.Context) {
 			live[source.ID] = struct{}{}
 			path := canonicalTranscriptPath(source.ArtifactPath)
 			nextPaths[path] = append(nextPaths[path], source.ID)
-			if source.NextRetryAt != nil && source.NextRetryAt.After(now) {
+			if source.NextRetryAt != nil && source.NextRetryAt.After(now) && !missingTranscriptReturned(source) {
 				scheduleRetry(source.ID, *source.NextRetryAt)
 				continue
 			}
@@ -467,6 +468,23 @@ func canonicalTranscriptPath(path string) string {
 		return filepath.Join(parent, filepath.Base(path))
 	}
 	return path
+}
+
+// A missed watcher event must not hide a returned transcript during backoff.
+// Probe only registered missing files during an existing inventory refresh.
+func missingTranscriptReturned(source domain.UsageSourceRecord) bool {
+	if source.LastErrorCode != domain.UsageErrorArtifactMissing || source.ArtifactPath == "" {
+		return false
+	}
+	if info, err := os.Stat(source.ArtifactPath); err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	file, err := os.Open(source.ArtifactPath) //nolint:gosec // Path validated at registration.
+	if err != nil {
+		return false
+	}
+	_ = file.Close()
+	return true
 }
 
 func armRetryTimer(timer **time.Timer, retries map[int64]time.Time, now time.Time) <-chan time.Time {
