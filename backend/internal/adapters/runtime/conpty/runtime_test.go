@@ -60,6 +60,26 @@ func TestProbeFencedRuntimeRegistryMalformedIsUnknown(t *testing.T) {
 	}
 }
 
+func TestNullRegistryIsUnknownAfterRestart(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "windows-pty-hosts.json")
+	if err := os.WriteFile(path, []byte("null\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rt := New(Options{RunFilePath: filepath.Join(dir, "running.json")})
+	t.Cleanup(func() { ptyregistry.SetRunFilePath("") })
+	ref := ports.FencedRuntimeRef{
+		Handle: ports.RuntimeHandle{ID: "sess-null"}, SessionID: "sess-null", Generation: "launch-1",
+	}
+	if alive, err := rt.IsAlive(t.Context(), ref.Handle); alive || !errors.Is(err, ptyregistry.ErrRegistryMalformed) {
+		t.Errorf("IsAlive = (%v, %v), want false and ErrRegistryMalformed", alive, err)
+	}
+	got := rt.ProbeFencedRuntime(t.Context(), ref)
+	if got.Liveness != ports.FencedUnknown || got.Reason != ports.FencedReasonRegistryMalformed {
+		t.Errorf("ProbeFencedRuntime = %+v, want unknown/registry_malformed", got)
+	}
+}
+
 func TestRegistryResolutionHonorsCallerCancellation(t *testing.T) {
 	isolateRegistry(t)
 	spawnCalls := 0

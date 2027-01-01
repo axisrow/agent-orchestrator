@@ -873,6 +873,25 @@ describe("cloud projects made elsewhere", () => {
 		expect(result.current.resolveProject({ cloudOrgId: "org-1", projectId: "gone", sessionId: "shared" })).toBeUndefined();
 	});
 
+	it("resolves Cloud tray clicks from cache updates before the next render", async () => {
+		const { queryClient, Wrapper } = clientWrapper();
+		listProjectsMock.mockResolvedValue({ items: [cloudProject("old", "app")] });
+		listSessionsMock.mockResolvedValue({ items: [{ ...cloudSession("shared", "old"), status: "needs_input", activityState: "waiting_input" }] });
+		const { result } = renderHook(() => useWorkspaceTraySessions(), { wrapper: Wrapper });
+		await waitFor(() => expect(result.current.data).toHaveLength(1));
+		const { resolveProject } = result.current;
+		const target = { cloudOrgId: "org-1", projectId: "old", sessionId: "shared" };
+		const scope = ["https://cp.example.com", "org-1"];
+		act(() => {
+			queryClient.setQueryData([...cloudProjectsQueryKey, ...scope], [cloudProject("new", "app")]);
+			expect(resolveProject(target)).toBeUndefined();
+			queryClient.setQueryData([...cloudSessionsQueryKey, ...scope], [cloudSession("shared", "new")]);
+			expect(resolveProject(target)).toBe("new");
+			queryClient.setQueryData([...cloudSessionsQueryKey, ...scope], []);
+			expect(resolveProject(target)).toBeUndefined();
+		});
+	});
+
 	it("follows a Cloud move only within the original organization", async () => {
 		listProjectsMock.mockResolvedValue({ items: [cloudProject("new", "app")] });
 		listSessionsMock.mockResolvedValue({ items: [{ ...cloudSession("shared", "new"), status: "needs_input", activityState: "waiting_input" }] });

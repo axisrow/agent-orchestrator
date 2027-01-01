@@ -465,6 +465,15 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		}
 	}
 
+	// An explicit request for only draft/conflicting PRs has no reviewable
+	// work. Explain why before reviewer selection or touching any review run.
+	// Automatic sweeps still take the existing reconciliation path.
+	if source != domain.ReviewTriggerAuto {
+		if reason := blockedPRReviewReason(prs); reason != "" {
+			return TriggerResult{}, fmt.Errorf("%w: %s", ErrInvalid, reason)
+		}
+	}
+
 	if err := overrideConfig.Validate(); err != nil {
 		return TriggerResult{}, fmt.Errorf("%w: reviewer config: %w", ErrInvalid, err)
 	}
@@ -550,7 +559,10 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		// already reviewing one. Reconciliation above has proved the reviewer
 		// terminal is still alive, so do not append work to its active batch. A
 		// later sweep can start the remaining PR after the current run terminates.
-		if hadRunningReviewer {
+		// Reconcile stale runs first, but don't mark a reviewer active for
+		// an automatic batch blocked by drafts or confirmed conflicts.
+		blockedAuto := source == domain.ReviewTriggerAuto && blockedPRReviewReason(prs) != ""
+		if hadRunningReviewer || blockedAuto {
 			// A person's rerun reuses the pass already running for this reviewer;
 			// an agent asked for new work and must hear that none started.
 			if opts.Rerun && source == domain.ReviewTriggerAgent {
@@ -1034,6 +1046,24 @@ func headRunningForHarness(runs []domain.ReviewRun, prURL, targetSHA string, har
 		}
 	}
 	return false
+}
+
+// blockedPRReviewReason explains an explicit trigger when none of the
+// selected PRs is eligible and at least one is a draft or has a confirmed
+// merge conflict. Mixed batches with an eligible PR use the normal planner.
+func blockedPRReviewReason(prs []domain.PullRequest) string {
+	var reasons []string
+	for _, pr := range prs {
+		switch prReviewIneligibility(pr) {
+		case reviewEligible:
+			return ""
+		case reviewDraft:
+			reasons = append(reasons, fmt.Sprintf("PR #%d is a draft; mark it Ready for review first", pr.Number))
+		case reviewMergeConflict:
+			reasons = append(reasons, fmt.Sprintf("PR #%d has merge conflicts; resolve them and push the updated head before review", pr.Number))
+		}
+	}
+	return strings.Join(reasons, "; ")
 }
 
 // nothingToReviewError explains why a trigger that asked not to reuse silently
@@ -2308,7 +2338,7 @@ func (e *Engine) Cancel(ctx stdctx.Context, workerID domain.SessionID) (CancelRe
 	if len(reviewers) == 0 {
 		return CancelResult{}, fmt.Errorf("%w: reviewer for worker session %q", ErrNotFound, workerID)
 	}
-	cancelledHarness := make(map[domain.ReviewerHarness]bool, len(reviewers))
+	const userCancelBody = "cancelled by user"
 	for _, review := range reviewers {
 		if err := e.launcher.Cancel(ctx, review.ReviewerHandleID, review.Harness); err != nil {
 			alive, aliveErr := e.launcher.Alive(ctx, review.ReviewerHandleID, review.ReviewerLaunchID)
@@ -2319,32 +2349,22 @@ func (e *Engine) Cancel(ctx stdctx.Context, workerID domain.SessionID) (CancelRe
 				return CancelResult{}, err
 			}
 		}
-		if _, err := e.store.CancelRunningReviewRunsBySessionAndHarness(ctx, workerID, review.Harness, "cancelled by user"); err != nil {
+		if _, err := e.store.CancelRunningReviewRunsBySessionAndHarness(ctx, workerID, review.Harness, userCancelBody); err != nil {
 			return CancelResult{}, err
 		}
-		cancelledHarness[review.Harness] = true
 	}
 	primary := reviewers[0]
 	// Legacy rows have no harness; they belong to the reported reviewer.
+	targeted := make(map[string]bool, len(running))
 	hasLegacy := false
 	for _, run := range running {
+		targeted[run.ID] = true
 		hasLegacy = hasLegacy || run.Harness == ""
 	}
 	if hasLegacy {
-		if _, err := e.store.CancelRunningReviewRunsBySessionAndHarness(ctx, workerID, "", "cancelled by user"); err != nil {
+		if _, err := e.store.CancelRunningReviewRunsBySessionAndHarness(ctx, workerID, "", userCancelBody); err != nil {
 			return CancelResult{}, err
 		}
-	}
-	cancelled := make([]domain.ReviewRun, 0, len(running))
-	for _, run := range running {
-		if run.Harness != "" && !cancelledHarness[run.Harness] {
-			continue
-		}
-		run.Status = domain.ReviewRunCancelled
-		run.Verdict = domain.VerdictNone
-		run.Body = "cancelled by user"
-		run.GithubReviewID = ""
-		cancelled = append(cancelled, run)
 	}
 	prs, err := e.prs.ListPRsBySession(ctx, workerID)
 	if err != nil {
@@ -2353,6 +2373,14 @@ func (e *Engine) Cancel(ctx stdctx.Context, workerID domain.SessionID) (CancelRe
 	runs, err := e.store.ListReviewRunsBySession(ctx, workerID)
 	if err != nil {
 		return CancelResult{}, err
+	}
+	// A verdict or another terminal transition can win while the launcher
+	// interrupts the reviewer. Report only cancellations the store recorded.
+	cancelled := make([]domain.ReviewRun, 0, len(running))
+	for _, run := range runs {
+		if targeted[run.ID] && run.Status == domain.ReviewRunCancelled && run.Body == userCancelBody {
+			cancelled = append(cancelled, run)
+		}
 	}
 	return CancelResult{ReviewerHandleID: primary.ReviewerHandleID, Reviews: Plan(prs, runs), CancelledRuns: cancelled}, nil
 }
