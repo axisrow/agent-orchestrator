@@ -3733,6 +3733,14 @@ func (m *Manager) resumeAgentWithOperation(ctx context.Context, id domain.Sessio
 	if !ok {
 		return RestoreResult{}, fmt.Errorf("resume agent %s: %w", id, ErrNotFound)
 	}
+	if operation == "startup crash recovery" || operation == "launch retry" {
+		if m.directRuntimeEvidenceUnproven(rec) {
+			return RestoreResult{}, errors.Join(ports.ErrPersistedSessionRuntimeUnproven, ports.ErrRuntimeProbeInconclusive)
+		}
+		if err := m.verifyAutomaticDirectRuntimeRetry(ctx, rec); err != nil {
+			return RestoreResult{}, err
+		}
+	}
 	if operation == "startup crash recovery" && !m.interruptedRecovery(rec) {
 		return RestoreResult{}, ErrAgentNotExited
 	}
@@ -3776,6 +3784,14 @@ func (m *Manager) resumeAgentWithOperation(ctx context.Context, id domain.Sessio
 		// A queued send, view wake, or version move is not an explicit Resume
 		// action and must not silently cancel the accepted archive.
 		return RestoreResult{}, fmt.Errorf("resume agent %s: archive requested: %w", id, context.Canceled)
+	}
+	// Check the exact durable interrupted-recovery marker before a Resume
+	// can clear it or its retry reservation. Unknown direct-host evidence
+	// must not authorize replacing that old generation.
+	if explicitResume || operation == "startup crash recovery" {
+		if handled, err := m.verifyInterruptedDirectRuntimeStopped(ctx, rec); handled && err != nil {
+			return RestoreResult{}, err
+		}
 	}
 	if operation == "resume agent" || operation == nativeContextResumeOperation {
 		// Clear under the resume operation, not before admission: otherwise a
@@ -4558,7 +4574,7 @@ func (m *Manager) reconcileLive(ctx context.Context, rec domain.SessionRecord) e
 	if !isChat {
 		handle := runtimeHandle(rec.Metadata)
 		if handle.ID != "" {
-			alive, err := m.runtime.IsAlive(ctx, handle)
+			alive, err := m.sessionRuntimeIsAlive(ctx, rec, handle)
 			switch {
 			case err == nil:
 			case errors.Is(err, ports.ErrRuntimeUnavailable):
