@@ -1203,3 +1203,53 @@ func TestPassiveShellJoiningPrimaryDoesNotResizeObserver(t *testing.T) {
 		t.Fatal("primary resize propagated to observer stream")
 	}
 }
+
+func TestRevocableBoundDropsInputAfterCancellationWhileFenceHeld(t *testing.T) {
+	for _, buffered := range []bool{false, true} {
+		t.Run(fmt.Sprintf("buffered=%t", buffered), func(t *testing.T) {
+			src := &stopFenceSource{fakeSource: &fakeSource{alive: true}}
+			src.live.Store(true)
+			mgr := NewManager(src, nil, testLogger(), WithHeartbeat(0))
+			defer mgr.Close()
+			pty := newFakePTY()
+			defer pty.Close()
+			handle := ports.RuntimeHandle{ID: "t1"}
+			a := newAttachment("t1", handle, src, nil, nil, nil, testLogger())
+			a.bound = ports.FencedRuntimeRef{Handle: handle, SessionID: "t1", Generation: "still-live"}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			a.inputContext = ctx
+			a.lockInput = func() func() { return mgr.lockInputFence("t1") }
+			a.pty, a.inputReady = pty, true
+			// A positive explicit key on this exact live generation is written.
+			mgr.writeInput("t1", a, []byte("n"), func() {})
+			if got := string(pty.writtenBytes()); got != "n" {
+				t.Fatalf("valid key lost: %q", got)
+			}
+			_, releaseFence := mgr.HoldInput("t1")
+			defer releaseFence()
+			released, done := make(chan struct{}), make(chan struct{})
+			if buffered {
+				a.pendingInput = []pendingInput{{data: []byte("y"), release: func() { close(released) }}}
+				go func() { _ = a.flushPendingInput(pty); close(done) }()
+			} else {
+				go func() { mgr.writeInput("t1", a, []byte("y"), func() { close(released) }); close(done) }()
+			}
+			cancel() // revoke while the exact worker remains alive and the write fence is held
+			releaseFence()
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("revoked input did not finish")
+			}
+			select {
+			case <-released:
+			default:
+				t.Fatal("input lease was not released")
+			}
+			if got := string(pty.writtenBytes()); got != "n" {
+				t.Fatalf("revoked key reached live process: %q", got)
+			}
+		})
+	}
+}

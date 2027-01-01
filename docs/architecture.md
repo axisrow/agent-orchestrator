@@ -7,9 +7,16 @@ workspaces. Every session uses one interface mode at a time.
 
 A TUI session runs its agent inside a native PTY/ConPTY runtime, with tmux as a
 legacy or fallback runtime. A Chat session runs a native protocol controller
-without an agent terminal runtime. Codex and all ACP Chat processes run in
-detached per-session hosts, so replacing the daemon or desktop app does not
-stop an in-flight turn. The ACP host also preserves connection setup, JSON-RPC
+without an agent terminal runtime. Detached hosts keep in-flight turns running
+when replacing the daemon or desktop app. Compatible Codex chats can share
+one app-server under the same managed account and security context, with
+separate thread ownership, request IDs, approvals and replay buffers. Older or
+unproven Codex versions, incompatible configurations, reviews, side chats and
+ACP Chat processes keep dedicated per-session hosts. A shared provider's
+process metrics are aggregate infrastructure, not an individual worker's
+usage. Stopping one logical session requires provider-confirmed unload or
+closure; an unconfirmed stop retains its ownership receipt without stopping
+other sessions. The ACP host also preserves connection setup, JSON-RPC
 correlation, pending interactions, and acknowledged prompt replay while the
 replacement daemon rebuilds its typed controller.
 
@@ -54,7 +61,7 @@ The only persistent session state is:
 
 - Claude and Codex TUI hook facts: the current parent turn and native subagent IDs are retained per runtime launch so activity stays active while a background subagent works. Codex also retains a successful spawn tool call until its delayed child-start hook supplies the native ID.
 - `activity_state` — What the agent last reported (`active`, `idle`, `waiting_input`, `blocked`, `exited`). In Chat, `waiting_input` means an approval, input request, or reauthentication is pending. TUI hooks can use it for an empty prompt; `blocked` means a pending permission decision. Automation must never inject input into a blocked session.
-- `hibernated_at` — A Chat provider host was deliberately stopped after a settled idle turn; its native conversation can be resumed on new work.
+- `hibernated_at` — A Chat session's provider attachment was deliberately stopped after a settled idle turn; its native conversation can be resumed on new work. A shared provider may still serve other sessions.
 - `is_terminated` — Whether the session should be treated as over
 - `session_mode` plus its runtime/provider handle and generation — The currently committed controller epoch
 - `session_interface_transitions` — Durable checkpoints for an in-progress or completed TUI↔Chat handoff
