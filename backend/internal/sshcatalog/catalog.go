@@ -117,18 +117,21 @@ type Catalog struct {
 }
 
 // A gate is retained while an endpoint has an active or waiting operation.
-// Remove advances the epoch, fencing older waiters and verification results.
+// Remove advances the endpoint epoch and records identity removal revisions
+// until all existing waiters and active operations have finished.
 type targetGate struct {
-	done    chan struct{}
-	refs    int
-	epoch   uint64
-	removed map[string]struct{}
+	done            chan struct{}
+	refs            int
+	epoch           uint64
+	removalRevision uint64
+	removed         map[string]uint64
 }
 
 type catalogOperation struct {
-	key   Target
-	gate  *targetGate
-	epoch uint64
+	key             Target
+	gate            *targetGate
+	epoch           uint64
+	removalRevision uint64
 }
 
 func validTarget(t Target) bool {
@@ -183,7 +186,7 @@ func (c *Catalog) beginLocked(ctx context.Context, target Target) (catalogOperat
 		c.gates[key] = gate
 	}
 	gate.refs++
-	op := catalogOperation{key: key, gate: gate, epoch: gate.epoch}
+	op := catalogOperation{key: key, gate: gate, epoch: gate.epoch, removalRevision: gate.removalRevision}
 	for gate.done != nil {
 		done := gate.done
 		c.mu.Unlock()
@@ -199,14 +202,12 @@ func (c *Catalog) beginLocked(ctx context.Context, target Target) (catalogOperat
 		}
 	}
 	gate.done = make(chan struct{})
-	gate.removed = make(map[string]struct{})
 	c.mu.Unlock()
 	return op, nil
 }
 
 func (op catalogOperation) validLocked(ctx context.Context, hostID string) bool {
-	_, removed := op.gate.removed[hostID]
-	return ctx.Err() == nil && op.gate.epoch == op.epoch && !removed
+	return ctx.Err() == nil && op.gate.epoch == op.epoch && op.gate.removed[hostID] <= op.removalRevision
 }
 
 func (c *Catalog) dropGateLocked(op catalogOperation) {
@@ -221,7 +222,6 @@ func (c *Catalog) finish(op catalogOperation) {
 	defer c.mu.Unlock()
 	close(op.gate.done)
 	op.gate.done = nil
-	op.gate.removed = nil
 	c.dropGateLocked(op)
 }
 
@@ -373,7 +373,7 @@ func (c *Catalog) RegisterExpected(ctx context.Context, target Target, label *st
 	}
 	defer c.finish(op)
 	c.mu.Lock()
-	if !op.validLocked(ctx, "") {
+	if !op.validLocked(ctx, expectedHostID) {
 		c.mu.Unlock()
 		return Entry{}, ErrUnverified
 	}
@@ -541,9 +541,11 @@ func (c *Catalog) Remove(hostID string) error {
 			gate.epoch++
 		}
 		for _, gate := range c.gates {
-			if gate.done != nil {
-				gate.removed[hostID] = struct{}{}
+			gate.removalRevision++
+			if gate.removed == nil {
+				gate.removed = make(map[string]uint64)
 			}
+			gate.removed[hostID] = gate.removalRevision
 		}
 		return nil
 	}

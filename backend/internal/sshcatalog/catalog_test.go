@@ -646,3 +646,84 @@ func TestRemovedIdentityFencesAnotherTargetInFlight(t *testing.T) {
 		t.Fatal("identity removed during verification reappeared at another target")
 	}
 }
+
+func TestQueuedAliasRegistrationCannotResurrectForgottenIdentity(t *testing.T) {
+	for _, expected := range []string{one, ""} {
+		name := "pinned"
+		if expected == "" {
+			name = "first-registration"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			entered, release := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			unblock := func() { once.Do(func() { close(release) }) }
+			defer unblock()
+			var bCalls atomic.Int32
+			verify := func(_ context.Context, target Target, _ string) (Identity, error) {
+				if target == other && bCalls.Add(1) == 1 {
+					close(entered)
+					<-release
+					return Identity{}, ErrUnverified
+				}
+				return Identity{HostID: one, APIVersion: 1}, nil
+			}
+			c, err := Open(dir, verify)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.Register(ctx, local, "A"); err != nil {
+				t.Fatal(err)
+			}
+			first := make(chan error, 1)
+			go func() { _, err := c.Register(ctx, other, "stalled"); first <- err }()
+			<-entered
+			queued := make(chan error, 1)
+			go func() { _, err := c.RegisterExpected(ctx, other, nil, expected); queued <- err }()
+			deadline := time.After(time.Second)
+			for {
+				c.mu.Lock()
+				refs := c.gates[endpointKey(other)].refs
+				c.mu.Unlock()
+				if refs == 2 {
+					break
+				}
+				select {
+				case <-deadline:
+					t.Fatal("alias operation did not queue")
+				default:
+					runtime.Gosched()
+				}
+			}
+			if err := c.Remove(one); err != nil {
+				t.Fatal(err)
+			}
+			unblock()
+			if err := <-first; !errors.Is(err, ErrUnverified) {
+				t.Fatalf("first alias verification: %v", err)
+			}
+			if err := <-queued; !errors.Is(err, ErrUnverified) {
+				t.Fatalf("old queued alias resurrected forgotten identity: %v, rows=%+v", err, c.List())
+			}
+			reopened, err := Open(dir, verify)
+			if err != nil || len(reopened.List()) != 0 || len(c.List()) != 0 {
+				t.Fatalf("forgotten identity persisted: %v, rows=%+v", err, c.List())
+			}
+			if expected != "" && bCalls.Load() != 1 {
+				t.Fatal("known forgotten identity contacted SSH after removal")
+			}
+			if _, err := c.Register(ctx, other, "explicit after Forget"); err != nil {
+				t.Fatalf("genuine post-Forget registration failed: %v", err)
+			}
+			reopened, err = Open(dir, verify)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rows := reopened.List()
+			if len(rows) != 1 || rows[0].HostID != one || rows[0].Target != other || rows[0].Label != "explicit after Forget" {
+				t.Fatalf("post-Forget registration lost: %+v", rows)
+			}
+		})
+	}
+}
