@@ -1,3 +1,4 @@
+import type { LocalDocker, ListSshHosts, ReadSshHost, SshHostFailure, SshTarget, SshTerminalBridge, SshEndpoint, SshTask } from "./shared/host-snapshot";
 import { contextBridge, ipcRenderer, webUtils } from "electron";
 import { linksExternalFromArgv, rightPanelExpandedFromArgv, terminalReadOnlyFromArgv } from "./shared/launch-env";
 import { APP_SHORTCUT_CHANNEL, CLOSE_SHELL_TERMINAL_SHORTCUT_CHANNEL, KEYBOARD_SHORTCUTS_HELP_CHANNEL, NEXT_SESSION_SHORTCUT_CHANNEL, NEXT_TAB_SHORTCUT_CHANNEL, NEW_SESSION_SHORTCUT_CHANNEL, NEW_SHELL_TERMINAL_SHORTCUT_CHANNEL, OPEN_SETTINGS_SHORTCUT_CHANNEL, PREVIOUS_SESSION_SHORTCUT_CHANNEL, PREVIOUS_TAB_SHORTCUT_CHANNEL, SET_CLOSE_SHELL_TERMINAL_SHORTCUT_ENABLED_CHANNEL, SET_TERMINAL_FOCUSED_CHANNEL, TERMINAL_FONT_SIZE_SHORTCUT_CHANNEL, type AppShortcutEvent, type KeybindingOverrides } from "./shared/shortcuts";
@@ -184,9 +185,42 @@ function isRendererQueuePurgeRequest(value: unknown): value is RendererTelemetry
 }
 
 const api = {
+	readSshHost: ((target, expectedHostId, label) => ipcRenderer.invoke("local-ssh:read", target, expectedHostId, label)) as ReadSshHost,
+	listSshHosts: (() => ipcRenderer.invoke("local-ssh:catalog")) as ListSshHosts,
+	sshEndpoint: ((target, hostId, request) => ipcRenderer.invoke("local-ssh:endpoint", target, hostId, request)) as SshEndpoint,
+	sshTask: ((target, hostId, projectId, requestId) => ipcRenderer.invoke("local-ssh:task", target, hostId, projectId, requestId)) as SshTask,
+	disconnectSsh: (target?: SshTarget) => ipcRenderer.send("local-ssh:disconnect", target),
+	forgetSshHost: (target: SshTarget, hostId: string) => ipcRenderer.invoke("local-ssh:forget", target, hostId) as Promise<boolean>,
+	sshHostFailure: (target: SshTarget) => ipcRenderer.invoke("local-ssh:failure", target) as Promise<SshHostFailure | null>,
+	sshTerminal: {
+		open: (target: SshTarget, sessionId: string, mode?: "manual" | "shell" | "interactive" | "shell-input") =>
+			ipcRenderer.invoke("local-ssh:terminal", target, sessionId, mode) as Promise<number | null>,
+		authorizeShellInput: (target: SshTarget, shellId: string) => ipcRenderer.invoke("local-ssh:shell-input-authorize", target, shellId) as Promise<boolean>,
+		cancelShellInput: (target: SshTarget) => ipcRenderer.send("local-ssh:shell-input-cancel", target),
+		send: (id: number, frame: string) => {
+			ipcRenderer.send("local-ssh:terminal:send", id, frame);
+		},
+		close: (id: number) => {
+			ipcRenderer.send("local-ssh:terminal:close", id);
+		},
+		onFrame: (id: number, listener: (frame: string | null, sshFailed?: boolean) => void) => {
+			const channel = `local-ssh:terminal:${id}`;
+			const wrapped = (_event: Electron.IpcRendererEvent, frame: string | null, sshFailed?: boolean) => listener(frame, sshFailed);
+			ipcRenderer.on(channel, wrapped);
+			return () => {
+				ipcRenderer.off(channel, wrapped);
+			};
+		},
+	} as SshTerminalBridge,
+	localDocker: {
+		target: () => ipcRenderer.invoke("local-docker:target"),
+		read: () => ipcRenderer.invoke("local-docker:read"),
+	} as LocalDocker,
 	// Launch flags the main process forwarded through webPreferences.additionalArguments
 	// because a sandboxed preload cannot read process.env (see shared/launch-env).
 	launch: {
+		...(process.argv.includes("--superao-qa-ssh-only") ? { qaSshOnly: true } : {}),
+		...(process.argv.includes("--superao") ? { superAO: true, firstRun: process.argv.includes("--superao-first-run") } : {}),
 		rightPanelExpanded: rightPanelExpandedFromArgv(process.argv),
 		linksExternal: linksExternalFromArgv(process.argv),
 		terminalReadOnly: terminalReadOnlyFromArgv(process.argv),
@@ -781,4 +815,14 @@ const api = {
 
 contextBridge.exposeInMainWorld("ao", api);
 
-export type AoBridge = typeof api;
+export type AoBridge = Omit<typeof api, "localDocker" | "listSshHosts" | "readSshHost" | "sshTerminal" | "sshEndpoint" | "sshTask" | "disconnectSsh" | "forgetSshHost" | "sshHostFailure"> & {
+	sshEndpoint?: SshEndpoint;
+	sshTask?: SshTask;
+	disconnectSsh?(target?: SshTarget): void;
+	forgetSshHost?(target: SshTarget, hostId: string): Promise<boolean>;
+	sshHostFailure?(target: SshTarget): Promise<SshHostFailure | null>;
+	localDocker?: LocalDocker;
+	readSshHost?: ReadSshHost;
+	listSshHosts?: ListSshHosts;
+	sshTerminal?: SshTerminalBridge;
+};

@@ -538,10 +538,14 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 			return TriggerResult{}, err
 		}
 	}
-	hadRunningReviewer := reviewRunsContainRunningForHarness(runs, harness)
+	hadRunningReviewer := HasRunningRun(runs, harness)
 	reviews := Plan(prs, runs)
 	if source == domain.ReviewTriggerAuto || opts.Rerun {
-		reviews = Plan(prs, reviewRunsForHarness(runs, harness))
+		planner := Plan
+		if source == domain.ReviewTriggerAuto {
+			planner = PlanAuto
+		}
+		reviews = planner(prs, reviewRunsForHarness(runs, harness))
 		// Automatic sweeps may discover another eligible PR while this harness is
 		// already reviewing one. Reconciliation above has proved the reviewer
 		// terminal is still alive, so do not append work to its active batch. A
@@ -1149,7 +1153,9 @@ func reviewerPaneReusable(reviewRow domain.Review, hadRunningReviewer bool) bool
 	return hadRunningReviewer
 }
 
-func reviewRunsContainRunningForHarness(runs []domain.ReviewRun, harness domain.ReviewerHarness) bool {
+// HasRunningRun reports whether the harness has an active pass on any head,
+// including legacy runs with no recorded harness.
+func HasRunningRun(runs []domain.ReviewRun, harness domain.ReviewerHarness) bool {
 	for _, run := range runs {
 		if (run.Harness == harness || run.Harness == "") && run.Status == domain.ReviewRunRunning {
 			return true
@@ -2302,7 +2308,7 @@ func (e *Engine) Cancel(ctx stdctx.Context, workerID domain.SessionID) (CancelRe
 	if len(reviewers) == 0 {
 		return CancelResult{}, fmt.Errorf("%w: reviewer for worker session %q", ErrNotFound, workerID)
 	}
-	cancelledHarness := make(map[domain.ReviewerHarness]bool, len(reviewers))
+	const userCancelBody = "cancelled by user"
 	for _, review := range reviewers {
 		if err := e.launcher.Cancel(ctx, review.ReviewerHandleID, review.Harness); err != nil {
 			alive, aliveErr := e.launcher.Alive(ctx, review.ReviewerHandleID, review.ReviewerLaunchID)
@@ -2313,32 +2319,22 @@ func (e *Engine) Cancel(ctx stdctx.Context, workerID domain.SessionID) (CancelRe
 				return CancelResult{}, err
 			}
 		}
-		if _, err := e.store.CancelRunningReviewRunsBySessionAndHarness(ctx, workerID, review.Harness, "cancelled by user"); err != nil {
+		if _, err := e.store.CancelRunningReviewRunsBySessionAndHarness(ctx, workerID, review.Harness, userCancelBody); err != nil {
 			return CancelResult{}, err
 		}
-		cancelledHarness[review.Harness] = true
 	}
 	primary := reviewers[0]
 	// Legacy rows have no harness; they belong to the reported reviewer.
+	targeted := make(map[string]bool, len(running))
 	hasLegacy := false
 	for _, run := range running {
+		targeted[run.ID] = true
 		hasLegacy = hasLegacy || run.Harness == ""
 	}
 	if hasLegacy {
-		if _, err := e.store.CancelRunningReviewRunsBySessionAndHarness(ctx, workerID, "", "cancelled by user"); err != nil {
+		if _, err := e.store.CancelRunningReviewRunsBySessionAndHarness(ctx, workerID, "", userCancelBody); err != nil {
 			return CancelResult{}, err
 		}
-	}
-	cancelled := make([]domain.ReviewRun, 0, len(running))
-	for _, run := range running {
-		if run.Harness != "" && !cancelledHarness[run.Harness] {
-			continue
-		}
-		run.Status = domain.ReviewRunCancelled
-		run.Verdict = domain.VerdictNone
-		run.Body = "cancelled by user"
-		run.GithubReviewID = ""
-		cancelled = append(cancelled, run)
 	}
 	prs, err := e.prs.ListPRsBySession(ctx, workerID)
 	if err != nil {
@@ -2347,6 +2343,14 @@ func (e *Engine) Cancel(ctx stdctx.Context, workerID domain.SessionID) (CancelRe
 	runs, err := e.store.ListReviewRunsBySession(ctx, workerID)
 	if err != nil {
 		return CancelResult{}, err
+	}
+	// A verdict or another terminal transition can win while the launcher
+	// interrupts the reviewer. Report only cancellations the store recorded.
+	cancelled := make([]domain.ReviewRun, 0, len(running))
+	for _, run := range runs {
+		if targeted[run.ID] && run.Status == domain.ReviewRunCancelled && run.Body == userCancelBody {
+			cancelled = append(cancelled, run)
+		}
 	}
 	return CancelResult{ReviewerHandleID: primary.ReviewerHandleID, Reviews: Plan(prs, runs), CancelledRuns: cancelled}, nil
 }

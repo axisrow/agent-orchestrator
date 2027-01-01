@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/harnessendpoint"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
 	sessionmanager "github.com/aoagents/agent-orchestrator/backend/internal/session_manager"
 	"github.com/aoagents/agent-orchestrator/backend/pkg/agentcreds"
@@ -97,10 +98,11 @@ func differentProviderStamp(a, b providerStamp) bool {
 	return a.baseURL != b.baseURL || a.model != b.model
 }
 
-// eligibleProviderSwitchSession filters to sessions whose agent can actually be
-// exited and resumed: live claude-code workers.
+// Manual Claude generations cannot be resumed by an automatic switch. Filter
+// them before listing candidates and again when applying an explicit ID.
 func eligibleProviderSwitchSession(rec domain.SessionRecord) bool {
 	return rec.Harness == domain.HarnessClaudeCode &&
+		!rec.IsManualClaude() &&
 		!rec.IsTerminated &&
 		rec.Activity.State != domain.ActivityExited &&
 		!rec.IsTaskPreparation
@@ -125,7 +127,22 @@ func (s *Service) compareProviderStamp(ctx context.Context, rec domain.SessionRe
 	if s.providerEntries != nil {
 		entries = s.providerEntries(ctx)
 	}
-	if overlay := agentcreds.ProviderLaunchEnv(sessionmanager.RoleProviderPin(rec.Kind, project.Config), string(rec.ProjectID), entries); len(overlay) > 0 {
+	pin := sessionmanager.RoleProviderPin(rec.Kind, project.Config)
+	overlay := agentcreds.ProviderLaunchEnv(pin, string(rec.ProjectID), entries)
+	if s.endpoints != nil && harnessendpoint.UsesHostDefault(pin, string(rec.ProjectID), entries, env) {
+		profile, err := s.endpoints.Status(string(rec.Harness))
+		if err != nil {
+			return stamp, current, false, err
+		}
+		if profile.Configured {
+			model := rec.Metadata.Model
+			if model == "" {
+				model = profile.Model
+			}
+			overlay = map[string]string{"ANTHROPIC_BASE_URL": profile.BaseURL, "ANTHROPIC_MODEL": model}
+		}
+	}
+	if len(overlay) > 0 {
 		env = make(map[string]string, len(projectEnv)+len(overlay))
 		for key, value := range projectEnv {
 			env[key] = value
@@ -165,7 +182,8 @@ func (s *Service) sessionProjectEnv(ctx context.Context, rec domain.SessionRecor
 // A per-session failure (exit or resume) never affects the other sessions in
 // the batch: a failed resume leaves the session exited and restorable.
 func (s *Service) ApplyProviderSwitch(ctx context.Context, sessionIDs []domain.SessionID) ([]ProviderApplyResult, error) {
-	if _, ok := s.manager.(exitAgentCommander); !ok {
+	manager, ok := s.manager.(providerSwitchCommander)
+	if !ok {
 		return nil, apierr.Conflict("AGENT_EXIT_UNSUPPORTED", "This build cannot exit an agent independently", nil)
 	}
 	targets := sessionIDs
@@ -207,7 +225,7 @@ func (s *Service) ApplyProviderSwitch(ctx context.Context, sessionIDs []domain.S
 				completions <- indexed{index: index, result: ProviderApplyResult{SessionID: id, State: providerApplyFailed, Error: ctx.Err().Error()}}
 				return
 			}
-			completions <- indexed{index: index, result: s.applyProviderToSession(ctx, id)}
+			completions <- indexed{index: index, result: s.applyProviderToSession(ctx, manager, id)}
 		}(index, id)
 	}
 	for range targets {
@@ -217,22 +235,13 @@ func (s *Service) ApplyProviderSwitch(ctx context.Context, sessionIDs []domain.S
 	return results, nil
 }
 
-// resumeAgentSwitchCommander lets the relaunch after a provider switch report
-// the honest restore trigger instead of "manual". Optional so focused service
-// fakes keep working.
-type resumeAgentSwitchCommander interface {
+// A provider switch must never fall back to the explicit user exit/resume path.
+type providerSwitchCommander interface {
+	ExitAgentForProviderSwitch(ctx context.Context, id domain.SessionID, expected domain.SessionControllerOwner) (domain.SessionRecord, error)
 	ResumeAgentForProviderSwitch(ctx context.Context, id domain.SessionID) (sessionmanager.RestoreResult, error)
 }
 
-func resumeAfterProviderSwitch(ctx context.Context, manager commander, id domain.SessionID) (sessionmanager.RestoreResult, error) {
-	if switcher, ok := manager.(resumeAgentSwitchCommander); ok {
-		return switcher.ResumeAgentForProviderSwitch(ctx, id)
-	}
-	res, err := manager.ResumeAgentWithMode(ctx, id)
-	return res, err
-}
-
-func (s *Service) applyProviderToSession(ctx context.Context, id domain.SessionID) ProviderApplyResult {
+func (s *Service) applyProviderToSession(ctx context.Context, manager providerSwitchCommander, id domain.SessionID) ProviderApplyResult {
 	rec, ok, err := s.store.GetSession(ctx, id)
 	if err != nil {
 		return ProviderApplyResult{SessionID: id, State: providerApplyFailed, Error: err.Error()}
@@ -241,7 +250,7 @@ func (s *Service) applyProviderToSession(ctx context.Context, id domain.SessionI
 		return ProviderApplyResult{SessionID: id, State: providerApplyFailed, Error: "session not found"}
 	}
 	if !eligibleProviderSwitchSession(rec) {
-		return ProviderApplyResult{SessionID: id, State: providerApplySkipped, Error: "session is not a running claude-code session"}
+		return ProviderApplyResult{SessionID: id, State: providerApplySkipped, Error: "session is not eligible for an automatic provider switch"}
 	}
 	_, _, stale, err := s.compareProviderStamp(ctx, rec)
 	if err != nil {
@@ -250,17 +259,13 @@ func (s *Service) applyProviderToSession(ctx context.Context, id domain.SessionI
 	if !stale {
 		return ProviderApplyResult{SessionID: id, State: providerApplySkipped, Error: "session already runs the effective provider"}
 	}
-	manager, ok := s.manager.(exitAgentCommander)
-	if !ok {
-		return ProviderApplyResult{SessionID: id, State: providerApplyFailed, Error: "this build cannot exit an agent independently"}
-	}
-	if _, err := manager.ExitAgent(ctx, id); err != nil {
+	if _, err := manager.ExitAgentForProviderSwitch(ctx, id, rec.ControllerOwner()); err != nil {
 		return ProviderApplyResult{SessionID: id, State: providerApplyFailed, Error: err.Error()}
 	}
 	// A resume failure deliberately leaves the session exited: every failure
 	// path in the relaunch commits before MarkSpawned, so the session stays
 	// restorable and the error below is the user-facing signal.
-	if _, err := resumeAfterProviderSwitch(ctx, s.manager, id); err != nil {
+	if _, err := manager.ResumeAgentForProviderSwitch(ctx, id); err != nil {
 		return ProviderApplyResult{SessionID: id, State: providerApplyFailed, Error: err.Error()}
 	}
 	return ProviderApplyResult{SessionID: id, State: providerApplyApplied}

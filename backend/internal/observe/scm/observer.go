@@ -32,6 +32,10 @@ const (
 	// DefaultReviewInterval is the minimum interval between review-thread polls
 	// for a PR whose review state warrants thread refresh.
 	DefaultReviewInterval = 2 * time.Minute
+	// DefaultUnresolvedThreadRecheckInterval bounds re-reads on an open PR
+	// with a stored unresolved thread. Resolving a thread need not move the
+	// PR's updated_at or its review decision.
+	DefaultUnresolvedThreadRecheckInterval = 5 * time.Minute
 	// DefaultCacheMax bounds each in-memory ETag/review cache map.
 	DefaultCacheMax = 512
 	// DefaultPRMaxAge bounds how long a locally-open tracked PR may go without a
@@ -118,6 +122,7 @@ type Store interface {
 	ListWorkspaceRepos(ctx context.Context, projectID string) ([]domain.WorkspaceRepoRecord, error)
 	ListPRsBySession(ctx context.Context, sessionID domain.SessionID) ([]domain.PullRequest, error)
 	ListChecks(ctx context.Context, prURL string) ([]domain.PullRequestCheck, error)
+	ListPRReviewThreads(ctx context.Context, prURL string) ([]domain.PullRequestReviewThread, error)
 	TouchPRSeen(ctx context.Context, prURL string, at time.Time) error
 	WriteSCMObservation(ctx context.Context, pr domain.PullRequest, checks []domain.PullRequestCheck, reviews []domain.PullRequestReview, threads []domain.PullRequestReviewThread, comments []domain.PullRequestComment, reviewMode ports.ReviewWriteMode) error
 	RecordRepositoryRename(ctx context.Context, r domain.RepositoryRename) error
@@ -500,7 +505,7 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 		return err
 	}
 	sessionRepos = o.skipRenamedRepos(sessionRepos, now)
-	if len(sessionRepos) == 0 {
+	if len(sessionRepos) == 0 && len(subjects) == 0 {
 		return nil
 	}
 	proceed, err := o.checkCredentials(ctx)
@@ -697,6 +702,15 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 			continue
 		}
 		local := subj.known
+		if staleSameHeadSnapshot(local, obs) {
+			o.recordReadinessFailure(local.URL, now, errStaleSameHeadSnapshot)
+			markRepoRefreshFailed(subj.repo)
+			// Keep the candidate pending. Exclude it from review-only refresh
+			// too, or that fallback could mark the cached PR fresh.
+			delete(observations, key)
+			delete(subjects, key)
+			continue
+		}
 		o.enrichFailureLogs(ctx, &obs, local)
 		observations[key] = obs
 	}
@@ -750,8 +764,10 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 			// observation stamps stay frozen. Advance the last_seen freshness
 			// cursor instead — a healthy observer must keep quiet PRs reading
 			// as fresh (issue #199 review).
-			if err := o.store.TouchPRSeen(ctx, local.URL, now); err != nil {
-				o.logger.Warn("scm observer: pr seen touch failed", "pr", local.URL, "err", err)
+			if !localOnlyObservations[key] {
+				if err := o.store.TouchPRSeen(ctx, local.URL, now); err != nil {
+					o.logger.Warn("scm observer: pr seen touch failed", "pr", local.URL, "err", err)
+				}
 			}
 			facts[keyIndex[key]] = appliedFacts{prURL: local.URL, merged: prepared.PR.Merged, closed: prepared.PR.Closed,
 				passing: prepared.CI.Summary == string(domain.CIPassing) && prepared.Mergeability.State == string(domain.MergeMergeable)}
@@ -764,7 +780,7 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 		// changed hashes at their local values until lifecycle succeeds; if the
 		// daemon restarts after a lifecycle failure, the stale hashes force the
 		// same observation to be fetched and delivered again.
-		if o.lifecycle != nil {
+		if o.lifecycle != nil && subj.session.ID != "" {
 			pendingOpts := opts
 			if prepared.Changed.Metadata {
 				pendingOpts.preserveLocalMetadataHash = true
@@ -776,12 +792,18 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 				pendingOpts.preserveLocalReviewHash = true
 			}
 			pr, checks, reviews, threads, comments = domainFromObservation(subj.session.ID, subj.session, prepared, local, pendingOpts, now)
+			if prepared.Changed.Review && opts.reviewFetched && !prepared.PR.Merged && !prepared.PR.Closed {
+				// A quiet PR can persist its last resolved thread without a
+				// provider metadata change. Keep an empty acknowledgement hash
+				// until lifecycle succeeds so restart still forces a review read.
+				pr.ReviewHash = ""
+			}
 		}
 		if err := o.store.WriteSCMObservation(ctx, pr, checks, reviews, threads, comments, reviewMode); err != nil {
 			o.logger.Error("scm observer: DB write failed", "session", subj.session.ID, "pr", pr.URL, "err", err)
 			return dispatchFailed
 		}
-		if o.lifecycle != nil {
+		if o.lifecycle != nil && subj.session.ID != "" {
 			// A merged or closed PR is not selected again after a failed
 			// reaction, so its one reaction (teardown, final notifications)
 			// runs unbounded. An open PR is retried on the next poll.
@@ -798,8 +820,10 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 				return dispatchFailed
 			}
 		}
-		if err := o.store.TouchPRSeen(ctx, finalPR.URL, now); err != nil {
-			o.logger.Warn("scm observer: pr seen touch failed", "pr", finalPR.URL, "err", err)
+		if !localOnlyObservations[key] {
+			if err := o.store.TouchPRSeen(ctx, finalPR.URL, now); err != nil {
+				o.logger.Warn("scm observer: pr seen touch failed", "pr", finalPR.URL, "err", err)
+			}
 		}
 		facts[keyIndex[key]] = appliedFacts{prURL: firstNonEmpty(prepared.PR.URL, local.URL), merged: prepared.PR.Merged, closed: prepared.PR.Closed,
 			passing: prepared.CI.Summary == string(domain.CIPassing) && prepared.Mergeability.State == string(domain.MergeMergeable)}
@@ -810,6 +834,12 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 		return err
 	}
 	for i, key := range keys {
+		// A successful review-only read acknowledges the review, but cannot
+		// confirm cached PR/CI facts or clear a failed readiness fetch.
+		if localOnlyObservations[key] && (outcomes[i] == dispatchApplied || outcomes[i] == dispatchUnchanged) {
+			o.cacheSetTime(o.Cache.LastReviewPollAt, &o.Cache.lastReviewPollOrder, key, now)
+			continue
+		}
 		f := facts[i]
 		switch outcomes[i] {
 		case dispatchUnchanged:
@@ -818,6 +848,12 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 			prRefreshOK[key] = true
 		case dispatchFailed:
 			markRepoRefreshFailed(selection.subjectsByPR[key].repo)
+			if reviewModes[key] != ports.ReviewWritePreserve {
+				// The fetched review was not acknowledged. A successful write
+				// can already have made every thread resolved, so the idle
+				// recheck cannot drive the lifecycle retry on its own.
+				o.cacheMarkReviewRefreshFailed(key)
+			}
 		case dispatchApplied:
 			// If this observation came from terminal reconciliation, a
 			// successful terminal persistence (merged/closed transition
@@ -888,6 +924,22 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 		}
 	}
 	return nil
+}
+
+var errStaleSameHeadSnapshot = errors.New("cannot confirm freshness of same-head PR snapshot")
+
+// Once an open head has a provider timestamp, an older or undated
+// snapshot cannot supersede it. Checks can change without moving the PR
+// timestamp, so break ties using the poll clock, including no-op refreshes.
+func staleSameHeadSnapshot(local domain.PullRequest, obs ports.SCMObservation) bool {
+	pr := obs.PR
+	if pr.Merged || pr.Closed || local.HeadSHA == "" || pr.HeadSHA != local.HeadSHA || local.UpdatedAtProvider.IsZero() {
+		return false
+	}
+	if !pr.UpdatedAtProvider.Equal(local.UpdatedAtProvider) {
+		return pr.UpdatedAtProvider.IsZero() || pr.UpdatedAtProvider.Before(local.UpdatedAtProvider)
+	}
+	return !obs.ObservedAt.After(local.ObservedAt) || !obs.ObservedAt.After(local.LastSeenAt)
 }
 
 // dispatchOrder returns observation keys in a deterministic order so lifecycle
@@ -1049,7 +1101,48 @@ func (o *Observer) discoverSubjects(ctx context.Context) (map[string]*subject, [
 			out[key] = &subject{session: sess, repo: prRepo, branch: branch, known: pr, hasPR: true}
 		}
 	}
+	o.addDetachedPRSubjects(ctx, out)
 	return out, sessionRepos, nil
+}
+
+type detachedPRSourceStore interface {
+	ListDetachedOpenPRs(ctx context.Context) ([]domain.PullRequest, error)
+}
+
+// addDetachedPRSubjects keeps refreshing open PRs whose owning session is
+// terminated or gone, so review and merge facts observed later still persist.
+func (o *Observer) addDetachedPRSubjects(ctx context.Context, out map[string]*subject) {
+	src, ok := o.store.(detachedPRSourceStore)
+	if !ok {
+		return
+	}
+	prs, err := src.ListDetachedOpenPRs(ctx)
+	if err != nil {
+		o.logger.Debug("scm observer: list detached PRs failed", "err", err)
+		return
+	}
+	for _, pr := range prs {
+		covered := false
+		for _, subj := range out {
+			if subj.known.URL == pr.URL || (pr.HTMLURL != "" && subj.known.HTMLURL == pr.HTMLURL) {
+				covered = true
+				break
+			}
+		}
+		if covered {
+			continue
+		}
+		ownerRec := domain.SessionRecord{ID: pr.SessionID, IsTerminated: true}
+		prRepo, ok := repoForTrackedPR(pr, nil)
+		if !ok {
+			continue
+		}
+		key := keyForTrackedPR(pr, prRepo)
+		if _, exists := out[key]; exists {
+			continue
+		}
+		out[key] = &subject{session: ownerRec, repo: prRepo, branch: pr.SourceBranch, known: pr, hasPR: true}
+	}
 }
 
 // The stored origin remains usable when the checkout is temporarily unavailable.
@@ -1140,6 +1233,9 @@ func repoForTrackedPR(pr domain.PullRequest, repos []ports.SCMRepo) (ports.SCMRe
 		}
 		return ports.SCMRepo{}, false
 	}
+	if len(repos) == 0 {
+		return ports.SCMRepo{}, false
+	}
 	if len(repos) == 1 {
 		return repos[0], true
 	}
@@ -1214,10 +1310,11 @@ func (o *Observer) logProviderRequest(stage, repository string, startedAt time.T
 // It lives only in memory: a daemon restart re-derives readiness from the
 // provider, so durability would buy nothing.
 type readinessFailure struct {
-	attempts     int
-	lastError    string
-	lastFailedAt time.Time
-	nextRetryAt  time.Time
+	attempts      int
+	lastError     string
+	lastFailedAt  time.Time
+	nextRetryAt   time.Time
+	staleSameHead bool
 }
 
 // readinessBackoff returns the retry delay after the nth consecutive failure.
@@ -1245,6 +1342,9 @@ func (o *Observer) recordReadinessFailure(prURL string, now time.Time, err error
 	if f == nil {
 		f = &readinessFailure{}
 		o.readinessFailures[prURL] = f
+	}
+	if errors.Is(err, errStaleSameHeadSnapshot) {
+		f.staleSameHead = true
 	}
 	if f.lastFailedAt.Equal(now) {
 		f.lastError = err.Error()
@@ -1282,6 +1382,15 @@ func (o *Observer) readinessBackoffActive(prURL string, now time.Time) bool {
 	defer o.readinessMu.Unlock()
 	f := o.readinessFailures[prURL]
 	return f != nil && now.Before(f.nextRetryAt) && !f.lastFailedAt.Equal(now)
+}
+
+// staleSnapshotPending keeps review-only fallback from clearing a rejected
+// same-head snapshot before a fresh provider snapshot has been obtained.
+func (o *Observer) staleSnapshotPending(prURL string) bool {
+	o.readinessMu.Lock()
+	defer o.readinessMu.Unlock()
+	f := o.readinessFailures[prURL]
+	return f != nil && f.staleSameHead
 }
 
 // ReadinessFailures reports the PRs whose readiness pipeline keeps failing,
@@ -1719,8 +1828,8 @@ func (o *Observer) selectRefreshCandidates(ctx context.Context, subjects map[str
 			(forcedSessions[s.session.ID] && !s.known.Merged && !s.known.Closed)
 		repoCursor := o.Cache.LastSyncCursor[prKey(s.repo, 0)]
 		hasCursor := !repoCursor.IsZero()
-		g := guards[prKey(s.repo, 0)]
-		if g.err == nil && !g.result.NotModified {
+		g, repoGuarded := guards[prKey(s.repo, 0)]
+		if repoGuarded && g.err == nil && !g.result.NotModified {
 			// Incremental discovery: on polls after the first (hasCursor), only
 			// refresh MRs that appeared in the updated set. On the first poll
 			// (no cursor), refresh all tracked MRs
@@ -1817,8 +1926,8 @@ func leftToTerminalReconciliation(s *subject, guards map[string]repoGuardState, 
 	if listedPRs == nil || s.repo.Provider != "github" {
 		return false
 	}
-	g := guards[prKey(s.repo, 0)]
-	if g.err != nil || g.result.NotModified {
+	g, repoGuarded := guards[prKey(s.repo, 0)]
+	if !repoGuarded || g.err != nil || g.result.NotModified {
 		return false
 	}
 	// listedPRs carries the subject key for identity-matched listings and the
@@ -2089,12 +2198,20 @@ func (o *Observer) refreshReviews(ctx context.Context, subjects map[string]*subj
 		}
 		pkey := keyForTrackedPR(s.known, s.repo)
 		obs, hasObs := observations[pkey]
+		if !hasObs && o.staleSnapshotPending(s.known.URL) {
+			// A review-only observation cannot re-establish failed PR/CI readiness.
+			continue
+		}
 		decision := string(s.known.Review)
 		if hasObs && obs.Review.Decision != "" {
 			decision = obs.Review.Decision
 		}
 		updatedAtProvider := obs.PR.UpdatedAtProvider
-		if !o.needsReviewRefresh(pkey, s.known, decision, hasObs, updatedAtProvider, now) {
+		if o.inRateLimitCooldown(now, s.repo.Provider) {
+			continue
+		}
+		if !o.needsReviewRefresh(pkey, s.known, decision, hasObs, updatedAtProvider, now) &&
+			!o.unresolvedThreadsDue(ctx, pkey, s.known, now) {
 			continue
 		}
 		pending = append(pending, pendingReview{pkey: pkey, s: s, obs: obs, hasObs: hasObs})
@@ -2111,7 +2228,10 @@ func (o *Observer) refreshReviews(ctx context.Context, subjects map[string]*subj
 		review := results[i]
 		if review.Error != nil {
 			o.logger.Error("scm observer: review refresh failed", "pr", p.s.known.URL, "err", review.Error)
-			o.cacheSetBool(o.Cache.ReviewRefreshFailed, &o.Cache.reviewFailedOrder, p.pkey, true)
+			if cooldown, ok := rateLimitCooldown(now, review.Error); ok {
+				o.setRateLimitCooldown(now, p.s.repo.Provider, cooldown)
+			}
+			o.cacheMarkReviewRefreshFailed(p.pkey)
 			if p.hasObs {
 				obs := p.obs
 				obs.Review.Decision = string(p.s.known.Review)
@@ -2246,6 +2366,33 @@ func (o *Observer) needsReviewRefresh(key string, local domain.PullRequest, deci
 	return false
 }
 
+// unresolvedThreadsDue is the fallback for a quiet open PR that still has
+// unresolved threads locally. A new process uses the persisted read time;
+// within one process even an unchanged successful read advances the cache.
+func (o *Observer) unresolvedThreadsDue(ctx context.Context, key string, local domain.PullRequest, now time.Time) bool {
+	if local.URL == "" {
+		return false
+	}
+	last := o.Cache.LastReviewPollAt[key]
+	if local.ReviewObservedAt.After(last) {
+		last = local.ReviewObservedAt
+	}
+	if !last.IsZero() && now.Sub(last) < DefaultUnresolvedThreadRecheckInterval {
+		return false
+	}
+	threads, err := o.store.ListPRReviewThreads(ctx, local.URL)
+	if err != nil {
+		o.logger.Warn("scm observer: list stored review threads failed", "pr", local.URL, "err", err)
+		return false
+	}
+	for _, thread := range threads {
+		if !thread.Resolved {
+			return true
+		}
+	}
+	return false
+}
+
 func (o *Observer) prepareForPersistence(obs ports.SCMObservation, local domain.PullRequest, opts persistenceOptions, now time.Time) ports.SCMObservation {
 	// After a force-push GitHub recomputes mergeability asynchronously and
 	// serves the value cached for the previous head in the meantime. A
@@ -2372,6 +2519,7 @@ func domainFromObservation(sessionID domain.SessionID, sessionRecord domain.Sess
 		AuthorAvatarURL:          obs.PR.AuthorAvatarURL,
 		BaseSHA:                  obs.PR.BaseSHA,
 		MergeCommitSHA:           obs.PR.MergeCommitSHA,
+		MergedBy:                 obs.PR.MergedBy,
 		ProviderState:            obs.PR.ProviderState,
 		ProviderMergeable:        obs.PR.ProviderMergeable,
 		ProviderMergeStateStatus: obs.PR.ProviderMergeStateStatus,
@@ -2414,7 +2562,7 @@ func domainFromObservation(sessionID domain.SessionID, sessionRecord domain.Sess
 	}
 	comments := make([]domain.PullRequestComment, 0, commentCount)
 	for _, th := range obs.Review.Threads {
-		threads = append(threads, domain.PullRequestReviewThread{ThreadID: th.ID, Path: th.Path, Line: th.Line, Resolved: th.Resolved, IsBot: th.IsBot, SemanticHash: threadSemanticHash(th), UpdatedAt: now})
+		threads = append(threads, domain.PullRequestReviewThread{ThreadID: th.ID, Path: th.Path, Line: th.Line, Outdated: th.Outdated, Resolved: th.Resolved, IsBot: th.IsBot, SemanticHash: threadSemanticHash(th), UpdatedAt: now})
 		for _, c := range th.Comments {
 			comments = append(comments, domain.PullRequestComment{ThreadID: th.ID, ReviewID: c.ReviewID, ID: c.ID, Author: c.Author, File: th.Path, Line: th.Line, Body: c.Body, URL: c.URL, Resolved: th.Resolved, IsBot: c.IsBot, CreatedAt: now, AutoInjectReview: sessionRecord.AutoInjectReview})
 		}
@@ -2855,7 +3003,7 @@ func scrubLine(s string) string {
 	return strings.TrimSpace(s)
 }
 
-// cacheSetString / cacheSetTime / cacheSetBool are thin wrappers around the
+// cacheSetString / cacheSetTime / cacheMarkReviewRefreshFailed are thin wrappers around the
 // generic observe.CacheSet helper, kept on Observer so callers don't need to
 // thread o.Cache.max through every invocation. The single shared
 // implementation lives in the observe package.
@@ -2867,8 +3015,8 @@ func (o *Observer) cacheSetTime(m map[string]time.Time, order *[]string, key str
 	observe.CacheSet(m, order, o.Cache.max, key, value)
 }
 
-func (o *Observer) cacheSetBool(m map[string]bool, order *[]string, key string, value bool) {
-	observe.CacheSet(m, order, o.Cache.max, key, value)
+func (o *Observer) cacheMarkReviewRefreshFailed(key string) {
+	observe.CacheSet(o.Cache.ReviewRefreshFailed, &o.Cache.reviewFailedOrder, o.Cache.max, key, true)
 }
 
 func cacheDelete[V any](m map[string]V, order *[]string, key string) {

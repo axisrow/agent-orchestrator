@@ -2,6 +2,8 @@ package store_test
 
 import (
 	"context"
+	"database/sql"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"testing"
@@ -196,10 +198,11 @@ func TestBatchIntakeDeterministicPerItemResults(t *testing.T) {
 	}
 }
 
-// A dispatch crash must not lose or duplicate the item: a live lease blocks a
-// second claim, the expired lease is released back to pending, and the item is
-// claimed again as attempt two.
-func TestBatchIntakeLeaseExpiryReleasesWithoutDuplicateDispatch(t *testing.T) {
+// A dispatch crash must not lose or duplicate the item: a live lease blocks
+// a second claim, an expired lease stays claimed (expiry is not proof of no
+// effect), and only an explicit attempt-bound release returns the row to
+// pending for exactly one retry.
+func TestBatchIntakeLeaseExpiryHoldsUntilExplicitRelease(t *testing.T) {
 	store := newTestStore(t)
 	seedProject(t, store, "batched")
 	ctx := context.Background()
@@ -215,9 +218,17 @@ func TestBatchIntakeLeaseExpiryReleasesWithoutDuplicateDispatch(t *testing.T) {
 	if err != nil || ok || again.ID != "" {
 		t.Fatalf("live lease handed out again: ok=%v id=%s err=%v", ok, again.ID, err)
 	}
-	released, err := store.ReleaseExpiredBatchIntakeItemLeases(ctx, "lease expired", batchIntakeNow.Add(3*time.Minute))
-	if err != nil || released != 1 {
-		t.Fatalf("release: n=%d err=%v", released, err)
+	expired, ok, err := store.ClaimNextBatchIntakeItem(ctx, batchIntakeNow.Add(3*time.Minute), batchIntakeNow.Add(5*time.Minute))
+	if err != nil || ok || expired.ID != "" {
+		t.Fatalf("expired lease handed out without explicit release: ok=%v id=%q err=%v", ok, expired.ID, err)
+	}
+	held, ok, err := store.GetBatchIntakeItem(ctx, first.ID)
+	if err != nil || !ok || held.Status != domain.BatchIntakeClaimed || held.AttemptCount != 1 || held.ClaimedAt == nil {
+		t.Fatalf("expired lease must stay claimed: %#v ok=%v err=%v", held, ok, err)
+	}
+	released, err := store.ReleaseBatchIntakeItem(ctx, first.ID, first.AttemptCount, "lease expired", batchIntakeNow.Add(3*time.Minute))
+	if err != nil || !released {
+		t.Fatalf("explicit release: %v err=%v", released, err)
 	}
 	item, ok, err := store.GetBatchIntakeItem(ctx, first.ID)
 	if err != nil || !ok || item.Status != domain.BatchIntakePending || item.ErrorMessage != "lease expired" || item.ClaimedAt != nil {
@@ -319,6 +330,16 @@ func TestBatchIntakeStaleAttemptCannotSettleAReclaimedItem(t *testing.T) {
 			if err != nil || !ok || stale.AttemptCount != 1 {
 				t.Fatalf("first claim: ok=%v attempt=%d err=%v", ok, stale.AttemptCount, err)
 			}
+			// Fail-closed fencing: the expired lease is never re-issued by
+			// the FIFO claim; only the explicitly confirmed no-effect
+			// release returns the row to pending for exactly one retry.
+			heldAgain, ok, err := store.ClaimNextBatchIntakeItem(ctx, batchIntakeNow.Add(2*time.Second), batchIntakeNow.Add(time.Hour))
+			if err != nil || ok || heldAgain.ID != "" {
+				t.Fatalf("an expired lease was re-issued without an explicit release: %+v ok=%v err=%v", heldAgain, ok, err)
+			}
+			if released, err := store.ReleaseBatchIntakeItem(ctx, stale.ID, stale.AttemptCount, "lease expired without confirmed effect", batchIntakeNow.Add(2*time.Second)); err != nil || !released {
+				t.Fatalf("explicit no-effect release: %v %v", released, err)
+			}
 			current, ok, err := store.ClaimNextBatchIntakeItem(ctx, batchIntakeNow.Add(2*time.Second), batchIntakeNow.Add(time.Hour))
 			if err != nil || !ok || current.ID != stale.ID || current.AttemptCount != 2 {
 				t.Fatalf("reclaim: ok=%v id=%s attempt=%d err=%v", ok, current.ID, current.AttemptCount, err)
@@ -391,8 +412,8 @@ func TestBatchIntakeReleasedAttemptCannotSettleAndRetryIsANewAttempt(t *testing.
 	if err != nil || !ok || released.AttemptCount != 1 {
 		t.Fatalf("first claim: ok=%v attempt=%d err=%v", ok, released.AttemptCount, err)
 	}
-	if n, err := store.ReleaseExpiredBatchIntakeItemLeases(ctx, "lease expired", at); err != nil || n != 1 {
-		t.Fatalf("release: n=%d err=%v", n, err)
+	if n, err := store.ReleaseBatchIntakeItem(ctx, released.ID, released.AttemptCount, "lease expired", at); err != nil || !n {
+		t.Fatalf("release: n=%v err=%v", n, err)
 	}
 	session := seedBatchSession(t, store, "batched")
 	if applied, err := store.CompleteBatchIntakeItem(ctx, released.ID, released.AttemptCount, session.ID, at); err != nil || applied {
@@ -513,6 +534,15 @@ func TestBatchIntakePlanFactsSurviveStaleAttemptAndSettle(t *testing.T) {
 	if err != nil || !ok || stale.AttemptCount != 1 {
 		t.Fatalf("first claim: ok=%v attempt=%d err=%v", ok, stale.AttemptCount, err)
 	}
+	// Fail-closed fencing: the expired lease is not re-issued by the FIFO
+	// claim; the explicitly attempt-bound release confirms no effect and
+	// returns the row to pending for exactly one retry as attempt two.
+	if heldAgain, ok, err := store.ClaimNextBatchIntakeItem(ctx, batchIntakeNow.Add(2*time.Second), batchIntakeNow.Add(time.Hour)); err != nil || ok {
+		t.Fatalf("an expired lease was re-issued without an explicit release: %+v ok=%v err=%v", heldAgain, ok, err)
+	}
+	if released, err := store.ReleaseBatchIntakeItem(ctx, stale.ID, stale.AttemptCount, "lease expired without confirmed effect", batchIntakeNow.Add(2*time.Second)); err != nil || !released {
+		t.Fatalf("explicit no-effect release: %v %v", released, err)
+	}
 	current, ok, err := store.ClaimNextBatchIntakeItem(ctx, batchIntakeNow.Add(2*time.Second), batchIntakeNow.Add(time.Hour))
 	if err != nil || !ok || current.ID != stale.ID || current.AttemptCount != 2 {
 		t.Fatalf("reclaim: ok=%v id=%s attempt=%d err=%v", ok, current.ID, current.AttemptCount, err)
@@ -618,4 +648,48 @@ func TestBatchIntakeReplayReturnsStoredPlanFactsWithoutBackfill(t *testing.T) {
 		t.Fatalf("second replay EnqueueBatchIntake: %v", err)
 	}
 	assertStored(reopened, again)
+}
+
+func TestBatchIntakeCorruptPlanFactsAreNotLegacy(t *testing.T) {
+	for _, tc := range []struct{ field, hosts, needs string }{
+		{"allowed_hosts", "[", "[]"},
+		{"needs", `["worker"]`, "{"},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			store := sqlitetest.MustOpenAt(t, dir)
+			seedProject(t, store, "batched")
+			plan := batchIntakePlan("corrupt", 1)
+			plan[0].Plan = &domain.BatchIntakePlanFacts{AllowedHosts: []string{"worker"}}
+			if _, err := store.EnqueueBatchIntake(ctx, plan); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "ao.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+			if _, err := raw.ExecContext(ctx, "UPDATE batch_intake_plan_facts SET allowed_hosts = ?, needs = ? WHERE item_id = ?", tc.hosts, tc.needs, plan[0].ID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.ListBatchIntakeItems(ctx, plan[0].BatchID); err == nil {
+				t.Error("list accepted corrupt plan facts")
+			}
+			if _, err := store.EnqueueBatchIntake(ctx, plan); err == nil {
+				t.Error("replay accepted corrupt plan facts")
+			}
+			if _, ok, err := store.ClaimNextBatchIntakeItem(ctx, batchIntakeNow, batchIntakeNow.Add(time.Minute)); err == nil || ok {
+				t.Errorf("claim with corrupt facts: ok=%v err=%v", ok, err)
+			}
+			var status string
+			var attempts int
+			if err := raw.QueryRowContext(ctx, "SELECT status, attempt_count FROM batch_intake_items WHERE id = ?", plan[0].ID).Scan(&status, &attempts); err != nil {
+				t.Fatal(err)
+			}
+			if status != "pending" || attempts != 0 {
+				t.Errorf("expected untouched pending item, got status=%s attempts=%d", status, attempts)
+			}
+		})
+	}
 }

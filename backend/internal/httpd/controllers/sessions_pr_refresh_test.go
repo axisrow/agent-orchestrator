@@ -2,6 +2,7 @@ package controllers_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -44,10 +45,12 @@ func TestSessionsAPI_ActivityRequestsPRRefreshOnlyWhenFlagged(t *testing.T) {
 type fakeCreatedPRClaimer struct {
 	session domain.SessionID
 	urls    []string
+	err     error
 }
 
-func (f *fakeCreatedPRClaimer) ClaimCreatedPRs(id domain.SessionID, urls []string) {
+func (f *fakeCreatedPRClaimer) ClaimCreatedPRs(_ context.Context, id domain.SessionID, urls []string) error {
 	f.session, f.urls = id, append(f.urls, urls...)
+	return f.err
 }
 
 func TestSessionsAPI_ActivityHandsCreatedPRsToTheClaimer(t *testing.T) {
@@ -67,5 +70,34 @@ func TestSessionsAPI_ActivityHandsCreatedPRsToTheClaimer(t *testing.T) {
 	want := []string{"https://github.com/acme/repo/pull/7", "https://github.com/acme/repo/pull/8"}
 	if claimer.session != "ao-1" || !slices.Equal(claimer.urls, want) {
 		t.Fatalf("claimed %v for %q, want %v for ao-1", claimer.urls, claimer.session, want)
+	}
+}
+
+type countingPRActivity struct{ calls int }
+
+func (a *countingPRActivity) ApplyActivitySignal(context.Context, domain.SessionID, ports.ActivitySignal) error {
+	a.calls++
+	return nil
+}
+
+func TestCreatedPRHookRefusesUnpersistedReceipt(t *testing.T) {
+	claimer := &fakeCreatedPRClaimer{err: errors.New("disk unavailable")}
+	activity := &countingPRActivity{}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	srv := httptest.NewServer(httpd.NewRouterWithControl(config.Config{}, log, nil, httpd.APIDeps{Activity: activity, CreatedPRs: claimer}, httpd.ControlDeps{}))
+	defer srv.Close()
+	const body = `{"state":"active","createdPRs":["https://github.com/acme/repo/pull/7"]}`
+	if got, status, _ := doRequest(t, srv, "POST", "/api/v1/sessions/ao-1/activity", body); status != http.StatusServiceUnavailable {
+		t.Fatalf("receipt falsely acknowledged: %d %s", status, got)
+	}
+	if activity.calls != 0 {
+		t.Fatal("activity committed before durable receipt")
+	}
+	claimer.err = nil
+	if got, status, _ := doRequest(t, srv, "POST", "/api/v1/sessions/ao-1/activity", body); status != http.StatusOK {
+		t.Fatalf("retry: %d %s", status, got)
+	}
+	if activity.calls != 1 {
+		t.Fatalf("activity applied %d times", activity.calls)
 	}
 }

@@ -55,7 +55,7 @@ type Options struct {
 	Binary       string        // default configured/bundled/system tmux resolution
 	LegacyBinary string        // default system tmux from PATH when SocketName is set; used only for pre-private-socket sessions
 	SocketName   string        // default $AO_TMUX_SOCKET_NAME; empty uses tmux's machine-wide default socket
-	Shell        string        // default $SHELL else /bin/sh
+	Shell        string        // interactive fallback if pane $SHELL is unset; defaults to daemon $SHELL or /bin/sh
 	Timeout      time.Duration // default 5s
 	ChunkSize    int           // default 16*1024
 	EnterDelay   time.Duration // pause after pasting a non-empty message before pressing Enter; default defaultEnterDelay. Conpty already does this (ptyInputEnterDelay); tmux lacked it, so a large multiline paste could absorb the trailing Enter and leave the prompt unsubmitted (issue #2342).
@@ -383,7 +383,11 @@ func (r *Runtime) Create(ctx context.Context, cfg ports.RuntimeConfig) (ports.Ru
 		}
 		err = r.createStandalone(ctx, socket, id, cfg)
 	} else {
-		_, err = r.run(ctx, newSessionArgs(id, cfg.WorkspacePath, r.shell, buildLaunchCommand(cfg))...)
+		err = runPane(ctx, cfg, r.shell, func(command string) error {
+			// AO's launch prelude uses POSIX syntax; the preferred shell is only recovery.
+			_, err := r.run(ctx, newSessionArgs(id, cfg.WorkspacePath, "/bin/sh", command)...)
+			return err
+		})
 	}
 	if err != nil {
 		return ports.RuntimeHandle{}, tmuxPossibleCreateFailure(
@@ -445,7 +449,7 @@ func (r *Runtime) createStandalone(ctx context.Context, socket, id string, cfg p
 	}
 	cfg.Env = map[string]string{"AO_SUPERVISED_PROCESS": "1", "PATH": cfg.Env["PATH"]}
 	args := append([]string{"-L", socket, "-f", os.DevNull},
-		newSessionArgs(id, cfg.WorkspacePath, "/bin/sh", buildLaunchCommand(cfg))...)
+		newSessionArgs(id, cfg.WorkspacePath, "/bin/sh", buildLaunchCommand(cfg, r.shell))...)
 	_, err := r.runCommandEnv(ctx, env, r.binary, args...)
 	return err
 }
@@ -485,8 +489,10 @@ func (r *Runtime) Restart(ctx context.Context, handle ports.RuntimeHandle, cfg p
 		return ports.RuntimeHandle{}, err
 	}
 
-	launchCmd := buildLaunchCommand(cfg)
-	if _, err := r.runForSession(ctx, id, respawnPaneArgs(id, cfg.WorkspacePath, r.shell, launchCmd)...); err != nil {
+	if err := runPane(ctx, cfg, r.shell, func(command string) error {
+		_, err := r.runForSession(ctx, id, respawnPaneArgs(id, cfg.WorkspacePath, "/bin/sh", command)...)
+		return err
+	}); err != nil {
 		return ports.RuntimeHandle{}, fmt.Errorf("tmux runtime: restart session %s: %w", id, err)
 	}
 	alive, err := r.IsAlive(ctx, handle)
@@ -1731,7 +1737,7 @@ func shellQuote(s string) string {
 //
 // PATH from cfg.Env is exported last, after all other keys, so an explicit
 // override takes effect.
-func buildLaunchCommand(cfg ports.RuntimeConfig) string {
+func buildLaunchCommand(cfg ports.RuntimeConfig, userShell string) string {
 	path := cfg.Env["PATH"]
 	if path == "" {
 		path = getenv("PATH")
@@ -1785,7 +1791,9 @@ func buildLaunchCommand(cfg ports.RuntimeConfig) string {
 	} else {
 		// Keep the tmux session alive after an unsupervised agent exits so the
 		// operator can inspect it and use the historical manual-recovery shell.
-		b.WriteString(`; exec "${SHELL:-/bin/sh}" -i`)
+		b.WriteString(`; if [ -n "${SHELL:-}" ]; then exec "$SHELL" -i; else exec `)
+		b.WriteString(shellQuote(userShell))
+		b.WriteString(` -i; fi`)
 	}
 	return b.String()
 }

@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"time"
 	"unicode/utf8"
 
@@ -24,9 +25,8 @@ import (
 )
 
 const (
-	spawnLease       = 2 * time.Minute
-	maxItemErrorByte = 512
-	maxPromptRunes   = 16384
+	spawnLease     = 2 * time.Minute
+	maxPromptRunes = 16384
 )
 
 // SessionStore is the durable fact surface the drain observes: a task's
@@ -50,7 +50,6 @@ type Store interface {
 	MarkBatchIntakeItemStarted(context.Context, domain.BatchIntakeItemID, int64, domain.SessionID, time.Time) (bool, error)
 	CompleteBatchIntakeItem(context.Context, domain.BatchIntakeItemID, int64, domain.SessionID, time.Time) (bool, error)
 	FailBatchIntakeItem(context.Context, domain.BatchIntakeItemID, int64, string, time.Time) (bool, error)
-	ReleaseExpiredBatchIntakeItemLeases(context.Context, string, time.Time) (int64, error)
 	ReleaseBatchIntakeItem(context.Context, domain.BatchIntakeItemID, int64, string, time.Time) (bool, error)
 	ReleaseUnstartedBatchIntakeItemLeases(context.Context, string, time.Time) (int64, error)
 	ListClaimedBatchIntakeItemsWithSession(context.Context) ([]domain.BatchIntakeItem, error)
@@ -68,14 +67,23 @@ type Deps struct {
 	Spawner Spawner
 	NewID   func() string
 	Logger  *slog.Logger
+	// HostID is this daemon's stable identity; HostRole the environment it
+	// explicitly serves. An item whose plan names authorized hosts that
+	// exclude this host, or implementation work on a QA-only host, stays
+	// pending with a reason instead of dispatching — never failed, never
+	// re-routed to another host.
+	HostID   string
+	HostRole domain.HostRole
 }
 
 // Service is the batch intake entrypoint.
 type Service struct {
-	store   Store
-	spawner Spawner
-	newID   func() string
-	log     *slog.Logger
+	store    Store
+	spawner  Spawner
+	newID    func() string
+	log      *slog.Logger
+	hostID   string
+	hostRole domain.HostRole
 
 	kick chan struct{}
 }
@@ -88,11 +96,13 @@ func New(ctx context.Context, deps Deps) *Service {
 		newID = randomID
 	}
 	s := &Service{
-		store:   deps.Store,
-		spawner: deps.Spawner,
-		newID:   newID,
-		log:     deps.Logger,
-		kick:    make(chan struct{}, 1),
+		store:    deps.Store,
+		spawner:  deps.Spawner,
+		newID:    newID,
+		log:      deps.Logger,
+		hostID:   deps.HostID,
+		hostRole: deps.HostRole,
+		kick:     make(chan struct{}, 1),
 	}
 	go s.loop(ctx)
 	return s
@@ -284,6 +294,14 @@ func (s *Service) drainPass(ctx context.Context) {
 		if !ok {
 			return
 		}
+		if reason, hold := s.routingHold(item); hold {
+			// Held before dispatch: nothing is spawned, so the release fencing
+			// on attempt_count is exact and the item stays first in line with
+			// its reason. The pass stops — the hold is not retryable here, and
+			// the next kick re-checks whatever the operator changed.
+			_, _ = s.store.ReleaseBatchIntakeItem(ctx, item.ID, item.AttemptCount, reason, now)
+			return
+		}
 		if !s.dependenciesConfirmed(item) {
 			_, _ = s.store.ReleaseBatchIntakeItem(ctx, item.ID, item.AttemptCount,
 				"waiting on unconfirmed dependency", now)
@@ -293,6 +311,25 @@ func (s *Service) drainPass(ctx context.Context) {
 			return
 		}
 	}
+}
+
+// routingHold reports why an item must not dispatch on this host. A QA-only
+// host serves explicitly assigned QA spawns, not the batch queue; the plan's
+// authorized hosts decide where an individual item may run. An item that
+// passes here can still be refused by the spawn boundary — that refusal fails
+// the item, this one deliberately does not: waiting for the right host is
+// queue state, not a task failure.
+func (s *Service) routingHold(item domain.BatchIntakeItem) (string, bool) {
+	if s.hostRole.WithDefault() == domain.HostRoleQAOnly {
+		return "host is QA-only; batch tasks wait for the working host", true
+	}
+	if item.Plan == nil || len(item.Plan.AllowedHosts) == 0 {
+		return "", false
+	}
+	if !slices.Contains(item.Plan.AllowedHosts, s.hostID) {
+		return fmt.Sprintf("waiting for an authorized host: %q is not in the plan's allowed hosts", s.hostID), true
+	}
+	return "", false
 }
 
 // dependenciesConfirmed applies the existing #512 dependency gate to the
@@ -348,26 +385,33 @@ func (s *Service) dispatch(ctx context.Context, item domain.BatchIntakeItem, now
 		}
 		return true
 	}
+	// The stored reason is returned by both status and replay. Launcher
+	// errors can echo prompts or private arguments, even in a short prefix.
 	var apiErr *apierr.Error
-	permanent := errors.As(spawnErr, &apiErr) && (apiErr.Kind == apierr.KindInvalid || apiErr.Kind == apierr.KindNotFound)
+	reason := "spawn unconfirmed, pending retry"
+	permanent := false
+	if errors.As(spawnErr, &apiErr) {
+		switch apiErr.Kind {
+		case apierr.KindInvalid:
+			permanent = true
+			reason = "spawn rejected: invalid request"
+		case apierr.KindNotFound:
+			permanent = true
+			reason = "spawn rejected: resource not found"
+		case apierr.KindTooManyRequests:
+			reason = "spawn rate limited, pending retry"
+		}
+	}
 	if permanent {
-		if _, err := s.store.FailBatchIntakeItem(ctx, item.ID, item.AttemptCount, shortError(spawnErr), now); err != nil {
+		if _, err := s.store.FailBatchIntakeItem(ctx, item.ID, item.AttemptCount, reason, now); err != nil {
 			s.warn("batch intake fail failed", "item", string(item.ID), "err", err)
 		}
 		return true
 	}
-	if _, err := s.store.ReleaseBatchIntakeItem(ctx, item.ID, item.AttemptCount, shortError(spawnErr), now); err != nil {
+	if _, err := s.store.ReleaseBatchIntakeItem(ctx, item.ID, item.AttemptCount, reason, now); err != nil {
 		s.warn("batch intake release failed", "item", string(item.ID), "err", err)
 	}
 	return false
-}
-
-func shortError(err error) string {
-	message := err.Error()
-	if len(message) > maxItemErrorByte {
-		message = message[:maxItemErrorByte]
-	}
-	return message
 }
 
 func randomID() string {

@@ -88,7 +88,8 @@ vi.mock("../hooks/useRemoteNotifications", async (importOriginal) => ({
 		],
 	}),
 }));
-vi.mock("../hooks/useWorkspaceQuery", () => ({
+vi.mock("../hooks/useWorkspaceQuery", async (importOriginal) => ({
+	...await importOriginal<typeof import("../hooks/useWorkspaceQuery")>(),
 	useWorkspaceQuery: () => ({
 		data: [{ id: "same-project", name: "Local project", sessions: [{ id: "same-session", title: "Local session", isTerminated: false }] }],
 		isError: false, isSuccess: true, refetch: vi.fn(),
@@ -355,11 +356,16 @@ it("shows only new remote OS notifications and opens their host-qualified sessio
 	view.rerender(runtime());
 	expect(shown).toHaveBeenCalledTimes(1);
 	queryClient.setQueryData(["remote-notifications", "host-b", "unread"], remotePage([]));
+	// The OS notification outlives the unread page and precedes the first session poll.
+	const get = vi.fn().mockResolvedValue({ data: { sessions: [{ id: "new-session", projectId: "same-project" }] } });
+	mocks.clientForHost.mockReturnValueOnce({ GET: get });
 	await act(async () => click?.("remote-notification:host-b:new-notification"));
-	expect(mocks.navigate).toHaveBeenCalledWith({
+	await waitFor(() => expect(mocks.navigate).toHaveBeenCalledWith({
 		to: "/host/$hostId/project/$projectId/session/$sessionId",
 		params: { hostId: "host-b", projectId: "same-project", sessionId: "new-session" },
-	});
+	}));
+	expect(mocks.clientForHost).toHaveBeenCalledWith("host-b");
+	expect(get).toHaveBeenCalledWith("/api/v1/sessions");
 });
 
 it.each([

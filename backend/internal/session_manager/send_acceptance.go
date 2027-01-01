@@ -72,7 +72,7 @@ func (m *Manager) awaitSessionDeliveryAccepted(ctx context.Context, id domain.Se
 		if paste >= m.sendAcceptance.maxPastes {
 			return fmt.Errorf("send %s: %w: delivery id %s was never accepted and the session stayed idle", id, ErrSendDeliveryUnconfirmed, deliveryID)
 		}
-		m.recordPromptDelivery(id, deliveryID, prompttrace.Retry)
+		m.recordPromptDelivery(id, deliveryID, prompttrace.Retry, "")
 		outcome, deliverErr := m.messenger.Deliver(ctx, id, message)
 		if deliverErr != nil {
 			return fmt.Errorf("send %s: acceptance re-paste: %w", id, deliverErr)
@@ -154,9 +154,9 @@ func (m *Manager) awaitSessionDeliveryWindow(ctx context.Context, id domain.Sess
 }
 
 // Optional only for diagnostic evidence; acceptance and retries do not depend on it.
-func (m *Manager) recordPromptDelivery(id domain.SessionID, delivery string, phase prompttrace.Phase) {
+func (m *Manager) recordPromptDelivery(id domain.SessionID, delivery string, phase prompttrace.Phase, sender string) {
 	if journal, ok := m.lcm.(interface{ RecordPromptDelivery(prompttrace.Event) }); ok {
-		journal.RecordPromptDelivery(prompttrace.Event{At: m.clock(), Phase: phase, Session: string(id), Delivery: delivery})
+		journal.RecordPromptDelivery(prompttrace.Event{At: m.clock(), Phase: phase, Session: string(id), Delivery: delivery, SenderSession: sender})
 	}
 }
 
@@ -165,20 +165,49 @@ func (m *Manager) recordPromptDelivery(id domain.SessionID, delivery string, pha
 // evidence counts: an unknown, unreadable, or idle pane reports false, so the
 // swallow-recovery re-paste keeps its issue #6685 behavior.
 func (m *Manager) surfaceShowsBusyPane(ctx context.Context, rec domain.SessionRecord) bool {
-	if m.agents == nil {
+	observation, ok := m.styledSurfaceObservation(ctx, rec)
+	if !ok {
 		return false
+	}
+	return observation.Work == ports.TerminalSurfaceWorkActive ||
+		observation.Work == ports.TerminalSurfaceWorkBlocked
+}
+
+// surfaceShowsDecision reports positive rendered-screen proof that the session
+// sits on a live provider question (upstream #13682). The provider hook that
+// flips the durable record to blocked can lag the rendered question, so the
+// screen is the only evidence at the write boundary; an automatic write there
+// would paste over the question and its trailing Enter would answer it on the
+// user's behalf. Like every surface read it is positive-only: an unknown,
+// unreadable, or non-blocked pane reports false so delivery keeps its existing
+// behavior. It is read-only and runs beside the input lease, which still spans
+// the write itself.
+func (m *Manager) surfaceShowsDecision(ctx context.Context, rec domain.SessionRecord) bool {
+	if rec.Harness != domain.HarnessClaudeCode {
+		return false
+	}
+	observation, ok := m.styledSurfaceObservation(ctx, rec)
+	if !ok {
+		return false
+	}
+	return observation.Work == ports.TerminalSurfaceWorkBlocked
+}
+
+func (m *Manager) styledSurfaceObservation(ctx context.Context, rec domain.SessionRecord) (ports.TerminalSurfaceObservation, bool) {
+	if m.agents == nil {
+		return ports.TerminalSurfaceObservation{}, false
 	}
 	agent, ok := m.agents.Agent(rec.Harness)
 	if !ok {
-		return false
+		return ports.TerminalSurfaceObservation{}, false
 	}
 	inspector, ok := agent.(ports.TerminalSurfaceInspector)
 	if !ok {
-		return false
+		return ports.TerminalSurfaceObservation{}, false
 	}
 	styled, ok := m.runtime.(ports.StyledTerminalOutputReader)
 	if !ok || rec.Metadata.RuntimeHandleID == "" {
-		return false
+		return ports.TerminalSurfaceObservation{}, false
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, interfaceInterruptSettle)
 	defer cancel()
@@ -188,12 +217,7 @@ func (m *Manager) surfaceShowsBusyPane(ctx context.Context, rec domain.SessionRe
 		interfaceTransitionOutputLines,
 	)
 	if err != nil {
-		return false
+		return ports.TerminalSurfaceObservation{}, false
 	}
-	switch inspector.InspectTerminalSurface(output).Work {
-	case ports.TerminalSurfaceWorkActive, ports.TerminalSurfaceWorkBlocked:
-		return true
-	default:
-		return false
-	}
+	return inspector.InspectTerminalSurface(output), true
 }

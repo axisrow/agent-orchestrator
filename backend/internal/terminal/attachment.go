@@ -44,13 +44,22 @@ const (
 // onExit fires at most once, when the attach loop gives up (runtime dead,
 // attach failure cap) — never on close().
 type attachment struct {
-	id     string
-	handle ports.RuntimeHandle
-	src    Source
-	log    *slog.Logger
-	onOpen func()
-	onData func(data []byte)
-	onExit func()
+	id             string
+	handle         ports.RuntimeHandle
+	bound          ports.FencedRuntimeRef
+	inputContext   context.Context // nil keeps ordinary local drain behavior; remote grant cancellation discards queued input
+	passive        bool            // never send or apply a PTY grid
+	noPendingInput bool            // standalone grant: no input buffer or replay before ready
+	src            Source
+	log            *slog.Logger
+	onOpen         func()
+	onData         func(data []byte)
+	onExit         func()
+	// lockInput takes the terminal's write fence (see Manager.lockInputFence);
+	// nil means unfenced.
+	lockInput func() (unlock func())
+	// onInputReplay observes bytes replayed into the PTY while lockInput is held.
+	onInputReplay func([]byte)
 
 	maxReattach int
 	resetGrace  time.Duration
@@ -131,7 +140,7 @@ func (a *attachment) run(ctx context.Context) {
 			}
 			continue
 		}
-		if !alive {
+		if !alive || !a.ownsGeneration(ctx) {
 			a.markExited()
 			return
 		}
@@ -140,7 +149,16 @@ func (a *attachment) run(ctx context.Context) {
 		if a.shouldStop(ctx) {
 			return
 		}
-		p, err := a.src.Attach(ctx, a.handle, rows, cols)
+		var p ports.Stream
+		if a.passive {
+			if inspector, ok := a.src.(ports.PassiveTerminalAttacher); ok {
+				p, err = inspector.AttachPassive(ctx, a.handle)
+			} else {
+				err = ports.ErrRuntimeProbeInconclusive
+			}
+		} else {
+			p, err = a.src.Attach(ctx, a.handle, rows, cols)
+		}
 		if a.shouldStop(ctx) {
 			if p != nil {
 				_ = p.Close()
@@ -159,6 +177,12 @@ func (a *attachment) run(ctx context.Context) {
 			continue
 		}
 
+		// A replacement may reuse the handle while Attach is in flight.
+		if !a.ownsGeneration(ctx) {
+			_ = p.Close()
+			a.markExited()
+			return
+		}
 		if !a.setPTY(p) {
 			_ = p.Close()
 			return
@@ -189,6 +213,16 @@ func (a *attachment) run(ctx context.Context) {
 		}
 		a.log.Debug("terminal re-attaching", "id", a.id, "failures", failures)
 	}
+}
+
+func (a *attachment) inputAllowed() bool { return a.inputContext == nil || a.inputContext.Err() == nil }
+
+func (a *attachment) ownsGeneration(ctx context.Context) bool {
+	if a.bound.Generation == "" {
+		return true
+	}
+	prober, ok := a.src.(ports.FencedRuntimeProber)
+	return ok && prober.ProbeFencedRuntime(ctx, a.bound).Liveness == ports.FencedAlive
 }
 
 // copyOut pumps PTY output to the sink until the PTY closes or errors.
@@ -240,13 +274,18 @@ func (a *attachment) writeLeased(p []byte, release func()) error {
 	chunk := append([]byte(nil), p...)
 
 	a.mu.Lock()
-	if a.closed || a.exited {
+	if a.closed || a.exited || !a.inputAllowed() {
 		a.mu.Unlock()
 		releaseInput(release)
 		return errors.New("terminal: attachment closed")
 	}
 	pty := a.pty
 	if pty == nil || !a.inputReady {
+		if a.noPendingInput {
+			a.mu.Unlock()
+			releaseInput(release)
+			return errors.New("terminal: standalone attachment not ready")
+		}
 		a.pendingInput = append(a.pendingInput, pendingInput{data: chunk, release: release})
 		a.mu.Unlock()
 		return nil
@@ -262,6 +301,9 @@ func (a *attachment) writeLeased(p []byte, release func()) error {
 // at the client's grid instead of the kernel default — the open frame's
 // cols/rows land here before the PTY exists.
 func (a *attachment) resize(rows, cols uint16) error {
+	if a.passive {
+		return nil
+	}
 	a.mu.Lock()
 	a.rows, a.cols = rows, cols
 	pty := a.pty
@@ -287,7 +329,7 @@ func (a *attachment) size() (rows, cols uint16) {
 // here; the replay (Resize) converges the late case.
 func (a *attachment) setPTY(p ports.Stream) bool {
 	a.mu.Lock()
-	if a.closed || a.exited {
+	if a.closed || a.exited || (a.noPendingInput && !a.inputAllowed()) {
 		a.mu.Unlock()
 		return false
 	}
@@ -299,6 +341,20 @@ func (a *attachment) setPTY(p ports.Stream) bool {
 		a.opened = true
 	}
 	onOpen := a.onOpen
+	if a.noPendingInput {
+		// Standalone input is ready before the opened ACK. Never replay data
+		// gathered before this exact stream became ready, even if a future
+		// caller bypasses the standalone admission filter.
+		pending := a.pendingInput
+		a.pendingInput = nil
+		a.inputReady = true
+		a.mu.Unlock()
+		releasePendingInput(pending)
+		if shouldOpen && onOpen != nil {
+			onOpen()
+		}
+		return true
+	}
 	a.mu.Unlock()
 	if rows > 0 && cols > 0 {
 		_ = p.Resize(rows, cols)
@@ -309,25 +365,63 @@ func (a *attachment) setPTY(p ports.Stream) bool {
 
 	for {
 		a.mu.Lock()
-		pending := append([]pendingInput(nil), a.pendingInput...)
-		a.pendingInput = nil
-		if len(pending) == 0 {
+		if len(a.pendingInput) == 0 {
 			a.inputReady = true
 			a.mu.Unlock()
 			return true
 		}
 		a.mu.Unlock()
-
-		for i, input := range pending {
-			_, err := p.Write(input.data)
-			releaseInput(input.release)
-			if err != nil {
-				releasePendingInput(pending[i+1:])
-				a.fail("flush pending input: " + err.Error())
-				return false
-			}
+		if err := a.flushPendingInput(p); err != nil {
+			a.fail("flush pending input: " + err.Error())
+			return false
 		}
 	}
+}
+
+// flushPendingInput writes the input buffered while no PTY was ready. It holds
+// the terminal's write fence like a live keystroke, so a held HoldInput keeps
+// buffered input off the pane too (#5711).
+func (a *attachment) flushPendingInput(p ports.Stream) error {
+	if a.lockInput != nil {
+		defer a.lockInput()()
+	}
+	a.mu.Lock()
+	pending := a.pendingInput
+	a.pendingInput = nil
+	a.mu.Unlock()
+	if !a.inputAllowed() {
+		releasePendingInput(pending)
+		return context.Canceled
+	}
+	if a.bound.Generation != "" {
+		parent := context.Background()
+		if a.inputContext != nil {
+			parent = a.inputContext
+		}
+		probeCtx, cancel := context.WithTimeout(parent, 2*time.Second)
+		owns := a.ownsGeneration(probeCtx)
+		cancel()
+		if !owns {
+			releasePendingInput(pending)
+			return errors.New("worker process unavailable")
+		}
+	}
+	for i, input := range pending {
+		if !a.inputAllowed() {
+			releasePendingInput(pending[i:])
+			return context.Canceled
+		}
+		n, err := p.Write(input.data)
+		if n > 0 && a.onInputReplay != nil {
+			a.onInputReplay(input.data)
+		}
+		releaseInput(input.release)
+		if err != nil {
+			releasePendingInput(pending[i+1:])
+			return err
+		}
+	}
+	return nil
 }
 
 func (a *attachment) clearPTY(p ports.Stream) {

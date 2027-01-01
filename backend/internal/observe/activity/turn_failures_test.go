@@ -540,3 +540,33 @@ func TestClaudeTranscriptRefusal(t *testing.T) {
 		})
 	}
 }
+
+// The exact marked DNS boundary is a durable diagnostic, not a successful
+// end_turn or a quota refusal. No real provider or continuation is used.
+func TestClaudeTranscriptDNSFailure(t *testing.T) {
+	at := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
+	h := newClaudeTurnFailureHarness(t, at.Add(-time.Second))
+	var logs strings.Builder
+	h.observer.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	h.appendRollout(t, `{"type":"assistant","timestamp":"`+at.Format(time.RFC3339)+`","isApiErrorMessage":true,"error":"api_error","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)"}]}}`+"\n")
+	got := h.poll(t)
+	f := got.Metadata.TurnFailure
+	if got.Activity.State != domain.ActivityIdle || f == nil || f.Class != "enotfound" || f.Code != 0 || f.Reason != "" || f.Status != domain.TurnDiagIdentified || f.Source != domain.TurnFailureSourceTranscript || !f.At.Equal(at) || f.Reconcile != nil {
+		t.Fatalf("state=%s failure=%+v", got.Activity.State, f)
+	}
+	if !strings.Contains(got.Metadata.ClaudeActivityFacts, `"class":"enotfound"`) {
+		t.Fatal("diagnosis was not persisted in the durable fact")
+	}
+	if strings.Contains(logs.String()+got.Metadata.ClaudeActivityFacts, "Can't reach the API server") {
+		t.Fatal("leaked raw provider text")
+	}
+	if next := h.poll(t); next.Revision != got.Revision || next.Metadata.TurnFailure == nil {
+		t.Fatalf("duplicate poll changed the diagnostic: %+v", next.Metadata.TurnFailure)
+	}
+	if err := h.manager.ApplyActivitySignal(h.ctx, h.session.ID, ports.ActivitySignal{Valid: true, State: domain.ActivityActive, Timestamp: at.Add(time.Second), Event: "user-prompt-submit", LaunchID: "launch-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if next := h.poll(t); next.Metadata.TurnFailure != nil || next.Activity.State != domain.ActivityActive {
+		t.Fatalf("new prompt did not clear the diagnostic: %+v", next.Metadata.TurnFailure)
+	}
+}

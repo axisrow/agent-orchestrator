@@ -229,7 +229,7 @@ function commonGetsResponder(
 ) {
   return async (path: string) => {
     if (path === "/api/v1/agents/readiness") {
-      const agents = ["claude-code", "codex", "opencode-v2"].map((id) => agentReadiness(id));
+      const agents = ["claude-code", "codex", "opencode-v2"].map((id) => agentReadiness(id, id, { canStopTurn: id !== "opencode-v2" }));
       return { data: { agents } };
     }
     if (path === "/api/v1/agents/{agent}/models") {
@@ -1190,15 +1190,19 @@ describe("SessionInspector PR section", () => {
   // review has lifted yet keeps the card's Merge down until AO approves the new
   // head, and the card says what lifts it.
   const renderAfterPushedFix = (ao: Record<string, unknown>) => {
-    mockCommonGets([], "reviewer-pane", [ao]);
-    renderWithQuery(<SessionInspector session={session([pr(7, "open")])} />, undefined, (client) => {
-      seedPRSummaries(client, [
-        prSummary(7, "open", {
-          url: "https://example.com/pr/7",
-          headSha: "def456",
-          ci: { autoInjectCI: true, state: "none", failingChecks: [] },
-        }),
-      ]);
+    const respond = commonGetsResponder([], "reviewer-pane", [ao]);
+    const fact = pr(7, "open", { ci: "none", review: "none" });
+    const summary = prSummary(7, "open", {
+      url: fact.url,
+      headSha: "def456",
+      ci: { autoInjectCI: true, state: "none", failingChecks: [] },
+    });
+    // Keep the fresh SHA through the mount refetch while the AO query lags.
+    getMock.mockImplementation(async (path: string) => path === "/api/v1/sessions/{sessionId}/pr"
+      ? { data: { prs: [summary], linkedPrs: [] } }
+      : respond(path));
+    renderWithQuery(<SessionInspector session={session([fact])} />, undefined, (client) => {
+      seedPRSummaries(client, [summary]);
     });
   };
   const changesRequestedOnOldHead = {
@@ -1210,8 +1214,37 @@ describe("SessionInspector PR section", () => {
     targetSha: "abc123",
   };
 
-  it("does not offer Merge while AO changes_requested awaits a re-review of the new head", async () => {
-    renderAfterPushedFix({ ...reviewState(7, "needs_review", "def456"), previousRun: changesRequestedOnOldHead });
+  it("shows a failed draft re-review and the remaining AO hold in the PR card", async () => {
+    const ao = reviewState(7, "needs_review", "def456");
+    mockCommonGets([], "", [{
+      ...ao,
+      previousRun: changesRequestedOnOldHead,
+      latestRun: { ...approvedReview, prUrl: ao.prUrl, targetSha: ao.targetSha, status: "failed", verdict: "", publishState: "pending" },
+    }]);
+    renderWithQuery(<SessionInspector session={session([pr(7, "draft")])} />, undefined, (client) => {
+      seedPRSummaries(client, [prSummary(7, "draft", {
+        url: ao.prUrl,
+        headSha: ao.targetSha,
+        ci: { autoInjectCI: true, state: "none", failingChecks: [] },
+        mergeability: { state: "blocked", reasons: ["draft"], prUrl: ao.prUrl, conflictFiles: [] },
+      })]);
+    });
+
+    const card = prSection("Pull request");
+    expect(await card.findByText("AO review: failed")).toBeInTheDocument();
+    expect(card.getByText(/A re-review must approve the latest commit/)).toBeInTheDocument();
+    expect(card.queryByText(/Draft is the only blocker|Approved —|AO review: running/)).not.toBeInTheDocument();
+  });
+
+  it.each(["unreviewed", "failed", "cancelled"])("does not offer Merge after a push with an outstanding AO hold (%s)", async (status) => {
+    const ao = reviewState(7, "needs_review", status === "unreviewed" ? "def456" : "bbb222");
+    renderAfterPushedFix({
+      ...ao,
+      previousRun: changesRequestedOnOldHead,
+      latestRun: status === "unreviewed" ? undefined : {
+        ...approvedReview, prUrl: ao.prUrl, targetSha: ao.targetSha, status, verdict: "",
+      },
+    });
 
     expect(
       await screen.findByText("AO review requested changes. A re-review must approve the latest commit before this PR can merge."),
@@ -1347,6 +1380,77 @@ describe("SessionInspector PR section", () => {
     ).not.toBeInTheDocument();
     expect(screen.getByRole("switch", { name: "Auto review" })).toBeInTheDocument();
 
+  });
+
+  it("stops an active TUI turn without archiving its session", async () => {
+    renderWithQuery(
+      <SessionInspector session={session([], {
+        mode: "tui",
+        status: "working",
+        activity: { state: "active", lastActivityAt: "2026-06-15T10:00:00Z" },
+      })} />,
+    );
+
+    await userEvent.click(await screen.findByRole("button", { name: "Stop turn" }));
+    await waitFor(() => expect(postMock).toHaveBeenCalledWith(
+      "/api/v1/sessions/{sessionId}/stop-turn",
+      { params: { path: { sessionId: "sess-1" } } },
+    ));
+    expect(postCallsFor("/api/v1/sessions/{sessionId}/kill")).toHaveLength(0);
+    const requested = await screen.findByRole("button", { name: "Stop requested" });
+    expect(requested).toBeDisabled();
+    await userEvent.click(requested);
+    expect(postCallsFor("/api/v1/sessions/{sessionId}/stop-turn")).toHaveLength(1);
+  });
+
+  it("shows Stop requested when another client already stopped the turn", async () => {
+    postMock.mockResolvedValue({
+      error: { error: "conflict", code: "SESSION_TURN_STOP_PENDING", message: "a stop was already sent for this turn" },
+      response: { status: 409 },
+    });
+    renderWithQuery(<SessionInspector session={session([], { mode: "tui", activity: { state: "active", lastActivityAt: "2026-06-15T10:00:00Z" } })} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Stop turn" }));
+    expect(await screen.findByRole("button", { name: "Stop requested" })).toBeDisabled();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("shows a stop failure and allows a retry", async () => {
+    postMock.mockResolvedValue({
+      error: { error: "conflict", code: "SESSION_COMPOSER_BUSY", message: "Clear the draft first" },
+      response: { status: 409 },
+    });
+    renderWithQuery(<SessionInspector session={session([], { mode: "tui", activity: { state: "active", lastActivityAt: "2026-06-15T10:00:00Z" } })} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Stop turn" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Clear the draft first");
+    expect(screen.getByRole("button", { name: "Stop turn" })).toBeEnabled();
+  });
+
+  it.each([
+    { activity: { state: "idle", lastActivityAt: "2026-06-15T10:00:00Z" } },
+    { mode: "chat" },
+    { cloud: { orgId: "org-1" } },
+    { provider: "opencode-v2" },
+    { isTerminated: true },
+  ] satisfies Partial<WorkspaceSession>[])("hides Stop turn for an ineligible session %j", (overrides) => {
+    renderWithQuery(<SessionInspector session={session([pr(7, "open")], {
+      mode: "tui", activity: { state: "active", lastActivityAt: "2026-06-15T10:00:00Z" }, ...overrides,
+    })} />, undefined, (client) => client.setQueryData(["agent-readiness"], {
+      agents: ["claude-code", "opencode-v2"].map((id) => agentReadiness(id, id, { canStopTurn: id === "claude-code" })),
+    }));
+    expect(screen.queryByRole("button", { name: "Stop turn" })).not.toBeInTheDocument();
+  });
+
+  it("allows Stop turn again when a new prompt starts a turn", async () => {
+    const active = session([], { mode: "tui", activity: { state: "active", lastActivityAt: "2026-06-15T10:00:00Z" } });
+    const { rerender, queryClient } = renderWithQuery(<SessionInspector session={active} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Stop turn" }));
+    expect(await screen.findByRole("button", { name: "Stop requested" })).toBeDisabled();
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <TooltipProvider><SessionInspector session={{ ...active, lastUserMessageAt: "2026-06-15T10:01:00Z" }} /></TooltipProvider>
+      </QueryClientProvider>,
+    );
+    expect(screen.getByRole("button", { name: "Stop turn" })).toBeEnabled();
   });
 
   it("persists the CI injection policy", async () => {

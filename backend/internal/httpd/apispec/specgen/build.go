@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/harnessendpoint"
 
 	jsonschema "github.com/swaggest/jsonschema-go"
 	openapi "github.com/swaggest/openapi-go"
@@ -427,6 +428,15 @@ var schemaNames = map[string]string{ //nolint:gosec // Public OpenAPI type names
 	"ControllersPrepareTaskResponse":                      "PrepareTaskResponse",
 	"ControllersClaimPRResponse":                          "ClaimPRResponse",
 	"ControllersClaimPRRequest":                           "ClaimPRRequest",
+	"DomainWatchedCI":                                     "WatchedCI",
+	"DomainQAWait":                                        "QAWait",
+	"ControllersCreatePRSubscriptionRequest":              "CreatePRSubscriptionRequest",
+	"ControllersCreatePRSubscriptionResponse":             "CreatePRSubscriptionResponse",
+	"ControllersListPRSubscriptionsResponse":              "ListPRSubscriptionsResponse",
+	"ControllersCancelPRSubscriptionResponse":             "CancelPRSubscriptionResponse",
+	"ControllersPRSubscriptionDTO":                        "PRSubscription",
+	"ControllersPRSubscriptionCurrentState":               "PRSubscriptionCurrentState",
+	"ControllersUpdateBackgroundCIRequest":                "UpdateBackgroundCIRequest",
 	"ControllersSessionPRFacts":                           "SessionPRFacts",
 	"ControllersSessionPRSummary":                         "SessionPRSummary",
 	"ControllersSessionPRReference":                       "SessionPRReference",
@@ -478,6 +488,12 @@ var schemaNames = map[string]string{ //nolint:gosec // Public OpenAPI type names
 	"ControllersStartAgentInstallRequest":         "StartAgentInstallRequest",
 	"ControllersAgentInstallJobsResponse":         "AgentInstallJobsResponse",
 	"AgentauthAction":                             "AgentAuthAction",
+	"ControllersAgentEndpointResponse":            "AgentEndpointResponse",
+	"ControllersAgentEndpointModelsResponse":      "AgentEndpointModelsResponse",
+	"HarnessendpointStatus":                       "AgentEndpointStatus",
+	"HarnessendpointInput":                        "SetAgentEndpointRequest",
+	"HarnessendpointProfile":                      "AgentEndpointProfile",
+	"HarnessendpointAuthStyle":                    "AgentEndpointAuthStyle",
 	"AgentauthPlan":                               "AgentAuthPlan",
 	"ControllersListAgentAuthPlansResponse":       "ListAgentAuthPlansResponse",
 	"ControllersStartAgentAuthResponse":           "StartAgentAuthResponse",
@@ -1096,6 +1112,17 @@ func shellTerminalOperations() []operation {
 			},
 		},
 		{
+			method: http.MethodPatch, path: "/api/v1/settings/background-ci", id: "updateBackgroundCI", tag: "settings",
+			summary: "Turn Background CI on or off for this machine",
+			reqBody: controllers.UpdateBackgroundCIRequest{},
+			resps: []respUnit{
+				{http.StatusOK, controllers.SettingsResponse{}},
+				{http.StatusBadRequest, envelope.APIError{}},
+				{http.StatusInternalServerError, envelope.APIError{}},
+				{http.StatusNotImplemented, envelope.APIError{}},
+			},
+		},
+		{
 			method: http.MethodPatch, path: "/api/v1/settings/scm-proxy", id: "updateScmProxy", tag: "settings",
 			summary: "Set or clear the explicit outbound proxy for the daemon's SCM clients",
 			reqBody: controllers.UpdateScmProxyURLRequest{},
@@ -1294,6 +1321,18 @@ func shellTerminalOperations() []operation {
 			resps: []respUnit{
 				{http.StatusOK, controllers.ConversationTurnSettingsPayload{}},
 				{http.StatusBadRequest, envelope.APIError{}},
+				{http.StatusNotFound, envelope.APIError{}},
+				{http.StatusConflict, envelope.APIError{}},
+				{http.StatusInternalServerError, envelope.APIError{}},
+				{http.StatusNotImplemented, envelope.APIError{}},
+			},
+		},
+		{
+			method: http.MethodPost, path: "/api/v1/sessions/{sessionId}/stop-turn", id: "stopSessionTurn", tag: "sessions",
+			summary:    "Stop an active turn without ending the session",
+			pathParams: []any{controllers.SessionIDParam{}},
+			resps: []respUnit{
+				{http.StatusNoContent, nil},
 				{http.StatusNotFound, envelope.APIError{}},
 				{http.StatusConflict, envelope.APIError{}},
 				{http.StatusInternalServerError, envelope.APIError{}},
@@ -1646,7 +1685,21 @@ func cueOperations() []operation {
 }
 
 func agentOperations() []operation {
+	endpointParams := []any{controllers.AgentIDParam{}, controllers.EndpointHostHeader{}}
+	endpointErrors := []respUnit{
+		{http.StatusBadRequest, envelope.APIError{}},
+		{http.StatusForbidden, envelope.APIError{}},
+		{http.StatusNotFound, envelope.APIError{}},
+		{http.StatusConflict, envelope.APIError{}},
+		{http.StatusServiceUnavailable, envelope.APIError{}},
+		{http.StatusNotImplemented, envelope.APIError{}},
+	}
+	endpointResults := append([]respUnit{{http.StatusOK, controllers.AgentEndpointResponse{}}}, endpointErrors...)
 	return []operation{
+		{method: http.MethodGet, path: "/api/v1/agents/{agent}/endpoint", id: "getAgentEndpoint", tag: "agents", summary: "Read the non-secret profile of an installed harness", pathParams: []any{controllers.AgentIDParam{}}, resps: endpointResults},
+		{method: http.MethodPut, path: "/api/v1/agents/{agent}/endpoint", id: "setAgentEndpoint", tag: "agents", summary: "Save one complete endpoint profile on the selected host", pathParams: endpointParams, reqBody: harnessendpoint.Input{}, resps: endpointResults},
+		{method: http.MethodDelete, path: "/api/v1/agents/{agent}/endpoint", id: "clearAgentEndpoint", tag: "agents", summary: "Return future launches to native settings", pathParams: endpointParams, resps: endpointResults},
+		{method: http.MethodPost, path: "/api/v1/agents/{agent}/endpoint/models", id: "listAgentEndpointModels", tag: "agents", summary: "Preview an endpoint catalog without saving changes", pathParams: endpointParams, reqBody: harnessendpoint.Input{}, resps: append([]respUnit{{http.StatusOK, controllers.AgentEndpointModelsResponse{}}}, endpointErrors...)},
 		{
 			method: http.MethodGet, path: "/api/v1/agents/auth-plans", id: "listAgentAuthPlans", tag: "agents",
 			summary: "Return display-safe native authentication plans for supported agents",
@@ -3041,6 +3094,17 @@ func sessionOperations() []operation {
 			},
 		},
 		{
+			method: http.MethodGet, path: "/api/v1/sessions/{sessionId}/workspace/archive-proof", id: "readArchiveWorkspace", tag: "sessions",
+			summary:    "Read live Git facts for a single-repository archive decision",
+			pathParams: []any{controllers.SessionIDParam{}},
+			resps: []respUnit{
+				{http.StatusOK, controllers.ArchiveWorkspaceResponse{}},
+				{http.StatusNotFound, envelope.APIError{}},
+				{http.StatusInternalServerError, envelope.APIError{}},
+				{http.StatusNotImplemented, envelope.APIError{}},
+			},
+		},
+		{
 			method: http.MethodGet, path: "/api/v1/sessions/{sessionId}/workspace/files", id: "listSessionWorkspaceFiles", tag: "sessions",
 			summary:    "List files in a session workspace with git change status",
 			pathParams: []any{controllers.SessionIDParam{}},
@@ -3255,6 +3319,42 @@ func sessionOperations() []operation {
 				{http.StatusConflict, envelope.APIError{}},
 				{http.StatusUnprocessableEntity, envelope.APIError{}},
 				{http.StatusServiceUnavailable, envelope.APIError{}},
+				{http.StatusNotImplemented, envelope.APIError{}},
+			},
+		},
+		{
+			method: http.MethodGet, path: "/api/v1/sessions/{sessionId}/pr/subscriptions", id: "listSessionPRSubscriptions", tag: "sessions",
+			summary:    "List pull request event subscriptions for a session",
+			pathParams: []any{controllers.SessionIDParam{}, controllers.ListPRSubscriptionsQuery{}},
+			resps: []respUnit{
+				{http.StatusOK, controllers.ListPRSubscriptionsResponse{}},
+				{http.StatusNotFound, envelope.APIError{}},
+				{http.StatusInternalServerError, envelope.APIError{}},
+				{http.StatusNotImplemented, envelope.APIError{}},
+			},
+		},
+		{
+			method: http.MethodPost, path: "/api/v1/sessions/{sessionId}/pr/subscriptions", id: "createSessionPRSubscription", tag: "sessions",
+			summary:    "Subscribe a session to exact-head pull request CI events",
+			pathParams: []any{controllers.SessionIDParam{}},
+			reqBody:    controllers.CreatePRSubscriptionRequest{},
+			resps: []respUnit{
+				{http.StatusCreated, controllers.CreatePRSubscriptionResponse{}},
+				{http.StatusBadRequest, envelope.APIError{}},
+				{http.StatusNotFound, envelope.APIError{}},
+				{http.StatusConflict, envelope.APIError{}},
+				{http.StatusInternalServerError, envelope.APIError{}},
+				{http.StatusNotImplemented, envelope.APIError{}},
+			},
+		},
+		{
+			method: http.MethodDelete, path: "/api/v1/sessions/{sessionId}/pr/subscriptions/{subscriptionId}", id: "cancelSessionPRSubscription", tag: "sessions",
+			summary:    "Cancel an active pull request event subscription",
+			pathParams: []any{controllers.SessionIDParam{}, controllers.PRSubscriptionIDParam{}},
+			resps: []respUnit{
+				{http.StatusOK, controllers.CancelPRSubscriptionResponse{}},
+				{http.StatusNotFound, envelope.APIError{}},
+				{http.StatusInternalServerError, envelope.APIError{}},
 				{http.StatusNotImplemented, envelope.APIError{}},
 			},
 		},
@@ -3692,6 +3792,18 @@ func prOperations() []operation {
 				{http.StatusConflict, envelope.APIError{}},
 				{http.StatusUnprocessableEntity, envelope.APIError{}},
 				{http.StatusServiceUnavailable, envelope.APIError{}},
+				{http.StatusNotImplemented, envelope.APIError{}},
+			},
+		},
+		{
+			method: http.MethodGet, path: "/api/v1/prs/{id}/passport", id: "getPRPassport", tag: "prs",
+			summary:    "Read local PR provenance by exact head",
+			pathParams: []any{controllers.PRIDParam{}, controllers.PRDefaultBranchQuery{}},
+			resps: []respUnit{
+				{http.StatusBadRequest, envelope.APIError{}},
+				{http.StatusOK, domain.PRPassport{}},
+				{http.StatusUnprocessableEntity, envelope.APIError{}},
+				{http.StatusNotFound, envelope.APIError{}},
 				{http.StatusNotImplemented, envelope.APIError{}},
 			},
 		},

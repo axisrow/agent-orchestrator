@@ -1,3 +1,4 @@
+import { reportNavigationFailure } from "../lib/navigation-failure";
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Loader2, PanelRight, Plus } from "lucide-react";
 import { useBlocker } from "@tanstack/react-router";
@@ -1735,11 +1736,17 @@ export function SessionView({ sessionId, cloudOrgId, projectId, hostId }: Sessio
 		if (sessionUiKey(workspaceFileOpenRequest.sessionId, workspaceFileOpenRequest.hostId) !== uiSessionId) return;
 		const { nonce, path, source } = workspaceFileOpenRequest;
 		if (source === "artifact") {
-			// Same routing as the Summary panel's artifact rows: HTML opens in
-			// the Browser panel, everything else in the Artifacts view.
+			// Artifact requests are only actionable when this session has the
+			// matching AO-owned record. HTML opens in Browser; Markdown and other
+			// registered files use the built-in Artifacts view.
 			const artifact = session.artifactFiles?.find((file) => file.path === path);
-			if (artifact?.kind === "html" && artifact.previewUrl) openArtifactPreview(artifact.previewUrl);
-			else handleOpenArtifact({ path });
+			if (!artifact) {
+				showGlobalToast(t("artifacts.notListedYet", { name: path }), undefined, "error");
+			} else if (artifact.kind === "html" && artifact.previewUrl) {
+				openArtifactPreview(artifact.previewUrl);
+			} else {
+				handleOpenArtifact({ path });
+			}
 		} else if (session.cloud) {
 			prepareFilesInspector();
 			openCenterFile(path, { mode: "file" });
@@ -1755,6 +1762,8 @@ export function SessionView({ sessionId, cloudOrgId, projectId, hostId }: Sessio
 		openCenterFile,
 		prepareFilesInspector,
 		session,
+		showGlobalToast,
+		t,
 		uiSessionId,
 		workspaceFileOpenRequest,
 	]);
@@ -1992,6 +2001,12 @@ export function SessionView({ sessionId, cloudOrgId, projectId, hostId }: Sessio
 		const groupWidth = sessionSplitRef.current?.clientWidth || window.innerWidth;
 		startTerminalLiveResize("expanded", topbarSecondaryLabelMode(groupWidth));
 	}, [hasInspector, isInspectorOpen, uiSessionId, sizing, startTerminalLiveResize]);
+
+	const unavailable = !session && (hostId ? !remoteSessionQuery.isLoading : !workspaceQuery.isLoading && !workspaceSessionQuery.isLoading && !cloudSessionResolving);
+	useEffect(() => {
+		if (unavailable) reportNavigationFailure({ source: "deep-link", route: "session", reason: "target-unavailable" });
+	}, [unavailable]);
+
 	useEffect(() => {
 		if (!hasInspector) {
 			inspectorMotionReadyRef.current = null;
@@ -2002,11 +2017,21 @@ export function SessionView({ sessionId, cloudOrgId, projectId, hostId }: Sessio
 			inspectorMotionReadyRef.current = null;
 		};
 	}, [hasInspector, uiSessionId]);
+	// Direct reads retain terminated sessions after their project leaves the
+	// active list. Gate both terminal and chat, including already-open tabs.
+	if (session && terminated && !hostId && !session.cloud && session.workspaceId &&
+		(workspaceQuery.isError || !workspaces.some((workspace) => workspace.kind !== "cloud" && workspace.id === session.workspaceId))) {
+		return (
+			<div className="grid h-full place-items-center p-6 text-center font-mono text-xs text-passive" role="status">
+				{workspaceQuery.isLoading ? t("common.loading") : t("session.projectUnavailable")}
+			</div>
+		);
+	}
 	// A Cloud tab may arrive before the paginated workspace cache contains its
 	// row. Keep the session surface (and its switch control) mounted while the
 	// direct control-plane lookup is in flight; only show "not found" after
 	// both sources have settled.
-	if (!session && (hostId ? !remoteSessionQuery.isLoading : !workspaceQuery.isLoading && !workspaceSessionQuery.isLoading && !cloudSessionResolving)) {
+	if (unavailable) {
 		const remoteCode = hostId && remoteSessionQuery.error ? apiErrorCode(remoteSessionQuery.error) : undefined;
 		const remoteError = hostId ? t(remoteCode === "BAD_PASSWORD" ? "remote.hostUnauthorized"
 			: remoteCode === "HOST_API_INCOMPATIBLE" ? "remote.hostIncompatible"

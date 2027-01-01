@@ -240,6 +240,9 @@ type RuntimeConfig struct {
 	WorkspacePath string
 	Argv          []string
 	Env           map[string]string
+	// StandaloneLifetime is an opaque non-secret fence for an ordinary shell.
+	// It is runtime metadata only, never exported to the shell or an agent.
+	StandaloneLifetime string
 	// ExitOnCommandCompletion prevents a recovery shell after Argv exits.
 	// User shell terminals and trusted command terminals enable it; it does
 	// not determine whether a terminal survives an app launch. Agent runtimes
@@ -281,6 +284,20 @@ type SupervisedProcessRef struct {
 // as exit.
 type SupervisedProcessInspector interface {
 	IsSupervisedProcessAlive(ctx context.Context, handle RuntimeHandle, ref SupervisedProcessRef) (bool, error)
+}
+
+// PassiveTerminalAttacher opens output replay without changing the existing
+// PTY grid or starting a deferred shell. A runtime without this guarantee is
+// not eligible for the read-only SSH shell pilot.
+type PassiveTerminalAttacher interface {
+	AttachPassive(ctx context.Context, handle RuntimeHandle) (Stream, error)
+}
+
+// RuntimeStartedChildInspector proves an existing shell child is started and
+// alive, without attaching. Deferred PTY hosts may be alive before their child
+// starts; ordinary liveness alone does not establish this read-only boundary.
+type RuntimeStartedChildInspector interface {
+	IsStartedChildAlive(ctx context.Context, handle RuntimeHandle) (bool, error)
 }
 
 // RuntimeProcessRootInspector exposes the operating-system pids at the root of

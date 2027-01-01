@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/runtime/conpty/ptyregistry"
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/procmem"
 )
@@ -58,12 +59,13 @@ var validSessionID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
 
 // hostSession is the in-memory state for a live pty-host connection.
 type hostSession struct {
-	addr             string
-	pid              int
-	launchID         string
-	currentOwner     bool
-	protocolVersion  int
-	protocolResolved bool
+	addr                string
+	pid                 int
+	launchID            string
+	standaloneHostStart string // creation time captured at a proven local spawn
+	currentOwner        bool
+	protocolVersion     int
+	protocolResolved    bool
 }
 
 // Options configures the Runtime. All fields are optional; zero values use
@@ -87,14 +89,15 @@ type Options struct {
 
 // Runtime is the conpty runtime adapter.
 type Runtime struct {
-	spawner        hostSpawner
-	killHost       func(string) error
-	pidIsAlive     func(int) bool
-	processFinder  func(int) (processKiller, error)
-	registerHost   func(context.Context, ptyregistry.Entry) error
-	unregisterHost func(context.Context, string) error
-	destroyWait    time.Duration
-	destroyPoll    time.Duration
+	spawner         hostSpawner
+	killHost        func(string) error
+	pidIsAlive      func(int) bool
+	standaloneStart func(int) string
+	processFinder   func(int) (processKiller, error)
+	registerHost    func(context.Context, ptyregistry.Entry) error
+	unregisterHost  func(context.Context, string) error
+	destroyWait     time.Duration
+	destroyPoll     time.Duration
 	// processTable reads every process, for RunningWorkloadCommands.
 	processTable func(context.Context) ([]procmem.Process, error)
 
@@ -114,16 +117,17 @@ func New(opts Options) *Runtime {
 		unregisterHost = opts.UnregisterHost
 	}
 	return &Runtime{
-		spawner:        sp,
-		killHost:       clientKill,
-		pidIsAlive:     pidAlive,
-		processFinder:  findProcess,
-		registerHost:   ptyregistry.Register,
-		unregisterHost: unregisterHost,
-		destroyWait:    500 * time.Millisecond,
-		destroyPoll:    25 * time.Millisecond,
-		processTable:   snapshotProcesses,
-		sessions:       make(map[string]*hostSession),
+		spawner:         sp,
+		killHost:        clientKill,
+		pidIsAlive:      pidAlive,
+		standaloneStart: standalonePIDStart,
+		processFinder:   findProcess,
+		registerHost:    ptyregistry.Register,
+		unregisterHost:  unregisterHost,
+		destroyWait:     500 * time.Millisecond,
+		destroyPoll:     25 * time.Millisecond,
+		processTable:    snapshotProcesses,
+		sessions:        make(map[string]*hostSession),
 	}
 }
 
@@ -140,6 +144,13 @@ func (r *Runtime) Create(ctx context.Context, cfg ports.RuntimeConfig) (ports.Ru
 	}
 	if len(cfg.Argv) == 0 {
 		return ports.RuntimeHandle{}, conptyCreateFailure(fmt.Errorf("conpty: argv required"))
+	}
+	launchID := cfg.Env[runtimeLaunchIDEnv]
+	if cfg.StandaloneLifetime != "" {
+		if launchID != "" || !cfg.ExitOnCommandCompletion || !domain.ValidStandaloneShellHandle(id) || !domain.ValidStandaloneShellInputGeneration(cfg.StandaloneLifetime) {
+			return ports.RuntimeHandle{}, conptyCreateFailure(ports.ErrRuntimeProbeInconclusive)
+		}
+		launchID = cfg.StandaloneLifetime
 	}
 
 	r.mu.Lock()
@@ -166,7 +177,7 @@ func (r *Runtime) Create(ctx context.Context, cfg ports.RuntimeConfig) (ports.Ru
 	// update is durable, a fresh daemon must still see unknown ownership rather
 	// than exact absence.
 	reservation := &hostSession{
-		addr: unresolvedHostAddress, launchID: cfg.Env[runtimeLaunchIDEnv], currentOwner: true,
+		addr: unresolvedHostAddress, launchID: launchID, currentOwner: true,
 	}
 	r.sessions[id] = reservation
 	r.mu.Unlock()
@@ -203,7 +214,7 @@ func (r *Runtime) Create(ctx context.Context, cfg ports.RuntimeConfig) (ports.Ru
 			// spawner could not prove cleanup. Retain its PID and launch fence in
 			// both memory and the restart registry. The sentinel address prevents
 			// ordinary client traffic while keeping the possible handle probeable.
-			sess := &hostSession{addr: unresolvedHostAddress, pid: pid, launchID: cfg.Env[runtimeLaunchIDEnv], currentOwner: true}
+			sess := &hostSession{addr: unresolvedHostAddress, pid: pid, launchID: launchID, currentOwner: true}
 			r.mu.Lock()
 			r.sessions[id] = sess
 			r.mu.Unlock()
@@ -223,7 +234,7 @@ func (r *Runtime) Create(ctx context.Context, cfg ports.RuntimeConfig) (ports.Ru
 			return ports.RuntimeHandle{}, conptyPartialCreateFailure(cause, handle, ports.RuntimeCleanupFailed)
 		}
 		r.mu.Lock()
-		r.sessions[id] = &hostSession{addr: addr, pid: pid, launchID: cfg.Env[runtimeLaunchIDEnv], currentOwner: true}
+		r.sessions[id] = &hostSession{addr: addr, pid: pid, launchID: launchID, currentOwner: true}
 		r.mu.Unlock()
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 		cleanupErr := r.Destroy(cleanupCtx, handle)
@@ -235,8 +246,11 @@ func (r *Runtime) Create(ctx context.Context, cfg ports.RuntimeConfig) (ports.Ru
 	}
 
 	sess := &hostSession{
-		addr: addr, pid: pid, launchID: cfg.Env[runtimeLaunchIDEnv], currentOwner: true,
+		addr: addr, pid: pid, launchID: launchID, currentOwner: true,
 		protocolVersion: conPTYHostProtocolVersion, protocolResolved: true,
+	}
+	if cfg.StandaloneLifetime != "" && r.standaloneStart != nil {
+		sess.standaloneHostStart = r.standaloneStart(pid)
 	}
 
 	r.mu.Lock()
@@ -385,27 +399,38 @@ func (r *Runtime) IsAlive(ctx context.Context, handle ports.RuntimeHandle) (bool
 // IsChildAlive reads the child status, unlike IsAlive which also returns true
 // for a host retaining scrollback after exit. Unresolved hosts remain unknown.
 func (r *Runtime) IsChildAlive(ctx context.Context, handle ports.RuntimeHandle) (bool, error) {
+	status, err := r.childStatus(ctx, handle)
+	return status.Alive, err
+}
+
+// IsStartedChildAlive refuses a deferred shell whose host reports alive but
+// has no child PID yet. Attaching that shell would start it.
+func (r *Runtime) IsStartedChildAlive(ctx context.Context, handle ports.RuntimeHandle) (bool, error) {
+	status, err := r.childStatus(ctx, handle)
+	return status.Alive && status.PID > 0, err
+}
+func (r *Runtime) childStatus(ctx context.Context, handle ports.RuntimeHandle) (StatusPayload, error) {
 	sess, err := r.resolveWithEvidence(ctx, handle.ID)
 	if err != nil {
-		return false, err
+		return StatusPayload{}, err
 	}
 	if sess == nil {
-		return false, nil
+		return StatusPayload{}, nil
 	}
 	if sess.addr == unresolvedHostAddress {
 		if sess.pid <= 0 || r.pidIsAlive(sess.pid) {
-			return false, fmt.Errorf("conpty: child status unavailable for unresolved pty-host pid %d: %w", sess.pid, ports.ErrRuntimeProbeInconclusive)
+			return StatusPayload{}, fmt.Errorf("conpty: child status unavailable for unresolved pty-host pid %d: %w", sess.pid, ports.ErrRuntimeProbeInconclusive)
 		}
-		return false, nil
+		return StatusPayload{}, nil
 	}
 	status, hostAlive, err := clientStatusContext(ctx, sess.addr)
 	if err != nil || !hostAlive {
-		return false, err
+		return StatusPayload{}, err
 	}
 	if !status.Alive && status.ExitCode == nil {
-		return false, fmt.Errorf("conpty: child status lacks exit evidence: %w", ports.ErrRuntimeProbeInconclusive)
+		return StatusPayload{}, fmt.Errorf("conpty: child status lacks exit evidence: %w", ports.ErrRuntimeProbeInconclusive)
 	}
-	return status.Alive, nil
+	return status, nil
 }
 
 // IsUnsupervisedReviewerAlive uses the PTY host's child status for legacy

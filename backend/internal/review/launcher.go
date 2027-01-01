@@ -15,6 +15,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/envfilter"
+	"github.com/aoagents/agent-orchestrator/backend/internal/harnessendpoint"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	sessionmanager "github.com/aoagents/agent-orchestrator/backend/internal/session_manager"
 )
@@ -28,9 +29,8 @@ const reviewerTaskMessagePrefix = "Read and follow the AO review task in `"
 // EnvRunFile points reviewer-local AO CLI calls at the live daemon run-file.
 const EnvRunFile = "AO_RUN_FILE"
 
-// EnvAOCommandWarning records why AO could not guarantee a reviewer-local `ao`
-// command. Review launch remains best-effort so provider reviews can still be
-// posted and later reconciled, but this makes the degraded path diagnosable.
+// EnvAOCommandWarning records a failed login-shell re-pin when the launch
+// environment already has a pinned AO command.
 const EnvAOCommandWarning = "AO_REVIEW_AO_COMMAND_WARNING"
 
 // Launcher spawns, re-notifies, and probes a reviewer over a worker's worktree.
@@ -161,6 +161,7 @@ type reviewerRuntime interface {
 // runtime. The reviewer reuses the worker's worktree (a fresh session worktree
 // would branch off the default branch and so would not contain the PR changes).
 type agentLauncher struct {
+	endpoints  *harnessendpoint.Store
 	codexProxy agentlaunch.CodexProxy
 	reviewers  ports.ReviewerResolver
 	runtime    reviewerRuntime
@@ -185,6 +186,26 @@ type agentAuthResolver interface {
 
 // LauncherOption configures reviewer launcher behavior.
 type LauncherOption func(*agentLauncher)
+
+// WithEndpoints enables the host default for project reviewers only.
+func WithEndpoints(endpoints *harnessendpoint.Store) LauncherOption {
+	return func(l *agentLauncher) { l.endpoints = endpoints }
+}
+
+func (l *agentLauncher) applyEndpoint(ctx context.Context, spec LaunchSpec, env map[string]string) error {
+	// A direct pin deliberately sets the URL to the empty string.
+	if _, pinned := env["ANTHROPIC_BASE_URL"]; pinned || spec.Standalone != nil || spec.Harness != domain.ReviewerClaudeCode || !harnessendpoint.UsesHostDefault("", string(spec.ProjectID), nil, env) {
+		return nil
+	}
+	overlay, err := l.endpoints.Env(ctx, string(spec.Harness), spec.AgentConfig.Model, spec.AgentConfig.Effort)
+	if err != nil {
+		return err
+	}
+	for k, v := range overlay {
+		env[k] = v
+	}
+	return nil
+}
 
 // WithCodexProxy applies only to the reviewer running the Codex harness.
 func WithCodexProxy(proxy agentlaunch.CodexProxy) LauncherOption {
@@ -242,6 +263,14 @@ func (l *agentLauncher) Preflight(ctx context.Context, harness domain.ReviewerHa
 	reviewer, ok := l.reviewers.Reviewer(harness)
 	if !ok {
 		return fmt.Errorf("no reviewer adapter for harness %q", harness)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Check before chat or authentication probes. Spawn also guards direct
+	// callers and rechecks availability at the point of launch.
+	if _, err := l.prepareSubmitCommand(); err != nil {
+		return err
 	}
 	if profile, ok := reviewer.(ports.ReviewerChatProfile); ok && (len(mode) == 0 || mode[0] != domain.ReviewerInterfaceTUI) && l.reviewChatSupported(profile) {
 		return l.chat.PreflightReviewChat(ctx, profile.ReviewChatHarness())
@@ -509,36 +538,45 @@ func truncateReviewHistoryBody(body string) string {
 }
 
 func (l *agentLauncher) Spawn(ctx context.Context, spec LaunchSpec) (LaunchResult, error) {
-	inv, err := l.prepareInvocation(ctx, spec)
+	return l.launch(ctx, spec, false)
+}
+
+func (l *agentLauncher) RestoreTerminal(ctx context.Context, spec LaunchSpec) (LaunchResult, error) {
+	return l.launch(ctx, spec, true)
+}
+
+func (l *agentLauncher) launch(ctx context.Context, spec LaunchSpec, restore bool) (LaunchResult, error) {
+	if err := ctx.Err(); err != nil {
+		return LaunchResult{}, err
+	}
+	// PreLaunch can install workspace hooks and trust settings. Require submit
+	// before preparing prompts or invoking either reviewer adapter.
+	pin, err := l.prepareSubmitCommand()
+	if err != nil {
+		return LaunchResult{}, err
+	}
+	var inv ports.ReviewInvocation
+	if restore {
+		inv, err = l.prepareIdleInvocation(spec)
+	} else {
+		inv, err = l.prepareInvocation(ctx, spec)
+	}
 	if err != nil {
 		return LaunchResult{}, err
 	}
 	if reviewer, ok := l.reviewers.Reviewer(spec.Harness); ok {
 		if profile, ok := reviewer.(ports.ReviewerChatProfile); ok && spec.InterfaceMode != domain.ReviewerInterfaceTUI && l.reviewChatSupported(profile) {
-			return l.startReviewerChat(ctx, spec, inv, profile, false)
+			return l.startReviewerChat(ctx, spec, inv, profile, restore, pin)
 		}
 	}
 	// A retained native id means this stable reviewer has provider-owned
 	// history even though its terminal process is gone. Recreate the pane by
 	// resuming that conversation; a first launch has no id and still pins the
 	// adapter's deterministic fresh identity through ReviewCommand.
-	return l.launchReviewerTerminalWithMode(ctx, spec, inv, strings.TrimSpace(spec.AgentSessionID) != "")
+	return l.launchReviewerTerminalWithMode(ctx, spec, inv, restore || strings.TrimSpace(spec.AgentSessionID) != "", pin)
 }
 
-func (l *agentLauncher) RestoreTerminal(ctx context.Context, spec LaunchSpec) (LaunchResult, error) {
-	inv, err := l.prepareIdleInvocation(spec)
-	if err != nil {
-		return LaunchResult{}, err
-	}
-	if reviewer, ok := l.reviewers.Reviewer(spec.Harness); ok {
-		if profile, ok := reviewer.(ports.ReviewerChatProfile); ok && spec.InterfaceMode != domain.ReviewerInterfaceTUI && l.reviewChatSupported(profile) {
-			return l.startReviewerChat(ctx, spec, inv, profile, true)
-		}
-	}
-	return l.launchReviewerTerminalWithMode(ctx, spec, inv, true)
-}
-
-func (l *agentLauncher) startReviewerChat(ctx context.Context, spec LaunchSpec, inv ports.ReviewInvocation, profile ports.ReviewerChatProfile, restore bool) (LaunchResult, error) {
+func (l *agentLauncher) startReviewerChat(ctx context.Context, spec LaunchSpec, inv ports.ReviewInvocation, profile ports.ReviewerChatProfile, restore bool, pin submitCommand) (LaunchResult, error) {
 	systemPrompt, err := os.ReadFile(inv.SystemPromptFile)
 	if err != nil {
 		return LaunchResult{}, fmt.Errorf("read reviewer system prompt: %w", err)
@@ -551,19 +589,23 @@ func (l *agentLauncher) startReviewerChat(ctx context.Context, spec LaunchSpec, 
 	if spec.DeferInitialMessage {
 		prompt = ""
 	}
-	start := ReviewerChatStart{BatchID: spec.BatchID, ReviewID: spec.ReviewSessionID, WorkerID: spec.WorkerID, ProjectID: spec.ProjectID, Harness: profile.ReviewChatHarness(), Model: spec.AgentConfig.Model, Effort: spec.AgentConfig.Effort, DataDir: l.dataDir, WorkspacePath: spec.WorkspacePath, Env: l.runtimeEnv(ctx, spec, nil, nil), Prompt: prompt, SystemPrompt: string(systemPrompt), ProviderConversationID: providerID}
+	env := l.runtimeEnv(ctx, spec, nil, nil, pin)
+	if err := l.applyEndpoint(ctx, spec, env); err != nil {
+		return LaunchResult{}, err
+	}
+	start := ReviewerChatStart{BatchID: spec.BatchID, ReviewID: spec.ReviewSessionID, WorkerID: spec.WorkerID, ProjectID: spec.ProjectID, Harness: profile.ReviewChatHarness(), Model: spec.AgentConfig.Model, Effort: spec.AgentConfig.Effort, DataDir: l.dataDir, WorkspacePath: spec.WorkspacePath, Env: env, Prompt: prompt, SystemPrompt: string(systemPrompt), ProviderConversationID: providerID}
 	if restore {
 		providerID, err = l.chat.RestoreReviewChat(ctx, start)
 	} else {
 		providerID, err = l.chat.StartReviewChat(ctx, start)
 	}
 	if err != nil {
-		return LaunchResult{}, agentlaunch.RedactError(err, spec.ProjectEnv)
+		return LaunchResult{}, agentlaunch.RedactError(err, start.Env)
 	}
 	return LaunchResult{HandleID: reviewerChatHandlePrefix + spec.ReviewSessionID, LaunchID: strings.TrimSpace(spec.LaunchID), AgentSessionID: providerID}, nil
 }
 
-func (l *agentLauncher) launchReviewerTerminalWithMode(ctx context.Context, spec LaunchSpec, inv ports.ReviewInvocation, restoring bool) (LaunchResult, error) {
+func (l *agentLauncher) launchReviewerTerminalWithMode(ctx context.Context, spec LaunchSpec, inv ports.ReviewInvocation, restoring bool, pin submitCommand) (LaunchResult, error) {
 	reviewer, ok := l.reviewers.Reviewer(spec.Harness)
 	if !ok {
 		return LaunchResult{}, fmt.Errorf("no reviewer adapter for harness %q", spec.Harness)
@@ -602,6 +644,10 @@ func (l *agentLauncher) launchReviewerTerminalWithMode(ctx context.Context, spec
 			return LaunchResult{}, fmt.Errorf("reviewer command: %w", err)
 		}
 	}
+	env := l.runtimeEnv(ctx, spec, cmd.Argv, cmd.Env, pin)
+	if err := l.applyEndpoint(ctx, spec, env); err != nil {
+		return LaunchResult{}, err
+	}
 	handleID := inv.ReviewerID
 	if spec.Standalone == nil {
 		// The reviewer handle is stable per worker, so a still-live pane from a
@@ -622,7 +668,6 @@ func (l *agentLauncher) launchReviewerTerminalWithMode(ctx context.Context, spec
 	if workingDirectory == "" {
 		workingDirectory = spec.WorkspacePath
 	}
-	env := l.runtimeEnv(ctx, spec, cmd.Argv, cmd.Env)
 	if inv.Standalone {
 		env["AO_REVIEW_TASK_FILE"] = inv.TaskPromptFile
 	}
@@ -655,7 +700,7 @@ func (l *agentLauncher) launchReviewerTerminalWithMode(ctx context.Context, spec
 		Env:                     env,
 	})
 	if err != nil {
-		return LaunchResult{}, fmt.Errorf("reviewer runtime: %w", agentlaunch.RedactError(err, spec.ProjectEnv))
+		return LaunchResult{}, fmt.Errorf("reviewer runtime: %w", agentlaunch.RedactError(err, env))
 	}
 	if cmd.InitialMessage != "" && !spec.DeferInitialMessage {
 		if err := l.waitForPromptReadiness(ctx, reviewer, handle); err != nil {
@@ -732,7 +777,24 @@ func outputContainsAny(output string, patterns []string) bool {
 	return false
 }
 
-func (l *agentLauncher) runtimeEnv(ctx context.Context, spec LaunchSpec, argv []string, base map[string]string) map[string]string {
+type submitCommand struct {
+	dir  string
+	shim bool
+}
+
+func (l *agentLauncher) prepareSubmitCommand() (submitCommand, error) {
+	dir, err := agentlaunch.ResolvePinnedDir(l.executable, l.dataDir)
+	if err == nil {
+		return submitCommand{dir: dir}, nil
+	}
+	shimDir, shimErr := l.ensureAOShimDir()
+	if shimErr != nil {
+		return submitCommand{}, fmt.Errorf("reviewer requires ao review submit: PATH pin failed: %w; AO shim fallback failed: %w", err, shimErr)
+	}
+	return submitCommand{dir: shimDir, shim: true}, nil
+}
+
+func (l *agentLauncher) runtimeEnv(ctx context.Context, spec LaunchSpec, argv []string, base map[string]string, pin submitCommand) map[string]string {
 	env := agentlaunch.MergeEnv(spec.ProjectEnv, base)
 	// Reviewer panes get the same HOME invariant as session spawns: the pane
 	// exports only what this map carries, so a foreign daemon HOME must not
@@ -768,29 +830,18 @@ func (l *agentLauncher) runtimeEnv(ctx context.Context, spec LaunchSpec, argv []
 	if strings.TrimSpace(l.runFile) != "" {
 		env[EnvRunFile] = l.runFile
 	}
-	// pinnedDir is whichever directory ends up at the head of PATH here, so the
-	// launch-binary prepend below can put it back rather than letting a foreign
-	// `ao` beside the agent binary win a bare `ao` inside the reviewer pane.
-	pinnedDir := ""
-	path, err := sessionmanager.HookPATH(l.executable, os.Getenv, env, l.dataDir)
-	if err == nil {
-		env["PATH"] = path
-		pinnedDir = sessionmanager.PinnedHookDir(l.executable, l.dataDir)
-	} else if shimDir, shimErr := l.ensureAOShimDir(); shimErr == nil {
-		env["PATH"] = prependPathDir(shimDir, env["PATH"])
-		pinnedDir = shimDir
+	if pin.shim {
+		env["PATH"] = prependPathDir(pin.dir, env["PATH"])
 	} else {
-		env[EnvAOCommandWarning] = fmt.Sprintf("PATH pin failed: %v; AO shim fallback failed: %v", err, shimErr)
+		env["PATH"] = agentlaunch.PATHWithPinnedDir(pin.dir, os.Getenv, env)
 	}
-	sessionmanager.AugmentRuntimePATHForLaunchBinary(ctx, env, argv, exec.LookPath, pinnedDir)
-	if pinnedDir != "" {
-		loginEnv, err := agentlaunch.LoginShellEnv(env["PATH"], os.Getenv, env, l.dataDir)
-		if err != nil {
-			env[EnvAOCommandWarning] = fmt.Sprintf("login-shell PATH pin failed: %v", err)
-		}
-		for key, value := range loginEnv {
-			env[key] = value
-		}
+	sessionmanager.AugmentRuntimePATHForLaunchBinary(ctx, env, argv, exec.LookPath, pin.dir)
+	loginEnv, err := agentlaunch.LoginShellEnv(env["PATH"], os.Getenv, env, l.dataDir)
+	if err != nil {
+		env[EnvAOCommandWarning] = fmt.Sprintf("login-shell PATH pin failed: %v", err)
+	}
+	for key, value := range loginEnv {
+		env[key] = value
 	}
 	if spec.Standalone != nil {
 		for key := range env {

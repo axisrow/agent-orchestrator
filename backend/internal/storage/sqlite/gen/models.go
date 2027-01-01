@@ -174,6 +174,7 @@ type AppSetting struct {
 	CodexProxyURL      string
 	ProcessInventory   int64
 	ScmProxyURL        string
+	BackgroundCI       bool
 }
 
 type Automation struct {
@@ -442,6 +443,12 @@ type ConversationTurn struct {
 	FailureCode          string
 }
 
+type CreatedPRClaim struct {
+	SessionID   string
+	PRURL       string
+	AttemptedAt int64
+}
+
 type Cue struct {
 	ID        domain.CueID
 	ProjectID domain.ProjectID
@@ -474,6 +481,9 @@ type Delivery struct {
 	LastError          string
 	EmittedAt          sql.NullTime
 	DeliveryBatchID    string
+	WorkerClaim        string
+	WaitCondition      string
+	WaitUntil          sql.NullTime
 }
 
 type DeliveryEvent struct {
@@ -640,11 +650,68 @@ type PRReviewThread struct {
 	IsBot        int64
 	SemanticHash string
 	UpdatedAt    time.Time
+	Outdated     int64
+}
+
+type PRSubscription struct {
+	ID           string
+	SessionID    domain.SessionID
+	PRURL        string
+	PRNumber     int64
+	EventsJson   string
+	Note         string
+	HeadSha      string
+	BaselineJson string
+	Status       domain.PRSubscriptionStatus
+	FiredEvent   domain.PRSubscriptionEvent
+	FiredSummary string
+	CreatedAt    time.Time
+	ClosedAt     sql.NullTime
 }
 
 type PRURLAlias struct {
 	AliasURL     string
 	CanonicalURL string
+}
+
+type PassportCapture struct {
+	Worker string
+	Turn   string
+}
+
+type PassportEvent struct {
+	Seq            int64
+	SessionID      string
+	RunID          string
+	TaskID         string
+	Harness        string
+	RequestedModel string
+	Effort         string
+	RouteHost      string
+	RouteModel     string
+	TurnID         string
+}
+
+type PassportHead struct {
+	PRURL      string
+	HeadSha    string
+	SessionID  string
+	ThroughSeq int64
+	UsageJson  string
+}
+
+type PassportMerge struct {
+	PRURL   string
+	HeadSha string
+	Actor   string
+}
+
+type PassportReview struct {
+	PRURL     string
+	ReviewID  string
+	TargetSha string
+	Author    string
+	State     string
 }
 
 type Project struct {
@@ -824,6 +891,7 @@ type Session struct {
 	ProviderBaseURL                  string
 	ProviderModel                    string
 	ProvisionAttempts                sql.NullString
+	TaskRole                         domain.TaskRole
 }
 
 type SessionAgentAccount struct {
@@ -925,6 +993,11 @@ type StandaloneReview struct {
 	HeadSha string
 	BaseSha string
 	Payload string
+}
+
+type SupersededAoComment struct {
+	PRURL     string
+	CommentID string
 }
 
 type TelemetryEvent struct {

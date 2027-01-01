@@ -7,7 +7,9 @@
 package codex
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
@@ -54,6 +56,9 @@ func (p *Plugin) AugmentRuntimeEnv(env map[string]string, _ string) {
 // EmitsSubmitActivity signals Codex fires a user-prompt-submit hook under AO's
 // launch. See ports.SubmitActivitySignaler.
 func (p *Plugin) EmitsSubmitActivity() bool { return true }
+
+// InterruptKey uses Ctrl+C to cancel work without closing Codex.
+func (*Plugin) InterruptKey() string { return "\x03" }
 
 // EmitsSemanticMessageAcceptance reports that the Codex prompt hook includes
 // the accepted prompt, allowing AO delivery ids to be correlated semantically.
@@ -120,8 +125,8 @@ func (p *Plugin) GetConfigSpec(ctx context.Context) (ports.ConfigSpec, error) {
 }
 
 // GetLaunchCommand builds the argv to start a new Codex session, applying the
-// no-update-check, hook-trust bypass, and approval flags, AO's session-flag
-// activity hooks, the workspace trust override, optional system-prompt
+// no-update-check and approval flags, AO's session-flag
+// activity hooks, optional system-prompt
 // instructions, and the initial prompt (passed after `--` so a leading "-" is
 // not read as a flag).
 func (p *Plugin) GetLaunchCommand(ctx context.Context, cfg ports.LaunchConfig) (cmd []string, err error) {
@@ -131,13 +136,14 @@ func (p *Plugin) GetLaunchCommand(ctx context.Context, cfg ports.LaunchConfig) (
 	}
 
 	var providerArgs []string
-	if err := appendSessionHookFlags(&providerArgs); err != nil {
+	if err := appendSessionHookFlags(&providerArgs, cfg.Permissions); err != nil {
 		return nil, err
 	}
 	appendTerminalCompatibilityFlags(&providerArgs)
 	appendReasoningEffortFlag(&providerArgs, cfg.Config.Effort)
 	return agentruntime.BuildLaunchCommand(agentruntime.LaunchConfig{
 		Harness:          agentruntime.HarnessCodex,
+		CodexNativeTrust: true,
 		Binary:           binary,
 		WorkspacePath:    cfg.WorkspacePath,
 		Model:            cfg.Config.Model,
@@ -170,13 +176,14 @@ func (p *Plugin) GetRestoreCommand(ctx context.Context, cfg ports.RestoreConfig)
 	}
 
 	var providerArgs []string
-	if err := appendSessionHookFlags(&providerArgs); err != nil {
+	if err := appendSessionHookFlags(&providerArgs, cfg.Permissions); err != nil {
 		return nil, false, err
 	}
 	appendTerminalCompatibilityFlags(&providerArgs)
 	appendReasoningEffortFlag(&providerArgs, cfg.Config.Effort)
 	return agentruntime.BuildRestoreCommand(agentruntime.RestoreConfig{
 		Harness:          agentruntime.HarnessCodex,
+		CodexNativeTrust: true,
 		Binary:           binary,
 		SessionID:        cfg.Session.ID,
 		Metadata:         cfg.Session.Metadata,
@@ -241,6 +248,17 @@ func (p *Plugin) NativeConversationExists(
 	nativeConversationID string,
 	env map[string]string,
 ) (bool, error) {
+	return inspectRollout(ctx, nativeConversationID, env, false)
+}
+
+// NativeHistoryReadyForUpdate is deliberately stricter than the existence
+// check for manual recovery. An unreadable rollout must never trigger a fresh
+// conversation or cause a running worker to be stopped.
+func (p *Plugin) NativeHistoryReadyForUpdate(ctx context.Context, _ ports.SessionRef, id string, env map[string]string) (bool, error) {
+	return inspectRollout(ctx, id, env, true)
+}
+
+func inspectRollout(ctx context.Context, nativeConversationID string, env map[string]string, forUpdate bool) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -267,7 +285,7 @@ func (p *Plugin) NativeConversationExists(
 	if resolved, err := filepath.EvalSymlinks(sessionsDir); err == nil {
 		sessionsDir = resolved
 	}
-	err := filepath.WalkDir(sessionsDir, func(_ string, entry fs.DirEntry, walkErr error) error {
+	err := filepath.WalkDir(sessionsDir, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -282,6 +300,12 @@ func (p *Plugin) NativeConversationExists(
 			return err
 		}
 		if info.Mode().IsRegular() && info.Size() > 0 {
+			if forUpdate {
+				valid, err := validUpdateRollout(ctx, path, id)
+				if err != nil || !valid {
+					return err
+				}
+			}
 			found = true
 			return fs.SkipAll
 		}
@@ -294,6 +318,46 @@ func (p *Plugin) NativeConversationExists(
 		return false, fmt.Errorf("codex: inspect rollout root %s: %w", sessionsDir, err)
 	}
 	return found, nil
+}
+
+// Validate JSONL framing and the native ID without retaining the transcript.
+// Compressed or oversized records cannot be verified here, so defer the update.
+func validUpdateRollout(ctx context.Context, path, id string) (bool, error) {
+	if !strings.HasSuffix(path, ".jsonl") {
+		return false, nil
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = file.Close() }()
+	lines := bufio.NewScanner(file)
+	lines.Buffer(nil, 8<<20)
+	seenMeta := false
+	for lines.Scan() {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		var row struct {
+			Type    string          `json:"type"`
+			Payload json.RawMessage `json:"payload"`
+		}
+		if json.Unmarshal(lines.Bytes(), &row) != nil || row.Type == "" || len(row.Payload) == 0 || row.Payload[0] != '{' {
+			return false, nil
+		}
+		if row.Type == "session_meta" {
+			var meta struct {
+				ID string `json:"id"`
+			}
+			if json.Unmarshal(row.Payload, &meta) != nil || meta.ID != id {
+				return false, nil
+			}
+			seenMeta = true
+		} else if !seenMeta {
+			return false, nil
+		}
+	}
+	return seenMeta, lines.Err()
 }
 
 func canonicalCodexThreadID(value string) (string, bool) {
@@ -607,27 +671,19 @@ func (p *Plugin) InvalidateBinaryResolution() {
 
 // DoctorLaunchProbes returns argv tails `ao doctor` runs against the installed
 // codex binary to smoke-test the launch surface AO's hook delivery depends on.
-// Probe 1 confirms --dangerously-bypass-hook-trust still exists (clap rejects
-// unknown flags with a non-zero exit even alongside --version). Probe 2 loads
-// codex's config with AO's `-c` session-flag overrides through the offline
-// `features list` subcommand, so an override-parse regression surfaces as a
-// non-zero exit or warning output. Both are built from the same flag builders
-// the launch command uses, so the probes cannot drift from the real spawn argv.
+// Check the installed version and parse session flags offline without
+// granting trust to the temporary directory or to session hooks.
 func DoctorLaunchProbes() [][]string {
-	flagProbe := make([]string, 0, 2)
-	appendHookTrustBypassFlag(&flagProbe)
-	flagProbe = append(flagProbe, "--version")
-
+	flagProbe := []string{"--version"}
 	overrideProbe := []string{"features", "list"}
 	appendNoUpdateCheckFlag(&overrideProbe)
 	appendHideRateLimitNudgeFlag(&overrideProbe)
-	if err := appendSessionHookFlags(&overrideProbe); err != nil {
+	if err := appendSessionHookFlags(&overrideProbe, ports.PermissionModeDefault); err != nil {
 		// The probe only asks Codex to parse the hook config; a bare fallback
 		// keeps that diagnostic available if the current executable cannot be
 		// resolved, while real session launches fail closed above.
-		appendSessionHookFlagsForExecutable(&overrideProbe, "ao")
+		appendSessionHookFlagsForExecutable(&overrideProbe, "ao", ports.PermissionModeDefault)
 	}
-	appendWorkspaceTrustFlag(&overrideProbe, os.TempDir())
 	return [][]string{flagProbe, overrideProbe}
 }
 
@@ -641,14 +697,6 @@ func appendHideRateLimitNudgeFlag(cmd *[]string) {
 	// In a headless AO pane that dialog hangs the session invisibly and
 	// swallows the auto-submitted spawn prompt, so suppress it.
 	*cmd = append(*cmd, "-c", "notice.hide_rate_limit_model_nudge=true")
-}
-
-func appendHookTrustBypassFlag(cmd *[]string) {
-	// AO's activity hooks ride the launch command as session-flag config (see
-	// appendSessionHookFlags) and carry no persisted trust hash in the user's
-	// `[hooks.state]`. Without this flag Codex would hold them for an
-	// interactive hooks review, leaving AO without activity signals.
-	*cmd = append(*cmd, "--dangerously-bypass-hook-trust")
 }
 
 func appendTerminalCompatibilityFlags(cmd *[]string) {

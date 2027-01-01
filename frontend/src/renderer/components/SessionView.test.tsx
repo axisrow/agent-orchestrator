@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render as rtlRender, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import * as navigationFailure from "../lib/navigation-failure";
 import { SessionView } from "./SessionView";
 import { appShortcutBus } from "../test/app-shortcut-bus";
 import { useFilesTopbarHost } from "./files-topbar-host";
@@ -236,7 +237,7 @@ const { workspaces, workspaceQueryState, shellTerminalsState } = vi.hoisted(() =
 		{ id: "proj-1", name: "my-app", path: "/p", type: "main", sessions: [worker, secondWorker, orchestrator] },
 		{ id: "proj-2", name: "other-app", path: "/q", type: "main", sessions: [crossProjectWorker] },
 	];
-	const workspaceQueryState: { data: WorkspaceSummary[] | undefined; isLoading: boolean; directLoading?: boolean } = {
+	const workspaceQueryState: { data: WorkspaceSummary[] | undefined; isLoading: boolean; directLoading?: boolean; directSession?: WorkspaceSession } = {
 		data: workspaces,
 		isLoading: false,
 	};
@@ -810,7 +811,7 @@ vi.mock("../hooks/useWorkspaceQuery", () => ({
 		return ({
 		data: workspaceQueryState.data
 			?.flatMap((workspace) => workspace.sessions)
-			.find((session) => session.id === sessionId),
+			.find((session) => session.id === sessionId) ?? workspaceQueryState.directSession,
 		isLoading: workspaceQueryState.directLoading ?? workspaceQueryState.isLoading,
 		});
 	},
@@ -972,6 +973,7 @@ describe("SessionView", () => {
 		workspaceQueryState.data = workspaces;
 		workspaceQueryState.isLoading = false;
 		workspaceQueryState.directLoading = undefined;
+		workspaceQueryState.directSession = undefined;
 		useUiStore.setState({
 			activeShellTerminalHandleId: null,
 			workspaceFileOpenRequest: null,
@@ -1170,6 +1172,24 @@ describe("SessionView", () => {
 		expect(resumeAgentPostMock).not.toHaveBeenCalled();
 	});
 
+	it.each(["notification", "deep link", "open tab"])("blocks restore after project archival via %s", (entry) => {
+		const session = workerSession("sess-1");
+		session.isTerminated = true;
+		session.status = "terminated";
+		workspaceQueryState.directSession = session;
+		const route = () => <SessionView projectId={entry === "deep link" ? undefined : session.workspaceId} sessionId={session.id} />;
+		if (entry !== "open tab") workspaceQueryState.data = [];
+		const view = render(route());
+		if (entry === "open tab") {
+			expect(screen.getByTestId("session-detail")).toBeInTheDocument();
+			workspaceQueryState.data = [];
+			view.rerender(route());
+		}
+		expect(screen.getByText(/project is archived or unavailable/i)).toBeInTheDocument();
+		expect(screen.queryByTestId("session-detail")).not.toBeInTheDocument();
+		expect(resumeAgentPostMock).not.toHaveBeenCalled();
+	});
+
 	it("keeps terminated sessions stopped when opened", async () => {
 		const session = workerSession("sess-1");
 		session.isTerminated = true;
@@ -1307,13 +1327,17 @@ describe("SessionView", () => {
 	});
 
 	it("waits for the direct session lookup after the workspace list has loaded", () => {
+		const report = vi.spyOn(navigationFailure, "reportNavigationFailure");
 		workspaceQueryState.data = [];
 		workspaceQueryState.directLoading = true;
 		const view = render(<SessionView projectId="proj-1" sessionId="starting-orchestrator" />);
 		expect(screen.queryByText(/Session not found/)).not.toBeInTheDocument();
+		expect(report).not.toHaveBeenCalled();
 		workspaceQueryState.directLoading = false;
 		view.rerender(<SessionView projectId="proj-1" sessionId="starting-orchestrator" />);
 		expect(screen.getByText(/Session not found/)).toBeInTheDocument();
+		expect(report).toHaveBeenCalledWith({ source: "deep-link", route: "session", reason: "target-unavailable" });
+		report.mockRestore();
 	});
 
 	it("does not use another project's cached session as a local route fallback", () => {
@@ -5521,9 +5545,46 @@ describe("SessionView", () => {
 			render(<SessionView sessionId="sess-1" />);
 
 			expect(screen.getByText("selected out/report.md")).toBeInTheDocument();
+			expect(chatViewPostMock).not.toHaveBeenCalledWith("/api/v1/sessions/{sessionId}/preview", expect.anything());
 			expect(useUiStore.getState().inspectorSessions["sess-1"]?.view).toBe("artifacts");
 			expect(inspectorOpen("sess-1")).toBe(true);
 			expect(useUiStore.getState().workspaceFileOpenRequest).toBeNull();
+		} finally {
+			delete worker.artifactFiles;
+		}
+	});
+
+	it.each(["out/unregistered.md", "../outside.md"])("refuses an artifact request without a matching registered record: %s", (path) => {
+		act(() => useUiStore.getState().requestWorkspaceFileOpen("sess-1", path, undefined, "artifact"));
+
+		render(<SessionView sessionId="sess-1" />);
+
+		expect(useUiStore.getState().inspectorSessions["sess-1"]?.view).toBe("summary");
+		expect(useUiStore.getState().workspaceFileOpenRequest).toBeNull();
+		expect(useUiStore.getState().globalToasts.at(-1)?.title).toContain(path);
+		expect(screen.queryByText(`selected ${path}`)).not.toBeInTheDocument();
+		expect(chatViewPostMock).not.toHaveBeenCalledWith("/api/v1/sessions/{sessionId}/preview", expect.anything());
+	});
+
+	it("refuses an HTML artifact with the same name as a registered file in a different directory", () => {
+		const worker = workspaces[0].sessions[0];
+		worker.artifactFiles = [{
+			kind: "html",
+			name: "report.html",
+			path: "out/report.html",
+			previewUrl: "http://ao-preview-artifact.abc.localhost:3001/report.html",
+			size: 10,
+			updatedAt: "2026-06-10T00:00:00Z",
+		}];
+		try {
+			act(() => useUiStore.getState().requestWorkspaceFileOpen("sess-1", "other/report.html", undefined, "artifact"));
+
+			render(<SessionView sessionId="sess-1" />);
+
+			expect(useUiStore.getState().globalToasts.at(-1)).toMatchObject({ tone: "error", title: expect.stringContaining("other/report.html") });
+			expect(useUiStore.getState().workspaceFileOpenRequest).toBeNull();
+			expect(useUiStore.getState().inspectorSessions["sess-1"]?.view).toBe("summary");
+			expect(chatViewPostMock).not.toHaveBeenCalledWith("/api/v1/sessions/{sessionId}/preview", expect.anything());
 		} finally {
 			delete worker.artifactFiles;
 		}

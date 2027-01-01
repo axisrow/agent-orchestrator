@@ -1,6 +1,7 @@
 package httpd
 
 import (
+	"context"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -13,6 +14,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/cdc"
 	"github.com/aoagents/agent-orchestrator/backend/internal/clienttz"
 	"github.com/aoagents/agent-orchestrator/backend/internal/config"
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apispec"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/controllers"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/envelope"
@@ -27,6 +29,7 @@ import (
 
 // APIDeps bundles every service the API layer's controllers depend on.
 type APIDeps struct {
+	ActiveWorkers     func(context.Context) ([]domain.SessionID, error)
 	Awake             controllers.AwakeService
 	Agents            controllers.AgentCatalog
 	CodexAccounts     controllers.CodexAccountService
@@ -34,6 +37,8 @@ type APIDeps struct {
 	Projects          projectsvc.Manager
 	UserConfig        userconfigsvc.Manager
 	Sessions          controllers.SessionService
+	OpenManualClaude  func(context.Context, domain.SessionID, string, bool) (ports.FencedRuntimeRef, error)
+	OpenRemoteInput   func(context.Context, domain.SessionID, string) (ports.FencedRuntimeRef, error)
 	ArtifactVersions  controllers.ArtifactVersionService
 	Automations       controllers.AutomationService
 	BatchIntake       controllers.BatchIntakeService
@@ -251,7 +256,7 @@ func newAPIWithLogger(cfg config.Config, deps APIDeps, log *slog.Logger) *API {
 		identity:      &controllers.IdentityController{HostID: deps.HostID},
 		endpoints:     &controllers.EndpointsController{Source: deps.Endpoints},
 		systemInstall: &controllers.SystemInstallController{Installer: deps.Installer},
-		agentAuth:     &controllers.AgentAuthController{Svc: deps.AgentAuth},
+		agentAuth:     &controllers.AgentAuthController{Svc: deps.AgentAuth, HostID: deps.HostID},
 		github:        &controllers.GitHubController{Svc: deps.GitHub},
 		events:        &EventsController{Source: deps.CDC, Live: deps.Events},
 	}

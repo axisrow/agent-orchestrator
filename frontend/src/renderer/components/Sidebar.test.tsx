@@ -28,6 +28,9 @@ import {
 import { agentReadinessQueryKey } from "../hooks/useAgentReadinessQuery";
 import { agentReadiness } from "../test/agent-readiness-fixtures";
 import { sessionInterfaceTransitionStatus } from "../test/interface-transition-fixtures";
+import { ShellProvider } from "../lib/shell-context";
+import { useSshRead } from "../stores/ssh-read";
+import { useSshHostView } from "../stores/ssh-host-view";
 import { useUiStore } from "../stores/ui-store";
 import { useSidebarOrderStore } from "../stores/sidebar-order-store";
 import { sessionInterfaceTransitionQueryKey } from "../hooks/useSessionInterfaceTransition";
@@ -488,6 +491,8 @@ function fireDrag(
 
 beforeEach(() => {
 	window.localStorage.clear();
+	useSshRead.setState({ current: null, saved: [], connections: {}, failures: {}, stale: {} });
+	useSshHostView.setState({ grouping: "project", collapsed: [] });
 	useSidebarOrderStore.setState({ projectOrder: [], pendingCreatedProjectIds: [], sessionOrders: {} });
 	dragEnds.clear();
 	dragOvers.clear();
@@ -564,10 +569,87 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+	vi.unstubAllEnvs();
 	vi.restoreAllMocks();
 });
 
 describe("Sidebar", () => {
+	it("reloads the persisted SSH host list when a ready daemon is replaced without resetting a pending connect", async () => {
+		const hostId = "h_01234567-1234-1234-1234-123456789abc";
+		const entry = { host: "192.0.2.10", port: 22, user: "fixture", profile: "pilot" as const, hostId, label: "Restarted host" };
+		const list = vi.fn().mockResolvedValueOnce(null).mockResolvedValue([entry]);
+		const pending = Promise.withResolvers<null>();
+		const read = vi.fn(() => pending.promise);
+		const original = window.ao;
+		window.ao = { ...original!, listSshHosts: list, readSshHost: read };
+		const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		const noop = vi.fn().mockResolvedValue(undefined);
+		const tree = (pid: number, port: number, state: "ready" | "stopped" = "ready") => (
+			<QueryClientProvider client={queryClient}>
+				<TooltipProvider>
+					<ShellProvider value={{ daemonStatus: { state, pid, port }, workspaceStartupState: "ready", createProject: noop, cloneProject: noop, initializeProjectRepository: noop, openRemoteProjectSettings: noop }}>
+						<SidebarProvider defaultOpen>
+							<Sidebar workspaces={[workspace]} onCloneProject={noop} onCreateProject={noop} onInitializeProject={noop} onRemoveProject={noop} onCreateRemoteProject={noop} onInitializeRemoteProject={noop} />
+						</SidebarProvider>
+					</ShellProvider>
+				</TooltipProvider>
+			</QueryClientProvider>
+		);
+		try {
+			const view = render(tree(123, 3001));
+			await waitFor(() => expect(list).toHaveBeenCalledTimes(1));
+			expect(screen.queryByText("Restarted host")).not.toBeInTheDocument();
+			view.rerender(tree(123, 3001));
+			expect(list).toHaveBeenCalledTimes(1);
+			view.rerender(tree(456, 3002));
+			await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+			expect(await screen.findByText("Restarted host")).toBeInTheDocument();
+			expect(screen.getByText(workspace.name)).toBeInTheDocument();
+			view.rerender(tree(456, 3002));
+			expect(list).toHaveBeenCalledTimes(2);
+
+			fireEvent.click(screen.getByRole("button", { name: /^Connect$/ }));
+			expect(read).toHaveBeenCalledTimes(1);
+			expect(screen.getByRole("button", { name: /^Connect$/ })).toBeDisabled();
+			view.rerender(tree(789, 3003));
+			await waitFor(() => expect(list).toHaveBeenCalledTimes(3));
+			expect(screen.getByRole("button", { name: /^Connect$/ })).toBeDisabled();
+			fireEvent.click(screen.getByRole("button", { name: /^Connect$/ }));
+			expect(read).toHaveBeenCalledTimes(1);
+			await act(async () => { pending.resolve(null); await pending.promise; });
+
+			view.rerender(tree(789, 3003, "stopped"));
+			expect(list).toHaveBeenCalledTimes(3);
+			view.rerender(tree(790, 3003));
+			await waitFor(() => expect(list).toHaveBeenCalledTimes(4));
+			view.rerender(tree(790, 3003));
+			expect(list).toHaveBeenCalledTimes(4);
+		} finally {
+			window.ao = original;
+			pending.resolve(null);
+		}
+	});
+
+	it("collapses local SSH host parent independently from its remote sibling", () => {
+		const hostId = "h_01234567-1234-1234-1234-123456789abc";
+		const target = { host: "192.0.2.10", port: 22, user: "fixture", profile: "pilot" as const };
+		useSshRead.setState({ saved: [{ ...target, hostId, label: "Fixture host" }], connections: { [hostId]: { target, snapshot: { hostId, apiVersion: 1, projects: [{ id: "p", name: "Fixture remote project" }], sessions: [] }, checkedAt: 1 } } });
+		useSshHostView.setState({ grouping: "host", collapsed: [] });
+		renderSidebar();
+		const local = screen.getByRole("button", { name: /this computer/i });
+		const remote = screen.getByRole("button", { name: "Fixture host" });
+		expect(screen.getByText(workspace.name)).toBeInTheDocument();
+		fireEvent.click(local);
+		expect(local).toHaveAttribute("aria-expanded", "false");
+		expect(screen.queryByText(workspace.name)).not.toBeInTheDocument();
+		expect(screen.getByText("Fixture remote project")).toBeInTheDocument();
+		fireEvent.click(remote);
+		expect(remote).toHaveAttribute("aria-expanded", "false");
+		fireEvent.click(local);
+		expect(screen.getByText(workspace.name)).toBeInTheDocument();
+		expect(screen.queryByText("Fixture remote project")).not.toBeInTheDocument();
+		expect(JSON.parse(localStorage.getItem("ao.ssh-host-view")!)).toEqual({ grouping: "host", collapsed: [hostId] });
+	});
 	it("creates local or remote projects from the header button", async () => {
 		const user = userEvent.setup();
 		renderSidebar({
@@ -725,6 +807,7 @@ describe("Sidebar", () => {
 	});
 
 	it("keeps the Settings footer flush with the bottom edge", () => {
+		vi.stubEnv("VITE_AO_HIDE_CONNECT_MOBILE", undefined);
 		renderSidebar();
 
 		const footer = document.querySelector('[data-sidebar="footer"]');
@@ -2091,6 +2174,7 @@ describe("Sidebar", () => {
 	});
 
 	it("opens the Mobile settings page from the footer", async () => {
+		vi.stubEnv("VITE_AO_HIDE_CONNECT_MOBILE", undefined);
 		const user = userEvent.setup();
 		renderSidebar();
 		await user.click((await screen.findAllByRole("button", { name: "Connect mobile" }))[0]);
@@ -2098,10 +2182,38 @@ describe("Sidebar", () => {
 		expect(navigateMock).not.toHaveBeenCalled();
 	});
 
-	it("always shows Connect mobile", () => {
-		renderSidebar();
+	describe.each(["light", "dark"] as const)("Connect mobile in the %s theme", (theme) => {
+		beforeEach(() => {
+			document.documentElement.classList.toggle("dark", theme === "dark");
+		});
 
-		expect(screen.getByRole("button", { name: "Connect mobile" })).toBeVisible();
+		afterEach(() => {
+			document.documentElement.classList.remove("dark");
+		});
+
+		it("keeps the expanded and rail shortcuts by default", () => {
+			vi.stubEnv("VITE_AO_HIDE_CONNECT_MOBILE", undefined);
+			renderSidebar({ initialOpen: false });
+			expect(screen.getAllByLabelText("Connect mobile")).toHaveLength(2);
+			expect(screen.getByText("Connect mobile")).toBeInTheDocument();
+		});
+
+		it("omits both shortcuts and opens Settings after expanding the sidebar", async () => {
+			vi.stubEnv("VITE_AO_HIDE_CONNECT_MOBILE", "1");
+			const user = userEvent.setup();
+			renderSidebar({ initialOpen: false });
+
+			// The collapsed offcanvas footer is inert. Check even its hidden buttons.
+			expect(screen.queryByLabelText("Connect mobile")).not.toBeInTheDocument();
+			await user.click(screen.getByRole("button", { name: "Expand sidebar" }));
+			expect(screen.queryByLabelText("Connect mobile")).not.toBeInTheDocument();
+			expect(screen.queryByText("Connect mobile")).not.toBeInTheDocument();
+			const settings = screen.getByRole("button", { name: "Settings" });
+			expect(settings).toHaveAttribute("tabindex", "0");
+			await user.click(settings);
+			expect(useUiStore.getState().settingsModal).toEqual({ scope: "global" });
+			expect(navigateMock).not.toHaveBeenCalled();
+		});
 	});
 
 	it("opens the command palette when Search is clicked", async () => {

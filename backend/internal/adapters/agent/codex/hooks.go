@@ -13,7 +13,6 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/hookutil"
 	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
-	"github.com/aoagents/agent-orchestrator/backend/pkg/agentruntime"
 )
 
 // Codex (0.136+) never loads hook config from AO's per-session worktrees, so
@@ -25,10 +24,8 @@ import (
 //     matching `.codex/` folder in the ROOT checkout, not the worktree. A
 //     hooks.json written into an AO worktree is therefore dead config.
 //   - Hooks passed as `-c 'hooks.<Event>=[...]'` land in Codex's session-flags
-//     config layer, which is not trust-gated and aggregates with (never
-//     replaces) the user's own hooks from `~/.codex`. They carry no persisted
-//     trust hash, so the launch command also passes
-//     `--dangerously-bypass-hook-trust` to let them run.
+//     config layer. Codex decides whether to run them and may require
+//     interactive approval before AO receives activity signals.
 const (
 	codexHooksDirName  = ".codex"
 	codexHooksFileName = "hooks.json"
@@ -88,7 +85,7 @@ var codexManagedHooks = []codexHookSpec{
 // session-flag config, one flag per managed event. Codex executes command
 // hooks through a login shell, which may replace PATH, so every hook invokes
 // this exact AO executable instead of relying on a bare `ao` lookup.
-func appendSessionHookFlags(cmd *[]string) error {
+func appendSessionHookFlags(cmd *[]string, mode ports.PermissionMode) error {
 	executable, err := agentlaunch.Executable()
 	if err != nil {
 		return fmt.Errorf("resolve AO hook executable: %w", err)
@@ -99,13 +96,19 @@ func appendSessionHookFlags(cmd *[]string) error {
 			return fmt.Errorf("make AO hook executable absolute: %w", err)
 		}
 	}
-	appendSessionHookFlagsForExecutable(cmd, executable)
+	appendSessionHookFlagsForExecutable(cmd, executable, mode)
 	return nil
 }
 
-func appendSessionHookFlagsForExecutable(cmd *[]string, executable string) {
+func appendSessionHookFlagsForExecutable(cmd *[]string, executable string, mode ports.PermissionMode) {
 	prefix := shellQuoteHookExecutable(executable) + " hooks codex "
 	for _, spec := range codexManagedHooks {
+		// CodexPermissionArgs selects auto_review for Standard sessions.
+		// Its reviewer answers these requests, so reporting them as human
+		// waits would mint a needs_input notification on each escalation.
+		if spec.Event == "PermissionRequest" && mode == ports.PermissionModeAuto {
+			continue
+		}
 		action := strings.TrimPrefix(spec.Command, codexHookCommandPrefix)
 		matcher := ""
 		if spec.Matcher != "" {
@@ -127,21 +130,6 @@ func shellQuoteHookExecutable(executable string) string {
 		return `& "` + executable + `"`
 	}
 	return `'` + strings.ReplaceAll(executable, `'`, `'"'"'`) + `'`
-}
-
-// appendWorkspaceTrustFlag marks the session's worktree as a trusted Codex
-// project for this invocation only, so spawns into never-before-trusted repos
-// don't hang on the interactive "Do you trust this directory?" prompt.
-//
-// The override is shaped as a single `projects={...}` value (not a dotted
-// `projects."<path>".trust_level` key) because Codex splits `-c` key paths on
-// every dot without honoring quoted segments, which corrupts path keys. The
-// inline table deep-merges with the user's persisted projects map. Both the
-// literal and symlink-resolved paths are trusted because Codex looks trust up
-// by the canonicalized cwd first and the literal path second (on macOS the two
-// commonly differ, e.g. /tmp vs /private/tmp).
-func appendWorkspaceTrustFlag(cmd *[]string, workspacePath string) {
-	*cmd = append(*cmd, agentruntime.CodexWorkspaceTrustArgs(workspacePath)...)
 }
 
 func codexTOMLConfigString(s string) string {

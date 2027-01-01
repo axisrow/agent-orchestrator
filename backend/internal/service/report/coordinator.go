@@ -58,6 +58,7 @@ type Delivery interface {
 
 // Coordinator delivers durable report batches to active orchestrators.
 type Coordinator struct {
+	progress   func(context.Context) (time.Duration, error)
 	store      DeliveryStore
 	delivery   Delivery
 	log        *slog.Logger
@@ -81,6 +82,7 @@ type Coordinator struct {
 
 // CoordinatorDeps configures durable scheduling and delivery.
 type CoordinatorDeps struct {
+	Progress   func(context.Context) (time.Duration, error)
 	Store      DeliveryStore
 	Delivery   Delivery
 	Now        func() time.Time
@@ -111,7 +113,7 @@ func NewCoordinator(d CoordinatorDeps) *Coordinator {
 	if d.Log == nil {
 		d.Log = slog.New(slog.DiscardHandler)
 	}
-	return &Coordinator{store: d.Store, delivery: d.Delivery, log: d.Log, now: d.Now, newToken: d.NewToken, retryDelay: d.RetryDelay, expiryAge: d.ExpiryAge, wake: make(chan struct{}, 1), injectedIdle: map[domain.SessionID]struct{}{}}
+	return &Coordinator{progress: d.Progress, store: d.Store, delivery: d.Delivery, log: d.Log, now: d.Now, newToken: d.NewToken, retryDelay: d.RetryDelay, expiryAge: d.ExpiryAge, wake: make(chan struct{}, 1), injectedIdle: map[domain.SessionID]struct{}{}}
 }
 
 // Wake asks the coordinator to inspect durable scheduling state.
@@ -138,6 +140,16 @@ func (c *Coordinator) run(ctx context.Context) {
 		if err != nil {
 			c.log.Warn("report: delivery cycle failed", "err", err)
 			delay = c.retryDelay
+		}
+		if c.progress != nil {
+			next, err := c.progress(ctx)
+			if err != nil {
+				c.log.Warn("report: progress check failed", "err", err)
+				next = c.retryDelay
+			}
+			if next >= 0 && (delay < 0 || next < delay) {
+				delay = next
+			}
 		}
 		if delay < 0 {
 			delay = time.Hour
@@ -321,7 +333,7 @@ func (c *Coordinator) deliverProject(ctx context.Context, projectID domain.Proje
 		if errors.Is(err, ports.ErrReportOutcomeUnknown) {
 			// Dispatch may have succeeded. Persist the uncertainty even if
 			// cancellation interrupted the wait for acceptance (#541).
-			settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			settleCtx, cancel := reportSettlementContext(ctx)
 			defer cancel()
 			retired, failErr := c.store.FailReportBatchTerminally(settleCtx, batch.ProjectID, batch.Token, domain.DeliveryEventInjectFailed, err.Error())
 			if failErr != nil {
@@ -496,12 +508,20 @@ func (c *Coordinator) settleAcceptedBatch(ctx context.Context, target domain.Ses
 	return true, nil
 }
 
+// Once a delivery outcome is known, a client disconnect must not strand the
+// claim. Bound the database write independently of the original request.
+func reportSettlementContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+}
+
 // AcceptPiggyback acknowledges reports after the combined user turn is accepted.
 func (c *Coordinator) AcceptPiggyback(ctx context.Context, batch PreparedBatch) error {
 	if len(batch.Reports) == 0 {
 		return nil
 	}
-	return c.ackBatch(ctx, batch.ProjectID, batch.Token)
+	settleCtx, cancel := reportSettlementContext(ctx)
+	defer cancel()
+	return c.ackBatch(settleCtx, batch.ProjectID, batch.Token)
 }
 
 // ReleasePiggyback makes a batch retryable when the combined turn was refused.
@@ -509,7 +529,9 @@ func (c *Coordinator) ReleasePiggyback(ctx context.Context, batch PreparedBatch,
 	if len(batch.Reports) == 0 {
 		return nil
 	}
-	return c.release(ctx, batch, cause)
+	settleCtx, cancel := reportSettlementContext(ctx)
+	defer cancel()
+	return c.release(settleCtx, batch, cause)
 }
 
 func (c *Coordinator) release(ctx context.Context, batch PreparedBatch, cause error) error {
@@ -572,6 +594,9 @@ func (b PreparedBatch) Render() string {
 			state = "information"
 		}
 		fmt.Fprintf(&out, "\n\n[%s] %s", state, reportSessionLink(report))
+		if report.State == domain.ReportWaiting {
+			fmt.Fprintf(&out, " (until %s, condition %s)", report.WaitUntil.UTC().Format(time.RFC3339Nano), report.WaitCondition)
+		}
 		if report.RepeatCount > 1 {
 			fmt.Fprintf(&out, " (repeated %d times)", report.RepeatCount)
 		}
