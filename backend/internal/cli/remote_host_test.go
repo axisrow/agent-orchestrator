@@ -352,7 +352,8 @@ func TestRemoteTerminalHandle(t *testing.T) {
 		{"not found", remoteTerminalRequest{Session: "s1"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, "", "", errTerminalSession, 1},
 		{"other session", remoteTerminalRequest{Session: "s1"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, sessionBody(t, "s2", false, "handle-secret"), "", errTerminalSession, 1},
 		{"terminated", remoteTerminalRequest{Session: "s1"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, sessionBody(t, "s1", true, "handle-secret"), "", errTerminalTerminated, 1},
-		{"exited child", remoteTerminalRequest{Session: "s1"}, [2]string{`{"hostId":"h1","apiVersion":1}`}, `{"session":{"id":"s1","activity":{"state":"exited"},"terminalHandleId":"stale"}}`, "", errTerminalTerminated, 1},
+		{"exited child", remoteTerminalRequest{Session: "s1"}, [2]string{`{"hostId":"h1","apiVersion":1}`}, `{"session":{"id":"s1","isTerminated":false,"activity":{"state":"exited"},"terminalHandleId":"stale"}}`, "", errTerminalExited, 1},
+		{"terminated exited child", remoteTerminalRequest{Session: "s1"}, [2]string{`{"hostId":"h1","apiVersion":1}`}, `{"session":{"id":"s1","isTerminated":true,"activity":{"state":"exited"},"terminalHandleId":"stale"}}`, "", errTerminalTerminated, 1},
 		{"manual forbidden to viewers", remoteTerminalRequest{Session: "s1"}, [2]string{`{"hostId":"h1","apiVersion":1}`}, `{"session":{"id":"s1","terminalGeneration":"manual-claude-test","terminalHandleId":"private"}}`, "", errTerminalMissing, 1},
 		{"no terminal", remoteTerminalRequest{Session: "s1"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, sessionBody(t, "s1", false, ""), "", errTerminalMissing, 1},
 		{"path in id", remoteTerminalRequest{Session: "../sessions", ExpectHost: "h1"}, [2]string{`{"hostId":"h1","apiVersion":1}`, `{"hostId":"h1","apiVersion":1}`}, live, "", errTerminalRequest, 0},
@@ -596,6 +597,21 @@ func TestRemoteTerminalRelay(t *testing.T) {
 			request: remoteTerminalRequest{Session: "s1"},
 			wantOut: terminalLines(`{"ch":"terminal","id":"s1","type":"error","error":"session not found on this host"}`),
 			wantErr: errTerminalSession,
+		},
+		{
+			name:    "exited agent preserves session and refuses dial",
+			request: remoteTerminalRequest{Session: "s1"},
+			session: `{"session":{"id":"s1","isTerminated":false,"activity":{"state":"exited"},"terminalHandleId":"stale"}}`,
+			stdin:   terminalLines(`{"ch":"terminal","type":"open","id":"s1","cols":80,"rows":24}`, `{"ch":"terminal","type":"data","id":"s1","data":"aGk="}`),
+			wantOut: terminalLines(`{"ch":"terminal","id":"s1","type":"error","error":"agent process exited; session is preserved"}`),
+			wantErr: errTerminalExited,
+		},
+		{
+			name:    "terminated exited session refuses dial",
+			request: remoteTerminalRequest{Session: "s1"},
+			session: `{"session":{"id":"s1","isTerminated":true,"activity":{"state":"exited"},"terminalHandleId":"stale"}}`,
+			wantOut: terminalLines(`{"ch":"terminal","id":"s1","type":"error","error":"session is terminated"}`),
+			wantErr: errTerminalTerminated,
 		},
 		{
 			name:    "replaced host",
@@ -908,13 +924,15 @@ func (f *terminalSessions) Get(context.Context, domain.SessionID) (domain.Sessio
 // cannot hide a change to that shape again.
 func TestRemoteHostCLITerminalReadsRealSessionEnvelope(t *testing.T) {
 	for _, tc := range []struct {
-		name, handle, want string
-		terminated, absent bool
+		name, handle, want         string
+		terminated, exited, absent bool
 	}{
-		{"live session", "handle-secret", "terminal unavailable", false, false},
-		{"terminated session", "handle-secret", "session is terminated", true, false},
-		{"session without a terminal", "", "session has no terminal", false, false},
-		{"unknown session", "", "session not found on this host", false, true},
+		{"live session", "handle-secret", "terminal unavailable", false, false, false},
+		{"terminated session", "handle-secret", "session is terminated", true, false, false},
+		{"exited agent", "stale", "agent process exited; session is preserved", false, true, false},
+		{"terminated exited session", "stale", "session is terminated", true, true, false},
+		{"session without a terminal", "", "session has no terminal", false, false, false},
+		{"unknown session", "", "session not found on this host", false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setConfigEnv(t)
@@ -922,6 +940,9 @@ func TestRemoteHostCLITerminalReadsRealSessionEnvelope(t *testing.T) {
 				SessionRecord:    domain.SessionRecord{ID: "s1", IsTerminated: tc.terminated},
 				TerminalHandleID: tc.handle,
 			}}
+			if tc.exited {
+				sessions.session.Activity = domain.Activity{State: domain.ActivityExited}
+			}
 			if tc.absent {
 				sessions.err = errors.New("session not found")
 			}
