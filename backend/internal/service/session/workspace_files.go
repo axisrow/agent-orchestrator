@@ -351,6 +351,118 @@ func (s *Service) ListWorkspaceFiles(ctx context.Context, id domain.SessionID) (
 	}), nil
 }
 
+// ReadArchiveWorkspace collects only the Git facts used by the dry-run
+// archive guard. Multi-repo and scratch sessions stay unverified in this slice.
+func (s *Service) ReadArchiveWorkspace(ctx context.Context, id domain.SessionID) (*domain.ArchiveWorkspace, error) {
+	rec, err := s.sessionWorkspaceRecord(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	project, ok, err := s.sessionProject(ctx, rec)
+	if err != nil {
+		return nil, err
+	}
+	if !ok || isStandaloneScratchWorkspace(rec) || project.Kind.WithDefault() != domain.ProjectKindSingleRepo {
+		return nil, nil
+	}
+	proof := archiveGitSnapshot(ctx, rec.Metadata.WorkspacePath)
+	if proof == nil || proof.OriginRepository != archiveRepositoryKey(project.RepoOriginURL) {
+		return nil, nil
+	}
+	// Use the registered origin (or explicitly configured canonical repository),
+	// never an arbitrary checkout remote as authority for the merged result.
+	prs, err := s.store.ListPRsBySession(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	var latest time.Time
+	for _, pr := range prs {
+		if !pr.Merged || pr.HeadSHA != proof.HeadSHA || pr.SourceBranch != proof.Branch || pr.StateChangedAt.IsZero() {
+			continue
+		}
+		canonicalURL, _, err := normalizePRRef(pr.URL, "")
+		if err != nil || canonicalURL != pr.URL {
+			continue
+		}
+		if requireSameRepo(pr.URL, project.RepoOriginURL) != nil &&
+			(project.Config.CanonicalRepoURL == "" || project.Config.ValidateCanonicalRepository(project.RepoOriginURL) != nil || requireSameRepo(pr.URL, project.Config.CanonicalRepoURL) != nil) {
+			continue
+		}
+		if pr.StateChangedAt.After(latest) || (pr.StateChangedAt.Equal(latest) && pr.URL < proof.VerifiedPRURL) {
+			proof.VerifiedPRURL, latest = pr.URL, pr.StateChangedAt
+		}
+	}
+	return proof, nil
+}
+
+// archiveGitSnapshot reuses the workspace Git readers, not the cached file
+// inventory. It deliberately omits proof for missing or changing repositories.
+func archiveGitSnapshot(ctx context.Context, root string) *domain.ArchiveWorkspace {
+	if _, err := os.Stat(filepath.Join(root, ".git")); err != nil {
+		return nil
+	}
+	origin := archiveGitOrigin(ctx, root)
+	if origin == "" {
+		return nil
+	}
+	head, ok := gitRevision(ctx, root, "HEAD")
+	if !ok {
+		return nil
+	}
+	branch, err := gitWorkspaceOutput(ctx, root, "symbolic-ref", "--short", "HEAD")
+	if err != nil || strings.TrimSpace(branch) == "" {
+		return nil
+	}
+	// Git status intentionally hides files marked assume-unchanged or
+	// skip-worktree. Such a checkout cannot prove that local work is saved;
+	// do not clear the flags or refresh its real index during a read-only check.
+	if !archiveIndexVerifiable(ctx, root) {
+		return nil
+	}
+	status, err := gitWorkspaceOutput(ctx, root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none")
+	if err != nil {
+		return nil
+	}
+	after, ok := gitRevision(ctx, root, "HEAD")
+	branchAfter, branchErr := gitWorkspaceOutput(ctx, root, "symbolic-ref", "--short", "HEAD")
+	if !ok || head != after || branchErr != nil || branch != branchAfter || origin != archiveGitOrigin(ctx, root) || !archiveIndexVerifiable(ctx, root) {
+		return nil
+	}
+	return &domain.ArchiveWorkspace{HeadSHA: head, Branch: strings.TrimSpace(branch), Dirty: status != "", OriginRepository: origin}
+}
+
+// With ls-files -v, ordinary tracked entries use H; assume-unchanged uses
+// lowercase tags and skip-worktree uses S (or s). Reject any other tag too.
+func archiveIndexVerifiable(ctx context.Context, root string) bool {
+	files, err := gitWorkspaceOutput(ctx, root, "ls-files", "-v", "-z")
+	if err != nil {
+		return false
+	}
+	for _, entry := range strings.Split(strings.TrimSuffix(files, "\x00"), "\x00") {
+		if entry != "" && !strings.HasPrefix(entry, "H ") {
+			return false
+		}
+	}
+	return true
+}
+
+// archiveRepositoryKey deliberately retains no URL credentials or transport.
+func archiveRepositoryKey(raw string) string {
+	identity, err := domain.ParseRepositoryIdentity(strings.TrimSpace(raw))
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(identity.Provider + "://" + identity.Host + "/" + identity.Namespace + "/" + identity.Name)
+}
+
+func archiveGitOrigin(ctx context.Context, root string) string {
+	remote, err := gitWorkspaceOutput(ctx, root, "remote", "get-url", "--all", "origin")
+	if err != nil {
+		return ""
+	}
+	return archiveRepositoryKey(strings.TrimSpace(remote))
+}
+
 // GetWorkspaceHistory loads commit and upstream metadata without paying for
 // the legacy all-files inventory used by the full workspace browser.
 func (s *Service) GetWorkspaceHistory(ctx context.Context, id domain.SessionID) (WorkspaceHistory, error) {

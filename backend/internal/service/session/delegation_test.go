@@ -389,3 +389,44 @@ func TestSpawnNamesImplicitWorkerBranchesFromEveryEntryPoint(t *testing.T) {
 		})
 	}
 }
+
+func TestDelegateTaskQAOnlyRouteBeforeLaunch(t *testing.T) {
+	ctx := context.Background()
+	input := DelegateTaskInput{ProjectID: "mer", Brief: "Implement a task", RequestedAgent: domain.HarnessCodex, ClientRequestID: "assignment-1", ClientRequestHash: "v1:original"}
+	qa, qaCmd, qaStore := newRoutingService(t, domain.HostRoleQAOnly, "h_qa")
+	for i := range 2 {
+		out, err := qa.DelegateTask(ctx, input)
+		if got := refusal(err); got == nil || got.Code != "HOST_ROLE_REJECTED" || out.WorkerID != "" || qaCmd.spawnCalls != 0 || len(qaStore.sessions) != 0 {
+			t.Fatalf("attempt %d: out=%+v refusal=%+v spawnCalls=%d sessions=%d err=%v", i+1, out, got, qaCmd.spawnCalls, len(qaStore.sessions), err)
+		}
+	}
+	working, workingCmd, workingStore := newRoutingService(t, domain.HostRoleWorking, "h_working")
+	workingCmd.spawnFunc = func(cfg ports.SpawnConfig) domain.SessionRecord {
+		rec := domain.SessionRecord{ID: "mer-9", ProjectID: cfg.ProjectID, Kind: cfg.Kind, Harness: cfg.Harness, ClientRequestID: cfg.ClientRequestID, ClientRequestHash: cfg.ClientRequestHash, ClientRequestCommitted: true}
+		workingStore.sessions[rec.ID] = rec
+		return rec
+	}
+	out, err := working.DelegateTask(ctx, input)
+	if err != nil || out.WorkerID != "mer-9" || workingCmd.spawnCalls != 1 {
+		t.Fatalf("working delegation out=%+v spawnCalls=%d err=%v", out, workingCmd.spawnCalls, err)
+	}
+	out, err = working.DelegateTask(ctx, input)
+	if err != nil || out.WorkerID != "mer-9" || workingCmd.spawnCalls != 1 {
+		t.Fatalf("working replay out=%+v spawnCalls=%d err=%v", out, workingCmd.spawnCalls, err)
+	}
+	changed := input
+	changed.ClientRequestHash = "v1:different"
+	if _, err = working.DelegateTask(ctx, changed); refusal(err) == nil || refusal(err).Code != "CLIENT_REQUEST_CONFLICT" || workingCmd.spawnCalls != 1 {
+		t.Fatalf("changed replay spawnCalls=%d err=%v", workingCmd.spawnCalls, err)
+	}
+	// An already-committed receipt is a read, not a new spawn. Preserve the
+	// same replay-before-route semantics used by Service.Spawn.
+	qaStore.sessions["mer-9"] = workingStore.sessions["mer-9"]
+	out, err = qa.DelegateTask(ctx, input)
+	if err != nil || out.WorkerID != "mer-9" || qaCmd.spawnCalls != 0 {
+		t.Fatalf("existing replay out=%+v spawnCalls=%d err=%v", out, qaCmd.spawnCalls, err)
+	}
+	if _, err = qa.DelegateTask(ctx, changed); refusal(err) == nil || refusal(err).Code != "CLIENT_REQUEST_CONFLICT" || qaCmd.spawnCalls != 0 {
+		t.Fatalf("QA changed replay spawnCalls=%d err=%v", qaCmd.spawnCalls, err)
+	}
+}

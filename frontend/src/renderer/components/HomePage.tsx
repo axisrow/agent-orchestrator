@@ -30,8 +30,8 @@ import { Badge } from "./ui/badge";
  * - One centered column (`max-w-[640px]`); no upward translate hack.
  * - "Star us" is a quiet text link with dashed underline on hover — NOT a
  *   TopbarButton / accent pill / bordered card.
- * - The empty grid reserves cell four for remote setup. Keep optional cloud
- *   cloning below it on Get started and in its original cell on Jump back.
+ * - Cell four is always remote setup, including when projects exist. Keep
+ *   optional developer/cloud cloning as a separate action below the grid.
  * - Recent rows use shared {@link NavRowHighlight} (same as sidebar), not a
  *   flat `hover:bg-interactive-hover` wash.
  * - One heading ({@link HOME_SECTION_TITLE_CLASS}) above the grid: Get started
@@ -239,23 +239,15 @@ export function HomePage() {
 								label={t("createProject.addWorkspace")}
 								onClick={() => requestSource("workspace")}
 							/>
-							{projects.length === 0 ? (
-								<Dialog>
-									<DialogTrigger asChild>
-										<HomeActionCard icon={<Server strokeWidth={1.8} />} label={t("home.connectRemote")} />
-									</DialogTrigger>
-									<RemoteHostDialogContent />
-								</Dialog>
-							) : developerMode && cloudEnabled ? (
-								<HomeActionCard
-									icon={<Cloud strokeWidth={1.8} />}
-									label={t("createProject.cloudTitle")}
-									onClick={() => requestSource("cloud")}
-								/>
-							) : null}
+							<Dialog>
+								<DialogTrigger asChild>
+									<HomeActionCard icon={<Server strokeWidth={1.8} />} label={t("home.connectRemote")} />
+								</DialogTrigger>
+								<RemoteHostDialogContent />
+							</Dialog>
 						</div>
 
-						{projects.length === 0 && developerMode && cloudEnabled && (
+						{developerMode && cloudEnabled && (
 							<button type="button" className="inline-flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground" onClick={() => requestSource("cloud")}>
 								<Cloud aria-hidden="true" className="size-4" />
 								{t("createProject.cloudTitle")}

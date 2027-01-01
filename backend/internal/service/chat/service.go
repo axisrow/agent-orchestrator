@@ -64,7 +64,7 @@ type Service struct {
 	now                    Clock
 	onAccountChanged       func(domain.SessionID, string, domain.AgentHarness)
 	prChanged              func(domain.SessionID)
-	prCreated              func(domain.SessionID, []string)
+	prCreated              func(context.Context, domain.SessionID, []string) error
 	onCodexCapacityChanged func(domain.SessionID, string, ports.CodexCapacityObservation)
 	// onModelChanged syncs ChatUI's model override (including clearing it) to
 	// session metadata before the next prompt routes or a later TUI rebuild.
@@ -192,7 +192,7 @@ type Options struct {
 	// (`gh pr create`, `glab mr create`), so they are attached to the session
 	// without the agent claiming them. It must not block. Nil leaves them to
 	// branch attribution and the agent's own claim.
-	PRCreated func(domain.SessionID, []string)
+	PRCreated func(context.Context, domain.SessionID, []string) error
 	// ReconcileOutputType updates a session's output type at once after a
 	// render is kept as an artifact. Nil leaves it to the artifact observer.
 	ReconcileOutputType func(context.Context, domain.SessionID) error

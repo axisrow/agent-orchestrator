@@ -144,3 +144,20 @@ it("releases a bridge that answers after the pane already closed", async () => {
 	expect(close).toHaveBeenCalledWith(9);
 	expect(bridge.onFrame).not.toHaveBeenCalled();
 });
+
+it("opens the explicit standalone QA shell as a read-only shell selection", async () => {
+ const {bridge,receive,sent}=fakeBridge(7);
+ const socket=sshTerminalSocket(bridge,target,"qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","refused","unreachable",false,true);
+ const mux=createTerminalMux("ssh",socket as unknown as typeof WebSocket);
+ const output:string[]=[];
+ mux.onData("qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",bytes=>output.push(new TextDecoder().decode(bytes)));
+ mux.open("qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",80,24);
+ await settle();
+ expect(bridge.open).toHaveBeenCalledWith(target,"qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","shell");
+ receive.get(7)!('{"ch":"system","type":"ready"}');
+ receive.get(7)!('{"ch":"terminal","id":"qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","type":"opened"}');
+ receive.get(7)!('{"ch":"terminal","id":"qa-shell-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","type":"data","data":"T0s="}');
+ expect(output).toEqual(["OK"]);
+ expect(sent).toHaveLength(1);
+ mux.dispose();
+});
