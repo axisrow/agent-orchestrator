@@ -156,6 +156,7 @@ func (s *Service) canStageAlongsideManagedRelease(target Target, baseline *insta
 var managedCLINames = map[Target]string{
 	TargetOpencodeV2: "opencode",
 	TargetGrok:       "grok",
+	TargetCopilot:    "copilot",
 }
 
 // managedCLIName is the executable name sessions launch, taken from the
@@ -372,9 +373,9 @@ func (s *Service) runManagedInstall(ctx context.Context, plan Plan, baseline *in
 		}
 	}
 	var binRel string
-	if plan.Target == TargetGrok {
-		binRel = "grok"
-		if err := s.stageGrok(ctx, dir, pin, out); err != nil {
+	if isPinnedModule(plan.Target) {
+		binRel = string(plan.Target)
+		if err := s.stagePinnedModule(ctx, plan.Target, dir, pin, out); err != nil {
 			return err
 		}
 	} else if recipe, ok := s.officialManagedRecipeFor(plan); ok {
@@ -402,11 +403,14 @@ func (s *Service) runManagedInstall(ctx context.Context, plan Plan, baseline *in
 	if _, err := os.Stat(binary); err != nil {
 		return installFailed(fmt.Sprintf("Installed, but %s was not found.", cli), fmt.Errorf("%s is missing", binary))
 	}
-	version, err := s.probeManagedVersion(ctx, cli, binary)
-	if err != nil {
-		return err
-	}
-	if plan.Target == TargetGrok {
+	version := pin
+	if plan.Target != TargetCopilot {
+		version, err = s.probeManagedVersion(ctx, cli, binary)
+		if err != nil {
+			return err
+		}
+	} // Copilot staging already performed exact pinned identity check with updates disabled.
+	if isPinnedModule(plan.Target) {
 		if version != pin {
 			return ErrUpdateVersion
 		}

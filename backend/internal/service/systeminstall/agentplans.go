@@ -17,6 +17,7 @@ var agentDocumentationURLs = map[Target]string{
 	TargetPi:         "https://github.com/earendil-works/pi",
 	TargetAgy:        "https://github.com/google-antigravity/antigravity-cli",
 	TargetGrok:       "https://docs.x.ai/build/overview",
+	TargetCopilot:    "https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli",
 	TargetOMP:        "https://github.com/can1357/oh-my-pi",
 }
 
@@ -25,6 +26,8 @@ func (s requestPlanner) agentMethodPlans(target Target, operation AgentOperation
 	switch target {
 	case TargetGrok:
 		return []Plan{s.grokPlan(operation)}
+	case TargetCopilot:
+		return []Plan{s.copilotPlan(operation)}
 	case TargetClaudeCode:
 		official := s.officialByOS(target, "https://claude.ai/install.sh", "bash", "https://claude.ai/install.ps1", agentDocumentationURLs[target])
 		if s.goos == "darwin" {
