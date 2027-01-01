@@ -804,7 +804,7 @@ it("does not invent an Electron SSH diagnostic when the independent Go catalog c
  vi.stubEnv("SSH_AUTH_SOCK","/fixture/agent");
  try {
   const invoke=vi.fn().mockResolvedValueOnce({stdout:"trusted",stderr:""}).mockResolvedValueOnce({stdout:JSON.stringify(data),stderr:""});
-  const catalog={list:vi.fn(async()=>[]),register:vi.fn(async()=>null),refresh:vi.fn(async()=>null)};
+  const catalog={list:vi.fn(async()=>[]),register:vi.fn(async()=>{throw new Error("catalog refused");}),refresh:vi.fn(async()=>{throw new Error("catalog refused");})};
   const bridge=createSshBridge(t=>readViaSsh(t,invoke),catalog);
   expect(await bridge.read(pilot)).toBeNull();
   expect(bridge.getFailure(pilot)).toBe("unverified");
