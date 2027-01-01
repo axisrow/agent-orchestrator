@@ -17,6 +17,11 @@ const taskRedactedValuePattern = `(?:"[^"]*"|'[^']*'|[^\s;&|"']+)`
 var taskWindowsSetCredential = regexp.MustCompile(`(?i)(\bset[ \t]+")(` + taskRedactedNamePattern + `)[ \t]*=[ \t]*[^"\n]*(")`)
 var taskCredentialAssignment = regexp.MustCompile(`(?i)(--[a-z0-9_-]+|\b` + taskRedactedNamePattern + `)[ \t]*=[ \t]*(?:(?:Bearer|Basic|token)[ \t]+)?` + taskRedactedValuePattern)
 var taskAssignmentStart = regexp.MustCompile(`(?i)(?:--[a-z0-9_-]+|\b(?:` + taskRedactedNamePattern + `|(?:[A-Z_][A-Z0-9_]*_)?PAT|[A-Z0-9_]*SIGNATURE))[ \t]*=[ \t]*`)
+
+// These exact long options carry credentials with syntax not covered by the
+// upstream header/assignment regexes. The description cannot prove where a
+// scheme, user/password pair, or cookie value ends, so hide its whole tail.
+var taskSensitiveOptionStart = regexp.MustCompile(`(?i)(?:^|[ 	])--(?:authorization|proxy-user|cookie)(?:[ 	]*=[ 	]*|[ 	]+)`)
 var taskHeaderStart = regexp.MustCompile(`((?:-H|(?i:--header))[ \t=]*["']?)?((?i)[a-z0-9_-]*(?:key|token|secret|auth|cookie)[a-z0-9_-]*)["']?[ \t]*:[ \t]*`)
 var taskKnownSecret = regexp.MustCompile(`(?:gh[opsur]_|github_pat_|glpat-|xox[a-z]-|AKIA|\bsk-[A-Za-z0-9_-]{12})[A-Za-z0-9_-]`)
 var taskUnclosedFlagValue = regexp.MustCompile(`(?i)(--[a-z0-9_-]*(?:key|token|secret|password|passwd|pass|pwd|credential|authorization))([ \t]*=[ \t]*|[ \t]+)["']`)
@@ -51,6 +56,9 @@ func SanitizeTaskDescription(text string) string {
 // starts, or the length of the text.
 func missedCredential(text string) int {
 	first := len(text)
+	for _, at := range taskSensitiveOptionStart.FindAllStringIndex(text, -1) {
+		first = min(first, at[1])
+	}
 	for _, at := range taskAssignmentStart.FindAllStringIndex(text, -1) {
 		if !strings.HasPrefix(text[at[0]:], "--") && !strings.HasPrefix(text[at[1]:], "[redacted]") {
 			first = min(first, at[1])

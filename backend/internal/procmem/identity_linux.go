@@ -115,9 +115,15 @@ func parseProcStat(stat string) (identity Identity, alive, ok bool) {
 	if fields[0] == "Z" || fields[0] == "X" {
 		return Identity{}, false, true
 	}
-	ppid, err := strconv.Atoi(fields[1])
+	// PPID is a nonnegative Linux pid_t; starttime is unsigned clock ticks.
+	// Keep zero valid (kernel processes / early boot), but never turn a
+	// malformed value or overflow into a known identity.
+	ppid, err := strconv.ParseUint(fields[1], 10, 31)
 	if err != nil {
 		return Identity{}, false, false
 	}
-	return Identity{PPID: ppid, Start: fields[startField]}, true, true
+	if _, err := strconv.ParseUint(fields[startField], 10, 64); err != nil {
+		return Identity{}, false, false
+	}
+	return Identity{PPID: int(ppid), Start: fields[startField]}, true, true
 }

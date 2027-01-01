@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -229,5 +230,39 @@ func TestBackgroundTasksSharedReadWaiterCanCancel(t *testing.T) {
 	close(conv.release)
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestBackgroundTaskDescriptionsHideSensitiveOptionsMaya(t *testing.T) {
+	cases := map[string]string{
+		"auth":   `deploy --authorization Basic MARKER_TEST_ONLY`,
+		"proxy":  `curl --proxy-user user:MARKER_TEST_ONLY https://host.invalid`,
+		"cookie": `curl --cookie 'session=MARKER_TEST_ONLY' https://host.invalid`,
+		"normal": `npm run dev`,
+	}
+	want := map[string]string{
+		"auth":   `deploy --authorization [redacted]`,
+		"proxy":  `curl --proxy-user [redacted]`,
+		"cookie": `curl --cookie [redacted]`,
+		"normal": `npm run dev`,
+	}
+	conv := &backgroundConversation{fakeConversation: newFakeConversation()}
+	for id, description := range cases {
+		conv.tasks = append(conv.tasks, ports.ChatBackgroundTask{ID: id, Kind: "shell", State: "running", Description: description})
+	}
+	h := newHarnessWithConversation(t, conv)
+	for range 2 {
+		reading, err := h.svc.BackgroundTasks(t.Context(), testSession)
+		if err != nil || reading.Availability != "ready" || len(reading.Tasks) != len(cases) {
+			t.Fatalf("unexpected reading: availability=%q count=%d err=%v", reading.Availability, len(reading.Tasks), err)
+		}
+		for _, task := range reading.Tasks {
+			if got := task.Description; got != want[task.ID] || strings.Contains(got, "MARKER_TEST_ONLY") {
+				t.Errorf("task %q got %q want %q", task.ID, got, want[task.ID])
+			}
+		}
+	}
+	if conv.calls != 1 {
+		t.Fatalf("cached read unexpectedly called fake provider %d times", conv.calls)
 	}
 }

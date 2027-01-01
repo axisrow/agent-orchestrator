@@ -110,3 +110,22 @@ func TestTaskDescriptionStandardCredentialHeaders(t *testing.T) {
 		}
 	}
 }
+
+func TestTaskDescriptionSensitiveOptionsMaya(t *testing.T) {
+	for _, tc := range []struct{ input, want string }{
+		{`deploy --authorization Basic MARKER_TEST_ONLY`, `deploy --authorization [redacted]`},
+		{`curl --proxy-user user:MARKER_TEST_ONLY https://host.invalid`, `curl --proxy-user [redacted]`},
+		{`curl --cookie 'session=MARKER_TEST_ONLY' https://host.invalid`, `curl --cookie [redacted]`},
+		{`deploy --AUTHORIZATION=Digest MARKER_TEST_ONLY`, `deploy --AUTHORIZATION=[redacted]`},
+		{`curl --proxy-user="user:MARKER_TEST_ONLY more" host`, `curl --proxy-user=[redacted]`},
+		{`curl --COOKIE='session=MARKER_TEST_ONLY more' host`, `curl --COOKIE=[redacted]`},
+		{`curl --cookie-jar /tmp/fixture.txt https://host.invalid`, `curl --cookie-jar /tmp/fixture.txt https://host.invalid`},
+		{`deploy --authorization-mode manual --proxy-user-agent test`, `deploy --authorization-mode manual --proxy-user-agent test`},
+		{`npm run dev`, `npm run dev`},
+	} {
+		got := SanitizeTaskDescription(tc.input)
+		if got != tc.want || strings.Contains(got, "MARKER_TEST_ONLY") || SanitizeTaskDescription(got) != got {
+			t.Errorf("got %q want %q", got, tc.want)
+		}
+	}
+}
