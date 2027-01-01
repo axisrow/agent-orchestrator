@@ -1272,6 +1272,9 @@ describe("SessionInspector PR section", () => {
     });
 
     const card = prSection("Pull request");
+    // The PR summary is cached before the first reviews response arrives.
+    expect(card.getByText("Checking merge readiness")).toBeInTheDocument();
+    expect(card.queryByText(/Draft is the only blocker|Approved —/)).not.toBeInTheDocument();
     expect(await card.findByText("AO review: failed")).toBeInTheDocument();
     expect(card.getByText(/A re-review must approve the latest commit/)).toBeInTheDocument();
     expect(card.queryByText(/Draft is the only blocker|Approved —|AO review: running/)).not.toBeInTheDocument();
