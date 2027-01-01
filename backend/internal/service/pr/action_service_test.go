@@ -514,17 +514,19 @@ func TestActionServiceMerge_RetryFindsAlreadyMergedSucceedsWithoutSecondSquash(t
 func TestActionServiceMerge_ReviewOutage(t *testing.T) {
 	for _, tc := range []struct {
 		name                               string
-		merged, changedHead                bool
+		fetched, merged, changedHead       bool
 		wantErr                            error
 		wantFetch, wantReviews, wantWrites int
 	}{
-		{"open", false, false, ErrPRProviderUnavailable, 2, 2, 0},
-		{"already merged", true, false, nil, 1, 0, 1},
-		{"different head merged", true, true, ErrPRHeadChanged, 1, 0, 0},
+		{name: "unknown", merged: true, wantErr: ErrPRNotFound, wantFetch: 1},
+		{name: "open", fetched: true, wantErr: ErrPRProviderUnavailable, wantFetch: 2, wantReviews: 2},
+		{name: "already merged", fetched: true, merged: true, wantFetch: 1, wantWrites: 1},
+		{name: "different head merged", fetched: true, merged: true, changedHead: true, wantErr: ErrPRHeadChanged, wantFetch: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pr, scm := mergeableActionFixture()
 			scm.reviewErr = errors.New("review endpoint unavailable")
+			scm.observation.Fetched = tc.fetched
 			scm.observation.PR.Merged = tc.merged
 			if tc.changedHead {
 				scm.observation.PR.HeadSHA = strings.Repeat("b", 40)
