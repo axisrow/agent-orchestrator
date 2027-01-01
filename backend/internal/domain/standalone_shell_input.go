@@ -9,6 +9,7 @@ import (
 
 var standaloneShellInputPattern = regexp.MustCompile(`^shell-input-[a-f0-9]{64}$`)
 
+// ValidStandaloneShellInputGeneration reports whether the opaque lifetime token has the expected format.
 func ValidStandaloneShellInputGeneration(generation string) bool {
 	return standaloneShellInputPattern.MatchString(generation)
 }

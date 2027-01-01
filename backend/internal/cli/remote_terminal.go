@@ -414,10 +414,6 @@ func writeTerminalFrames(ctx context.Context, out *bufio.Writer, conn muxConn, s
 	return nil
 }
 
-func sendTerminalFrames(ctx context.Context, in io.Reader, conn muxConn, session, handle string, manual bool) error {
-	return sendTerminalFramesWithPolicy(ctx, in, conn, session, handle, manual, false)
-}
-
 func sendTerminalFramesWithPolicy(ctx context.Context, in io.Reader, conn muxConn, session, handle string, manual, shellInput bool) error {
 	scanner := bufio.NewScanner(in)
 	scanner.Buffer(make([]byte, 4096), terminalLineLimit)

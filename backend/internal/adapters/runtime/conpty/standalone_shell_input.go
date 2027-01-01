@@ -32,10 +32,12 @@ func (r *Runtime) startedShellInputSession(ctx context.Context, ref ports.Fenced
 	return sess
 }
 
+// StartedShellInputAlive verifies the exact currently owned, already-started standalone shell lifetime.
 func (r *Runtime) StartedShellInputAlive(ctx context.Context, ref ports.FencedRuntimeRef) bool {
 	return r.startedShellInputSession(ctx, ref) != nil
 }
 
+// AttachStartedShellInput binds a zero-grid stream to the exact already-started shell.
 func (r *Runtime) AttachStartedShellInput(ctx context.Context, ref ports.FencedRuntimeRef) (ports.Stream, error) {
 	sess := r.startedShellInputSession(ctx, ref)
 	if sess == nil {

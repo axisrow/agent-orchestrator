@@ -35,11 +35,13 @@ func (s *Service) SSHShellInputGeneration(ctx context.Context, handle string) st
 	return ref.Generation
 }
 
+// SSHShellInputAlive checks the exact persisted ordinary shell and its live runtime lifetime.
 func (s *Service) SSHShellInputAlive(ctx context.Context, ref ports.FencedRuntimeRef) bool {
 	actual, _, ok := s.sshShellInputRef(ctx, ref.Handle.ID)
 	return ok && actual == ref
 }
 
+// AttachSSHShellInput attaches the exact existing shell and revalidates its lifetime.
 func (s *Service) AttachSSHShellInput(ctx context.Context, ref ports.FencedRuntimeRef) (ports.Stream, error) {
 	actual, runtime, ok := s.sshShellInputRef(ctx, ref.Handle.ID)
 	if !ok || actual != ref {

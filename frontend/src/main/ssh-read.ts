@@ -352,7 +352,7 @@ export function createSshBridge(run = readViaSsh, catalog?: SharedSshCatalog, lo
 				for (const session of data.sessions) delete session.manual;
 			}
 			if (isLocalTarget(target)) delete data.shells;
-			else if (target.profile !== "windows-pilot" || terminalReadOnlyFromEnv(process.env)) for (const shell of data.shells ?? []) delete shell.inputGeneration;
+			if (target.profile !== "windows-pilot" || terminalReadOnlyFromEnv(process.env)) for (const shell of data.shells ?? []) delete shell.inputGeneration;
 			if (target.profile !== "pilot" || terminalReadOnlyFromEnv(process.env)) for (const session of data.sessions) delete session.interactive;
 			selections.set(key, { sessions: structuredClone(data.sessions), shells: structuredClone(data.shells), endpointAgent: data.endpointAgent, taskProject: data.taskProject });
 			failures.delete(key);
