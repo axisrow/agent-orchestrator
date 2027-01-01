@@ -41,10 +41,11 @@ var (
 // remoteTerminalRequest is the first stdin line. The command takes no
 // arguments, so an SSH account can allow it by its exact command line.
 type remoteTerminalRequest struct {
-	Session    string              `json:"session"`
-	Shell      string              `json:"shell,omitempty"`
-	ExpectHost string              `json:"expectHost"`
-	Manual     *manualClaudeTarget `json:"manual,omitempty"`
+	Session     string              `json:"session"`
+	Shell       string              `json:"shell,omitempty"`
+	ExpectHost  string              `json:"expectHost"`
+	Manual      *manualClaudeTarget `json:"manual,omitempty"`
+	Interactive *remoteInputTarget  `json:"interactive,omitempty"`
 }
 
 // A manual request omits Session so a legacy read-only relay rejects it.
@@ -114,6 +115,12 @@ func (c *commandContext) dialTerminalMux(ctx context.Context, request remoteTerm
 			opts.HTTPHeader.Set(k, v)
 		}
 	}
+	if target := request.Interactive; target != nil {
+		address = fmt.Sprintf("ws://%s:%d/internal/ssh-input/%s/mux", config.LoopbackHost, port, url.PathEscape(target.Session))
+		opts.HTTPHeader.Set("X-AO-Terminal-Generation", target.Generation)
+		opts.HTTPHeader.Set("X-AO-Input-Grant-ID", target.GrantID)
+		opts.HTTPHeader.Set("X-AO-Expected-Host-ID", request.ExpectHost)
+	}
 	if target := request.Manual; target != nil {
 		address = fmt.Sprintf("ws://%s:%d/internal/manual-claude/%s/mux", config.LoopbackHost, port, url.PathEscape(target.Worker))
 		action := "attach"
@@ -169,7 +176,7 @@ func validTerminalSession(id string) bool {
 // maps a session to its runtime handle, and only a live session has one to show.
 func terminalHandle(ctx context.Context, request remoteTerminalRequest, read localRead) (string, error) {
 	if request.Shell != "" {
-		if request.Shell != sshShellAlias(request.ExpectHost) || request.Session != request.Shell || request.Manual != nil || request.ExpectHost == "" {
+		if request.Shell != sshShellAlias(request.ExpectHost) || request.Session != request.Shell || request.Manual != nil || request.Interactive != nil || request.ExpectHost == "" {
 			return "", errTerminalRequest
 		}
 		if !sshShellAvailable(ctx, request.ExpectHost, read) {
@@ -178,6 +185,9 @@ func terminalHandle(ctx context.Context, request remoteTerminalRequest, read loc
 		return os.Getenv("AO_QA_SHELL_HANDLE"), nil
 	}
 	if !validTerminalSession(request.Session) {
+		return "", errTerminalRequest
+	}
+	if target := request.Interactive; target != nil && (request.Manual != nil || request.ExpectHost == "" || target.Session != request.Session || !validTerminalSession(target.Generation) || !validTerminalSession(target.GrantID)) {
 		return "", errTerminalRequest
 	}
 	if target := request.Manual; target != nil && (request.ExpectHost == "" || target.Worker != request.Session ||
@@ -216,6 +226,12 @@ func terminalHandle(ctx context.Context, request remoteTerminalRequest, read loc
 		return "", fmt.Errorf("%w: %w", errTerminalSession, err)
 	}
 	session := res.Session
+	if target := request.Interactive; target != nil {
+		if session.ID != request.Session || session.Kind != "worker" || session.Mode != "tui" || session.IsTerminated || session.ReviewOnly || session.Activity.State == "exited" || session.Generation != target.Generation || session.TerminalHandleID == "" || strings.HasPrefix(session.Generation, domain.ManualClaudeLaunchPrefix) {
+			return "", errTerminalRequest
+		}
+		return request.Session, nil // host grant and generation are independently checked in the daemon mux.
+	}
 	if target := request.Manual; target != nil {
 		if session.ID != request.Session || session.ProjectID != os.Getenv("AO_QA_CLAUDE_PROJECT") || session.Kind != "worker" || session.Harness != "claude-code" || session.Mode != "tui" || session.IsTerminated || session.ReviewOnly || session.Generation != target.Generation || !strings.HasPrefix(session.Generation, domain.ManualClaudeLaunchPrefix) {
 			return "", errTerminalRequest
@@ -238,13 +254,19 @@ func terminalHandle(ctx context.Context, request remoteTerminalRequest, read loc
 }
 
 // relayTerminal streams one session's terminal as newline-delimited mux
-// frames. Only the dedicated, daemon-bound manual mux can receive input.
+// frames. Only explicitly granted, daemon-bound terminals receive input.
 func relayTerminal(ctx context.Context, in io.Reader, out *bufio.Writer, request remoteTerminalRequest, read localRead, dial func(context.Context) (muxConn, error)) error {
 	if request.Shell != "" {
-		if request.Session != "" || request.Manual != nil || request.Shell != sshShellAlias(request.ExpectHost) {
+		if request.Session != "" || request.Manual != nil || request.Interactive != nil || request.Shell != sshShellAlias(request.ExpectHost) {
 			return errTerminalRequest
 		}
 		request.Session = request.Shell
+	}
+	if request.Interactive != nil {
+		if request.Session != "" || request.Manual != nil || request.Shell != "" {
+			return errTerminalRequest
+		}
+		request.Session = request.Interactive.Session
 	}
 	if request.Manual != nil {
 		if request.Session != "" {
@@ -261,7 +283,8 @@ func relayTerminal(ctx context.Context, in io.Reader, out *bufio.Writer, request
 			defer cancel()
 			// Do not consume caller input until the daemon has accepted the
 			// generation. An early EOF must not mask a launch refusal.
-			if request.Manual != nil {
+			bound := request.Manual != nil || request.Interactive != nil
+			if bound {
 				first, readErr := conn.Read(ctx)
 				if readErr != nil {
 					return errTerminalUnavailable
@@ -270,8 +293,9 @@ func relayTerminal(ctx context.Context, in io.Reader, out *bufio.Writer, request
 					_ = writeTerminalFrame(out, first)
 					return errTerminalUnavailable
 				}
-				if first.Ch != "system" || first.Type != "ready" || !strings.HasPrefix(first.Generation, domain.ManualClaudeLaunchPrefix) ||
-					(!request.Manual.Start && first.Generation != request.Manual.Generation) {
+				if first.Ch != "system" || first.Type != "ready" ||
+					(request.Manual != nil && (!strings.HasPrefix(first.Generation, domain.ManualClaudeLaunchPrefix) || (!request.Manual.Start && first.Generation != request.Manual.Generation))) ||
+					(request.Interactive != nil && first.Generation != request.Interactive.Generation) {
 					return errTerminalFrame
 				}
 				if err := writeTerminalFrame(out, first); err != nil {
@@ -280,9 +304,9 @@ func relayTerminal(ctx context.Context, in io.Reader, out *bufio.Writer, request
 			}
 			go func() {
 				defer cancel()
-				_ = sendTerminalFrames(ctx, in, conn, request.Session, handle, request.Manual != nil)
+				_ = sendTerminalFrames(ctx, in, conn, request.Session, handle, bound)
 			}()
-			return writeTerminalFrames(ctx, out, conn, request.Session, handle, request.Manual != nil)
+			return writeTerminalFrames(ctx, out, conn, request.Session, handle, bound)
 		}
 	}
 	// The frame names the cause only; the returned error keeps the detail.
