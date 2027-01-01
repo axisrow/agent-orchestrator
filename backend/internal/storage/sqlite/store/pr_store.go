@@ -56,10 +56,27 @@ func (s *Store) WriteSCMObservation(ctx context.Context, pr domain.PullRequest, 
 func (s *Store) TouchPRSeen(ctx context.Context, prURL string, at time.Time) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if err := s.qw.TouchPRSeen(ctx, gen.TouchPRSeenParams{LastSeenAt: timeToNullTime(at), URL: prURL}); err != nil {
-		return fmt.Errorf("touch pr seen %s: %w", prURL, err)
-	}
-	return nil
+	return s.inTx(ctx, "touch PR seen", func(q *gen.Queries) error {
+		if err := q.TouchPRSeen(ctx, gen.TouchPRSeenParams{LastSeenAt: timeToNullTime(at), URL: prURL}); err != nil {
+			return fmt.Errorf("touch pr seen %s: %w", prURL, err)
+		}
+		// An unchanged observer poll does not rewrite the PR. Initialize its
+		// receipt from the original provider opening after an upgrade.
+		pr, err := q.GetPR(ctx, prURL)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil // Preserve the prior no-op for a missing PR.
+		}
+		if err != nil {
+			return err
+		}
+		opened := timeFromNull(pr.CreatedAtProvider)
+		if opened.IsZero() || opened.After(at) {
+			return nil
+		}
+		return q.EnsureIncomingPRReceipt(ctx, gen.EnsureIncomingPRReceiptParams{
+			PRURL: pr.URL, Deadline: opened.Add(domain.IncomingPRDecisionWindow),
+		})
+	})
 }
 
 // MarkPRMerged records the authoritative success returned by the provider's
