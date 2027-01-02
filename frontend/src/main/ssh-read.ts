@@ -5,10 +5,16 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import type { IpcMain, IpcMainEvent, WebContents } from "electron";
-import { isQaShellId, isShellInputGeneration, type RemoteShellInput, hasRemoteWorkerAuthority, remoteWorkerEnded, type EndpointReply, type EndpointRequest, type HostSnapshot, type ManualClaudeTarget, type RemoteInputTarget, type SshTarget, type SshTaskReply, type SshCatalogEntry, type SshHostFailure, type SshFailureDiagnostic, type SshAutoRequest, type SshAutoReply } from "../shared/host-snapshot";
+import { isQaShellId, isShellInputGeneration, type RemoteShellInput, hasRemoteWorkerAuthority, remoteWorkerEnded, type EndpointReply, type EndpointRequest, type HostSnapshot, type ManualClaudeTarget, type RemoteInputTarget, type SshTarget, type SshTaskReply, type SshCatalogEntry, type SshHostFailure, type SshFailureDiagnostic, type SshAutoRequest, type SshAutoReply, type SshBoundReply, type SshTerminalRetirement } from "../shared/host-snapshot";
 import { terminalReadOnlyFromEnv } from "../shared/launch-env";
 import { verifiedSnapshot } from "./verified-snapshot";
+import {
+	acknowledgeExistingSshTraffic, beginPassiveSshCheck, passiveSshBlocksExistingHumanInput, passiveSshBlocksNewAction,
+	settlePassiveSshCheck, verifiedSshHealth, SSH_MISSED_CHECK_RETRY_MS, SSH_RECENT_TRAFFIC_MS,
+	type PassiveSshBinding, type PassiveSshHealth, type PassiveSshResult,
+} from "../shared/ssh-host-health";
 import { resolveSshAutoTarget } from "./ssh-auto-profile";
+import { readSshHealthView, sameSshHealthBinding } from "../shared/ssh-health-view";
 
 const execute = promisify(execFile);
 type SshOperation = "snapshot" | "terminal" | "endpoint" | "task";
@@ -142,6 +148,24 @@ function sshDiagnostic(error: unknown, stage: SshFailureDiagnostic["stage"], tar
 	return details ? new SshDiagnostic({ kind: "diagnostic", stage, exitCode: code, details }) : undefined;
 }
 
+// Only classify the already-recognized, bounded local diagnostic contract.
+function passiveSshFailure(error: unknown, target: SshTarget): PassiveSshResult {
+	if (error instanceof SshAgentUnavailable) return { kind: "local-not-ready" };
+	if (!(error instanceof SshDiagnostic)) return { kind: "unverified" };
+	const { stage, details } = error.failure;
+	if (stage === "ssh-keygen" || details === "Host key verification failed.") return { kind: "host-key-rejected" };
+	if (details === `${target.user}@${target.host}: Permission denied (publickey).`) return { kind: "auth-rejected" };
+	const timedOut = `Connection to ${target.host} port ${target.port} timed out`;
+	const unanswered = [
+		timedOut, `Connection timed out during banner exchange\n${timedOut}`,
+		...["Operation timed out", "Connection timed out", "Connection refused", "No route to host", "Network is unreachable"].map(reason =>
+			`ssh: connect to host ${target.host} port ${target.port}: ${reason}`),
+		...["nodename nor servname provided, or not known", "Name or service not known", "Temporary failure in name resolution"].map(reason =>
+			`ssh: Could not resolve hostname ${target.host}: ${reason}`),
+	];
+	return { kind: unanswered.includes(details) ? "unanswered" : "unverified" };
+}
+
 async function readSnapshotInvocation(target: SshTarget, invocation: ReturnType<typeof snapshotInvocation>, invoke = execute) {
 	const { keyCheck, options, args, knownHosts } = invocation;
 	if (!options.env.SSH_AUTH_SOCK) throw new SshAgentUnavailable("SSH agent unavailable");
@@ -200,7 +224,7 @@ function streamInvocation(target: SshTarget, operation: "terminal" | "endpoint" 
 	};
 }
 
-type TerminalCall = ReturnType<typeof terminalInvocation> & { shellInputStillCurrent?: () => boolean; plainShellStillCurrent?: () => boolean };
+type TerminalCall = ReturnType<typeof terminalInvocation> & { shellInputStillCurrent?: () => boolean; plainShellStillCurrent?: () => boolean; healthAllowsFrame?: (frame: string) => boolean; healthBinding?: PassiveSshBinding; onHealthRetired?: (notice: SshTerminalRetirement) => void };
 
 // A process that could not start failed the way ssh reports it.
 export function terminalProcess(child: Pick<ChildProcess, "stdin" | "stdout" | "kill" | "on">): TerminalProcess {
@@ -292,7 +316,7 @@ const hostIdPattern = /^h_[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const catalogTarget = ({ host, port, user, profile }: SshCatalogEntry): SshTarget => ({ host, port, user, ...(profile !== undefined && { profile }) });
 const validLabel = (label: unknown): label is string | undefined => label === undefined || (typeof label === "string" && label.trim() === label && label.length <= 128 && !/[\p{Cc}\p{Cf}]/u.test(label));
 
-export function createSshBridge(run = readViaSsh, catalog?: SharedSshCatalog, localIdentity?: () => Promise<string | null>, autoRun = readAutoViaSsh) {
+export function createSshBridge(run = readViaSsh, catalog?: SharedSshCatalog, localIdentity?: () => Promise<string | null>, autoRun = readAutoViaSsh, clock = () => performance.now()) {
 	// Catalog owns the durable pins. Each in-memory connection has its own generation
 	// and exact target, independently of another host with the same project/session IDs.
 	const pins = new Map<string, string>();
@@ -301,8 +325,11 @@ export function createSshBridge(run = readViaSsh, catalog?: SharedSshCatalog, lo
 	const generations = new Map<string, number>();
 	const failures = new Map<string, SshHostFailure>();
 	const busy = new Set<string>();
+	const passiveBusy = new Set<string>();
+	type HealthRecord = { target: SshTarget; health: PassiveSshHealth; lastResult?: PassiveSshResult };
+	const healthByTarget = new Map<string, HealthRecord>();
 	let sequence = 0;
-	const invalidate = (key: string) => { generations.set(key, ++sequence); selections.delete(key); failures.delete(key); };
+	const invalidate = (key: string) => { generations.set(key, ++sequence); selections.delete(key); failures.delete(key); healthByTarget.delete(key); };
 	const disconnect = (target?: unknown) => {
 		if (target === undefined) { for (const key of generations.keys()) invalidate(key); return; }
 		if (isTrustedSshTarget(target)) { invalidate(targetKey(target)); invalidate(autoKey(target)); }
@@ -310,6 +337,35 @@ export function createSshBridge(run = readViaSsh, catalog?: SharedSshCatalog, lo
 	const cancelAuto = (target: unknown) => { if (isTrustedSshAutoRequest(target)) invalidate(autoKey(target)); };
 	const pin = (target: unknown) => (isTrustedSshTarget(target) ? pins.get(pinKey(target)) ?? null : null);
 	const getFailure = (target: unknown) => isTrustedSshTarget(target) ? failures.get(targetKey(target)) ?? null : null;
+	const healthFor = (target: unknown) => {
+		if (!isTrustedSshTarget(target)) return null;
+		const key = targetKey(target), record = healthByTarget.get(key);
+		return record && selections.has(key) && record.target.host === target.host && record.target.user === target.user &&
+			record.target.port === target.port && record.target.profile === target.profile && record.health.binding.hostId === pin(target) &&
+			record.health.binding.epoch === generations.get(key) ? record : null;
+	};
+	const newActionAllowed = (target: unknown) => {
+		const record = healthFor(target);
+		return !!record && !passiveSshBlocksNewAction(record.health);
+	};
+	const existingInputAllowed = (target: unknown, binding: PassiveSshBinding) => {
+		const record = healthFor(target);
+		if (!record || record.health.binding.hostId !== binding.hostId || record.health.binding.targetKey !== binding.targetKey ||
+			record.health.binding.epoch !== binding.epoch || passiveSshBlocksExistingHumanInput(record.health)) return false;
+		if (record.health.phase === "connected") return true;
+		// A stale answering label is not a permanent permission: the trusted
+		// clock and actual latest inbound frame must still be recent at send.
+		const now = clock(), last = record.health.lastTrafficAt;
+		return last !== undefined && Number.isFinite(now) && now >= Math.max(last, record.health.lastEvidenceAt) &&
+			now - last < SSH_RECENT_TRAFFIC_MS;
+	};
+	const noteExistingTraffic = (target: unknown, binding: PassiveSshBinding) => {
+		if (!isTrustedSshTarget(target)) return;
+		const record = healthFor(target);
+		if (!record) return;
+		const health = acknowledgeExistingSshTraffic(record.health, binding, clock());
+		if (health !== record.health) healthByTarget.set(targetKey(target), { ...record, health });
+	};
 	const list = async (onInvalidated?: (key: string) => void, onPinChanged?: (target: SshTarget) => void) => {
 		if (!catalog) return null;
 		try {
@@ -349,7 +405,7 @@ export function createSshBridge(run = readViaSsh, catalog?: SharedSshCatalog, lo
 	// Both explicit and Auto reads share one endpoint lock. Auto never writes
 	// a pin, selection or catalog target until two snapshots agree on a concrete
 	// profile (one for saved concrete targets, whose pin is already durable).
-	const readRequest = async (request: unknown, requestedHostId?: unknown, label?: unknown, onSettled?: (key: string) => void): Promise<SshAutoReply | null> => {
+	const readRequest = async (request: unknown, requestedHostId?: unknown, label?: unknown, onSettled?: (key: string) => void): Promise<SshBoundReply | null> => {
 		const automatic = isTrustedSshAutoRequest(request);
 		if ((!automatic && !isTrustedSshTarget(request)) || !validLabel(label) || (requestedHostId !== undefined && (typeof requestedHostId !== "string" || !hostIdPattern.test(requestedHostId)))) return null;
 		const identityKey = pinKey(request as SshTarget);
@@ -365,8 +421,9 @@ export function createSshBridge(run = readViaSsh, catalog?: SharedSshCatalog, lo
 		const candidateKeys = automatic ? [targetKey(autoConcrete(request, "pilot")), targetKey(autoConcrete(request, "windows-pilot"))] : [requestKey];
 		for (const key of candidateKeys) if (key !== requestKey) invalidate(key);
 		const connection = generations.get(requestKey);
-		const active = () => generations.get(requestKey) === connection;
-		const fail = (reason: SshHostFailure): SshAutoReply | null => {
+		const candidates = candidateKeys.map(key => [key, generations.get(key)] as const);
+		const active = () => generations.get(requestKey) === connection && candidates.every(([key, generation]) => generations.get(key) === generation);
+		const fail = (reason: SshHostFailure): Extract<SshBoundReply, { failure: SshHostFailure }> | null => {
 			if (!active()) return null;
 			failures.set(requestKey, reason);
 			return { failure: reason };
@@ -447,9 +504,12 @@ export function createSshBridge(run = readViaSsh, catalog?: SharedSshCatalog, lo
 			if (isLocalTarget(target)) delete data.shells;
 			if (target.profile !== "windows-pilot" || terminalReadOnlyFromEnv(process.env)) for (const shell of data.shells ?? []) delete shell.inputGeneration;
 			if (target.profile !== "pilot" || terminalReadOnlyFromEnv(process.env)) for (const session of data.sessions) delete session.interactive;
+			const health = verifiedSshHealth({ hostId: data.hostId, targetKey: key, epoch: generations.get(key)! }, clock());
+			if (!health) return fail("unverified");
 			selections.set(key, { sessions: structuredClone(data.sessions), shells: structuredClone(data.shells), endpointAgent: data.endpointAgent, taskProject: data.taskProject, autoOSFamily: requiredFamily });
+			healthByTarget.set(key, { target: { ...target }, health });
 			failures.delete(requestKey);
-			return { target, snapshot: data };
+			return { target, snapshot: data, ...(requiredFamily !== undefined && { autoOSFamily: requiredFamily }), health: { binding: { ...health.binding }, phase: health.phase, needsFreshVerification: health.needsFreshVerification } };
 		} catch { return fail("unverified"); }
 		finally {
 			busy.delete(identityKey);
@@ -462,22 +522,115 @@ export function createSshBridge(run = readViaSsh, catalog?: SharedSshCatalog, lo
 		const reply = await readRequest(target, requestedHostId, label, onSettled);
 		return reply && "snapshot" in reply ? reply.snapshot : null;
 	};
-	const readAuto = (target: unknown, requestedHostId?: unknown, label?: unknown, onSettled?: (key: string) => void) =>
-		isTrustedSshAutoRequest(target) ? readRequest(target, requestedHostId, label, onSettled) : Promise.resolve(null);
+	const readAuto = async (target: unknown, requestedHostId?: unknown, label?: unknown, onSettled?: (key: string) => void): Promise<SshAutoReply | null> => {
+		if (!isTrustedSshAutoRequest(target)) return null;
+		const reply = await readRequest(target, requestedHostId, label, onSettled);
+		return reply && "snapshot" in reply ? { target: reply.target, snapshot: reply.snapshot } : reply;
+	};
+	// Inert health-probe seam for an already selected, pinned, saved target.
+	// This is intentionally not an IPC handler or an authority-producing read.
+	// No selection/pin replacement, catalog refresh/register, grant changes,
+	// or relay operation. The caller must apply health policy separately.
+	const probeKnown = async (target: unknown, expectedHostId: unknown): Promise<PassiveSshResult | null> => {
+		if (!catalog || !isTrustedSshTarget(target) || typeof expectedHostId !== "string" || !hostIdPattern.test(expectedHostId)) return null;
+		const key = targetKey(target), identityKey = pinKey(target);
+		const selection = selections.get(key), generation = generations.get(key);
+		if (!selection || generation === undefined || pins.get(identityKey) !== expectedHostId || busy.has(identityKey) || passiveBusy.has(identityKey)) return null;
+		const active = () => selections.get(key) === selection && generations.get(key) === generation &&
+			pins.get(identityKey) === expectedHostId && !busy.has(identityKey);
+		// A person's explicit read keeps priority and the existing contract:
+		// it may invalidate this observation even while the bounded probe is in
+		// flight. A late observation cannot replace authority or a fresh result.
+		passiveBusy.add(identityKey);
+		const catalogState = async (): Promise<"current" | "changed" | "unavailable" | "superseded"> => {
+			let entries: SshCatalogEntry[];
+			try { entries = await catalog.list(); } catch { return active() ? "unavailable" : "superseded"; }
+			if (!active()) return "superseded";
+			if (!Array.isArray(entries) || entries.some(entry => !entry || !isTrustedSshTarget(catalogTarget(entry)))) return "unavailable";
+			const matching = entries.filter(entry => entry.hostId === expectedHostId || pinKey(catalogTarget(entry)) === identityKey);
+			if (matching.length !== 1) return "changed";
+			const entry = matching[0];
+			return entry.hostId === expectedHostId && targetKey(catalogTarget(entry)) === key && entry.host === target.host && entry.autoOSFamily === selection.autoOSFamily ? "current" : "changed";
+		};
+		const checkCatalog = (state: Awaited<ReturnType<typeof catalogState>>): PassiveSshResult | null =>
+			state === "unavailable" ? { kind: "local-not-ready" } : state === "changed" ? { kind: "identity-mismatch" } : null;
+		try {
+			const before = await catalogState();
+			if (!active()) return null;
+			if (before !== "current") return checkCatalog(before);
+			let outcome: PassiveSshResult;
+			try {
+				const raw = await run(target);
+				if (!active()) return null;
+				try {
+					const snapshot = verifiedSnapshot(raw);
+					const family = target.profile === "pilot" ? "unix" : target.profile === "windows-pilot" ? "windows" : undefined;
+					outcome = snapshot.hostId === expectedHostId && (!selection.autoOSFamily || snapshot.osFamily === selection.autoOSFamily) && (!family || !snapshot.osFamily || snapshot.osFamily === family) ? { kind: "verified", hostId: expectedHostId } : { kind: "identity-mismatch" };
+				} catch { outcome = { kind: "unverified" }; }
+			} catch (error) {
+				if (!active()) return null;
+				outcome = passiveSshFailure(error, target);
+			}
+			if (localIdentity && outcome.kind === "verified") {
+				let local: string | null;
+				try { local = await localIdentity(); } catch { local = null; }
+				if (!active()) return null;
+				if (local === null) outcome = { kind: "local-not-ready" };
+				else if (local === expectedHostId) outcome = { kind: "identity-mismatch" };
+			}
+			const after = await catalogState();
+			if (!active() || after === "superseded") return null;
+			if (after === "changed") return { kind: "identity-mismatch" };
+			// A definitive remote refusal must not be hidden by a local catalog
+			// outage while unwinding. Other outcomes require the exact saved row.
+			if (["host-key-rejected", "auth-rejected", "identity-mismatch", "unverified"].includes(outcome.kind)) return outcome;
+			return after === "current" ? outcome : checkCatalog(after);
+		} finally { passiveBusy.delete(identityKey); }
+	};
+	// Health reducer applies evidence only to the same exact accepted
+	// selection. A passive success never refreshes that selection/grant.
+	const checkHealth = async (target: unknown, expectedHostId: unknown, visible: boolean) => {
+		if (!catalog || !isTrustedSshTarget(target) || typeof expectedHostId !== "string" ||
+			pin(target) !== expectedHostId) return null;
+		const key = targetKey(target), current = healthFor(target);
+		if (!current) return null;
+		const begin = beginPassiveSshCheck(current.health, clock(), visible);
+		if (!begin) return null;
+		healthByTarget.set(key, { ...current, health: begin.health });
+		let outcome: PassiveSshResult | null;
+		try { outcome = await probeKnown(target, expectedHostId); } catch { outcome = { kind: "unverified" }; }
+		const latest = healthFor(target);
+		if (!latest || latest.health.inFlight !== begin.ticket) return null;
+		const now = clock();
+		if (!outcome) {
+			// A foreground/duplicate skip is not a failed remote check.
+			healthByTarget.set(key, { ...latest, health: { ...latest.health, inFlight: undefined,
+				nextCheckAt: Number.isFinite(now) && now >= latest.health.lastEvidenceAt ? now + SSH_MISSED_CHECK_RETRY_MS : undefined } });
+			return null;
+		}
+		const settled = settlePassiveSshCheck(latest.health, begin.ticket, outcome, now);
+		if (settled.health === latest.health) {
+			healthByTarget.set(key, { ...latest, health: { ...latest.health, phase: "local-not-ready", inFlight: undefined, nextCheckAt: undefined, needsFreshVerification: true }, lastResult: { kind: "local-not-ready" } });
+			return null;
+		}
+		const record = { ...latest, health: settled.health, lastResult: outcome };
+		healthByTarget.set(key, record);
+		return { record, closeLocalRelay: settled.closeLocalRelay };
+	};
 	const sessionFor = (target: SshTarget, worker: string) => selections.get(targetKey(target))?.sessions.find(s => s.id === worker);
 	const shellDescriptorFor = (target: SshTarget, id: string) => !isLocalTarget(target) ? selections.get(targetKey(target))?.shells?.find(s => s.id === id) : undefined;
 	const shellFor = (target: SshTarget, id: string) => !!shellDescriptorFor(target, id);
 	const endpoint = (target: unknown, hostId: string, request: EndpointRequest, launch = openTerminal) => {
 		if (!isLocalTarget(target)) return null;
 		const key = targetKey(target), current = selections.get(key);
-		if (current?.endpointAgent !== "claude-code" || pin(target) !== hostId || terminalReadOnlyFromEnv(process.env)) return null;
-		return endpointViaSsh(target, hostId, request, () => current === selections.get(key), launch);
+		if (current?.endpointAgent !== "claude-code" || pin(target) !== hostId || !newActionAllowed(target) || terminalReadOnlyFromEnv(process.env)) return null;
+		return endpointViaSsh(target, hostId, request, () => current === selections.get(key) && newActionAllowed(target), launch);
 	};
 	let starting = false;
 	const task = async (target: unknown, hostId: string, projectId: string, requestId: string, launch = openTerminal): Promise<SshTaskReply | null> => {
 		if (!isLocalTarget(target)) return null;
 		const key = targetKey(target), current = selections.get(key);
-		if (starting || !current?.taskProject || current.taskProject !== projectId || pin(target) !== hostId || terminalReadOnlyFromEnv(process.env) || typeof requestId !== "string" || !/^[a-zA-Z0-9_-]{1,100}$/.test(requestId)) return null;
+		if (starting || !current?.taskProject || current.taskProject !== projectId || pin(target) !== hostId || !newActionAllowed(target) || terminalReadOnlyFromEnv(process.env) || typeof requestId !== "string" || !/^[a-zA-Z0-9_-]{1,100}$/.test(requestId)) return null;
 		starting = true;
 		const call = streamInvocation(target, "task", { expectHost: hostId, projectId, requestId });
 		let child: TerminalProcess;
@@ -491,7 +644,7 @@ export function createSshBridge(run = readViaSsh, catalog?: SharedSshCatalog, lo
 			let buffer = "";
 			for await (const chunk of child.stdout) {
 				buffer += chunk;
-				if (Buffer.byteLength(buffer) > sendLimit || current !== selections.get(key)) return null;
+				if (Buffer.byteLength(buffer) > sendLimit || current !== selections.get(key) || !newActionAllowed(target)) return null;
 				if (!buffer.includes("\n")) continue;
 				const reply = JSON.parse(buffer);
 				if (reply.hostId !== hostId || reply.projectId !== projectId) return null;
@@ -502,7 +655,7 @@ export function createSshBridge(run = readViaSsh, catalog?: SharedSshCatalog, lo
 		finally { clearTimeout(timeout); child.kill(); starting = false; }
 		return null;
 	};
-	return { read, readAuto, cancelAuto, list, forget, getFailure, pin, sessionFor, shellFor, shellDescriptorFor, endpoint, task, disconnect };
+	return { read, readAuto, cancelAuto, readRequest, probeKnown, checkHealth, healthFor, newActionAllowed, existingInputAllowed, noteExistingTraffic, list, forget, getFailure, pin, sessionFor, shellFor, shellDescriptorFor, endpoint, task, disconnect };
 }
 
 export function createSshReader(run = readViaSsh) {
@@ -512,7 +665,7 @@ export function createSshReader(run = readViaSsh) {
 // One SSH process at a time carries one session's terminal frames to the shell.
 export function createSshTerminal(launch = openTerminal) {
 	let next = 0;
-	let live: { id: number; child: TerminalProcess; connectionKey: string; readOnlySession?: string; interactiveSession?: RemoteInputTarget; shellInputSession?: RemoteShellInput; ready?: boolean; shellOpenSent?: boolean; shellOpened?: boolean; shellClosed?: boolean; shellExpiresAt?: number; shellInputStillCurrent?: () => boolean; plainShell?: { stillCurrent: () => boolean; deliver: (frame: string | null, sshFailed?: boolean) => void } } | null = null;
+	let live: { id: number; child: TerminalProcess; connectionKey: string; readOnlySession?: string; interactiveSession?: RemoteInputTarget; shellInputSession?: RemoteShellInput; ready?: boolean; shellOpenSent?: boolean; shellOpened?: boolean; shellClosed?: boolean; shellExpiresAt?: number; shellInputStillCurrent?: () => boolean; plainShell?: { stillCurrent: () => boolean; deliver: (frame: string | null, sshFailed?: boolean) => void }; healthAllowsFrame?: (frame: string) => boolean; healthBinding?: PassiveSshBinding; onHealthRetired?: (notice: SshTerminalRetirement) => void } | null = null;
 	const stop = (child: TerminalProcess) => {
 		child.stdin?.end();
 		child.kill();
@@ -526,10 +679,12 @@ export function createSshTerminal(launch = openTerminal) {
 			plainShell.deliver(null);
 		},
 		connect(call: TerminalCall, deliver: (frame: string | null, sshFailed?: boolean) => void): number {
-			const child = launch(call);
+			// The health callback is local-only; keep the exact subprocess invocation unchanged.
+			const { healthAllowsFrame, healthBinding, onHealthRetired, ...invocation } = call;
+			const child = launch(invocation);
 			const id = ++next;
 			if (live) stop(live.child);
-			live = { id, child, connectionKey: call.connectionKey, readOnlySession: call.readOnlySession, interactiveSession: call.interactiveSession, shellInputSession: call.shellInputSession, shellExpiresAt: call.shellInputSession ? Date.now() + 60 * 60_000 : undefined, shellInputStillCurrent: call.shellInputStillCurrent, plainShell: call.plainShellStillCurrent ? { stillCurrent: call.plainShellStillCurrent, deliver } : undefined };
+			live = { id, child, connectionKey: call.connectionKey, readOnlySession: call.readOnlySession, interactiveSession: call.interactiveSession, shellInputSession: call.shellInputSession, shellExpiresAt: call.shellInputSession ? Date.now() + 60 * 60_000 : undefined, shellInputStillCurrent: call.shellInputStillCurrent, plainShell: call.plainShellStillCurrent ? { stillCurrent: call.plainShellStillCurrent, deliver } : undefined, healthAllowsFrame, healthBinding, onHealthRetired };
 			if (!child.stdin || !child.stdout) {
 				live = null;
 				stop(child);
@@ -582,7 +737,7 @@ export function createSshTerminal(launch = openTerminal) {
 			return id;
 		},
 		send: (id: number, frame: string, fromShell: boolean) => {
-			if (!fromShell || live?.id !== id || frame.length > sendLimit || /[\r\n]/.test(frame)) return;
+			if (!fromShell || live?.id !== id || frame.length > sendLimit || /[\r\n]/.test(frame) || (live.healthAllowsFrame && !live.healthAllowsFrame(frame))) return;
 			// The pilot wrapper is read-only on the host. Also reject input
 			// frames here, even from a compromised or stale renderer.
 			if (live.shellInputSession) {
@@ -634,6 +789,17 @@ export function createSshTerminal(launch = openTerminal) {
 		closeInteractive: (target?: unknown) => {
 			if (live?.interactiveSession && (target === undefined || isTrustedSshTarget(target) && live.connectionKey === targetKey(target))) { const child = live.child; live = null; stop(child); }
 		},
+		closeForHealth: (binding: PassiveSshBinding, reason: SshTerminalRetirement["reason"]) => {
+			const current = live, owned = current?.healthBinding;
+			if (!current || !owned || current.connectionKey !== binding.targetKey ||
+				owned.hostId !== binding.hostId || owned.targetKey !== binding.targetKey || owned.epoch !== binding.epoch) return false;
+			// Retire the exact local attachment before stopping its SSH child.
+			// Late stream EOF/exit cannot deliver a second or remote exit event.
+			live = null;
+			stop(current.child);
+			current.onHealthRetired?.({ kind: "local-health-retired", binding: { ...owned }, attachmentId: current.id, reason });
+			return true;
+		},
 		closeConnection: (target?: unknown) => {
 			if (live && (target === undefined || isTrustedSshTarget(target) && live.connectionKey === targetKey(target))) { const child = live.child; live = null; stop(child); }
 		},
@@ -649,7 +815,7 @@ export function createSshTerminal(launch = openTerminal) {
 export function registerSshRead(
 	ipc: IpcMain,
 	shell: () => WebContents | null,
-	{ read, readAuto, cancelAuto, list, forget, getFailure, pin, sessionFor, shellFor, shellDescriptorFor, endpoint, task, disconnect }: ReturnType<typeof createSshBridge> = createSshBridge(),
+	{ read, readAuto, cancelAuto, readRequest, checkHealth, healthFor, newActionAllowed, existingInputAllowed, noteExistingTraffic, list, forget, getFailure, pin, sessionFor, shellFor, shellDescriptorFor, endpoint, task, disconnect }: ReturnType<typeof createSshBridge> = createSshBridge(),
 	terminal = createSshTerminal(),
 	confirmShellInput: (target: SshTarget) => Promise<boolean> = async () => false,
 ) {
@@ -659,9 +825,13 @@ export function registerSshRead(
 	type ShellOwner = { sender: WebContents; frame: IpcMainEvent["senderFrame"]; epoch: number };
 	const ownerEpoch = new WeakMap<WebContents, number>();
 	const autoOwners = new Map<string, { request: SshAutoRequest; owner: ShellOwner }>();
+	const boundOwners = new Map<string, { binding: PassiveSshBinding; target: SshTarget; owner: ShellOwner }>();
+	const pendingBoundReads = new Map<string, { target: SshTarget; owner: ShellOwner }>();
 	let consent: { key: string; shell: string; generation: string; hostId: string; expiresAt: number; owner: ShellOwner } | undefined;
 	let warning: { key: string; request: number; owner: ShellOwner } | undefined;
 	let activeShellOwner: { key: string; owner: ShellOwner } | undefined;
+	let activeRelayOwner: { id: number; owner: ShellOwner } | undefined;
+	let lastHealthRetirement: { notice: SshTerminalRetirement; owner: ShellOwner } | undefined;
 	let consentSequence = 0;
 	const ownerCurrent = (owner: ShellOwner) => shell() === owner.sender && !owner.sender.isDestroyed() &&
 		owner.sender.mainFrame === owner.frame && ownerEpoch.get(owner.sender) === owner.epoch;
@@ -675,9 +845,23 @@ export function registerSshRead(
 					cancelAuto(pending.request);
 					autoOwners.delete(key);
 				}
+				for (const [key, pending] of pendingBoundReads) if (pending.owner.sender === sender) {
+					disconnect(pending.target);
+					pendingBoundReads.delete(key);
+				}
+				for (const [key, bound] of boundOwners) if (bound.owner.sender === sender) {
+					const current = healthFor(bound.target);
+					if (current && sameSshHealthBinding(current.health.binding, bound.binding)) disconnect(bound.target);
+					boundOwners.delete(key);
+				}
+				if (activeRelayOwner?.owner.sender === sender) {
+					terminal.close(activeRelayOwner.id, true);
+					activeRelayOwner = undefined;
+				}
 				if (consent?.owner.sender === sender) consent = undefined;
 				if (warning?.owner.sender === sender) { warning = undefined; ++consentSequence; }
 				if (activeShellOwner?.owner.sender === sender) { activeShellOwner = undefined; terminal.closeShellInput(); }
+				if (lastHealthRetirement?.owner.sender === sender) lastHealthRetirement = undefined;
 			};
 			// A frame object may survive navigation; never inherit a prior consent
 			// across reload, renderer loss, or destruction of the warning's owner.
@@ -697,7 +881,7 @@ export function registerSshRead(
 		terminal.closeShellInput(target);
 	};
 	ipc.handle("local-ssh:shell-input-authorize", async (event, target: unknown, alias: unknown, ...extra) => {
-		if (extra.length || !fromShell(event) || !event.senderFrame || warning || !isTrustedSshTarget(target) || target.profile !== "windows-pilot" || !isQaShellId(alias) || terminalReadOnlyFromEnv(process.env)) return false;
+		if (extra.length || !fromShell(event) || !event.senderFrame || warning || !isTrustedSshTarget(target) || !newActionAllowed(target) || target.profile !== "windows-pilot" || !isQaShellId(alias) || terminalReadOnlyFromEnv(process.env)) return false;
 		const key = targetKey(target), hostId = pin(target), descriptor = shellDescriptorFor(target, alias);
 		if (!hostId || !descriptor || !isShellInputGeneration(descriptor.inputGeneration)) return false;
 		const generation = descriptor.inputGeneration;
@@ -706,7 +890,7 @@ export function registerSshRead(
 		const owner = captureOwner(event);
 		warning = { key, request, owner };
 		try {
-			if (!await confirmShellInput(target) || warning?.request !== request || !ownerCurrent(owner) || pin(target) !== hostId || shellDescriptorFor(target, alias) !== descriptor || descriptor.inputGeneration !== generation) return false;
+			if (!await confirmShellInput(target) || warning?.request !== request || !ownerCurrent(owner) || !newActionAllowed(target) || pin(target) !== hostId || shellDescriptorFor(target, alias) !== descriptor || descriptor.inputGeneration !== generation) return false;
 			consent = { key, shell: alias, generation, hostId, expiresAt: Date.now() + 15_000, owner };
 			return true;
 		} catch { return false; }
@@ -721,7 +905,23 @@ export function registerSshRead(
 		terminal.closeInteractive(target);
 		return read(target, expectedHostId, label, terminal.revalidatePlainShell);
 	});
-	ipc.handle("local-ssh:read-auto", async (event, target, expectedHostId, label, ...extra) => {
+	ipc.handle("local-ssh:read-bound", async (event, target, expectedHostId, label, ...extra) => {
+		if (extra.length || !fromShell(event) || !event.senderFrame || !isTrustedSshTarget(target)) return null;
+		const key = targetKey(target);
+		if (pendingBoundReads.has(key)) return null;
+		const pending = { target, owner: captureOwner(event) };
+		pendingBoundReads.set(key, pending);
+		cancelShellInput(target);
+		terminal.closeInteractive(target);
+		try {
+			const result = await readRequest(target, expectedHostId, label, terminal.revalidatePlainShell);
+			if (pendingBoundReads.get(key) !== pending || !ownerCurrent(pending.owner) || !result || !("snapshot" in result)) return null;
+			if (!healthFor(target) || !sameSshHealthBinding(healthFor(target)!.health.binding, result.health.binding)) return null;
+			boundOwners.set(key, { binding: result.health.binding, target: result.target, owner: pending.owner });
+			return result;
+		} finally { if (pendingBoundReads.get(key) === pending) pendingBoundReads.delete(key); }
+	});
+	const readAutoIpc = async (bound: boolean, event: Parameters<Parameters<IpcMain["handle"]>[1]>[0], target: unknown, expectedHostId: unknown, label: unknown, ...extra: unknown[]) => {
 		if (extra.length || !fromShell(event) || !event.senderFrame || !isTrustedSshAutoRequest(target)) return null;
 		const key = autoKey(target);
 		if (autoOwners.has(key)) return null;
@@ -733,12 +933,21 @@ export function registerSshRead(
 				cancelShellInput(concrete);
 				terminal.closeInteractive(concrete);
 			}
-			const reading = readAuto(target, expectedHostId, label, terminal.revalidatePlainShell);
+			const reading = bound ? readRequest(target, expectedHostId, label, terminal.revalidatePlainShell) : readAuto(target, expectedHostId, label, terminal.revalidatePlainShell);
 			for (const profile of ["pilot", "windows-pilot"] as const) terminal.revalidatePlainShell(targetKey(autoConcrete(target, profile)));
 			const result = await reading;
-			return autoOwners.get(key) === pending && ownerCurrent(pending.owner) ? result : null;
+			if (autoOwners.get(key) !== pending || !ownerCurrent(pending.owner)) return null;
+			if (bound && result && "snapshot" in result && "health" in result) {
+				const view = readSshHealthView(result.health);
+				const fresh = healthFor(result.target);
+				if (!view || !fresh || !sameSshHealthBinding(fresh.health.binding, view.binding)) return null;
+				boundOwners.set(view.binding.targetKey, { binding: view.binding, target: result.target, owner: pending.owner });
+			}
+			return result;
 		} finally { if (autoOwners.get(key) === pending) autoOwners.delete(key); }
-	});
+	};
+	ipc.handle("local-ssh:read-auto", (event, target, expectedHostId, label, ...extra) => readAutoIpc(false, event, target, expectedHostId, label, ...extra));
+	ipc.handle("local-ssh:read-auto-bound", (event, target, expectedHostId, label, ...extra) => readAutoIpc(true, event, target, expectedHostId, label, ...extra));
 	ipc.on("local-ssh:cancel-auto", (event, target, ...extra) => {
 		if (!extra.length && fromShell(event) && isTrustedSshAutoRequest(target)) {
 			const key = autoKey(target), pending = autoOwners.get(key);
@@ -747,6 +956,50 @@ export function registerSshRead(
 				autoOwners.delete(key);
 			}
 		}
+	});
+	// This local main-process IPC is deliberately not exposed by preload or
+	// a renderer timer in this slice. It cannot register a target, grant
+	// permission or adopt a passive snapshot.
+	const healthView = (target: unknown, expected: unknown) => {
+		if (!expected || typeof expected !== "object") return null;
+		const binding = readSshHealthView({ binding: expected, phase: "connected", needsFreshVerification: false })?.binding;
+		if (!binding) return null;
+		const record = healthFor(target);
+		if (!record || !sameSshHealthBinding(record.health.binding, binding)) return null;
+		const { phase, needsFreshVerification } = record.health;
+		return { binding: { ...binding }, phase, needsFreshVerification,
+			...(record.lastResult && record.lastResult.kind !== "verified" && { failure: record.lastResult.kind }) };
+	};
+	const ownerHealthView = (event: Pick<IpcMainEvent, "sender" | "senderFrame">, target: unknown, expected: unknown) => {
+		const view = healthView(target, expected);
+		const bound = view && boundOwners.get(view.binding.targetKey);
+		return view && bound && sameSshHealthBinding(bound.binding, view.binding) && bound.owner.sender === event.sender && bound.owner.frame === event.senderFrame && ownerCurrent(bound.owner) ? view : null;
+	};
+	ipc.handle("local-ssh:health", (event, target, expected, ...extra) =>
+		extra.length || !fromShell(event) ? null : ownerHealthView(event, target, expected));
+	ipc.handle("local-ssh:health-check", async (event, target, expected, ...extra) => {
+		if (extra.length || !fromShell(event) || !event.senderFrame || !isTrustedSshTarget(target)) return null;
+		const view = ownerHealthView(event, target, expected);
+		if (!view) return null;
+		const requester = captureOwner(event);
+		const owner = event.sender.getOwnerBrowserWindow();
+		const visible = !!owner && !owner.isDestroyed() && owner.isVisible() && !owner.isMinimized();
+		const result = await checkHealth(target, view.binding.hostId, visible);
+		if (result && healthFor(target) === result.record) {
+			const key = targetKey(target);
+			if (result.record.health.needsFreshVerification) {
+				// Do not permit a delayed warning/unused consent to authorize
+				// a new stream. Existing authorized relay is kept during grace.
+				if (consent?.key === key) consent = undefined;
+				if (warning?.key === key) { warning = undefined; ++consentSequence; }
+			}
+			if (result.closeLocalRelay) {
+				const reason = result.record.health.phase === "unreachable" ? "unreachable" : "refused";
+				if (terminal.closeForHealth(result.record.health.binding, reason) && activeShellOwner?.key === key) activeShellOwner = undefined;
+			}
+		}
+		if (!ownerCurrent(requester)) return null;
+		return ownerHealthView(event, target, view.binding);
 	});
 	ipc.handle("local-ssh:catalog", (event, ...extra) => extra.length || !fromShell(event) ? null : list(terminal.revalidatePlainShell, target => {
 		cancelShellInput(target);
@@ -768,10 +1021,19 @@ export function registerSshRead(
 		extra.length || !fromShell(event) ? null : endpoint(target, hostId, request));
 	ipc.handle("local-ssh:task", (event, target, hostId, projectId, requestId, ...extra) =>
 		extra.length || !fromShell(event) ? null : task(target, hostId, projectId, requestId));
-	ipc.handle("local-ssh:terminal", (event, target: unknown, session, mode, ...extra) => {
+	ipc.handle("local-ssh:terminal", (event, target: unknown, session, mode, expectedBinding?: unknown, ...extra) => {
 		// The host relay bounds the session id the same way.
 		if (extra.length || !fromShell(event) || typeof session !== "string" || session.length > sessionLimit
-			|| !sessionId.test(session) || !isTrustedSshTarget(target)) return null;
+			|| !sessionId.test(session) || !isTrustedSshTarget(target) || !event.senderFrame || !newActionAllowed(target)) return null;
+		const healthBinding = healthFor(target)?.health.binding;
+		if (!healthBinding) return null;
+		const bound = boundOwners.get(healthBinding.targetKey);
+		// If the accepted selection was read with bound IPC, every new
+		// attachment must prove that exact independently held receipt.
+		if (expectedBinding !== undefined || bound && sameSshHealthBinding(bound.binding, healthBinding)) {
+			if (!ownerHealthView(event, target, expectedBinding)) return null;
+		}
+		const relayOwner = captureOwner(event);
 		const expectHost = pin(target);
 		if (!expectHost || (mode !== undefined && mode !== "manual" && mode !== "shell" && mode !== "interactive" && mode !== "shell-input") || (mode === "manual" && !isLocalTarget(target))) return null;
 		const shell = mode === "shell" || mode === "shell-input";
@@ -799,13 +1061,41 @@ export function registerSshRead(
 		if (!shellInput) cancelShellInput();
 		let id = 0;
 		const plainShellStillCurrent = mode === "shell" ? () => pin(target) === expectHost && shellFor(target, session) : undefined;
-		const call = { ...terminalInvocation(target, session, expectHost, manual, shell, interactive, shellInput), ...(shellInputStillCurrent && { shellInputStillCurrent }), ...(plainShellStillCurrent && { plainShellStillCurrent }) };
+		const healthAllowsFrame = (frame: string) => {
+			if (!ownerCurrent(relayOwner)) return false;
+			const current = healthFor(target)?.health;
+			if (current && current.binding.hostId === healthBinding.hostId && current.binding.targetKey === healthBinding.targetKey &&
+				current.binding.epoch === healthBinding.epoch && !passiveSshBlocksNewAction(current)) return true;
+			try {
+				const value = JSON.parse(frame);
+				// A stale relay may still receive, close and answer liveness;
+				// only independently still-valid human data on its exact
+				// answering connection is admitted. No queue or replay.
+				if (value.ch === "system" && value.type === "ping") return true;
+				if (value.ch !== "terminal" || value.id !== session) return false;
+				if (value.type === "close") return true;
+				return value.type === "data" && typeof value.data === "string" && /^[A-Za-z0-9+/]+={0,2}$/.test(value.data) &&
+					existingInputAllowed(target, healthBinding);
+			} catch { return false; }
+		};
+		const onHealthRetired = (notice: SshTerminalRetirement) => {
+			if (!ownerCurrent(relayOwner) || notice.attachmentId !== id) return;
+			// One metadata receipt bridges the IPC listener-install race. It
+			// never contains input, output or a remote status/exit claim.
+			lastHealthRetirement = { notice, owner: relayOwner };
+			event.sender.send(`local-ssh:terminal:${id}`, null, false, notice);
+		};
+		const call = { ...terminalInvocation(target, session, expectHost, manual, shell, interactive, shellInput), healthAllowsFrame, healthBinding, onHealthRetired, ...(shellInputStillCurrent && { shellInputStillCurrent }), ...(plainShellStillCurrent && { plainShellStillCurrent }) };
 		if (interactive && selected) delete selected.interactive; // no reconnect or replay of this grant
 		// Consume the launch action once. Reconnects can only attach to the
 		// generation returned by this host, even if the SSH stream drops.
 		if (manual) manual.start = false;
 		let awaitingReady = !!manual || !!interactive || !!shellInput;
+		let boundReady = !awaitingReady;
+		let trafficOpened = false;
+		lastHealthRetirement = undefined;
 		id = terminal.connect(call, (frame, sshFailed) => {
+			if (!ownerCurrent(relayOwner)) return;
 			if (awaitingReady && frame) {
 				awaitingReady = false;
 				try {
@@ -813,13 +1103,38 @@ export function registerSshRead(
 					if (first.ch === "system" && first.type === "ready" && typeof first.generation === "string"
 						&& ((manual && /^manual-claude-[a-zA-Z0-9_-]{1,100}$/.test(first.generation)) || (interactive && first.generation === interactive.generation) || (shellInput && first.generation === shellInput.generation))) {
 						if (manual) manual.generation = first.generation;
+						boundReady = true;
 					} else if (first.ch !== "terminal" || first.type !== "error") frame = null;
 				} catch { frame = null; }
 				if (frame === null) terminal.close(id, true);
 			}
+			// Only actual inbound data after the exact ready/open receipt
+			// counts as existing traffic, not a local ping, arbitrary line,
+			// cached output or a remote error. Never log frame content.
+			if (boundReady && frame) {
+				try {
+					const value = JSON.parse(frame);
+					if (value.ch === "terminal" && value.id === session) {
+						if (value.type === "opened") trafficOpened = true;
+						else if (trafficOpened && value.type === "data" && typeof value.data === "string" && /^[A-Za-z0-9+/]+={0,2}$/.test(value.data)) {
+							noteExistingTraffic(target, healthBinding);
+						} else if (["error", "exit", "exited", "closed"].includes(value.type)) trafficOpened = false;
+					}
+				} catch { /* malformed output is not health evidence */ }
+			}
 			if (!event.sender.isDestroyed()) event.sender.send(`local-ssh:terminal:${id}`, frame, sshFailed);
 		});
+		if (id !== null) activeRelayOwner = { id, owner: relayOwner };
 		return id;
+	});
+	// onFrame subscribes after open's async reply; a health closure may
+	// already have occurred. Read only the single exact current-owner
+	// retirement receipt. A new relay or owner epoch discards it.
+	ipc.handle("local-ssh:terminal-retirement", (event, id, ...extra) => {
+		const last = lastHealthRetirement;
+		return extra.length || !fromShell(event) || !last || !Number.isSafeInteger(id) ||
+			id !== last.notice.attachmentId || last.owner.sender !== event.sender || last.owner.frame !== event.senderFrame ||
+			!ownerCurrent(last.owner) ? null : last.notice;
 	});
 	ipc.on("local-ssh:terminal:send", (event, id, frame) => {
 		if (typeof id === "number" && typeof frame === "string") terminal.send(id, frame, fromShell(event));

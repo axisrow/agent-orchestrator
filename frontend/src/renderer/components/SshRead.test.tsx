@@ -19,7 +19,7 @@ const hostId="h_01234567-1234-1234-1234-123456789abc";
 const shellId="qa-shell-"+"a".repeat(64);
 const target:SshTarget={host:"192.0.2.10",port:22,user:"fixture",profile:"windows-pilot"};
 const snapshot:HostSnapshot={hostId,apiVersion:1,projects:[],sessions:[],shells:[{id:shellId}]};
-afterEach(()=>{useSshRead.setState({current:null,saved:[],connections:{},failures:{},stale:{}});useSshHostView.setState({grouping:"project",collapsed:[]});navigate.mockClear();terminalState.state="connecting";vi.unstubAllGlobals();});
+afterEach(()=>{useSshRead.setState({current:null,saved:[],connections:{},failures:{},stale:{},healthViews:{}});useSshHostView.setState({grouping:"project",collapsed:[]});navigate.mockClear();terminalState.state="connecting";vi.unstubAllGlobals();});
 
 it("lists an explicitly selected standalone QA shell independently of sessions",()=>{
  useSshRead.setState({current:{target,snapshot,checkedAt:1}});
@@ -370,4 +370,66 @@ it("retires the still-active pane after a newer equal-time snapshot without inva
 	expect(await screen.findByTestId("ssh-xterm")).toBeInTheDocument();
 	expect(screen.getByText("Read-only view of this session's terminal. Typing is disabled.")).toBeInTheDocument();
 	expect(screen.queryByRole("button", { name: "Enable input" })).not.toBeInTheDocument();
+});
+
+const healthBinding = { hostId, targetKey: "windows-pilot:fixture@192.0.2.10:22", epoch: 5 };
+function healthFixture(phase: "connected" | "reconnecting-silent" | "unreachable" | "reachable-needs-verification" = "connected") {
+ const connection={target,snapshot,checkedAt:1,healthBinding};
+ const health={binding:healthBinding,phase,needsFreshVerification:phase!=="connected",
+  ...(phase==="reconnecting-silent" || phase==="unreachable" ? {failure:"unanswered" as const} : {})};
+ useSshRead.setState({current:connection,connections:{[hostId]:connection},healthViews:{[hostId]:health}});
+ vi.stubGlobal("ao",{sshTerminal:{}});
+ return connection;
+}
+function setHealth(phase:"reconnecting-silent"|"unreachable"|"reachable-needs-verification"){
+ act(()=>useSshRead.setState({healthViews:{[hostId]:{binding:healthBinding,phase,needsFreshVerification:true,
+  ...(phase==="reachable-needs-verification"?{}:{failure:"unanswered" as const})}}}));
+}
+it("keeps the already attached exact QA shell across a soft miss but natural EOF retires it",async()=>{
+ healthFixture();
+ terminalState.state="attached";
+ const view=render(<SshProjects hostId={hostId} session={shellId}/>);
+ const pane=await screen.findByTestId("ssh-xterm");
+ setHealth("reconnecting-silent");
+ expect(screen.getByTestId("ssh-xterm")).toBe(pane);
+ expect(screen.queryByRole("button",{name:"Enable input"})).not.toBeInTheDocument();
+ terminalState.state="error";
+ view.rerender(<SshProjects hostId={hostId} session={shellId}/>);
+ await waitFor(()=>expect(screen.queryByTestId("ssh-xterm")).not.toBeInTheDocument());
+ expect(screen.getByRole("button",{name:"Refresh"})).toBeInTheDocument();
+});
+it("never opens a stale deep link without an already attached exact pane",()=>{
+ healthFixture("reconnecting-silent");
+ terminalState.state="attached";
+ render(<SshProjects hostId={hostId} session={shellId}/>);
+ expect(screen.queryByTestId("ssh-xterm")).not.toBeInTheDocument();
+ expect(screen.getByRole("button",{name:"Refresh"})).toBeInTheDocument();
+});
+it("never remounts an old shell on passive recovery after hard local retirement",async()=>{
+ healthFixture();
+ terminalState.state="attached";
+ render(<SshProjects hostId={hostId} session={shellId}/>);
+ await screen.findByTestId("ssh-xterm");
+ setHealth("unreachable");
+ expect(screen.queryByTestId("ssh-xterm")).not.toBeInTheDocument();
+ setHealth("reachable-needs-verification");
+ expect(screen.queryByTestId("ssh-xterm")).not.toBeInTheDocument();
+ expect(screen.getByRole("button",{name:"Refresh"})).toBeInTheDocument();
+});
+
+it.each(["missing", "ended"])("leaving attached shell for %s worker clears retention before stale return", async kind => {
+ const connection = healthFixture();
+ if (kind === "ended") {
+  connection.snapshot = { ...connection.snapshot, projects: [{ id: "p", name: "P" }], sessions: [{ id: "ended", projectId: "p", isTerminated: true, statusReadiness: "ready", status: "terminated" }] };
+ }
+ terminalState.state = "attached";
+ const view = render(<SshProjects hostId={hostId} session={shellId}/>);
+ await screen.findByTestId("ssh-xterm");
+ setHealth("reconnecting-silent");
+ expect(screen.getByTestId("ssh-xterm")).toBeInTheDocument();
+ view.rerender(<SshProjects hostId={hostId} project="p" session={kind}/>);
+ expect(screen.queryByTestId("ssh-xterm")).not.toBeInTheDocument();
+ view.rerender(<SshProjects hostId={hostId} session={shellId}/>);
+ expect(screen.queryByTestId("ssh-xterm")).not.toBeInTheDocument();
+ expect(screen.getByRole("button",{name:"Refresh"})).toBeInTheDocument();
 });

@@ -419,3 +419,46 @@ describe("preload browser downloads bridge", () => {
 		expect(electronMocks.off).toHaveBeenCalledWith("browser:downloadsChanged", wrapped);
 	});
 });
+
+it("forwards exact local retirement notice and reads a missed receipt after subscribing", async () => {
+	const bridge = exposedBridge().sshTerminal!;
+	const notice = { kind: "local-health-retired", attachmentId: 7, reason: "unreachable",
+		binding: { hostId: "h_01234567-1234-1234-1234-123456789abc", targetKey: "pilot:fixture@a.example.invalid:2222", epoch: 5 } };
+	electronMocks.invoke.mockResolvedValueOnce(notice);
+	const listener = vi.fn();
+	const unsubscribe = bridge.onFrame(7, listener);
+	expect(electronMocks.on).toHaveBeenCalledWith("local-ssh:terminal:7", expect.any(Function));
+	expect(electronMocks.invoke).toHaveBeenCalledWith("local-ssh:terminal-retirement", 7);
+	await Promise.resolve();
+	expect(listener).toHaveBeenCalledExactlyOnceWith(null, false, notice);
+	electronMocks.listeners.get("local-ssh:terminal:7")?.({}, "legacy frame", true);
+	expect(listener).toHaveBeenLastCalledWith("legacy frame", true);
+	unsubscribe();
+});
+
+it("retirement receipt completing after unsubscribe does not revive attachment", async () => {
+	const bridge = exposedBridge().sshTerminal!;
+	let resolve!: (value: unknown) => void;
+	electronMocks.invoke.mockReturnValueOnce(new Promise<unknown>(r => { resolve = r; }));
+	const listener = vi.fn();
+	const unsubscribe = bridge.onFrame(9, listener);
+	unsubscribe();
+	resolve({ kind: "local-health-retired", attachmentId: 9, reason: "refused",
+		binding: { hostId: "h_01234567-1234-1234-1234-123456789abc", targetKey: "pilot:fixture@a.example.invalid:2222", epoch: 5 } });
+	await Promise.resolve();
+	expect(listener).not.toHaveBeenCalled();
+});
+
+it("bound SSH read routes Auto explicitly and sends exact receipt on health and terminal open", async () => {
+	const bridge = exposedBridge();
+	const target = { host: "fixture.invalid", user: "fixture", port: 22, profile: "pilot" as const };
+	const binding = { hostId: "h_11111111-1111-1111-1111-111111111111", targetKey: "pilot:fixture@fixture.invalid:22", epoch: 2 };
+	await bridge.readSshBound!(target, binding.hostId);
+	await bridge.readSshBound!({ ...target, profile: "auto" }, binding.hostId);
+	await bridge.checkSshHealth!(target, binding);
+	await bridge.sshTerminal!.open(target, "worker", undefined, binding);
+	expect(electronMocks.invoke).toHaveBeenCalledWith("local-ssh:read-bound", target, binding.hostId, undefined);
+	expect(electronMocks.invoke).toHaveBeenCalledWith("local-ssh:read-auto-bound", { ...target, profile: "auto" }, binding.hostId, undefined);
+	expect(electronMocks.invoke).toHaveBeenCalledWith("local-ssh:health-check", target, binding);
+	expect(electronMocks.invoke).toHaveBeenCalledWith("local-ssh:terminal", target, "worker", undefined, binding);
+});

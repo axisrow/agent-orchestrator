@@ -1,4 +1,5 @@
-import type { LocalDocker, ListSshHosts, ReadSshHost, ReadSshAuto, SshAutoRequest, SshHostFailure, SshTarget, SshTerminalBridge, SshEndpoint, SshTask } from "./shared/host-snapshot";
+import type { LocalDocker, ListSshHosts, ReadSshHost, ReadSshAuto, ReadSshBound, ReadSshHealth, SshTerminalRetirement, SshAutoRequest, SshHostFailure, SshTarget, SshTerminalBridge, SshEndpoint, SshTask } from "./shared/host-snapshot";
+import type { PassiveSshBinding } from "./shared/ssh-host-health";
 import { contextBridge, ipcRenderer, webUtils } from "electron";
 import { linksExternalFromArgv, rightPanelExpandedFromArgv, terminalReadOnlyFromArgv } from "./shared/launch-env";
 import { APP_SHORTCUT_CHANNEL, CLOSE_SHELL_TERMINAL_SHORTCUT_CHANNEL, KEYBOARD_SHORTCUTS_HELP_CHANNEL, NEXT_SESSION_SHORTCUT_CHANNEL, NEXT_TAB_SHORTCUT_CHANNEL, NEW_SESSION_SHORTCUT_CHANNEL, NEW_SHELL_TERMINAL_SHORTCUT_CHANNEL, OPEN_SETTINGS_SHORTCUT_CHANNEL, PREVIOUS_SESSION_SHORTCUT_CHANNEL, PREVIOUS_TAB_SHORTCUT_CHANNEL, SET_CLOSE_SHELL_TERMINAL_SHORTCUT_ENABLED_CHANNEL, SET_TERMINAL_FOCUSED_CHANNEL, TERMINAL_FONT_SIZE_SHORTCUT_CHANNEL, type AppShortcutEvent, type KeybindingOverrides } from "./shared/shortcuts";
@@ -187,6 +188,9 @@ function isRendererQueuePurgeRequest(value: unknown): value is RendererTelemetry
 const api = {
 	readSshHost: ((target, expectedHostId, label) => ipcRenderer.invoke("local-ssh:read", target, expectedHostId, label)) as ReadSshHost,
 	readSshAuto: ((target, expectedHostId, label) => ipcRenderer.invoke("local-ssh:read-auto", target, expectedHostId, label)) as ReadSshAuto,
+	readSshBound: ((target, expectedHostId, label) => ipcRenderer.invoke(target.profile === "auto" ? "local-ssh:read-auto-bound" : "local-ssh:read-bound", target, expectedHostId, label)) as ReadSshBound,
+	sshHealth: ((target, binding) => ipcRenderer.invoke("local-ssh:health", target, binding)) as ReadSshHealth,
+	checkSshHealth: ((target, binding) => ipcRenderer.invoke("local-ssh:health-check", target, binding)) as ReadSshHealth,
 	cancelSshAuto: (target: SshAutoRequest) => ipcRenderer.send("local-ssh:cancel-auto", target),
 	listSshHosts: (() => ipcRenderer.invoke("local-ssh:catalog")) as ListSshHosts,
 	sshEndpoint: ((target, hostId, request) => ipcRenderer.invoke("local-ssh:endpoint", target, hostId, request)) as SshEndpoint,
@@ -195,8 +199,8 @@ const api = {
 	forgetSshHost: (target: SshTarget, hostId: string) => ipcRenderer.invoke("local-ssh:forget", target, hostId) as Promise<boolean>,
 	sshHostFailure: (target: SshTarget) => ipcRenderer.invoke("local-ssh:failure", target) as Promise<SshHostFailure | null>,
 	sshTerminal: {
-		open: (target: SshTarget, sessionId: string, mode?: "manual" | "shell" | "interactive" | "shell-input") =>
-			ipcRenderer.invoke("local-ssh:terminal", target, sessionId, mode) as Promise<number | null>,
+		open: (target: SshTarget, sessionId: string, mode?: "manual" | "shell" | "interactive" | "shell-input", binding?: PassiveSshBinding) =>
+			(binding ? ipcRenderer.invoke("local-ssh:terminal", target, sessionId, mode, binding) : ipcRenderer.invoke("local-ssh:terminal", target, sessionId, mode)) as Promise<number | null>,
 		authorizeShellInput: (target: SshTarget, shellId: string) => ipcRenderer.invoke("local-ssh:shell-input-authorize", target, shellId) as Promise<boolean>,
 		cancelShellInput: (target: SshTarget) => ipcRenderer.send("local-ssh:shell-input-cancel", target),
 		send: (id: number, frame: string) => {
@@ -205,11 +209,22 @@ const api = {
 		close: (id: number) => {
 			ipcRenderer.send("local-ssh:terminal:close", id);
 		},
-		onFrame: (id: number, listener: (frame: string | null, sshFailed?: boolean) => void) => {
+		onFrame: (id: number, listener: (frame: string | null, sshFailed?: boolean, retirement?: SshTerminalRetirement) => void) => {
 			const channel = `local-ssh:terminal:${id}`;
-			const wrapped = (_event: Electron.IpcRendererEvent, frame: string | null, sshFailed?: boolean) => listener(frame, sshFailed);
+			const wrapped = (_event: Electron.IpcRendererEvent, frame: string | null, sshFailed?: boolean, retirement?: SshTerminalRetirement) => {
+				if (retirement === undefined) listener(frame, sshFailed);
+				else listener(frame, sshFailed, retirement);
+			};
 			ipcRenderer.on(channel, wrapped);
+			// Read the bounded local retirement receipt only after subscription.
+			// If live delivery already closed the socket, its unsubscribe makes
+			// a duplicate receipt inert. No remote frame/input is replayed.
+			let active = true;
+			void Promise.resolve(ipcRenderer.invoke("local-ssh:terminal-retirement", id)).then(retirement => {
+				if (active && retirement) listener(null, false, retirement as SshTerminalRetirement);
+			}).catch(() => { /* compatibility: older main has no receipt handler */ });
 			return () => {
+				active = false;
 				ipcRenderer.off(channel, wrapped);
 			};
 		},
@@ -817,7 +832,7 @@ const api = {
 
 contextBridge.exposeInMainWorld("ao", api);
 
-export type AoBridge = Omit<typeof api, "localDocker" | "listSshHosts" | "readSshHost" | "readSshAuto" | "cancelSshAuto" | "sshTerminal" | "sshEndpoint" | "sshTask" | "disconnectSsh" | "forgetSshHost" | "sshHostFailure"> & {
+export type AoBridge = Omit<typeof api, "localDocker" | "listSshHosts" | "readSshHost" | "readSshAuto" | "readSshBound" | "sshHealth" | "checkSshHealth" | "cancelSshAuto" | "sshTerminal" | "sshEndpoint" | "sshTask" | "disconnectSsh" | "forgetSshHost" | "sshHostFailure"> & {
 	sshEndpoint?: SshEndpoint;
 	sshTask?: SshTask;
 	disconnectSsh?(target?: SshTarget): void;
@@ -826,6 +841,9 @@ export type AoBridge = Omit<typeof api, "localDocker" | "listSshHosts" | "readSs
 	localDocker?: LocalDocker;
 	readSshHost?: ReadSshHost;
 	readSshAuto?: ReadSshAuto;
+	readSshBound?: ReadSshBound;
+	sshHealth?: ReadSshHealth;
+	checkSshHealth?: ReadSshHealth;
 	cancelSshAuto?(target: SshAutoRequest): void;
 	listSshHosts?: ListSshHosts;
 	sshTerminal?: SshTerminalBridge;
