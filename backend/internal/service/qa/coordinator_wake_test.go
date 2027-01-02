@@ -2,6 +2,7 @@ package qa
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -652,7 +653,7 @@ func TestTriggerAvailableRefusesHeldWorkerAndCanceledContext(t *testing.T) {
 	released = true
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, started, err := svc.TriggerAvailable(ctx, "worker-a", "pr-a"); !started || err != context.Canceled {
+	if _, started, err := svc.TriggerAvailable(ctx, "worker-a", "pr-a"); !started || !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled available trigger: %v %v", started, err)
 	}
 }
@@ -667,7 +668,7 @@ func (s *parallelSQLiteLinkStore) SetQARunSession(ctx context.Context, id string
 	if err != nil || !applied {
 		return applied, err
 	}
-	run, found, err := s.Store.GetQARun(ctx, id)
+	run, found, err := s.GetQARun(ctx, id)
 	if err != nil {
 		return false, err
 	}
