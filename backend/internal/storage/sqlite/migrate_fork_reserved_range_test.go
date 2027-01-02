@@ -85,6 +85,7 @@ var forkLocalMigrations = []string{
 	"review_run_started_at",
 	"batch_intake",
 	"batch_intake_plan_facts",
+	"batch_intake_run_budget",
 	"session_task_role",
 	"pr_subscriptions",
 	"created_pr_claims",

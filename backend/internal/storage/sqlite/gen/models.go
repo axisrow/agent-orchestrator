@@ -246,6 +246,34 @@ type BatchIntakePlanFact struct {
 	UnknownOutcome int64
 }
 
+type BatchIntakeRunApprovedItem struct {
+	WindowID  string
+	ItemID    string
+	ProjectID string
+	TaskKey   string
+	ScopeHash string
+}
+
+type BatchIntakeRunBudget struct {
+	WindowID          string
+	HostID            string
+	OpensAtNs         int64
+	ClosesAtNs        int64
+	MaxUniqueTasks    int64
+	MaxWorkers        int64
+	AdmissionRevision int64
+}
+
+type BatchIntakeRunCharge struct {
+	WindowID             string
+	ProjectID            string
+	TaskKey              string
+	ItemID               string
+	SpawnClientRequestID string
+	FirstAttemptCount    int64
+	FirstClaimedAtNs     int64
+}
+
 type ChangeLog struct {
 	Seq       int64
 	ProjectID *domain.ProjectID
