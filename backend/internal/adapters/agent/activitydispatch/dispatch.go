@@ -12,6 +12,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/agy"
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/claudecode"
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/codex"
+	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/copilot"
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/fake"
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/omp"
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/opencodev2"
@@ -30,6 +31,7 @@ var Derivers = map[string]DeriveFunc{
 	// deriver; the rest share the name-only StandardDeriveActivityState.
 	"claude-code": claudecode.DeriveActivityState,
 	"grok":        claudecode.DeriveActivityState,
+	"copilot":     copilot.DeriveActivityState,
 	"omp":         omp.DeriveActivityState,
 	"codex":       codex.DeriveActivityState,
 	"agy":         agy.DeriveActivityState,
@@ -58,7 +60,7 @@ const (
 
 // signalCoverageOverrides records harnesses whose callback coverage cannot be
 // inferred from a same-named Derivers entry.
-var signalCoverageOverrides = map[domain.AgentHarness]SignalCoverage{}
+var signalCoverageOverrides = map[domain.AgentHarness]SignalCoverage{domain.HarnessCopilot: SignalCoveragePartial}
 
 // CoverageForHarness returns the activity-signal coverage for a selectable
 // harness. Same-named callback pipelines are complete by default; exceptional

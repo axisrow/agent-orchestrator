@@ -72,6 +72,15 @@ func RedactError(err error, configured map[string]string) error {
 // PATH. It rejects executables not named ao because their directory cannot
 // guarantee the identity of a bare ao command.
 func PinnedPATH(executable func() (string, error), getenv func(string) string, configured map[string]string, dataDir string) (string, error) {
+	dir, err := ResolvePinnedDir(executable, dataDir)
+	if err != nil {
+		return "", err
+	}
+	return PATHWithPinnedDir(dir, getenv, configured), nil
+}
+
+// ResolvePinnedDir checks the AO command before an adapter builds its environment.
+func ResolvePinnedDir(executable func() (string, error), dataDir string) (string, error) {
 	exe, err := executable()
 	if err != nil {
 		return "", fmt.Errorf("resolve daemon executable: %w", err)
@@ -83,14 +92,19 @@ func PinnedPATH(executable func() (string, error), getenv func(string) string, c
 	if dir == "" {
 		return "", fmt.Errorf("daemon executable %s is not named %q", exe, aoBinaryName)
 	}
+	return dir, nil
+}
+
+// PATHWithPinnedDir applies a previously resolved AO directory to the launch PATH.
+func PATHWithPinnedDir(dir string, getenv func(string) string, configured map[string]string) string {
 	base := configuredPATH(configured, runtime.GOOS == "windows")
 	if base == "" {
 		base = getenv("PATH")
 	}
 	if base == "" {
-		return dir, nil
+		return dir
 	}
-	return dir + string(os.PathListSeparator) + base, nil
+	return dir + string(os.PathListSeparator) + base
 }
 
 func configuredPATH(configured map[string]string, caseInsensitive bool) string {

@@ -5,6 +5,8 @@ import { formatCPU, useSystemMemory } from "../hooks/useSessionMemory";
 import { formatBytes } from "../lib/format-bytes";
 import { useShellMaybe } from "../lib/shell-context";
 import { useUiStore } from "../stores/ui-store";
+import { RemoteHostDialogContent } from "./RemoteHostDialogContent";
+import { Dialog, DialogTrigger } from "./ui/dialog";
 import { Button } from "./ui/button";
 
 export function OverviewHosts({ inventory }: { inventory?: ProcessInventory | null }) {
@@ -45,10 +47,17 @@ export function OverviewHosts({ inventory }: { inventory?: ProcessInventory | nu
 		<section className="@container mx-auto max-w-4xl space-y-3 p-5" aria-label={t("overview.hosts")}>
 			<div className="flex flex-wrap items-center justify-between gap-2">
 				<h2 className="text-base font-semibold">{t("overview.hosts")}</h2>
-				{developerMode && (
+				{developerMode ? (
 					<Button size="sm" variant="outline" onClick={() => openSettings("remoteHosts")}>
 						{t("overview.connectHost")}
 					</Button>
+				) : (
+					<Dialog>
+						<DialogTrigger asChild>
+							<Button size="sm" variant="outline">{t("overview.connectHost")}</Button>
+						</DialogTrigger>
+						<RemoteHostDialogContent />
+					</Dialog>
 				)}
 			</div>
 			<div className="rounded-xl border border-border bg-card">

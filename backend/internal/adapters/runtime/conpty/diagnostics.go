@@ -46,6 +46,11 @@ func verifiedTrees(entries []ptyregistry.Entry, table *procmem.Table) []domain.O
 	var trees []domain.OrphanMemory
 	seen := map[int]bool{}
 	for _, e := range entries {
+		// Standalone shell lifetimes are not worker/reviewer launch IDs.
+		// The shell service owns these handles independently of session rows.
+		if domain.ValidStandaloneShellHandle(e.SessionID) && domain.ValidStandaloneShellInputGeneration(e.LaunchID) {
+			continue
+		}
 		if e.PtyHostPID <= 1 || seen[e.PtyHostPID] || e.PipePath == ptyregistry.UnresolvedPipePath || e.LaunchID == "" || !validSessionID.MatchString(e.SessionID) {
 			continue
 		}

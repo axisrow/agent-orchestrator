@@ -65,6 +65,8 @@ func TestSessionTopOrphansWindows(t *testing.T) {
 	// Toolhelp supplies an image name only. Even adjacent FILETIME ticks
 	// (which round to the same float64) must distinguish reused PIDs.
 	const start = 134114400000000000
+	const shellID = "shellterm-0123456789abcdef"
+	shellGeneration := "shell-input-" + strings.Repeat("a", 64)
 	entries := []ptyregistry.Entry{
 		{SessionID: "gone", PtyHostPID: 10, LaunchID: "g1", PipePath: "local", CreationFiletime: start},
 		{SessionID: "active", PtyHostPID: 20, LaunchID: "g2", PipePath: "local", CreationFiletime: start},
@@ -73,9 +75,10 @@ func TestSessionTopOrphansWindows(t *testing.T) {
 		{SessionID: "legacy", PtyHostPID: 60, LaunchID: "g6", PipePath: "local"},
 		{SessionID: "inaccessible", PtyHostPID: 80, LaunchID: "g8", PipePath: "local", CreationFiletime: start},
 		{SessionID: "bad-parent", PtyHostPID: 90, LaunchID: "g9", PipePath: "local", CreationFiletime: start},
+		{SessionID: shellID, PtyHostPID: 100, LaunchID: shellGeneration, PipePath: "local", CreationFiletime: start},
 	}
 	rows := []procmem.Process{}
-	for _, pid := range []int{10, 20, 30, 40, 50, 60, 80, 90} {
+	for _, pid := range []int{10, 20, 30, 40, 50, 60, 80, 90, 100} {
 		created := uint64(start)
 		if pid == 40 {
 			created++
@@ -93,6 +96,13 @@ func TestSessionTopOrphansWindows(t *testing.T) {
 	checkOrphanReport(t, append(entries, entries[0]), table, true)
 
 	gone, active := entries[0], entries[1]
+	// Do not classify a worker by a token alone or a malformed shell lifetime.
+	workerWithShellToken := gone
+	workerWithShellToken.LaunchID = shellGeneration
+	t.Run("token-without-shell-handle", func(t *testing.T) { checkOrphanReport(t, []ptyregistry.Entry{workerWithShellToken}, table, true) })
+	unknownLifetime := gone
+	unknownLifetime.SessionID = shellID
+	t.Run("shell-handle-without-token", func(t *testing.T) { checkOrphanReport(t, []ptyregistry.Entry{unknownLifetime}, table, true, shellID) })
 	active.PtyHostPID = gone.PtyHostPID
 	stale := active
 	stale.CreationFiletime--
@@ -111,8 +121,12 @@ func TestSessionTopOrphansWindows(t *testing.T) {
 	}
 }
 
-func checkOrphanReport(t *testing.T, entries []ptyregistry.Entry, table *procmem.Table, wantOrphan bool) {
+func checkOrphanReport(t *testing.T, entries []ptyregistry.Entry, table *procmem.Table, wantOrphan bool, ids ...string) {
 	t.Helper()
+	wantID := "gone"
+	if len(ids) == 1 {
+		wantID = ids[0]
+	}
 	cfg := setConfigEnv(t)
 	ptyregistry.SetRunFilePath(cfg.runFile)
 	t.Cleanup(func() { ptyregistry.SetRunFilePath("") })
@@ -139,7 +153,7 @@ func checkOrphanReport(t *testing.T, entries []ptyregistry.Entry, table *procmem
 	out, stderr, err := executeCLI(t, deps, "session", "top", "--orphans", "--json")
 	wantJSON := `{"data":[]}`
 	if wantOrphan {
-		wantJSON = `{"data":[{"id":"gone","rootPid":10,"rssBytes":7168}]}`
+		wantJSON = `{"data":[{"id":"` + wantID + `","rootPid":10,"rssBytes":7168}]}`
 	}
 	if err != nil || strings.Join(strings.Fields(out), "") != wantJSON {
 		t.Fatalf("%v %s %s", err, stderr, out)
@@ -147,7 +161,7 @@ func checkOrphanReport(t *testing.T, entries []ptyregistry.Entry, table *procmem
 	out, stderr, err = executeCLI(t, deps, "session", "top", "--orphans")
 	wantText := "(no verified orphan PTY trees)"
 	if wantOrphan {
-		wantText = "ID ROOT PID RSS gone 10 7.0 KB"
+		wantText = "ID ROOT PID RSS " + wantID + " 10 7.0 KB"
 	}
 	if err != nil || strings.Join(strings.Fields(out), " ") != wantText {
 		t.Fatalf("%v %s %s", err, stderr, out)

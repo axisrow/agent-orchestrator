@@ -101,7 +101,11 @@ func newManagedCodexFixture(t *testing.T, sessions []domain.SessionRecord) *mana
 		}
 		return VerifyResult{ResolvedPath: "/usr/local/bin/codex", Output: "codex 1.0.0"}, nil
 	})
-	s.installCommands = installCommandRunnerFunc(func(_ context.Context, command ports.InstallCommand, _, _ io.Writer) error {
+	s.installCommands = installCommandRunnerFunc(func(_ context.Context, command ports.InstallCommand, stdout, _ io.Writer) error {
+		if command.Argv[1] == "sandbox" {
+			_, err := io.WriteString(stdout, readFile(filepath.Join(command.Dir, "check")))
+			return err
+		}
 		f.mu.Lock()
 		f.installs = append(f.installs, command)
 		fail := f.failInstall

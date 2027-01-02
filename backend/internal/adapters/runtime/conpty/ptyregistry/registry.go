@@ -138,6 +138,10 @@ func readRaw(ctx context.Context) ([]Entry, bool, error) {
 	if err := json.Unmarshal(data, &parsed); err != nil {
 		return nil, false, fmt.Errorf("%w: %w", ErrRegistryMalformed, err)
 	}
+	// JSON null decodes to a nil slice, unlike a valid empty array.
+	if parsed == nil {
+		return nil, false, fmt.Errorf("%w: expected an array of entries", ErrRegistryMalformed)
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}

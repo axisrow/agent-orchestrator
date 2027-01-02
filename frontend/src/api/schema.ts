@@ -5827,7 +5827,7 @@ export interface components {
         };
         DelegateTaskRequest: {
             /** @enum {string} */
-            agent?: "claude-code" | "codex" | "opencode-v2" | "agy" | "pi" | "omp" | "grok" | "fake";
+            agent?: "claude-code" | "codex" | "opencode-v2" | "agy" | "pi" | "omp" | "grok" | "copilot" | "fake";
             /** @enum {string} */
             approvalMode?: "default" | "accept-edits" | "auto" | "bypass-permissions";
             attachments?: components["schemas"]["AttachmentInput"][];
@@ -6216,7 +6216,7 @@ export interface components {
              * @description Fixed install target this job ran (or is running) for.
              * @enum {string}
              */
-            target: "tmux" | "gh" | "claude" | "claude-code" | "codex" | "opencode" | "opencode-v2" | "pi" | "agy" | "omp" | "grok" | "cloudflared";
+            target: "tmux" | "gh" | "claude" | "claude-code" | "codex" | "opencode" | "opencode-v2" | "pi" | "agy" | "omp" | "grok" | "copilot" | "cloudflared";
             /** Format: date-time */
             updatedAt?: null | string;
             /** @description While waiting_for_idle, the sessions the update still waits for and why. */
@@ -7637,7 +7637,7 @@ export interface components {
             displayName?: string;
             effort?: string;
             /** @enum {string} */
-            harness?: "claude-code" | "codex" | "opencode-v2" | "agy" | "pi" | "omp" | "grok";
+            harness?: "claude-code" | "codex" | "opencode-v2" | "agy" | "pi" | "omp" | "grok" | "copilot";
             issueId?: string;
             /** @enum {string} */
             kind?: "worker" | "orchestrator";
