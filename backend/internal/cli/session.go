@@ -50,6 +50,7 @@ type sessionRenameRequest struct {
 }
 
 type sessionDTO struct {
+	WorkerWaits   []domain.WorkerWait `json:"workerWaits,omitempty"`
 	TurnFailure   *domain.TurnFailure `json:"turnFailure,omitempty"`
 	LastTurnError string              `json:"lastTurnError,omitempty"`
 
@@ -191,6 +192,7 @@ type claimPRResponse struct {
 }
 
 type sessionListEntry struct {
+	WorkerWaits   []domain.WorkerWait `json:"workerWaits,omitempty"`
 	TurnFailure   *domain.TurnFailure `json:"turnFailure,omitempty"`
 	LastTurnError string              `json:"lastTurnError,omitempty"`
 
@@ -988,6 +990,7 @@ func sessionListEntries(sessions []sessionDTO, summaries map[string][]sessionPRS
 			Status:         sess.Status,
 			Activity:       sess.Activity.State,
 			TurnFailure:    sess.TurnFailure,
+			WorkerWaits:    sess.WorkerWaits,
 			LastTurnError:  sess.LastTurnError,
 			IssueID:        sess.IssueID,
 			Harness:        sess.Harness,
@@ -1052,6 +1055,9 @@ func cleanupLabel(sess sessionDTO, scopedProject string) string {
 
 // sessionActivityLabel shows a diagnosis without pretending a retry is scheduled.
 func sessionActivityLabel(s sessionDTO) string {
+	if !s.IsTerminated && (s.StatusReadiness == "" || s.StatusReadiness == "ready") && len(s.WorkerWaits) > 0 {
+		return s.WorkerWaits[0].Description
+	}
 	if f := s.TurnFailure; !s.IsTerminated && s.Harness == string(domain.HarnessClaudeCode) &&
 		(s.StatusReadiness == "" || s.StatusReadiness == "ready") && s.Activity.State == "idle" &&
 		f != nil && f.Class == domain.TurnFailureClassDNS && f.Status == domain.TurnDiagIdentified &&

@@ -217,12 +217,13 @@ FROM batch_intake_items i
 JOIN projects p ON p.id = i.project_id
 WHERE p.archived_at IS NULL
   AND i.status = 'pending'
+  AND i.id NOT IN (SELECT value FROM json_each(CAST(?1 AS TEXT)))
 ORDER BY i.created_at, i.id
 LIMIT 1
 `
 
-func (q *Queries) GetNextClaimableBatchIntakeItem(ctx context.Context) (BatchIntakeItem, error) {
-	row := q.db.QueryRowContext(ctx, getNextClaimableBatchIntakeItem)
+func (q *Queries) GetNextClaimableBatchIntakeItem(ctx context.Context, skipped string) (BatchIntakeItem, error) {
+	row := q.db.QueryRowContext(ctx, getNextClaimableBatchIntakeItem, skipped)
 	var i BatchIntakeItem
 	err := row.Scan(
 		&i.ID,

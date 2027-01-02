@@ -36,6 +36,7 @@ FROM batch_intake_items i
 JOIN projects p ON p.id = i.project_id
 WHERE p.archived_at IS NULL
   AND i.status = 'pending'
+  AND i.id NOT IN (SELECT value FROM json_each(CAST(sqlc.arg(skipped) AS TEXT)))
 ORDER BY i.created_at, i.id
 LIMIT 1;
 
