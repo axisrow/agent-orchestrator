@@ -3,6 +3,8 @@ package activity
 import (
 	"context"
 	"log/slog"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
@@ -57,6 +59,9 @@ type Observer struct {
 	staleActiveTo time.Duration
 	clock         func() time.Time
 	logger        *slog.Logger
+	pollMu        sync.Mutex // serializes poll passes; readers only load the immutable sample map
+	silentCursor  domain.SessionID
+	silent        atomic.Pointer[map[domain.SessionID]terminalSample]
 }
 
 // New builds an activity observer.
@@ -107,14 +112,18 @@ func (o *Observer) Start(ctx context.Context) <-chan struct{} {
 
 // Poll performs one activity reconciliation pass.
 func (o *Observer) Poll(ctx context.Context) error {
+	o.pollMu.Lock()
+	defer o.pollMu.Unlock()
 	sessions, err := o.sessions.ListAllSessions(ctx)
 	if err != nil {
+		o.silent.Store(nil)
 		return err
 	}
 	now := o.clock()
 	for _, session := range sessions {
 		o.reconcile(ctx, session, now)
 	}
+	o.pollSilentTerminals(ctx, sessions)
 	return nil
 }
 
