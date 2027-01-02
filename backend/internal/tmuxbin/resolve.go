@@ -56,9 +56,8 @@ func ResolveWith(configured string, executable func() (string, error), lookPath 
 	return resolveWith(configured, executable, lookPath, installPathsFor(runtime.GOOS))
 }
 
-// installPathsFor returns the machine tmux locations probed after PATH. Only
-// macOS still gates new sessions on tmux, so only its package managers' install
-// locations are probed.
+// installPathsFor returns macOS package-manager locations probed after PATH.
+// Linux supports an ordinary PATH installation or explicit AO_TMUX_BINARY.
 func installPathsFor(goos string) []string {
 	if goos == "darwin" {
 		return macOSInstallPaths

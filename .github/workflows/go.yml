@@ -121,10 +121,11 @@ jobs:
           # to pass, and treat any skip for it as a failure.
           jq -s -e 'any(.[]; .Action == "pass" and .Test == "TestNativeContextExclusiveCreateTmuxIntegration") and all(.[]; .Action != "skip" or .Test != "TestNativeContextExclusiveCreateTmuxIntegration")' "$receipt"
 
-      - name: Install Cue test shells
+      - name: Install Cue test shells and tmux fixture
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends zsh fish
+          sudo apt-get install -y --no-install-recommends zsh fish tmux
+          tmux -V
 
       - name: Check formatting
         if: matrix.shard == 0

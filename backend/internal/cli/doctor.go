@@ -663,6 +663,10 @@ func (c *commandContext) checkGit(ctx context.Context) doctorCheck {
 // checkTerminalRuntime checks the runtime multiplexer used on this platform:
 // tmux on Darwin/Linux, ConPTY (built-in) on Windows.
 func (c *commandContext) checkTerminalRuntime(ctx context.Context) doctorCheck {
+	backend, err := config.ResolveRuntimeBackend(runtime.GOOS, config.RuntimeBackend(os.Getenv("AO_RUNTIME_BACKEND")))
+	if err != nil {
+		return doctorCheck{Level: doctorFail, Section: doctorSectionTools, Name: "terminal-runtime", Message: err.Error()}
+	}
 	if runtime.GOOS == "windows" {
 		return doctorCheck{
 			Level:   doctorPass,
@@ -670,6 +674,9 @@ func (c *commandContext) checkTerminalRuntime(ctx context.Context) doctorCheck {
 			Name:    "conpty",
 			Message: "ConPTY (built-in): no external terminal multiplexer required on Windows",
 		}
+	}
+	if backend == config.RuntimeBackendNative {
+		return doctorCheck{Level: doctorPass, Section: doctorSectionTools, Name: "native-pty", Message: "native PTY host explicitly selected for new sessions; existing tmux sessions still require tmux"}
 	}
 	return c.checkTmux(ctx)
 }

@@ -8590,10 +8590,14 @@ func TestSpawn_RejectsEnvPrefixWithoutBinary(t *testing.T) {
 	}
 }
 
+type tmuxPolicyRuntime struct {
+	*fakeRuntime
+	required bool
+}
+
+func (r tmuxPolicyRuntime) RequiresTmuxForNewSessions() bool { return r.required }
+
 func TestSpawn_RejectsMissingTmuxBeforeSessionRow(t *testing.T) {
-	if runtime.GOOS == "windows" || runtime.GOOS == "linux" {
-		t.Skip("Windows and Linux use native PTY host, not tmux")
-	}
 	t.Setenv("AO_TMUX_BINARY", "")
 	st := newFakeStore()
 	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Config: testRoleAgents()}
@@ -8605,7 +8609,7 @@ func TestSpawn_RejectsMissingTmuxBeforeSessionRow(t *testing.T) {
 		}
 		return "/bin/true", nil
 	}
-	m := New(Deps{Runtime: rt, Agents: fakeAgents{}, Workspace: ws, Store: st, Messenger: &fakeMessenger{}, Lifecycle: &fakeLCM{store: st}, LookPath: lookPath})
+	m := New(Deps{Runtime: tmuxPolicyRuntime{fakeRuntime: rt, required: true}, Agents: fakeAgents{}, Workspace: ws, Store: st, Messenger: &fakeMessenger{}, Lifecycle: &fakeLCM{store: st}, LookPath: lookPath})
 
 	_, _, _, err := m.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker})
 	if !errors.Is(err, ports.ErrRuntimePrerequisite) || !strings.Contains(err.Error(), "tmux required") {
@@ -8623,12 +8627,10 @@ func TestSpawn_RejectsMissingTmuxBeforeSessionRow(t *testing.T) {
 }
 
 func TestValidateRuntimePrerequisites_AllowsConfiguredBundledTmux(t *testing.T) {
-	if runtime.GOOS == "windows" || runtime.GOOS == "linux" {
-		t.Skip("Windows and Linux use native PTY host, not tmux")
-	}
 	bundled := filepath.Join(t.TempDir(), "resources", "tmux", "bin", "tmux")
 	t.Setenv("AO_TMUX_BINARY", bundled)
 	m := &Manager{
+		runtime:    tmuxPolicyRuntime{fakeRuntime: &fakeRuntime{}, required: true},
 		executable: func() (string, error) { return "", errors.New("unexpected executable lookup") },
 		lookPath: func(name string) (string, error) {
 			if name == bundled {
@@ -13684,5 +13686,12 @@ func TestSpawn_WorkspaceFailureCannotRemoveExistingArtifact(t *testing.T) {
 	}
 	if got, err := os.ReadFile(report); err != nil || string(got) != "keep" {
 		t.Fatalf("report = %q, %v", got, err)
+	}
+}
+
+func TestExplicitNativeRuntimeDoesNotRequireTmux(t *testing.T) {
+	m := &Manager{runtime: tmuxPolicyRuntime{fakeRuntime: &fakeRuntime{}, required: false}, lookPath: func(string) (string, error) { t.Fatal("native prerequisite must not probe tmux"); return "", nil }}
+	if err := m.validateRuntimePrerequisites(); err != nil {
+		t.Fatal(err)
 	}
 }
