@@ -1,0 +1,19 @@
+#!/bin/sh
+# Private CLI launcher template. Formula substitutes its own escaped libexec/resources path.
+set -eu
+case "${1-}" in
+  start) printf '%s\n' 'Desktop launch is not supported by this CLI-only package; use superao daemon.' >&2; exit 2;;
+esac
+case "${HOME-}" in /*) ;; *) printf '%s\n' 'An absolute HOME is required.' >&2; exit 2;; esac
+resources=@SUPERAO_RESOURCES@
+export AO_DATA_DIR="$HOME/.ao/superao/data"
+export AO_RUN_FILE="$HOME/.ao/superao/running.json"
+for path in "$HOME/.ao/superao" "$AO_DATA_DIR" "$AO_RUN_FILE"; do
+  [ ! -L "$path" ] || { printf '%s\n' 'Refusing symlinked SuperAO state.' >&2; exit 2; }
+done
+port=${SUPERAO_PORT:-13001}
+case "$port" in ''|*[!0-9]*) printf '%s\n' 'Invalid SUPERAO_PORT.' >&2; exit 2;; esac
+[ "${#port}" -le 5 ] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || { printf '%s\n' 'Invalid SUPERAO_PORT.' >&2; exit 2; }
+export AO_PORT="$port"
+export PATH="$resources/daemon:$resources/acp-runtime/node/bin:$resources/tmux/bin:$PATH"
+exec "$resources/daemon/ao" "$@"
