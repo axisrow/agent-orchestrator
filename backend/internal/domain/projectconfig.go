@@ -69,6 +69,8 @@ type ProjectConfig struct {
 	// triggered. It is configured independently of the Worker override; an empty
 	// list falls back to claude-code (see ResolveReviewerHarness).
 	Reviewers []ReviewerConfig `json:"reviewers,omitempty"`
+	// InheritedReviewerModel changes only the effective default worker reviewer model, for the matching harness.
+	InheritedReviewerModel *InheritedReviewerModel `json:"inheritedReviewerModel,omitempty"`
 	// TrackerIntake controls issue-driven worker spawning. It is opt-in and
 	// read-only toward the tracker in v1: matching issues spawn sessions, but the
 	// tracker is not commented on or transitioned.
@@ -185,6 +187,9 @@ func (c ProjectConfig) DefaultWorkerReviewer() (ReviewerHarness, AgentConfig) {
 	}
 	if c.Worker.AgentConfig.Effort != "" {
 		config.Effort = c.Worker.AgentConfig.Effort
+	}
+	if len(c.Reviewers) == 0 && c.InheritedReviewerModel != nil && c.InheritedReviewerModel.Harness == harness {
+		config.Model = c.InheritedReviewerModel.Model
 	}
 	return harness, config
 }
@@ -341,6 +346,11 @@ func (c ProjectConfig) Validate() error {
 	}
 	if err := validateRepoRelative(c.AgentRulesFile); err != nil {
 		return fmt.Errorf("agentRulesFile %q: %w", c.AgentRulesFile, err)
+	}
+	if c.InheritedReviewerModel != nil {
+		if err := ValidateReviewerModelValue(c.InheritedReviewerModel.Harness, c.InheritedReviewerModel.Model); err != nil {
+			return fmt.Errorf("inheritedReviewerModel: %w", err)
+		}
 	}
 	for i, rv := range c.Reviewers {
 		if !rv.Harness.IsKnown() {
