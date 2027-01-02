@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { adaptConfig, comparePrograms, parseCompilerOutput, validatePair } from "./tsgo-parity.mjs";
+import { adaptConfig, compareLibraries, comparePrograms, parseCompilerOutput, parityLedger, validateDiagnostics, validatePair } from "./tsgo-parity.mjs";
 
 const root = "/fixture/repo";
 const cwd = root + "/frontend";
@@ -68,4 +68,51 @@ test("donor config adaptation preserves all flags/includes/aliases and rejects a
 		assert.throws(() => adaptConfig({ ...original, compilerOptions: { ...original.compilerOptions, ...options } }, e2e, "ao-parity.json"));
 	}
 	assert.throws(() => adaptConfig(original, { ...e2e, extends: "./other.json" }, "ao-parity.json"));
+});
+
+test("mismatch evidence reveals only bounded sanitized relative identities", () => {
+	const missing = ["frontend/src/missing.ts", "frontend/node_modules/pkg/index.d.ts",
+		"/private/host-specific.ts", "../outside.ts", "frontend/odd\nname.ts",
+		...Array.from({ length: 64 }, (_, index) => "frontend/src/extra-" + index + ".ts")];
+	const other = ["frontend/src/extra.ts"];
+	const result = comparePrograms({ files: missing }, { files: other });
+	assert.equal(result.equal, false);
+	assert.equal(result.missing, 69);
+	assert.equal(result.extra, 1);
+	assert.equal(result.missingEvidence.paths.length, 64);
+	assert.equal(result.missingEvidence.omitted, 5);
+	assert.deepEqual(result.missingEvidence.paths.slice(0, 2), missing.slice(0, 2));
+	assert.ok(result.missingEvidence.paths.slice(2, 5).every((p) => p.startsWith("[redacted relative identity sha256:")));
+	assert.deepEqual(result.extraEvidence.paths, other);
+	assert.ok(!JSON.stringify(result).includes("/private/host-specific.ts"));
+	assert.ok(!JSON.stringify(result).includes("../outside.ts"));
+	const lib = compareLibraries({ compilerLibraries: [tscLib] },
+		{ compilerLibraries: [tsgoLib.replace("es5", "es2025")] });
+	assert.deepEqual(lib.missingEvidence.paths, ["lib.es5.d.ts"]);
+	assert.deepEqual(lib.extraEvidence.paths, ["lib.es2025.d.ts"]);
+});
+
+test("known clean parity HOLD still collects independent projects and seed diagnostics, terminal HOLD stays", () => {
+	const ledger = parityLedger();
+	const a = clean("tsc"), b = clean("tsgo");
+	const divergent = { ...b, files: [b.files[1]], compilerLibraries: [tsgoLib.replace("es5", "es2025")] };
+	assert.equal(ledger.check("frontend: clean compilers", () => validatePair(a, divergent)), null);
+	ledger.check("frontend: clean diagnostics", () => validateDiagnostics(a, divergent));
+	const diagnostic = { file: "frontend/src/ao-tsgo-parity-seed.ts", line: 1, column: 14,
+		category: "error", code: 2322, message: "incompatible assignment" };
+	const seedPath = diagnostic.file;
+	const negativeA = { ...a, files: [...a.files, seedPath], diagnostics: [diagnostic], status: 2 };
+	const negativeB = { ...divergent, files: [...divergent.files, seedPath], diagnostics: [diagnostic], status: 1 };
+	assert.equal(ledger.check("frontend: seeded compilers", () => validatePair(negativeA, negativeB, seedPath)), null);
+	ledger.check("frontend: seeded diagnostics", () => validateDiagnostics(negativeA, negativeB, seedPath));
+	assert.equal(ledger.check("e2e: clean compilers", () => validatePair(a, b)).equal, true);
+	assert.equal(ledger.check("e2e: seeded compilers", () => validatePair(negativeA,
+		{ ...negativeA, compilerLibraries: b.compilerLibraries, status: 1 }, seedPath)).equal, true);
+	assert.deepEqual(ledger.checks.map((check) => check.pass), [false, true, false, true, true, true]);
+	assert.equal(ledger.failures.length, 2);
+	assert.throws(() => ledger.finish(), /audit required/);
+	assert.throws(() => ledger.check("unexpected", () => { throw new Error("unexpected execution failure"); }), /unexpected/);
+	const cleanLedger = parityLedger();
+	cleanLedger.check("clean", () => validatePair(a, b));
+	assert.doesNotThrow(() => cleanLedger.finish());
 });

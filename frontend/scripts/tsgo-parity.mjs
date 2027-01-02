@@ -91,6 +91,20 @@ export function parseCompilerOutput(output, compiler, root, cwd, identifyFile) {
 	};
 }
 
+// Evidence identities are checkout-relative (already resolved by the parser).
+// Bound output and redact any unexpected control/space/path syntax instead of
+// leaking arbitrary compiler text or an external path into the receipt.
+function boundedPaths(paths) {
+	const limit = 64;
+	return {
+		paths: paths.slice(0, limit).map((value) =>
+			typeof value === "string" && value.length <= 240 && /^[a-zA-Z0-9@._+/-]+$/.test(value) &&
+			!value.startsWith("/") && !value.split("/").some((part) => part === "" || part === "." || part === "..")
+				? value : "[redacted relative identity sha256:" + digest(value) + "]"),
+		omitted: Math.max(0, paths.length - limit),
+	};
+}
+
 export function comparePrograms(left, right) {
 	const a = new Set(left.files), b = new Set(right.files);
 	const missing = left.files.filter((file) => !b.has(file));
@@ -98,18 +112,16 @@ export function comparePrograms(left, right) {
 	return { equal: missing.length === 0 && extra.length === 0,
 		missing: missing.length, extra: extra.length,
 		missingHash: digest(missing), extraHash: digest(extra),
+		missingEvidence: boundedPaths(missing), extraEvidence: boundedPaths(extra),
 		leftHash: digest(left.files), rightHash: digest(right.files) };
 }
 
-export function validatePair(left, right, seed) {
-	const program = comparePrograms(left, right);
-	const libraryNames = (arm) => sortedUnique(arm.compilerLibraries.map((file) => path.basename(file)));
-	// Compiler-specific paths may differ, but a different standard-library
-	// coverage is not automatically equivalent. Review exact differences from
-	// a real run before allowing any exception.
-	insist(JSON.stringify(libraryNames(left)) === JSON.stringify(libraryNames(right)),
-		"Compiler standard-library names differ; audit required");
-	insist(program.equal, "Compiler source/declaration inventories differ");
+export function compareLibraries(left, right) {
+	const names = (arm) => sortedUnique(arm.compilerLibraries.map((file) => path.basename(file)));
+	return comparePrograms({ files: names(left) }, { files: names(right) });
+}
+
+export function validateDiagnostics(left, right, seed) {
 	insist(JSON.stringify(left.diagnostics) === JSON.stringify(right.diagnostics),
 		"Compiler diagnostics differ");
 	if (seed === undefined) {
@@ -128,7 +140,45 @@ export function validatePair(left, right, seed) {
 			left.diagnostics[0].code === 2322 && left.diagnostics[0].category === "error",
 			"Seeded type-error diagnostics not exact");
 	}
+}
+
+export function validatePair(left, right, seed) {
+	const program = comparePrograms(left, right);
+	// Compiler-specific paths may differ, but a different standard-library
+	// coverage is not automatically equivalent. Review exact differences from
+	// a real run before allowing any exception.
+	insist(compareLibraries(left, right).equal,
+		"Compiler standard-library names differ; audit required");
+	insist(program.equal, "Compiler source/declaration inventories differ");
+	validateDiagnostics(left, right, seed);
 	return program;
+}
+
+// A known parity disagreement is evidence, not permission to stop collecting
+// independent project/seed comparisons or to report success. Unexpected
+// execution/I/O errors still abort; never turn them into a passing receipt.
+export function parityLedger() {
+	const failures = [];
+	const checks = [];
+	return {
+		failures,
+		checks,
+		check(label, operation) {
+			try {
+				const result = operation();
+				checks.push({ label, pass: true });
+				return result;
+			} catch (error) {
+				if (!(error instanceof ParityError)) throw error;
+				failures.push({ label, reason: error.message });
+				checks.push({ label, pass: false });
+				return null;
+			}
+		},
+		finish() {
+			insist(failures.length === 0, "One or more compiler parity checks failed; audit required");
+		},
+	};
 }
 
 function readJSON(file) {
@@ -159,7 +209,11 @@ function runCompiler(binary, compiler, config, root, cwd) {
 function summarize(name, arm) {
 	return { name, status: arm.status, elapsedMs: arm.elapsedMs, files: arm.files.length,
 		fileDigest: digest(arm.files), diagnosticCount: arm.diagnostics.length,
-		diagnosticDigest: digest(arm.diagnostics), compilerLibraries: arm.compilerLibraries };
+		diagnosticDigest: digest(arm.diagnostics),
+		diagnosticEvidence: arm.diagnostics.slice(0, 16).map((d) => ({
+			file: d.file === "" ? "" : boundedPaths([d.file]).paths[0], line: d.line, column: d.column,
+			category: d.category, code: d.code, messageHash: digest(d.message),
+		})), diagnosticOmitted: Math.max(0, arm.diagnostics.length - 16), compilerLibraries: arm.compilerLibraries };
 }
 
 export function adaptConfig(project, e2e, adaptedProjectName) {
@@ -242,6 +296,7 @@ function main() {
 		}
 	};
 	const reports = [];
+	const ledger = parityLedger();
 	try {
 		create(adaptedNames[0], JSON.stringify(project));
 		create(adaptedNames[1], JSON.stringify(e2e));
@@ -255,11 +310,15 @@ function main() {
 			console.log(JSON.stringify({ project: label, clean: [
 				summarize("original-tsc", originalTSC), summarize("adapted-tsc", adaptedTSC),
 				summarize("adapted-tsgo", adaptedTSGO),
-			], configParity: comparePrograms(originalTSC, adaptedTSC), compilerParity: comparePrograms(adaptedTSC, adaptedTSGO) }));
-			insist(JSON.stringify(originalTSC.compilerLibraries) === JSON.stringify(adaptedTSC.compilerLibraries),
-				"Config adaptation changed original compiler library inventory");
-			const configParity = validatePair(originalTSC, adaptedTSC);
-			const compilerParity = validatePair(adaptedTSC, adaptedTSGO);
+			], configParity: comparePrograms(originalTSC, adaptedTSC), compilerParity: comparePrograms(adaptedTSC, adaptedTSGO),
+				configLibraryParity: compareLibraries(originalTSC, adaptedTSC),
+				compilerLibraryParity: compareLibraries(adaptedTSC, adaptedTSGO) }));
+			ledger.check(label + ": config library", () =>
+				insist(JSON.stringify(originalTSC.compilerLibraries) === JSON.stringify(adaptedTSC.compilerLibraries),
+					"Config adaptation changed original compiler library inventory"));
+			const configParity = ledger.check(label + ": clean config", () => validatePair(originalTSC, adaptedTSC));
+			const compilerParity = ledger.check(label + ": clean compilers", () => validatePair(adaptedTSC, adaptedTSGO));
+			ledger.check(label + ": clean diagnostics", () => validateDiagnostics(adaptedTSC, adaptedTSGO));
 			// The seed is inserted in the real configured include glob, not
 			// added as a compiler command-line override or a second tiny project.
 			const seedName = path.join(seedDir, "ao-tsgo-parity-" + token + ".ts");
@@ -270,12 +329,16 @@ function main() {
 				const negativeTSGO = runCompiler(binaries.tsgo, "tsgo", adapted, root, cwd);
 				console.log(JSON.stringify({ project: label, negative: [
 					summarize("negative-tsc", negativeTSC), summarize("negative-tsgo", negativeTSGO),
-				], negativeParity: comparePrograms(negativeTSC, negativeTSGO) }));
-				const negativeParity = validatePair(negativeTSC, negativeTSGO, seedRelative);
-				for (const [clean, negative] of [[adaptedTSC, negativeTSC], [adaptedTSGO, negativeTSGO]]) {
-					const expected = sortedUnique([...clean.files, seedRelative]);
-					insist(JSON.stringify(negative.files) === JSON.stringify(expected),
-						"Seed changed unrelated program coverage");
+				], negativeParity: comparePrograms(negativeTSC, negativeTSGO),
+					negativeLibraryParity: compareLibraries(negativeTSC, negativeTSGO) }));
+				const negativeParity = ledger.check(label + ": seeded compilers", () => validatePair(negativeTSC, negativeTSGO, seedRelative));
+				ledger.check(label + ": seeded diagnostics", () => validateDiagnostics(negativeTSC, negativeTSGO, seedRelative));
+				for (const [compiler, clean, negative] of [["tsc", adaptedTSC, negativeTSC], ["tsgo", adaptedTSGO, negativeTSGO]]) {
+					ledger.check(label + ": " + compiler + " seeded coverage", () => {
+						const expected = sortedUnique([...clean.files, seedRelative]);
+						insist(JSON.stringify(negative.files) === JSON.stringify(expected),
+							"Seed changed unrelated program coverage");
+					});
 				}
 				reports.push({ project: label, configParity, compilerParity, negativeParity,
 					arms: [
@@ -287,7 +350,8 @@ function main() {
 				remove(seed);
 			}
 		}
-		console.log(JSON.stringify({ shadow: true, tsc: ts.version, tsgo: PIN, reports }, null, 2));
+		console.log(JSON.stringify({ shadow: true, tsc: ts.version, tsgo: PIN, reports, checks: ledger.checks, failures: ledger.failures }, null, 2));
+		ledger.finish();
 		console.log("TypeScript parity shadow PASS (standard-library names match; activation not authorized)");
 	} finally {
 		for (const file of created) remove(file);
