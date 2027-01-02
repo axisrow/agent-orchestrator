@@ -100,6 +100,23 @@ async function setup(page: Page, { animated = false } = {}) {
 }
 
 
+// The local dev renderer lazily loads the conversation route. Start the
+// existing composer visibility deadline only after the known fixture arrives,
+// rather than spending it on cold module loading before the focus test begins.
+async function openSessionAWithConversation(page: Page) {
+	const [response] = await Promise.all([
+		page.waitForResponse((response) => {
+			const url = new URL(response.url());
+			return response.request().method() === "GET" &&
+				url.origin === "http://127.0.0.1:8080" &&
+				url.pathname === `/api/v1/sessions/${sessionA}/conversation`;
+		}, { timeout: 15_000 }),
+		page.goto(`/#/projects/${projectId}/sessions/${sessionA}`),
+	]);
+	expect(response.ok()).toBe(true);
+	expect(await response.json()).toEqual(conversation(sessionA));
+}
+
 function activeElementInfo(page: Page) {
 	return page.evaluate(() => {
 		const active = document.activeElement as HTMLElement | null;
@@ -141,7 +158,7 @@ for (const animated of [false, true]) {
 		page,
 	}) => {
 		await setup(page, { animated });
-		await page.goto(`/#/projects/${projectId}/sessions/${sessionA}`);
+		await openSessionAWithConversation(page);
 		await expect(page.getByRole("combobox", { name: "Message the agent" })).toBeVisible();
 		await openProjectMenu(page);
 		await page.getByRole("menuitem", { name: /New task/ }).click();
@@ -153,7 +170,7 @@ for (const animated of [false, true]) {
 		page,
 	}) => {
 		await setup(page, { animated });
-		await page.goto(`/#/projects/${projectId}/sessions/${sessionA}`);
+		await openSessionAWithConversation(page);
 		await expect(page.getByRole("combobox", { name: "Message the agent" })).toBeVisible();
 		await openProjectMenu(page);
 		await page.getByRole("menuitem", { name: /New task/ }).click();

@@ -736,3 +736,138 @@ func TestAutoRestartManualResumeInvalidatesOldCountdown(t *testing.T) {
 		}
 	})
 }
+
+type blockingRetryWriteStore struct {
+	*fakeStore
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *blockingRetryWriteStore) SetSessionProvisionAttemptsUnlessArchived(ctx context.Context, id domain.SessionID, attempts *domain.SessionProvisionAttempts, now time.Time) (bool, error) {
+	if attempts != nil && attempts.NextRetryAt != nil {
+		close(s.entered)
+		<-s.release
+	}
+	return s.fakeStore.SetSessionProvisionAttemptsUnlessArchived(ctx, id, attempts, now)
+}
+
+func TestAutoRestartManualClearSerializesClaimWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, st, _ := newChatManager(t, &recordingLauncher{})
+		queue := deferredBackground(m)
+		rec := seededExitedSession(t, st)
+		blocked := &blockingRetryWriteStore{fakeStore: st, entered: make(chan struct{}), release: make(chan struct{})}
+		m.store = blocked
+		claim := m.claimLaunchAttempt(rec.ID, 1)
+		if claim == nil {
+			t.Fatal("missing initial claim")
+		}
+		queued := make(chan struct{})
+		go func() {
+			m.queueLaunchAttempt(claim, rec, 1, "")
+			close(queued)
+		}()
+		<-blocked.entered
+
+		// If the old writer did not hold the claim lock, deliberately let
+		// manual clear finish before its delayed write. Otherwise the two
+		// operations must linearize with the write first and clear second.
+		unlocked := m.launchRetryMu.TryLock()
+		if unlocked {
+			m.launchRetryMu.Unlock()
+		}
+		cleared := make(chan error, 1)
+		go func() { cleared <- m.clearLaunchRetry(t.Context(), rec.ID) }()
+		var clearErr error
+		if unlocked {
+			clearErr = <-cleared
+		}
+		close(blocked.release)
+		<-queued
+		if !unlocked {
+			clearErr = <-cleared
+		}
+		if clearErr != nil {
+			t.Fatal(clearErr)
+		}
+		if unlocked || st.sessions[rec.ID].ProvisionAttempts != nil || m.ownsLaunchAttempt(claim) {
+			t.Fatalf("obsolete write survived manual clear: unlocked=%v state=%+v", unlocked, st.sessions[rec.ID].ProvisionAttempts)
+		}
+		m.launchRetryResume = func(context.Context, domain.SessionID, int) (RestoreResult, error) {
+			t.Fatal("obsolete callback started after manual clear")
+			return RestoreResult{}, nil
+		}
+		drainDeferred(queue)
+	})
+}
+
+func TestLaunchRetryAdmissionRejectsObsoleteClaim(t *testing.T) {
+	m, st, _ := newChatManager(t, &recordingLauncher{})
+	rec := seededExitedSession(t, st)
+	claim := m.claimLaunchAttempt(rec.ID, 1)
+	if claim == nil {
+		t.Fatal("missing initial claim")
+	}
+	if err := m.clearLaunchRetry(t.Context(), rec.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.resumeAgentWithOperationClaim(t.Context(), rec.ID, false, "launch retry", false, claim); !errors.Is(err, context.Canceled) {
+		t.Fatalf("obsolete automatic admission: %v, want canceled", err)
+	}
+}
+
+func TestLaunchRetryOnlyClearsOwnedInterruptedGeneration(t *testing.T) {
+	m, st, _ := newChatManager(t, &recordingLauncher{})
+	m.dataDir = t.TempDir()
+	rec := seededExitedSession(t, st)
+	rec.Mode = domain.SessionModeTUI
+	rec.CreatedAt = m.clock()
+	rec.Activity.LastActivityAt = m.clock()
+	rec.Metadata.AgentSessionID = "native-thread"
+	note := func(launch string) domain.SessionRecord {
+		r := rec
+		r.Activity.State = domain.ActivityActive
+		r.Metadata.RuntimeLaunchID = launch
+		r.Metadata.RuntimeReleasedLaunchID = ""
+		if err := m.noteInterruptedTerminalRecovery(r); err != nil {
+			t.Fatal(err)
+		}
+		r.Activity.State = domain.ActivityExited
+		r.Metadata.RuntimeReleasedLaunchID = launch
+		if !m.interruptedRecoveryIntentMatches(r) {
+			t.Fatal("fixture did not create an exact recovery marker")
+		}
+		return r
+	}
+	first := note("old-generation")
+	old := m.claimLaunchAttempt(rec.ID, 1)
+	if old == nil {
+		t.Fatal("missing initial claim")
+	}
+	if err := m.clearLaunchRetry(t.Context(), rec.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.clearInterruptedRecovery(rec.ID); err != nil {
+		t.Fatal(err)
+	}
+	newer := note("new-generation")
+	claim := m.claimLaunchAttempt(rec.ID, 1)
+	if claim == nil {
+		t.Fatal("missing replacement claim")
+	}
+	if err := m.clearInterruptedRecoveryForClaim(old, first); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.clearInterruptedRecoveryForClaim(claim, first); err != nil {
+		t.Fatal(err)
+	}
+	if !m.interruptedRecoveryIntentMatches(newer) {
+		t.Fatal("obsolete recovery removed the replacement marker")
+	}
+	if err := m.clearInterruptedRecoveryForClaim(claim, newer); err != nil {
+		t.Fatal(err)
+	}
+	if m.interruptedRecoveryIntentMatches(newer) {
+		t.Fatal("owned recovery did not clear its exact marker")
+	}
+}

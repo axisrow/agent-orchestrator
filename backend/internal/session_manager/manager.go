@@ -2250,7 +2250,7 @@ func (m *Manager) refreshDefaultBranchesBestEffort(ctx context.Context, project 
 		}
 	}
 
-	// Resolve every canonical ref before starting network I/O. This preserves
+	// Resolve every canonical ref before the separate fetch pass. This preserves
 	// each repository's own inferred origin/HEAD even if an earlier fetch uses
 	// the entire shared refresh budget.
 	for i := range targets {
@@ -2275,7 +2275,7 @@ func (m *Manager) refreshDefaultBranchesBestEffort(ctx context.Context, project 
 	fetchCtx, cancel := context.WithTimeout(ctx, m.defaultBranchRefreshTimeout)
 	defer cancel()
 	for _, target := range targets {
-		if target.resolved.BaseRef == "" {
+		if target.resolved.BaseRef == "" || target.resolved.Fetched {
 			continue
 		}
 		if err := refresher.FetchDefaultBranch(fetchCtx, target.repoPath, target.resolved); err != nil {
@@ -3705,7 +3705,11 @@ func (m *Manager) ResumeAgentForProviderSwitch(ctx context.Context, id domain.Se
 // retries, including update stops that have no stale-binary failure marker.
 // operation labels the relaunch for failure logs and the restored telemetry
 // trigger (see restoreTrigger).
-func (m *Manager) resumeAgentWithOperation(ctx context.Context, id domain.SessionID, requireNativeHistory bool, operation string, explicitResume bool) (result RestoreResult, err error) {
+func (m *Manager) resumeAgentWithOperation(ctx context.Context, id domain.SessionID, requireNativeHistory bool, operation string, explicitResume bool) (RestoreResult, error) {
+	return m.resumeAgentWithOperationClaim(ctx, id, requireNativeHistory, operation, explicitResume, nil)
+}
+
+func (m *Manager) resumeAgentWithOperationClaim(ctx context.Context, id domain.SessionID, requireNativeHistory bool, operation string, explicitResume bool, claim *launchRetryClaim) (result RestoreResult, err error) {
 	defer func() {
 		if err == nil {
 			m.clearRelaunchFailure(id)
@@ -3721,6 +3725,11 @@ func (m *Manager) resumeAgentWithOperation(ctx context.Context, id domain.Sessio
 			m.endAgentResume(id)
 		}
 	}()
+	// Once resume admission is held, a manual resume that already cleared
+	// this episode cannot be followed by its obsolete automatic callback.
+	if claim != nil && !m.ownsLaunchAttempt(claim) {
+		return RestoreResult{}, context.Canceled
+	}
 	if active, err := m.hasActiveInterfaceTransition(ctx, id); err != nil {
 		return RestoreResult{}, fmt.Errorf("resume agent %s: interface transition: %w", id, err)
 	} else if active {
@@ -3733,8 +3742,24 @@ func (m *Manager) resumeAgentWithOperation(ctx context.Context, id domain.Sessio
 	if !ok {
 		return RestoreResult{}, fmt.Errorf("resume agent %s: %w", id, ErrNotFound)
 	}
+	if operation == "startup crash recovery" || operation == "launch retry" {
+		if m.directRuntimeEvidenceUnproven(rec) {
+			return RestoreResult{}, errors.Join(ports.ErrPersistedSessionRuntimeUnproven, ports.ErrRuntimeProbeInconclusive)
+		}
+		if err := m.verifyAutomaticDirectRuntimeRetry(ctx, rec); err != nil {
+			return RestoreResult{}, err
+		}
+	}
 	if operation == "startup crash recovery" && !m.interruptedRecovery(rec) {
 		return RestoreResult{}, ErrAgentNotExited
+	}
+	if nativeContextOnlyOperation(operation) {
+		if !requireNativeHistory {
+			return RestoreResult{}, ErrNotResumable
+		}
+		if err := m.checkNativeContextSource(ctx, operation, rec); err != nil {
+			return RestoreResult{}, err
+		}
 	}
 	if rec.IsManualClaude() && !explicitResume {
 		return RestoreResult{}, ports.ErrAgentAuthRequired
@@ -3769,7 +3794,15 @@ func (m *Manager) resumeAgentWithOperation(ctx context.Context, id domain.Sessio
 		// action and must not silently cancel the accepted archive.
 		return RestoreResult{}, fmt.Errorf("resume agent %s: archive requested: %w", id, context.Canceled)
 	}
-	if operation == "resume agent" {
+	// Check the exact durable interrupted-recovery marker before a Resume
+	// can clear it or its retry reservation. Unknown direct-host evidence
+	// must not authorize replacing that old generation.
+	if explicitResume || operation == "startup crash recovery" {
+		if handled, err := m.verifyInterruptedDirectRuntimeStopped(ctx, rec); handled && err != nil {
+			return RestoreResult{}, err
+		}
+	}
+	if operation == "resume agent" || operation == nativeContextResumeOperation {
 		// Clear under the resume operation, not before admission: otherwise a
 		// rejected manual resume could remove an in-flight archive's fence.
 		if explicitResume {
@@ -3955,6 +3988,9 @@ func (m *Manager) resumeAgentRecordWithReservedGeneration(
 			return RestoreResult{}, relaunchFailed("workspace", fmt.Errorf("%s %s: inspect workspace: %w", operation, rec.ID, statErr))
 		}
 		if needsRestore {
+			if nativeContextOnlyOperation(operation) {
+				return RestoreResult{}, fmt.Errorf("native context workspace is unavailable: %w", ErrNotResumable)
+			}
 			if chatMode {
 				if err := m.noteWorkspacePrepOwed(rec.ID); err != nil {
 					return RestoreResult{}, relaunchFailed("workspace", fmt.Errorf("%s %s: %w", operation, rec.ID, err))
@@ -4075,10 +4111,20 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 			return RestoreResult{}, fmt.Errorf("%s %s: %w", operation, rec.ID, ports.ErrAgentAuthRequired)
 		}
 	}
-	if err := m.prepareWorkspace(ctx, agent, rec.ID, ws.Path, systemPrompt, systemPromptFile, agentConfig, env); err != nil {
-		return RestoreResult{}, relaunchFailed("agent hooks", fmt.Errorf("%s %s: %w", operation, rec.ID, err))
+	if nativeContextOnlyOperation(operation) {
+		if forceFresh || !requireNativeHistory {
+			return RestoreResult{}, ErrNotResumable
+		}
+		ref := ports.SessionRef{ID: string(rec.ID), WorkspacePath: ws.Path,
+			Metadata: map[string]string{ports.MetadataKeyAgentSessionID: rec.Metadata.AgentSessionID}}
+		if err := verifyNativeContextHistory(ctx, agent, ref, env); err != nil {
+			return RestoreResult{}, err
+		}
 	}
-	if requireNativeHistory && !forceFresh {
+	if err := m.prepareWorkspace(ctx, agent, rec.ID, ws.Path, systemPrompt, systemPromptFile, agentConfig, env); err != nil {
+		return RestoreResult{}, relaunchFailed("agent hooks", fmt.Errorf("%s %s: agent hooks: %w", operation, rec.ID, err))
+	}
+	if !nativeContextOnlyOperation(operation) && requireNativeHistory && !forceFresh {
 		if probe, ok := agent.(ports.AgentInterfaceHandoffHistoryProbe); ok {
 			ref := ports.SessionRef{ID: string(rec.ID), WorkspacePath: ws.Path,
 				Metadata: map[string]string{ports.MetadataKeyAgentSessionID: rec.Metadata.AgentSessionID}}
@@ -4094,6 +4140,9 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 	var delivery ports.PromptDeliveryStrategy
 	var mode RestoreMode
 	if restorer, ok := agent.(ports.AgentInteractiveNativeRestorer); ok && !forceFresh {
+		if nativeContextOnlyOperation(operation) {
+			return RestoreResult{}, fmt.Errorf("native context interactive initialization is not fenced: %w", ErrNotResumable)
+		}
 		identityUnverified := rec.Metadata.RuntimeLaunchID != "" && rec.Metadata.AgentSessionIDLaunchID != rec.Metadata.RuntimeLaunchID
 		if identityUnverified && requireNativeHistory {
 			err = ErrNotResumable
@@ -4117,6 +4166,13 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 					systemPrompt, systemPromptFile, agentConfig, rec.Kind, m.dataDir, true, rec.ReviewOnly)
 			}
 		}
+	} else if nativeContextOnlyOperation(operation) {
+		restoreCfg := ports.RestoreConfig{Session: ports.SessionRef{ID: string(rec.ID), WorkspacePath: ws.Path, Metadata: map[string]string{ports.MetadataKeyAgentSessionID: rec.Metadata.AgentSessionID, ports.MetadataKeySessionMode: string(domain.SessionModeTUI)}}, Kind: rec.Kind, DataDir: m.dataDir, SystemPrompt: systemPrompt, SystemPromptFile: systemPromptFile, Config: agentConfig, Permissions: agentConfig.Permissions}
+		if rec.ReviewOnly {
+			pinReviewOnlyRestorePolicy(&restoreCfg)
+		}
+		argv, err = nativeContextRestoreArgv(ctx, agent, restoreCfg)
+		delivery, mode = ports.PromptDeliveryInCommand, RestoreModeNative
 	} else if forceFresh {
 		argv, delivery, mode, err = freshLaunchArgv(ctx, agent, rec.ID, ws.Path, rec.Metadata,
 			systemPrompt, systemPromptFile, agentConfig, rec.Kind, m.dataDir, true, rec.ReviewOnly)
@@ -4147,6 +4203,9 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 		pinReviewOnlyLaunchPolicy(&launchCfg)
 	}
 	afterStartPrompt := rec.Metadata.Prompt
+	if nativeContextOnlyOperation(operation) {
+		launchCfg.Prompt, afterStartPrompt = "", ""
+	}
 	if delivery == ports.PromptDeliveryAfterStart && mode != RestoreModeNative {
 		afterStartPrompt, err = buildAfterStartPrompt(ctx, agent, launchCfg)
 		if err != nil {
@@ -4184,6 +4243,15 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 		return RestoreResult{}, relaunchFailed("controller admission", fmt.Errorf("%s %s: %w", operation, rec.ID, err))
 	}
 	defer releaseCodexAdmission()
+	if nativeContextOnlyOperation(operation) {
+		current, readErr := m.getRecord(ctx, rec.ID)
+		if readErr != nil || current.Metadata.RuntimeLaunchID != rec.Metadata.RuntimeLaunchID || current.Metadata.AgentSessionID != rec.Metadata.AgentSessionID || current.Metadata.RuntimeHandleID != rec.Metadata.RuntimeHandleID || !current.CreatedAt.Equal(rec.CreatedAt) {
+			return RestoreResult{}, ErrNotResumable
+		}
+		if err := m.checkNativeContextSource(ctx, operation, current); err != nil {
+			return RestoreResult{}, err
+		}
+	}
 	runtimeCfg := ports.RuntimeConfig{
 		SessionID:               rec.ID,
 		WorkspacePath:           ws.Path,
@@ -4192,18 +4260,30 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 		ExitOnCommandCompletion: manual,
 	}
 	var handle ports.RuntimeHandle
-	if restartHandle == nil {
+	if nativeContextOnlyOperation(operation) {
+		creator, ok := m.runtime.(ports.NativeContextExclusiveCreator)
+		if !ok || restartHandle == nil {
+			return RestoreResult{}, ErrNotResumable
+		}
+		handle, err = creator.CreateNativeContextIfAbsent(ctx, ports.FencedRuntimeRef{Handle: *restartHandle, SessionID: rec.ID, Generation: rec.Metadata.RuntimeLaunchID, NativeIdentity: rec.Metadata.AgentSessionID}, runtimeCfg)
+	} else if restartHandle == nil {
 		handle, err = m.runtime.Create(ctx, runtimeCfg)
 	} else {
 		handle, err = m.restartRuntime(ctx, *restartHandle, runtimeCfg)
 	}
 	if err != nil {
-		m.cleanupSystemPromptDir(rec.ID)
+		if !nativeContextOnlyOperation(operation) {
+			m.cleanupSystemPromptDir(rec.ID)
+		}
 		return RestoreResult{}, relaunchFailed("runtime", fmt.Errorf("%s %s: runtime: %w", operation, rec.ID, agentlaunch.RedactError(err, env)))
 	}
-	// The fresh binding supersedes any pre-boot pty-host tree of this session
-	// (fork issue #115): reap it here, best-effort, without failing the launch.
-	m.reapSupersededRuntime(ctx, rec.ID)
+	// Ordinary relaunch retains the legacy superseded-tree cleanup (#115).
+	// Context-only recovery already proved the exact stopped source absent;
+	// it must not infer ownership of any other pre-boot process from the
+	// fact that a replacement was just started.
+	if !nativeContextOnlyOperation(operation) {
+		m.reapSupersededRuntime(ctx, rec.ID)
+	}
 	// A runtime accepting Restart only proves that its supervisor was created.
 	// Keep the previous launch (and stale/release references) until the exact
 	// resumed child is observable. A failed native resume remains recoverable.
@@ -4258,8 +4338,10 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 		metadata.AgentSessionIDLaunchID = launchID
 	}
 	if err := m.lcm.MarkSpawned(ctx, rec.ID, metadata); err != nil {
-		m.destroySpawnRuntimeAfterFailure(ctx, handle)
-		m.cleanupSystemPromptDir(rec.ID)
+		if !nativeContextOnlyOperation(operation) {
+			m.destroySpawnRuntimeAfterFailure(ctx, handle)
+			m.cleanupSystemPromptDir(rec.ID)
+		}
 		return RestoreResult{}, relaunchFailed("record launch", fmt.Errorf("%s %s: completed: %w", operation, rec.ID, err))
 	}
 	if initialization != nil {
@@ -4501,7 +4583,7 @@ func (m *Manager) reconcileLive(ctx context.Context, rec domain.SessionRecord) e
 	if !isChat {
 		handle := runtimeHandle(rec.Metadata)
 		if handle.ID != "" {
-			alive, err := m.runtime.IsAlive(ctx, handle)
+			alive, err := m.sessionRuntimeIsAlive(ctx, rec, handle)
 			switch {
 			case err == nil:
 			case errors.Is(err, ports.ErrRuntimeUnavailable):

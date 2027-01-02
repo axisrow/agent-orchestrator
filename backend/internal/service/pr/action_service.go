@@ -414,6 +414,11 @@ func (s *ActionService) fetchMergeReadiness(ctx context.Context, ref ports.SCMPR
 		}
 		return ports.SCMObservation{}, ports.SCMReviewObservation{}, ErrPRNotFound
 	}
+	// Review readiness gates a new squash. An outage must not hide a
+	// confirmed merge from Merge's exact-head check and reconciliation.
+	if observations[0].PR.Merged {
+		return observations[0], ports.SCMReviewObservation{}, nil
+	}
 	review, err := s.reader.FetchReviewThreads(ctx, ref)
 	if err != nil {
 		if errors.Is(err, ports.ErrSCMNotFound) {
@@ -510,8 +515,13 @@ func readyToMerge(o ports.SCMObservation, review ports.SCMReviewObservation, pub
 // branch dismisses stale reviews, so the approving review's own commit decides.
 // GitLab reports no commit per approval, so its decision stands as read.
 func approvalCoversHead(o ports.SCMObservation, review ports.SCMReviewObservation) bool {
-	if review.Decision != string(domain.ReviewApproved) || !strings.EqualFold(o.Provider, "github") {
+	if !strings.EqualFold(o.Provider, "github") {
 		return true
+	}
+	// Mergeability came from an earlier read. A required or lost approval
+	// on the review refresh must override that earlier mergeable status.
+	if review.Decision != string(domain.ReviewApproved) {
+		return review.Decision == string(domain.ReviewNone) && o.Review.Decision == string(domain.ReviewNone)
 	}
 	for _, r := range review.Reviews {
 		if r.State == string(domain.ReviewApproved) && strings.EqualFold(strings.TrimSpace(r.TargetSHA), o.PR.HeadSHA) {
