@@ -199,6 +199,41 @@ it("shows authoritative worker state without marking an old or checking snapshot
  expect(within(screen.getByText("p · checking").closest("li")!).getByText("Unknown")).toBeInTheDocument();
 });
 
+it("shows derived terminal status in compact and detailed rows without changing recorded activity",()=>{
+ const recordedActivity={state:"idle" as const,lastActivityAt:"2027-01-01T10:00:00Z"};
+ const snap:HostSnapshot={...snapshot,projects:[{id:"p",name:"P"}],sessions:[
+  {id:"observed-working",projectId:"p",statusReadiness:"ready",status:"working",isTerminated:false,activity:recordedActivity},
+  {id:"observed-prompt",projectId:"p",statusReadiness:"ready",status:"needs_input",isTerminated:false,activity:recordedActivity},
+  {id:"checking-worker",projectId:"p",statusReadiness:"checking",status:"working",isTerminated:false,activity:recordedActivity},
+  {id:"legacy-worker",projectId:"p",statusReadiness:"ready",status:"working",activity:recordedActivity},
+  {id:"ended-worker",projectId:"p",statusReadiness:"ready",status:"working",isTerminated:true,activity:recordedActivity},
+ ]};
+ const saved={...target,hostId,label:"CLIHost"};
+ const connection={target:saved,snapshot:snap,checkedAt:1};
+ useSshRead.setState({saved:[saved],current:connection,connections:{[hostId]:connection}});
+ useSshHostView.setState({grouping:"host",collapsed:[]});
+ terminalState.attach.mockClear();
+ const sidebar=render(<SshSidebar/>);
+ const compact=(id:string)=>within(screen.getByRole("button",{name:id}).closest("div")! as HTMLElement);
+ expect(compact("observed-working").getByText("Working")).toBeInTheDocument();
+ expect(compact("observed-prompt").getByText("Input needed")).toBeInTheDocument();
+ expect(compact("observed-working").queryByText("Idle")).not.toBeInTheDocument();
+ expect(compact("observed-prompt").queryByText("Idle")).not.toBeInTheDocument();
+ expect(compact("checking-worker").getByText("Unknown")).toBeInTheDocument();
+ expect(compact("legacy-worker").getByText("Idle")).toBeInTheDocument();
+ expect(compact("ended-worker").getByText("Session terminated")).toBeInTheDocument();
+ sidebar.unmount();
+ render(<SshProjects hostId={hostId} project="p"/>);
+ const detail=(id:string)=>within(screen.getByText("p · "+id).closest("li")!);
+ expect(detail("observed-working").getByText("Working")).toBeInTheDocument();
+ expect(detail("observed-prompt").getByText("Input needed")).toBeInTheDocument();
+ expect(detail("observed-working").queryByText("Idle")).not.toBeInTheDocument();
+ expect(detail("observed-prompt").queryByText("Idle")).not.toBeInTheDocument();
+ expect(detail("observed-working").getByText(/Last activity:/)).toHaveTextContent(new Date(recordedActivity.lastActivityAt).toLocaleString());
+ expect(useSshRead.getState().connections[hostId].snapshot.sessions[0].activity).toBe(recordedActivity);
+ expect(terminalState.attach).not.toHaveBeenCalled();
+});
+
 it("never opens the terminal or displays input instructions for a known ended worker",()=>{
  const snap={...snapshot,projects:[{id:"p",name:"P"}],sessions:[
   {id:"exited",projectId:"p",statusReadiness:"ready",activity:{state:"exited"},interactive:{session:"exited",generation:"g1",grantId:"grant1",expiresAt:new Date(Date.now()+60_000).toISOString()}},

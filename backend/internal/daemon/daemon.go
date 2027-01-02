@@ -584,6 +584,7 @@ func Run() error {
 		return fmt.Errorf("wire session service: %w", err)
 	}
 	createdPRs.Bind(sessionSvc)
+	sessionSvc.SetSilentTerminalActivity(lcStack.activityPoller.SilentTerminalActivity)
 	sessionSvc.SetChatProviderPreserver(chatSvc.PreservesProviderOnRestart)
 	sessionSvc.SetBackgroundCIEnabled(func(ctx context.Context) bool {
 		snapshot, err := settingsSvc.Get(ctx)
