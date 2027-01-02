@@ -117,6 +117,117 @@ func TestBatchIntakeClaimsAreIndependentWhileLeaseLive(t *testing.T) {
 	}
 }
 
+// Without actual bound capacity, nominally distinct items must not
+// admit a second live claim, even through the separate reservation entry.
+func TestBatchIntakeClaimRetainsSingleSlotUntilExplicitSettlement(t *testing.T) {
+	store := newTestStore(t)
+	seedProject(t, store, "batched")
+	ctx := context.Background()
+	items := batchIntakePlan("batch-1", 3)
+	for i := range items {
+		items[i].Plan = &domain.BatchIntakePlanFacts{
+			Repository: "owner/repo", Revision: "revision", Worktree: "nominal-" + strconv.Itoa(i),
+		}
+	}
+	if _, err := store.EnqueueBatchIntake(ctx, items); err != nil {
+		t.Fatalf("EnqueueBatchIntake: %v", err)
+	}
+	leaseEnd := batchIntakeNow.Add(2 * time.Minute)
+	first, ok, err := store.ClaimNextBatchIntakeItemIfIdle(ctx, batchIntakeNow, leaseEnd)
+	if err != nil || !ok || first.ID != "batch-1-item-1" || first.AttemptCount != 1 || first.LeaseExpiresAt == nil {
+		t.Fatalf("first claim: ok=%v id=%s err=%v", ok, first.ID, err)
+	}
+	// The first claim is unlinked; even expiry alone is not proof of no effects.
+	for _, at := range []time.Time{batchIntakeNow, leaseEnd.Add(time.Second)} {
+		if next, ok, err := store.ClaimNextBatchIntakeItemIfIdle(ctx, at, at.Add(time.Minute), first.ID); err != nil || ok || next.ID != "" {
+			t.Fatalf("unsettled first claim admitted sibling: %#v ok=%v err=%v", next, ok, err)
+		}
+	}
+	session := seedBatchSession(t, store, "batched")
+	if applied, err := store.MarkBatchIntakeItemStarted(ctx, first.ID, first.AttemptCount, session.ID, batchIntakeNow); err != nil || !applied {
+		t.Fatalf("link first: applied=%v err=%v", applied, err)
+	}
+	if next, ok, err := store.ClaimNextBatchIntakeItemIfIdle(ctx, batchIntakeNow, leaseEnd); err != nil || ok || next.ID != "" {
+		t.Fatalf("linked first claim admitted sibling: %#v ok=%v err=%v", next, ok, err)
+	}
+	if applied, err := store.CompleteBatchIntakeItem(ctx, first.ID, first.AttemptCount, session.ID, batchIntakeNow); err != nil || !applied {
+		t.Fatalf("settle first: applied=%v err=%v", applied, err)
+	}
+	// Competing dispatch entry points serialize under the same writer
+	// transaction; no stale external inspection can admit a second slot.
+	type result struct {
+		item domain.BatchIntakeItem
+		ok   bool
+		err  error
+	}
+	begin := make(chan struct{})
+	results := make(chan result, 2)
+	go func() {
+		<-begin
+		item, ok, err := store.ClaimNextBatchIntakeItemIfIdle(ctx, batchIntakeNow, leaseEnd)
+		results <- result{item, ok, err}
+	}()
+	go func() {
+		<-begin
+		item, ok, err := store.ReserveBatchIntakeItem(ctx, "batch-1", batchIntakeNow, leaseEnd, func(pending []domain.BatchIntakeItem) domain.BatchIntakeItemID {
+			return pending[0].ID
+		})
+		results <- result{item, ok, err}
+	}()
+	close(begin)
+	claimed := 0
+	for i := 0; i < 2; i++ {
+		r := <-results
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		if r.ok {
+			claimed++
+			if r.item.ID != "batch-1-item-2" {
+				t.Fatalf("wrong next claim: %#v", r.item)
+			}
+		}
+	}
+	if claimed != 1 {
+		t.Fatalf("got %d competing claims, want one", claimed)
+	}
+}
+
+// The daemon-only previous receipt is available during the new claim, while
+// the generic per-item primitive retains its existing cleared-row contract.
+func TestBatchIntakeClaimIfIdleReturnsOnlyInternalPriorReceipt(t *testing.T) {
+	store := newTestStore(t)
+	seedProject(t, store, "batched")
+	ctx := context.Background()
+	if _, err := store.EnqueueBatchIntake(ctx, batchIntakePlan("receipt", 1)); err != nil {
+		t.Fatal(err)
+	}
+	end := batchIntakeNow.Add(time.Minute)
+	first, ok, err := store.ClaimNextBatchIntakeItemIfIdle(ctx, batchIntakeNow, end)
+	if err != nil || !ok || first.ErrorMessage != "" {
+		t.Fatalf("first claim: %#v %v %v", first, ok, err)
+	}
+	const receipt = "waiting on unconfirmed dependency (not dispatched)"
+	if applied, err := store.ReleaseBatchIntakeItem(ctx, first.ID, first.AttemptCount, receipt, batchIntakeNow); err != nil || !applied {
+		t.Fatalf("hold: %v %v", applied, err)
+	}
+	next, ok, err := store.ClaimNextBatchIntakeItemIfIdle(ctx, batchIntakeNow, end)
+	if err != nil || !ok || next.AttemptCount != 2 || next.ErrorMessage != receipt {
+		t.Fatalf("daemon claim lost prior receipt: %#v %v %v", next, ok, err)
+	}
+	persisted, ok, err := store.GetBatchIntakeItem(ctx, first.ID)
+	if err != nil || !ok || persisted.ErrorMessage != "" {
+		t.Fatalf("internal receipt leaked to persisted claimed row: %#v %v %v", persisted, ok, err)
+	}
+	if applied, err := store.ReleaseBatchIntakeItem(ctx, next.ID, next.AttemptCount, receipt, batchIntakeNow); err != nil || !applied {
+		t.Fatalf("hold: %v %v", applied, err)
+	}
+	generic, ok, err := store.ClaimNextBatchIntakeItem(ctx, batchIntakeNow, end)
+	if err != nil || !ok || generic.AttemptCount != 3 || generic.ErrorMessage != "" {
+		t.Fatalf("generic claim leaked internal receipt: %#v %v %v", generic, ok, err)
+	}
+}
+
 // batchIntakeOutcome is the fixed result the deterministic mock records for
 // one item id.
 type batchIntakeOutcome struct {
