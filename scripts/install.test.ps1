@@ -38,6 +38,16 @@ function Invoke-Installer([string[]]$InstallerArgs) {
 	return $exit
 }
 function Pass([string]$Message) { Write-Host "ok: $Message" }
+function RawUserPath {
+	$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $false)
+	if (-not $key) { return "absent" }
+	try {
+		if ("Path" -notin $key.GetValueNames()) { return "absent" }
+		return [ordered]@{ kind = [string]$key.GetValueKind("Path"); value = [string]$key.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) } | ConvertTo-Json -Compress
+	}
+	finally { $key.Close() }
+}
+$pathBefore = RawUserPath
 
 try {
 	$saved = @{
@@ -117,6 +127,78 @@ try {
 	if ($restored -ne $second) { Fail "a failed activation left current at $restored, want $second" }
 	if (-not (Test-Path (Join-Path $current "resources\daemon\ao.exe"))) { Fail "a failed activation left current without a daemon" }
 	Pass "a failed activation restores the previous current ($second)"
+
+	# Actual launcher replacement failure must restore the prior junction and bytes.
+	$launcherBefore = (Get-FileHash -LiteralPath $launcher -Algorithm SHA256).Hash
+	$launcherLock = [IO.File]::Open($launcher, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+	try { $code = Invoke-Installer @("-Bundle", $bundlePath, "-Sha256", $digest, "-NoPath") }
+	finally { $launcherLock.Dispose() }
+	if ($code -eq 0 -or (LinkTargetOf $current) -ne $second -or (Get-FileHash -LiteralPath $launcher -Algorithm SHA256).Hash -ne $launcherBefore) {
+		Fail "locked launcher did not preserve the previous activation and launcher"
+	}
+	Pass "locked launcher publication preserves prior activation"
+
+	# The shared installer lock rejects another install before staging.
+	$installLock = [IO.File]::Open((Join-Path $homeDir ".ao\host\.install.lock"), [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+	try { $code = Invoke-Installer @("-Bundle", $bundlePath, "-Sha256", $digest, "-NoPath") }
+	finally { $installLock.Dispose() }
+	if ($code -eq 0 -or (LinkTargetOf $current) -ne $second -or (Get-FileHash -LiteralPath $launcher -Algorithm SHA256).Hash -ne $launcherBefore) {
+		Fail "concurrent installation changed the previous activation"
+	}
+	Pass "concurrent installation is refused"
+
+	# Neither an ordinary directory nor a foreign junction is an owned current path.
+	$held = Join-Path $homeDir ".ao\host\current.fixture-held"
+	$foreign = Join-Path $root "foreign"
+	New-Item -ItemType Directory -Path $foreign | Out-Null
+	$sentinel = Join-Path $foreign "sentinel.txt"
+	Set-Content -LiteralPath $sentinel -Value "unchanged"
+	[IO.Directory]::Move($current, $held)
+	try {
+		New-Item -ItemType Directory -Path $current | Out-Null
+		try {
+			$code = Invoke-Installer @("-Bundle", $bundlePath, "-Sha256", $digest, "-NoPath")
+			if ($code -eq 0 -or (Get-Item -LiteralPath $current -Force).LinkType) { Fail "foreign current directory was replaced" }
+		}
+		finally { [IO.Directory]::Delete($current) }
+		New-Item -ItemType Junction -Path $current -Target $foreign | Out-Null
+		try {
+			$code = Invoke-Installer @("-Bundle", $bundlePath, "-Sha256", $digest, "-NoPath")
+			if ($code -eq 0 -or (LinkTargetOf $current) -ne $foreign -or (Get-Content -LiteralPath $sentinel) -ne "unchanged") {
+				Fail "foreign current junction or its target was changed"
+			}
+		}
+		finally { [IO.Directory]::Delete($current) }
+	}
+	finally { [IO.Directory]::Move($held, $current) }
+	if ((LinkTargetOf $current) -ne $second -or (Get-FileHash -LiteralPath $launcher -Algorithm SHA256).Hash -ne $launcherBefore) { Fail "foreign-path tests changed the prior activation" }
+	Pass "foreign directories and junctions are refused without changing prior state"
+
+	# The final bin directory does not exist: both default and explicit override
+	# must reject the existing ancestor junction before creating anything there.
+	$fixtureBin = $env:AO_INSTALL_BIN_DIR
+	foreach ($parentName in @(".local", "override-linked")) {
+		$linkedParent = Join-Path $homeDir $parentName
+		New-Item -ItemType Junction -Path $linkedParent -Target $foreign | Out-Null
+		try {
+			if ($parentName -eq ".local") { Remove-Item Env:AO_INSTALL_BIN_DIR -ErrorAction SilentlyContinue }
+			else { $env:AO_INSTALL_BIN_DIR = Join-Path $linkedParent "bin" }
+			$code = Invoke-Installer @("-Bundle", $bundlePath, "-Sha256", $digest, "-NoPath")
+			if ($code -eq 0 -or (Test-Path -LiteralPath (Join-Path $foreign "bin")) -or (Get-Content -LiteralPath $sentinel) -ne "unchanged" -or (LinkTargetOf $linkedParent) -ne $foreign) {
+				Fail "installer followed the $parentName ancestor junction"
+			}
+			if ((LinkTargetOf $current) -ne $second -or (Get-FileHash -LiteralPath $launcher -Algorithm SHA256).Hash -ne $launcherBefore) {
+				Fail "ancestor refusal changed prior activation"
+			}
+		}
+		finally {
+			$env:AO_INSTALL_BIN_DIR = $fixtureBin
+			[IO.Directory]::Delete($linkedParent)
+		}
+	}
+	Pass "default and override ancestor junctions are refused"
+	if ((RawUserPath) -cne $pathBefore) { Fail "-NoPath changed the raw user PATH or its registry type" }
+	Pass "-NoPath preserves the raw user PATH and registry type"
 }
 finally {
 	foreach ($key in $saved.Keys) {
