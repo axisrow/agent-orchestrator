@@ -4066,6 +4066,14 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 		)
 	}
 
+	passiveRetry, nativeRetry, err := codexAutomaticRetryPolicy(rec, operation, requireNativeHistory)
+	if err != nil {
+		return RestoreResult{}, err
+	}
+	if nativeRetry && forceFresh {
+		return RestoreResult{}, errCodexRetryNativeUnavailable
+	}
+
 	agent, ok := m.agents.Agent(rec.Harness)
 	if !ok {
 		return RestoreResult{}, relaunchFailed("agent adapter", fmt.Errorf("%s %s: no agent adapter for harness %q", operation, rec.ID, rec.Harness))
@@ -4125,6 +4133,14 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 			return RestoreResult{}, err
 		}
 	}
+	if nativeRetry {
+		ref := ports.SessionRef{ID: string(rec.ID), WorkspacePath: ws.Path,
+			Metadata: map[string]string{ports.MetadataKeyAgentSessionID: rec.Metadata.AgentSessionID}}
+		if err := verifyNativeContextHistory(ctx, agent, ref, env); err != nil {
+			m.cleanupSystemPromptDir(rec.ID)
+			return RestoreResult{}, errCodexRetryNativeUnavailable
+		}
+	}
 	if err := m.prepareWorkspace(ctx, agent, rec.ID, ws.Path, systemPrompt, systemPromptFile, agentConfig, env); err != nil {
 		return RestoreResult{}, relaunchFailed("agent hooks", fmt.Errorf("%s %s: agent hooks: %w", operation, rec.ID, err))
 	}
@@ -4143,15 +4159,22 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 	var initialization ports.NativeRestoreInitialization
 	var delivery ports.PromptDeliveryStrategy
 	var mode RestoreMode
-	// A missing provider acknowledgment cannot prove the original turn was
-	// never delivered. Only the ordinary pre-handshake Codex retry is passive.
-	pending, _ := rec.CodexLaunchEvidence()
-	passiveRetry := operation == "launch retry" && pending && !requireNativeHistory
 	if passiveRetry {
 		meta := rec.Metadata
 		meta.Prompt = ""
 		argv, delivery, mode, err = freshLaunchArgv(ctx, agent, rec.ID, ws.Path, meta,
 			systemPrompt, systemPromptFile, agentConfig, rec.Kind, m.dataDir, true, rec.ReviewOnly)
+	} else if nativeRetry {
+		// The acknowledged automatic retry cannot fall back to a fresh launch.
+		restoreCfg := ports.RestoreConfig{Session: ports.SessionRef{ID: string(rec.ID), WorkspacePath: ws.Path, Metadata: map[string]string{ports.MetadataKeyAgentSessionID: rec.Metadata.AgentSessionID, ports.MetadataKeySessionMode: string(domain.SessionModeTUI)}}, Kind: rec.Kind, DataDir: m.dataDir, SystemPrompt: systemPrompt, SystemPromptFile: systemPromptFile, Config: agentConfig, Permissions: agentConfig.Permissions}
+		if rec.ReviewOnly {
+			pinReviewOnlyRestorePolicy(&restoreCfg)
+		}
+		argv, err = nativeContextRestoreArgv(ctx, agent, restoreCfg)
+		if err != nil {
+			err = errCodexRetryNativeUnavailable
+		}
+		delivery, mode = ports.PromptDeliveryInCommand, RestoreModeNative
 	} else if restorer, ok := agent.(ports.AgentInteractiveNativeRestorer); ok && !forceFresh {
 		if nativeContextOnlyOperation(operation) {
 			return RestoreResult{}, fmt.Errorf("native context interactive initialization is not fenced: %w", ErrNotResumable)
@@ -4216,7 +4239,7 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 		pinReviewOnlyLaunchPolicy(&launchCfg)
 	}
 	afterStartPrompt := rec.Metadata.Prompt
-	if nativeContextOnlyOperation(operation) || passiveRetry {
+	if nativeContextOnlyOperation(operation) || passiveRetry || nativeRetry {
 		launchCfg.Prompt, afterStartPrompt = "", ""
 	}
 	if delivery == ports.PromptDeliveryAfterStart && mode != RestoreModeNative && !passiveRetry {
@@ -4256,6 +4279,18 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 		return RestoreResult{}, relaunchFailed("controller admission", fmt.Errorf("%s %s: %w", operation, rec.ID, err))
 	}
 	defer releaseCodexAdmission()
+	if nativeRetry {
+		// The adapter/history check is outside the retry claim lock. Never
+		// launch the acknowledged conversation after its durable owner changed.
+		current, readErr := m.getRecord(ctx, rec.ID)
+		if readErr != nil || !sameLaunchRetrySnapshot(rec, current) ||
+			current.Metadata.RuntimeHandleID != rec.Metadata.RuntimeHandleID ||
+			current.Metadata.AgentSessionID != rec.Metadata.AgentSessionID ||
+			current.Metadata.AgentSessionIDLaunchID != rec.Metadata.AgentSessionIDLaunchID ||
+			current.IsTerminated || current.RuntimeReleased() {
+			return RestoreResult{}, errCodexRetryNativeUnavailable
+		}
+	}
 	if nativeContextOnlyOperation(operation) {
 		current, readErr := m.getRecord(ctx, rec.ID)
 		if readErr != nil || current.Metadata.RuntimeLaunchID != rec.Metadata.RuntimeLaunchID || current.Metadata.AgentSessionID != rec.Metadata.AgentSessionID || current.Metadata.RuntimeHandleID != rec.Metadata.RuntimeHandleID || !current.CreatedAt.Equal(rec.CreatedAt) {

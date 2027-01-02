@@ -1027,6 +1027,7 @@ func TestLaunchRetryRejectsOldSourceBeforeDurableWrite(t *testing.T) {
 type passiveCodexRetryAgent struct {
 	supervisedLaunchAgent
 	launchPrompt string
+	launches     int
 	restores     int
 	afterStart   bool
 }
@@ -1037,6 +1038,7 @@ func (a *passiveCodexRetryAgent) GetRestoreCommand(context.Context, ports.Restor
 }
 
 func (a *passiveCodexRetryAgent) GetLaunchCommand(_ context.Context, cfg ports.LaunchConfig) ([]string, error) {
+	a.launches++
 	a.launchPrompt = cfg.Prompt
 	return []string{"codex", cfg.Prompt}, nil
 }
@@ -1070,12 +1072,145 @@ func TestCodexPreHandshakeRetryNeverReplaysPrompt(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if result.Mode != RestoreModeFresh || rt.restarted != 1 || agent.restores != 0 || agent.launchPrompt != "" ||
+			if result.Mode != RestoreModeFresh || rt.restarted != 1 || agent.restores != 0 || agent.launches != 1 || agent.launchPrompt != "" ||
 				slices.Contains(rt.lastCfg.Argv, rec.Metadata.Prompt) || len(messenger.msgs) != 0 ||
 				st.sessions[rec.ID].Metadata.Prompt != rec.Metadata.Prompt {
 				t.Fatalf("unexpected prompt replay or native claim: mode=%s restarts=%d restores=%d launchPrompt=%q messages=%v", result.Mode, rt.restarted, agent.restores, agent.launchPrompt, messenger.msgs)
 			}
 		})
+	}
+}
+
+// Acknowledgement is evidence of an already delivered turn, not proof that
+// the stored native identity belongs to this launch. Never restore stale IDs
+// or reconstruct the original prompt when automatic history is uncertain.
+type acknowledgedCodexRetryAgent struct {
+	passiveCodexRetryAgent
+	historyAvailable bool
+	restoreAvailable bool
+	historyID        string
+	restoreID        string
+}
+
+func (a *acknowledgedCodexRetryAgent) NativeConversationExists(_ context.Context, _ ports.SessionRef, id string, _ map[string]string) (bool, error) {
+	a.historyID = id
+	return a.historyAvailable, nil
+}
+
+func (a *acknowledgedCodexRetryAgent) GetRestoreCommand(_ context.Context, cfg ports.RestoreConfig) ([]string, bool, error) {
+	a.restores++
+	a.restoreID = cfg.Session.Metadata[ports.MetadataKeyAgentSessionID]
+	return []string{"codex", "resume", a.restoreID}, a.restoreAvailable, nil
+}
+
+func TestCodexAcknowledgedRetryRequiresExactNativeHistory(t *testing.T) {
+	for _, tc := range []struct {
+		name, id, generation         string
+		history, restore, wantNative bool
+	}{
+		{name: "missing identity"},
+		{name: "stale identity", id: "agent-old", generation: "other-launch"},
+		{name: "missing history", id: "agent-current", generation: "launch-old"},
+		{name: "adapter refuses", id: "agent-current", generation: "launch-old", history: true},
+		{name: "current history", id: "agent-current", generation: "launch-old", history: true, restore: true, wantNative: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := &fakeRestartRuntime{fakeRuntime: &fakeRuntime{aliveByHandle: map[string]bool{"tmux-mer-1": true}}}
+			agent := &acknowledgedCodexRetryAgent{historyAvailable: tc.history, restoreAvailable: tc.restore}
+			messenger := &fakeMessenger{}
+			m, st, _ := newExitedResumeManagerWithMessenger(t, rt, agent, messenger)
+			rec := st.sessions["mer-1"]
+			rec.Mode = domain.SessionModeTUI
+			rec.Metadata.AgentSessionID, rec.Metadata.AgentSessionIDLaunchID = tc.id, tc.generation
+			rec.Metadata.CodexActivityFacts = fmt.Sprintf(`{"launchId":%q,"promptAcknowledged":true}`, rec.Metadata.RuntimeLaunchID)
+			rec.ProvisionState = domain.SessionProvisionReady
+			rec.ProvisionAttempts = &domain.SessionProvisionAttempts{Attempts: 1, Limit: launchRetryLimit}
+			st.sessions[rec.ID] = rec
+			claim := m.claimLaunchAttempt(rec.ID, 1)
+			if claim == nil {
+				t.Fatal("missing retry claim")
+			}
+			defer m.releaseLaunchAttempt(claim)
+			result, err := m.resumeWithLaunchRetry(t.Context(), claim, 1, false)
+			if tc.wantNative {
+				if err != nil || result.Mode != RestoreModeNative || rt.restarted != 1 || agent.restores != 1 || agent.historyID != tc.id || agent.restoreID != tc.id ||
+					!slices.Contains(rt.lastCfg.Argv, tc.id) || slices.Contains(rt.lastCfg.Argv, rec.Metadata.Prompt) {
+					t.Fatalf("current native retry: result=%+v err=%v restarts=%d", result, err, rt.restarted)
+				}
+			} else {
+				if !errors.Is(err, errCodexRetryNativeUnavailable) || rt.restarted != 0 {
+					t.Fatalf("uncertain native retry: err=%v restarts=%d", err, rt.restarted)
+				}
+				if tc.id == "" || tc.generation != rec.Metadata.RuntimeLaunchID {
+					if agent.historyID != "" || agent.restores != 0 {
+						t.Fatal("uncertain identity reached the native adapter")
+					}
+				} else if !tc.history && agent.restores != 0 {
+					t.Fatal("missing history reached the native adapter")
+				}
+			}
+			if agent.launches != 0 || agent.launchPrompt != "" || len(messenger.msgs) != 0 ||
+				st.sessions[rec.ID].Metadata.Prompt != rec.Metadata.Prompt {
+				t.Fatal("automatic retry replayed or erased the saved prompt")
+			}
+		})
+	}
+}
+
+func TestCodexAutomaticRetryPolicy(t *testing.T) {
+	rec := domain.SessionRecord{Harness: domain.HarnessCodex, Mode: domain.SessionModeTUI}
+	rec.Metadata.RuntimeLaunchID = "current"
+	for _, tc := range []struct {
+		name, operation, launch, nativeID, nativeLaunch, facts string
+		history, passive, native, held                         bool
+	}{
+		{"pending", "launch retry", "current", "", "", "", false, true, false, false},
+		{"old facts", "launch retry", "current", "old-id", "old", `{"launchId":"old","promptAcknowledged":true}`, false, true, false, false},
+		{"ack without id", "launch retry", "current", "", "", `{"launchId":"current","promptAcknowledged":true}`, false, false, false, true},
+		{"ack stale id", "launch retry", "current", "old-id", "old", `{"launchId":"current","promptAcknowledged":true}`, false, false, false, true},
+		{"current native", "launch retry", "current", "native-id", "current", "", false, false, true, false},
+		{"unknown launch", "launch retry", "", "old-id", "", "", false, false, false, true},
+		{"manual unchanged", "resume", "current", "", "", `{"launchId":"current","promptAcknowledged":true}`, false, false, false, false},
+		{"startup unchanged", "startup crash recovery", "current", "", "", "", true, false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := rec
+			row.Metadata.RuntimeLaunchID, row.Metadata.AgentSessionID, row.Metadata.AgentSessionIDLaunchID, row.Metadata.CodexActivityFacts = tc.launch, tc.nativeID, tc.nativeLaunch, tc.facts
+			passive, native, err := codexAutomaticRetryPolicy(row, tc.operation, tc.history)
+			if passive != tc.passive || native != tc.native || errors.Is(err, errCodexRetryNativeUnavailable) != tc.held {
+				t.Fatalf("policy: passive=%v native=%v err=%v", passive, native, err)
+			}
+			if tc.held && launchFailureRetryable(err) {
+				t.Fatal("unproven native history must not consume further attempts")
+			}
+		})
+	}
+}
+
+func TestCodexUnprovenNativeRetryClosesWithoutRearming(t *testing.T) {
+	withZeroLaunchRetryBackoff(t)
+	m, st, _ := newChatManager(t, &recordingLauncher{})
+	queue := deferredBackground(m)
+	rec := seededExitedSession(t, st)
+	rec.Mode = domain.SessionModeTUI
+	rec.Metadata.RuntimeLaunchID = "current"
+	rec.Metadata.AgentSessionID = ""
+	rec.Metadata.CodexActivityFacts = `{"launchId":"current","promptAcknowledged":true}`
+	st.sessions[rec.ID] = rec
+	calls := 0
+	m.launchRetryResume = func(context.Context, domain.SessionID, int) (RestoreResult, error) {
+		calls++
+		return RestoreResult{}, errCodexRetryNativeUnavailable
+	}
+	m.scheduleLaunchAttempt(rec.ID, 0, "")
+	drainDeferred(queue)
+	if err := m.AutoRestartLaunches(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	drainDeferred(queue)
+	state := st.sessions[rec.ID].ProvisionAttempts
+	if calls != 1 || state == nil || !state.Done || state.Attempts != 1 || state.NextRetryAt != nil || state.LastError != errCodexRetryNativeUnavailable.Error() {
+		t.Fatalf("unproven native history rearmed or lost the visible reason: calls=%d state=%+v", calls, state)
 	}
 }
 

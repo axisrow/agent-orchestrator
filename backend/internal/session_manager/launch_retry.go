@@ -359,6 +359,28 @@ func sameLaunchRetrySnapshot(observed, current domain.SessionRecord) bool {
 	return a.NextRetryAt.Equal(*b.NextRetryAt)
 }
 
+// Ordinary automatic terminal retries must not confuse acknowledgement with
+// a resumable native identity. The pre-handshake launch remains passive;
+// after acknowledgement only the exact current conversation may resume.
+var errCodexRetryNativeUnavailable = fmt.Errorf("Codex automatic retry requires current native conversation evidence: %w", ports.ErrNativeHistoryUnavailable)
+
+func codexAutomaticRetryPolicy(rec domain.SessionRecord, operation string, requireNativeHistory bool) (passive, native bool, err error) {
+	if operation != "launch retry" || requireNativeHistory || rec.Harness != domain.HarnessCodex || domain.NormalizeSessionMode(rec.Mode) != domain.SessionModeTUI {
+		return false, false, nil
+	}
+	meta := rec.Metadata
+	if strings.TrimSpace(meta.RuntimeLaunchID) == "" {
+		return false, false, errCodexRetryNativeUnavailable
+	}
+	if pending, _ := rec.CodexLaunchEvidence(); pending {
+		return true, false, nil
+	}
+	if strings.TrimSpace(meta.AgentSessionID) == "" || meta.AgentSessionIDLaunchID != meta.RuntimeLaunchID {
+		return false, false, errCodexRetryNativeUnavailable
+	}
+	return false, true, nil
+}
+
 func codexExitError(rec domain.SessionRecord) string {
 	pending, code := rec.CodexLaunchEvidence()
 	if !pending {
@@ -535,7 +557,10 @@ func (m *Manager) runLaunchAttempt(claim *launchRetryClaim, attempt int, lastErr
 		return
 	}
 	failure := err.Error()
-	if attemptState.SourceLaunchID != "" {
+	if errors.Is(err, errCodexRetryNativeUnavailable) {
+		// An acknowledged turn without matching history must not be replayed.
+		failure = errCodexRetryNativeUnavailable.Error()
+	} else if attemptState.SourceLaunchID != "" {
 		// Never publish adapter argv/environment through a Codex startup failure.
 		failure = codexExitError(rec)
 		if failure == "" {
@@ -560,7 +585,15 @@ func (m *Manager) runLaunchAttempt(claim *launchRetryClaim, attempt int, lastErr
 	finalState := &domain.SessionProvisionAttempts{
 		Attempts: attempt, Limit: launchRetryLimit, SourceLaunchID: attemptState.SourceLaunchID, LastError: failure, Done: true,
 	}
-	if attemptState.SourceLaunchID != "" {
+	if errors.Is(err, errCodexRetryNativeUnavailable) {
+		// Recheck the exact observed generation before closing this held retry,
+		// including a legacy reservation without SourceLaunchID.
+		_, state, applied, writeErr := m.setScheduledLaunchAttempt(ctx, claim, rec, finalState)
+		if writeErr != nil || !applied {
+			return
+		}
+		failure = state.LastError
+	} else if attemptState.SourceLaunchID != "" {
 		// If another generation appeared, its next sweep must account for its
 		// own exit and evidence; the old callback cannot close its budget.
 		current, ok, readErr := m.store.GetSession(ctx, id)
