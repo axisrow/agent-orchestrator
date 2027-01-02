@@ -10778,6 +10778,47 @@ paths:
       summary: Send a message to a running session's agent
       tags:
       - sessions
+  /api/v1/sessions/{sessionId}/stop-turn:
+    post:
+      operationId: stopSessionTurn
+      parameters:
+      - description: Session identifier, e.g. project-1.
+        in: path
+        name: sessionId
+        required: true
+        schema:
+          description: Session identifier, e.g. project-1.
+          type: string
+      responses:
+        "204":
+          description: No Content
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Stop an active turn without ending the session
+      tags:
+      - sessions
   /api/v1/sessions/{sessionId}/switch-agent:
     post:
       operationId: switchSessionAgent
@@ -10833,6 +10874,45 @@ paths:
                 $ref: '#/components/schemas/APIError'
           description: Not Implemented
       summary: Switch a logical AO session to another agent harness
+      tags:
+      - sessions
+  /api/v1/sessions/{sessionId}/workspace/archive-proof:
+    get:
+      operationId: readArchiveWorkspace
+      parameters:
+      - description: Session identifier, e.g. project-1.
+        in: path
+        name: sessionId
+        required: true
+        schema:
+          description: Session identifier, e.g. project-1.
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ControllersArchiveWorkspaceResponse'
+          description: OK
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Read live Git facts for a single-repository archive decision
       tags:
       - sessions
   /api/v1/sessions/{sessionId}/workspace/diffs:
@@ -13500,6 +13580,8 @@ components:
       properties:
         authentication:
           $ref: '#/components/schemas/AgentAuthenticationObservation'
+        canStopTurn:
+          type: boolean
         effectiveReadiness:
           enum:
           - ready
@@ -15186,6 +15268,15 @@ components:
         disabled:
           type: boolean
       type: object
+    ControllersArchiveWorkspaceResponse:
+      properties:
+        archiveGit:
+          $ref: '#/components/schemas/DomainArchiveWorkspace'
+        sessionId:
+          type: string
+      required:
+      - sessionId
+      type: object
     ControllersGatewayConfigResponse:
       properties:
         app:
@@ -15464,6 +15555,11 @@ components:
           type:
           - "null"
           - string
+        lastTurnError:
+          description: 'Error of the session''s latest Chat turn when that turn failed;
+            absent once a newer turn starts. Best effort: also absent when the turn
+            could not be read, so its absence does not prove the latest turn succeeded.'
+          type: string
         lastUserMessageAt:
           format: date-time
           type:
@@ -16629,6 +16725,7 @@ components:
           - pi
           - omp
           - grok
+          - copilot
           - fake
           type: string
         approvalMode:
@@ -16852,6 +16949,24 @@ components:
       required:
       - state
       - lastActivityAt
+      type: object
+    DomainArchiveWorkspace:
+      properties:
+        branch:
+          type: string
+        dirty:
+          type: boolean
+        headSha:
+          type: string
+        originRepository:
+          type: string
+        verifiedPrUrl:
+          type: string
+      required:
+      - headSha
+      - branch
+      - dirty
+      - originRepository
       type: object
     DomainHeadWorker:
       properties:
@@ -17603,6 +17718,7 @@ components:
           - agy
           - omp
           - grok
+          - copilot
           - cloudflared
           type: string
         updatedAt:
@@ -21175,6 +21291,7 @@ components:
           - pi
           - omp
           - grok
+          - copilot
           type: string
         issueId:
           type: string

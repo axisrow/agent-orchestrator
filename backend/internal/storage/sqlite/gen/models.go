@@ -443,6 +443,12 @@ type ConversationTurn struct {
 	FailureCode          string
 }
 
+type CreatedPRClaim struct {
+	SessionID   string
+	PRURL       string
+	AttemptedAt int64
+}
+
 type Cue struct {
 	ID        domain.CueID
 	ProjectID domain.ProjectID
@@ -499,6 +505,56 @@ type GatewayEntry struct {
 	AuthToken string
 	Model     string
 	UpdatedAt time.Time
+}
+
+type IncomingPRReceipt struct {
+	PRURL         string
+	Deadline      time.Time
+	InvalidatedAt sql.NullTime
+	Report        string
+}
+
+type JournalQuotaSample struct {
+	SampleID   string
+	Provider   sql.NullString
+	AccountID  sql.NullString
+	WindowID   sql.NullString
+	ObservedMs int64
+	ResetMs    sql.NullInt64
+	SourceKind string
+	Freshness  string
+	UsedBps    sql.NullInt64
+}
+
+type JournalRun struct {
+	RunID            string
+	SessionID        string
+	TaskID           sql.NullString
+	ProjectID        sql.NullString
+	IssueID          sql.NullString
+	HeadSha          sql.NullString
+	Role             string
+	Harness          string
+	Provider         sql.NullString
+	AccountID        sql.NullString
+	ConfiguredModel  sql.NullString
+	ConfiguredEffort sql.NullString
+	ActualModel      sql.NullString
+	ActualEffort     sql.NullString
+	StartedMs        int64
+	FinishedMs       sql.NullInt64
+	ResultCode       sql.NullString
+	CheckpointID     sql.NullString
+}
+
+type JournalRunToken struct {
+	RunID             string
+	SessionID         string
+	SourceEventKey    string
+	ModelID           string
+	InputTokens       sql.NullInt64
+	CachedInputTokens sql.NullInt64
+	OutputTokens      sql.NullInt64
 }
 
 type ManagedHarnessRelease struct {

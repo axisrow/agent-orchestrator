@@ -31,10 +31,13 @@ func TestIsRoutineInternalCLICommandNormalizesLegacyShapes(t *testing.T) {
 func TestCLIActorTypeKeepsKnownLegacyUserCommands(t *testing.T) {
 	for _, commandPath := range []string{
 		"ao agent ls",
+		"ao service",
+		"ao service status",
 		"ao session claim-pr",
 		"ao session switch-agent",
 		"ao session agent-switch",
 		"ao session agent-switch ls",
+		"ao session interrupt",
 		"ao dev import-projects",
 		"ao project orchestration get",
 		"ao project orchestration set",
@@ -85,6 +88,12 @@ func TestCLIActorTypeKeepsConservativeFallback(t *testing.T) {
 		{actorType: "system", commandPath: "ao spawn", want: "system"},
 		{commandPath: "ao daemon", want: "system"},
 		{commandPath: "ao spawn", want: "user"},
+		{commandPath: "ao task", want: "user"},
+		{commandPath: "ao task start", want: "user"},
+		{commandPath: "ao task status", want: "user"},
+		{commandPath: "ao task wait", want: "user"},
+		{actorType: "agent", commandPath: "ao task start", want: "agent"},
+		{actorType: "system", commandPath: "ao task wait", want: "system"},
 		{commandPath: "ao surprise", want: "system"},
 	} {
 		if got := CLIActorType(tc.actorType, tc.commandPath); got != tc.want {

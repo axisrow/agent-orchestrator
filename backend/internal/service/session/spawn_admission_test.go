@@ -238,7 +238,7 @@ func TestSpawnClaimIsScopedToTheCanonicalRepository(t *testing.T) {
 	owner := &domain.SessionRecord{ID: "mer-2", ProjectID: "mer", Kind: domain.KindWorker}
 	worker := ports.SpawnConfig{Kind: domain.KindWorker, Harness: domain.HarnessCodex}
 
-	svc, cmd, st := newAdmissionService(t, owner, &fakePRClaimer{}, openAdmissionPR())
+	svc, cmd, st := newAdmissionService(t, owner, &fakePRClaimer{}, &claimTargetSCM{})
 	st.projects["other"] = domain.ProjectRecord{ID: "other", RepoOriginURL: "https://github.com/other/repo"}
 	other := &ports.SpawnClaim{PR: "7", NoTakeover: true}
 	if _, _, _, err := svc.Spawn(context.Background(), mergeSpawnClaim(worker, "other", other)); err != nil {

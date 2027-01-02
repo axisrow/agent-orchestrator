@@ -229,7 +229,7 @@ function commonGetsResponder(
 ) {
   return async (path: string) => {
     if (path === "/api/v1/agents/readiness") {
-      const agents = ["claude-code", "codex", "opencode-v2"].map((id) => agentReadiness(id));
+      const agents = ["claude-code", "codex", "opencode-v2"].map((id) => agentReadiness(id, id, { canStopTurn: id !== "opencode-v2" }));
       return { data: { agents } };
     }
     if (path === "/api/v1/agents/{agent}/models") {
@@ -871,6 +871,47 @@ describe("SessionInspector PR section", () => {
     expect(mergeButton()).toBeInTheDocument();
   });
 
+  it.each([
+    { name: "active", sessionOverrides: {} },
+    { name: "terminated", sessionOverrides: { isTerminated: true, status: "merged" as const } },
+  ])("removes Merge after an external merge for a $name session", async ({ sessionOverrides }) => {
+    const readyPR = prSummary(7, "open", {
+      url: "https://example.com/pr/7",
+      headSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      review: {
+        decision: "approved",
+        hasUnresolvedHumanComments: false,
+        unresolvedBy: [],
+      },
+    });
+    const respond = commonGetsResponder();
+    getMock.mockImplementation(async (path: string) => path === "/api/v1/sessions/{sessionId}/pr"
+      ? { data: { prs: [readyPR], linkedPrs: [] } }
+      : respond(path));
+    const { queryClient } = renderWithQuery(
+      <SessionInspector session={session([pr(7, "open")], sessionOverrides)} />,
+      undefined,
+      (client) => seedPRSummaries(client, [readyPR]),
+    );
+    const section = prSection("Pull request");
+    expect(await screen.findByRole("button", { name: "Merge PR #7" })).toBeInTheDocument();
+
+    const mergedAt = new Date().toISOString();
+    act(() => queryClient.setQueryData(sessionScmSummaryQueryKey("sess-1"), {
+      prs: [{
+        ...readyPR,
+        state: "merged",
+        stateChangedAt: mergedAt,
+        updatedAt: mergedAt,
+        mergeability: { ...readyPR.mergeability, state: "unknown" },
+      }],
+      linkedPrs: [],
+    }));
+
+    expect(await section.findByText("merged")).toBeInTheDocument();
+    expect(section.queryByRole("button", { name: "Merge PR #7" })).not.toBeInTheDocument();
+  });
+
   it("merges a ready pull request directly through the daemon", async () => {
     postMock.mockImplementation(async (path: string) => path === "/api/v1/prs/{id}/merge" ? {
       data: {
@@ -1231,6 +1272,9 @@ describe("SessionInspector PR section", () => {
     });
 
     const card = prSection("Pull request");
+    // The PR summary is cached before the first reviews response arrives.
+    expect(card.getByText("Checking merge readiness")).toBeInTheDocument();
+    expect(card.queryByText(/Draft is the only blocker|Approved —/)).not.toBeInTheDocument();
     expect(await card.findByText("AO review: failed")).toBeInTheDocument();
     expect(card.getByText(/A re-review must approve the latest commit/)).toBeInTheDocument();
     expect(card.queryByText(/Draft is the only blocker|Approved —|AO review: running/)).not.toBeInTheDocument();
@@ -1380,6 +1424,77 @@ describe("SessionInspector PR section", () => {
     ).not.toBeInTheDocument();
     expect(screen.getByRole("switch", { name: "Auto review" })).toBeInTheDocument();
 
+  });
+
+  it("stops an active TUI turn without archiving its session", async () => {
+    renderWithQuery(
+      <SessionInspector session={session([], {
+        mode: "tui",
+        status: "working",
+        activity: { state: "active", lastActivityAt: "2026-06-15T10:00:00Z" },
+      })} />,
+    );
+
+    await userEvent.click(await screen.findByRole("button", { name: "Stop turn" }));
+    await waitFor(() => expect(postMock).toHaveBeenCalledWith(
+      "/api/v1/sessions/{sessionId}/stop-turn",
+      { params: { path: { sessionId: "sess-1" } } },
+    ));
+    expect(postCallsFor("/api/v1/sessions/{sessionId}/kill")).toHaveLength(0);
+    const requested = await screen.findByRole("button", { name: "Stop requested" });
+    expect(requested).toBeDisabled();
+    await userEvent.click(requested);
+    expect(postCallsFor("/api/v1/sessions/{sessionId}/stop-turn")).toHaveLength(1);
+  });
+
+  it("shows Stop requested when another client already stopped the turn", async () => {
+    postMock.mockResolvedValue({
+      error: { error: "conflict", code: "SESSION_TURN_STOP_PENDING", message: "a stop was already sent for this turn" },
+      response: { status: 409 },
+    });
+    renderWithQuery(<SessionInspector session={session([], { mode: "tui", activity: { state: "active", lastActivityAt: "2026-06-15T10:00:00Z" } })} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Stop turn" }));
+    expect(await screen.findByRole("button", { name: "Stop requested" })).toBeDisabled();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("shows a stop failure and allows a retry", async () => {
+    postMock.mockResolvedValue({
+      error: { error: "conflict", code: "SESSION_COMPOSER_BUSY", message: "Clear the draft first" },
+      response: { status: 409 },
+    });
+    renderWithQuery(<SessionInspector session={session([], { mode: "tui", activity: { state: "active", lastActivityAt: "2026-06-15T10:00:00Z" } })} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Stop turn" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Clear the draft first");
+    expect(screen.getByRole("button", { name: "Stop turn" })).toBeEnabled();
+  });
+
+  it.each([
+    { activity: { state: "idle", lastActivityAt: "2026-06-15T10:00:00Z" } },
+    { mode: "chat" },
+    { cloud: { orgId: "org-1" } },
+    { provider: "opencode-v2" },
+    { isTerminated: true },
+  ] satisfies Partial<WorkspaceSession>[])("hides Stop turn for an ineligible session %j", (overrides) => {
+    renderWithQuery(<SessionInspector session={session([pr(7, "open")], {
+      mode: "tui", activity: { state: "active", lastActivityAt: "2026-06-15T10:00:00Z" }, ...overrides,
+    })} />, undefined, (client) => client.setQueryData(["agent-readiness"], {
+      agents: ["claude-code", "opencode-v2"].map((id) => agentReadiness(id, id, { canStopTurn: id === "claude-code" })),
+    }));
+    expect(screen.queryByRole("button", { name: "Stop turn" })).not.toBeInTheDocument();
+  });
+
+  it("allows Stop turn again when a new prompt starts a turn", async () => {
+    const active = session([], { mode: "tui", activity: { state: "active", lastActivityAt: "2026-06-15T10:00:00Z" } });
+    const { rerender, queryClient } = renderWithQuery(<SessionInspector session={active} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Stop turn" }));
+    expect(await screen.findByRole("button", { name: "Stop requested" })).toBeDisabled();
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <TooltipProvider><SessionInspector session={{ ...active, lastUserMessageAt: "2026-06-15T10:01:00Z" }} /></TooltipProvider>
+      </QueryClientProvider>,
+    );
+    expect(screen.getByRole("button", { name: "Stop turn" })).toBeEnabled();
   });
 
   it("persists the CI injection policy", async () => {

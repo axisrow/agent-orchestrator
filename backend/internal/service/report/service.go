@@ -164,8 +164,9 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (domain.ReportR
 		}
 	}
 	now := s.now().UTC()
+	stored := input
 	if progress {
-		now, err = s.prepareProgress(ctx, input, session.ProjectID, now)
+		now, err = s.prepareProgress(ctx, &stored, session.ProjectID, now)
 		if err != nil {
 			return domain.ReportRecord{}, err
 		}
@@ -179,7 +180,7 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (domain.ReportR
 	}
 	rec := domain.ReportRecord{
 		ID: s.newID(), SessionID: session.ID, ProjectID: session.ProjectID,
-		State: input.State, Note: input.Note, Message: input.Message, Outputs: input.Outputs,
+		State: input.State, Note: stored.Note, Message: input.Message, Outputs: input.Outputs,
 		CreatedAt: now, DeliveryState: domain.ReportPending, AvailableAt: now,
 		SettlementDeadline: settlementDeadline, RepeatCount: 1,
 	}
@@ -220,7 +221,7 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (domain.ReportR
 // unique ID fence. A retry never replays progress or extends a wait deadline.
 func reportReplay(existing domain.ReportRecord, session domain.SessionRecord, input CreateInput, duration time.Duration) (domain.ReportRecord, error) {
 	if existing.SessionID != session.ID || existing.ProjectID != session.ProjectID || existing.State != input.State ||
-		existing.Note != input.Note || existing.Message != input.Message || !slices.Equal(existing.Outputs, input.Outputs) ||
+		requestedNote(existing) != input.Note || existing.Message != input.Message || !slices.Equal(existing.Outputs, input.Outputs) ||
 		existing.WaitCondition != input.WaitCondition || (input.State == domain.ReportWaiting && existing.WaitUntil.Sub(existing.CreatedAt) != duration) {
 		return domain.ReportRecord{}, apierr.Conflict("REPORT_REQUEST_CONFLICT", "Request ID already used for a different report", nil)
 	}

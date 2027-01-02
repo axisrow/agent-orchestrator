@@ -16,14 +16,14 @@ type progressStore interface {
 	ListReportsBySession(context.Context, domain.SessionID) ([]domain.ReportRecord, error)
 }
 
-func (s *Service) prepareProgress(ctx context.Context, input CreateInput, project domain.ProjectID, now time.Time) (time.Time, error) {
+func (s *Service) prepareProgress(ctx context.Context, input *CreateInput, project domain.ProjectID, now time.Time) (time.Time, error) {
 	store, ok := s.store.(progressStore)
 	if !ok {
 		return time.Time{}, errors.New("progress reader unavailable")
 	}
 	var e domain.ProgressEvent
 	invalid := apierr.Invalid("INVALID_PROGRESS", domain.ErrProgress.Error(), nil)
-	if json.Unmarshal([]byte(strings.TrimPrefix(input.Note, domain.ProgressPrefix)), &e) != nil || e.Overdue != "" || input.Note != e.Note() {
+	if json.Unmarshal([]byte(strings.TrimPrefix(input.Note, domain.ProgressPrefix)), &e) != nil || e.Overdue != "" || e.VerifiedAt != nil || input.Note != e.Note() {
 		return time.Time{}, invalid
 	}
 	rows, err := store.ListReportsBySession(ctx, input.SessionID)
@@ -34,12 +34,21 @@ func (s *Service) prepareProgress(ctx context.Context, input CreateInput, projec
 	// back, pin this session's event time to its last durable checkpoint.
 	// The existing SQLite rowid tie-break then preserves acceptance order
 	// across validation, CLI reads and daemon restarts.
+	observed := now
 	for i := len(rows) - 1; i >= 0; i-- {
 		if isProgress(rows[i].State, rows[i].Note) {
 			if now.Before(rows[i].CreatedAt) {
 				now = rows[i].CreatedAt
 			}
 			break
+		}
+	}
+	// Preserve evidence time separately from the durable sort key.
+	if e.Result != "" && observed.Before(now) {
+		e.VerifiedAt = &observed
+		input.Note = e.Note()
+		if err := domain.ValidateReportContent(input.State, input.Note, input.Message, input.Outputs); err != nil {
+			return time.Time{}, invalid
 		}
 	}
 	p := domain.ReplayProgress(rows)
@@ -111,4 +120,16 @@ func (s *Service) CheckProgress(ctx context.Context) (time.Duration, error) {
 	}
 	s.progressScanAt = now.Add(next)
 	return next, nil
+}
+
+// Compare keyed retries against the original request, without the daemon stamp.
+func requestedNote(r domain.ReportRecord) string {
+	if isProgress(r.State, r.Note) {
+		var e domain.ProgressEvent
+		if json.Unmarshal([]byte(strings.TrimPrefix(r.Note, domain.ProgressPrefix)), &e) == nil && e.VerifiedAt != nil {
+			e.VerifiedAt = nil
+			return e.Note()
+		}
+	}
+	return r.Note
 }

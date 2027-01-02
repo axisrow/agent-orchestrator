@@ -230,6 +230,10 @@ type outputTypeReconciler interface {
 // session operations to the internal sessionmanager.Manager and owns read-model
 // assembly, including user-facing display status derivation.
 type Service struct {
+	tariffSource  SpawnTariffSource
+	tariffMu      sync.Mutex
+	tariffDenials map[denialKey]denialState
+
 	ciWatches ciWatchCache
 	manager   commander
 	store     Store
@@ -353,6 +357,8 @@ func New(manager *sessionmanager.Manager, store Store) *Service {
 // path keeps existing tests and callers small; daemon wiring uses NewWithDeps
 // to supply SCM observation for PR claiming.
 type Deps struct {
+	SpawnTariff SpawnTariffSource
+
 	Manager   commander
 	Store     Store
 	PRClaimer ports.PRClaimer
@@ -409,6 +415,7 @@ func NewWithDeps(d Deps) *Service {
 		backgroundContext = context.Background()
 	}
 	s := &Service{manager: d.Manager, store: d.Store, prClaimer: d.PRClaimer, scm: d.SCM, hostID: d.HostID, hostRole: d.HostRole, tracker: d.Tracker, clock: d.Clock, dataDir: d.DataDir, signalCapable: d.SignalCapable, telemetry: d.Telemetry, logger: d.Logger, backgroundContext: backgroundContext, agentReadiness: d.AgentReadiness, githubIdentity: d.GithubIdentity, providerEntries: d.ProviderEntries, endpoints: d.Endpoints, titleRefinementSlots: make(chan struct{}, delegatedTaskTitleConcurrency), titleRefinementCancels: map[domain.SessionID]context.CancelFunc{}, outputTypeReconciler: d.OutputTypeReconciler, artifactDeleter: d.ArtifactDeleter, turnStallAfter: d.TurnStallAfter}
+	s.tariffSource = d.SpawnTariff
 	if s.turnStallAfter <= 0 {
 		s.turnStallAfter = DefaultTurnStallAfter
 	}
@@ -586,6 +593,9 @@ func (s *Service) spawnWithTelemetry(ctx context.Context, cfg ports.SpawnConfig,
 	firstSession, err := s.isFirstSession(ctx)
 	if err != nil {
 		return domain.SessionRecord{}, 0, 0, fmt.Errorf("count sessions: %w", err)
+	}
+	if err := s.admitTariff(ctx, "spawn", "", cfg, project); err != nil {
+		return domain.SessionRecord{}, 0, 0, err
 	}
 	rec, promptBytes, systemPromptBytes, err := s.manager.Spawn(ctx, cfg)
 	if err != nil {
@@ -985,6 +995,9 @@ func (s *Service) lockOrchestratorProject(projectID domain.ProjectID) func() {
 
 // Restore relaunches a terminated session and returns the API-facing read model.
 func (s *Service) Restore(ctx context.Context, id domain.SessionID) (RestoreOutcome, error) {
+	if err := s.admitRelaunch(ctx, "restore", id); err != nil {
+		return RestoreOutcome{}, err
+	}
 	res, err := s.manager.RestoreWithMode(ctx, id)
 	if err != nil {
 		if errors.Is(err, sessionmanager.ErrProjectNotResolvable) {
@@ -1023,6 +1036,9 @@ func (s *Service) ExitAgent(ctx context.Context, id domain.SessionID) (ExitAgent
 // ResumeAgent relaunches an exited agent without restoring a terminated
 // session or recreating its workspace.
 func (s *Service) ResumeAgent(ctx context.Context, id domain.SessionID) (ResumeAgentOutcome, error) {
+	if err := s.admitRelaunch(ctx, "resume", id); err != nil {
+		return ResumeAgentOutcome{}, err
+	}
 	res, err := s.manager.ResumeAgentWithMode(ctx, id)
 	if err != nil {
 		apiErr := toAPIError(err)
@@ -1521,11 +1537,14 @@ func (s *Service) List(ctx context.Context, filter ListFilter) ([]domain.Session
 	}
 	filtered := make([]domain.SessionRecord, 0, len(recs))
 	ids := make([]domain.SessionID, 0, len(recs))
-	var archived []domain.SessionID
+	var archived, chatIDs []domain.SessionID
 	for _, rec := range recs {
 		if matchesSessionFilter(rec, filter) {
 			filtered = append(filtered, rec)
 			ids = append(ids, rec.ID)
+			if rec.Mode == domain.SessionModeChat {
+				chatIDs = append(chatIDs, rec.ID)
+			}
 			if rec.IsTerminated {
 				archived = append(archived, rec.ID)
 			}
@@ -1554,11 +1573,16 @@ func (s *Service) List(ctx context.Context, filter ListFilter) ([]domain.Session
 		}
 	}
 	watchedPRs := s.watchedPRURLsForSessions(ctx, ids)
+	awaitingUser := s.sessionsAwaitingUser(ctx, filtered)
+	// A terminal-only board has no Chat turn to look up. Mixed boards still
+	// use one batch, with the store confirming each session is still in Chat.
+	turnErrors := s.failedLatestTurns(ctx, chatIDs)
 	out := make([]domain.Session, 0, len(filtered))
 	for _, rec := range filtered {
 		facts, found := cleanupBySession[rec.ID]
-		sess := s.toSessionWithFacts(ctx, rec, prsBySession[rec.ID], runsBySession[rec.ID], interrupted[rec.ID], currentWorkspaceCleanup(rec, facts, found), watchedPRs[rec.ID])
-		stalled, silentForMs, inflight := deriveTurnStall(rec, conversationLife[rec.ID], s.now(), s.turnStallAfter)
+		sess := s.toSessionWithFacts(ctx, rec, prsBySession[rec.ID], runsBySession[rec.ID], interrupted[rec.ID], currentWorkspaceCleanup(rec, facts, found), watchedPRs[rec.ID], awaitingUser[rec.ID])
+		sess.LastTurnError = turnErrors[rec.ID]
+		stalled, silentForMs, inflight := deriveTurnStall(sess.SessionRecord, conversationLife[rec.ID], s.now(), s.turnStallAfter)
 		applyTurnStall(&sess, stalled, silentForMs, inflight)
 		if agentSwitch, ok := activeBySession[rec.ID]; ok {
 			sess.ActiveAgentSwitch = &agentSwitch
@@ -1658,7 +1682,7 @@ func (s *Service) Get(ctx context.Context, id domain.SessionID) (domain.Session,
 	return sess, nil
 }
 
-func (s *Service) toSessionWithFacts(ctx context.Context, rec domain.SessionRecord, prs []domain.PRFacts, runs []domain.CurrentHeadReviewRun, interrupted bool, cleanup domain.WorkspaceDisposition, watchedPRs map[string]bool) domain.Session {
+func (s *Service) toSessionWithFacts(ctx context.Context, rec domain.SessionRecord, prs []domain.PRFacts, runs []domain.CurrentHeadReviewRun, interrupted bool, cleanup domain.WorkspaceDisposition, watchedPRs map[string]bool, awaitingUser bool) domain.Session {
 	markWatchedPRs(prs, watchedPRs)
 	// A row created before artifact_dir existed carries it as '' (the
 	// migration's default) even though session_manager always prompts the
@@ -1710,6 +1734,10 @@ func (s *Service) toSessionWithFacts(ctx context.Context, rec domain.SessionReco
 	// the no-signal rule, and two reads could put them either side of its grace
 	// period and have the card contradict its own status.
 	now := s.now()
+	recorded := rec
+	if awaitingUser && canAwaitUser(rec) {
+		rec.Activity.State = domain.ActivityWaitingInput
+	}
 	// rec.OutputType is the persisted column (lifecycle.Manager.
 	// ReconcileSessionOutputType is the sole writer); it is deliberately not
 	// recomputed here so the API and Kanban see the same durable
@@ -1719,7 +1747,7 @@ func (s *Service) toSessionWithFacts(ctx context.Context, rec domain.SessionReco
 	if recovery, ok := s.manager.(interface {
 		SessionStatusReadiness(domain.SessionRecord) string
 	}); ok {
-		readiness = recovery.SessionStatusReadiness(rec)
+		readiness = recovery.SessionStatusReadiness(recorded)
 	}
 	return domain.Session{
 		SessionRecord:    rec,
@@ -1729,7 +1757,7 @@ func (s *Service) toSessionWithFacts(ctx context.Context, rec domain.SessionReco
 			s.chatProviderPreserved != nil && s.chatProviderPreserved(rec.ID),
 		Status:            deriveStatus(rec, prs, runs, now, s.harnessSignals(rec.Harness)),
 		SCMStatus:         deriveSCMStatus(prs, runs),
-		QuotaResetState:   deriveQuotaResetState(rec, now),
+		QuotaResetState:   deriveQuotaResetState(recorded, now),
 		StackMergeGateURL: stackMergeGate(prs, runs),
 		WatchedCI:         s.watchedCI(ctx, rec, prs),
 		KanbanColumn:      presentation.Column,
@@ -2103,12 +2131,44 @@ func (s *Service) toSession(ctx context.Context, rec domain.SessionRecord) (doma
 		return domain.Session{}, fmt.Errorf("conversation liveness %s: %w", rec.ID, err)
 	}
 	watched := s.watchedPRURLsForSessions(ctx, []domain.SessionID{rec.ID})
-	sess := s.toSessionWithFacts(ctx, rec, prs, runs, interrupted[rec.ID], cleanup, watched[rec.ID])
-	stalled, silentForMs, inflight := deriveTurnStall(rec, conversationLife[rec.ID], s.now(), s.turnStallAfter)
+	awaitingUser := s.sessionsAwaitingUser(ctx, []domain.SessionRecord{rec})
+	sess := s.toSessionWithFacts(ctx, rec, prs, runs, interrupted[rec.ID], cleanup, watched[rec.ID], awaitingUser[rec.ID])
+	if rec.Mode == domain.SessionModeChat {
+		sess.LastTurnError = s.failedLatestTurns(ctx, []domain.SessionID{rec.ID})[rec.ID]
+	}
+	stalled, silentForMs, inflight := deriveTurnStall(sess.SessionRecord, conversationLife[rec.ID], s.now(), s.turnStallAfter)
 	applyTurnStall(&sess, stalled, silentForMs, inflight)
 	single := []domain.Session{sess}
 	s.attachQAWaits(ctx, single)
 	return single[0], nil
+}
+
+// failedLatestTurnLister is the optional store read behind LastTurnError.
+type failedLatestTurnLister interface {
+	ListFailedLatestTurns(ctx context.Context, ids []domain.SessionID) (map[domain.SessionID]string, error)
+}
+
+// failedLatestTurns maps each session whose latest Chat turn failed to that
+// turn's error. Like the terminal title it only annotates the read model, so a
+// failed read leaves the field empty instead of failing the board.
+func (s *Service) failedLatestTurns(ctx context.Context, ids []domain.SessionID) map[domain.SessionID]string {
+	lister, ok := s.store.(failedLatestTurnLister)
+	if !ok || len(ids) == 0 {
+		return nil
+	}
+	rows, err := lister.ListFailedLatestTurns(ctx, ids)
+	if err != nil {
+		if s.logger != nil {
+			s.logger.Warn("list failed latest turns", "err", err)
+		}
+		return nil
+	}
+	for id, message := range rows {
+		if strings.TrimSpace(message) == "" {
+			rows[id] = "the agent's turn failed without an error message"
+		}
+	}
+	return rows
 }
 
 // applyTurnStall lands the derived stall facts on the read model: the silence

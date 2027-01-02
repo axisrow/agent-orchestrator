@@ -455,11 +455,9 @@ func TestStopUsesShutdownEndpoint(t *testing.T) {
 	}
 }
 
-// TestStopRequestsFullChildTeardown pins the CLI side of issue #35: `ao stop`
-// asks the daemon for a full stop — shutdown plus child-process teardown — via
-// the teardown query marker, which is what separates it from the desktop app's
-// plain daemon-replacement shutdown.
-func TestStopRequestsFullChildTeardown(t *testing.T) {
+// TestStopRequestsWorkerGuard pins the explicit non-destructive stop marker,
+// which is distinct from ordinary daemon replacement.
+func TestStopRequestsWorkerGuard(t *testing.T) {
 	cfg := setConfigEnv(t)
 	shutdownCalled := make(chan string, 1)
 	var shutdownSeen atomic.Bool
@@ -475,7 +473,7 @@ func TestStopRequestsFullChildTeardown(t *testing.T) {
 			}
 			shutdownSeen.Store(true)
 			shutdownCalled <- r.URL.RawQuery
-			_, _ = fmt.Fprintf(w, `{"status":"shutting_down","service":%q,"pid":%d,"teardown":"children"}`, daemonmeta.ServiceName, os.Getpid())
+			_, _ = fmt.Fprintf(w, `{"status":"shutting_down","service":%q,"pid":%d}`, daemonmeta.ServiceName, os.Getpid())
 		default:
 			http.NotFound(w, r)
 		}
@@ -499,8 +497,8 @@ func TestStopRequestsFullChildTeardown(t *testing.T) {
 	}
 	select {
 	case got := <-shutdownCalled:
-		if got != "teardown=children" {
-			t.Fatalf("stop shutdown query = %q, want %q", got, "teardown=children")
+		if got != "checkActiveWorkers=true" {
+			t.Fatalf("stop shutdown query = %q, want %q", got, "checkActiveWorkers=true")
 		}
 	default:
 		t.Fatal("stop did not call daemon shutdown endpoint")
