@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { adaptConfig, compareLibraries, comparePrograms, parseCompilerOutput, parityLedger, validateDiagnostics, validatePair } from "./tsgo-parity.mjs";
+import { adaptConfig, declarationCounterparts, compareLibraries, comparePrograms, parseCompilerOutput, parityLedger, validateDiagnostics, validatePair } from "./tsgo-parity.mjs";
 
 const root = "/fixture/repo";
 const cwd = root + "/frontend";
@@ -115,4 +115,49 @@ test("known clean parity HOLD still collects independent projects and seed diagn
 	const cleanLedger = parityLedger();
 	cleanLedger.check("clean", () => validatePair(a, b));
 	assert.doesNotThrow(() => cleanLedger.finish());
+});
+
+test("counterpart evidence only uses included same-package declaration names", () => {
+	const missing = "packages/product-ui/node_modules/pkg/dist/index.d.ts";
+	const same = "frontend/node_modules/pkg/dist/index.d.ts";
+	const nested = "frontend/node_modules/other/node_modules/pkg/dist/index.d.ts";
+	const unrelated = "frontend/node_modules/not-pkg/dist/index.d.ts";
+	const own = "frontend/src/current.ts";
+	const original = { version: "1.0.0", integrityHash: "exact", fileHash: "same",
+		resolutionComplete: true, resolutionHash: "path-a" };
+	const calls = [];
+	const evidence = declarationCounterparts({ files: [missing, own] },
+		{ files: [same, nested, unrelated] }, (file, directory, name) => {
+			calls.push([file, directory, name]);
+			return file === nested ? { ...original, resolutionHash: "path-b" } : original;
+		});
+	assert.equal(evidence.evidenceOnly, true);
+	assert.equal(evidence.rows[0].includedCount, 2);
+	assert.deepEqual(evidence.rows[0].included.map((x) => x.file), [same, nested]);
+	assert.equal(evidence.rows[0].included[0].sameLockedPackage, true);
+	assert.equal(evidence.rows[0].included[0].sameDeclarationBytes, true);
+	assert.equal(evidence.rows[0].included[0].sameDirectResolutionPaths, true);
+	assert.equal(evidence.rows[0].included[1].sameDirectResolutionPaths, false);
+	assert.equal(evidence.rows[1].status, "unclassified");
+	assert.equal(calls.length, 3);
+	assert.equal(calls[2][1], "frontend/node_modules/other/node_modules/pkg");
+	assert.equal(comparePrograms({ files: [missing] }, { files: [same] }).equal, false);
+});
+
+test("unknown package identity or unresolved peer cannot be equivalent", () => {
+	const a = "frontend/node_modules/a/node_modules/@scope/pkg/dist/index.d.mts";
+	const b = "frontend/node_modules/b/node_modules/@scope/pkg/dist/index.d.mts";
+	const original = { version: "1.0.0", integrityHash: "exact", fileHash: "same",
+		resolutionComplete: true, resolutionHash: "path-a" };
+	const evidence = declarationCounterparts({ files: [a] }, { files: [b] }, (file) =>
+		file === a ? original : { ...original, integrityHash: "other", resolutionComplete: false });
+	assert.equal(evidence.rows[0].includedCount, 1);
+	assert.equal(evidence.rows[0].included[0].sameLockedPackage, false);
+	assert.equal(evidence.rows[0].included[0].sameDeclarationBytes, true);
+	assert.equal(evidence.rows[0].included[0].sameDirectResolutionPaths, false);
+	const unknown = declarationCounterparts({ files: [a] }, { files: [b] }, () => null);
+	assert.equal(unknown.rows[0].original, null);
+	assert.equal(unknown.rows[0].included[0].sameLockedPackage, false);
+	assert.equal(unknown.rows[0].included[0].sameDeclarationBytes, false);
+	assert.equal(unknown.rows[0].included[0].sameDirectResolutionPaths, false);
 });

@@ -116,6 +116,110 @@ export function comparePrograms(left, right) {
 		leftHash: digest(left.files), rightHash: digest(right.files) };
 }
 
+// Diagnostic evidence only. A matching declaration is not permission to
+// normalize the inventory or switch compilers; the existing strict gate stays.
+export function declarationCounterparts(left, right, inspect) {
+	const included = new Set(right.files);
+	const missing = left.files.filter((file) => !included.has(file));
+	const split = (file) => {
+		const match = /^(frontend|packages\/product-ui)\/(?:.*\/)?node_modules\/((?:@[^/]+\/)?[^/]+)\/(.+\.d\.(?:ts|mts|cts))$/.exec(file);
+		return match ? { name: match[2], suffix: match[3], directory: file.slice(0, -match[3].length - 1) } : null;
+	};
+	const index = new Map();
+	for (const file of right.files) {
+		const p = split(file);
+		if (!p) continue;
+		const key = p.name + "/" + p.suffix;
+		const list = index.get(key) ?? [];
+		list.push({ file, directory: p.directory });
+		index.set(key, list);
+	}
+	const rows = missing.slice(0, 64).map((file) => {
+		const p = split(file);
+		const paths = boundedPaths([file]).paths;
+		if (!p || paths[0] !== file) return { file: paths[0], status: "unclassified" };
+		const original = inspect(file, p.directory, p.name);
+		const candidates = index.get(p.name + "/" + p.suffix) ?? [];
+		return { file, original, includedCount: candidates.length,
+			included: candidates.slice(0, 8).map((c) => {
+				const candidate = inspect(c.file, c.directory, p.name);
+				return { file: boundedPaths([c.file]).paths[0], candidate,
+					sameLockedPackage: Boolean(original && candidate && original.version === candidate.version &&
+						original.integrityHash && original.integrityHash === candidate.integrityHash),
+					sameDeclarationBytes: Boolean(original && candidate && original.fileHash === candidate.fileHash),
+					sameDirectResolutionPaths: Boolean(original && candidate && original.resolutionComplete &&
+						candidate.resolutionComplete && original.resolutionHash === candidate.resolutionHash) };
+			}), omittedCandidates: Math.max(0, candidates.length - 8) };
+	});
+	return { evidenceOnly: true, rows, omittedMissing: Math.max(0, missing.length - 64) };
+}
+
+function installedDeclarationInspector(root, locks) {
+	const cache = new Map();
+	const inside = (relative) => {
+		const file = path.join(root, relative);
+		const actual = fs.realpathSync(file);
+		safeRelative(root, actual);
+		return actual;
+	};
+	const read = (file) => {
+		const st = fs.statSync(file);
+		if (!st.isFile() || st.size > 4 * 1024 * 1024) throw new Error("Unbounded package evidence");
+		return fs.readFileSync(file);
+	};
+	const hashBytes = (data) => createHash("sha256").update(data).digest("hex");
+	const direct = (directory, name) => {
+		if (!/^(?:@[a-zA-Z0-9._-]+\/)?[a-zA-Z0-9._-]+$/.test(name) ||
+			name.split("/").some((part) => part === "." || part === "..")) return null;
+		// npm package visibility only, not a claim about a compiler's import
+		// condition or transitive graph. Use physical package directories.
+		let cursor = directory;
+		for (;;) {
+			if (path.basename(cursor) !== "node_modules") {
+				const candidate = path.join(cursor, "node_modules", name, "package.json");
+				try {
+					const actual = fs.realpathSync(candidate);
+					const relative = safeRelative(root, actual);
+					const m = JSON.parse(read(actual));
+					if (m.name !== name || typeof m.version !== "string") return null;
+					return [name, relative, m.version, hashBytes(read(actual))];
+				} catch (error) {
+					if (error?.code !== "ENOENT") return null;
+				}
+			}
+			if (cursor === root) return null;
+			const parent = path.dirname(cursor);
+			if (parent === cursor) return null;
+			cursor = parent;
+		}
+	};
+	return (file, directory, name) => {
+		if (cache.has(file)) return cache.get(file);
+		let result = null;
+		try {
+			const prefix = directory.startsWith("frontend/") ? "frontend" : "packages/product-ui";
+			const record = locks[prefix]?.packages?.[directory.slice(prefix.length + 1)];
+			const manifest = JSON.parse(read(inside(directory + "/package.json")));
+			if (manifest.name !== name || typeof manifest.version !== "string" ||
+				record?.version !== manifest.version || typeof record.integrity !== "string" ||
+				!/^[0-9A-Za-z.+-]{1,80}$/.test(manifest.version)) return null;
+			const deps = sortedUnique(Object.keys({ ...manifest.dependencies, ...manifest.optionalDependencies, ...manifest.peerDependencies }));
+			const resolutions = deps.slice(0, 64).map((dep) => direct(inside(directory), dep));
+			const complete = deps.length <= 64 && resolutions.every(Boolean);
+			result = { version: manifest.version, integrityHash: digest(record.integrity),
+				fileHash: hashBytes(read(inside(file))), manifestHash: hashBytes(read(inside(directory + "/package.json"))),
+				resolutionComplete: complete, dependencyCount: deps.length,
+				resolutionHash: digest(resolutions),
+				resolutionPaths: boundedPaths(resolutions.filter(Boolean).map((row) => row[1])),
+				unresolved: deps.length - resolutions.filter(Boolean).length };
+		} catch {
+			// Missing or ambiguous physical evidence is explicit, never equivalent.
+		}
+		cache.set(file, result);
+		return result;
+	};
+}
+
 export function compareLibraries(left, right) {
 	const names = (arm) => sortedUnique(arm.compilerLibraries.map((file) => path.basename(file)));
 	return comparePrograms({ files: names(left) }, { files: names(right) });
@@ -295,6 +399,9 @@ function main() {
 			created.delete(filename);
 		}
 	};
+	const inspectDeclaration = installedDeclarationInspector(root, {
+		frontend: lock, "packages/product-ui": readJSON(path.join(root, "packages/product-ui/package-lock.json")),
+	});
 	const reports = [];
 	const ledger = parityLedger();
 	try {
@@ -312,7 +419,8 @@ function main() {
 				summarize("adapted-tsgo", adaptedTSGO),
 			], configParity: comparePrograms(originalTSC, adaptedTSC), compilerParity: comparePrograms(adaptedTSC, adaptedTSGO),
 				configLibraryParity: compareLibraries(originalTSC, adaptedTSC),
-				compilerLibraryParity: compareLibraries(adaptedTSC, adaptedTSGO) }));
+				compilerLibraryParity: compareLibraries(adaptedTSC, adaptedTSGO),
+				declarationEvidence: declarationCounterparts(adaptedTSC, adaptedTSGO, inspectDeclaration) }));
 			ledger.check(label + ": config library", () =>
 				insist(JSON.stringify(originalTSC.compilerLibraries) === JSON.stringify(adaptedTSC.compilerLibraries),
 					"Config adaptation changed original compiler library inventory"));
@@ -330,7 +438,8 @@ function main() {
 				console.log(JSON.stringify({ project: label, negative: [
 					summarize("negative-tsc", negativeTSC), summarize("negative-tsgo", negativeTSGO),
 				], negativeParity: comparePrograms(negativeTSC, negativeTSGO),
-					negativeLibraryParity: compareLibraries(negativeTSC, negativeTSGO) }));
+					negativeLibraryParity: compareLibraries(negativeTSC, negativeTSGO),
+					declarationEvidence: declarationCounterparts(negativeTSC, negativeTSGO, inspectDeclaration) }));
 				const negativeParity = ledger.check(label + ": seeded compilers", () => validatePair(negativeTSC, negativeTSGO, seedRelative));
 				ledger.check(label + ": seeded diagnostics", () => validateDiagnostics(negativeTSC, negativeTSGO, seedRelative));
 				for (const [compiler, clean, negative] of [["tsc", adaptedTSC, negativeTSC], ["tsgo", adaptedTSGO, negativeTSGO]]) {
