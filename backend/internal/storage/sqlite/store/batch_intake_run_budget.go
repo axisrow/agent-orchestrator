@@ -135,9 +135,21 @@ func (s *Store) OpenApprovedBatchRun(ctx context.Context, budget domain.NightTas
 // water, compact occupancy identity and floor together. It performs no
 // database mutation; ordinary manual seed writes already invalidate it.
 func (s *Store) ReadApprovedBatchRunOccupancyBasis(ctx context.Context, windowID string) (domain.AdmissionObservationBasis, error) {
-	out := domain.AdmissionObservationBasis{WindowID: windowID}
+	out, err := s.readApprovedRunOccupancy(ctx, windowID, false)
+	return out.Basis, err
+}
+
+// ReadApprovedBatchRunOccupancyMembership reads the exact members contributing
+// to the existing conservative floor in the same transaction as its basis.
+// This is a read-only database projection, not runtime availability evidence.
+func (s *Store) ReadApprovedBatchRunOccupancyMembership(ctx context.Context, windowID string) (domain.AdmissionOccupancyMembership, error) {
+	return s.readApprovedRunOccupancy(ctx, windowID, true)
+}
+
+func (s *Store) readApprovedRunOccupancy(ctx context.Context, windowID string, members bool) (domain.AdmissionOccupancyMembership, error) {
+	out := domain.AdmissionOccupancyMembership{Basis: domain.AdmissionObservationBasis{WindowID: windowID}}
 	if err := s.writeMu.LockContext(ctx); err != nil {
-		return domain.AdmissionObservationBasis{}, err
+		return domain.AdmissionOccupancyMembership{}, err
 	}
 	defer s.writeMu.Unlock()
 	err := s.inTxDB(ctx, "read approved batch run occupancy basis", func(_ *gen.Queries, db gen.DBTX) error {
@@ -146,20 +158,82 @@ func (s *Store) ReadApprovedBatchRunOccupancyBasis(ctx context.Context, windowID
 		}
 		var opens, closes int64
 		var maxTasks, maxWorkers int
-		if err := db.QueryRowContext(ctx, getRunSQL, windowID).Scan(&out.HostID, &opens, &closes, &maxTasks, &maxWorkers, &out.ReservationRevision); err != nil {
+		if err := db.QueryRowContext(ctx, getRunSQL, windowID).Scan(&out.Basis.HostID, &opens, &closes, &maxTasks, &maxWorkers, &out.Basis.ReservationRevision); err != nil {
 			return err
 		}
 		basis, err := readBatchRunOccupancyBasis(ctx, db)
 		if err != nil {
 			return err
 		}
-		out.DurableFloor, out.CDCSequence, out.OccupancyDigest = basis.Floor, basis.CDCSequence, basis.Digest
+		out.Basis.DurableFloor, out.Basis.CDCSequence, out.Basis.OccupancyDigest = basis.Floor, basis.CDCSequence, basis.Digest
+		if members {
+			return readRunOccupancyMembers(ctx, db, &out)
+		}
 		return nil
 	})
 	if err != nil {
-		return domain.AdmissionObservationBasis{}, err
+		return domain.AdmissionOccupancyMembership{}, err
 	}
 	return out, nil
+}
+
+// Exactly the same predicates as durableOccupancyFloorSQL. A mode-qualified
+// recorded generation is an identity fence, not a liveness assertion. Missing
+// or unsupported modes still occupy the floor with an unknown generation.
+const runOccupancyWorkerMembersSQL = `SELECT id,
+CASE WHEN session_mode = 'chat' AND controller_generation <> '' THEN 'chat:' || controller_generation
+ WHEN session_mode = 'tui' AND runtime_launch_id <> '' THEN 'tui:' || runtime_launch_id
+ ELSE '' END
+FROM sessions WHERE kind='worker' AND is_terminated=0 ORDER BY id`
+
+const runOccupancyUnlinkedMembersSQL = `SELECT i.id FROM batch_intake_items i
+WHERE i.status = 'claimed' AND NOT EXISTS
+ (SELECT 1 FROM sessions s WHERE s.id = i.session_id AND s.kind = 'worker' AND s.is_terminated = 0)
+ORDER BY i.id`
+
+func readRunOccupancyMembers(ctx context.Context, db runOccupancyQueryer, out *domain.AdmissionOccupancyMembership) error {
+	out.Workers = make([]domain.AdmissionWorkerMember, 0)
+	out.UnlinkedClaims = make([]string, 0)
+	workers, err := db.QueryContext(ctx, runOccupancyWorkerMembersSQL)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = workers.Close() }()
+	for workers.Next() {
+		var w domain.AdmissionWorkerMember
+		if err := workers.Scan(&w.ID, &w.Generation); err != nil {
+			return err
+		}
+		out.Workers = append(out.Workers, w)
+	}
+	if err := workers.Err(); err != nil {
+		return err
+	}
+	if err := workers.Close(); err != nil {
+		return err
+	}
+	claims, err := db.QueryContext(ctx, runOccupancyUnlinkedMembersSQL)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = claims.Close() }()
+	for claims.Next() {
+		var id string
+		if err := claims.Scan(&id); err != nil {
+			return err
+		}
+		out.UnlinkedClaims = append(out.UnlinkedClaims, id)
+	}
+	if err := claims.Err(); err != nil {
+		return err
+	}
+	if err := claims.Close(); err != nil {
+		return err
+	}
+	if len(out.Workers)+len(out.UnlinkedClaims) != out.Basis.DurableFloor {
+		return errors.New("occupancy membership does not match conservative floor")
+	}
+	return nil
 }
 
 // ReserveApprovedBatchRunItem is an offline-only atomic reservation. It is

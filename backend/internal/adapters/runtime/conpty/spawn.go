@@ -18,6 +18,8 @@ type HostOptions struct {
 	StartOnAttach bool
 	// LazySurface builds the rendered surface only when it is first read.
 	LazySurface bool
+	// Private optional receipt capture; never passed in pty-host argv.
+	birth *ownedBirthCapture
 }
 
 // hostSpawner starts a detached pty-host for the session and returns its

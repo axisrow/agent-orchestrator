@@ -457,6 +457,25 @@ UPDATE sessions SET reviewer_harness = ?, reviewer_agent_config = ?, updated_at 
 -- name: SetSessionAutoReview :execrows
 UPDATE sessions SET auto_review_enabled = ?, updated_at = ? WHERE id = ?;
 
+-- name: RetainUnconfirmedSpawnOwner :execrows
+-- Retain possible ownership after Create succeeded but Destroy did not confirm
+-- stop. Never publish onto a different row, a stopped launch, or a replacement.
+UPDATE sessions
+SET branch = sqlc.arg(branch),
+    workspace_path = sqlc.arg(workspace_path),
+    workspace_repo_path = sqlc.arg(workspace_repo_path),
+    runtime_handle_id = sqlc.arg(runtime_handle_id),
+    runtime_launch_id = sqlc.arg(runtime_launch_id)
+WHERE id = sqlc.arg(id) AND created_at = sqlc.arg(created_at)
+  AND session_mode = 'tui' AND is_terminated = 0 AND is_task_preparation = 0
+  AND activity_state <> 'exited' AND runtime_released_launch_id = ''
+  AND provider_conversation_id = '' AND controller_generation = ''
+  AND (branch = '' OR branch = sqlc.arg(branch))
+  AND (workspace_path = '' OR workspace_path = sqlc.arg(workspace_path))
+  AND (workspace_repo_path = '' OR workspace_repo_path = sqlc.arg(workspace_repo_path))
+  AND (runtime_handle_id = '' OR runtime_handle_id = sqlc.arg(runtime_handle_id))
+  AND (runtime_launch_id = '' OR runtime_launch_id = sqlc.arg(runtime_launch_id));
+
 -- name: SetSessionProvisionedWorkspace :execrows
 -- Publish the worktree the moment it exists, rather than waiting for the
 -- controller commit at the end of an asynchronous start. Until this lands the

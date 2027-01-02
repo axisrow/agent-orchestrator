@@ -1,6 +1,7 @@
 package store_test
 
 import (
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -369,4 +370,78 @@ func TestApprovedBatchRunClockRecheckedInsideReservation(t *testing.T) {
 	if _, found, err := s.ReadApprovedBatchRunReceipt(t.Context(), budget.WindowID, stored[0].ID); err != nil || found {
 		t.Fatalf("expired receipt found=%v %v", found, err)
 	}
+}
+
+func TestApprovedBatchRunOccupancyMembershipExactFloor(t *testing.T) {
+	s := newTestStore(t)
+	seedProject(t, s, "batched")
+	now := batchIntakeNow
+	items := batchIntakePlan("members-fixture", 1)
+	items[0].Plan = &domain.BatchIntakePlanFacts{SpawnIssue: "fixture/repo#42"}
+	stored, err := s.EnqueueBatchIntake(t.Context(), items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	window := domain.NightTaskBudget{WindowID: "members", OpensAt: now.Add(-time.Hour), ClosesAt: now.Add(time.Hour), MaxUniqueTasks: 1}
+	if err := s.OpenApprovedBatchRun(t.Context(), window, "host", 8, []store.ApprovedRunItem{{Item: stored[0], Task: domain.TaskBudgetKey{Project: "batched", Task: "fixture/repo#42"}}}); err != nil {
+		t.Fatal(err)
+	}
+	read := func(workers []domain.AdmissionWorkerMember, claims []string) domain.AdmissionObservationBasis {
+		t.Helper()
+		m, err := s.ReadApprovedBatchRunOccupancyMembership(t.Context(), window.WindowID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := s.ReadApprovedBatchRunOccupancyBasis(t.Context(), window.WindowID)
+		if err != nil || b != m.Basis || b.DurableFloor != len(workers)+len(claims) ||
+			m.Workers == nil || m.UnlinkedClaims == nil || !slices.Equal(m.Workers, workers) || !slices.Equal(m.UnlinkedClaims, claims) {
+			t.Fatalf("membership=%+v basis=%+v want workers=%+v claims=%v err=%v", m, b, workers, claims, err)
+		}
+		return b
+	}
+	read([]domain.AdmissionWorkerMember{}, []string{})
+	create := func(kind domain.SessionKind, mode domain.SessionMode, meta domain.SessionMetadata, terminated bool, request string) domain.SessionRecord {
+		t.Helper()
+		rec, err := s.CreateSession(t.Context(), domain.SessionRecord{
+			ProjectID: "batched", Kind: kind, Harness: domain.HarnessClaudeCode, Mode: mode,
+			Metadata: meta, IsTerminated: terminated, ClientRequestID: request,
+			Activity:  domain.Activity{State: domain.ActivityIdle, LastActivityAt: now},
+			CreatedAt: now, UpdatedAt: now,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rec
+	}
+	// The two runtime modes use different generation fields. Stale data
+	// belonging to another mode must not replace the current generation.
+	tui := create(domain.KindWorker, domain.SessionModeTUI, domain.SessionMetadata{RuntimeLaunchID: "terminal-1", ControllerGeneration: "foreign-mode"}, false, "")
+	chat := create(domain.KindWorker, domain.SessionModeChat, domain.SessionMetadata{ControllerGeneration: "chat-1", RuntimeLaunchID: "foreign-mode"}, false, "")
+	seed := create(domain.KindWorker, domain.SessionModeTUI, domain.SessionMetadata{}, false, "")
+	create(domain.KindWorker, domain.SessionModeTUI, domain.SessionMetadata{RuntimeLaunchID: "stopped"}, true, "")
+	create(domain.KindOrchestrator, domain.SessionModeTUI, domain.SessionMetadata{RuntimeLaunchID: "orchestrator"}, false, "")
+	workers := []domain.AdmissionWorkerMember{
+		{ID: string(tui.ID), Generation: "tui:terminal-1"},
+		{ID: string(chat.ID), Generation: "chat:chat-1"},
+		{ID: string(seed.ID)},
+	}
+	b := read(workers, []string{})
+	capacity := domain.AdmissionCapacity{WindowID: window.WindowID, HostID: b.HostID, ObservedAt: now, ValidUntil: now.Add(time.Minute),
+		Complete: true, MaxWorkers: 8, Occupied: b.DurableFloor, DurableFloor: b.DurableFloor,
+		ReservationRevision: b.ReservationRevision, CDCSequence: b.CDCSequence, OccupancyDigest: b.OccupancyDigest}
+	claim, d, err := s.ReserveApprovedBatchRunItem(t.Context(), window.WindowID, stored[0], capacity, true, true, false,
+		func() time.Time { return now }, now.Add(time.Second))
+	if err != nil || !d.Admit {
+		t.Fatalf("claim=%+v decision=%+v err=%v", claim, d, err)
+	}
+	read(workers, []string{string(claim.ID)})
+	// An unlinked claim and its newly committed seed remain separate in the
+	// conservative floor until the existing exact attempt link is durable.
+	launched := create(domain.KindWorker, domain.SessionModeTUI, domain.SessionMetadata{RuntimeLaunchID: "batch-1"}, false, claim.SpawnClientRequestID)
+	workers = append(workers, domain.AdmissionWorkerMember{ID: string(launched.ID), Generation: "tui:batch-1"})
+	read(workers, []string{string(claim.ID)})
+	if linked, err := s.MarkBatchIntakeItemStarted(t.Context(), claim.ID, claim.AttemptCount, launched.ID, now); err != nil || !linked {
+		t.Fatalf("link %v %v", linked, err)
+	}
+	read(workers, []string{})
 }

@@ -180,6 +180,29 @@ func (s *Service) List(ctx context.Context, workerID domain.SessionID) (SessionQ
 func (s *Service) Trigger(ctx context.Context, workerID domain.SessionID, prURL string, source domain.ReviewTriggerSource) (TriggerResult, error) {
 	unlock := s.lockWorker(workerID)
 	defer unlock()
+	return s.triggerLocked(ctx, workerID, prURL, source)
+}
+
+// TriggerAvailable is the coordinator-only nonblocking entry. If the existing
+// worker lock is held (including by a manual trigger), no admission is
+// attempted. A false second result tells the coordinator to retain its hint.
+func (s *Service) TriggerAvailable(ctx context.Context, workerID domain.SessionID, prURL string) (TriggerResult, bool, error) {
+	if ctx.Err() != nil {
+		return TriggerResult{}, true, ctx.Err()
+	}
+	lock := s.workerMutex(workerID)
+	if !lock.TryLock() {
+		return TriggerResult{}, false, nil
+	}
+	defer lock.Unlock()
+	if ctx.Err() != nil {
+		return TriggerResult{}, true, ctx.Err()
+	}
+	res, err := s.triggerLocked(ctx, workerID, prURL, domain.ReviewTriggerAuto)
+	return res, true, err
+}
+
+func (s *Service) triggerLocked(ctx context.Context, workerID domain.SessionID, prURL string, source domain.ReviewTriggerSource) (TriggerResult, error) {
 	eval, err := s.evaluate(ctx, workerID)
 	if err != nil {
 		return TriggerResult{}, err
@@ -382,6 +405,37 @@ func (s *Service) ReconcileOrphans(ctx context.Context) error {
 	}
 	_, err = s.reconcileRuns(ctx, runs)
 	return err
+}
+
+// ReconcileAvailableOrphans applies the same orphan proof only under an
+// immediately available worker lock. A busy manual or automatic launch may
+// still link its reservation; it is skipped, never judged interrupted. The
+// caller retries skipped workers on completion or the next ordinary sweep.
+func (s *Service) ReconcileAvailableOrphans(ctx context.Context) (bool, error) {
+	runs, err := s.store.ListRunningQARuns(ctx)
+	if err != nil {
+		return false, err
+	}
+	skipped := false
+	for _, run := range runs {
+		if ctx.Err() != nil {
+			return skipped, ctx.Err()
+		}
+		if run.Status != domain.ReviewRunRunning {
+			continue
+		}
+		lock := s.workerMutex(run.SessionID)
+		if !lock.TryLock() {
+			skipped = true
+			continue
+		}
+		_, err := s.endOrphans(ctx, []domain.QARun{run})
+		lock.Unlock()
+		if err != nil {
+			return skipped, err
+		}
+	}
+	return skipped, nil
 }
 
 // reconcileRuns ends the orphaned passes among runs. It takes each worker's
@@ -610,7 +664,7 @@ func (s *Service) retireStale(ctx context.Context, prs []domain.PullRequest, run
 	return nil
 }
 
-func (s *Service) lockWorker(id domain.SessionID) func() {
+func (s *Service) workerMutex(id domain.SessionID) *sync.Mutex {
 	s.mu.Lock()
 	if s.locks == nil {
 		s.locks = make(map[domain.SessionID]*sync.Mutex)
@@ -621,6 +675,11 @@ func (s *Service) lockWorker(id domain.SessionID) func() {
 		s.locks[id] = lock
 	}
 	s.mu.Unlock()
+	return lock
+}
+
+func (s *Service) lockWorker(id domain.SessionID) func() {
+	lock := s.workerMutex(id)
 	lock.Lock()
 	return lock.Unlock
 }

@@ -4,8 +4,11 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
+	"sync"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/gen"
 )
@@ -25,6 +28,12 @@ type Store struct {
 	writeMu *contextMutex
 
 	agentSwitchFailureCommit func(*sql.Tx) error
+
+	// Lazy, process-local identity of this opened store object. It neither
+	// identifies the on-disk database across restart nor permits a launch.
+	incarnationMu sync.Mutex
+	incarnation   string
+	closed        bool
 }
 
 type contextMutex struct {
@@ -95,8 +104,36 @@ func NewStore(writeDB, readDB *sql.DB) *Store {
 	}
 }
 
+// OpenedIncarnation returns an opaque process-local identity of this open
+// store instance. A reopened/replaced Store has a new token; closing it
+// invalidates the old token before either pool closes. No schema writes or
+// file-path guesses. This does not detect external replacement of a database
+// file behind an already-open connection and is not atomic launch authority.
+func (s *Store) OpenedIncarnation() (string, bool) {
+	if s == nil {
+		return "", false
+	}
+	s.incarnationMu.Lock()
+	defer s.incarnationMu.Unlock()
+	if s.closed || s.writeDB == nil || s.readDB == nil {
+		return "", false
+	}
+	if s.incarnation == "" {
+		var token [16]byte
+		if n, err := rand.Read(token[:]); err != nil || n != len(token) {
+			return "", false
+		}
+		s.incarnation = hex.EncodeToString(token[:])
+	}
+	return s.incarnation, true
+}
+
 // Close closes both pools.
 func (s *Store) Close() error {
+	s.incarnationMu.Lock()
+	s.closed = true
+	s.incarnation = ""
+	s.incarnationMu.Unlock()
 	err := s.writeDB.Close()
 	if e := s.readDB.Close(); e != nil && err == nil {
 		err = e

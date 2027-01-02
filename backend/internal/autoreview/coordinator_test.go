@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/cdc"
@@ -488,9 +489,13 @@ type notifyingTrigger struct {
 	called chan domain.SessionID
 }
 
-func (f *notifyingTrigger) TriggerAuto(_ context.Context, id domain.SessionID, _ domain.ReviewerHarness) (reviewcore.TriggerResult, error) {
-	f.called <- id
-	return reviewcore.TriggerResult{Created: true}, nil
+func (f *notifyingTrigger) TriggerAuto(ctx context.Context, id domain.SessionID, _ domain.ReviewerHarness) (reviewcore.TriggerResult, error) {
+	select {
+	case f.called <- id:
+		return reviewcore.TriggerResult{Created: true}, nil
+	case <-ctx.Done():
+		return reviewcore.TriggerResult{}, ctx.Err()
+	}
 }
 
 // pushTrigger records push-driven triggers. TriggerAuto answering Created:true
@@ -743,4 +748,440 @@ func TestObservedWakeDoesNotSubstituteSiblingPR(t *testing.T) {
 	if trigger.calls != 1 || trigger.observedURL != "pr2" || trigger.observedHead != store.prs[1].HeadSHA {
 		t.Fatalf("wrong observed target: %+v", trigger)
 	}
+}
+
+// parallelReviewStore returns independent snapshots, as the durable store does.
+// The fake trigger settles the exact worker/URL/head; production deduplication
+// remains the review engine's responsibility.
+type parallelReviewStore struct {
+	mu       sync.Mutex
+	sessions []domain.SessionRecord
+	prs      map[domain.SessionID]domain.PullRequest
+	runs     map[domain.SessionID][]domain.ReviewRun
+}
+
+func (s *parallelReviewStore) GetSession(_ context.Context, id domain.SessionID) (domain.SessionRecord, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, session := range s.sessions {
+		if session.ID == id {
+			return session, true, nil
+		}
+	}
+	return domain.SessionRecord{}, false, nil
+}
+
+func (s *parallelReviewStore) ListAllSessions(context.Context) ([]domain.SessionRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]domain.SessionRecord(nil), s.sessions...), nil
+}
+
+func (s *parallelReviewStore) GetProject(context.Context, string) (domain.ProjectRecord, bool, error) {
+	return domain.ProjectRecord{ID: "p1"}, true, nil
+}
+
+func (s *parallelReviewStore) ListPRsBySession(_ context.Context, id domain.SessionID) ([]domain.PullRequest, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pr, ok := s.prs[id]
+	if !ok {
+		return nil, nil
+	}
+	return []domain.PullRequest{pr}, nil
+}
+
+func (s *parallelReviewStore) ListReviewRunsBySession(_ context.Context, id domain.SessionID) ([]domain.ReviewRun, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]domain.ReviewRun(nil), s.runs[id]...), nil
+}
+
+type parallelReviewKey struct {
+	worker domain.SessionID
+	url    string
+	head   string
+}
+
+type parallelReviewTrigger struct {
+	store   *parallelReviewStore
+	held    parallelReviewKey
+	release chan struct{}
+	started chan parallelReviewKey
+	acked   chan parallelReviewKey
+	mu      sync.Mutex
+	calls   map[parallelReviewKey]int
+}
+
+func (f *parallelReviewTrigger) TriggerAuto(ctx context.Context, id domain.SessionID, harness domain.ReviewerHarness) (reviewcore.TriggerResult, error) {
+	f.store.mu.Lock()
+	pr := f.store.prs[id]
+	f.store.mu.Unlock()
+	return f.TriggerAutoObserved(ctx, id, harness, pr.URL, pr.HeadSHA)
+}
+
+func (f *parallelReviewTrigger) TriggerAutoObserved(ctx context.Context, id domain.SessionID, harness domain.ReviewerHarness, url, head string) (reviewcore.TriggerResult, error) {
+	if err := ctx.Err(); err != nil {
+		return reviewcore.TriggerResult{}, err
+	}
+	key := parallelReviewKey{id, url, head}
+	f.mu.Lock()
+	f.calls[key]++
+	f.mu.Unlock()
+	f.started <- key
+	if key == f.held {
+		select {
+		case <-ctx.Done():
+			return reviewcore.TriggerResult{}, ctx.Err()
+		case <-f.release:
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return reviewcore.TriggerResult{}, err
+	}
+	f.store.mu.Lock()
+	f.store.runs[id] = append(f.store.runs[id], domain.ReviewRun{
+		PRURL: url, TargetSHA: head, Harness: harness, Status: domain.ReviewRunComplete,
+		Verdict: domain.VerdictApproved, TriggerSource: domain.ReviewTriggerAuto,
+	})
+	f.store.mu.Unlock()
+	f.acked <- key
+	return reviewcore.TriggerResult{Created: true}, nil
+}
+
+func newParallelReviewFixture() (*Coordinator, *parallelReviewStore, *parallelReviewTrigger) {
+	now := time.Date(2026, 8, 5, 12, 0, 0, 0, time.UTC)
+	s := &parallelReviewStore{
+		prs:  make(map[domain.SessionID]domain.PullRequest),
+		runs: make(map[domain.SessionID][]domain.ReviewRun),
+	}
+	for i, id := range []domain.SessionID{"a", "b", "c"} {
+		s.sessions = append(s.sessions, domain.SessionRecord{ID: id, ProjectID: "p1", Kind: domain.KindWorker,
+			Harness: domain.HarnessCodex, AutoReviewEnabled: true,
+			Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: now.Add(-time.Minute)}})
+		s.prs[id] = domain.PullRequest{URL: "pr-" + string(id), SessionID: id, Number: i + 1,
+			HeadSHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Mergeability: domain.MergeMergeable}
+	}
+	f := &parallelReviewTrigger{
+		store: s, held: parallelReviewKey{"a", "pr-a", s.prs["a"].HeadSHA},
+		release: make(chan struct{}), started: make(chan parallelReviewKey, 32),
+		acked: make(chan parallelReviewKey, 32), calls: make(map[parallelReviewKey]int),
+	}
+	c := New(s, f, Config{Clock: func() time.Time { return now }, SweepInterval: time.Hour})
+	return c, s, f
+}
+
+func parallelReviewWake(c *Coordinator, id domain.SessionID) {
+	c.ObservePR(cdc.Event{Seq: 1, SessionID: string(id), Type: cdc.EventPRUpdated,
+		Payload: []byte(`{"url":"pr-` + string(id) + `","state":"open"}`)})
+}
+
+func waitParallelReview(t *testing.T, events <-chan parallelReviewKey) parallelReviewKey {
+	t.Helper()
+	select {
+	case key := <-events:
+		return key
+	case <-time.After(2 * time.Second):
+		t.Fatal("review admission/acknowledgment was serialized behind blocked worker")
+		return parallelReviewKey{}
+	}
+}
+
+func waitParallelReviewDone(t *testing.T, done <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("coordinator did not finish after release/cancel")
+	}
+}
+
+func TestObservedReviewsAdmitLateIndependentWorkersWhileLaunchHeld(t *testing.T) {
+	c, store, f := newParallelReviewFixture()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := c.Start(ctx)
+	var release sync.Once
+	t.Cleanup(func() {
+		cancel()
+		release.Do(func() { close(f.release) })
+		waitParallelReviewDone(t, done)
+	})
+
+	parallelReviewWake(c, "a")
+	if key := waitParallelReview(t, f.started); key != f.held {
+		t.Fatalf("first admission=%+v want held worker", key)
+	}
+	// B and C become visible after A is already blocked, not just in one batch.
+	for range 20 {
+		parallelReviewWake(c, "b")
+		parallelReviewWake(c, "c")
+		parallelReviewWake(c, "a")
+	}
+	acked := map[domain.SessionID]bool{}
+	for range 2 {
+		key := waitParallelReview(t, f.acked)
+		acked[key.worker] = true
+	}
+	if !acked["b"] || !acked["c"] || acked["a"] {
+		t.Fatalf("independent acknowledgments while A held=%v", acked)
+	}
+	// An approved stale A head cannot satisfy a later exact-head observation.
+	store.mu.Lock()
+	pr := store.prs["a"]
+	pr.HeadSHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	store.prs["a"] = pr
+	store.mu.Unlock()
+	parallelReviewWake(c, "a")
+	release.Do(func() { close(f.release) })
+	if key := waitParallelReview(t, f.acked); key != f.held {
+		t.Fatalf("old held acknowledgment=%+v", key)
+	}
+	newKey := parallelReviewKey{"a", "pr-a", pr.HeadSHA}
+	if key := waitParallelReview(t, f.acked); key != newKey {
+		t.Fatalf("fresh head acknowledgment=%+v want %+v", key, newKey)
+	}
+	// A persisted approval, not a local wake, makes the exact head up to date.
+	if err := c.Sweep(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	waitParallelReviewDone(t, done)
+	for _, id := range []domain.SessionID{"a", "b", "c"} {
+		parallelReviewWake(c, id)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.calls) != 4 || f.calls[f.held] != 1 || f.calls[newKey] != 1 ||
+		f.calls[parallelReviewKey{"b", "pr-b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}] != 1 ||
+		f.calls[parallelReviewKey{"c", "pr-c", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}] != 1 {
+		t.Fatalf("duplicate/missing exact-head admission: %v", f.calls)
+	}
+}
+
+func TestSweepAdmitsIndependentWorkersAndCancelsHeldLaunch(t *testing.T) {
+	c, _, f := newParallelReviewFixture()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if err := c.Sweep(ctx); err != nil {
+			t.Error(err)
+		}
+	}()
+	t.Cleanup(func() {
+		cancel()
+		close(f.release)
+		waitParallelReviewDone(t, done)
+	})
+	started := map[parallelReviewKey]bool{}
+	for range 3 {
+		started[waitParallelReview(t, f.started)] = true
+	}
+	if !started[f.held] {
+		t.Fatalf("held worker was not admitted: %v", started)
+	}
+	acked := map[domain.SessionID]bool{}
+	for range 2 {
+		key := waitParallelReview(t, f.acked)
+		acked[key.worker] = true
+	}
+	if !acked["b"] || !acked["c"] || acked["a"] {
+		t.Fatalf("independent sweep acknowledgments=%v", acked)
+	}
+	cancel()
+	waitParallelReviewDone(t, done)
+}
+
+func TestObservedReviewCancellationRetiresHeldWorkerWithoutNewAdmission(t *testing.T) {
+	c, _, f := newParallelReviewFixture()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := c.Start(ctx)
+	t.Cleanup(func() {
+		cancel()
+		close(f.release)
+		waitParallelReviewDone(t, done)
+	})
+	parallelReviewWake(c, "a")
+	if key := waitParallelReview(t, f.started); key != f.held {
+		t.Fatalf("first admission=%+v want held worker", key)
+	}
+	for range 20 {
+		parallelReviewWake(c, "a")
+	}
+	cancel()
+	parallelReviewWake(c, "b")
+	parallelReviewWake(c, "c")
+	waitParallelReviewDone(t, done)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.calls) != 1 || f.calls[f.held] != 1 {
+		t.Fatalf("post-cancel admission: %v", f.calls)
+	}
+}
+
+// A reviewer may be waiting for the engine's worker lock, which cannot
+// observe cancellation until its current owner releases it.
+type stalledReviewTrigger struct {
+	*parallelReviewTrigger
+}
+
+func (f stalledReviewTrigger) TriggerAutoObserved(_ context.Context, id domain.SessionID, harness domain.ReviewerHarness, url, head string) (reviewcore.TriggerResult, error) {
+	f.started <- parallelReviewKey{id, url, head}
+	<-f.release
+	return reviewcore.TriggerResult{}, context.Canceled
+}
+
+func TestObservedShutdownDoesNotWaitForeverForWorkerLock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, _, f := newParallelReviewFixture()
+		c.reviews = stalledReviewTrigger{f}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		defer close(f.release)
+		done := c.Start(ctx)
+		parallelReviewWake(c, "a")
+		waitParallelReview(t, f.started)
+		parallelReviewWake(c, "a")
+		cancel()
+		waitParallelReviewDone(t, done)
+	})
+}
+
+type heldSweepTrigger struct {
+	*parallelReviewTrigger
+	releaseB chan struct{}
+	cancelA  chan struct{}
+}
+
+func (f heldSweepTrigger) TriggerAuto(ctx context.Context, id domain.SessionID, harness domain.ReviewerHarness) (reviewcore.TriggerResult, error) {
+	f.started <- parallelReviewKey{worker: id}
+	switch id {
+	case "a":
+		<-ctx.Done()
+		<-f.cancelA
+		return reviewcore.TriggerResult{}, ctx.Err()
+	case "b":
+		<-f.releaseB
+		return reviewcore.TriggerResult{}, context.DeadlineExceeded
+	}
+	return reviewcore.TriggerResult{Created: true}, nil
+}
+
+func TestSweepReusesOnlyReleasedSlotAndJoinsCancelledLaunch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, _, f := newParallelReviewFixture()
+		held := heldSweepTrigger{f, make(chan struct{}), make(chan struct{})}
+		c.reviews = held
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			if err := c.Sweep(ctx); err != nil {
+				t.Error(err)
+			}
+		}()
+		synctest.Wait()
+		if len(f.started) != 2 {
+			t.Errorf("started %d calls with A and B held, want 2", len(f.started))
+		}
+		close(held.releaseB)
+		synctest.Wait()
+		if len(f.started) != 3 {
+			t.Errorf("started %d calls after B failed, want 3", len(f.started))
+		}
+		cancel()
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Error("Sweep returned before cancelled A retired")
+		default:
+		}
+		close(held.cancelA)
+		waitParallelReviewDone(t, done)
+	})
+}
+
+func (f heldSweepTrigger) TriggerAutoObserved(ctx context.Context, id domain.SessionID, h domain.ReviewerHarness, _, _ string) (reviewcore.TriggerResult, error) {
+	return f.TriggerAuto(ctx, id, h)
+}
+
+func TestObservedBusyWorkerYieldsToEarlierIndependentWake(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, _, f := newParallelReviewFixture()
+		held := heldSweepTrigger{f, make(chan struct{}), make(chan struct{})}
+		c.reviews = held
+		ctx, cancel := context.WithCancel(context.Background())
+		done := c.Start(ctx)
+		defer func() { cancel(); close(held.cancelA); waitParallelReviewDone(t, done) }()
+		for _, id := range []domain.SessionID{"a", "b", "c", "b"} {
+			parallelReviewWake(c, id)
+			synctest.Wait()
+		}
+		if len(f.started) != 2 {
+			t.Errorf("started %d while both slots occupied", len(f.started))
+		}
+		close(held.releaseB)
+		synctest.Wait()
+		for _, want := range []domain.SessionID{"a", "b", "c", "b"} {
+			if got := waitParallelReview(t, f.started).worker; got != want {
+				t.Fatalf("started %s, want %s", got, want)
+			}
+		}
+	})
+}
+
+func TestSweepCancellationPreservesIndependentWaiter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, s, f := newParallelReviewFixture()
+		held := heldSweepTrigger{f, make(chan struct{}), make(chan struct{})}
+		c.reviews = held
+		first, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() { _ = c.Sweep(first) }()
+		synctest.Wait()
+		// Only C is eligible for the later caller. Its sweep must survive
+		// cancellation of the first batch while A and B have both slots.
+		s.mu.Lock()
+		s.sessions = s.sessions[2:]
+		s.mu.Unlock()
+		secondDone := make(chan struct{})
+		go func() { defer close(secondDone); _ = c.Sweep(t.Context()) }()
+		synctest.Wait()
+		cancel()
+		close(held.releaseB)
+		close(held.cancelA)
+		waitParallelReviewDone(t, secondDone)
+		if len(f.started) != 3 {
+			t.Errorf("other caller lost C, calls=%d", len(f.started))
+		}
+	})
+}
+
+func TestPeriodicSweepGetsTurnBetweenRepeatedObservedWakes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, _, f := newParallelReviewFixture()
+		c.reviews = stalledReviewTrigger{f}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := c.Start(ctx)
+		parallelReviewWake(c, "a")
+		synctest.Wait()
+		parallelReviewWake(c, "a")
+		// The virtual ticker must admit both other workers while A is held.
+		time.Sleep(c.sweepInterval)
+		synctest.Wait()
+		if len(f.acked) != 2 {
+			t.Errorf("other acknowledgements=%d, want 2", len(f.acked))
+		}
+		close(f.release)
+		synctest.Wait()
+		// The sweep records an approval for A. Replaying the URL first would
+		// start A twice before the sweep could check any sibling PRs.
+		if len(f.started) != 4 || len(f.acked) != 3 {
+			t.Errorf("starts=%d acks=%d, want 4 and 3", len(f.started), len(f.acked))
+		}
+		cancel()
+		waitParallelReviewDone(t, done)
+	})
 }
