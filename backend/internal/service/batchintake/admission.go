@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"maps"
+	"reflect"
 	"slices"
 	"time"
 
@@ -43,6 +44,19 @@ func (s *Service) PreviewAdmission(
 	timing map[domain.BatchIntakeItemID]BatchTiming,
 	slots map[BatchResource]int,
 ) []BatchAdmission {
+	return s.previewAdmission(items, timing, slots, func(item domain.BatchIntakeItem) bool {
+		return s.dependenciesConfirmed(context.Background(), item)
+	})
+}
+
+// The transaction callback uses only already observed local evidence. It
+// never calls a provider or re-enters the store while the lease is reserved.
+func (s *Service) previewAdmission(
+	items []domain.BatchIntakeItem,
+	timing map[domain.BatchIntakeItemID]BatchTiming,
+	slots map[BatchResource]int,
+	confirmed func(domain.BatchIntakeItem) bool,
+) []BatchAdmission {
 	type candidate struct {
 		item   domain.BatchIntakeItem
 		latest time.Time
@@ -81,7 +95,7 @@ func (s *Service) PreviewAdmission(
 			key := BatchResource{Provider: plan.Provider, Account: plan.Account}
 			if free[key] > 0 {
 				_, held := s.routingHold(item)
-				decision.Admitted = !held && !plan.UnknownOutcome && s.dependenciesConfirmed(item)
+				decision.Admitted = !held && !plan.UnknownOutcome && confirmed(item)
 				decision.Reserved = !decision.Admitted && !c.latest.IsZero()
 				if decision.Admitted || decision.Reserved {
 					free[key]--
@@ -105,8 +119,25 @@ func (s *Service) ReserveAdmission(
 	timing map[domain.BatchIntakeItemID]BatchTiming,
 	slots map[BatchResource]int,
 ) (domain.BatchIntakeItem, bool, error) {
+	// This API is explicitly an isolated admission preview, not the live
+	// drain. Read durable dependency facts before entering the write callback.
+	snapshot, err := s.store.ListBatchIntakeItems(ctx, batchID)
+	if err != nil {
+		return domain.BatchIntakeItem{}, false, err
+	}
+	verified := make(map[domain.BatchIntakeItemID]domain.BatchIntakeItem, len(snapshot))
+	for _, item := range snapshot {
+		if item.Status == domain.BatchIntakePending && s.dependenciesConfirmed(ctx, item) {
+			verified[item.ID] = item
+		}
+	}
 	return s.store.ReserveBatchIntakeItem(ctx, batchID, now, now.Add(spawnLease), func(items []domain.BatchIntakeItem) domain.BatchIntakeItemID {
-		for _, decision := range s.PreviewAdmission(items, timing, slots) {
+		confirmed := func(item domain.BatchIntakeItem) bool {
+			observed, ok := verified[item.ID]
+			return ok && observed.BatchID == item.BatchID && observed.ProjectID == item.ProjectID &&
+				observed.SpawnClientRequestID == item.SpawnClientRequestID && reflect.DeepEqual(observed.Plan, item.Plan)
+		}
+		for _, decision := range s.previewAdmission(items, timing, slots, confirmed) {
 			if decision.Admitted {
 				return decision.ID
 			}
