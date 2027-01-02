@@ -766,10 +766,23 @@ flowchart TD
     CheckActive -->|Yes| Working[working]
     CheckActive -->|No| CheckSignal{Signal capable<br/>&& no signal?}
 
-    CheckSignal -->|Yes| NoSignal[no_signal]
+    CheckSignal -->|Yes| Screen{Fresh verified<br/>Codex or AGY screen?}
+    Screen -->|No| NoSignal[no_signal]
+    Screen -->|Idle| Idle
+    Screen -->|Active| Working
+    Screen -->|Decision| NeedsInput
     CheckSignal -->|No| Idle[idle]
 
 ```
+
+Codex and AGY can wait for input without sending a hook after launch or resume.
+Once the 90-second grace period expires, the session service can use a recent
+terminal observation for the same launch and row revision. Idle requires two
+consecutive idle screens and no running workload command. The observer retains
+only the result for up to two polling intervals from the actual capture. A failed
+inventory clears observations; the extra sampling pass rotates across eligible
+workers within a bounded time and count. The derived status and Kanban fallback
+leave hook receipts, returned and stored activity, and input permissions unchanged.
 
 ### PR pipeline states
 

@@ -54,6 +54,7 @@ type fixture struct {
 	owner                                              string
 	onRun                                              func()
 	snapshotResponse                                   func(*bot.Response)
+	deliveryOriginResponse                             func(*bot.Response)
 }
 
 func setup(t *testing.T) *fixture {
@@ -100,6 +101,12 @@ func (f *fixture) Call(_ context.Context, q bot.Request) (bot.Response, error) {
 	case "target":
 		r.Target = f.target
 		r.Target.Number = q.Target.Number
+		if q.Target.Valid(scope) && r.Target.Same(q.Target) {
+			r.Decision = bot.ReviewDecision{Head: q.Target.Head, ObservedAt: f.now, Origin: "collaborator", Reason: "approved_read_only", AllowSnapshot: true}
+			if f.deliveryOriginResponse != nil {
+				f.deliveryOriginResponse(&r)
+			}
+		}
 	case "snapshot":
 		r.Snapshot = f.snap
 		r.Target = q.Target
@@ -472,6 +479,62 @@ func TestManualReconcileRecordsChangesWithoutWakingExecutor(t *testing.T) {
 	f.step(false)
 	if f.calls != 1 || f.posts != 1 || f.retries != 0 || f.reads != 1 || f.resolves != 1 || f.deliveries != 1 {
 		t.Fatal(f.calls, f.posts, f.retries, f.reads, f.resolves, f.deliveries)
+	}
+}
+
+func TestRecoveredPublicationDoesNotAuthorizeDelivery(t *testing.T) {
+	for _, recovered := range []bool{false, true} {
+		t.Run(fmt.Sprint(recovered), func(t *testing.T) {
+			f := setup(t)
+			f.result = defect()
+			if recovered {
+				f.postError = bot.ErrUnavailable
+			} else {
+				f.owner = ""
+			}
+			f.cmd(bot.Review)
+			f.step(true)
+			if recovered {
+				f.phase("publishing")
+				f.found = bot.Proof{ID: "98", ActorID: scope.ActorID, State: "CHANGES_REQUESTED", Commit: f.target.Head}
+				f.now = f.now.Add(31 * time.Second)
+			} else {
+				f.phase("blocked")
+				f.owner = "executor"
+				f.cmd("retry delivery")
+			}
+			beforeResolve := f.resolves
+			f.deliveryOriginResponse = func(r *bot.Response) {
+				r.Decision = bot.ReviewDecision{Head: r.Target.Head, ObservedAt: f.now, Origin: "external", Reason: "author_not_granted"}
+			}
+			f.reopen()
+			f.step(true)
+			j := f.jobs()[0]
+			if j.Run.PublishState != domain.ReviewPublishPublished || f.resolves != beforeResolve || f.deliveries != 0 || f.posts != 1 || f.calls != 1 {
+				t.Fatalf("publication is not delivery authority: %+v, resolves=%d deliveries=%d posts=%d reviews=%d", j, f.resolves, f.deliveries, f.posts, f.calls)
+			}
+			if j.Phase != "blocked" || j.Routing != "blocked" {
+				t.Fatalf("revoked origin not blocked: %+v", j)
+			}
+		})
+	}
+}
+
+func TestOriginRevokedBetweenResolveAndDeliver(t *testing.T) {
+	f := setup(t)
+	f.result = defect()
+	checks := 0
+	f.deliveryOriginResponse = func(r *bot.Response) {
+		checks++
+		if checks == 2 {
+			r.Decision = bot.ReviewDecision{Head: r.Target.Head, ObservedAt: f.now, Origin: "external", Reason: "author_not_granted"}
+		}
+	}
+	f.cmd(bot.Review)
+	f.step(true)
+	f.phase("blocked")
+	if checks != 2 || f.resolves != 1 || f.deliveries != 0 || f.posts != 1 || f.calls != 1 {
+		t.Fatalf("revoked grant reached delivery: checks=%d resolves=%d deliveries=%d posts=%d reviews=%d", checks, f.resolves, f.deliveries, f.posts, f.calls)
 	}
 }
 

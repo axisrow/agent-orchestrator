@@ -391,6 +391,16 @@ func TestReviewBotExactReadAndSingleWriteShape(t *testing.T) {
 	headRepoID = 10
 	e.Policy.TrustedAuthors = nil
 	triage("author_not_granted")
+	exactTarget := bot.Request{Scope: botScope, Target: target, Op: "target"}
+	denied, err := a.Call(t.Context(), exactTarget)
+	if err != nil || denied.Decision.AllowSnapshot || denied.Decision.Reason != "author_not_granted" || !denied.Target.Same(target) {
+		t.Fatal("revoked exact target origin was not denied", denied, err)
+	}
+	e = approvedEvidence(target)
+	allowed, err := a.Call(t.Context(), exactTarget)
+	if err != nil || !allowed.Decision.AllowSnapshot || allowed.Decision.Head != head || !allowed.Target.Same(target) || writes != 0 || ruleReads != 0 || issueReads != 0 {
+		t.Fatal("exact target must only return current origin evidence", allowed, err)
+	}
 	e = approvedEvidence(target)
 	e.Approval.Target.Head = base
 	triage("invalid_approval")

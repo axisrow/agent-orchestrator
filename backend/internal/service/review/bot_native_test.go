@@ -76,7 +76,11 @@ func (f *mateFixture) Call(ctx context.Context, q bot.Request) (bot.Response, er
 	case "next":
 		return bot.Response{}, nil
 	case "target":
-		return bot.Response{Target: f.target}, nil
+		r := bot.Response{Target: f.target}
+		if q.Target.Valid(f.scope) && q.Target.Same(f.target) {
+			r.Decision = bot.ReviewDecision{Head: q.Target.Head, ObservedAt: time.Unix(1000, 0), Origin: "collaborator", Reason: "approved_read_only", AllowSnapshot: true}
+		}
+		return r, nil
 	case "snapshot":
 		decision := bot.ReviewDecision{
 			Head: q.Target.Head, ObservedAt: time.Unix(1000, 0),

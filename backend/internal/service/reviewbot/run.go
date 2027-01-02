@@ -60,6 +60,34 @@ func (s *Service) check(ctx context.Context, t bot.Target) error {
 	return ctx.Err()
 }
 
+// approvedReviewOrigin is a necessary read-only origin fence, not authority to
+// deliver findings. Delivery also requires the existing original executor
+// receipt and the worker's explicit AutoInjectReview policy.
+func approvedReviewOrigin(t bot.Target, r bot.Response) bool {
+	return r.Decision.AllowSnapshot && r.Decision.Reason == "approved_read_only" &&
+		(r.Decision.Origin == "owner" || r.Decision.Origin == "collaborator") &&
+		r.Decision.Head == t.Head && !r.Decision.ObservedAt.IsZero() &&
+		r.Target.Same(t) && r.Target.Eligible() && r.Target.HeadRepoID == r.Target.RepoID
+}
+
+func (s *Service) checkDeliveryOrigin(ctx context.Context, t bot.Target) error {
+	r, err := s.call(ctx, bot.Request{Op: "target", Target: t})
+	if err != nil {
+		return err
+	}
+	if !r.Target.Valid(s.cfg.Scope) || !approvedReviewOrigin(t, r) {
+		return bot.ErrDenied
+	}
+	for _, label := range r.Target.Labels {
+		for _, skip := range s.cfg.SkipLabels {
+			if strings.EqualFold(label, skip) {
+				return bot.ErrDenied
+			}
+		}
+	}
+	return ctx.Err()
+}
+
 func (s *Service) previous(ctx context.Context, j domain.StandaloneReview, m metadata) (domain.StandaloneReview, metadata, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -91,10 +119,7 @@ func (s *Service) analyze(ctx context.Context, j *domain.StandaloneReview, m *me
 	}
 	// A triage diff (including responses from older gateways) is data only.
 	// Never supply it to the native runner or resume a previous submission.
-	if !r.Decision.AllowSnapshot || r.Decision.Reason != "approved_read_only" ||
-		(r.Decision.Origin != "owner" && r.Decision.Origin != "collaborator") ||
-		r.Decision.Head != m.Target.Head || r.Decision.ObservedAt.IsZero() ||
-		!r.Target.Same(m.Target) || !r.Target.Eligible() || r.Target.HeadRepoID != r.Target.RepoID {
+	if !approvedReviewOrigin(m.Target, r) {
 		return bot.ErrDenied
 	}
 	snap := r.Snapshot
@@ -344,6 +369,11 @@ func (s *Service) execute(ctx context.Context, j *domain.StandaloneReview, m *me
 	if s.executor == nil {
 		return ErrOwner
 	}
+	// A recovered or previously published review is only a publication
+	// receipt: the current origin policy can still deny further contact.
+	if err := s.checkDeliveryOrigin(ctx, m.Target); err != nil {
+		return err
+	}
 	id, err := s.executor.Resolve(ctx, m.Target)
 	if err != nil || id == "" || id == m.LaunchID || m.ExecutorID != "" && id != m.ExecutorID {
 		return ErrOwner
@@ -360,6 +390,9 @@ func (s *Service) execute(ctx context.Context, j *domain.StandaloneReview, m *me
 		return err
 	}
 	if err := s.check(ctx, m.Target); err != nil {
+		return err
+	}
+	if err := s.checkDeliveryOrigin(ctx, m.Target); err != nil {
 		return err
 	}
 	if err = s.executor.Deliver(ctx, m.Target, id, m.DeliveryID, message.String()); err != nil {

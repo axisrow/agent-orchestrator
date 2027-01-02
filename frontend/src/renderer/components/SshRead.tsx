@@ -102,11 +102,16 @@ function WorkerState({ session, checkedAt, compact = false }: { session: RemoteS
 	const view = getAgentActivityView(ready && activity?.state ? { state: activity.state, lastActivityAt: activity.lastActivityAt ?? "", turnStalled: activity.turnStalled } : undefined, t);
 	const noSignal = ready && session.status === "no_signal";
 	const stalled = ready && activity?.state === "active" && activity.turnStalled === true;
+	// The daemon derives display status from fresh silent-terminal evidence,
+	// while keeping the recorded activity and its timestamp authoritative.
+	// Do not render a contradictory Idle label for those two activity-first statuses.
+	const terminalStatus = ready && !ended && session.isTerminated === false && activity?.state === "idle" && (session.status === "working" || session.status === "needs_input")
+		? getSessionStatusView(session.status, t) : undefined;
 	const label = ended === "terminated" ? t("terminal.sessionTerminated") : ended === "exited" && ready ? t("terminal.agentExited")
-		: noSignal ? getSessionStatusView("no_signal", t).label : stalled ? t("remote.sshTurnStalled") : view.label;
+		: noSignal ? getSessionStatusView("no_signal", t).label : stalled ? t("remote.sshTurnStalled") : terminalStatus?.label ?? view.label;
 	const indicator = ended === "terminated" ? getSessionStatusView("terminated", t).dotClassName
 		: ended === "exited" && ready ? getSessionStatusView("exited", t).dotClassName
-		: noSignal && !ended ? getAttentionZoneView("no_signal", t).dotClassName : view.dotClassName;
+		: noSignal && !ended ? getAttentionZoneView("no_signal", t).dotClassName : terminalStatus?.dotClassName ?? view.dotClassName;
 	const status = ready && session.status && !(stalled && session.status === "working") ? getSessionStatusView(session.status === "unknown_error" ? "unknown" : session.status, t).label : undefined;
 	return <span title={t("shell.updatedAt", { time: new Date(checkedAt).toLocaleString() })} className={compact ? "ml-1 inline-flex items-center gap-1 text-xs text-muted-foreground" : "flex flex-col gap-1 text-xs text-muted-foreground"}>
 		<span className="inline-flex items-center gap-1"><span aria-hidden="true" className={`inline-block size-2 rounded-full ${indicator}`}/>{label}</span>

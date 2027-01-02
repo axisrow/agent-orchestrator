@@ -379,6 +379,11 @@ func (a *ReviewApp) Call(ctx context.Context, q bot.Request) (out bot.Response, 
 	}
 	out.Target = pr.target()
 	if q.Op == "target" {
+		// A full exact target requests fresh origin evidence. Number-only
+		// metadata lookups retain their existing behavior.
+		if q.Target.Valid(a.scope) && out.Target.Same(q.Target) && out.Target.Eligible() {
+			out.Decision = a.decide(ctx, pr)
+		}
 		return out, nil
 	}
 	if !out.Target.Same(q.Target) || !out.Target.Eligible() {

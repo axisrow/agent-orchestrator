@@ -3,8 +3,10 @@ package store_test
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/notify"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
 )
 
@@ -122,5 +124,98 @@ func TestSessionsAwaitingUserIgnoresInactiveBranch(t *testing.T) {
 	}
 	if got, err := s.ListSessionsAwaitingUser(ctx, []domain.SessionID{session.ID}); err != nil || got[session.ID] {
 		t.Fatalf("inactive pending: %v %v", got, err)
+	}
+}
+
+func TestWorkerWaitInboxSurvivesRestartAndResolvesPerRequest(t *testing.T) {
+	ctx := t.Context()
+	s, session, conversation := seededChatConversation(t)
+	appendBranchPrompt(t, s, session, conversation, "generation-root", "a", "sensitive")
+	if err := s.BindTurnToProvider(ctx, "turn-a", "provider-turn-a", testNow); err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []domain.ActivityKind{domain.ActivityKindApproval, domain.ActivityKindUserInput} {
+		id := "secret-" + string(kind)
+		if err := s.UpsertActivity(ctx, conversation.ID, "provider-turn-a", domain.ConversationActivity{ID: id, Kind: kind, Status: domain.ActivityStatusPending, Summary: "secret summary", Detail: []byte(`{"token":"secret"}`), RequestID: id, ProviderItemID: id}, testNow); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// No orchestrator, hook, or in-memory producer is present at creation.
+	syncInbox := func(want int) []domain.NotificationRecord {
+		t.Helper()
+		writer := notify.New(notify.Deps{Store: s})
+		if _, err := writer.SyncWorkerWaits(ctx, s, nil); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := s.ListNotifications(ctx, domain.NotificationListUnresolved, time.Time{}, "", 10)
+		if err != nil || len(rows) != want {
+			t.Fatalf("unresolved=%+v err=%v want %d", rows, err, want)
+		}
+		for _, row := range rows {
+			w := row.WorkerWait()
+			if w == nil || w.State != "pending" || w.Unblocker != "owner" || row.SessionID != session.ID || strings.Contains(row.Body+row.Title+row.SourceKey, "secret") {
+				t.Fatalf("unsafe or missing wait: %+v", row)
+			}
+		}
+		return rows
+	}
+	rows := syncInbox(2)
+	if _, ok, err := s.MarkNotificationRead(ctx, rows[0].ID); err != nil || !ok {
+		t.Fatalf("read: %v %v", ok, err)
+	}
+	if got := syncInbox(2); got[0].ID != rows[0].ID || got[0].Status != domain.NotificationRead {
+		t.Fatal("replayed acknowledged wait")
+	}
+	if err := s.ResolveApproval(ctx, conversation.ID, "secret-approval", `{}`, testNow); err != nil {
+		t.Fatal(err)
+	}
+	if got := syncInbox(1)[0].WorkerWait(); got.Reason != domain.SessionWaitQuestion {
+		t.Fatalf("remaining: %+v", got)
+	}
+	if _, err := s.RollbackTurns(ctx, conversation.ID, "turn-a", testNow); err != nil {
+		t.Fatal(err)
+	}
+	syncInbox(0)
+	history, err := s.ListNotifications(ctx, domain.NotificationListAll, time.Time{}, "", 10)
+	if err != nil || len(history) != 2 || history[0].WorkerWait().State != "resolved" || history[1].WorkerWait().State != "resolved" {
+		t.Fatalf("history: %+v %v", history, err)
+	}
+}
+
+func TestWorkerWaitTerminalInboxRecoversAndCloses(t *testing.T) {
+	ctx := t.Context()
+	s := newTestStore(t)
+	seedProject(t, s, "terminal")
+	rec := sampleRecord("terminal")
+	rec.Activity = domain.Activity{State: domain.ActivityBlocked, LastActivityAt: testNow}
+	rec.Metadata.RuntimeLaunchID = "launch"
+	worker, err := s.CreateSession(ctx, rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wait, ok := worker.ActivityWait()
+	if !ok {
+		t.Fatal("missing terminal wait")
+	}
+	writer := notify.New(notify.Deps{Store: s})
+	if err := writer.Notify(ctx, notify.Intent{Type: domain.NotificationNeedsInput, SessionID: worker.ID, ProjectID: worker.ProjectID, CreatedAt: testNow, Wait: &wait}); err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range []domain.ActivityState{domain.ActivityBlocked, domain.ActivityExited, domain.ActivityActive} {
+		worker.Activity.State = state
+		if err := s.UpdateSession(ctx, worker); err != nil {
+			t.Fatal(err)
+		}
+		restarted := notify.New(notify.Deps{Store: s})
+		if err := restarted.Reconcile(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := restarted.SyncWorkerWaits(ctx, s, nil); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := s.ListNotifications(ctx, domain.NotificationListAll, time.Time{}, "", 10)
+		if err != nil || len(rows) != 1 || rows[0].WorkerWait().ID != wait.ID || rows[0].Resolved() != (state == domain.ActivityActive) {
+			t.Fatalf("after %s: %+v %v", state, rows, err)
+		}
 	}
 }

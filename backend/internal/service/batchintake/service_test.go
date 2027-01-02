@@ -593,7 +593,7 @@ func TestBatchIntakeDependencyHoldsWithoutPRFact(t *testing.T) {
 	store, svc, spawner, _ := newTestService(t)
 	reports := newTestReportService(t, store, svc)
 	ctx := context.Background()
-	items := plan("batch-h", 2)
+	items := plan("batch-h", 3)
 	items[1].Plan = &domain.BatchIntakePlanFacts{Needs: []domain.TaskDependency{
 		{TaskID: "batch-h-item-1", Requires: domain.CriterionPRMerged},
 	}}
@@ -601,16 +601,17 @@ func TestBatchIntakeDependencyHoldsWithoutPRFact(t *testing.T) {
 	if _, err := svc.Enqueue(ctx, "batch-h", items); err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
-	waitForRollup(t, svc, "batch-h", domain.BatchIntakeRollup{Claimed: 1, Pending: 1})
+	waitForRollup(t, svc, "batch-h", domain.BatchIntakeRollup{Claimed: 1, Pending: 2})
 	waitForLinkedClaim(t, svc, "batch-h")
 
 	reportDone(t, reports, *mustSessionID(t, svc, "batch-h", "batch-h-item-1"))
-	waitForRollup(t, svc, "batch-h", domain.BatchIntakeRollup{Done: 1, Pending: 1})
-	time.Sleep(150 * time.Millisecond)
-	if got := len(spawner.spawns()); got != 1 {
+	waitForRollup(t, svc, "batch-h", domain.BatchIntakeRollup{Done: 1, Claimed: 1, Pending: 1})
+	waitForLinkedClaim(t, svc, "batch-h")
+	mustSessionID(t, svc, "batch-h", "batch-h-item-3")
+	if got := len(spawner.spawns()); got != 2 {
 		t.Fatalf("held dependency started without a PR merge fact: %d spawns", got)
 	}
-	waitForRollup(t, svc, "batch-h", domain.BatchIntakeRollup{Done: 1, Pending: 1})
+	waitForRollup(t, svc, "batch-h", domain.BatchIntakeRollup{Done: 1, Claimed: 1, Pending: 1})
 }
 
 // flakyLinkStore injects one durable-link failure while keeping the real
@@ -789,8 +790,10 @@ func waitForHoldReason(t *testing.T, svc *batchintake.Service, batchID, itemID s
 		if err != nil {
 			t.Fatalf("Status: %v", err)
 		}
-		if items[0].ID == domain.BatchIntakeItemID(itemID) && items[0].Status == domain.BatchIntakePending && items[0].ErrorMessage != "" {
-			return items[0]
+		for _, item := range items {
+			if item.ID == domain.BatchIntakeItemID(itemID) && item.Status == domain.BatchIntakePending && item.ErrorMessage != "" {
+				return item
+			}
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("item %s was never held with a reason; items=%#v", itemID, items)
@@ -861,4 +864,238 @@ func TestBatchIntakeQAOnlyHostHoldsEveryItem(t *testing.T) {
 	if len(spawner.spawns()) != 0 {
 		t.Fatalf("QA-only host dispatched %d spawn(s)", len(spawner.spawns()))
 	}
+}
+
+// Two distinct intake requests for one issue must reach the same existing
+// issue admission boundary. The explicit ownership refusal is not a done
+// outcome, not a transient retry, and must not block an independent item.
+func TestBatchIntakeIssueAdmissionUsesStoredIssue(t *testing.T) {
+	store, svc, spawner, _ := newTestService(t)
+	items := plan("issue-admission", 3)
+	items[0].Plan = &domain.BatchIntakePlanFacts{SpawnIssue: "fixture/repo#42", Harness: string(domain.HarnessClaudeCode)}
+	items[1].Plan = &domain.BatchIntakePlanFacts{SpawnIssue: "fixture/repo#42"}
+	items[2].Plan = &domain.BatchIntakePlanFacts{SpawnIssue: "fixture/repo#43"}
+	spawner.refuse = map[string]error{
+		items[1].SpawnClientRequestID: apierr.Conflict("SPAWN_ISSUE_ALREADY_OWNED", "private owner text", nil),
+	}
+	if _, err := svc.Enqueue(t.Context(), "issue-admission", items); err != nil {
+		t.Fatal(err)
+	}
+	waitForLinkedClaim(t, svc, "issue-admission")
+	reports := newTestReportService(t, store, svc)
+	reportDone(t, reports, *mustSessionID(t, svc, "issue-admission", string(items[0].ID)))
+	waitForRollup(t, svc, "issue-admission", domain.BatchIntakeRollup{Claimed: 1, Done: 1, Failed: 1})
+	waitForLinkedClaim(t, svc, "issue-admission")
+	got := spawner.spawns()
+	if len(got) != 3 || got[0].IssueID != "fixture/repo#42" || got[1].IssueID != got[0].IssueID ||
+		got[2].IssueID != "fixture/repo#43" || got[0].ClientRequestID == got[1].ClientRequestID ||
+		got[0].Harness != domain.HarnessClaudeCode {
+		t.Fatalf("stored issue did not reach admission: %#v", got)
+	}
+	duplicate, ok, err := store.GetBatchIntakeItem(t.Context(), items[1].ID)
+	if err != nil || !ok || duplicate.Status != domain.BatchIntakeFailed || duplicate.SessionID != nil ||
+		duplicate.AttemptCount != 1 || duplicate.ErrorMessage != "spawn rejected: issue already owned" {
+		t.Fatalf("duplicate must fail without a session or leaked error: %+v, %v", duplicate, err)
+	}
+	reportDone(t, reports, *mustSessionID(t, svc, "issue-admission", string(items[2].ID)))
+	waitForRollup(t, svc, "issue-admission", domain.BatchIntakeRollup{Done: 2, Failed: 1})
+	svc.Kick()
+	if got := spawner.spawns(); len(got) != 3 {
+		t.Fatalf("failed duplicate repeated: %d", len(got))
+	}
+}
+
+// Live-B independence remains HOLD: wait visibility is not evidence that
+// the worker released actual capacity or its worktree/account. #555 supplies
+// real capacity and launch binding in a separate acceptance slice.
+func TestBatchIntakeWaitingWorkerKeepsClaimAndActualSlot(t *testing.T) {
+	store, svc, spawner, _ := newTestService(t)
+	reports := newTestReportService(t, store, svc)
+	ctx := t.Context()
+	items := plan("wait", 20)
+	for i := range items {
+		items[i].ID = domain.BatchIntakeItemID(string(rune('A' + i)))
+		items[i].Plan = &domain.BatchIntakePlanFacts{Repository: "acme/repo", Worktree: "worktree-" + string(items[i].ID)}
+	}
+	if _, err := svc.Enqueue(ctx, "wait", items); err != nil {
+		t.Fatal(err)
+	}
+	waitForLinkedClaim(t, svc, "wait")
+	reportDone(t, reports, *mustSessionID(t, svc, "wait", "A"))
+	waitForRollup(t, svc, "wait", domain.BatchIntakeRollup{Done: 1, Claimed: 1, Pending: 18})
+	waitForLinkedClaim(t, svc, "wait")
+	b := *mustSessionID(t, svc, "wait", "B")
+	rec, ok, err := store.GetSession(ctx, b)
+	if !ok || err != nil {
+		t.Fatal(err)
+	}
+	rec.Activity.State = domain.ActivityBlocked
+	if err := store.UpdateSession(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		svc.Kick()
+	}
+	// The same fake adapter returns /ws for every session. Distinct plan
+	// labels cannot justify another actual launch into that resource.
+	time.Sleep(100 * time.Millisecond)
+	row, ok, err := store.GetBatchIntakeItem(ctx, "B")
+	if !ok || err != nil || row.SessionID == nil || *row.SessionID != b || row.AttemptCount != 1 || row.Status != domain.BatchIntakeClaimed {
+		t.Fatalf("lost B: %+v %v", row, err)
+	}
+	if len(spawner.spawns()) != 2 {
+		t.Fatalf("unproven live concurrency: %d", len(spawner.spawns()))
+	}
+	for _, item := range items[2:] {
+		row, found, err := store.GetBatchIntakeItem(ctx, item.ID)
+		if err != nil || !found || row.Status != domain.BatchIntakePending || row.AttemptCount != 0 || row.SessionID != nil {
+			t.Fatalf("claimed and released work despite no proven slot: %+v %v", row, err)
+		}
+	}
+}
+
+// Two unlaunched blockers cannot own a live worker slot. Their exact
+// pre-dispatch receipts survive restart; 18 other tasks complete serially,
+// under the existing single-slot and durable done-report rules.
+func TestBatchIntakePendingOnlyHoldsAllowEighteen(t *testing.T) {
+	store, svc, spawner, cancel := newTestService(t)
+	ctx := t.Context()
+	items := plan("pending", 20)
+	for i := range items {
+		items[i].ID = domain.BatchIntakeItemID(string(rune('A' + i)))
+		items[i].Plan = &domain.BatchIntakePlanFacts{Repository: "acme/repo", Worktree: "nominal-" + string(items[i].ID)}
+	}
+	items[0].Plan.AllowedHosts = []string{"h_other"}
+	items[1].Plan.Needs = []domain.TaskDependency{{TaskID: "A", Requires: domain.CriterionPRMerged}}
+	if _, err := svc.Enqueue(ctx, "pending", items); err != nil {
+		t.Fatal(err)
+	}
+	waitForLinkedClaim(t, svc, "pending")
+	mustSessionID(t, svc, "pending", "C")
+	if waitForHoldReason(t, svc, "pending", "A").ErrorMessage != "waiting for an authorized host (not dispatched)" ||
+		waitForHoldReason(t, svc, "pending", "B").ErrorMessage != "waiting on unconfirmed dependency (not dispatched)" {
+		t.Fatal("missing durable pre-dispatch receipts")
+	}
+	cancel()
+	restartCtx, restartCancel := context.WithCancel(ctx)
+	defer restartCancel()
+	restarted := batchintake.New(restartCtx, batchintake.Deps{Store: store, Spawner: spawner})
+	restarted.Recover(ctx)
+	reports := newTestReportService(t, store, restarted)
+	for i := 2; i < len(items); i++ {
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			row, ok, err := store.GetBatchIntakeItem(ctx, items[i].ID)
+			if err != nil || !ok {
+				t.Fatal(err)
+			}
+			if row.SessionID != nil {
+				reportDone(t, reports, *row.SessionID)
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("pending-only eligible item %s never started", row.ID)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	waitForRollup(t, restarted, "pending", domain.BatchIntakeRollup{Done: 18, Pending: 2})
+	if len(spawner.spawns()) != 18 || spawner.maxInFlt.Load() != 1 {
+		t.Fatalf("wrong serial admission count %d peak %d", len(spawner.spawns()), spawner.maxInFlt.Load())
+	}
+	for _, id := range []domain.BatchIntakeItemID{"A", "B"} {
+		row, ok, err := store.GetBatchIntakeItem(ctx, id)
+		if err != nil || !ok || row.SessionID != nil || row.Status != domain.BatchIntakePending {
+			t.Fatalf("unlaunched hold lost: %+v %v", row, err)
+		}
+	}
+}
+
+func TestBatchIntakeCannotForgePredispatchReceiptOrReplayUnknown(t *testing.T) {
+	store, svc, spawner, _ := newTestService(t)
+	ctx := t.Context()
+	items := plan("forged", 2)
+	foreign := domain.SessionID("unrelated")
+	items[0].SessionID = &foreign
+	items[0].AttemptCount = 91
+	items[0].ErrorMessage = "waiting for an authorized host (not dispatched)"
+	items[0].Plan = &domain.BatchIntakePlanFacts{UnknownOutcome: true, AllowedHosts: []string{"h_other"}}
+	stored, err := svc.Enqueue(ctx, "forged", items)
+	if err != nil || len(stored) != 2 {
+		t.Fatal(err)
+	}
+	if stored[0].AttemptCount != 0 || stored[0].SessionID != nil || stored[0].ErrorMessage != "" {
+		t.Fatal("caller forged lifecycle receipt")
+	}
+	row := waitForHoldReason(t, svc, "forged", string(items[0].ID))
+	if strings.Contains(row.ErrorMessage, "(not dispatched)") {
+		t.Fatal("unknown outcome received a safe-skip receipt")
+	}
+	items[0].Plan.UnknownOutcome = false
+	replayed, err := svc.Enqueue(ctx, "forged", items)
+	if err != nil || len(replayed) != 2 || replayed[0].Plan == nil || !replayed[0].Plan.UnknownOutcome {
+		t.Fatal("replay overwrote approved unknown-outcome fact")
+	}
+	for range 3 {
+		svc.Kick()
+	}
+	time.Sleep(100 * time.Millisecond)
+	next, found, err := store.GetBatchIntakeItem(ctx, items[1].ID)
+	if err != nil || !found || next.AttemptCount != 0 || next.SessionID != nil || len(spawner.spawns()) != 0 {
+		t.Fatal("unknown outcome bypassed")
+	}
+}
+
+type refusingCompletionStore struct {
+	*sqlite.Store
+	allow   atomic.Bool
+	refused chan struct{}
+}
+
+func (f *refusingCompletionStore) CompleteBatchIntakeItem(ctx context.Context, id domain.BatchIntakeItemID, attempt int64, sessionID domain.SessionID, now time.Time) (bool, error) {
+	if !f.allow.Load() {
+		select {
+		case f.refused <- struct{}{}:
+		default:
+		}
+		return false, nil
+	}
+	return f.Store.CompleteBatchIntakeItem(ctx, id, attempt, sessionID, now)
+}
+
+func TestBatchIntakeUnappliedCompletionHoldsUntilConfirmed(t *testing.T) {
+	base := sqlitetest.MustOpen(t)
+	ctx := t.Context()
+	if err := base.UpsertProject(ctx, domain.ProjectRecord{ID: "batched", Path: "/tmp/batched", RegisteredAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	spawner := &fakeSpawner{store: base}
+	wrapped := &refusingCompletionStore{Store: base, refused: make(chan struct{}, 1)}
+	svc := batchintake.New(ctx, batchintake.Deps{Store: wrapped, Spawner: spawner})
+	reports := newTestReportService(t, base, svc)
+	if _, err := svc.Enqueue(ctx, "unapplied", plan("unapplied", 2)); err != nil {
+		t.Fatal(err)
+	}
+	waitForLinkedClaim(t, svc, "unapplied")
+	reportDone(t, reports, *mustSessionID(t, svc, "unapplied", "unapplied-item-1"))
+	for i := 0; i < 2; i++ {
+		if i != 0 {
+			svc.Kick()
+		}
+		select {
+		case <-wrapped.refused:
+		case <-time.After(3 * time.Second):
+			t.Fatal("completion not attempted")
+		}
+		row, ok, err := base.GetBatchIntakeItem(ctx, "unapplied-item-2")
+		if err != nil || !ok || row.AttemptCount != 0 || row.SessionID != nil || len(spawner.spawns()) != 1 {
+			t.Fatalf("unapplied settlement advanced: %+v %v", row, err)
+		}
+	}
+	wrapped.allow.Store(true)
+	svc.Kick()
+	waitForRollup(t, svc, "unapplied", domain.BatchIntakeRollup{Done: 1, Claimed: 1})
+	waitForLinkedClaim(t, svc, "unapplied")
+	reportDone(t, reports, *mustSessionID(t, svc, "unapplied", "unapplied-item-2"))
+	waitForRollup(t, svc, "unapplied", domain.BatchIntakeRollup{Done: 2})
 }
