@@ -241,6 +241,11 @@ including after downtime. The existing stderr stream and launcher crash log
 remain in place for boot errors and raw output; the daily archive covers the
 daemon's structured log after it acquires its state-directory lock.
 
+Before opening SQLite, the daemon logs a `daemon environment` record with
+its effective `home` and `path` and whether it repaired `HOME` (`home_repaired`).
+These describe the daemon process before session-specific overrides. Review
+local paths before sharing logs.
+
 For coordination deliveries into terminal sessions,
 `<AO_DATA_DIR>/prompt-delivery/YYYY-MM-DD.jsonl` holds 30 days of local
 diagnostic records. These contain timestamps, phases, and stable fingerprints

@@ -216,6 +216,8 @@ func Run() error {
 	defer func() { _ = archive.Close() }()
 	log = slog.New(slog.NewTextHandler(&daemonLogSink{archive: archive}, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
+	log.Info("daemon environment", "home", os.Getenv("HOME"), "path", os.Getenv("PATH"), "home_repaired", homeRepaired)
+
 	// Open the durable store and bring up the CDC substrate: DB triggers capture
 	// changes into change_log, the poller tails it, and the broadcaster fans
 	// events out to live transports.
