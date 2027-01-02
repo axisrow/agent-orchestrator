@@ -122,6 +122,7 @@ describe("session presentation", () => {
 		// An explicitly silent session keeps its alarm tone: a liveness
 		// concern, not a lifecycle state.
 		["no_signal", "bg-status-needs-you", "Needs you"],
+		["unknown_error", "bg-status-exited", "Unknown error"],
 		// An unparseable status is a transient client-side gap, not a fact:
 		// it reads as the contract's idle.
 		["unknown", "bg-status-idle", "Idle"],

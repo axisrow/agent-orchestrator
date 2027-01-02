@@ -2,6 +2,7 @@ package batchintake_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -349,7 +350,7 @@ func TestBatchIntakeTransientRefusalStopsPassAndRetries(t *testing.T) {
 	store, svc, spawner, _ := newTestService(t)
 	reports := newTestReportService(t, store, svc)
 	ctx := context.Background()
-	refusal := errors.New("worktree gate busy")
+	refusal := errors.New("worktree gate busy: Do task 1 synthetic-private-detail")
 	spawner.refuse = map[string]error{"batch-1:item-1": refusal}
 
 	if _, err := svc.Enqueue(ctx, "batch-1", plan("batch-1", 2)); err != nil {
@@ -371,6 +372,7 @@ func TestBatchIntakeTransientRefusalStopsPassAndRetries(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+	assertSafeSpawnDiagnostic(t, svc, items[0])
 	if items[1].ID != "batch-1-item-2" || items[1].Status != domain.BatchIntakePending {
 		t.Fatalf("second item disturbed by the refusal: %#v", items[1])
 	}
@@ -389,7 +391,7 @@ func TestBatchIntakePermanentRefusalFailsOnlyItsItem(t *testing.T) {
 	reports := newTestReportService(t, store, svc)
 	ctx := context.Background()
 	spawner.refuse = map[string]error{
-		"batch-1:item-2": apierr.Invalid("spawn_invalid", "unknown harness", nil),
+		"batch-1:item-2": apierr.Invalid("spawn_invalid", "unknown harness: Do task 2 synthetic-private-detail", nil),
 	}
 
 	if _, err := svc.Enqueue(ctx, "batch-1", plan("batch-1", 3)); err != nil {
@@ -402,11 +404,115 @@ func TestBatchIntakePermanentRefusalFailsOnlyItsItem(t *testing.T) {
 		t.Fatalf("Status: %v", err)
 	}
 	failed := items[1]
+	assertSafeSpawnDiagnostic(t, svc, failed)
 	if failed.ID != "batch-1-item-2" || failed.Status != domain.BatchIntakeFailed || failed.ErrorMessage == "" {
 		t.Fatalf("failed item = %#v", failed)
 	}
 	if items[0].Status != domain.BatchIntakeDone || items[2].Status != domain.BatchIntakeDone {
 		t.Fatalf("unrelated items = %s/%s, want done/done", items[0].Status, items[2].Status)
+	}
+}
+
+func TestBatchIntakeSafeDiagnosticsAfterReopen(t *testing.T) {
+	const marker = "synthetic-launcher-marker"
+	const body = `{"batchId":"retry","projectId":"batched","items":[
+		{"spawnClientRequestId":"invalid","prompt":"Do task 1"},
+		{"spawnClientRequestId":"missing","prompt":"Do task 2"},
+		{"spawnClientRequestId":"limited","prompt":"Do task 3"}
+	]}`
+	dir := t.TempDir()
+	store := sqlitetest.MustOpenAt(t, dir)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if err := store.UpsertProject(ctx, domain.ProjectRecord{
+		ID: "batched", Path: dir, RegisteredAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	spawner := &fakeSpawner{store: store, refuse: map[string]error{
+		"invalid": apierr.Invalid("invalid", "Do task 1 "+marker, nil),
+		"missing": apierr.NotFound("missing", "Do task 2 "+marker),
+		"limited": apierr.TooManyRequests("limit", "Do task 3 "+marker),
+	}}
+	svc := batchintake.New(ctx, batchintake.Deps{Store: store, Spawner: spawner})
+	if res := postBatch(t, svc, body); res.Code != http.StatusAccepted {
+		t.Fatalf("enqueue status = %d", res.Code)
+	}
+	// Pending alone can precede the attempt. Wait for the actual release.
+	for {
+		item, ok, err := store.GetBatchIntakeItemByClientRequest(ctx, "limited")
+		if err != nil || !ok {
+			t.Fatalf("read limited item: ok=%v err=%v", ok, err)
+		}
+		if item.Status == domain.BatchIntakePending && item.ErrorMessage != "" {
+			break
+		}
+		if item.Status == domain.BatchIntakeFailed {
+			t.Fatal("rate limit became a permanent failure")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := sqlite.OpenPreMigrated(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	// Keep the drain stopped so replay cannot overwrite the first attempt.
+	reader := batchintake.New(ctx, batchintake.Deps{Store: reopened})
+	rows, err := reopened.ListBatchIntakeItems(t.Context(), "retry")
+	if err != nil || len(rows) != 3 {
+		t.Fatalf("reopened rows = %d, err=%v", len(rows), err)
+	}
+	for i, want := range []domain.BatchIntakeStatus{domain.BatchIntakeFailed, domain.BatchIntakeFailed, domain.BatchIntakePending} {
+		item := rows[i]
+		if item.Status != want || item.AttemptCount != 1 {
+			t.Errorf("item %d status=%s attempts=%d", i, item.Status, item.AttemptCount)
+		}
+		if item.ErrorMessage == "" || strings.Contains(item.ErrorMessage, marker) || strings.Contains(item.ErrorMessage, "Do task") {
+			t.Errorf("item %d missing safe persisted diagnostic", i)
+		}
+	}
+	if !strings.Contains(rows[2].ErrorMessage, "rate limited") {
+		t.Error("rate limit reason lost after reopen")
+	}
+	check := func(name string, res *httptest.ResponseRecorder, code int) {
+		t.Helper()
+		var ack controllers.BatchIntakeResponse
+		if res.Code != code || json.Unmarshal(res.Body.Bytes(), &ack) != nil || len(ack.Items) != len(rows) ||
+			strings.Contains(res.Body.String(), marker) || strings.Contains(res.Body.String(), "Do task") {
+			t.Errorf("%s response invalid or contains launcher text", name)
+			return
+		}
+		for i, item := range ack.Items {
+			if item.ID != string(rows[i].ID) || item.Status != string(rows[i].Status) || item.ErrorMessage != rows[i].ErrorMessage || item.AttemptCount != 1 {
+				t.Errorf("%s changed item %d", name, i)
+			}
+		}
+	}
+	router := chi.NewRouter()
+	(&controllers.BatchIntakeController{Svc: reader}).Register(router)
+	res := httptest.NewRecorder()
+	router.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/batches/retry", nil))
+	check("status", res, http.StatusOK)
+	check("replay", postBatch(t, reader, body), http.StatusAccepted)
+}
+
+func assertSafeSpawnDiagnostic(t *testing.T, svc *batchintake.Service, item domain.BatchIntakeItem) {
+	t.Helper()
+	if item.ErrorMessage == "" || strings.Contains(item.ErrorMessage, item.Prompt) || strings.Contains(item.ErrorMessage, "synthetic-private-detail") {
+		t.Error("stored spawn diagnostic missing or contains private launcher text")
+	}
+	router := chi.NewRouter()
+	(&controllers.BatchIntakeController{Svc: svc}).Register(router)
+	res := httptest.NewRecorder()
+	router.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/batches/"+item.BatchID, nil))
+	body := res.Body.String()
+	if res.Code != http.StatusOK || !strings.Contains(body, item.ErrorMessage) || strings.Contains(body, item.Prompt) || strings.Contains(body, "synthetic-private-detail") {
+		t.Error("batch status missing diagnostic or exposes private launcher text")
 	}
 }
 

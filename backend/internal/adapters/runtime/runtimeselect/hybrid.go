@@ -53,8 +53,8 @@ var _ ports.ExactSupervisedProcessInspector = (*hybridRuntime)(nil)
 var _ ports.RuntimeProcessRootInspector = (*hybridRuntime)(nil)
 var _ ports.SupervisedProcessRecordInspector = (*hybridRuntime)(nil)
 
-func newHybridRuntime(legacy, direct routedBackend, platform string) *hybridRuntime {
-	return newHybridRuntimeWithBackend(legacy, direct, nil, platform, config.RuntimeBackendTmux)
+func newHybridRuntime(legacy, direct routedBackend, log *slog.Logger, platform string) *hybridRuntime {
+	return newHybridRuntimeWithBackend(legacy, direct, log, platform, config.RuntimeBackendTmux)
 }
 
 func newHybridRuntimeWithBackend(legacy, direct routedBackend, log *slog.Logger, platform string, backend config.RuntimeBackend) *hybridRuntime {
@@ -78,7 +78,19 @@ func (r *hybridRuntime) RequiresTmuxForNewSessions() bool {
 // A failed Create can have already applied an external side effect, so trying
 // another backend could create a second terminal for the same session.
 func (r *hybridRuntime) Create(ctx context.Context, cfg ports.RuntimeConfig) (ports.RuntimeHandle, error) {
-	if r.backend == config.RuntimeBackendNative {
+	id := string(cfg.SessionID)
+	standalone := domain.ValidStandaloneShellHandle(id)
+	// Worker IDs are project-number pairs; shellterm-1 is a legitimate
+	// worker. Reject malformed shell identities only with explicit shell
+	// capability intent, not from a prefix alone.
+	shellIntent := cfg.StandaloneLifetime != "" ||
+		((cfg.StartOnAttach || cfg.LazyStyledOutput) && strings.HasPrefix(id, "shellterm-"))
+	if IsDirectHandle(id) || (shellIntent && !standalone) {
+		return ports.RuntimeHandle{}, fmt.Errorf("invalid runtime session identity %q", id)
+	}
+	// Standalone/auth shells and native-only launch capabilities are not
+	// ordinary workers. Preserve deferred start and the passive native fence.
+	if r.backend == config.RuntimeBackendNative || standalone || cfg.StartOnAttach || cfg.StandaloneLifetime != "" || cfg.LazyStyledOutput {
 		return r.createDirect(ctx, cfg)
 	}
 	handle, err := r.legacy.Create(ctx, cfg)
@@ -124,6 +136,19 @@ func (r *hybridRuntime) createDirect(ctx context.Context, cfg ports.RuntimeConfi
 		return directHandle(handle), directEffectError{err: wrapped, effect: effect}
 	}
 	return directHandle(handle), wrapped
+}
+
+// CreateNativeContextIfAbsent keeps the existing legacy namespace. Unlike
+// Create, it never creates a direct host or falls back across backends.
+func (r *hybridRuntime) CreateNativeContextIfAbsent(ctx context.Context, ref ports.FencedRuntimeRef, cfg ports.RuntimeConfig) (ports.RuntimeHandle, error) {
+	if IsDirectHandle(ref.Handle.ID) {
+		return ports.RuntimeHandle{}, ports.ErrRuntimeProbeInconclusive
+	}
+	creator, ok := r.legacy.(ports.NativeContextExclusiveCreator)
+	if !ok {
+		return ports.RuntimeHandle{}, ports.ErrRuntimeProbeInconclusive
+	}
+	return creator.CreateNativeContextIfAbsent(ctx, ref, cfg)
 }
 
 func (r *hybridRuntime) Destroy(ctx context.Context, handle ports.RuntimeHandle) error {

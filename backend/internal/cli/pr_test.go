@@ -182,7 +182,8 @@ type gateGitHub struct {
 	headAtMerge string
 	mergeable   string
 	mergeState  string
-	decision    string
+	decision    any
+	initial     string
 	draft       bool
 	closed      bool
 	rollup      map[string]any
@@ -223,10 +224,14 @@ func gateReview(state, commit string) map[string]any {
 }
 
 func (g *gateGitHub) pullRequest() map[string]any {
+	decision := g.decision
+	if g.initial != "" {
+		decision = g.initial
+	}
 	return map[string]any{
 		"id": "PR_42", "number": 42, "url": prMergeTestURL, "state": "OPEN",
 		"isDraft": g.draft, "merged": false, "closed": g.closed,
-		"mergeable": g.mergeable, "mergeStateStatus": g.mergeState, "reviewDecision": g.decision,
+		"mergeable": g.mergeable, "mergeStateStatus": g.mergeState, "reviewDecision": decision,
 		"headRefName": "feat/x", "headRefOid": g.head, "baseRefName": "main",
 		"author":  map[string]any{"login": "octocat"},
 		"commits": map[string]any{"nodes": []any{map[string]any{"commit": map[string]any{"oid": g.head, "statusCheckRollup": g.rollup}}}},
@@ -374,6 +379,17 @@ func TestPRMergeCallsGitHubOnlyForAnApprovedCurrentHead(t *testing.T) {
 		}},
 		{name: "approval dismissed", wantCode: unmet, setup: func(g *gateGitHub) {
 			g.decision = "REVIEW_REQUIRED"
+			g.reviews = nil
+		}},
+		{name: "approval dismissed between PR and review reads", wantCode: unmet, setup: func(g *gateGitHub) {
+			g.initial, g.decision = "APPROVED", "REVIEW_REQUIRED"
+			g.reviews = nil
+		}},
+		{name: "approval unverifiable on review recheck", wantCode: unmet, setup: func(g *gateGitHub) {
+			g.initial, g.decision = "APPROVED", nil
+		}},
+		{name: "no review required on either read", merges: 1, setup: func(g *gateGitHub) {
+			g.decision = nil
 			g.reviews = nil
 		}},
 		{name: "approval on an earlier head", wantCode: unmet, setup: func(g *gateGitHub) {

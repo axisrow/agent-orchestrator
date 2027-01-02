@@ -2,8 +2,9 @@ package config
 
 import "fmt"
 
-// RuntimeBackend selects the backend for new local terminal sessions. Persisted
-// runtime handles are routed by their own identity, never this boot preference.
+// RuntimeBackend selects the backend for new local worker sessions. Standalone
+// and native-only shell capabilities remain native on macOS and Linux.
+// Persisted runtime handles are routed by their own identity, never this boot preference.
 type RuntimeBackend string
 
 const (

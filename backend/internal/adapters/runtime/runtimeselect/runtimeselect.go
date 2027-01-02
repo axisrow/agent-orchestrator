@@ -1,6 +1,7 @@
 // Package runtimeselect picks the correct runtime backend by platform. Windows
-// uses ConPTY, while macOS and Linux default new sessions to tmux and support
-// an explicit native PTY host opt-in. Existing handles always keep their backend.
+// uses ConPTY, while macOS and Linux default new workers to tmux and support
+// an explicit native PTY host opt-in. Standalone/native-only shell capabilities
+// remain native; existing handles always keep their backend.
 package runtimeselect
 
 import (

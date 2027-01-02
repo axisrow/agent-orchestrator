@@ -3,8 +3,9 @@
 // ch-tagged wire protocol, alongside a session-state channel fed by the CDC
 // broadcaster.
 //
-// The runtime is selected by runtimeselect: tmux by default on Linux/macOS,
-// detached native PTY host when explicitly selected, and ConPTY on Windows.
+// The runtime is selected by runtimeselect: tmux by default for Linux/macOS
+// workers, detached native PTY host for standalone/native-only shell capabilities
+// or when explicitly selected, and ConPTY on Windows.
 // Persisted handles keep their original backend. tmux spawns an attach CLI
 // on a local PTY via ptyexec; detached hosts
 // use a loopback connection and framing protocol directly (no attach CLI).

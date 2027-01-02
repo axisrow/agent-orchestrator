@@ -775,9 +775,9 @@ func (c *commandContext) checkHarness(ctx context.Context, harness harnessProbe)
 }
 
 // checkCodexLaunchFlags smoke-tests AO's codex launch surface against the
-// installed binary: the hook-trust bypass flag and the `-c` session-flag
-// config AO injects at spawn (activity hooks, worktree trust, nudge
-// suppression). Codex has no stable hook-config contract, so a codex upgrade
+// installed binary. This checks parsing of activity hooks and nudge
+// suppression only. Codex may still require interactive trust approval.
+// Codex has no stable hook-config contract, so a codex upgrade
 // can silently break activity tracking; this canary turns that breakage into
 // a doctor warning. The probes come from the codex adapter itself so they
 // cannot drift from the real spawn argv.
@@ -804,7 +804,7 @@ func (c *commandContext) checkCodexLaunchFlags(ctx context.Context) doctorCheck 
 			}
 		}
 	}
-	return doctorCheck{Level: doctorPass, Section: doctorSectionAgents, Name: name, Message: "codex accepts AO's hook/trust launch flags"}
+	return doctorCheck{Level: doctorPass, Section: doctorSectionAgents, Name: name, Message: "codex accepts AO's session flags (trust approval not tested)"}
 }
 
 func (c *commandContext) checkGitHubToken(ctx context.Context) doctorCheck {

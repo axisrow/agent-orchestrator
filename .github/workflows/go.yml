@@ -10,6 +10,8 @@ on:
       - "cloud/**"
       - "pricing/**"
       - "frontend/src/api/schema.ts"
+      - "frontend/scripts/build-tmux.mjs"
+      - "frontend/scripts/tmux-version.mjs"
       - "package.json"
       - ".github/workflows/go.yml"
 
@@ -41,6 +43,9 @@ jobs:
         working-directory: backend
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Shard 0 compares the actual PR merge result with its base parent.
+          fetch-depth: ${{ matrix.shard == 0 && 2 || 1 }}
 
       - uses: actions/setup-go@v5
         with:
@@ -54,6 +59,67 @@ jobs:
           # keyed on go.sum, so a dependency bump still gets a cold, correct
           # build.
           cache-dependency-path: backend/go.sum
+
+      - name: Select native context tmux gate
+        id: native-context-scope
+        if: matrix.shard == 0 && github.event_name == 'pull_request'
+        shell: bash
+        env:
+          EXPECTED_PR_BASE: ${{ github.event.pull_request.base.sha }}
+          EXPECTED_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          # This runs only on relevant PR deltas, not on all backend changes.
+          # HEAD is the checked-out synthetic PR merge, HEAD^1 its base.
+          test -n "$EXPECTED_PR_BASE"
+          test -n "$EXPECTED_PR_HEAD"
+          test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse --verify HEAD^1)" = "$EXPECTED_PR_BASE"
+          test "$(git rev-parse --verify HEAD^2)" = "$EXPECTED_PR_HEAD"
+          git diff --name-only HEAD^1 HEAD -- \
+            internal/session_manager/native_context_resume.go \
+            internal/session_manager/native_context_resume_test.go \
+            internal/ports/native_context_runtime.go \
+            internal/adapters/runtime/tmux/ \
+            internal/adapters/runtime/runtimeselect/hybrid.go \
+            ../frontend/scripts/build-tmux.mjs \
+            ../frontend/scripts/tmux-version.mjs \
+            ../.github/workflows/go.yml > "$RUNNER_TEMP/native-context-paths"
+          # Shared manager code is relevant only when a changed function
+          # contains the explicit native-context boundary (including removed
+          # context from the base), not on every manager edit.
+          git diff --function-context HEAD^1 HEAD -- internal/session_manager/manager.go > "$RUNNER_TEMP/native-context-manager.diff"
+          required=false
+          if [ -s "$RUNNER_TEMP/native-context-paths" ] || grep -Eq 'nativeContextOnlyOperation|ResumeAgentNativeContext|CreateNativeContextIfAbsent' "$RUNNER_TEMP/native-context-manager.diff"; then
+            required=true
+          fi
+          echo "required=$required" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v4
+        if: matrix.shard == 0 && steps.native-context-scope.outputs.required == 'true'
+        with:
+          node-version: 24
+
+      - name: Verify native context exclusive create with bundled tmux
+        if: matrix.shard == 0 && steps.native-context-scope.outputs.required == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Reuse the packaging build and checksum/version validation; no npm
+          # install, Electron build, provider, or user's tmux server is needed.
+          node ../frontend/scripts/build-tmux.mjs
+          binary="$GITHUB_WORKSPACE/frontend/tmux/bin/tmux"
+          export PATH="$(dirname "$binary"):$PATH"
+          test "$(command -v tmux)" = "$binary"
+          expected=$(node --input-type=module -e 'import { BUNDLED_TMUX_VERSION } from "../frontend/scripts/tmux-version.mjs"; console.log("tmux " + BUNDLED_TMUX_VERSION)')
+          actual=$(tmux -V)
+          echo "Native context test using $actual"
+          test "$actual" = "$expected"
+          receipt="$RUNNER_TEMP/native-context-tmux.json"
+          AO_REQUIRE_NATIVE_CONTEXT_TMUX=1 go test -race -count=1 -timeout=5m -json -run '^TestNativeContextExclusiveCreateTmuxIntegration$' ./internal/adapters/runtime/tmux | tee "$receipt"
+          # Go exits zero for skipped/no-match tests. Require the exact case
+          # to pass, and treat any skip for it as a failure.
+          jq -s -e 'any(.[]; .Action == "pass" and .Test == "TestNativeContextExclusiveCreateTmuxIntegration") and all(.[]; .Action != "skip" or .Test != "TestNativeContextExclusiveCreateTmuxIntegration")' "$receipt"
 
       - name: Install Cue test shells and tmux fixture
         run: |

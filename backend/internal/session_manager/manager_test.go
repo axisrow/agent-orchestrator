@@ -6598,6 +6598,43 @@ func TestSpawn_SkipsNeedsInitWorkspaceChildrenDuringRefreshAndCreate(t *testing.
 	}
 }
 
+type countingRefreshWorkspace struct {
+	*gitworktree.Workspace
+	fetches int
+}
+
+func (w *countingRefreshWorkspace) FetchDefaultBranch(ctx context.Context, repo string, target ports.WorkspaceDefaultBranch) error {
+	w.fetches++
+	return w.Workspace.FetchDefaultBranch(ctx, repo, target)
+}
+
+func TestSpawn_DoesNotRefetchLiveDefaultBranch(t *testing.T) {
+	m, st, ws, repo := newGitTaskPreparationManager(t)
+	counting := &countingRefreshWorkspace{Workspace: ws}
+	m.workspace = counting
+	project := st.projects["mer"]
+	project.Config.DefaultBranch = domain.DefaultBranchAuto
+	st.projects["mer"] = project
+	origin := newManagerGitRepo(t)
+	runManagerGit(t, repo, "remote", "add", "origin", origin)
+
+	// A new spawn must still pick up a newer remote tip.
+	for i := 0; i < 2; i++ {
+		runManagerGit(t, origin, "commit", "--allow-empty", "-m", "advance main")
+		want := runManagerGit(t, origin, "rev-parse", "HEAD")
+		session, _, _, err := m.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := runManagerGit(t, session.Metadata.WorkspacePath, "rev-parse", "HEAD"); got != want {
+			t.Fatalf("spawn %d HEAD = %q, want current origin/main %q", i, got, want)
+		}
+	}
+	if counting.fetches != 0 {
+		t.Fatalf("extra fetches after live resolution = %d, want 0", counting.fetches)
+	}
+}
+
 func TestRefreshDefaultBranchesUsesOneOverallFetchBudget(t *testing.T) {
 	m, st, _, ws := newManager()
 	project := domain.ProjectRecord{ID: "mer", Path: "/repo/mer", Kind: domain.ProjectKindWorkspace, Config: testRoleAgents()}
