@@ -51,6 +51,7 @@ type daemonStatus struct {
 	Ready            string `json:"ready,omitempty"`
 	Error            string `json:"error,omitempty"`
 	owned            bool
+	owner            string // from the same verified run-file, internal watcher only
 }
 
 type probeResult struct {
@@ -121,6 +122,7 @@ func (c *commandContext) inspectDaemon(ctx context.Context) (daemonStatus, error
 		return st, nil
 	}
 	st.owned = true
+	st.owner = info.Owner
 	st.ExecutablePath = health.ExecutablePath
 	st.WorkingDirectory = health.WorkingDirectory
 	st.Health = health.Status
@@ -138,6 +140,7 @@ func (c *commandContext) inspectDaemon(ctx context.Context) (daemonStatus, error
 	if err := verifyProbeOwner(ready, info.PID, "readyz"); err != nil {
 		st.State = stateStale
 		st.owned = false
+		st.owner = ""
 		st.Error = err.Error()
 		return st, nil
 	}

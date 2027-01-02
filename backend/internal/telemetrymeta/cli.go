@@ -208,6 +208,8 @@ var legacyActorlessUserCLICommands = map[string]struct{}{
 	"ao send":                {},
 	"ao service":             {},
 	"ao service status":      {},
+	"ao service install":     {},
+	"ao service uninstall":   {},
 	"ao session":             {},
 	"ao session archive":     {},
 	"ao session claim-pr":    {},

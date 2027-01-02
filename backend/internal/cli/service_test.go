@@ -79,7 +79,11 @@ func TestServiceStatusManagers(t *testing.T) {
 			if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(file, []byte(tc.marker), 0600); err != nil {
+			content := []byte(tc.marker)
+			if tc.platform == "darwin" && tc.marker == serviceMarker {
+				content = renderMacServicePlist(macServiceSpec{status: serviceStatus{Name: "dev.agent-orchestrator.serve"}, args: []string{"/tmp/ao-under-test", "serve", "--foreground"}})
+			}
+			if err := os.WriteFile(file, content, 0600); err != nil {
 				t.Fatal(err)
 			}
 			deps, _ := serveCommandDeps(t)
@@ -92,7 +96,7 @@ func TestServiceStatusManagers(t *testing.T) {
 				}
 				if name == "launchctl" && strings.Join(args, " ") == fmt.Sprintf("print gui/%d/dev.agent-orchestrator.serve", os.Getuid()) {
 					if tc.loaded {
-						return nil, nil
+						return []byte("path = " + file + "\n"), nil
 					}
 					return []byte(tc.active), errors.New("query failed")
 				}
