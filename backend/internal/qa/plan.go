@@ -3,7 +3,6 @@
 package qa
 
 import (
-	"encoding/hex"
 	"strings"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
@@ -100,42 +99,15 @@ func Plan(mode Mode, prs []domain.PullRequest, reviews []domain.ReviewRun, runs 
 	return states
 }
 
-// knownHead requires observed identity, a full immutable commit and a known
-// non-conflicting mergeability state. Reject noncanonical case aliases so a
-// persisted SHA cannot be mistaken for distinct work by exact-string keys.
-// Blocked or unstable may be caused by pending review or failing CI; neither
-// is an approval or a reason to serialize
-// independent QA. Unknown mergeability is not evidence that conflicts are absent.
-// The service remains responsible for verifying ownership and checkout identity.
+// knownHead delegates to the shared observed-head eligibility contract.
 func knownHead(pr domain.PullRequest) bool {
-	if pr.Number <= 0 || pr.URL == "" || strings.TrimSpace(pr.URL) != pr.URL || !ValidImmutableHead(pr.HeadSHA) {
-		return false
-	}
-	switch pr.Mergeability {
-	case domain.MergeMergeable, domain.MergeBlocked, domain.MergeUnstable:
-		return true
-	default:
-		return false
-	}
+	return reviewcore.ObservedHeadEligible(pr)
 }
 
-// ValidImmutableHead checks the canonical raw Git object ID used by QA
-// launch and stale-retirement decisions. It does not establish PR eligibility,
-// checkout availability, ownership or provider freshness.
+// ValidImmutableHead preserves the QA service API while sharing the canonical
+// raw Git object ID check with review admission.
 func ValidImmutableHead(sha string) bool {
-	if (len(sha) != 40 && len(sha) != 64) || strings.ToLower(sha) != sha {
-		return false
-	}
-	decoded, err := hex.DecodeString(sha)
-	if err != nil {
-		return false
-	}
-	for _, b := range decoded {
-		if b != 0 {
-			return true
-		}
-	}
-	return false
+	return reviewcore.ValidImmutableHead(sha)
 }
 
 // activeHeadAlias fences legacy active records for the same Git object that

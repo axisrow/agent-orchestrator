@@ -2291,3 +2291,45 @@ func TestApplyReviewActivitySignalChecksPickupIdentity(t *testing.T) {
 		t.Fatal("pickup leaked into generic hook handling")
 	}
 }
+
+func TestTriggerAutoObservedPreservesExactTargetAndRefusesInvalidHandoff(t *testing.T) {
+	const url = "https://api.github.com/repos/example/repo/pulls/7"
+	head := strings.Repeat("a", 40)
+	for _, tc := range []struct {
+		name, url, head string
+		callEngine      bool
+	}{
+		{"exact target", url, head, true},
+		{"missing URL", "", head, false},
+		{"noncanonical URL", " " + url, head, false},
+		{"uppercase SHA", url, strings.ToUpper(head), false},
+		{"short SHA", url, "abc", false},
+		{"zero SHA", url, strings.Repeat("0", 40), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := New(nil, &fakeStore{})
+			called := 0
+			svc.engineTrigger = func(_ context.Context, worker domain.SessionID, opts reviewcore.TriggerOptions) (reviewcore.TriggerResult, error) {
+				called++
+				if !tc.callEngine {
+					t.Fatal("invalid observed target reached engine")
+				}
+				if worker != "worker-1" || opts.Harness != "claude-code" || opts.Source != domain.ReviewTriggerAuto ||
+					opts.PRURL != url || opts.ObservedHeadSHA != head || opts.PushTriggered || opts.Rerun {
+					t.Fatalf("unexpected observed trigger options: worker=%s opts=%+v", worker, opts)
+				}
+				// The engine owns the race under its lock. A stale/moved target
+				// returns this skip; the service must not retry an unscoped pass.
+				return reviewcore.TriggerResult{SkipReason: "observed_head_unverified"}, nil
+			}
+			got, err := svc.TriggerAutoObserved(context.Background(), "worker-1", "claude-code", tc.url, tc.head)
+			wantCalls := 0
+			if tc.callEngine {
+				wantCalls = 1
+			}
+			if err != nil || got.SkipReason != "observed_head_unverified" || got.Created || called != wantCalls {
+				t.Fatalf("result=%+v err=%v engine calls=%d want %d", got, err, called, wantCalls)
+			}
+		})
+	}
+}

@@ -41,6 +41,17 @@ type Trigger interface {
 	TriggerAuto(context.Context, domain.SessionID, domain.ReviewerHarness) (reviewcore.TriggerResult, error)
 }
 
+// ObservedTrigger is the exact normal-auto target capability. It does not
+// bypass idle eligibility or local provider evidence.
+type ObservedTrigger interface {
+	TriggerAutoObserved(context.Context, domain.SessionID, domain.ReviewerHarness, string, string) (reviewcore.TriggerResult, error)
+}
+
+type observedWakeKey struct {
+	worker domain.SessionID
+	url    string
+}
+
 // PushTrigger is the optional trigger capability the push-driven path uses:
 // a pass planned against locally observed pushed heads, without the sweep's
 // idle gate. The daemon's review service implements it.
@@ -77,7 +88,7 @@ type Coordinator struct {
 	// Observed PR updates use the existing normal evaluation loop, never
 	// the push-only bypass of idle eligibility.
 	observedMu       sync.Mutex
-	observedPending  map[domain.SessionID]struct{}
+	observedPending  map[observedWakeKey]struct{}
 	observedWake     chan struct{}
 	observedOverflow bool
 }
@@ -92,7 +103,7 @@ type Config struct {
 
 // New constructs an auto-review coordinator.
 func New(store Store, reviews Trigger, cfg Config) *Coordinator {
-	c := &Coordinator{store: store, reviews: reviews, clock: cfg.Clock, idleThreshold: cfg.IdleThreshold, sweepInterval: cfg.SweepInterval, logger: cfg.Logger, observedPending: make(map[domain.SessionID]struct{}), observedWake: make(chan struct{}, 1)}
+	c := &Coordinator{store: store, reviews: reviews, clock: cfg.Clock, idleThreshold: cfg.IdleThreshold, sweepInterval: cfg.SweepInterval, logger: cfg.Logger, observedPending: make(map[observedWakeKey]struct{}), observedWake: make(chan struct{}, 1)}
 	if c.clock == nil {
 		c.clock = time.Now
 	}
@@ -193,6 +204,10 @@ func (c *Coordinator) evaluatePush(ctx context.Context, id domain.SessionID, hea
 // evaluate is the shared eligibility body. With push set, the idle gate does
 // not apply and the trigger plans against the pushed local heads.
 func (c *Coordinator) evaluate(ctx context.Context, id domain.SessionID, heads map[string]string, push bool) (Result, error) {
+	return c.evaluateTarget(ctx, id, heads, push, "")
+}
+
+func (c *Coordinator) evaluateTarget(ctx context.Context, id domain.SessionID, heads map[string]string, push bool, observedURL string) (Result, error) {
 	session, ok, err := c.store.GetSession(ctx, id)
 	if err != nil || !ok {
 		if err == nil {
@@ -229,6 +244,15 @@ func (c *Coordinator) evaluate(ctx context.Context, id domain.SessionID, heads m
 	if err != nil {
 		return Result{}, err
 	}
+	var observedHead string
+	if observedURL != "" {
+		pr, ok := reviewcore.ObservedTarget(prs, id, observedURL)
+		if !ok {
+			return Result{Reason: "observed_head_unverified"}, nil
+		}
+		observedHead = pr.HeadSHA
+		prs = []domain.PullRequest{pr}
+	}
 	reviewcore.ApplyLocalHeads(prs, heads)
 	runs, err := c.store.ListReviewRunsBySession(ctx, id)
 	if err != nil {
@@ -258,6 +282,13 @@ func (c *Coordinator) evaluate(ctx context.Context, id domain.SessionID, heads m
 		case reviewcore.ReviewStateIneligible:
 			reason = ineligibleReason(prs, state.PRURL)
 		case reviewcore.ReviewStateNeedsReview:
+			if !push {
+				pr, ok := reviewcore.ObservedTarget(prs, id, state.PRURL)
+				if !ok || pr.HeadSHA != state.TargetSHA {
+					reason = "observed_head_unverified"
+					continue
+				}
+			}
 			if blocked := existingHeadReason(harnessRuns, state.PRURL, state.TargetSHA); blocked != "" {
 				reason = blocked
 				continue
@@ -283,6 +314,12 @@ func (c *Coordinator) evaluate(ctx context.Context, id domain.SessionID, heads m
 			return Result{Reason: "push_trigger_unavailable"}, nil
 		}
 		result, err = pushTrigger.TriggerAutoPush(ctx, id, harness, heads)
+	} else if observedURL != "" {
+		trigger, ok := c.reviews.(ObservedTrigger)
+		if !ok {
+			return Result{Reason: "observed_trigger_unavailable"}, nil
+		}
+		result, err = trigger.TriggerAutoObserved(ctx, id, harness, observedURL, observedHead)
 	} else {
 		result, err = c.reviews.TriggerAuto(ctx, id, harness)
 	}
@@ -435,6 +472,9 @@ func sessionGate(session domain.SessionRecord, now time.Time, threshold time.Dur
 	if session.Kind != domain.KindWorker {
 		return "not_worker"
 	}
+	if session.ReviewOnly || session.Metadata.TaskRole == domain.TaskRoleQA {
+		return "review_only_worker"
+	}
 	if session.IsTerminated {
 		return "terminated"
 	}
@@ -479,10 +519,10 @@ func (c *Coordinator) ObservePR(event cdc.Event) {
 		return
 	}
 	c.observedMu.Lock()
-	id := domain.SessionID(event.SessionID)
-	if _, exists := c.observedPending[id]; !exists {
+	key := observedWakeKey{worker: domain.SessionID(event.SessionID), url: pr.URL}
+	if _, exists := c.observedPending[key]; !exists {
 		if len(c.observedPending) < 512 {
-			c.observedPending[id] = struct{}{}
+			c.observedPending[key] = struct{}{}
 		} else {
 			c.observedOverflow = true
 		}
@@ -497,7 +537,7 @@ func (c *Coordinator) ObservePR(event cdc.Event) {
 func (c *Coordinator) runObserved(ctx context.Context) {
 	c.observedMu.Lock()
 	pending, overflow := c.observedPending, c.observedOverflow
-	c.observedPending, c.observedOverflow = make(map[domain.SessionID]struct{}), false
+	c.observedPending, c.observedOverflow = make(map[observedWakeKey]struct{}), false
 	c.observedMu.Unlock()
 	if ctx.Err() != nil {
 		return
@@ -508,15 +548,15 @@ func (c *Coordinator) runObserved(ctx context.Context) {
 		}
 		return
 	}
-	for id := range pending {
+	for key := range pending {
 		if ctx.Err() != nil {
 			return
 		}
-		result, err := c.EvaluateSession(ctx, id)
+		result, err := c.evaluateTarget(ctx, key.worker, nil, false, key.url)
 		if err != nil {
-			c.logger.Error("auto-review: observed PR evaluation failed", "session_id", id, "err", err)
+			c.logger.Error("auto-review: observed PR evaluation failed", "session_id", key.worker, "err", err)
 		} else if result.Triggered {
-			c.logger.Info("auto-review: observed PR review started", "session_id", id)
+			c.logger.Info("auto-review: observed PR review started", "session_id", key.worker)
 		}
 	}
 }

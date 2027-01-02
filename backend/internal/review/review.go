@@ -322,6 +322,8 @@ type TriggerOptions struct {
 	// PRURL restricts the pass to one of the worker's PRs; empty reviews every
 	// eligible PR on the session.
 	PRURL string
+	// ObservedHeadSHA fences an observed automatic pass to one exact persisted head.
+	ObservedHeadSHA string
 	// RejectReviewedHead turns "nothing new to review" into an error instead of
 	// a silent reuse: ErrReviewAlreadyRunning when a pass is already running on
 	// a PR head, ErrHeadAlreadyReviewed when every head already has a review.
@@ -363,6 +365,9 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	override, overrideConfig, source, mode := opts.Harness, opts.Config, opts.Source, opts.InterfaceMode
 	if source == "" {
 		source = domain.ReviewTriggerManual
+	}
+	if opts.ObservedHeadSHA != "" && (source != domain.ReviewTriggerAuto || opts.PushTriggered || len(opts.LocalHeads) != 0 || opts.PRURL == "" || !ValidImmutableHead(opts.ObservedHeadSHA)) {
+		return TriggerResult{}, fmt.Errorf("%w: invalid observed automatic review target", ErrInvalid)
 	}
 	if (opts.Rerun || opts.RejectReviewedHead) && source == domain.ReviewTriggerAuto {
 		return TriggerResult{}, fmt.Errorf("%w: automatic review cannot request a rerun or same-commit rejection", ErrInvalid)
@@ -434,7 +439,13 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	if strings.TrimSpace(opts.PRURL) == "" && !hasOpenPR(prs) {
 		noOpenPR = noTrackedPRMessage(worker, opts.BranchPRLookupFoundNone)
 	}
-	if want := strings.TrimSpace(opts.PRURL); want != "" {
+	if opts.ObservedHeadSHA != "" {
+		target, ok := ObservedTarget(prs, workerID, opts.PRURL)
+		if !ok || target.HeadSHA != opts.ObservedHeadSHA {
+			return TriggerResult{SkipReason: "observed_head_unverified"}, nil
+		}
+		prs = []domain.PullRequest{target}
+	} else if want := strings.TrimSpace(opts.PRURL); want != "" {
 		// A targeted pass reviews only the named PR, matched by API or web URL.
 		var only []domain.PullRequest
 		for _, pr := range prs {
@@ -451,6 +462,28 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	runs, err := e.store.ListReviewRunsBySession(ctx, workerID)
 	if err != nil {
 		return TriggerResult{}, err
+	}
+
+	normalAuto := source == domain.ReviewTriggerAuto && !opts.PushTriggered
+	strictTargets := make(map[string]string)
+	if normalAuto {
+		for _, pr := range prs {
+			if target, ok := ObservedTarget(prs, workerID, pr.URL); ok {
+				strictTargets[pr.URL] = target.HeadSHA
+			}
+		}
+		// Existing running work can still be reconciled, but an invalid PR
+		// cannot create a reviewer row, run or pane.
+		running := false
+		for _, run := range runs {
+			if run.Status == domain.ReviewRunRunning {
+				running = true
+				break
+			}
+		}
+		if len(strictTargets) == 0 && !running {
+			return TriggerResult{SkipReason: "observed_head_unverified"}, nil
+		}
 	}
 
 	if opts.StalledRunID != "" {
@@ -555,13 +588,20 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 			planner = PlanAuto
 		}
 		reviews = planner(prs, reviewRunsForHarness(runs, harness))
+		if normalAuto {
+			for i := range reviews {
+				if sha, ok := strictTargets[reviews[i].PRURL]; !ok || sha != reviews[i].TargetSHA {
+					reviews[i].Status = ReviewStateIneligible
+				}
+			}
+		}
 		// Automatic sweeps may discover another eligible PR while this harness is
 		// already reviewing one. Reconciliation above has proved the reviewer
 		// terminal is still alive, so do not append work to its active batch. A
 		// later sweep can start the remaining PR after the current run terminates.
 		// Reconcile stale runs first, but don't mark a reviewer active for
 		// an automatic batch blocked by drafts or confirmed conflicts.
-		blockedAuto := source == domain.ReviewTriggerAuto && blockedPRReviewReason(prs) != ""
+		blockedAuto := source == domain.ReviewTriggerAuto && (blockedPRReviewReason(prs) != "" || normalAuto && len(strictTargets) == 0)
 		if hadRunningReviewer || blockedAuto {
 			// A person's rerun reuses the pass already running for this reviewer;
 			// an agent asked for new work and must hear that none started.
@@ -924,6 +964,8 @@ func autoReviewSessionReason(worker domain.SessionRecord, now time.Time) string 
 		return "disabled"
 	case worker.Kind != domain.KindWorker:
 		return "not_worker"
+	case worker.ReviewOnly || worker.Metadata.TaskRole == domain.TaskRoleQA:
+		return "review_only_worker"
 	case worker.IsTerminated:
 		return "terminated"
 	case worker.Activity.State != domain.ActivityIdle:
