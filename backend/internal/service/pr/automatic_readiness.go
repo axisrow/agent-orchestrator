@@ -134,7 +134,7 @@ func (s *ActionService) EvaluateAutomaticMergeChecks(ctx context.Context, reques
 
 func independentReviewCheck(ctx context.Context, subject domain.WorkflowCheckSubject, fresh ports.SCMObservation, review ports.SCMReviewObservation, now time.Time, verifier ReviewApprovalVerifier) domain.WorkflowCheckResult {
 	if review.Partial || fresh.Review.Partial || review.Error != nil || fresh.Review.Error != nil ||
-		fresh.PR.Author == "" || fresh.Provider != "github" {
+		strings.TrimSpace(fresh.PR.Author) == "" || fresh.Provider != "github" {
 		return checkResult(checkReview, domain.WorkflowCheckBlocked, "review_evidence_unverified")
 	}
 	if review.Decision == string(domain.ReviewChangesRequest) || fresh.Review.Decision == string(domain.ReviewChangesRequest) {
@@ -212,9 +212,19 @@ func (s *ActionService) independentQACheck(ctx context.Context, tracked domain.P
 	if err != nil {
 		return blocked("qa_pass_required_evidence_unavailable")
 	}
+	// The durable run ID identifies exactly one report. A malformed adapter
+	// returning it twice cannot establish which observation is authoritative,
+	// even when timestamps or verdicts happen to agree.
+	seen := make(map[string]bool, len(runs))
 	var latest *domain.QARun
 	ambiguous := false
 	for _, run := range runs {
+		if run.ID != "" {
+			if seen[run.ID] {
+				return blocked("qa_pass_required_evidence_unverified")
+			}
+			seen[run.ID] = true
+		}
 		if run.PRURL != tracked.URL || !strings.EqualFold(run.TargetSHA, head) {
 			continue
 		}

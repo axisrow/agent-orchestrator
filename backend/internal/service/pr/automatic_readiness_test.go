@@ -29,9 +29,10 @@ func (v syntheticReviewApprovalVerifier) VerifyReviewApproval(ctx context.Contex
 // nonetheless fail closed if an adapter presents a newer nonpassing receipt.
 type automaticRecheckStore struct {
 	actionStore
-	newer    *domain.QARun
-	off      bool
-	unmapped bool
+	newer     *domain.QARun
+	off       bool
+	unmapped  bool
+	duplicate string
 }
 
 // SQLite requires a real session foreign key for a tracked PR. Simulate an
@@ -49,6 +50,17 @@ func (s automaticRecheckStore) ListQARunsBySession(ctx context.Context, id domai
 	runs, err := s.actionStore.ListQARunsBySession(ctx, id)
 	if s.newer != nil {
 		runs = append(runs, *s.newer)
+	}
+	if s.duplicate != "" && len(runs) > 0 {
+		duplicate := runs[0]
+		if s.duplicate != "exact" {
+			duplicate.Verdict = domain.QAVerdictFailed
+		}
+		if s.duplicate == "failed-first" {
+			runs = append([]domain.QARun{duplicate}, runs...)
+		} else {
+			runs = append(runs, duplicate)
+		}
 	}
 	return runs, err
 }
@@ -87,6 +99,10 @@ func TestEvaluateAutomaticMergeChecks(t *testing.T) {
 		{"review absent", "", "none", "", [3]domain.WorkflowCheckState{domain.WorkflowCheckPass, domain.WorkflowCheckBlocked, domain.WorkflowCheckPass}},
 		{"review stale", "", "stale", "", [3]domain.WorkflowCheckState{domain.WorkflowCheckPass, domain.WorkflowCheckBlocked, domain.WorkflowCheckPass}},
 		{"review self", "", "self", "", [3]domain.WorkflowCheckState{domain.WorkflowCheckPass, domain.WorkflowCheckBlocked, domain.WorkflowCheckPass}},
+		{"review author whitespace", "", "author-whitespace", "", [3]domain.WorkflowCheckState{domain.WorkflowCheckPass, domain.WorkflowCheckBlocked, domain.WorkflowCheckPass}},
+		{"QA duplicate same-head pass first", "", "", "duplicate-pass-first", [3]domain.WorkflowCheckState{domain.WorkflowCheckPass, domain.WorkflowCheckPass, domain.WorkflowCheckBlocked}},
+		{"QA duplicate same-head fail first", "", "", "duplicate-failed-first", [3]domain.WorkflowCheckState{domain.WorkflowCheckPass, domain.WorkflowCheckPass, domain.WorkflowCheckBlocked}},
+		{"QA duplicate identical", "", "", "duplicate-exact", [3]domain.WorkflowCheckState{domain.WorkflowCheckPass, domain.WorkflowCheckPass, domain.WorkflowCheckBlocked}},
 		{"review authority unknown", "", "unverified", "", [3]domain.WorkflowCheckState{domain.WorkflowCheckPass, domain.WorkflowCheckBlocked, domain.WorkflowCheckPass}},
 		{"trusted stale plus outsider current", "", "outsider", "", [3]domain.WorkflowCheckState{domain.WorkflowCheckPass, domain.WorkflowCheckBlocked, domain.WorkflowCheckPass}},
 		{"review forged receipt", "", "forged", "", [3]domain.WorkflowCheckState{domain.WorkflowCheckPass, domain.WorkflowCheckBlocked, domain.WorkflowCheckPass}},
@@ -192,6 +208,8 @@ func TestEvaluateAutomaticMergeChecks(t *testing.T) {
 				scm.review.Reviews[0].TargetSHA = strings.Repeat("c", 40)
 			case "self":
 				scm.review.Reviews[0].Author = pr.Author
+			case "author-whitespace":
+				scm.observation.PR.Author = " \t "
 			case "outsider":
 				scm.review.Reviews[0].TargetSHA = strings.Repeat("c", 40)
 				scm.review.Reviews = append(scm.review.Reviews, ports.SCMReviewSummaryObservation{ID: "outsider",
@@ -241,6 +259,9 @@ func TestEvaluateAutomaticMergeChecks(t *testing.T) {
 				}
 				gateStore = automaticRecheckStore{actionStore: store, unmapped: true}
 				manualPR.SessionID = ""
+			}
+			if strings.HasPrefix(tc.qa, "duplicate-") {
+				gateStore = automaticRecheckStore{actionStore: store, duplicate: strings.TrimPrefix(tc.qa, "duplicate-")}
 			}
 			svc := NewActionService(ActionDeps{Store: gateStore, Reader: scm, Merger: scm, MergeWriter: writer,
 				Lifecycle: lifecycle, Clock: func() time.Time { return now }})
