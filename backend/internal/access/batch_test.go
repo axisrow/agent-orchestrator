@@ -28,9 +28,10 @@ type batchSink struct{ enqueued, disclosed int }
 func (s *batchSink) attempt(ctx context.Context, resolve ResolveBatchAuthority, action BatchAction, project string, now time.Time) BatchDecision {
 	d := CheckBatch(ctx, resolve, action, project, now)
 	if d.Allowed() {
-		if action == BatchSubmit {
+		switch action {
+		case BatchSubmit:
 			s.enqueued++
-		} else if action == BatchStatus {
+		case BatchStatus:
 			s.disclosed++
 		}
 	}
@@ -146,7 +147,7 @@ func TestBatchMissingLookupAndUnknownActions(t *testing.T) {
 	for _, d := range []BatchDecision{
 		sink.attempt(canceled, resolve, BatchSubmit, "project-a", batchNow),
 		sink.attempt(ctx, nil, BatchSubmit, "project-a", batchNow),
-		sink.attempt(nil, resolve, BatchSubmit, "project-a", batchNow),
+		sink.attempt(nil, resolve, BatchSubmit, "project-a", batchNow), //nolint:staticcheck // Deliberately test the missing-context refusal.
 		sink.attempt(ctx, resolve, BatchSubmit, "project-a", time.Time{}),
 		sink.attempt(ctx, resolver(a, false), BatchSubmit, "project-a", batchNow),
 	} {

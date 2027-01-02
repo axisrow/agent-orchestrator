@@ -14,7 +14,9 @@ import (
 type BatchAction string
 
 const (
+	// BatchSubmit permits submission, not status reads or any other action.
 	BatchSubmit BatchAction = "batch.submit"
+	// BatchStatus permits a project-scoped status read, not submission.
 	BatchStatus BatchAction = "batch.status"
 )
 
@@ -71,14 +73,23 @@ type ResolveBatchAuthority func(context.Context, BatchAction) (BatchAuthority, b
 type BatchDecision string
 
 const (
-	BatchAllowed       BatchDecision = "allowed"
+	// BatchAllowed is the sole successful decision.
+	BatchAllowed BatchDecision = "allowed"
+	// BatchUnknownAction refuses an action outside the narrow catalog.
 	BatchUnknownAction BatchDecision = "unknown_action"
-	BatchUnknownScope  BatchDecision = "unknown_scope"
-	BatchNoAuthority   BatchDecision = "no_authority"
-	BatchStaleSession  BatchDecision = "stale_session"
-	BatchWrongRole     BatchDecision = "wrong_role"
-	BatchWrongProject  BatchDecision = "wrong_project"
-	BatchNoGrant       BatchDecision = "no_grant"
+	// BatchUnknownScope refuses missing or invalid explicit project scope.
+	BatchUnknownScope BatchDecision = "unknown_scope"
+	// BatchNoAuthority refuses unavailable or unauthenticated caller facts.
+	BatchNoAuthority BatchDecision = "no_authority"
+	// BatchStaleSession refuses an inactive or replaced session.
+	BatchStaleSession BatchDecision = "stale_session"
+	// BatchWrongRole refuses a role outside the internal orchestrator scope.
+	BatchWrongRole BatchDecision = "wrong_role"
+	// BatchWrongProject refuses a different current session project.
+	BatchWrongProject BatchDecision = "wrong_project"
+	// BatchNoGrant refuses a missing or mismatched exact grant.
+	BatchNoGrant BatchDecision = "no_grant"
+	// BatchInactiveGrant refuses a revoked or out-of-period grant.
 	BatchInactiveGrant BatchDecision = "inactive_grant"
 )
 
