@@ -804,3 +804,66 @@ func TestBatchIntakeCorruptPlanFactsAreNotLegacy(t *testing.T) {
 		})
 	}
 }
+
+func TestLinkedBatchIntakeCompletionFencesSameAttemptSessionChange(t *testing.T) {
+	store := newTestStore(t)
+	seedProject(t, store, "batched")
+	ctx := t.Context()
+	at := batchIntakeNow
+	if _, err := store.EnqueueBatchIntake(ctx, batchIntakePlan("linked", 2)); err != nil {
+		t.Fatal(err)
+	}
+	item, ok, err := store.ClaimNextBatchIntakeItemIfIdle(ctx, at, at.Add(time.Minute))
+	if err != nil || !ok || item.SessionID != nil {
+		t.Fatalf("claim: %+v ok=%v err=%v", item, ok, err)
+	}
+	a := seedBatchSession(t, store, "batched")
+	b := seedBatchSession(t, store, "batched")
+	if a.ID == b.ID {
+		t.Fatal("fixture requires independent sessions")
+	}
+	if applied, err := store.CompleteLinkedBatchIntakeItem(ctx, item.ID, item.AttemptCount, a.ID, at); err != nil || applied {
+		t.Fatalf("strict completion created an absent link: applied=%v err=%v", applied, err)
+	}
+	unlinked, found, err := store.GetBatchIntakeItem(ctx, item.ID)
+	if err != nil || !found || !reflect.DeepEqual(unlinked, item) {
+		t.Fatalf("unlinked claim changed: %+v ok=%v err=%v", unlinked, found, err)
+	}
+	for _, session := range []domain.SessionRecord{a, b} {
+		if applied, err := store.MarkBatchIntakeItemStarted(ctx, item.ID, item.AttemptCount, session.ID, at); err != nil || !applied {
+			t.Fatalf("link %s: applied=%v err=%v", session.ID, applied, err)
+		}
+	}
+	before, found, err := store.GetBatchIntakeItem(ctx, item.ID)
+	if err != nil || !found || before.SessionID == nil || *before.SessionID != b.ID {
+		t.Fatalf("replacement owner: %+v ok=%v err=%v", before, found, err)
+	}
+	for _, stale := range []struct {
+		attempt int64
+		id      domain.SessionID
+	}{{item.AttemptCount, a.ID}, {item.AttemptCount + 1, b.ID}, {item.AttemptCount, ""}} {
+		if applied, err := store.CompleteLinkedBatchIntakeItem(ctx, item.ID, stale.attempt, stale.id, at.Add(time.Second)); err != nil || applied {
+			t.Fatalf("stale completion settled replacement: %+v applied=%v err=%v", stale, applied, err)
+		}
+	}
+	after, found, err := store.GetBatchIntakeItem(ctx, item.ID)
+	if err != nil || !found || !reflect.DeepEqual(after, before) {
+		t.Fatalf("stale completion changed replacement: %+v ok=%v err=%v", after, found, err)
+	}
+	if next, ok, err := store.ClaimNextBatchIntakeItemIfIdle(ctx, at, at.Add(time.Minute)); err != nil || ok || next.ID != "" {
+		t.Fatalf("stale completion freed the only slot: %+v ok=%v err=%v", next, ok, err)
+	}
+	if applied, err := store.CompleteLinkedBatchIntakeItem(ctx, item.ID, item.AttemptCount, b.ID, at.Add(time.Second)); err != nil || !applied {
+		t.Fatalf("valid exact linked settlement: applied=%v err=%v", applied, err)
+	}
+	if applied, err := store.CompleteLinkedBatchIntakeItem(ctx, item.ID, item.AttemptCount, b.ID, at.Add(2*time.Second)); err != nil || applied {
+		t.Fatalf("duplicate completion applied: %v err=%v", applied, err)
+	}
+	done, found, err := store.GetBatchIntakeItem(ctx, item.ID)
+	if err != nil || !found || done.Status != domain.BatchIntakeDone || done.SessionID == nil || *done.SessionID != b.ID || done.AttemptCount != item.AttemptCount {
+		t.Fatalf("valid linked completion changed identity: %+v ok=%v err=%v", done, found, err)
+	}
+	if next, ok, err := store.ClaimNextBatchIntakeItemIfIdle(ctx, at.Add(2*time.Second), at.Add(time.Minute)); err != nil || !ok || next.ID != "linked-item-2" {
+		t.Fatalf("confirmed settlement did not free the slot: %+v ok=%v err=%v", next, ok, err)
+	}
+}
