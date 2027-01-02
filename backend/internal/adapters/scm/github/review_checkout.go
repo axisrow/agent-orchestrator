@@ -41,6 +41,7 @@ type CheckoutSource struct {
 
 type reviewGitRunner func(context.Context, string, []string, ...string) (string, error)
 
+// ReviewTarget requires the explicitly configured SCM route before resolving a PR.
 func (s CheckoutSource) ReviewTarget(ctx context.Context, ref ports.SCMPRRef) (ports.SCMPRObservation, error) {
 	if s.SCMReviewSource == nil || s.Proxy == nil {
 		return ports.SCMPRObservation{}, errCheckoutRoute
@@ -64,7 +65,7 @@ func (s CheckoutSource) ReviewPatch(ctx context.Context, ref ports.SCMPRRef, bas
 		return "", errCheckoutRoute
 	}
 	remote := "https://github.com/" + parsed.Repository + ".git"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, remote, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, remote, http.NoBody)
 	if err != nil {
 		return "", errCheckoutRoute
 	}

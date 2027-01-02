@@ -601,6 +601,10 @@ func TestStandaloneReviewExplicitProjectRoute(t *testing.T) {
 			t.Setenv("AO_PROJECT_ID", "ambient-unrelated")
 			var calls atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost && r.URL.Path == "/internal/telemetry/cli-invoked" {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
 				calls.Add(1)
 				if r.Method != http.MethodPost || r.URL.Path != tc.wantPath {
 					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
