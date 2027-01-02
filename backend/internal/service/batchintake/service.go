@@ -1,8 +1,9 @@
 // Package batchintake is the daemon-owned entry for durable batch spawn
 // intake: it accepts a validated plan, acknowledges it from the durable store,
 // and drains the queue one task at a time through the existing session spawn
-// boundary. A paused worker retains its claim while independent work can
-// proceed. Only a durable done report settles a claim. Enqueue, wait changes,
+// boundary. A paused worker retains its claim and the actual dispatch slot.
+// Independent pending-only holds can be skipped without releasing a live
+// worker. Only a durable done report settles a claim. Enqueue, wait changes,
 // reports and restart recovery wake the drain.
 package batchintake
 
@@ -14,7 +15,6 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
-	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -167,6 +167,13 @@ func (s *Service) Enqueue(ctx context.Context, batchID string, items []domain.Ba
 		row := item
 		row.ID = item.ID
 		row.Status = domain.BatchIntakePending
+		// These lifecycle fields belong to the daemon, never the submitted plan.
+		row.SessionID = nil
+		row.AttemptCount = 0
+		row.ClaimedAt = nil
+		row.LeaseExpiresAt = nil
+		row.FinishedAt = nil
+		row.ErrorMessage = ""
 		row.CreatedAt = now
 		row.UpdatedAt = now
 		rows = append(rows, row)
@@ -192,6 +199,25 @@ func (s *Service) Enqueue(ctx context.Context, batchID string, items []domain.Ba
 		if rows[i].ID == "" {
 			rows[i].ID = domain.BatchIntakeItemID(fmt.Sprintf("%s-item-%d", batchID, i+1))
 		}
+	}
+	// Validate the full approved graph, including immutable prior rows on a
+	// replay, before persisting any item of this submission.
+	prior, err := s.store.ListBatchIntakeItems(ctx, batchID)
+	if err != nil {
+		return nil, apierr.Internal("BATCH_ENQUEUE_FAILED", "Failed to verify batch dependencies")
+	}
+	byRequest := make(map[string]bool, len(prior))
+	for _, row := range prior {
+		byRequest[row.SpawnClientRequestID] = true
+	}
+	graph := append([]domain.BatchIntakeItem(nil), prior...)
+	for _, row := range rows {
+		if !byRequest[row.SpawnClientRequestID] {
+			graph = append(graph, row)
+		}
+	}
+	if _, err := dependencyOrder(graph); err != nil {
+		return nil, apierr.Invalid("batch_dependency_invalid", err.Error(), nil)
 	}
 	stored, err := s.store.EnqueueBatchIntake(ctx, rows)
 	if err != nil {
@@ -243,8 +269,10 @@ func (s *Service) loop(ctx context.Context) {
 
 // drainPass runs while work can progress: it resolves the running slot's
 // outcome from durable session facts, and claims and dispatches the next item
-// while no non-waiting worker occupies the dispatch slot. A paused
-// worker keeps its lease and resources. Only a done report settles it.
+// while the actual single dispatch slot is free. A visible wait is not
+// proof that background effects or provider/account capacity have stopped.
+// A paused worker keeps its lease, resources and slot until actual admission
+// capacity is available. Only a done report settles it.
 func (s *Service) drainPass(ctx context.Context) {
 	var skipped []domain.BatchIntakeItemID
 	for ctx.Err() == nil {
@@ -270,7 +298,7 @@ func (s *Service) drainPass(ctx context.Context) {
 				}
 			}
 			if done {
-				if _, err := s.store.CompleteBatchIntakeItem(ctx, item.ID, item.AttemptCount, *item.SessionID, now); err != nil {
+				if applied, err := s.store.CompleteBatchIntakeItem(ctx, item.ID, item.AttemptCount, *item.SessionID, now); err != nil || !applied {
 					s.warn("batch intake complete failed", "item", string(item.ID), "err", err)
 					return
 				}
@@ -289,14 +317,12 @@ func (s *Service) drainPass(ctx context.Context) {
 				busy = true
 				continue
 			}
-			held, ok, err := s.store.GetBatchIntakeItem(ctx, item.ID)
-			if err != nil || !ok {
-				return
-			}
-			wait, _ := rec.ActivityWait()
-			reserved = append(reserved, reservation{plan: held.Plan, quota: wait.Reason == domain.SessionWaitQuota})
+			// The actual held claim, not its nominal plan labels, reserves a slot.
+			reserved = append(reserved, reservation{})
 		}
-		if busy {
+		if busy || resourceHeld(nil, reserved) {
+			// Do not claim/release other rows while a live waiting worker owns
+			// the only proven slot. #555 must supply actual capacity first.
 			return
 		}
 		item, ok, err := s.store.ClaimNextBatchIntakeItem(ctx, now, now.Add(spawnLease), skipped...)
@@ -308,15 +334,27 @@ func (s *Service) drainPass(ctx context.Context) {
 			return
 		}
 		reason, hold := s.routingHold(item)
-		if !hold && !s.dependenciesConfirmed(item) {
+		receipt := ""
+		if hold && s.hostRole.WithDefault() != domain.HostRoleQAOnly {
+			receipt = predispatchRouteReceipt
+		}
+		if !hold && !s.dependenciesConfirmed(ctx, item) {
 			reason = "waiting on unconfirmed dependency"
+			receipt = predispatchDependencyReceipt
 		}
 		if reason == "" && resourceHeld(item.Plan, reserved) {
-			reason = "waiting on a reserved worker resource"
+			reason = "waiting on an unknown worker outcome"
 		}
 		if reason != "" {
+			// A fixed daemon-written receipt establishes that an earlier claim
+			// never reached Spawn. Unknown or possibly dispatched claims hold
+			// the pass instead of freeing resources on a nominal plan.
+			skip := receipt != "" && predispatchUnstarted(item)
+			if skip {
+				reason = receipt
+			}
 			released, err := s.store.ReleaseBatchIntakeItem(ctx, item.ID, item.AttemptCount, reason, now)
-			if err != nil || !released || s.hostRole.WithDefault() == domain.HostRoleQAOnly {
+			if err != nil || !released || !skip {
 				return
 			}
 			skipped = append(skipped, item.ID)
@@ -350,39 +388,31 @@ func (s *Service) paused(ctx context.Context, rec domain.SessionRecord) bool {
 	return ok
 }
 
-type reservation struct {
-	plan  *domain.BatchIntakePlanFacts
-	quota bool
+// Each entry represents a live claimed worker; its nominal plan is
+// deliberately not accepted as a proof of independent resources.
+type reservation struct{}
+
+// A paused claim retains the actual single slot even with apparently
+// different nominal worktrees, repositories or accounts. Future bound
+// capacity/ownership receipts, not an idle label, may change that decision.
+func resourceHeld(next *domain.BatchIntakePlanFacts, held []reservation) bool {
+	return (next != nil && next.UnknownOutcome) || len(held) != 0
 }
 
-// A quota pause cannot establish independence until the launch boundary
-// binds and verifies the actual provider and account. Plan facts alone do
-// not prove either identity; dispatch currently selects only the harness.
-func resourceHeld(next *domain.BatchIntakePlanFacts, held []reservation) bool {
-	if next != nil && next.UnknownOutcome {
-		return true
-	}
-	for _, r := range held {
-		h := r.plan
-		if r.quota {
-			return true
-		}
-		if h != nil && h.UnknownOutcome {
-			return true
-		}
+// These exact lifecycle receipts are emitted only by this drain before
+// dispatch. They are not inferred from arbitrary error-message substrings,
+// and a submitted item cannot supply them through Enqueue.
+const (
+	predispatchRouteReceipt      = "waiting for an authorized host (not dispatched)"
+	predispatchDependencyReceipt = "waiting on unconfirmed dependency (not dispatched)"
+)
 
-		// Missing or blank plan resources are not evidence of independence.
-		if h == nil || next == nil || strings.TrimSpace(h.Repository) == "" || strings.TrimSpace(next.Repository) == "" ||
-			strings.TrimSpace(h.Worktree) == "" || strings.TrimSpace(next.Worktree) == "" {
-			return true
-		}
-		if (h.Heavy && next.Heavy) ||
-			strings.TrimSpace(h.Worktree) == strings.TrimSpace(next.Worktree) ||
-			(strings.TrimSpace(h.Repository) == strings.TrimSpace(next.Repository) && strings.TrimSpace(h.SpawnIssue) != "" && strings.TrimSpace(h.SpawnIssue) == strings.TrimSpace(next.SpawnIssue)) {
-			return true
-		}
+func predispatchUnstarted(item domain.BatchIntakeItem) bool {
+	if item.SessionID != nil || (item.Plan != nil && item.Plan.UnknownOutcome) {
+		return false
 	}
-	return false
+	return item.AttemptCount == 1 || (item.AttemptCount > 1 &&
+		(item.ErrorMessage == predispatchRouteReceipt || item.ErrorMessage == predispatchDependencyReceipt))
 }
 
 // routingHold reports why an item must not dispatch on this host. A QA-only
@@ -404,23 +434,6 @@ func (s *Service) routingHold(item domain.BatchIntakeItem) (string, bool) {
 	return "", false
 }
 
-// dependenciesConfirmed applies the existing #512 dependency gate to the
-// item's stored plan facts. A pr_merged criterion must confirm from a durable
-// merged PR fact; that fact is addressable only by PR url/number in the
-// current store, not by a plan task id, so the gate explicitly holds the item
-// instead of trusting a terminal done. Lifting this hold is a declared
-// follow-up.
-func (s *Service) dependenciesConfirmed(item domain.BatchIntakeItem) bool {
-	var deps []domain.TaskDependency
-	if item.Plan != nil {
-		deps = item.Plan.Needs
-	}
-	_, started := domain.StartUnlessHeld(deps, func(string, domain.TaskCriterion) bool {
-		return false
-	}, func() {})
-	return started
-}
-
 // dispatch runs one item through the existing spawn boundary and links the
 // spawned session to the claim. The item stays claimed — started, never done.
 // It reports false when the pass should stop (transient refusal or shutdown).
@@ -437,8 +450,14 @@ func (s *Service) dispatch(ctx context.Context, item domain.BatchIntakeItem, now
 		ClientRequestID:   item.SpawnClientRequestID,
 		ClientRequestHash: "v1:" + item.SpawnClientRequestID,
 	}
-	if item.Plan != nil && item.Plan.Harness != "" {
-		cfg.Harness = domain.AgentHarness(item.Plan.Harness)
+	if item.Plan != nil {
+		if item.Plan.Harness != "" {
+			cfg.Harness = domain.AgentHarness(item.Plan.Harness)
+		}
+		// Use the existing issue admission lock and durable owner check.
+		// Client request identity alone cannot deduplicate different requests
+		// for the same issue.
+		cfg.IssueID = domain.IssueID(item.Plan.SpawnIssue)
 	}
 	session, _, _, spawnErr := s.spawner.Spawn(ctx, cfg)
 	if spawnErr == nil {
@@ -472,11 +491,17 @@ func (s *Service) dispatch(ctx context.Context, item domain.BatchIntakeItem, now
 			reason = "spawn rejected: resource not found"
 		case apierr.KindTooManyRequests:
 			reason = "spawn rate limited, pending retry"
+		case apierr.KindConflict:
+			if apiErr.Code == "SPAWN_ISSUE_ALREADY_OWNED" || apiErr.Code == "SPAWN_ISSUE_ROLE_CONFLICT" {
+				permanent = true
+				reason = "spawn rejected: issue already owned"
+			}
 		}
 	}
 	if permanent {
-		if _, err := s.store.FailBatchIntakeItem(ctx, item.ID, item.AttemptCount, reason, now); err != nil {
-			s.warn("batch intake fail failed", "item", string(item.ID), "err", err)
+		if applied, err := s.store.FailBatchIntakeItem(ctx, item.ID, item.AttemptCount, reason, now); err != nil || !applied {
+			s.warn("batch intake fail not settled", "item", string(item.ID), "err", err)
+			return false
 		}
 		return true
 	}

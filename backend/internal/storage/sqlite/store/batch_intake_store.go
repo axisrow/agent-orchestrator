@@ -202,6 +202,13 @@ func (s *Store) ClaimNextBatchIntakeItem(ctx context.Context, now, leaseExpiresA
 	var claimed domain.BatchIntakeItem
 	found := false
 	err = s.inTx(ctx, "claim batch intake item", func(q *gen.Queries) error {
+		// The live drain and offline admission share a single proven slot.
+		// Check inside the same writer transaction as the claim, including
+		// unlinked and expired claims whose effects are not proven absent.
+		count, err := q.CountClaimedBatchIntakeItems(ctx)
+		if err != nil || count != 0 {
+			return err
+		}
 		candidate, err := q.GetNextClaimableBatchIntakeItem(ctx, string(excluded))
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
@@ -210,6 +217,11 @@ func (s *Store) ClaimNextBatchIntakeItem(ctx context.Context, now, leaseExpiresA
 			return err
 		}
 		claimed, found, err = claimBatchIntakeItem(ctx, q, candidate.ID, now, leaseExpiresAt)
+		if err == nil && found {
+			// Internal admission receipt from the preceding pending state.
+			// The durable claimed row itself still has its error cleared.
+			claimed.ErrorMessage = candidate.ErrorMessage.String
+		}
 		return err
 	})
 	if err != nil {

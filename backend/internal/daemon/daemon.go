@@ -696,6 +696,7 @@ func Run() error {
 	}
 	var reportCoordinator *reportsvc.Coordinator
 	batchIntakeSvc := startBatchIntake(ctx, store, sessionSvc, hostIdentity.HostID, cfg.HostRole, log)
+	defer bindBatchDependencyWake(cdcPipe.Broadcaster, batchIntakeSvc.Kick)()
 	go watchWorkerWaits(ctx, store, notificationWriter, sessionSvc, batchIntakeSvc, log)
 	reportSvc := reportsvc.New(reportsvc.Deps{Store: store, Artifacts: chatSvc, OnCreated: func(rec domain.ReportRecord) {
 		if reportCoordinator != nil {
