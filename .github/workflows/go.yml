@@ -432,7 +432,7 @@ jobs:
       - name: Test Goose readiness and inventory
         run: go test -race -count=1 -timeout=10m -run '^Test(FindInstalledBinary|WarmReadinessAndFindInstalled|PresslyGoose|Refresh|Probe|ReadinessCoordinator)' ./internal/service/agent
 
-  cloud-build-test:
+  cloud-go-checks:
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -465,6 +465,14 @@ jobs:
         # would otherwise replay test results from an earlier run.
         run: go test -race -count=1 ./...
 
+  cloud-security-backports:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cloud
+    steps:
+      - uses: actions/checkout@v4
+
       - name: Test Expat security backport
         run: |
           docker build --target expat-build --file Dockerfile \
@@ -476,6 +484,24 @@ jobs:
           docker build --target brotli-build --file Dockerfile \
             --build-arg BUILDKIT_SYNTAX=mirror.gcr.io/docker/dockerfile:1 \
             --build-arg BROTLI_BUILD_IMAGE=mirror.gcr.io/library/debian:trixie-slim .
+
+  # Keep the existing required check name and make both independent lanes
+  # mandatory. A skipped, cancelled, failed or missing result is not success.
+  cloud-build-test:
+    name: cloud-build-test
+    if: always()
+    needs: [cloud-go-checks, cloud-security-backports]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check cloud lane results
+        shell: bash
+        env:
+          CLOUD_GO_RESULT: ${{ needs.cloud-go-checks.result }}
+          CLOUD_SECURITY_RESULT: ${{ needs.cloud-security-backports.result }}
+        run: |
+          set -euo pipefail
+          test "${CLOUD_GO_RESULT:-}" = success
+          test "${CLOUD_SECURITY_RESULT:-}" = success
 
   lint:
     runs-on: ubuntu-latest
