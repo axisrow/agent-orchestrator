@@ -6998,10 +6998,9 @@ func TestCodexRetryDoesNotReportReadyUntilHandshake(t *testing.T) {
 	}
 }
 
-
 func TestCodexAcknowledgedRetryFinalNativeHoldRemainsVisible(t *testing.T) {
 	svc := &Service{store: &fakeStore{}, clock: time.Now}
-	reason := fmt.Errorf("Codex automatic retry requires current native conversation evidence: %w", ports.ErrNativeHistoryUnavailable).Error()
+	reason := fmt.Errorf("codex automatic retry requires current native conversation evidence: %w", ports.ErrNativeHistoryUnavailable).Error()
 	for _, tc := range []struct {
 		name, source, failure string
 		done                  bool

@@ -362,7 +362,7 @@ func sameLaunchRetrySnapshot(observed, current domain.SessionRecord) bool {
 // Ordinary automatic terminal retries must not confuse acknowledgement with
 // a resumable native identity. The pre-handshake launch remains passive;
 // after acknowledgement only the exact current conversation may resume.
-var errCodexRetryNativeUnavailable = fmt.Errorf("Codex automatic retry requires current native conversation evidence: %w", ports.ErrNativeHistoryUnavailable)
+var errCodexRetryNativeUnavailable = fmt.Errorf("codex automatic retry requires current native conversation evidence: %w", ports.ErrNativeHistoryUnavailable)
 
 // CodexRetryNativeHold reports the exact closed, current-generation recovery
 // hold. The acknowledgement that made a passive retry unsafe must not hide
@@ -488,6 +488,9 @@ func (m *Manager) runLaunchAttempt(claim *launchRetryClaim, attempt int, lastErr
 		return
 	}
 	rec, attemptState = current, state
+	// The reservation write cleared the countdown. Fence final settlement
+	// against that exact written state, not the pre-write countdown.
+	rec.ProvisionAttempts = attemptState
 	result, err := m.resumeWithLaunchRetry(ctx, claim, attempt, startupRecovery)
 	if !m.ownsLaunchAttempt(claim) {
 		return
@@ -599,6 +602,9 @@ func (m *Manager) runLaunchAttempt(claim *launchRetryClaim, attempt int, lastErr
 	if errors.Is(err, errCodexRetryNativeUnavailable) {
 		// Recheck the exact observed generation before closing this held retry,
 		// including a legacy reservation without SourceLaunchID.
+		if finalState.SourceLaunchID == "" {
+			finalState.SourceLaunchID = rec.Metadata.RuntimeLaunchID
+		}
 		_, state, applied, writeErr := m.setScheduledLaunchAttempt(ctx, claim, rec, finalState)
 		if writeErr != nil || !applied {
 			return

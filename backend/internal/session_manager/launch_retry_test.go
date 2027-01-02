@@ -1209,8 +1209,36 @@ func TestCodexUnprovenNativeRetryClosesWithoutRearming(t *testing.T) {
 	}
 	drainDeferred(queue)
 	state := st.sessions[rec.ID].ProvisionAttempts
-	if calls != 1 || state == nil || !state.Done || state.Attempts != 1 || state.NextRetryAt != nil || state.LastError != errCodexRetryNativeUnavailable.Error() {
+	if calls != 1 || state == nil || !state.Done || state.Attempts != 1 || state.NextRetryAt != nil || state.SourceLaunchID != "current" || state.LastError != errCodexRetryNativeUnavailable.Error() {
 		t.Fatalf("unproven native history rearmed or lost the visible reason: calls=%d state=%+v", calls, state)
+	}
+}
+
+func TestCodexUnprovenNativeRetryCannotCloseReplacementGeneration(t *testing.T) {
+	withZeroLaunchRetryBackoff(t)
+	m, st, _ := newChatManager(t, &recordingLauncher{})
+	queue := deferredBackground(m)
+	rec := seededExitedSession(t, st)
+	rec.Mode = domain.SessionModeTUI
+	rec.Metadata.RuntimeLaunchID = "current"
+	rec.Metadata.AgentSessionID = ""
+	rec.Metadata.CodexActivityFacts = `{"launchId":"current","promptAcknowledged":true}`
+	st.sessions[rec.ID] = rec
+	replacement := &domain.SessionProvisionAttempts{SourceLaunchID: "replacement", Attempts: 2, Limit: 3}
+	calls := 0
+	m.launchRetryResume = func(context.Context, domain.SessionID, int) (RestoreResult, error) {
+		calls++
+		row := st.sessions[rec.ID]
+		row.Metadata.RuntimeLaunchID = "replacement"
+		row.ProvisionAttempts = replacement
+		st.sessions[rec.ID] = row
+		return RestoreResult{}, errCodexRetryNativeUnavailable
+	}
+	m.scheduleLaunchAttempt(rec.ID, 0, "")
+	drainDeferred(queue)
+	got := st.sessions[rec.ID]
+	if calls != 1 || got.Metadata.RuntimeLaunchID != "replacement" || got.ProvisionAttempts != replacement || got.ProvisionAttempts.Done || got.ProvisionAttempts.LastError != "" {
+		t.Fatalf("stale hold changed replacement: calls=%d state=%+v", calls, got.ProvisionAttempts)
 	}
 }
 
