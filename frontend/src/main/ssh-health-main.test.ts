@@ -34,9 +34,9 @@ function fakeShell() {
 	const ipc = { handle: (name: string, handler: (...args: any[]) => any) => { handlers.set(name, handler); },
 		on: (name: string, listener: (...args: any[]) => any) => { listeners.set(name, listener); } } as unknown as IpcMain;
 	const frame = {} as WebContents["mainFrame"];
-	let visible = true, minimized = false;
-	const owner = { isDestroyed: () => false, isVisible: () => visible, isMinimized: () => minimized };
-	const sender = Object.assign(new EventEmitter(), { mainFrame: frame, isDestroyed: () => false, send: vi.fn(), getOwnerBrowserWindow: () => owner }) as unknown as WebContents;
+	let visible = true, minimized = false, windowDestroyed = false, windowPresent = true;
+	const owner = { isDestroyed: () => windowDestroyed, isVisible: () => visible, isMinimized: () => minimized };
+	const sender = Object.assign(new EventEmitter(), { mainFrame: frame, isDestroyed: () => false, send: vi.fn() }) as unknown as WebContents;
 	const event = { sender, senderFrame: frame };
 	const bounds = new Map<string, { binding: unknown; hostId: string }>();
 	const rawCall = (name: string, ...args: unknown[]) => handlers.get("local-ssh:" + name)!(event, ...args);
@@ -57,7 +57,9 @@ function fakeShell() {
 		}
 		return rawCall(name, ...args);
 	};
-	return { ipc, sender, event, rawCall, visibility: (next: boolean, mini = false) => { visible = next; minimized = mini; }, call,
+	return { ipc, sender, event, rawCall, visibility: (next: boolean, mini = false) => { visible = next; minimized = mini; },
+		windowState: (present: boolean, destroyed = false) => { windowPresent = present; windowDestroyed = destroyed; },
+		ownerFor: (contents: WebContents) => contents === sender && windowPresent ? owner : null, call,
 		send: (name: string, ...args: unknown[]) => listeners.get("local-ssh:" + name)!(event, ...args), handlers };
 }
 type Outcome = "soft" | "auth" | "ok";
@@ -86,7 +88,7 @@ function fixture(rows: SshCatalogEntry[] = [{ ...a, hostId: aid }, { ...b, hostI
 	const bridge = createSshBridge(run, catalog, undefined, undefined, () => now);
 	const shell = fakeShell(), relays: ReturnType<typeof fakeRelay>[] = [];
 	const launch = vi.fn(() => { const relay = fakeRelay(); relays.push(relay); return relay; });
-	registerSshRead(shell.ipc, () => shell.sender, bridge, createSshTerminal(launch), confirm);
+	registerSshRead(shell.ipc, () => shell.sender, bridge, createSshTerminal(launch), confirm, shell.ownerFor);
 	return { shell, bridge, catalog, launch, relays, run, mode: (next: Outcome) => { mode = next; },
 		at: (at: number) => { now = at; }, hold: () => { const next = deferred<string>(); hold = next; return next; } };
 }
@@ -157,10 +159,15 @@ it("answering grace expires at send time without waiting for another probe", asy
 	expect(relay.kill).not.toHaveBeenCalled();
 });
 
-it("trusted owner hidden or minimized cannot start passive SSH", async () => {
+it("trusted window absent, destroyed, hidden or minimized cannot start passive SSH", async () => {
 	const f = fixture();
 	await f.shell.call("read", a, aid);
 	f.at(10_000); f.mode("soft");
+	f.shell.windowState(false);
+	expect((await f.shell.call("health-check", a, aid)).phase).toBe("connected");
+	f.shell.windowState(true, true);
+	expect((await f.shell.call("health-check", a, aid)).phase).toBe("connected");
+	f.shell.windowState(true);
 	f.shell.visibility(false);
 	expect((await f.shell.call("health-check", a, aid)).phase).toBe("connected");
 	f.shell.visibility(true, true);

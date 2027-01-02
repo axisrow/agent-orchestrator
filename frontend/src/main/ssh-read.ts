@@ -4,7 +4,7 @@ import { isIP } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
-import type { IpcMain, IpcMainEvent, WebContents } from "electron";
+import type { BaseWindow, IpcMain, IpcMainEvent, WebContents } from "electron";
 import { isQaShellId, isShellInputGeneration, type RemoteShellInput, hasRemoteWorkerAuthority, remoteWorkerEnded, type EndpointReply, type EndpointRequest, type HostSnapshot, type ManualClaudeTarget, type RemoteInputTarget, type SshTarget, type SshTaskReply, type SshCatalogEntry, type SshHostFailure, type SshFailureDiagnostic, type SshAutoRequest, type SshAutoReply, type SshBoundReply, type SshTerminalRetirement } from "../shared/host-snapshot";
 import { terminalReadOnlyFromEnv } from "../shared/launch-env";
 import { verifiedSnapshot } from "./verified-snapshot";
@@ -818,6 +818,9 @@ export function registerSshRead(
 	{ read, readAuto, cancelAuto, readRequest, checkHealth, healthFor, newActionAllowed, existingInputAllowed, noteExistingTraffic, list, forget, getFailure, pin, sessionFor, shellFor, shellDescriptorFor, endpoint, task, disconnect }: ReturnType<typeof createSshBridge> = createSshBridge(),
 	terminal = createSshTerminal(),
 	confirmShellInput: (target: SshTarget) => Promise<boolean> = async () => false,
+	// The application shell is a WebContentsView owned by a BaseWindow.
+	// Only the app's current exact shell/window association is authority.
+	shellWindow: (sender: WebContents) => Pick<BaseWindow, "isDestroyed" | "isVisible" | "isMinimized"> | null = () => null,
 ) {
 	const fromShell = (event: Pick<IpcMainEvent, "sender" | "senderFrame">) =>
 		event.sender === shell() && event.senderFrame === event.sender.mainFrame;
@@ -982,7 +985,7 @@ export function registerSshRead(
 		const view = ownerHealthView(event, target, expected);
 		if (!view) return null;
 		const requester = captureOwner(event);
-		const owner = event.sender.getOwnerBrowserWindow();
+		const owner = shellWindow(event.sender);
 		const visible = !!owner && !owner.isDestroyed() && owner.isVisible() && !owner.isMinimized();
 		const result = await checkHealth(target, view.binding.hostId, visible);
 		if (result && healthFor(target) === result.record) {
