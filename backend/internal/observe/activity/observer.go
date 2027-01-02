@@ -3,6 +3,7 @@ package activity
 import (
 	"context"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
@@ -57,6 +58,7 @@ type Observer struct {
 	staleActiveTo time.Duration
 	clock         func() time.Time
 	logger        *slog.Logger
+	silent        atomic.Pointer[map[domain.SessionID]terminalSample]
 }
 
 // New builds an activity observer.
@@ -112,9 +114,14 @@ func (o *Observer) Poll(ctx context.Context) error {
 		return err
 	}
 	now := o.clock()
+	samples := make(map[domain.SessionID]terminalSample)
 	for _, session := range sessions {
 		o.reconcile(ctx, session, now)
+		if sample, ok := o.sampleSilentTerminal(ctx, session, now); ok {
+			samples[session.ID] = sample
+		}
 	}
+	o.silent.Store(&samples)
 	return nil
 }
 

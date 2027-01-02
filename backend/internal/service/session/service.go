@@ -284,8 +284,9 @@ type Service struct {
 	// deliver activity signals at all. Only capable harnesses are eligible for
 	// the no_signal downgrade: a hook-less harness staying silent forever is
 	// normal, not a broken pipeline. nil means "unknown": never downgrade.
-	signalCapable         func(domain.AgentHarness) bool
-	chatProviderPreserved func(domain.SessionID) bool
+	signalCapable          func(domain.AgentHarness) bool
+	silentTerminalActivity func(domain.SessionRecord) domain.Activity
+	chatProviderPreserved  func(domain.SessionID) bool
 	// githubIdentity optionally resolves the operator's authenticated GitHub
 	// account so the handle rides along with product telemetry. Nil disables it
 	// and the emitter degrades to anonymous.
@@ -314,6 +315,11 @@ type Service struct {
 	// (SetReadinessFailures). Nil leaves PR summaries without readiness-check
 	// error states, which is the healthy-pipeline shape.
 	readinessFailures ReadinessFailuresProvider
+}
+
+// SetSilentTerminalActivity binds the background observer before the service starts serving reads.
+func (s *Service) SetSilentTerminalActivity(read func(domain.SessionRecord) domain.Activity) {
+	s.silentTerminalActivity = read
 }
 
 // SetComputerLoginCheck late-binds the account check the launch gate needs: the
@@ -1738,24 +1744,36 @@ func (s *Service) toSessionWithFacts(ctx context.Context, rec domain.SessionReco
 	if awaitingUser && canAwaitUser(rec) {
 		rec.Activity.State = domain.ActivityWaitingInput
 	}
-	// rec.OutputType is the persisted column (lifecycle.Manager.
-	// ReconcileSessionOutputType is the sole writer); it is deliberately not
-	// recomputed here so the API and Kanban see the same durable
-	// classification rather than a value that can differ read to read.
-	presentation, prs := deriveKanbanPresentation(rec, prs, runs, interrupted, now, s.harnessSignals(rec.Harness))
 	readiness := "ready"
 	if recovery, ok := s.manager.(interface {
 		SessionStatusReadiness(domain.SessionRecord) string
 	}); ok {
 		readiness = recovery.SessionStatusReadiness(recorded)
 	}
+	expectHook := s.harnessSignals(rec.Harness)
+	status := deriveStatus(rec, prs, runs, now, expectHook)
+	if readiness == "ready" && status == domain.StatusNoSignal && s.silentTerminalActivity != nil {
+		if observed := s.silentTerminalActivity(rec); observed.State != "" {
+			// Terminal evidence is display-only. Never advance the hook or input fences.
+			if observed.State != domain.ActivityIdle {
+				rec.Activity = observed
+			}
+			expectHook = false
+			status = deriveStatus(rec, prs, runs, now, expectHook)
+		}
+	}
+	// rec.OutputType is the persisted column (lifecycle.Manager.
+	// ReconcileSessionOutputType is the sole writer); it is deliberately not
+	// recomputed here so the API and Kanban see the same durable
+	// classification rather than a value that can differ read to read.
+	presentation, prs := deriveKanbanPresentation(rec, prs, runs, interrupted, now, expectHook)
 	return domain.Session{
 		SessionRecord:    rec,
 		WorkspaceCleanup: cleanup,
 		StatusReadiness:  readiness,
 		ChatProviderPreserved: rec.Mode == domain.SessionModeChat && !rec.IsTerminated &&
 			s.chatProviderPreserved != nil && s.chatProviderPreserved(rec.ID),
-		Status:            deriveStatus(rec, prs, runs, now, s.harnessSignals(rec.Harness)),
+		Status:            status,
 		SCMStatus:         deriveSCMStatus(prs, runs),
 		QuotaResetState:   deriveQuotaResetState(recorded, now),
 		StackMergeGateURL: stackMergeGate(prs, runs),
