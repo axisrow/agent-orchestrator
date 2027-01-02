@@ -301,6 +301,7 @@ func notificationResponseFromRecord(rec domain.NotificationRecord) NotificationR
 		CreatedAt:  rec.CreatedAt,
 		ResolvedAt: optionalTime(rec.ResolvedAt),
 		Target:     notificationTargetFromRecord(rec),
+		WorkerWait: rec.WorkerWait(),
 	}
 }
 

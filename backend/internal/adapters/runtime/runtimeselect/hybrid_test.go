@@ -399,7 +399,12 @@ func TestHybridPassiveAttachNeverFallsBackToTmux(t *testing.T) {
 // use the existing tmux backend; no second backend can be tried implicitly.
 func TestNewUnixSessionDefaultsToTmux(t *testing.T) {
 	legacy, direct := &restartableFakeBackend{}, &fakeBackend{}
-	rt := newHybridRuntime(legacy, direct, nil, "Linux")
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	rt := newHybridRuntime(legacy, direct, logger, "Linux")
+	if !strings.Contains(logs.String(), "platform=Linux backend=tmux") {
+		t.Fatalf("default backend selection log = %q", logs.String())
+	}
 	h, err := rt.Create(t.Context(), ports.RuntimeConfig{SessionID: "session-default"})
 	if err != nil || h.ID != "session-default" || !reflect.DeepEqual(legacy.calls, []string{"create:session-default"}) || len(direct.calls) != 0 {
 		t.Fatalf("default handle=%q err=%v tmux=%v native=%v", h.ID, err, legacy.calls, direct.calls)

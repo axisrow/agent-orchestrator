@@ -60,6 +60,7 @@ type lifecycleStack struct {
 	// service deletes artifacts through it so a delete holds the capture lock.
 	ArtifactVersions *artifactversions.Capturer
 	runtimeReaper    *reaper.Reaper
+	activityPoller   *activityobserver.Observer
 	reaperStart      chan struct{}
 	reaperStartOnce  sync.Once
 	reaperDone       <-chan struct{}
@@ -105,6 +106,7 @@ func startLifecycle(ctx context.Context, dataDir string, store *sqlite.Store, ru
 		LCM:              lcm,
 		ArtifactVersions: artifactVersions,
 		runtimeReaper:    rp,
+		activityPoller:   activityPoller,
 		reaperStart:      reaperStart,
 		reaperDone:       rp.Start(ctx),
 		activityDone:     activityPoller.Start(ctx),

@@ -17,9 +17,15 @@ type awaitingStore struct {
 	err       error
 }
 
-func (s *awaitingStore) ListSessionsAwaitingUser(_ context.Context, ids []domain.SessionID) (map[domain.SessionID]bool, error) {
+func (s *awaitingStore) ListPendingInteractions(_ context.Context, ids []domain.SessionID) (map[domain.SessionID][]domain.WorkerWait, error) {
 	s.requested = append(s.requested, slices.Clone(ids))
-	return s.waiting, s.err
+	out := make(map[domain.SessionID][]domain.WorkerWait)
+	for id, waiting := range s.waiting {
+		if waiting && slices.Contains(ids, id) {
+			out[id] = []domain.WorkerWait{domain.NewWorkerWait(id, domain.SessionWaitApproval, time.Unix(42, 0), "id")}
+		}
+	}
+	return out, s.err
 }
 
 func TestPendingInteractionOverridesChatStatusWithoutChangingRecordedActivity(t *testing.T) {
@@ -51,7 +57,7 @@ func TestPendingInteractionOverridesChatStatusWithoutChangingRecordedActivity(t 
 	for _, sess := range list {
 		switch sess.ID {
 		case "active", "idle":
-			if sess.Status != domain.StatusNeedsInput || sess.Activity.State != domain.ActivityWaitingInput || sess.TurnStalled {
+			if len(sess.WorkerWaits) != 1 || sess.WorkerWaits[0].Reason != domain.SessionWaitApproval || sess.Status != domain.StatusNeedsInput || sess.Activity.State != domain.ActivityWaitingInput || sess.TurnStalled {
 				t.Fatalf("pending chat %s: %+v", sess.ID, sess)
 			}
 		case "terminal":
@@ -81,5 +87,41 @@ func TestPendingInteractionOverridesChatStatusWithoutChangingRecordedActivity(t 
 	got, err = svc.Get(ctx, "active")
 	if err != nil || got.Status != domain.StatusWorking {
 		t.Fatalf("fallback: %+v %v", got, err)
+	}
+}
+
+func TestWorkerWaitUsesOnlyCurrentFacts(t *testing.T) {
+	now := time.Now().UTC()
+	for _, tc := range []struct {
+		state   domain.ActivityState
+		failure *domain.TurnFailure
+		reason  domain.SessionWaitReason
+	}{
+		{domain.ActivityBlocked, nil, domain.SessionWaitApproval},
+		{domain.ActivityWaitingInput, nil, domain.SessionWaitInstruction},
+		{domain.ActivityWaitingInput, &domain.TurnFailure{Reason: domain.TurnRefusalUsageLimit, ResetAt: &now}, domain.SessionWaitQuota},
+		{domain.ActivityWaitingInput, &domain.TurnFailure{Reason: domain.TurnRefusalUnknown}, domain.SessionWaitUnknown},
+		{domain.ActivityActive, &domain.TurnFailure{Reason: domain.TurnRefusalUsageLimit}, ""},
+		{domain.ActivityIdle, nil, ""},
+	} {
+		row := domain.Session{SessionRecord: domain.SessionRecord{ID: "worker", Kind: domain.KindWorker, Activity: domain.Activity{State: tc.state, LastActivityAt: now}, Metadata: domain.SessionMetadata{TurnFailure: tc.failure}}, Status: domain.StatusNeedsInput}
+		rows := []domain.Session{row}
+		attachWorkerWaits(rows, nil)
+		waits := rows[0].WorkerWaits
+		if tc.reason == "" {
+			if len(waits) > 0 {
+				t.Errorf("false blocker: %+v", waits)
+			}
+			continue
+		}
+		if len(waits) != 1 || waits[0].Reason != tc.reason || !waits[0].StartedAt.Equal(now) {
+			t.Errorf("got %+v want %s", waits, tc.reason)
+		}
+	}
+	rows := []domain.Session{{SessionRecord: domain.SessionRecord{Kind: domain.KindWorker, Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: now}}, WatchedCI: &domain.WatchedCI{State: "pending", Since: now}, QAWait: &domain.QAWait{RunID: "qa", StartedAt: now}, StackMergeGateURL: "pr"}}
+	attachWorkerWaits(rows, nil)
+	got := rows[0].WorkerWaits
+	if len(got) != 3 || got[0].Reason != domain.SessionWaitCI || got[1].Reason != domain.SessionWaitReviewer || got[2].Reason != domain.SessionWaitDependency {
+		t.Fatalf("gates: %+v", got)
 	}
 }

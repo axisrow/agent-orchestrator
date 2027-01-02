@@ -587,6 +587,7 @@ func Run() error {
 		return fmt.Errorf("wire session service: %w", err)
 	}
 	createdPRs.Bind(sessionSvc)
+	sessionSvc.SetSilentTerminalActivity(lcStack.activityPoller.SilentTerminalActivity)
 	sessionSvc.SetChatProviderPreserver(chatSvc.PreservesProviderOnRestart)
 	sessionSvc.SetBackgroundCIEnabled(func(ctx context.Context) bool {
 		snapshot, err := settingsSvc.Get(ctx)
@@ -699,6 +700,8 @@ func Run() error {
 	}
 	var reportCoordinator *reportsvc.Coordinator
 	batchIntakeSvc := startBatchIntake(ctx, store, sessionSvc, hostIdentity.HostID, cfg.HostRole, log)
+	defer bindBatchDependencyWake(cdcPipe.Broadcaster, batchIntakeSvc.Kick)()
+	go watchWorkerWaits(ctx, store, notificationWriter, sessionSvc, batchIntakeSvc, log)
 	reportSvc := reportsvc.New(reportsvc.Deps{Store: store, Artifacts: chatSvc, OnCreated: func(rec domain.ReportRecord) {
 		if reportCoordinator != nil {
 			reportCoordinator.Wake()
@@ -980,6 +983,8 @@ func Run() error {
 	lcStack.automationDone = automationDone
 	autoReview := autoreview.New(store, reviewSvc, autoreview.Config{Logger: log})
 	lcStack.autoReviewDone = autoReview.Start(ctx)
+	unsubscribeReviewWake := cdcPipe.Broadcaster.Subscribe(autoReview.ObservePR)
+	defer unsubscribeReviewWake()
 	// Push-driven auto-review: a worker push observed locally (its
 	// remote-tracking ref landed on the pushed tip) wakes the SCM observer for
 	// fresh provider facts and nudges the auto-review coordinator, which
@@ -1123,7 +1128,10 @@ func Run() error {
 	qaSvc := qasvc.New(store, qasvc.WithMode(qaMode),
 		qasvc.WithLauncher(qasvc.SessionLauncher{Sessions: sessionSvc, Store: store}),
 		qasvc.WithSHAChecker(qasvc.WorkspaceSHAChecker{Commits: sessionSvc}))
-	qasvc.NewCoordinator(store, qaMode, qaSvc, log).Start(ctx)
+	qaCoordinator := qasvc.NewCoordinator(store, qaMode, qaSvc, log)
+	unsubscribeQA := cdcPipe.Broadcaster.Subscribe(qaCoordinator.Observe)
+	defer unsubscribeQA()
+	qaCoordinator.Start(ctx)
 	srv, err := httpd.NewWithDeps(cfg, log, termMgr, httpd.APIDeps{
 		ActiveWorkers:      wiredSessMgr.ActiveWorkerIDs,
 		Awake:              awakeSvc,

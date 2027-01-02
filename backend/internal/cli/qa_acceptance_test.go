@@ -66,13 +66,14 @@ func (l *recordingLauncher) count(worker domain.SessionID) int {
 var qaPullNumbers atomic.Int64
 
 // seedQAWorker registers a project in the given QA mode with one worker whose
-// own PR is approved at sha, and returns the worker and its PR. It stands in
-// for GitHub: the PR and review facts are written straight into the store.
+// own PR is open at sha with review and CI pending, and returns the worker and
+// its PR. Synthetic provider facts are written straight into the store.
 func seedQAWorker(t *testing.T, store *sqlite.Store, project, qaMode, sha string) (domain.SessionID, string) {
 	t.Helper()
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
-	prURL := fmt.Sprintf("https://github.com/example/repo/pull/%d", 10+qaPullNumbers.Add(1))
+	number := int(10 + qaPullNumbers.Add(1))
+	prURL := fmt.Sprintf("https://github.com/example/repo/pull/%d", number)
 	if err := store.UpsertProject(ctx, domain.ProjectRecord{
 		ID: project, Path: "/tmp/" + project, RegisteredAt: now,
 		Config: domain.ProjectConfig{QAMode: qaMode, Worker: domain.RoleOverride{Harness: domain.HarnessClaudeCode}},
@@ -87,9 +88,18 @@ func seedQAWorker(t *testing.T, store *sqlite.Store, project, qaMode, sha string
 	if err != nil {
 		t.Fatalf("create worker: %v", err)
 	}
-	pr := domain.PullRequest{URL: prURL, SessionID: rec.ID, Number: 7, Title: "Add the card", HeadSHA: sha}
+	pr := domain.PullRequest{
+		URL: prURL, SessionID: rec.ID, Number: number, Title: "Add the card", HeadSHA: sha,
+		Provider: "github", Host: "github.com", Repo: "example/repo", ProviderID: fmt.Sprintf("%d", 100000+number),
+		SourceBranch: "feat/" + project, TargetBranch: "main",
+		CI: domain.CIPending, Review: domain.ReviewRequired, Mergeability: domain.MergeBlocked,
+		UpdatedAt: now, ObservedAt: now,
+	}
 	if err := store.WriteSCMObservation(ctx, pr, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
 		t.Fatalf("seed PR: %v", err)
+	}
+	if err := store.TouchPRSeen(ctx, prURL, now); err != nil {
+		t.Fatalf("seed PR freshness: %v", err)
 	}
 	review := domain.Review{ID: "rev-" + string(rec.ID), SessionID: rec.ID, ProjectID: domain.ProjectID(project), Harness: domain.ReviewerClaudeCode, CreatedAt: now, UpdatedAt: now}
 	if err := store.UpsertReview(ctx, review); err != nil {
@@ -112,10 +122,10 @@ func approveQAHead(t *testing.T, store *sqlite.Store, worker domain.SessionID, p
 
 // Acceptance for the QA launch slice. On a synthetic PR, with stub GitHub
 // facts and a stub launcher, the real ao qa CLI against the real daemon routes
-// and a temporary database starts exactly one test QA per approved head.
-// Manual never starts by itself, auto starts once, and neither a repeat, a new
-// commit nor a stale approval starts a second or a wrong pass.
-func TestQACLIStartsOneTestQAPerApprovedHead(t *testing.T) {
+// and a temporary database starts exactly one test QA per eligible head.
+// Manual never starts by itself. Auto starts while CI and review are pending;
+// repeated observations and later approvals cannot duplicate the current pass.
+func TestQACLIStartsOneTestQAPerEligibleHead(t *testing.T) {
 	ctx := context.Background()
 	store := sqlitetest.MustOpenAt(t, t.TempDir())
 	launcher := &recordingLauncher{launched: map[string]int{}, store: store}
@@ -139,12 +149,9 @@ func TestQACLIStartsOneTestQAPerApprovedHead(t *testing.T) {
 	}
 	const approved, pushed = "1111111111111111111111111111111111111111", "2222222222222222222222222222222222222222"
 
-	manual, manualPR := seedQAWorker(t, store, "manual-project", "manual", approved)
-	approveQAHead(t, store, manual, manualPR, "manual", approved)
-	off, offPR := seedQAWorker(t, store, "off-project", "", approved)
-	approveQAHead(t, store, off, offPR, "off", approved)
+	manual, _ := seedQAWorker(t, store, "manual-project", "manual", approved)
+	off, _ := seedQAWorker(t, store, "off-project", "", approved)
 	auto, autoPR := seedQAWorker(t, store, "auto-project", "auto", approved)
-	approveQAHead(t, store, auto, autoPR, "auto", approved)
 
 	// Manual and off never start by themselves; auto starts once.
 	sweep()
@@ -153,7 +160,14 @@ func TestQACLIStartsOneTestQAPerApprovedHead(t *testing.T) {
 		t.Fatalf("after two sweeps launched manual=%d off=%d auto=%d, want 0, 0 and 1", launcher.count(manual), launcher.count(off), launcher.count(auto))
 	}
 
-	// From manual mode the CLI starts one test QA, and a repeat starts no second.
+	// Later approval of the same head is not another QA launch.
+	approveQAHead(t, store, auto, autoPR, "auto", approved)
+	sweep()
+	if launcher.count(auto) != 1 {
+		t.Fatalf("later approval duplicated the current QA pass: %d", launcher.count(auto))
+	}
+
+	// From manual mode the CLI starts one test QA before review approval, and a repeat starts no second.
 	out, err := run("qa", "list", string(manual))
 	if err != nil || !strings.Contains(out, "qa mode manual") || !strings.Contains(out, "(can start)") {
 		t.Fatalf("list in manual mode err=%v output=%q", err, out)
@@ -177,22 +191,66 @@ func TestQACLIStartsOneTestQAPerApprovedHead(t *testing.T) {
 		t.Fatalf("trigger with QA off err=%v exit=%d, want the gate closed as disabled", err, ExitCode(err))
 	}
 
-	// A new commit keeps the old approval from starting anything...
-	pr := domain.PullRequest{URL: autoPR, SessionID: auto, Number: 7, Title: "Add the card", HeadSHA: pushed}
+	// A new eligible head gets one fresh QA even with failed CI/changes requested.
+	// The old approval and running pass must not be inherited.
+	prs, err := store.ListPRsBySession(ctx, auto)
+	if err != nil || len(prs) != 1 {
+		t.Fatalf("read auto PR: %v %+v", err, prs)
+	}
+	pr := prs[0]
+	pr.HeadSHA, pr.CI, pr.Review, pr.Mergeability = pushed, domain.CIFailing, domain.ReviewChangesRequest, domain.MergeUnstable
+	pr.UpdatedAt, pr.ObservedAt = time.Now().UTC(), time.Now().UTC()
 	if err := store.WriteSCMObservation(ctx, pr, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
 		t.Fatalf("move the PR head: %v", err)
 	}
-	sweep()
-	_, err = run("qa", "trigger", string(auto))
-	if err == nil || ExitCode(err) != 1 || !strings.Contains(err.Error(), "QA_GATE_CLOSED") || !strings.Contains(err.Error(), "not_approved") || launcher.count(auto) != 1 {
-		t.Fatalf("after the push: trigger err=%v launched=%d, want the gate closed as not_approved and still one pass", err, launcher.count(auto))
+	if err := store.TouchPRSeen(ctx, autoPR, pr.ObservedAt); err != nil {
+		t.Fatalf("move PR freshness: %v", err)
 	}
-	// ...and the approval of the new commit starts exactly one more.
+	sweep()
+	sweep()
+	out, err = run("qa", "trigger", string(auto))
+	if err != nil || !strings.Contains(out, "already holds ") || !strings.Contains(out, pushed[:12]) || launcher.count(auto) != 2 {
+		t.Fatalf("after the push: trigger err=%v output=%q launched=%d, want one fresh pass", err, out, launcher.count(auto))
+	}
+	out, err = run("qa", "list", string(auto))
+	if err != nil || !strings.Contains(out, "stale pass for "+approved[:12]+": failed (superseded by a newer commit)") {
+		t.Fatalf("old pass must be stale after the push: err=%v output=%q", err, out)
+	}
 	approveQAHead(t, store, auto, autoPR, "auto-pushed", pushed)
 	sweep()
-	sweep()
 	if launcher.count(auto) != 2 {
-		t.Fatalf("after the approval of the new commit launched=%d, want 2", launcher.count(auto))
+		t.Fatalf("approval of the new commit duplicated its QA: %d", launcher.count(auto))
+	}
+
+	// Draft, conflicted and unknown eligibility stay closed for both auto and manual trigger.
+	for _, tc := range []struct {
+		name         string
+		draft        bool
+		mergeability domain.Mergeability
+	}{
+		{"draft", true, domain.MergeBlocked},
+		{"conflict", false, domain.MergeConflicting},
+		{"unknown", false, domain.MergeUnknown},
+	} {
+		blocked, _ := seedQAWorker(t, store, "qa-"+tc.name, "auto", approved)
+		prs, err := store.ListPRsBySession(ctx, blocked)
+		if err != nil || len(prs) != 1 {
+			t.Fatalf("%s read PR: %v %+v", tc.name, err, prs)
+		}
+		pr := prs[0]
+		pr.Draft, pr.Mergeability = tc.draft, tc.mergeability
+		pr.UpdatedAt, pr.ObservedAt = time.Now().UTC(), time.Now().UTC()
+		if err := store.WriteSCMObservation(ctx, pr, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
+			t.Fatalf("%s mark PR ineligible: %v", tc.name, err)
+		}
+		if err := store.TouchPRSeen(ctx, pr.URL, pr.ObservedAt); err != nil {
+			t.Fatalf("%s mark PR freshness: %v", tc.name, err)
+		}
+		sweep()
+		_, err = run("qa", "trigger", string(blocked))
+		if err == nil || ExitCode(err) != 1 || !strings.Contains(err.Error(), "QA_GATE_CLOSED") || !strings.Contains(err.Error(), "ineligible") || launcher.count(blocked) != 0 {
+			t.Fatalf("%s: trigger err=%v launched=%d, want closed", tc.name, err, launcher.count(blocked))
+		}
 	}
 
 	// A pass left running by a crash before its QA session was recorded is
