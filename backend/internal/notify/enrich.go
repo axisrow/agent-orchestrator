@@ -26,6 +26,11 @@ func enrich(intent Intent) (domain.NotificationRecord, error) {
 	}
 	rec.Title = titleForIntent(intent)
 	rec.Body = bodyForIntent(intent)
+	if w := intent.Wait; w != nil && intent.Type == domain.NotificationNeedsInput {
+		rec.SourceKey = w.SourceKey()
+		rec.Title = "Worker waiting · " + string(w.Reason)
+		rec.Body = w.Description
+	}
 	if err := rec.Validate(); err != nil {
 		return domain.NotificationRecord{}, err
 	}

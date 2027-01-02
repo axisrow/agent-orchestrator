@@ -10,6 +10,7 @@ import (
 // not an HTTP DTO; lifecycle fills it from facts it already has after the
 // underlying session/PR state write succeeds.
 type NotificationIntent struct {
+	Wait      *domain.WorkerWait
 	Type      domain.NotificationType
 	SessionID domain.SessionID
 	ProjectID domain.ProjectID
