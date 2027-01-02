@@ -62,6 +62,7 @@ func TestServiceStatusManagers(t *testing.T) {
 		{"running", "linux", serviceMarker, "", "active", true, false},
 		{"offline", "linux", serviceMarker, "", "inactive", false, false},
 		{"unknown", "linux", serviceMarker, "", "bus unavailable", false, true},
+		{"legacy-incomplete", "darwin", serviceMarker, "", "", false, false},
 		{"loaded", "darwin", serviceMarker, "", "loaded", true, false},
 		{"unloaded", "darwin", serviceMarker, "", "Could not find service", false, false},
 		{"failed", "darwin", serviceMarker, "", "permission denied", false, true},
@@ -79,20 +80,33 @@ func TestServiceStatusManagers(t *testing.T) {
 			if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(file, []byte(tc.marker), 0600); err != nil {
+			deps, _ := serveCommandDeps(t)
+			content := []byte(tc.marker)
+			if tc.platform == "darwin" && tc.marker == serviceMarker {
+				if tc.name == "legacy-incomplete" {
+					content = renderMacServicePlist(macServiceSpec{status: serviceStatus{Name: "dev.agent-orchestrator.serve"}, args: []string{"/tmp/ao-under-test", "serve", "--foreground"}})
+				} else {
+					c := commandContext{deps: deps}
+					spec, err := c.macServiceSpec(0)
+					if err != nil {
+						t.Fatal(err)
+					}
+					content = renderMacServicePlist(spec)
+				}
+			}
+			if err := os.WriteFile(file, content, 0600); err != nil {
 				t.Fatal(err)
 			}
-			deps, _ := serveCommandDeps(t)
 			deps.CommandOutput = func(_ context.Context, name string, args ...string) ([]byte, error) {
 				if name == "loginctl" {
 					return []byte("no"), nil
 				}
-				if tc.name == "foreign" {
+				if tc.name == "foreign" || tc.name == "legacy-incomplete" {
 					t.Fatal("queried foreign service")
 				}
 				if name == "launchctl" && strings.Join(args, " ") == fmt.Sprintf("print gui/%d/dev.agent-orchestrator.serve", os.Getuid()) {
 					if tc.loaded {
-						return nil, nil
+						return []byte("path = " + file + "\n"), nil
 					}
 					return []byte(tc.active), errors.New("query failed")
 				}
@@ -120,7 +134,7 @@ func TestServiceStatusManagers(t *testing.T) {
 			if tc.wantErr {
 				return
 			}
-			if st.File != file || st.Installed != (tc.name != "foreign") || st.Loaded != tc.loaded || st.ConflictingUnit != tc.fragment {
+			if st.File != file || st.Installed != (tc.name != "foreign" && tc.name != "legacy-incomplete") || st.Loaded != tc.loaded || st.ConflictingUnit != tc.fragment {
 				t.Fatalf("status: %+v", st)
 			}
 			if tc.platform == "linux" {

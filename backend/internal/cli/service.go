@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"os/user"
 	"path/filepath"
 	"runtime"
@@ -32,7 +31,7 @@ type serviceStatus struct {
 }
 
 func newServiceCommand(c *commandContext) *cobra.Command {
-	parent := &cobra.Command{Use: "service", Short: "Inspect the AO user service"}
+	parent := &cobra.Command{Use: "service", Short: "Manage the AO macOS user service and inspect status"}
 	var asJSON bool
 	status := &cobra.Command{
 		Use:   "status",
@@ -68,7 +67,7 @@ func newServiceCommand(c *commandContext) *cobra.Command {
 		},
 	}
 	status.Flags().BoolVar(&asJSON, "json", false, "Output status as JSON")
-	parent.AddCommand(status)
+	parent.AddCommand(status, newMacServiceCommand(c, true), newMacServiceCommand(c, false))
 	return parent
 }
 
@@ -158,6 +157,18 @@ func (c *commandContext) serviceStatus(ctx context.Context, goos string) (servic
 			return st, err
 		}
 	}
+	if st.Manager == "launchd" {
+		info, err := os.Lstat(st.File)
+		if errors.Is(err, os.ErrNotExist) {
+			return st, nil
+		}
+		if err != nil {
+			return st, err
+		}
+		if !info.Mode().IsRegular() || info.Size() > 1<<20 {
+			return st, nil
+		}
+	}
 	data, err := os.ReadFile(st.File)
 	if errors.Is(err, os.ErrNotExist) {
 		return st, nil
@@ -166,11 +177,19 @@ func (c *commandContext) serviceStatus(ctx context.Context, goos string) (servic
 		return st, err
 	}
 	st.Installed = strings.Contains(string(data), serviceMarker)
+	if st.Manager == "launchd" {
+		info, err := os.Lstat(st.File)
+		if err != nil {
+			return st, err
+		}
+		st.Installed = info.Mode().IsRegular() && ownedMacServicePlist(data, st.Name)
+	}
 	if !st.Installed {
 		return st, nil
 	}
 	if st.Manager == "launchd" {
-		st.Loaded, err = c.launchdJobLoaded(ctx, st)
+		job, err := c.inspectMacServiceJob(ctx, macServiceSpec{status: st})
+		st.Loaded = job.loaded
 		return st, err
 	}
 	unit := st.Name + ".service"
@@ -224,22 +243,4 @@ func currentUserName() string {
 		return u.Username
 	}
 	return os.Getenv("USER")
-}
-
-// launchdJobLoaded asks launchd whether the job is loaded. It tells a job
-// launchd does not know (exit 113, "Could not find service") from a query
-// that failed, which it returns as an error.
-func (c *commandContext) launchdJobLoaded(ctx context.Context, spec serviceStatus) (bool, error) {
-	out, err := c.deps.CommandOutput(ctx, "launchctl", "print", fmt.Sprintf("gui/%d/%s", os.Getuid(), spec.Name))
-	if err == nil {
-		return true, nil
-	}
-	var exitErr *exec.ExitError
-	if (errors.As(err, &exitErr) && exitErr.ExitCode() == 113) || strings.Contains(err.Error(), "exit status 113") || strings.Contains(string(out), "Could not find service") {
-		return false, nil
-	}
-	if msg := strings.TrimSpace(string(out)); msg != "" {
-		return false, fmt.Errorf("launchctl print: %w: %s", err, msg)
-	}
-	return false, fmt.Errorf("launchctl print: %w", err)
 }

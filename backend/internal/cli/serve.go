@@ -65,7 +65,7 @@ func newServeCommand(ctx *commandContext) *cobra.Command {
 		Long: "Run the Orchestrator daemon without the desktop app.\n\n" +
 			"If a daemon is already serving this data directory, serve reports it and exits 0.\n" +
 			"Otherwise it starts one in the background, waits until it is ready, and prints its URL.\n\n" +
-			"With --foreground, serve runs the daemon in this process until it stops: exit 0 after a\n" +
+			"With --foreground, serve runs the daemon in this process or watches the existing one: exit 0 after a\n" +
 			"clean stop (`ao stop`), non-zero when it refuses to start, so a service manager can\n" +
 			"restart it on crash (KeepAlive on abnormal exit).\n\n" +
 			"Stop it with `ao stop`.",
@@ -85,7 +85,7 @@ func newServeCommand(ctx *commandContext) *cobra.Command {
 		},
 	}
 	cmd.Flags().IntVar(&opts.port, "port", 0, "Loopback port for a new daemon (default: AO_PORT, else 3001)")
-	cmd.Flags().BoolVar(&opts.foreground, "foreground", false, "Run the daemon in this process until it stops")
+	cmd.Flags().BoolVar(&opts.foreground, "foreground", false, "Run or watch the daemon in this process until it stops")
 	cmd.Flags().BoolVar(&opts.json, "json", false, "Output the result as JSON")
 	cmd.Flags().DurationVar(&opts.timeout, "timeout", defaultServeReadyTimeout, "How long to wait for a background or booting daemon to become ready (a --foreground daemon starts without a deadline)")
 	return cmd
@@ -105,7 +105,7 @@ func (c *commandContext) serve(ctx context.Context, out, errOut io.Writer, opts 
 	if opts.foreground {
 		// daemon.Run refuses a live predecessor, handles SIGINT/SIGTERM, and
 		// returns nil on a clean stop, so serve's exit code is the daemon's.
-		return serveForegroundDaemon()
+		return c.serveForeground(ctx, out, opts)
 	}
 	cfg, err := config.Load()
 	if err != nil {
