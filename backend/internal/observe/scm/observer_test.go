@@ -4708,3 +4708,71 @@ func TestStaleSameHeadSnapshot(t *testing.T) {
 		t.Fatal("previous head's timestamp must not suppress a new head")
 	}
 }
+
+type reviewWatchLifecycle struct {
+	fakeLifecycle
+	watches []ports.SCMObservation
+}
+
+func (l *reviewWatchLifecycle) ApplyPRReviewWatchObservation(_ context.Context, _ domain.SessionID, obs ports.SCMObservation) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.watches = append(l.watches, obs)
+	return nil
+}
+
+func TestPoll_ReviewWatchNoopUsesOnlyFreshCombinedFacts(t *testing.T) {
+	for _, tc := range []struct {
+		name                          string
+		reviewOnly, partial, mismatch bool
+		want                          int
+	}{
+		{"fresh combined", false, false, false, 1},
+		{"cached metadata", true, false, false, 0},
+		{"partial review", false, true, false, 0},
+		{"disagreeing full decision", false, false, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := testStoreWithSession()
+			value := testObs(1)
+			review := ports.SCMReviewObservation{
+				Decision: string(domain.ReviewChangesRequest),
+				Partial:  tc.partial,
+				Reviews:  []ports.SCMReviewSummaryObservation{{ID: "r1", Author: "ann", State: string(domain.ReviewChangesRequest), TargetSHA: value.PR.HeadSHA}},
+			}
+			value.Review = review
+			// The fast rollup remains changes_requested by precedence even if
+			// the full read says approved; matching old summaries cannot certify it.
+			if tc.mismatch {
+				review.Decision = string(domain.ReviewApproved)
+			}
+			local := knownPR(1)
+			local.Review = domain.ReviewChangesRequest
+			local.ReviewPartial = tc.partial
+			local.MetadataHash = metadataSemanticHash(value)
+			local.CIHash = ciSemanticHash(value.CI)
+			local.ReviewHash = reviewSemanticHash(value.Review)
+			store.prs["p-1"] = []domain.PullRequest{local}
+			provider := &fakeProvider{
+				repoGuards:   map[string]ports.SCMGuardResult{prKey(testRepo, 0): {ETag: "repo", NotModified: tc.reviewOnly}},
+				observations: map[string]ports.SCMObservation{prKey(testRepo, 1): value},
+				reviews:      map[string]ports.SCMReviewObservation{prKey(testRepo, 1): review},
+			}
+			lc := &reviewWatchLifecycle{}
+			observer := newTestObserver(store, provider, lc, time.Unix(200, 0).UTC())
+			if tc.reviewOnly {
+				observer.Cache.RepoPRListETag[prKey(testRepo, 0)] = "repo"
+				provider.observations = nil
+			}
+			if err := observer.Poll(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if len(lc.watches) != tc.want {
+				t.Fatalf("watch callbacks=%d want %d", len(lc.watches), tc.want)
+			}
+			if tc.want == 1 && (!lc.watches[0].Review.CurrentPRHeadObserved || len(lc.observed) != 0 || len(store.writes) != 0) {
+				t.Fatal("fresh no-op replayed ordinary lifecycle or lacked combined proof")
+			}
+		})
+	}
+}

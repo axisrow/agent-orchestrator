@@ -211,3 +211,40 @@ func TestMarkWatchedPRsSetsWatchingFact(t *testing.T) {
 		t.Fatalf("status = %q, want waiting_for_ci", status)
 	}
 }
+
+func TestCreateReviewWatchRequiresOwnedCurrentFullHead(t *testing.T) {
+	head := "a111111111111111111111111111111111111111"
+	other := "b222222222222222222222222222222222222222"
+	url := "https://github.com/o/r/pull/1"
+	for _, tc := range []struct {
+		name            string
+		owner           domain.SessionID
+		head, requested string
+		events          []domain.PRSubscriptionEvent
+		want            bool
+	}{
+		{"owned exact", "w-1", head, head, []domain.PRSubscriptionEvent{domain.PREventReviewDecided}, true},
+		{"foreign", "w-2", head, head, []domain.PRSubscriptionEvent{domain.PREventReviewDecided}, false},
+		{"stale", "w-1", head, other, []domain.PRSubscriptionEvent{domain.PREventReviewDecided}, false},
+		{"unknown", "w-1", "", head, []domain.PRSubscriptionEvent{domain.PREventReviewDecided}, false},
+		{"zero", "w-1", "0000000000000000000000000000000000000000", "0000000000000000000000000000000000000000", []domain.PRSubscriptionEvent{domain.PREventReviewDecided}, false},
+		{"mixed", "w-1", head, head, []domain.PRSubscriptionEvent{domain.PREventReviewDecided, domain.PREventCIPassed}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newFakeStore()
+			st.sessions["w-1"] = subscriptionSession("w-1")
+			st.prs[tc.owner] = []domain.PullRequest{{URL: url, SessionID: tc.owner, Number: 1, HeadSHA: tc.head}}
+			svc := subscriptionService(st, true)
+			_, err := svc.CreatePRSubscription(context.Background(), "w-1", CreatePRSubscriptionInput{PR: url, HeadSHA: tc.requested, Events: tc.events})
+			if (err == nil) != tc.want || (len(st.subscriptions) == 1) != tc.want {
+				t.Fatalf("watch admitted=%v stored=%d want %v", err == nil, len(st.subscriptions), tc.want)
+			}
+			if tc.want {
+				watched := svc.watchedPRURLsForSessions(context.Background(), []domain.SessionID{"w-1"})
+				if len(watched["w-1"]) != 0 {
+					t.Fatal("review watch was projected as WaitingCI")
+				}
+			}
+		})
+	}
+}

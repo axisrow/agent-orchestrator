@@ -19,10 +19,11 @@ type Scope struct {
 
 // Subject names the exact PR revision replay must not cross.
 type Subject struct {
-	Scope Scope
-	PR    uint64
-	Head  string
-	Base  string
+	Scope        Scope
+	PR           uint64
+	Head         string
+	Base         string
+	TargetBranch string
 }
 
 // Current is an authoritative observation from a trusted caller, not from a
@@ -46,6 +47,7 @@ type ProjectPolicy struct {
 // OverrideState distinguishes verified absence from lookup failure.
 type OverrideState uint8
 
+// Override states represent unknown, verified absence, or an active override.
 const (
 	OverrideUnknown OverrideState = iota
 	OverrideAbsent
@@ -99,7 +101,8 @@ func validScope(s Scope) bool {
 func validSubject(s Subject) bool {
 	return validScope(s.Scope) && s.PR != 0 && len(s.Head) == len(s.Base) &&
 		objectIDPattern.MatchString(s.Head) && objectIDPattern.MatchString(s.Base) &&
-		strings.Trim(s.Head, "0") != "" && strings.Trim(s.Base, "0") != ""
+		strings.Trim(s.Head, "0") != "" && strings.Trim(s.Base, "0") != "" &&
+		s.TargetBranch != "" && strings.TrimSpace(s.TargetBranch) == s.TargetBranch
 }
 
 // Resolve selects an explicitly authorized per-PR graph or the project

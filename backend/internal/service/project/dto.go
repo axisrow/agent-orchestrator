@@ -96,3 +96,27 @@ type SetPermissionsInput struct {
 	SourceHarness domain.AgentHarness   `json:"sourceHarness,omitempty"`
 	Permissions   domain.PermissionMode `json:"permissions" enum:"default,accept-edits,auto,bypass-permissions"`
 }
+
+// SetReviewerModelInput modifies only one reviewer model. The expected
+// revision is returned by GET /projects/{id}/reviewer-model.
+type SetReviewerModelInput struct {
+	Harness          domain.ReviewerHarness `json:"harness"`
+	Model            string                 `json:"model,omitempty" maxLength:"256"`
+	Clear            bool                   `json:"clear,omitempty"`
+	ExpectedRevision string                 `json:"expectedRevision" minLength:"64" maxLength:"64"`
+}
+
+// ReviewerModelEntry is non-secret model metadata for one reviewer.
+type ReviewerModelEntry struct {
+	Harness domain.ReviewerHarness `json:"harness"`
+	Model   string                 `json:"model"`
+}
+
+// ReviewerModelStatus exposes only the narrow non-secret readback.
+type ReviewerModelStatus struct {
+	ProjectID         domain.ProjectID     `json:"projectId"`
+	Revision          string               `json:"revision"`
+	Reviewers         []ReviewerModelEntry `json:"reviewers"`
+	InheritedReviewer *ReviewerModelEntry  `json:"inheritedReviewer,omitempty"`
+	InheritedOverride bool                 `json:"inheritedOverride"`
+}

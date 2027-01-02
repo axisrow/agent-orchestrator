@@ -1,13 +1,15 @@
 // Package qa decides when a QA acceptance pass may run against a worker's
-// approved pull-request head.
+// eligible pull-request head independently of code review and CI.
 package qa
 
 import (
+	"strings"
+
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
 )
 
-// Mode selects who starts a QA pass once a PR head is approved. Any value
+// Mode selects who starts a QA pass once a PR head is eligible. Any value
 // other than ModeManual and ModeAuto, including the empty one, keeps QA off.
 type Mode string
 
@@ -17,7 +19,7 @@ const (
 	ModeOff Mode = "off"
 	// ModeManual lets a person start the pass from the PR card.
 	ModeManual Mode = "manual"
-	// ModeAuto lets the daemon start one pass per approved head.
+	// ModeAuto lets the daemon start one pass per eligible head.
 	ModeAuto Mode = "auto"
 )
 
@@ -25,8 +27,11 @@ const (
 const (
 	// QAReasonDisabled marks a session with QA off.
 	QAReasonDisabled = "disabled"
-	// QAReasonNotApproved marks a head without an AO approval of that commit.
+	// QAReasonNotApproved is retained for compatibility with older clients.
+	// The independent QA planner no longer emits it.
 	QAReasonNotApproved = "not_approved"
+	// QAReasonIneligible marks a PR without verified start eligibility.
+	QAReasonIneligible = "ineligible"
 	// QAReasonRunExists marks a head whose QA pass is running or has already
 	// judged the commit.
 	QAReasonRunExists = "run_exists"
@@ -38,7 +43,7 @@ type PRQAState struct {
 	// TargetSHA is the PR's current head commit.
 	TargetSHA string `json:"targetSha"`
 	// CanStart reports that a person may start a pass now: the head is
-	// approved and its latest pass is neither running nor a verdict.
+	// eligible and its latest pass is neither running nor a verdict.
 	CanStart bool `json:"canStart"`
 	// AutoStart reports that the daemon starts the pass now. It starts at most
 	// one pass per head, so a pass that judged nothing is repeated by hand.
@@ -53,33 +58,69 @@ type PRQAState struct {
 }
 
 // Plan decides, per PR, whether a QA pass may start and what the PR card
-// shows. A pass needs an actual AO approval of exactly the PR's current head:
-// an approval or a QA result for an earlier commit never carries over.
+// shows. QA runs independently of code review and CI on an eligible exact
+// current PR head; a QA result never supplies review approval or merge rights.
 func Plan(mode Mode, prs []domain.PullRequest, reviews []domain.ReviewRun, runs []domain.QARun) []PRQAState {
 	planned := reviewcore.Plan(prs, reviews)
+	// Reuse the review planner's lifecycle/conflict refusal, but do not
+	// use its verdict or running state as a QA prerequisite. A duplicated
+	// observed PR identity is ambiguous, including different heads of one URL.
+	heads := make(map[string]bool, len(prs))
+	for _, pr := range prs {
+		if _, duplicate := heads[pr.URL]; duplicate {
+			heads[pr.URL] = false
+			continue
+		}
+		heads[pr.URL] = knownHead(pr)
+	}
 	states := make([]PRQAState, 0, len(planned))
 	for _, pr := range planned {
 		state := PRQAState{
 			PRURL:     pr.PRURL,
 			TargetSHA: pr.TargetSHA,
-			Reason:    QAReasonNotApproved,
+			Reason:    QAReasonIneligible,
 			Run:       latestQARun(runs, pr.PRURL, pr.TargetSHA, false),
 			StaleRun:  latestQARun(runs, pr.PRURL, pr.TargetSHA, true),
 		}
-		approved := pr.Status == reviewcore.ReviewStateUpToDate
+		eligible := pr.Status != reviewcore.ReviewStateIneligible && heads[pr.PRURL]
+		aliasActive := activeHeadAlias(runs, pr.PRURL, pr.TargetSHA)
 		switch {
 		case mode != ModeManual && mode != ModeAuto:
 			state.Reason = QAReasonDisabled
-		case !approved:
-		case holdsHead(state.Run):
+		case !eligible:
+		case holdsHead(state.Run) || aliasActive:
 			state.Reason = QAReasonRunExists
 		default:
 			state.CanStart, state.Reason = true, ""
 		}
-		state.AutoStart = mode == ModeAuto && approved && state.Run == nil
+		state.AutoStart = mode == ModeAuto && eligible && state.Run == nil && !aliasActive
 		states = append(states, state)
 	}
 	return states
+}
+
+// knownHead delegates to the shared observed-head eligibility contract.
+func knownHead(pr domain.PullRequest) bool {
+	return reviewcore.ObservedHeadEligible(pr)
+}
+
+// ValidImmutableHead preserves the QA service API while sharing the canonical
+// raw Git object ID check with review admission.
+func ValidImmutableHead(sha string) bool {
+	return reviewcore.ValidImmutableHead(sha)
+}
+
+// activeHeadAlias fences legacy active records for the same Git object that
+// were stored with noncanonical case. They are never current verdict evidence:
+// terminal legacy receipts stay stale, while a running alias blocks duplication.
+func activeHeadAlias(runs []domain.QARun, prURL, targetSHA string) bool {
+	for _, run := range runs {
+		if run.Status == domain.ReviewRunRunning && run.PRURL == prURL &&
+			run.TargetSHA != targetSHA && strings.EqualFold(run.TargetSHA, targetSHA) {
+			return true
+		}
+	}
+	return false
 }
 
 // holdsHead reports whether a pass still holds its PR head: it is running or

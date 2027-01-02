@@ -628,3 +628,199 @@ func TestPRSubscriptionGuardStoreErrorIsObservableButNotStarving(t *testing.T) {
 		t.Fatalf("unrelated watch status = %q, want fired despite the store error", st.subs["sub_normal"].Status)
 	}
 }
+
+// A combined provider fact is already persisted before the watch callback. Use
+// the real lifecycle manager/guard/dedup path and its existing fake store.
+func reviewWatchFixture(t *testing.T, st *fakeStore, now time.Time) (domain.PRSubscription, ports.SCMObservation) {
+	t.Helper()
+	head := strings.Repeat("a", 40)
+	sub := watchSub("w-1", head, domain.PREventReviewDecided)
+	sub.CreatedAt = now.Add(-time.Minute)
+	st.sessions["w-1"] = idleWatcher("w-1")
+	st.prs["w-1"] = []domain.PullRequest{{URL: sub.PRURL, SessionID: "w-1", HeadSHA: head, Review: domain.ReviewApproved, Number: 12, Provider: "github", Host: "github.com", Repo: "mer/repo", ProviderID: "PR_12"}}
+	st.prPolicies[sub.PRURL] = false
+	seedWatch(t, st, sub)
+	obs := watchObservation(sub.PRURL, head, "pending", head)
+	obs.ObservedAt = now
+	obs.Provider, obs.Host, obs.Repo = "github", "github.com", "mer/repo"
+	obs.PR.ProviderID = "PR_12"
+	obs.Review = ports.SCMReviewObservation{
+		CurrentPRHeadObserved: true,
+		Decision:              string(domain.ReviewApproved),
+		Reviews:               []ports.SCMReviewSummaryObservation{{ID: "review-1", Author: "reviewer", State: string(domain.ReviewApproved), TargetSHA: head, SubmittedAt: now.Add(-time.Second)}},
+	}
+	return sub, obs
+}
+
+func TestPRReviewWatchExactOwnedFactDedupsAcrossSubscriptionsAndRestart(t *testing.T) {
+	now := time.Now().UTC()
+	m, st, msg := newManager(WithClock(func() time.Time { return now }))
+	sub, obs := reviewWatchFixture(t, st, now)
+	duplicate := sub
+	duplicate.ID = "sub_duplicate"
+	seedWatch(t, st, duplicate)
+
+	if err := m.ApplySCMObservation(ctx, "w-1", obs); err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.msgs) != 1 || !strings.Contains(msg.msgs[0], "review_decided") || !strings.Contains(msg.msgs[0], "not authority to merge") {
+		t.Fatalf("wakes = %v, want one informational review wake", msg.msgs)
+	}
+	for _, id := range []string{sub.ID, duplicate.ID} {
+		if st.subs[id].FiredEvent != domain.PREventReviewDecided || st.subs[id].Status != domain.PRSubscriptionFired {
+			t.Fatalf("watch %s did not close as fired", id)
+		}
+	}
+	// A repeated registration that survived a failed close/restart still
+	// shares the persisted provider-review event signature.
+	late := sub
+	late.ID = "sub_restarted"
+	seedWatch(t, st, late)
+	nextMsg := &fakeMessenger{}
+	next := New(st, nextMsg, WithClock(func() time.Time { return now }))
+	if err := next.ApplyPRReviewWatchObservation(ctx, "w-1", obs); err != nil {
+		t.Fatal(err)
+	}
+	if len(nextMsg.msgs) != 0 || st.subs[late.ID].Status != domain.PRSubscriptionFired {
+		t.Fatalf("restart replayed or lost accounted event: messages=%d status=%s", len(nextMsg.msgs), st.subs[late.ID].Status)
+	}
+}
+
+func TestPRReviewWatchRejectsUnknownForeignStaleAndPartialProof(t *testing.T) {
+	now := time.Now().UTC()
+	for _, tc := range []struct {
+		name         string
+		mutate       func(*fakeStore, *domain.PRSubscription, *ports.SCMObservation) domain.SessionID
+		wantCanceled bool
+	}{
+		{"foreign subscription", func(_ *fakeStore, sub *domain.PRSubscription, _ *ports.SCMObservation) domain.SessionID {
+			sub.SessionID = "foreign"
+			return "w-1"
+		}, false},
+		{"foreign observed owner", func(_ *fakeStore, _ *domain.PRSubscription, _ *ports.SCMObservation) domain.SessionID {
+			return "foreign"
+		}, false},
+		{"changed persisted owner", func(st *fakeStore, _ *domain.PRSubscription, _ *ports.SCMObservation) domain.SessionID {
+			st.prs["w-1"][0].SessionID = "foreign"
+			return "w-1"
+		}, false},
+		{"cached review only", func(_ *fakeStore, _ *domain.PRSubscription, o *ports.SCMObservation) domain.SessionID {
+			o.Review.CurrentPRHeadObserved = false
+			return "w-1"
+		}, false},
+		{"partial review", func(_ *fakeStore, _ *domain.PRSubscription, o *ports.SCMObservation) domain.SessionID {
+			o.Review.Partial = true
+			return "w-1"
+		}, false},
+		{"failed provider review", func(_ *fakeStore, _ *domain.PRSubscription, o *ports.SCMObservation) domain.SessionID {
+			o.Review.Error = fmt.Errorf("unavailable")
+			return "w-1"
+		}, false},
+		{"zero head", func(st *fakeStore, sub *domain.PRSubscription, o *ports.SCMObservation) domain.SessionID {
+			o.PR.HeadSHA = strings.Repeat("0", 40)
+			st.prs["w-1"][0].HeadSHA = o.PR.HeadSHA
+			sub.HeadSHA = o.PR.HeadSHA
+			o.Review.Reviews[0].TargetSHA = o.PR.HeadSHA
+			return "w-1"
+		}, false},
+		{"conflicting provider", func(_ *fakeStore, _ *domain.PRSubscription, o *ports.SCMObservation) domain.SessionID {
+			o.Provider = "gitlab"
+			return "w-1"
+		}, false},
+		{"conflicting host", func(_ *fakeStore, _ *domain.PRSubscription, o *ports.SCMObservation) domain.SessionID {
+			o.Host = "other.example"
+			return "w-1"
+		}, false},
+		{"conflicting repo", func(_ *fakeStore, _ *domain.PRSubscription, o *ports.SCMObservation) domain.SessionID {
+			o.Repo = "other/repo"
+			return "w-1"
+		}, false},
+		{"conflicting PR id", func(_ *fakeStore, _ *domain.PRSubscription, o *ports.SCMObservation) domain.SessionID {
+			o.PR.ProviderID = "PR_other"
+			return "w-1"
+		}, false},
+		{"conflicting PR number", func(_ *fakeStore, _ *domain.PRSubscription, o *ports.SCMObservation) domain.SessionID {
+			o.PR.Number++
+			return "w-1"
+		}, false},
+		{"unknown head", func(_ *fakeStore, _ *domain.PRSubscription, o *ports.SCMObservation) domain.SessionID {
+			o.PR.HeadSHA = ""
+			return "w-1"
+		}, false},
+		{"old review head", func(_ *fakeStore, _ *domain.PRSubscription, o *ports.SCMObservation) domain.SessionID {
+			o.Review.Reviews[0].TargetSHA = strings.Repeat("b", 40)
+			return "w-1"
+		}, false},
+		{"missing target proof", func(_ *fakeStore, _ *domain.PRSubscription, o *ports.SCMObservation) domain.SessionID {
+			o.Review.Reviews[0].TargetSHA = ""
+			return "w-1"
+		}, false},
+		{"aggregate only", func(_ *fakeStore, _ *domain.PRSubscription, o *ports.SCMObservation) domain.SessionID {
+			o.Review.Reviews = nil
+			return "w-1"
+		}, false},
+		{"old review before watch", func(_ *fakeStore, sub *domain.PRSubscription, o *ports.SCMObservation) domain.SessionID {
+			o.Review.Reviews[0].SubmittedAt = sub.CreatedAt
+			return "w-1"
+		}, false},
+		{"future review timestamp", func(_ *fakeStore, _ *domain.PRSubscription, o *ports.SCMObservation) domain.SessionID {
+			o.Review.Reviews[0].SubmittedAt = o.ObservedAt.Add(time.Second)
+			return "w-1"
+		}, false},
+		{"draft", func(_ *fakeStore, _ *domain.PRSubscription, o *ports.SCMObservation) domain.SessionID {
+			o.PR.Draft = true
+			return "w-1"
+		}, false},
+		{"new head not persisted", func(_ *fakeStore, _ *domain.PRSubscription, o *ports.SCMObservation) domain.SessionID {
+			o.PR.HeadSHA = strings.Repeat("b", 40)
+			return "w-1"
+		}, false},
+		{"new head supersedes", func(st *fakeStore, _ *domain.PRSubscription, o *ports.SCMObservation) domain.SessionID {
+			o.PR.HeadSHA = strings.Repeat("b", 40)
+			st.prs["w-1"][0].HeadSHA = o.PR.HeadSHA
+			return "w-1"
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, st, msg := newManager(WithClock(func() time.Time { return now }))
+			sub, obs := reviewWatchFixture(t, st, now)
+			owner := tc.mutate(st, &sub, &obs)
+			seedWatch(t, st, sub)
+			if err := m.ApplyPRReviewWatchObservation(ctx, owner, obs); err != nil {
+				t.Fatal(err)
+			}
+			want := domain.PRSubscriptionActive
+			if tc.wantCanceled {
+				want = domain.PRSubscriptionCanceled
+			}
+			if len(msg.msgs) != 0 || st.subs[sub.ID].Status != want {
+				t.Fatalf("invalid proof yielded %d wakes/status %s, want none/%s", len(msg.msgs), st.subs[sub.ID].Status, want)
+			}
+		})
+	}
+}
+
+func TestPRReviewWatchChangesRequestedIsInformationalAndGuardDeferred(t *testing.T) {
+	now := time.Now().UTC()
+	m, st, msg := newManager(WithClock(func() time.Time { return now }))
+	sub, obs := reviewWatchFixture(t, st, now)
+	st.prs["w-1"][0].Review = domain.ReviewChangesRequest
+	obs.Review.Decision = string(domain.ReviewChangesRequest)
+	obs.Review.Reviews[0].State = obs.Review.Decision
+	rec := st.sessions["w-1"]
+	rec.Metadata.RuntimeLaunchID = domain.ManualClaudeLaunchPrefix + "1"
+	st.sessions["w-1"] = rec
+	if err := m.ApplyPRReviewWatchObservation(ctx, "w-1", obs); err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.msgs) != 0 || st.subs[sub.ID].Status != domain.PRSubscriptionActive {
+		t.Fatal("authorization refusal did not hold the watch")
+	}
+	st.sessions["w-1"] = idleWatcher("w-1")
+	if err := m.ApplyPRReviewWatchObservation(ctx, "w-1", obs); err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.msgs) != 1 || st.subs[sub.ID].FiredEvent != domain.PREventReviewDecided {
+		t.Fatal("qualifying unchanged retry lost the review wake")
+	}
+}

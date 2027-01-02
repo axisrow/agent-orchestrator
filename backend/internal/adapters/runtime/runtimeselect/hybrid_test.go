@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/runtime/conpty"
+	"github.com/aoagents/agent-orchestrator/backend/internal/config"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
@@ -179,7 +180,7 @@ func TestHybridBareHandleNeverRetiresNativeHost(t *testing.T) {
 	direct := conpty.New(conpty.Options{Spawner: exitedPTYHostSpawner(t), RunFilePath: filepath.Join(t.TempDir(), "running.json")})
 	legacy := &restartableFakeBackend{}
 	var logs bytes.Buffer
-	runtime := newHybridRuntime(legacy, direct, slog.New(slog.NewTextHandler(&logs, nil)), "macOS")
+	runtime := newHybridRuntimeWithBackend(legacy, direct, slog.New(slog.NewTextHandler(&logs, nil)), "macOS", config.RuntimeBackendNative)
 	cfg := ports.RuntimeConfig{SessionID: "review-mer-1", WorkspacePath: t.TempDir(), Argv: []string{"sh"}}
 	ctx := context.Background()
 
@@ -191,16 +192,11 @@ func TestHybridBareHandleNeverRetiresNativeHost(t *testing.T) {
 		t.Fatalf("destroy through the bare handle: %v", err)
 	}
 	second, err := runtime.Create(ctx, cfg)
-	if err != nil {
-		t.Fatalf("create after the bare destroy: %v", err)
+	if err == nil || second.ID != "" || len(legacy.calls) != 1 {
+		t.Fatalf("collision must refuse rather than create tmux: %q, %v, %v", second.ID, err, legacy.calls)
 	}
-	if second.ID != "review-mer-1" {
-		t.Fatalf("handle after the bare destroy = %q, want the tmux fallback the collision causes", second.ID)
-	}
-	for _, want := range []string{"macOS direct PTY host unavailable; falling back to tmux", `already exists; destroy before re-creating`} {
-		if !strings.Contains(logs.String(), want) {
-			t.Fatalf("fallback log lacks %q: %s", want, logs.String())
-		}
+	if !strings.Contains(err.Error(), "already exists; destroy before re-creating") {
+		t.Fatal(err)
 	}
 
 	if err := runtime.Destroy(ctx, first); err != nil {
@@ -220,50 +216,21 @@ func (fakeStream) Write(p []byte) (int, error) { return len(p), nil }
 func (fakeStream) Close() error                { return nil }
 func (fakeStream) Resize(_, _ uint16) error    { return nil }
 
-func TestHybridRuntimeCreatesDirectHandle(t *testing.T) {
-	legacy := &restartableFakeBackend{}
-	direct := &fakeBackend{}
-	runtime := newHybridRuntime(legacy, direct, nil, "macOS")
-
-	handle, err := runtime.Create(context.Background(), ports.RuntimeConfig{SessionID: "session-1"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if handle.ID != directHandlePrefix+"session-1" {
-		t.Fatalf("handle = %q, want versioned direct handle", handle.ID)
-	}
-	if len(legacy.calls) != 0 {
-		t.Fatalf("legacy calls = %v, want none", legacy.calls)
+func TestHybridRuntimeCreatesDirectHandleWithExplicitOptIn(t *testing.T) {
+	legacy, direct := &restartableFakeBackend{}, &fakeBackend{}
+	rt := newHybridRuntimeWithBackend(legacy, direct, nil, "macOS", config.RuntimeBackendNative)
+	handle, err := rt.Create(t.Context(), ports.RuntimeConfig{SessionID: "session-1"})
+	if err != nil || handle.ID != directHandlePrefix+"session-1" || len(legacy.calls) != 0 {
+		t.Fatal(handle, err, legacy.calls)
 	}
 }
-
-func TestHybridRuntimeFallsBackToTmuxWhenDirectCreateFails(t *testing.T) {
-	legacy := &restartableFakeBackend{}
-	direct := &fakeBackend{createErr: errors.New("host unavailable")}
-	runtime := newHybridRuntime(legacy, direct, nil, "Linux")
-
-	handle, err := runtime.Create(context.Background(), ports.RuntimeConfig{SessionID: "session-1"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if handle.ID != "session-1" {
-		t.Fatalf("fallback handle = %q, want unprefixed tmux handle", handle.ID)
-	}
-	if !reflect.DeepEqual(legacy.calls, []string{"create:session-1"}) {
-		t.Fatalf("legacy calls = %v", legacy.calls)
-	}
-}
-
-func TestHybridRuntimeReportsBothCreationFailures(t *testing.T) {
-	directErr := errors.New("host unavailable")
-	fallbackErr := errors.New("tmux unavailable")
-	legacy := &restartableFakeBackend{fakeBackend: fakeBackend{createErr: fallbackErr}}
-	direct := &fakeBackend{createErr: directErr}
-	runtime := newHybridRuntime(legacy, direct, nil, "macOS")
-
-	_, err := runtime.Create(context.Background(), ports.RuntimeConfig{SessionID: "session-1"})
-	if !errors.Is(err, directErr) || !errors.Is(err, fallbackErr) {
-		t.Fatalf("Create error = %v, want both direct and fallback failures", err)
+func TestHybridRuntimeExplicitNativeFailureNeverFallsBackToTmux(t *testing.T) {
+	expected := errors.New("host unavailable")
+	legacy, direct := &restartableFakeBackend{}, &fakeBackend{createErr: expected}
+	rt := newHybridRuntimeWithBackend(legacy, direct, nil, "Linux", config.RuntimeBackendNative)
+	handle, err := rt.Create(t.Context(), ports.RuntimeConfig{SessionID: "session-1"})
+	if !errors.Is(err, expected) || handle.ID != "" || len(legacy.calls) != 0 {
+		t.Fatal(handle, err, legacy.calls)
 	}
 }
 
@@ -378,26 +345,14 @@ func TestHybridRuntimeRestartPreservesBackend(t *testing.T) {
 	}
 }
 
-func TestHybridRuntimeRestartCanFallBackToTmux(t *testing.T) {
+func TestHybridRuntimeNativeRestartFailureNeverChangesBackend(t *testing.T) {
+	expected := errors.New("replacement host unavailable")
 	legacy := &restartableFakeBackend{}
-	direct := &fakeBackend{createErr: errors.New("replacement host unavailable")}
-	runtime := newHybridRuntime(legacy, direct, nil, "macOS")
-	cfg := ports.RuntimeConfig{SessionID: "session-1"}
-
-	handle, err := runtime.Restart(context.Background(), ports.RuntimeHandle{
-		ID: directHandlePrefix + "session-1",
-	}, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if handle.ID != "session-1" {
-		t.Fatalf("fallback handle = %q, want unprefixed tmux handle", handle.ID)
-	}
-	if !reflect.DeepEqual(direct.calls, []string{"destroy", "create:session-1"}) {
-		t.Fatalf("direct calls = %v", direct.calls)
-	}
-	if !reflect.DeepEqual(legacy.calls, []string{"create:session-1"}) {
-		t.Fatalf("legacy calls = %v", legacy.calls)
+	direct := &fakeBackend{createErr: expected}
+	rt := newHybridRuntime(legacy, direct, nil, "macOS") // new sessions prefer tmux
+	handle, err := rt.Restart(t.Context(), ports.RuntimeHandle{ID: DirectHandleID("session-1")}, ports.RuntimeConfig{SessionID: "session-1"})
+	if !errors.Is(err, expected) || handle.ID != "" || len(legacy.calls) != 0 || !reflect.DeepEqual(direct.calls, []string{"destroy", "create:session-1"}) {
+		t.Fatal(handle, err, legacy.calls, direct.calls)
 	}
 }
 
@@ -437,5 +392,126 @@ func TestHybridPassiveAttachNeverFallsBackToTmux(t *testing.T) {
 	}
 	if len(legacy.calls) != 0 || len(direct.calls) != 1 || direct.calls[0] != "passive-attach" {
 		t.Fatalf("wrong routing: %v %v", legacy.calls, direct.calls)
+	}
+}
+
+// Regression: a Unix session created without an explicit native opt-in must
+// use the existing tmux backend; no second backend can be tried implicitly.
+func TestNewUnixSessionDefaultsToTmux(t *testing.T) {
+	legacy, direct := &restartableFakeBackend{}, &fakeBackend{}
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	rt := newHybridRuntime(legacy, direct, logger, "Linux")
+	if !strings.Contains(logs.String(), "platform=Linux backend=tmux") {
+		t.Fatalf("default backend selection log = %q", logs.String())
+	}
+	h, err := rt.Create(t.Context(), ports.RuntimeConfig{SessionID: "session-default"})
+	if err != nil || h.ID != "session-default" || !reflect.DeepEqual(legacy.calls, []string{"create:session-default"}) || len(direct.calls) != 0 {
+		t.Fatalf("default handle=%q err=%v tmux=%v native=%v", h.ID, err, legacy.calls, direct.calls)
+	}
+}
+func TestDefaultTmuxFailureNeverCreatesNative(t *testing.T) {
+	expected := errors.New("tmux absent")
+	legacy, direct := &restartableFakeBackend{fakeBackend: fakeBackend{createErr: expected}}, &fakeBackend{}
+	rt := newHybridRuntime(legacy, direct, nil, "Linux")
+	_, err := rt.Create(t.Context(), ports.RuntimeConfig{SessionID: "session-default"})
+	if !errors.Is(err, expected) || len(direct.calls) != 0 {
+		t.Fatalf("err=%v native calls=%v", err, direct.calls)
+	}
+}
+
+type fakeRuntimeEffect struct{ err error }
+
+func (e fakeRuntimeEffect) Error() string { return e.err.Error() }
+func (e fakeRuntimeEffect) Unwrap() error { return e.err }
+func (e fakeRuntimeEffect) PossibleHandle() ports.RuntimeHandle {
+	return ports.RuntimeHandle{ID: "partially-created"}
+}
+func (e fakeRuntimeEffect) EffectOutcome() ports.RuntimeEffectOutcome {
+	return ports.RuntimeEffectPossible
+}
+func (e fakeRuntimeEffect) CleanupOutcome() ports.RuntimeCleanupOutcome {
+	return ports.RuntimeCleanupFailed
+}
+func TestNativeFailureRetainsPrefixedEffectEvidence(t *testing.T) {
+	cause := errors.New("cleanup failed")
+	legacy, direct := &fakeBackend{}, &fakeBackend{createErr: fakeRuntimeEffect{err: cause}}
+	rt := newHybridRuntimeWithBackend(legacy, direct, nil, "Linux", config.RuntimeBackendNative)
+	_, err := rt.Create(t.Context(), ports.RuntimeConfig{SessionID: "partially-created"})
+	var effect ports.RuntimeEffectError
+	if !errors.As(err, &effect) || !errors.Is(err, cause) || effect.PossibleHandle().ID != DirectHandleID("partially-created") || effect.EffectOutcome() != ports.RuntimeEffectPossible || effect.CleanupOutcome() != ports.RuntimeCleanupFailed || len(legacy.calls) != 0 {
+		t.Fatalf("err=%v effect=%+v tmux=%v", err, effect, legacy.calls)
+	}
+	if err := rt.Destroy(t.Context(), effect.PossibleHandle()); err != nil || len(legacy.calls) != 0 || direct.handles[len(direct.handles)-1].ID != "partially-created" {
+		t.Fatal(err, legacy.calls, direct.handles)
+	}
+}
+func TestNativePreferenceDoesNotMigrateLegacyRestart(t *testing.T) {
+	legacy, direct := &restartableFakeBackend{}, &fakeBackend{}
+	rt := newHybridRuntimeWithBackend(legacy, direct, nil, "Linux", config.RuntimeBackendNative)
+	h, err := rt.Restart(t.Context(), ports.RuntimeHandle{ID: "existing-tmux"}, ports.RuntimeConfig{SessionID: "existing-tmux"})
+	if err != nil || h.ID != "existing-tmux" || !reflect.DeepEqual(legacy.calls, []string{"restart"}) || len(direct.calls) != 0 {
+		t.Fatal(h, err, legacy.calls, direct.calls)
+	}
+}
+
+func TestDefaultTmuxPreservesNativeShellCapabilities(t *testing.T) {
+	for _, cfg := range []ports.RuntimeConfig{
+		{SessionID: "shellterm-1234567890abcdef", LazyStyledOutput: true},
+		{SessionID: "auth-shell", StartOnAttach: true},
+		{SessionID: "shellterm-1234567890abcdef", ExitOnCommandCompletion: true, StandaloneLifetime: "shell-input-" + strings.Repeat("a", 64)},
+	} {
+		legacy, direct := &fakeBackend{}, &fakeBackend{}
+		rt := newHybridRuntime(legacy, direct, nil, "Linux")
+		h, err := rt.Create(t.Context(), cfg)
+		id := string(cfg.SessionID)
+		if err != nil || h.ID != DirectHandleID(id) || len(legacy.calls) != 0 || !reflect.DeepEqual(direct.calls, []string{"create:" + id}) {
+			t.Fatalf("native capability handle=%q err=%v tmux=%v native=%v", h.ID, err, legacy.calls, direct.calls)
+		}
+		if _, err := rt.AttachPassive(t.Context(), h); err != nil || len(legacy.calls) != 0 || !reflect.DeepEqual(direct.calls, []string{"create:" + id, "passive-attach"}) || direct.handles[0].ID != id {
+			t.Fatalf("native passive route err=%v tmux=%v native=%v", err, legacy.calls, direct.calls)
+		}
+	}
+}
+
+func TestDefaultTmuxRejectsMalformedShellIdentityWithoutFallback(t *testing.T) {
+	for _, cfg := range []ports.RuntimeConfig{
+		{SessionID: "shellterm-not-a-handle", LazyStyledOutput: true},
+		{SessionID: "shellterm-not-a-handle", StartOnAttach: true},
+		{SessionID: "worker-1", StandaloneLifetime: "shell-input-" + strings.Repeat("a", 64)},
+		{SessionID: "ptyhost-v1:shellterm-1234567890abcdef"},
+	} {
+		legacy, direct := &fakeBackend{}, &fakeBackend{}
+		rt := newHybridRuntime(legacy, direct, nil, "Linux")
+		h, err := rt.Create(t.Context(), cfg)
+		if err == nil || h.ID != "" || len(legacy.calls) != 0 || len(direct.calls) != 0 {
+			t.Fatal(h, err, legacy.calls, direct.calls)
+		}
+	}
+	cause := errors.New("native unavailable")
+	legacy, direct := &fakeBackend{}, &fakeBackend{createErr: cause}
+	rt := newHybridRuntime(legacy, direct, nil, "Linux")
+	_, err := rt.Create(t.Context(), ports.RuntimeConfig{SessionID: "shellterm-1234567890abcdef"})
+	if !errors.Is(err, cause) || len(legacy.calls) != 0 {
+		t.Fatal(err, legacy.calls)
+	}
+}
+
+func TestDefaultTmuxWorkerRetainsOrdinaryAttachRoute(t *testing.T) {
+	for _, id := range []domain.SessionID{"worker-1", "shellterm-1"} {
+		legacy, direct := &fakeBackend{}, &fakeBackend{}
+		rt := newHybridRuntime(legacy, direct, nil, "Linux")
+		h, err := rt.Create(t.Context(), ports.RuntimeConfig{SessionID: id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream, err := rt.Attach(t.Context(), h, 24, 80)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = stream.Close()
+		if !reflect.DeepEqual(legacy.calls, []string{"create:" + string(id), "attach"}) || len(direct.calls) != 0 || legacy.handles[0].ID != h.ID {
+			t.Fatalf("ordinary worker attach changed backend: %v %v", legacy.calls, direct.calls)
+		}
 	}
 }

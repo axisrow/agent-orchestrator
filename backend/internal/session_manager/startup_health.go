@@ -15,6 +15,9 @@ import (
 // checkSessionHealth observes existing controllers. Startup must never create a
 // provider, restore a worktree, or replay a task to discover whether it is alive.
 func (m *Manager) checkSessionHealth(ctx context.Context, rec domain.SessionRecord) error {
+	if m.unretainedSpawnOwnerBlocks(rec.ID, rec, true) {
+		return fmt.Errorf("check session %s: %w", rec.ID, ErrSpawnRuntimeStopUnconfirmed)
+	}
 	if rec.ProvisionState.WithDefault() != domain.SessionProvisionReady {
 		return nil
 	}

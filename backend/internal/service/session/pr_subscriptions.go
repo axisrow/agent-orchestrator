@@ -70,7 +70,7 @@ func (s *Service) CreatePRSubscription(ctx context.Context, id domain.SessionID,
 
 	events, err := domain.NormalizePRSubscriptionEvents(in.Events)
 	if err != nil {
-		return CreatePRSubscriptionResult{}, apierr.Invalid("INVALID_PR_SUBSCRIPTION", "At least one valid event is required (ci_passed, ci_failed, ci_finished)", nil)
+		return CreatePRSubscriptionResult{}, apierr.Invalid("INVALID_PR_SUBSCRIPTION", "A valid CI event or review_decided (alone) is required", nil)
 	}
 	note := strings.TrimSpace(in.Note)
 	if utf8.RuneCountInString(note) > domain.MaxPRSubscriptionNoteChars {
@@ -98,6 +98,13 @@ func (s *Service) CreatePRSubscription(ctx context.Context, id domain.SessionID,
 		return CreatePRSubscriptionResult{}, apierr.Invalid("PR_HEAD_UNKNOWN", "The PR's head commit is not known yet. Refresh the PR and try again, or pass headSha.", nil)
 	}
 
+	if events[0] == domain.PREventReviewDecided {
+		currentHead := strings.ToLower(strings.TrimSpace(pr.HeadSHA))
+		if pr.SessionID != id || pr.Merged || pr.Closed || currentHead != expectedHeadSHA || !fullReviewWatchHead(currentHead) {
+			return CreatePRSubscriptionResult{}, apierr.Invalid("REVIEW_WATCH_TARGET", "A review watch requires this session\x27s open PR and its known current full head SHA.", nil)
+		}
+	}
+
 	sub := domain.PRSubscription{
 		ID:        "sub_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
 		SessionID: id,
@@ -122,6 +129,11 @@ func (s *Service) CreatePRSubscription(ctx context.Context, id domain.SessionID,
 		CurrentReview:  pr.Review,
 		CurrentHeadSHA: pr.HeadSHA,
 	}, nil
+}
+
+func fullReviewWatchHead(head string) bool {
+	_, err := hex.DecodeString(head)
+	return err == nil && strings.Trim(head, "0") != "" && (len(head) == 40 || len(head) == 64)
 }
 
 // ListPRSubscriptions returns the session's watches, even while Background CI is off.

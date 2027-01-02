@@ -567,6 +567,9 @@ func (m *Manager) ApplySCMObservation(ctx context.Context, id domain.SessionID, 
 	if err := m.applyPRSubscriptions(ctx, o); err != nil {
 		return err
 	}
+	if err := m.ApplyPRReviewWatchObservation(ctx, id, o); err != nil {
+		return err
+	}
 	ready, err := m.scmObservationReadyToMerge(ctx, o)
 	if err != nil {
 		return err

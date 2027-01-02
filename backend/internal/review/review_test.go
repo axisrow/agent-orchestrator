@@ -667,10 +667,10 @@ func TestReviewerOperationsWaitForStartupRecovery(t *testing.T) {
 				InterfaceMode: domain.ReviewerInterfaceChat, ReviewerHandleID: "chat-review:rev-1", ReviewerActivityState: domain.ActivityActive}
 			store := &fakeStore{review: &review, recoverableReviews: []domain.Review{review}, runs: []domain.ReviewRun{{ID: "running", ReviewID: review.ID,
 				SessionID: review.SessionID, Harness: review.Harness, Status: domain.ReviewRunRunning,
-				PRURL: "https://github.com/o/r/pull/1", TargetSHA: "sha1"}}}
+				PRURL: "https://github.com/o/r/pull/1", TargetSHA: observedAutoHeadA}}}
 			launcher := &fakeLauncher{interfaceMode: domain.ReviewerInterfaceChat, handle: review.ReviewerHandleID}
 			recovered := make(chan struct{})
-			eng := New(Deps{Store: store, Sessions: fakeSessions{rec: liveWorker(), ok: true}, PRs: prAt("sha1"),
+			eng := New(Deps{Store: store, Sessions: fakeSessions{rec: liveWorker(), ok: true}, PRs: observedAutoPRAt(observedAutoHeadA),
 				Projects: fakeProjects{}, Launcher: launcher, ChatRecoveryDone: recovered,
 				Clock: func() time.Time { return time.Unix(0, 0).UTC() }})
 			call := func(ctx context.Context) error {
@@ -735,6 +735,21 @@ func activeWorker() domain.SessionRecord {
 	worker := liveWorker()
 	worker.Activity = domain.Activity{State: domain.ActivityActive, LastActivityAt: time.Unix(-1, 0).UTC()}
 	return worker
+}
+
+// Normal observed auto-review fixtures use exact immutable heads and current
+// ownership. Manual and push fixtures intentionally keep their old inputs.
+const (
+	observedAutoHeadA = "1111111111111111111111111111111111111111"
+	observedAutoHeadB = "2222222222222222222222222222222222222222"
+	observedAutoHeadC = "3333333333333333333333333333333333333333"
+)
+
+func observedAutoPRAt(sha string) fakePRs {
+	prs := prAt(sha)
+	prs.prs[0].SessionID = "mer-1"
+	prs.prs[0].Mergeability = domain.MergeBlocked
+	return prs
 }
 
 func prOnBranch(sha, branch string) fakePRs {
@@ -963,11 +978,11 @@ func TestAutoTriggerHealsUnavailableChatWithoutRereviewingApprovedCommit(t *test
 		ProviderConversationID: "conv-1", AgentSessionID: "conv-1"}
 	store := &fakeStore{review: &old, reviews: map[domain.ReviewerHarness]domain.Review{domain.ReviewerCodex: old},
 		runs: []domain.ReviewRun{{ID: "run-1", ReviewID: old.ID, SessionID: "mer-1", Harness: domain.ReviewerCodex,
-			PRURL: "https://github.com/o/r/pull/1", TargetSHA: "sha1", Status: domain.ReviewRunComplete, Verdict: domain.VerdictApproved}}}
+			PRURL: "https://github.com/o/r/pull/1", TargetSHA: observedAutoHeadA, Status: domain.ReviewRunComplete, Verdict: domain.VerdictApproved}}}
 	launcher := &fakeLauncher{}
 	worker := liveWorker()
 	worker.ReviewerHarness = domain.ReviewerCodex
-	eng := newEngineForTest(store, fakeSessions{rec: worker, ok: true}, prAt("sha1"), fakeProjects{}, launcher)
+	eng := newEngineForTest(store, fakeSessions{rec: worker, ok: true}, observedAutoPRAt(observedAutoHeadA), fakeProjects{}, launcher)
 	res, err := triggerWithSourceAndMode(context.Background(), eng, worker.ID, "", domain.AgentConfig{}, domain.ReviewTriggerAuto, "")
 	if err != nil {
 		t.Fatalf("automatic trigger: %v", err)
@@ -3204,10 +3219,10 @@ func TestTriggerRetriesAfterCancelledRunForSameCommit(t *testing.T) {
 func TestAutoTriggerWaitsForNewCommitAfterCancelledRun(t *testing.T) {
 	store := &fakeStore{
 		review: &domain.Review{ID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode, ReviewerHandleID: "review-mer-1", AgentSessionID: "native-reviewer-1"},
-		runs:   []domain.ReviewRun{{ID: "run-cancelled", ReviewID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode, PRURL: "https://github.com/o/r/pull/1", TargetSHA: "sha1", Status: domain.ReviewRunCancelled}},
+		runs:   []domain.ReviewRun{{ID: "run-cancelled", ReviewID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode, PRURL: "https://github.com/o/r/pull/1", TargetSHA: observedAutoHeadA, Status: domain.ReviewRunCancelled}},
 	}
 	launcher := &fakeLauncher{handle: "review-mer-1"}
-	eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prAt("sha1"), fakeProjects{}, launcher)
+	eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, observedAutoPRAt(observedAutoHeadA), fakeProjects{}, launcher)
 
 	res, err := triggerWithSource(context.Background(), eng, "mer-1", domain.ReviewerClaudeCode, domain.AgentConfig{}, domain.ReviewTriggerAuto)
 	if err != nil {
@@ -3222,13 +3237,13 @@ func TestAutoTriggerStopsRetryingAfterThreeFailedRunsOnSameHead(t *testing.T) {
 	store := &fakeStore{
 		review: &domain.Review{ID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode, ReviewerHandleID: "review-mer-1", AgentSessionID: "native-reviewer-1"},
 		runs: []domain.ReviewRun{
-			{ID: "run-failed-1", ReviewID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode, TriggerSource: domain.ReviewTriggerAuto, PRURL: "https://github.com/o/r/pull/1", TargetSHA: "sha1", Status: domain.ReviewRunFailed},
-			{ID: "run-failed-2", ReviewID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode, TriggerSource: domain.ReviewTriggerAuto, PRURL: "https://github.com/o/r/pull/1", TargetSHA: "sha1", Status: domain.ReviewRunFailed},
-			{ID: "run-failed-3", ReviewID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode, TriggerSource: domain.ReviewTriggerAuto, PRURL: "https://github.com/o/r/pull/1", TargetSHA: "sha1", Status: domain.ReviewRunFailed},
+			{ID: "run-failed-1", ReviewID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode, TriggerSource: domain.ReviewTriggerAuto, PRURL: "https://github.com/o/r/pull/1", TargetSHA: observedAutoHeadA, Status: domain.ReviewRunFailed},
+			{ID: "run-failed-2", ReviewID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode, TriggerSource: domain.ReviewTriggerAuto, PRURL: "https://github.com/o/r/pull/1", TargetSHA: observedAutoHeadA, Status: domain.ReviewRunFailed},
+			{ID: "run-failed-3", ReviewID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode, TriggerSource: domain.ReviewTriggerAuto, PRURL: "https://github.com/o/r/pull/1", TargetSHA: observedAutoHeadA, Status: domain.ReviewRunFailed},
 		},
 	}
 	launcher := &fakeLauncher{handle: "review-mer-1"}
-	eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prAt("sha1"), fakeProjects{}, launcher)
+	eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, observedAutoPRAt(observedAutoHeadA), fakeProjects{}, launcher)
 
 	res, err := triggerWithSource(context.Background(), eng, "mer-1", domain.ReviewerClaudeCode, domain.AgentConfig{}, domain.ReviewTriggerAuto)
 	if err != nil {
@@ -3307,15 +3322,15 @@ func TestAutoTriggerSkipsCappedFailedHeadButRunsOtherEligiblePRs(t *testing.T) {
 	store := &fakeStore{
 		review: &domain.Review{ID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode},
 		runs: []domain.ReviewRun{
-			{ID: "run-failed-1", ReviewID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode, TriggerSource: domain.ReviewTriggerAuto, PRURL: pr1, TargetSHA: "sha1", Status: domain.ReviewRunFailed},
-			{ID: "run-failed-2", ReviewID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode, TriggerSource: domain.ReviewTriggerAuto, PRURL: pr1, TargetSHA: "sha1", Status: domain.ReviewRunFailed},
-			{ID: "run-failed-3", ReviewID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode, TriggerSource: domain.ReviewTriggerAuto, PRURL: pr1, TargetSHA: "sha1", Status: domain.ReviewRunFailed},
+			{ID: "run-failed-1", ReviewID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode, TriggerSource: domain.ReviewTriggerAuto, PRURL: pr1, TargetSHA: observedAutoHeadA, Status: domain.ReviewRunFailed},
+			{ID: "run-failed-2", ReviewID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode, TriggerSource: domain.ReviewTriggerAuto, PRURL: pr1, TargetSHA: observedAutoHeadA, Status: domain.ReviewRunFailed},
+			{ID: "run-failed-3", ReviewID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode, TriggerSource: domain.ReviewTriggerAuto, PRURL: pr1, TargetSHA: observedAutoHeadA, Status: domain.ReviewRunFailed},
 		},
 	}
 	launcher := &fakeLauncher{handle: "review-mer-1"}
 	prs := fakePRs{prs: []domain.PullRequest{
-		{URL: pr1, Number: 1, HeadSHA: "sha1"},
-		{URL: pr2, Number: 2, HeadSHA: "sha2"},
+		{URL: pr1, Number: 1, HeadSHA: observedAutoHeadA, SessionID: "mer-1", Mergeability: domain.MergeBlocked},
+		{URL: pr2, Number: 2, HeadSHA: observedAutoHeadB, SessionID: "mer-1", Mergeability: domain.MergeBlocked},
 	}}
 	eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prs, fakeProjects{}, launcher)
 
@@ -3337,9 +3352,9 @@ func TestAutoTriggerDoesNotAppendPRToLiveRunningReviewer(t *testing.T) {
 		draft bool
 		head  string
 	}{
-		{name: "ready", head: "sha1"},
-		{name: "draft current head", draft: true, head: "sha1"},
-		{name: "draft older head", draft: true, head: "new-sha"},
+		{name: "ready", head: observedAutoHeadA},
+		{name: "draft current head", draft: true, head: observedAutoHeadA},
+		{name: "draft older head", draft: true, head: observedAutoHeadB},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			pr1 := "https://github.com/o/r/pull/1"
@@ -3348,13 +3363,13 @@ func TestAutoTriggerDoesNotAppendPRToLiveRunningReviewer(t *testing.T) {
 				review: &domain.Review{ID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode, ReviewerHandleID: "review-mer-1"},
 				runs: []domain.ReviewRun{{
 					ID: "run-1", ReviewID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode,
-					PRURL: pr1, TargetSHA: "sha1", Status: domain.ReviewRunRunning,
+					PRURL: pr1, TargetSHA: observedAutoHeadA, Status: domain.ReviewRunRunning,
 				}},
 			}
 			launcher := &fakeLauncher{alive: true, handle: "review-mer-1"}
 			prs := fakePRs{prs: []domain.PullRequest{
-				{URL: pr1, Number: 1, HeadSHA: tt.head, Draft: tt.draft},
-				{URL: pr2, Number: 2, HeadSHA: "sha2"},
+				{URL: pr1, Number: 1, HeadSHA: tt.head, SessionID: "mer-1", Mergeability: domain.MergeBlocked, Draft: tt.draft},
+				{URL: pr2, Number: 2, HeadSHA: observedAutoHeadB, SessionID: "mer-1", Mergeability: domain.MergeBlocked},
 			}}
 			eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prs, fakeProjects{}, launcher)
 
@@ -3376,9 +3391,12 @@ func TestAutoTriggerSkipsIneligiblePRsInMixedBatch(t *testing.T) {
 	store := &fakeStore{}
 	launcher := &fakeLauncher{handle: "review-mer-1"}
 	prs := fakePRs{prs: []domain.PullRequest{
-		{URL: "https://github.com/o/r/pull/1", Number: 1, HeadSHA: "draft-sha", Draft: true},
-		{URL: "https://github.com/o/r/pull/2", Number: 2, HeadSHA: "conflicting-sha", Mergeability: domain.MergeConflicting},
-		{URL: "https://github.com/o/r/pull/3", Number: 3, HeadSHA: "ready-sha"},
+		{URL: "https://github.com/o/r/pull/1", Number: 1, HeadSHA: observedAutoHeadA, SessionID: "mer-1", Mergeability: domain.MergeBlocked, Draft: true},
+		{URL: "https://github.com/o/r/pull/2", Number: 2, HeadSHA: observedAutoHeadB, SessionID: "mer-1", Mergeability: domain.MergeConflicting},
+		{URL: "https://github.com/o/r/pull/3", Number: 3, HeadSHA: observedAutoHeadC, SessionID: "mer-1", Mergeability: domain.MergeBlocked},
+		{URL: "https://github.com/o/r/pull/4", Number: 4, HeadSHA: "malformed", SessionID: "mer-1", Mergeability: domain.MergeBlocked},
+		{URL: "https://github.com/o/r/pull/5", Number: 5, HeadSHA: observedAutoHeadB, SessionID: "mer-1"},
+		{URL: "https://github.com/o/r/pull/6", Number: 6, HeadSHA: observedAutoHeadA, SessionID: "foreign", Mergeability: domain.MergeBlocked},
 	}}
 	eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prs, fakeProjects{}, launcher)
 	res, err := triggerWithSource(context.Background(), eng, "mer-1", "", domain.AgentConfig{}, domain.ReviewTriggerAuto)
@@ -3390,13 +3408,44 @@ func TestAutoTriggerSkipsIneligiblePRsInMixedBatch(t *testing.T) {
 	}
 }
 
+// Observed normal auto-review requires exact current evidence at the engine
+// boundary even if an earlier coordinator read was eligible.
+func TestObservedAutoTriggerRequiresCurrentTargetAndWorkerRole(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*domain.SessionRecord, *fakePRs)
+	}{
+		{"malformed head", func(_ *domain.SessionRecord, prs *fakePRs) { prs.prs[0].HeadSHA = "not-a-git-object" }},
+		{"noncanonical head", func(_ *domain.SessionRecord, prs *fakePRs) { prs.prs[0].HeadSHA = strings.Repeat("A", 40) }},
+		{"zero head", func(_ *domain.SessionRecord, prs *fakePRs) { prs.prs[0].HeadSHA = strings.Repeat("0", 40) }},
+		{"unknown mergeability", func(_ *domain.SessionRecord, prs *fakePRs) { prs.prs[0].Mergeability = "" }},
+		{"foreign owner", func(_ *domain.SessionRecord, prs *fakePRs) { prs.prs[0].SessionID = "foreign" }},
+		{"duplicate target", func(_ *domain.SessionRecord, prs *fakePRs) { prs.prs = append(prs.prs, prs.prs[0]) }},
+		{"review-only worker", func(worker *domain.SessionRecord, _ *fakePRs) { worker.ReviewOnly = true }},
+		{"QA role worker", func(worker *domain.SessionRecord, _ *fakePRs) { worker.Metadata.TaskRole = domain.TaskRoleQA }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			worker := liveWorker()
+			prs := observedAutoPRAt(observedAutoHeadA)
+			tc.mutate(&worker, &prs)
+			store := &fakeStore{}
+			launcher := &fakeLauncher{handle: "review-mer-1"}
+			eng := newEngineForTest(store, fakeSessions{rec: worker, ok: true}, prs, fakeProjects{}, launcher)
+			result, err := eng.TriggerWithOptions(context.Background(), worker.ID, TriggerOptions{Source: domain.ReviewTriggerAuto})
+			if err != nil || result.Created || len(store.runs) != 0 || store.upsertCalls != 0 || launcher.spawned || launcher.notified {
+				t.Fatalf("unverified automatic review created work: result=%+v runs=%+v launcher=%+v err=%v", result, store.runs, launcher, err)
+			}
+		})
+	}
+}
+
 func TestAutoTriggerRevalidatesIneligiblePRBeforeRunCreation(t *testing.T) {
 	for _, state := range []struct {
 		name         string
 		draft        bool
 		mergeability domain.Mergeability
 	}{
-		{name: "draft", draft: true},
+		{name: "draft", draft: true, mergeability: domain.MergeBlocked},
 		{name: "conflicting", mergeability: domain.MergeConflicting},
 	} {
 		for _, tt := range []struct {
@@ -3416,10 +3465,10 @@ func TestAutoTriggerRevalidatesIneligiblePRBeforeRunCreation(t *testing.T) {
 				store := &fakeStore{}
 				if tt.status != "" {
 					store.runs = []domain.ReviewRun{{ID: "previous", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode,
-						PRURL: "https://github.com/o/r/pull/1", TargetSHA: "sha1", Status: tt.status, Verdict: tt.verdict, TriggerSource: domain.ReviewTriggerAuto}}
+						PRURL: "https://github.com/o/r/pull/1", TargetSHA: observedAutoHeadA, Status: tt.status, Verdict: tt.verdict, TriggerSource: domain.ReviewTriggerAuto}}
 				}
 				launcher := &fakeLauncher{handle: "review-mer-1"}
-				prs := prAt("sha1")
+				prs := observedAutoPRAt(observedAutoHeadA)
 				eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prs, fakeProjects{}, launcher)
 				// The coordinator may have seen ready; the engine must use the latest stored fact.
 				prs.prs[0].Draft = state.draft
@@ -3456,10 +3505,10 @@ func TestAutoPushDraftDoesNotCreateReviewRun(t *testing.T) {
 func TestAutoTriggerDraftReadinessAndConcurrentDeduplication(t *testing.T) {
 	store := &fakeStore{}
 	launcher := &fakeLauncher{handle: "review-mer-1", alive: true}
-	prs := prAt("sha1")
+	prs := observedAutoPRAt(observedAutoHeadA)
 	prs.prs[0].Draft = true
 	eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prs, fakeProjects{}, launcher)
-	for _, sha := range []string{"sha1", "sha2"} {
+	for _, sha := range []string{observedAutoHeadA, observedAutoHeadB} {
 		prs.prs[0].HeadSHA = sha
 		res, err := triggerWithSource(context.Background(), eng, "mer-1", "", domain.AgentConfig{}, domain.ReviewTriggerAuto)
 		if err != nil || res.Created || len(store.runs) != 0 || launcher.spawned || launcher.notified {
@@ -3487,12 +3536,12 @@ func TestAutoTriggerDraftReadinessAndConcurrentDeduplication(t *testing.T) {
 			created++
 		}
 	}
-	if created != 1 || len(store.runs) != 1 || launcher.spawnCount != 1 || store.runs[0].TargetSHA != "sha2" {
+	if created != 1 || len(store.runs) != 1 || launcher.spawnCount != 1 || store.runs[0].TargetSHA != observedAutoHeadB {
 		t.Fatalf("same-SHA readiness duplicated work: created=%d runs=%+v launcher=%+v", created, store.runs, launcher)
 	}
 	store.runs[0].Status, store.runs[0].Verdict = domain.ReviewRunComplete, domain.VerdictApproved
 	prs.prs[0].Draft = true
-	for _, sha := range []string{"sha2", "sha3"} {
+	for _, sha := range []string{observedAutoHeadB, observedAutoHeadC} {
 		prs.prs[0].HeadSHA = sha
 		res, err := triggerWithSource(context.Background(), eng, "mer-1", "", domain.AgentConfig{}, domain.ReviewTriggerAuto)
 		if err != nil || res.Created || len(store.runs) != 1 || launcher.spawnCount != 1 || launcher.notified {
@@ -3502,15 +3551,15 @@ func TestAutoTriggerDraftReadinessAndConcurrentDeduplication(t *testing.T) {
 }
 
 func TestAutoTriggerReconcilesDeadDraftWithoutReplacement(t *testing.T) {
-	for _, sha := range []string{"sha1", "new-sha"} {
+	for _, sha := range []string{observedAutoHeadA, observedAutoHeadB} {
 		t.Run(sha, func(t *testing.T) {
 			store := &fakeStore{
 				review: &domain.Review{ID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode, ReviewerHandleID: "review-mer-1"},
 				runs: []domain.ReviewRun{{ID: "run-1", ReviewID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode,
-					PRURL: "https://github.com/o/r/pull/1", TargetSHA: "sha1", Status: domain.ReviewRunRunning}},
+					PRURL: "https://github.com/o/r/pull/1", TargetSHA: observedAutoHeadA, Status: domain.ReviewRunRunning}},
 			}
 			launcher := &fakeLauncher{alive: false, handle: "review-mer-1"}
-			prs := prAt(sha)
+			prs := observedAutoPRAt(sha)
 			prs.prs[0].Draft = true
 			eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prs, fakeProjects{}, launcher)
 			res, err := triggerWithSource(context.Background(), eng, "mer-1", "", domain.AgentConfig{}, domain.ReviewTriggerAuto)
@@ -3602,13 +3651,13 @@ func TestAutoTriggerReconcilesDeadReviewerBeforeRunningGate(t *testing.T) {
 		review: &domain.Review{ID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode, ReviewerHandleID: "review-mer-1"},
 		runs: []domain.ReviewRun{{
 			ID: "run-1", ReviewID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode,
-			PRURL: pr1, TargetSHA: "sha1", Status: domain.ReviewRunRunning,
+			PRURL: pr1, TargetSHA: observedAutoHeadA, Status: domain.ReviewRunRunning,
 		}},
 	}
 	launcher := &fakeLauncher{alive: false, handle: "review-mer-1"}
 	prs := fakePRs{prs: []domain.PullRequest{
-		{URL: pr1, Number: 1, HeadSHA: "sha1"},
-		{URL: pr2, Number: 2, HeadSHA: "sha2"},
+		{URL: pr1, Number: 1, HeadSHA: observedAutoHeadA, SessionID: "mer-1", Mergeability: domain.MergeBlocked},
+		{URL: pr2, Number: 2, HeadSHA: observedAutoHeadB, SessionID: "mer-1", Mergeability: domain.MergeBlocked},
 	}}
 	eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prs, fakeProjects{}, launcher)
 
@@ -3643,7 +3692,7 @@ func TestAutoTriggerRevalidatesSessionPolicyUnderLock(t *testing.T) {
 			tt.mutate(&worker)
 			store := &fakeStore{}
 			launcher := &fakeLauncher{handle: "review-mer-1"}
-			eng := newEngineForTest(store, fakeSessions{rec: worker, ok: true}, prAt("sha1"), fakeProjects{}, launcher)
+			eng := newEngineForTest(store, fakeSessions{rec: worker, ok: true}, observedAutoPRAt(observedAutoHeadA), fakeProjects{}, launcher)
 
 			result, err := triggerWithSource(context.Background(), eng, "mer-1", domain.ReviewerClaudeCode, domain.AgentConfig{}, domain.ReviewTriggerAuto)
 			if err != nil {
@@ -4875,8 +4924,8 @@ func TestAutoReviewPartialBatchStallsWithoutOpeningSession(t *testing.T) {
 	worker := liveWorker()
 	seedReviewWorker(t, st, worker)
 	prs := fakePRs{prs: []domain.PullRequest{
-		{URL: "https://github.com/o/r/pull/1", Number: 1, HeadSHA: "sha1"},
-		{URL: "https://github.com/o/r/pull/2", Number: 2, HeadSHA: "sha2"},
+		{URL: "https://github.com/o/r/pull/1", Number: 1, HeadSHA: observedAutoHeadA, SessionID: "mer-1", Mergeability: domain.MergeBlocked},
+		{URL: "https://github.com/o/r/pull/2", Number: 2, HeadSHA: observedAutoHeadB, SessionID: "mer-1", Mergeability: domain.MergeBlocked},
 	}}
 	eng := newEngineForTest(st, fakeSessions{rec: worker, ok: true}, prs, fakeProjects{}, &fakeLauncher{handle: "review-mer-1", alive: true})
 	now := time.Now().UTC()
@@ -5049,8 +5098,8 @@ func TestSequentialReviewPickupsDoNotShareThePaneTimer(t *testing.T) {
 	worker := liveWorker()
 	seedReviewWorker(t, st, worker)
 	prs := fakePRs{prs: []domain.PullRequest{
-		{URL: "https://github.com/o/r/pull/1", Number: 1, HeadSHA: "sha1"},
-		{URL: "https://github.com/o/r/pull/2", Number: 2, HeadSHA: "sha2"},
+		{URL: "https://github.com/o/r/pull/1", Number: 1, HeadSHA: observedAutoHeadA, SessionID: "mer-1", Mergeability: domain.MergeBlocked},
+		{URL: "https://github.com/o/r/pull/2", Number: 2, HeadSHA: observedAutoHeadB, SessionID: "mer-1", Mergeability: domain.MergeBlocked},
 	}}
 	launcher := &fakeLauncher{handle: "review-mer-1", alive: true}
 	eng := newEngineForTest(st, fakeSessions{rec: worker, ok: true}, prs, fakeProjects{}, launcher)
@@ -5095,9 +5144,9 @@ func pickupBatch(t *testing.T) (*Engine, *sqlite.Store, []domain.PullRequest, fu
 	worker := liveWorker()
 	seedReviewWorker(t, st, worker)
 	prs := fakePRs{prs: []domain.PullRequest{
-		{URL: "https://github.com/o/r/pull/1", Number: 1, HeadSHA: "sha1"},
-		{URL: "https://github.com/o/r/pull/2", Number: 2, HeadSHA: "sha2"},
-		{URL: "https://github.com/o/r/pull/3", Number: 3, HeadSHA: "sha3"},
+		{URL: "https://github.com/o/r/pull/1", Number: 1, HeadSHA: observedAutoHeadA, SessionID: "mer-1", Mergeability: domain.MergeBlocked},
+		{URL: "https://github.com/o/r/pull/2", Number: 2, HeadSHA: observedAutoHeadB, SessionID: "mer-1", Mergeability: domain.MergeBlocked},
+		{URL: "https://github.com/o/r/pull/3", Number: 3, HeadSHA: observedAutoHeadC, SessionID: "mer-1", Mergeability: domain.MergeBlocked},
 	}}
 	launcher := &fakeLauncher{handle: "review-mer-1", alive: true}
 	eng := newEngineForTest(st, fakeSessions{rec: worker, ok: true}, prs, fakeProjects{}, launcher)

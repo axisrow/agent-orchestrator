@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"strings"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
@@ -332,6 +334,61 @@ func (s *Store) SetProjectPermissions(ctx context.Context, id string, permission
 		row.Config.AgentConfig.Permissions = permissions
 		row.Config.Worker.AgentConfig.Permissions = ""
 		row.Config.Orchestrator.AgentConfig.Permissions = ""
+		config, err := marshalProjectConfig(row.Config)
+		if err != nil {
+			return err
+		}
+		rows, err := q.UpdateProjectSettings(ctx, gen.UpdateProjectSettingsParams{ID: domain.ProjectID(id), DisplayName: row.DisplayName, Config: config})
+		updated = rows > 0
+		return err
+	})
+	return row, updated, err
+}
+
+// SetProjectReviewerModel compares the caller's exact config revision and
+// changes one reviewer inside the same serialized storage transaction.
+func (s *Store) SetProjectReviewerModel(ctx context.Context, id string, harness domain.ReviewerHarness, model, expectedRevision string, clearOverride bool) (domain.ProjectRecord, bool, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	var row domain.ProjectRecord
+	var updated bool
+	err := s.inTx(ctx, "set project reviewer model", func(q *gen.Queries) error {
+		stored, err := q.GetProject(ctx, domain.ProjectID(id))
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		row = projectRowFromGen(stored)
+		if !row.ArchivedAt.IsZero() {
+			return nil
+		}
+		if row.Kind.WithDefault() == domain.ProjectKindScratch {
+			return domain.ErrReviewerConfigTarget
+		}
+		// The usual read model degrades damaged JSON to defaults. A focused
+		// mutation must not treat a damaged/unknown config as an empty one.
+		var current domain.ProjectConfig
+		if stored.Config.Valid {
+			dec := json.NewDecoder(strings.NewReader(stored.Config.String))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&current); err != nil {
+				return errors.New("saved project config cannot be safely decoded")
+			}
+			var trailing any
+			if dec.Decode(&trailing) != io.EOF || strings.TrimSpace(stored.Config.String) == "null" {
+				return errors.New("saved project config has invalid trailing data or shape")
+			}
+		}
+		if clearOverride {
+			row.Config, err = current.WithoutInheritedReviewerModel(harness, expectedRevision)
+		} else {
+			row.Config, err = current.WithReviewerModel(harness, model, expectedRevision)
+		}
+		if err != nil {
+			return err
+		}
 		config, err := marshalProjectConfig(row.Config)
 		if err != nil {
 			return err

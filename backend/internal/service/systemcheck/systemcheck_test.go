@@ -562,3 +562,14 @@ func TestCheckGitHubAuth_EmptyHostsIsSignedOut(t *testing.T) {
 		t.Fatalf("unexpected token fallback: %v", runner.argvLog)
 	}
 }
+
+func TestExplicitNativeStartupDoesNotRequireTmux(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("Unix native opt-in")
+	}
+	s := NewWithRuntimeBackend(nil, executableFinderFunc(func(string) (string, error) { t.Fatal("native startup unexpectedly looked up tmux"); return "", nil }), nil, "native")
+	got := s.checkTmux()
+	if got.Required || !got.Satisfied {
+		t.Fatalf("native startup gate=%+v", got)
+	}
+}

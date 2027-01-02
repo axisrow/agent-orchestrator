@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/config"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	agentsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/agent"
@@ -53,10 +54,11 @@ type GitHubAuthTerminalOpener interface {
 
 // Service runs the startup requirements gate.
 type Service struct {
-	harnesses   HarnessCatalog
-	executables ports.ExecutableFinder
-	commands    ports.CommandRunner
-	terminals   GitHubAuthTerminalOpener
+	harnesses      HarnessCatalog
+	executables    ports.ExecutableFinder
+	commands       ports.CommandRunner
+	terminals      GitHubAuthTerminalOpener
+	runtimeBackend config.RuntimeBackend
 }
 
 // SetGitHubAuthTerminalOpener late-binds the shell terminal service, which is
@@ -74,7 +76,12 @@ func New(harnesses HarnessCatalog, executables ports.ExecutableFinder) *Service 
 // NewWithCommandRunner returns a Service that can also verify GitHub CLI
 // credential configuration. The probe never captures token output.
 func NewWithCommandRunner(harnesses HarnessCatalog, executables ports.ExecutableFinder, commands ports.CommandRunner) *Service {
-	return &Service{harnesses: harnesses, executables: executables, commands: commands}
+	return NewWithRuntimeBackend(harnesses, executables, commands, "")
+}
+
+// NewWithRuntimeBackend uses the same boot-time choice as the runtime itself.
+func NewWithRuntimeBackend(harnesses HarnessCatalog, executables ports.ExecutableFinder, commands ports.CommandRunner, backend config.RuntimeBackend) *Service {
+	return &Service{harnesses: harnesses, executables: executables, commands: commands, runtimeBackend: backend}
 }
 
 type executableFinderFunc func(string) (string, error)
@@ -174,6 +181,10 @@ func (s *Service) checkGit() Requirement {
 }
 
 func (s *Service) checkTmux() Requirement {
+	backend, err := config.ResolveRuntimeBackend(runtime.GOOS, s.runtimeBackend)
+	if err != nil {
+		return Requirement{ID: "tmux", Label: "tmux", Required: true, Detail: err.Error()}
+	}
 	if runtime.GOOS == "windows" {
 		// tmux is a macOS/Linux-only requirement: AO uses the built-in ConPTY
 		// terminal runtime on Windows instead, so this always passes there.
@@ -181,6 +192,9 @@ func (s *Service) checkTmux() Requirement {
 			ID: "tmux", Label: "tmux", Satisfied: true, Required: true,
 			Detail: "Not required on Windows — AO uses the built-in ConPTY terminal runtime instead of tmux.",
 		}
+	}
+	if backend == config.RuntimeBackendNative {
+		return Requirement{ID: "tmux", Label: "tmux", Satisfied: true, Required: false, Detail: "Not required for new native PTY sessions. Existing tmux sessions still require tmux."}
 	}
 	configured := strings.TrimSpace(os.Getenv("AO_TMUX_BINARY"))
 	resolution, err := tmuxbin.ResolveWith(configured, os.Executable, s.executables.LookPath)

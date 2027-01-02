@@ -250,3 +250,32 @@ correlated prompt hook. A stop is a separate observation: join it by session,
 runtime and provider-turn fingerprints when the harness supplies those IDs;
 without a matching turn ID, do not treat it as proof the delivery completed.
 These files are not uploaded.
+
+## Local terminal backend (new sessions)
+
+On Linux and macOS, SuperAO uses tmux by default for new workers. Standalone
+shells and shell capabilities requiring deferred start or native lifetime fencing
+remain on the detached native PTY host. `AO_RUNTIME_BACKEND=tmux`
+is the explicit equivalent. `AO_RUNTIME_BACKEND=native` opts into the detached
+PTY host instead. Windows is unchanged and always uses ConPTY; an explicitly
+unsupported backend or misspelled value is rejected at boot. Set the variable
+in the daemon's launch environment before starting it; it is not a per-agent
+setting. The startup and spawn prerequisite gates follow the selected backend.
+
+This setting applies only to **new** worker sessions. An existing unprefixed
+runtime handle always routes to its tmux session, and an existing `ptyhost-v1:`
+handle always routes to its native host. Reattach and restart preserve that
+backend; neither create nor restart silently falls back to another backend.
+If tmux cannot start, install/repair the configured tmux executable or
+explicitly select native for a subsequent daemon boot. No live session is
+migrated by changing this setting.
+
+The existing private/default tmux socket and exact session names remain the
+manual SSH attach path (`tmux attach-session -t =<session-id>` on the default
+socket, or `tmux -L <AO_TMUX_SOCKET_NAME> attach-session -t =<session-id>`
+when configured). The existing ordinary worker read-only SSH relay continues
+to attach the same worker handle through the terminal mux; it does not forward
+input without an explicit grant, but its existing grid negotiation is not a
+strictly passive no-resize view. The separately fenced standalone-shell passive
+route remains native and rejects tmux handles. This default restoration does
+not add a new passive tmux transport or alter existing input authorization.

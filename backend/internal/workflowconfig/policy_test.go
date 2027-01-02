@@ -12,7 +12,7 @@ func policyFixture(t *testing.T, pr uint64) (Current, ProjectPolicy, OverrideSlo
 		t.Fatal(err)
 	}
 	scope := Scope{OwnerID: "owner", ProjectID: "project", Provider: "github", Host: "github.invalid", RepositoryID: "repo-123"}
-	subject := Subject{Scope: scope, PR: pr, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40)}
+	subject := Subject{Scope: scope, PR: pr, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40), TargetBranch: "main"}
 	current := Current{Subject: subject, ProjectRevision: 7, OverrideRevision: 2, RegistryRevision: 3}
 	project := ProjectPolicy{Scope: scope, Revision: current.ProjectRevision, Graph: graph}
 	slot := OverrideSlot{
@@ -87,6 +87,15 @@ func TestResolveRejectsStaleAndForeignPolicy(t *testing.T) {
 		{"foreign host", func(_ *Current, _ *ProjectPolicy, s *OverrideSlot) { s.Subject.Scope.Host = "other.invalid" }},
 		{"stale head", func(c *Current, _ *ProjectPolicy, _ *OverrideSlot) { c.Subject.Head = strings.Repeat("c", 40) }},
 		{"stale base", func(c *Current, _ *ProjectPolicy, _ *OverrideSlot) { c.Subject.Base = strings.Repeat("c", 40) }},
+		{"retarget", func(c *Current, _ *ProjectPolicy, _ *OverrideSlot) { c.Subject.TargetBranch = "release" }},
+		{"missing target", func(c *Current, _ *ProjectPolicy, s *OverrideSlot) {
+			c.Subject.TargetBranch = ""
+			s.Subject = c.Subject
+		}},
+		{"untrimmed target", func(c *Current, _ *ProjectPolicy, s *OverrideSlot) {
+			c.Subject.TargetBranch = " main"
+			s.Subject = c.Subject
+		}},
 		{"mixed hash format", func(c *Current, _ *ProjectPolicy, s *OverrideSlot) {
 			c.Subject.Head = strings.Repeat("a", 64)
 			s.Subject = c.Subject
@@ -150,5 +159,23 @@ func TestPolicyBindingFencesABAAndDistinctNodes(t *testing.T) {
 	fresh, _ := last.BindingForNode("qa")
 	if err != nil || next.MatchesNodeBinding(fresh) {
 		t.Fatalf("registry revision must fence old evidence: %v", err)
+	}
+}
+
+func TestPolicyBindingFencesTargetBranch(t *testing.T) {
+	current, project, slot := policyFixture(t, 13)
+	first, err := Resolve(current, project, slot, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, ok := first.BindingForNode("qa")
+	if !ok || !first.MatchesNodeBinding(old) {
+		t.Fatal("missing initial QA binding")
+	}
+	current.Subject.TargetBranch = "release/stable"
+	slot.Subject = current.Subject
+	retargeted, err := Resolve(current, project, slot, nil)
+	if err != nil || retargeted.Binding().GraphHash != first.Binding().GraphHash || retargeted.MatchesNodeBinding(old) {
+		t.Fatalf("same-head/base retarget must fence old evidence: %v", err)
 	}
 }

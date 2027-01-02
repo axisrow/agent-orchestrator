@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -109,8 +110,9 @@ func (f *fixture) createQA() (domain.SessionID, error) {
 	now := time.Now().UTC()
 	rec, err := f.store.CreateSession(f.ctx, domain.SessionRecord{
 		ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode,
-		Metadata:  domain.SessionMetadata{Branch: "qa/qa-1", WorkspacePath: "/ws/qa"},
-		CreatedAt: now, UpdatedAt: now,
+		ReviewOnly: true,
+		Metadata:   domain.SessionMetadata{Branch: "qa/qa-1", WorkspacePath: "/ws/qa", TaskRole: domain.TaskRoleQA},
+		CreatedAt:  now, UpdatedAt: now,
 	})
 	return rec.ID, err
 }
@@ -127,9 +129,23 @@ func (f *fixture) service(store qasvc.Store, mode qacore.Mode, launcher qasvc.La
 // seedPR makes the worker's PR point at sha, the way the SCM observer writes it.
 func (f *fixture) seedPR(sha string) {
 	f.t.Helper()
-	pr := domain.PullRequest{URL: prURL, SessionID: f.worker, Number: 7, Title: "Add the card", HeadSHA: sha}
+	pr := observedPR(f.worker, sha)
 	if err := f.store.WriteSCMObservation(f.ctx, pr, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
 		f.t.Fatalf("seed PR at %s: %v", sha, err)
+	}
+	// Match the real observer: a provider observation is followed by the
+	// independently persisted successful last-seen cursor.
+	if err := f.store.TouchPRSeen(f.ctx, pr.URL, pr.LastSeenAt); err != nil {
+		f.t.Fatalf("seed PR seen at %s: %v", sha, err)
+	}
+}
+
+func observedPR(worker domain.SessionID, sha string) domain.PullRequest {
+	now := time.Now().UTC()
+	return domain.PullRequest{
+		URL: prURL, SessionID: worker, Number: 7, Title: "Add the card", HeadSHA: sha,
+		Provider: "github", Host: "github.com", Repo: "example/repo", ProviderID: "pr-fixture-7",
+		BaseSHA: oldSHA, Mergeability: domain.MergeBlocked, ObservedAt: now, UpdatedAt: now, LastSeenAt: now,
 	}
 }
 
@@ -183,10 +199,9 @@ func modeFor(source domain.ReviewTriggerSource) qacore.Mode {
 
 var sources = []domain.ReviewTriggerSource{domain.ReviewTriggerManual, domain.ReviewTriggerAuto}
 
-// The review loop keeps the gate closed in both modes: before any review,
-// while a review is running, while changes are requested, and when only an
-// earlier commit was approved.
-func TestTriggerStaysClosedDuringReviewLoop(t *testing.T) {
+// QA starts independently of the review loop in both configured modes:
+// before review, during review, after requested changes, or after a new head.
+func TestTriggerStartsDuringReviewLoop(t *testing.T) {
 	cases := []struct {
 		name string
 		seed func(f *fixture)
@@ -207,10 +222,14 @@ func TestTriggerStaysClosedDuringReviewLoop(t *testing.T) {
 				f := newFixture(t)
 				tc.seed(f)
 				svc := f.service(f.store, modeFor(source), f.launcher)
-				if _, err := svc.Trigger(f.ctx, f.worker, "", source); !errors.Is(err, qasvc.ErrQAGateClosed) {
-					t.Fatalf("trigger err = %v, want ErrQAGateClosed", err)
+				result, err := svc.Trigger(f.ctx, f.worker, "", source)
+				wantSHA := oldSHA
+				if tc.name == "approval left on an earlier commit" {
+					wantSHA = newSHA
 				}
-				f.wantNoPass()
+				if err != nil || !result.Created || result.Run.TargetSHA != wantSHA || f.launcher.count() != 1 {
+					t.Fatalf("parallel trigger = %+v err=%v, want one QA pass at %s", result, err, wantSHA)
+				}
 			})
 		}
 	}
@@ -372,9 +391,9 @@ func TestBlockedPassIsRepeatedByHandOnly(t *testing.T) {
 	})
 }
 
-// A push invalidates the pass recorded for the earlier commit: it is retired,
-// its report is no longer accepted, and the old approval does not open the
-// gate for the new head.
+// A push invalidates the pass recorded for the earlier commit. The old
+// report cannot be accepted, but QA can start for the new eligible head
+// without waiting for its separate code review.
 func TestNewPushInvalidatesPass(t *testing.T) {
 	f := newFixture(t)
 	f.approveHead()
@@ -390,23 +409,19 @@ func TestNewPushInvalidatesPass(t *testing.T) {
 		t.Fatalf("list err=%v prs=%d", err, len(state.PRs))
 	}
 	pr := state.PRs[0]
-	if pr.TargetSHA != newSHA || pr.Run != nil || pr.CanStart || pr.AutoStart {
-		t.Fatalf("new head state = %+v, want no pass and a closed gate", pr)
+	if pr.TargetSHA != newSHA || pr.Run != nil || !pr.CanStart || pr.AutoStart {
+		t.Fatalf("new head state = %+v, want no pass and an eligible manual gate", pr)
 	}
 	if pr.StaleRun == nil || pr.StaleRun.ID != first.Run.ID || pr.StaleRun.Status != domain.ReviewRunFailed || pr.StaleRun.FailureReason != qasvc.FailureSuperseded {
 		t.Fatalf("stale pass = %+v, want the first pass retired as superseded", pr.StaleRun)
-	}
-	if _, err := svc.Trigger(f.ctx, f.worker, "", domain.ReviewTriggerManual); !errors.Is(err, qasvc.ErrQAGateClosed) {
-		t.Fatalf("trigger on the new head before its approval err = %v, want ErrQAGateClosed", err)
 	}
 	if _, err := svc.Submit(f.ctx, f.worker, first.Run.ID, prURL, oldSHA, report(domain.QAVerdictPassed)); !errors.Is(err, qasvc.ErrQAStale) {
 		t.Fatalf("late submit for the old commit err = %v, want ErrQAStale", err)
 	}
 
-	f.seedReview("rev-new", newSHA, domain.ReviewRunComplete, domain.VerdictApproved)
 	second, err := svc.Trigger(f.ctx, f.worker, "", domain.ReviewTriggerManual)
 	if err != nil || !second.Created || second.Run.TargetSHA != newSHA || second.Run.ID == first.Run.ID {
-		t.Fatalf("trigger on the approved new head created=%t run=%+v err=%v, want a new pass for the new commit", second.Created, second.Run, err)
+		t.Fatalf("trigger on the eligible new head created=%t run=%+v err=%v, want a new pass for the new commit", second.Created, second.Run, err)
 	}
 }
 
@@ -529,5 +544,357 @@ func TestUnknownWorker(t *testing.T) {
 	}
 	if _, err := svc.List(f.ctx, "missing"); !errors.Is(err, qasvc.ErrQANotFound) {
 		t.Fatalf("list err = %v, want ErrQANotFound", err)
+	}
+}
+
+type qaStoreWithPRs struct {
+	qasvc.Store
+	prs []domain.PullRequest
+}
+
+func (s *qaStoreWithPRs) ListPRsBySession(context.Context, domain.SessionID) ([]domain.PullRequest, error) {
+	return s.prs, nil
+}
+
+func TestParallelQARejectsIneligibleOrForeignPR(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(*domain.PullRequest)
+		want error
+	}{
+		{"draft", func(p *domain.PullRequest) { p.Draft = true }, qasvc.ErrQAGateClosed},
+		{"closed", func(p *domain.PullRequest) { p.Closed = true }, qasvc.ErrQAGateClosed},
+		{"merged", func(p *domain.PullRequest) { p.Merged = true }, qasvc.ErrQAGateClosed},
+		{"conflict", func(p *domain.PullRequest) { p.Mergeability = domain.MergeConflicting }, qasvc.ErrQAGateClosed},
+		{"unknown", func(p *domain.PullRequest) { p.Mergeability = domain.MergeUnknown }, qasvc.ErrQAGateClosed},
+		{"missing mergeability", func(p *domain.PullRequest) { p.Mergeability = "" }, qasvc.ErrQAGateClosed},
+		{"missing number", func(p *domain.PullRequest) { p.Number = 0 }, qasvc.ErrQAGateClosed},
+		{"weak provider identity", func(p *domain.PullRequest) { p.ProviderID = "" }, qasvc.ErrQAGateClosed},
+		{"missing observer cursor", func(p *domain.PullRequest) { p.LastSeenAt = time.Time{} }, qasvc.ErrQAGateClosed},
+		{"short SHA", func(p *domain.PullRequest) { p.HeadSHA = "abcdef" }, qasvc.ErrQAGateClosed},
+		{"uppercase SHA", func(p *domain.PullRequest) { p.HeadSHA = strings.Repeat("A", 40) }, qasvc.ErrQAGateClosed},
+		{"foreign worker", func(p *domain.PullRequest) { p.SessionID = "other" }, qasvc.ErrQAInvalid},
+	} {
+		for _, source := range sources {
+			t.Run(tc.name+"/"+string(source), func(t *testing.T) {
+				f := newFixture(t)
+				pr := observedPR(f.worker, oldSHA)
+				tc.edit(&pr)
+				store := &qaStoreWithPRs{Store: f.store, prs: []domain.PullRequest{pr}}
+				svc := f.service(store, modeFor(source), f.launcher)
+				if _, err := svc.Trigger(f.ctx, f.worker, prURL, source); !errors.Is(err, tc.want) {
+					t.Fatalf("ineligible trigger err=%v want %v", err, tc.want)
+				}
+				f.wantNoPass()
+			})
+		}
+	}
+}
+
+type shaCheckFunc func(context.Context, domain.SessionRecord, string) (bool, error)
+
+func (f shaCheckFunc) CommitExists(ctx context.Context, worker domain.SessionRecord, sha string) (bool, error) {
+	return f(ctx, worker, sha)
+}
+
+func TestParallelQARechecksHeadAfterCheckoutProbe(t *testing.T) {
+	f := newFixture(t)
+	check := shaCheckFunc(func(_ context.Context, _ domain.SessionRecord, sha string) (bool, error) {
+		if sha != oldSHA {
+			t.Fatalf("unexpected checkout probe %s", sha)
+		}
+		f.seedPR(newSHA)
+		return true, nil
+	})
+	svc := qasvc.New(f.store, qasvc.WithMode(fixedMode(qacore.ModeAuto)), qasvc.WithLauncher(f.launcher), qasvc.WithSHAChecker(check))
+	if _, err := svc.Trigger(f.ctx, f.worker, prURL, domain.ReviewTriggerAuto); !errors.Is(err, qasvc.ErrQAStale) {
+		t.Fatalf("stale checkout probe err=%v, want ErrQAStale", err)
+	}
+	f.wantNoPass()
+}
+
+type qaStoreAfterReserve struct {
+	qasvc.Store
+	after func()
+}
+
+func (s qaStoreAfterReserve) InsertQARun(ctx context.Context, run domain.QARun) error {
+	if err := s.Store.InsertQARun(ctx, run); err != nil {
+		return err
+	}
+	s.after()
+	return nil
+}
+
+func TestParallelQARechecksHeadAfterDurableReservation(t *testing.T) {
+	f := newFixture(t)
+	store := qaStoreAfterReserve{Store: f.store, after: func() { f.seedPR(newSHA) }}
+	svc := f.service(store, qacore.ModeManual, f.launcher)
+	if _, err := svc.Trigger(f.ctx, f.worker, prURL, domain.ReviewTriggerManual); !errors.Is(err, qasvc.ErrQAStale) {
+		t.Fatalf("stale reserved trigger err=%v, want ErrQAStale", err)
+	}
+	runs := runsOf(t, f.store, f.worker)
+	if len(runs) != 1 || runs[0].Status != domain.ReviewRunFailed ||
+		runs[0].FailureReason != qasvc.FailureSuperseded || f.launcher.count() != 0 {
+		t.Fatalf("stale reservation launched or remained active: %+v launches=%d", runs, f.launcher.count())
+	}
+}
+
+func TestParallelQASubmitDoesNotGrantReviewApproval(t *testing.T) {
+	f := newFixture(t)
+	svc := f.service(f.store, qacore.ModeAuto, f.launcher)
+	pass, err := svc.Trigger(f.ctx, f.worker, prURL, domain.ReviewTriggerAuto)
+	if err != nil {
+		t.Fatal(err)
+	}
+	qa, err := svc.Submit(f.ctx, f.worker, pass.Run.ID, prURL, oldSHA, report(domain.QAVerdictPassed))
+	if err != nil || qa.Verdict != domain.QAVerdictPassed {
+		t.Fatalf("QA result=%+v err=%v", qa, err)
+	}
+	reviews, err := f.store.ListReviewRunsBySession(f.ctx, f.worker)
+	if err != nil || len(reviews) != 0 {
+		t.Fatalf("QA manufactured review approval/runs: %+v err=%v", reviews, err)
+	}
+}
+
+func TestParallelQASubmitRejectsCurrentIneligibleTarget(t *testing.T) {
+	f := newFixture(t)
+	pr := observedPR(f.worker, oldSHA)
+	store := &qaStoreWithPRs{Store: f.store, prs: []domain.PullRequest{pr}}
+	svc := f.service(store, qacore.ModeManual, f.launcher)
+	pass, err := svc.Trigger(f.ctx, f.worker, prURL, domain.ReviewTriggerManual)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.prs[0].Mergeability = domain.MergeConflicting
+	if _, err := svc.Submit(f.ctx, f.worker, pass.Run.ID, prURL, oldSHA, report(domain.QAVerdictPassed)); !errors.Is(err, qasvc.ErrQAGateClosed) {
+		t.Fatalf("ineligible same-head report err=%v", err)
+	}
+	run, _, err := f.store.GetQARun(f.ctx, pass.Run.ID)
+	if err != nil || run.Status != domain.ReviewRunRunning || run.Verdict != "" {
+		t.Fatalf("ineligible report mutated stored pass: %+v err=%v", run, err)
+	}
+}
+
+type qaStoreWithSessionRewrite struct {
+	qasvc.Store
+	rewrite func(domain.SessionRecord) domain.SessionRecord
+}
+
+func (s qaStoreWithSessionRewrite) GetSession(ctx context.Context, id domain.SessionID) (domain.SessionRecord, bool, error) {
+	rec, found, err := s.Store.GetSession(ctx, id)
+	if err == nil && found {
+		rec = s.rewrite(rec)
+	}
+	return rec, found, err
+}
+
+func TestParallelQARechecksProjectAfterCheckoutProof(t *testing.T) {
+	f := newFixture(t)
+	changed := false
+	store := qaStoreWithSessionRewrite{Store: f.store, rewrite: func(rec domain.SessionRecord) domain.SessionRecord {
+		if changed && rec.ID == f.worker {
+			rec.ProjectID = "another-project"
+		}
+		return rec
+	}}
+	check := shaCheckFunc(func(context.Context, domain.SessionRecord, string) (bool, error) {
+		changed = true
+		return true, nil
+	})
+	svc := qasvc.New(store, qasvc.WithMode(fixedMode(qacore.ModeManual)), qasvc.WithLauncher(f.launcher), qasvc.WithSHAChecker(check))
+	if _, err := svc.Trigger(f.ctx, f.worker, prURL, domain.ReviewTriggerManual); !errors.Is(err, qasvc.ErrQAStale) {
+		t.Fatalf("changed project err=%v, want ErrQAStale", err)
+	}
+	f.wantNoPass()
+}
+
+func TestParallelQASubmitRejectsForeignLinkedSessionProject(t *testing.T) {
+	f := newFixture(t)
+	var foreign domain.SessionID
+	store := qaStoreWithSessionRewrite{Store: f.store, rewrite: func(rec domain.SessionRecord) domain.SessionRecord {
+		if rec.ID == foreign {
+			rec.ProjectID = "another-project"
+		}
+		return rec
+	}}
+	svc := f.service(store, qacore.ModeManual, f.launcher)
+	pass, err := svc.Trigger(f.ctx, f.worker, prURL, domain.ReviewTriggerManual)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreign = pass.Run.QASessionID
+	if _, err := svc.Submit(f.ctx, f.worker, pass.Run.ID, prURL, oldSHA, report(domain.QAVerdictPassed)); !errors.Is(err, qasvc.ErrQAInvalid) {
+		t.Fatalf("foreign QA session report err=%v", err)
+	}
+	run, _, err := f.store.GetQARun(f.ctx, pass.Run.ID)
+	if err != nil || run.Status != domain.ReviewRunRunning || run.Verdict != "" {
+		t.Fatalf("foreign QA session report mutated pass: %+v err=%v", run, err)
+	}
+}
+
+type qaStoreAfterComplete struct {
+	qasvc.Store
+	after func()
+}
+
+func (s qaStoreAfterComplete) CompleteQARun(ctx context.Context, id string, verdict domain.QAVerdict, scenarios []domain.QAScenario, endedAt time.Time) (bool, error) {
+	ok, err := s.Store.CompleteQARun(ctx, id, verdict, scenarios, endedAt)
+	if err == nil && ok {
+		s.after()
+	}
+	return ok, err
+}
+
+func TestParallelQASubmitRechecksCurrentHeadAfterResultCAS(t *testing.T) {
+	f := newFixture(t)
+	store := qaStoreAfterComplete{Store: f.store, after: func() { f.seedPR(newSHA) }}
+	svc := f.service(store, qacore.ModeManual, f.launcher)
+	pass, err := svc.Trigger(f.ctx, f.worker, prURL, domain.ReviewTriggerManual)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Submit(f.ctx, f.worker, pass.Run.ID, prURL, oldSHA, report(domain.QAVerdictPassed)); !errors.Is(err, qasvc.ErrQAStale) {
+		t.Fatalf("head change during result CAS err=%v, want ErrQAStale", err)
+	}
+	got, err := svc.List(f.ctx, f.worker)
+	if err != nil || len(got.PRs) != 1 || got.PRs[0].TargetSHA != newSHA ||
+		got.PRs[0].Run != nil || got.PRs[0].StaleRun == nil || got.PRs[0].StaleRun.TargetSHA != oldSHA {
+		t.Fatalf("old result not historical for new head: %+v err=%v", got, err)
+	}
+}
+
+func TestParallelQARechecksProviderIdentityAndCursorAfterCheckoutProof(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(*domain.PullRequest)
+	}{
+		{"provider identity changed", func(p *domain.PullRequest) { p.ProviderID = "another-id" }},
+		{"base changed", func(p *domain.PullRequest) { p.BaseSHA = newSHA }},
+		{"cursor regressed", func(p *domain.PullRequest) { p.LastSeenAt = p.LastSeenAt.Add(-time.Hour) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			store := &qaStoreWithPRs{Store: f.store, prs: []domain.PullRequest{observedPR(f.worker, oldSHA)}}
+			check := shaCheckFunc(func(context.Context, domain.SessionRecord, string) (bool, error) {
+				tc.edit(&store.prs[0])
+				return true, nil
+			})
+			svc := qasvc.New(store, qasvc.WithMode(fixedMode(qacore.ModeAuto)), qasvc.WithLauncher(f.launcher), qasvc.WithSHAChecker(check))
+			if _, err := svc.Trigger(f.ctx, f.worker, prURL, domain.ReviewTriggerAuto); !errors.Is(err, qasvc.ErrQAStale) {
+				t.Fatalf("changed observation err=%v, want ErrQAStale", err)
+			}
+			f.wantNoPass()
+		})
+	}
+}
+
+func TestUnverifiedHeadDoesNotRetireCanonicalRunningQA(t *testing.T) {
+	f := newFixture(t)
+	head := strings.Repeat("a", 40)
+	pr := observedPR(f.worker, head)
+	store := &qaStoreWithPRs{Store: f.store, prs: []domain.PullRequest{pr}}
+	svc := f.service(store, qacore.ModeAuto, f.launcher)
+	pass, err := svc.Trigger(f.ctx, f.worker, prURL, domain.ReviewTriggerAuto)
+	if err != nil || !pass.Created {
+		t.Fatalf("canonical first pass: %+v %v", pass, err)
+	}
+	for _, invalidHead := range []string{strings.ToUpper(head), strings.Repeat("g", 40), ""} {
+		store.prs[0].HeadSHA = invalidHead
+		if _, err := svc.List(f.ctx, f.worker); err != nil {
+			t.Fatal(err)
+		}
+		run, _, err := f.store.GetQARun(f.ctx, pass.Run.ID)
+		if err != nil || run.Status != domain.ReviewRunRunning {
+			t.Fatalf("unverified head %q retired active canonical pass: %+v %v", invalidHead, run, err)
+		}
+		if _, err := svc.Trigger(f.ctx, f.worker, prURL, domain.ReviewTriggerAuto); !errors.Is(err, qasvc.ErrQAGateClosed) {
+			t.Fatalf("unverified head trigger err=%v", err)
+		}
+	}
+	store.prs[0].HeadSHA = head
+	again, err := svc.Trigger(f.ctx, f.worker, prURL, domain.ReviewTriggerAuto)
+	if err != nil || again.Created || again.Run.ID != pass.Run.ID || f.launcher.count() != 1 {
+		t.Fatalf("canonical alias recovery duplicated QA: %+v err=%v launches=%d", again, err, f.launcher.count())
+	}
+}
+
+func TestVerifiedNewHeadRetiresQAWhileDraftOrConflicted(t *testing.T) {
+	for _, mode := range []string{"draft", "conflict"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newFixture(t)
+			store := &qaStoreWithPRs{Store: f.store, prs: []domain.PullRequest{observedPR(f.worker, oldSHA)}}
+			svc := f.service(store, qacore.ModeAuto, f.launcher)
+			pass, err := svc.Trigger(f.ctx, f.worker, prURL, domain.ReviewTriggerAuto)
+			if err != nil {
+				t.Fatal(err)
+			}
+			store.prs[0].HeadSHA = newSHA
+			if mode == "draft" {
+				store.prs[0].Draft = true
+			} else {
+				store.prs[0].Mergeability = domain.MergeConflicting
+			}
+			if _, err := svc.List(f.ctx, f.worker); err != nil {
+				t.Fatal(err)
+			}
+			run, _, err := f.store.GetQARun(f.ctx, pass.Run.ID)
+			if err != nil || run.Status != domain.ReviewRunFailed || run.FailureReason != qasvc.FailureSuperseded {
+				t.Fatalf("verified new head did not retire old pass: %+v %v", run, err)
+			}
+			if _, err := svc.Trigger(f.ctx, f.worker, prURL, domain.ReviewTriggerAuto); !errors.Is(err, qasvc.ErrQAGateClosed) || f.launcher.count() != 1 {
+				t.Fatalf("ineligible new head launched QA: %v count=%d", err, f.launcher.count())
+			}
+			if _, err := svc.Submit(f.ctx, f.worker, pass.Run.ID, prURL, oldSHA, report(domain.QAVerdictPassed)); !errors.Is(err, qasvc.ErrQAStale) {
+				t.Fatalf("old head report err=%v want stale", err)
+			}
+		})
+	}
+}
+
+func TestParallelQASubmitRequiresPersistedReviewOnlyQARole(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		reviewOnly bool
+		role       domain.TaskRole
+		wantOK     bool
+	}{
+		{"ordinary implementation", false, "", false},
+		{"QA role without review-only", false, domain.TaskRoleQA, false},
+		{"review-only without QA role", true, "", false},
+		{"genuine QA", true, domain.TaskRoleQA, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			now := time.Now().UTC()
+			linked, err := f.store.CreateSession(f.ctx, domain.SessionRecord{
+				ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode,
+				ReviewOnly: tc.reviewOnly, Metadata: domain.SessionMetadata{Branch: "qa/qa-1", WorkspacePath: "/ws/qa", TaskRole: tc.role},
+				CreatedAt: now, UpdatedAt: now,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.launcher.spawn = func(domain.QARun) domain.SessionID { return linked.ID }
+			svc := f.service(f.store, qacore.ModeManual, f.launcher)
+			pass, err := svc.Trigger(f.ctx, f.worker, prURL, domain.ReviewTriggerManual)
+			if err != nil || pass.Run.QASessionID != linked.ID {
+				t.Fatalf("linked pass %+v err=%v", pass, err)
+			}
+			res, err := svc.Submit(f.ctx, f.worker, pass.Run.ID, prURL, oldSHA, report(domain.QAVerdictPassed))
+			if tc.wantOK {
+				if err != nil || res.Verdict != domain.QAVerdictPassed {
+					t.Fatalf("genuine QA report %+v err=%v", res, err)
+				}
+				return
+			}
+			if !errors.Is(err, qasvc.ErrQAInvalid) {
+				t.Fatalf("non-QA linked report err=%v", err)
+			}
+			run, _, err := f.store.GetQARun(f.ctx, pass.Run.ID)
+			if err != nil || run.Status != domain.ReviewRunRunning || run.Verdict != "" {
+				t.Fatalf("invalid linked report mutated pass: %+v err=%v", run, err)
+			}
+		})
 	}
 }

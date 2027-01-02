@@ -746,6 +746,15 @@ func (s *Service) TriggerAuto(ctx context.Context, workerID domain.SessionID, ha
 	return s.triggerWithOptions(ctx, workerID, reviewcore.TriggerOptions{Harness: harness, Source: domain.ReviewTriggerAuto})
 }
 
+// TriggerAutoObserved reuses the normal automatic review path, scoped to the
+// exact verified persisted PR head. The engine rechecks it under its worker lock.
+func (s *Service) TriggerAutoObserved(ctx context.Context, workerID domain.SessionID, harness domain.ReviewerHarness, prURL, head string) (reviewcore.TriggerResult, error) {
+	if prURL == "" || strings.TrimSpace(prURL) != prURL || !reviewcore.ValidImmutableHead(head) {
+		return reviewcore.TriggerResult{SkipReason: "observed_head_unverified"}, nil
+	}
+	return s.triggerWithOptions(ctx, workerID, reviewcore.TriggerOptions{Harness: harness, Source: domain.ReviewTriggerAuto, PRURL: prURL, ObservedHeadSHA: head})
+}
+
 // TriggerAutoPush starts a daemon-initiated review pass for a worker the
 // daemon observed pushing. localHeads maps source branch to the pushed remote
 // tip so the pass plans against the pushed head without waiting for the SCM

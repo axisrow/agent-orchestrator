@@ -47,8 +47,8 @@ func TestParseCanonicalHash(t *testing.T) {
 }
 
 func TestParseRejectsInvalidConfig(t *testing.T) {
-	replace := func(old, new string) string {
-		return strings.Replace(validConfig, old, new, 1)
+	replace := func(old, replacement string) string {
+		return strings.Replace(validConfig, old, replacement, 1)
 	}
 	tests := []struct {
 		name, input, reason string

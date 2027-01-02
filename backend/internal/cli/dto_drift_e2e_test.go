@@ -330,3 +330,10 @@ func TestE2E_SpawnAndProjectAddDTORoundTrip(t *testing.T) {
 func (f *fakeProjectManager) SetPermissions(_ context.Context, id domain.ProjectID, in projectsvc.SetPermissionsInput) (projectsvc.Project, error) {
 	return projectsvc.Project{ID: id, Config: &domain.ProjectConfig{AgentConfig: domain.AgentConfig{Permissions: in.Permissions}}}, nil
 }
+
+func (f *fakeProjectManager) GetReviewerModel(context.Context, domain.ProjectID) (projectsvc.ReviewerModelStatus, error) {
+	return projectsvc.ReviewerModelStatus{}, nil
+}
+func (f *fakeProjectManager) SetReviewerModel(context.Context, domain.ProjectID, projectsvc.SetReviewerModelInput) (projectsvc.ReviewerModelStatus, error) {
+	return projectsvc.ReviewerModelStatus{}, nil
+}

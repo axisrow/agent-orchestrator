@@ -1357,6 +1357,14 @@ func (c *conversation) emit(event ports.ChatEvent) {
 		return
 	}
 	if c.proc != nil && c.proc.terminate != nil {
+		// A ready completion must win over a closing channel, not a random select.
+		if event.Kind == ports.ChatEventTurnCompleted {
+			select {
+			case c.events <- event:
+				return
+			default:
+			}
+		}
 		// Host-journaled frames must reach durable projection; dropping one here
 		// would make a successful replay look exactly-once while losing content.
 		select {
