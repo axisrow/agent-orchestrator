@@ -63,6 +63,7 @@ type fakeStore struct {
 	getProjectErr                      error
 	getSessionErr                      error
 	updateSessionErr                   error
+	retainSpawnOwnerErr                error
 	hibernationCASConflicts            int
 	updateBrowserCapabilityVerifierErr error
 	deletePrepErr                      error
@@ -196,6 +197,32 @@ func (f *fakeStore) UpdateSession(_ context.Context, rec domain.SessionRecord) e
 	f.sessions[rec.ID] = rec
 	return nil
 }
+func (f *fakeStore) RetainUnconfirmedSpawnOwner(_ context.Context, rec domain.SessionRecord, metadata domain.SessionMetadata) (bool, error) {
+	if f.retainSpawnOwnerErr != nil {
+		return false, f.retainSpawnOwnerErr
+	}
+	current, ok := f.sessions[rec.ID]
+	matches := func(old, next string) bool { return old == "" || old == next }
+	if !ok || !current.CreatedAt.Equal(rec.CreatedAt) || current.IsTerminated || current.IsTaskPreparation ||
+		domain.NormalizeSessionMode(current.Mode) != domain.SessionModeTUI || current.Activity.State == domain.ActivityExited ||
+		current.Metadata.RuntimeReleasedLaunchID != "" || current.Metadata.ProviderConversationID != "" ||
+		current.Metadata.ControllerGeneration != "" ||
+		!matches(current.Metadata.Branch, metadata.Branch) ||
+		!matches(current.Metadata.WorkspacePath, metadata.WorkspacePath) ||
+		!matches(current.Metadata.WorkspaceRepoPath, metadata.WorkspaceRepoPath) ||
+		!matches(current.Metadata.RuntimeHandleID, metadata.RuntimeHandleID) ||
+		!matches(current.Metadata.RuntimeLaunchID, metadata.RuntimeLaunchID) {
+		return false, nil
+	}
+	current.Metadata.Branch = metadata.Branch
+	current.Metadata.WorkspacePath = metadata.WorkspacePath
+	current.Metadata.WorkspaceRepoPath = metadata.WorkspaceRepoPath
+	current.Metadata.RuntimeHandleID = metadata.RuntimeHandleID
+	current.Metadata.RuntimeLaunchID = metadata.RuntimeLaunchID
+	f.sessions[rec.ID] = current
+	return true, nil
+}
+
 func (f *fakeStore) SetSessionHibernated(_ context.Context, id domain.SessionID, revision int64, at *time.Time) (bool, error) {
 	rec, ok := f.sessions[id]
 	if !ok || rec.Revision != revision || rec.IsTerminated {
@@ -3575,7 +3602,7 @@ func (m *cancelOnDeliverMessenger) Send(context.Context, domain.SessionID, strin
 	return context.DeadlineExceeded
 }
 
-func TestSpawn_RollbackGivesEachCleanupStepAFreshDeadline(t *testing.T) {
+func TestSpawn_RollbackUnconfirmedRuntimeDeadlinePreservesResources(t *testing.T) {
 	previousBudget := spawnRollbackBudget
 	spawnRollbackBudget = 10 * time.Millisecond
 	t.Cleanup(func() { spawnRollbackBudget = previousBudget })
@@ -3600,6 +3627,43 @@ func TestSpawn_RollbackGivesEachCleanupStepAFreshDeadline(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, ErrSpawnDeliverPrompt) {
 		t.Fatalf("Spawn err = %v, want prompt delivery deadline", err)
 	}
+	if rt.destroyed != 1 || ws.destroyed != 0 || ws.projectDestroyed != 0 {
+		t.Fatalf("runtime stops=%d workspace destroys=%d project destroys=%d; want 1/0/0", rt.destroyed, ws.destroyed, ws.projectDestroyed)
+	}
+	if rec := st.sessions["mer-1"]; rec.IsTerminated || rec.RuntimeReleased() ||
+		rec.Metadata.RuntimeHandleID != "h1" || rec.Metadata.RuntimeLaunchID == "" || rec.Metadata.WorkspacePath == "" {
+		t.Fatalf("unconfirmed stop lost owner: %+v", rec)
+	}
+	if !strings.Contains(err.Error(), "runtime teardown unconfirmed") {
+		t.Fatalf("Spawn err = %v, missing rollback uncertainty", err)
+	}
+}
+
+func TestSpawn_RollbackGivesEachCleanupStepAFreshDeadline(t *testing.T) {
+	previousBudget := spawnRollbackBudget
+	spawnRollbackBudget = 10 * time.Millisecond
+	t.Cleanup(func() { spawnRollbackBudget = previousBudget })
+
+	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Config: testRoleAgents()}
+	rt := &fakeRuntime{}
+	ws := &fakeWorkspace{}
+	agent := &recordingAgent{}
+	spawnCtx, cancel := context.WithCancel(context.Background())
+	m := New(Deps{
+		Runtime:   rt,
+		Agents:    singleAgent{agent: afterStartAgent{recordingAgent: agent}},
+		Workspace: ws,
+		Store:     st,
+		Messenger: &cancelOnDeliverMessenger{cancel: cancel},
+		Lifecycle: &fakeLCM{store: st},
+		LookPath:  func(string) (string, error) { return "/bin/true", nil },
+	})
+
+	_, _, _, err := m.Spawn(spawnCtx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Prompt: "fix the button"})
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, ErrSpawnDeliverPrompt) {
+		t.Fatalf("Spawn err = %v, want prompt delivery deadline", err)
+	}
 	if ws.destroyed != 1 {
 		t.Fatalf("workspace destroyed = %d, want 1", ws.destroyed)
 	}
@@ -3607,7 +3671,7 @@ func TestSpawn_RollbackGivesEachCleanupStepAFreshDeadline(t *testing.T) {
 		t.Fatalf("workspace cleanup inherited exhausted runtime deadline: %v", ws.destroyCtxErr)
 	}
 	if !st.sessions["mer-1"].IsTerminated {
-		t.Fatal("session row was not terminated after an earlier cleanup exhausted its deadline")
+		t.Fatal("session row was not terminated after confirmed cleanup with a canceled caller")
 	}
 }
 
@@ -3866,6 +3930,169 @@ func TestSpawn_AfterStartPromptFailureCleansUpSpawn(t *testing.T) {
 	}
 	if rec := st.sessions["mer-1"]; rec.Metadata.WorkspacePath != "" || rec.Metadata.Branch != "" || rec.Metadata.RuntimeHandleID != "" {
 		t.Fatalf("failed prompt delivery kept stale launch metadata: %#v", rec.Metadata)
+	}
+}
+
+type rejectInitialSpawnCommitLCM struct {
+	*fakeLCM
+	commitErr error
+}
+
+func (l *rejectInitialSpawnCommitLCM) MarkSpawned(context.Context, domain.SessionID, domain.SessionMetadata) error {
+	return l.commitErr
+}
+
+type rejectAutomationSpawnUpdateStore struct {
+	*fakeStore
+	commitErr error
+}
+
+func (s *rejectAutomationSpawnUpdateStore) UpdateSession(ctx context.Context, rec domain.SessionRecord) error {
+	if rec.AutomationRunID != nil && rec.Metadata.RuntimeLaunchID != "" {
+		return s.commitErr
+	}
+	return s.fakeStore.UpdateSession(ctx, rec)
+}
+
+func TestSpawn_UnconfirmedRollbackRetainsPossibleOwner(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		rejectMarkSpawned      bool
+		rejectAutomationUpdate bool
+		retainErr              error
+	}{
+		{name: "after-start prompt failure"},
+		{name: "MarkSpawned write failure", rejectMarkSpawned: true},
+		{name: "automation ownership write failure", rejectAutomationUpdate: true},
+		{name: "ownership persistence unavailable", rejectMarkSpawned: true, retainErr: errors.New("retention unavailable")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newFakeStore()
+			st.projects["mer"] = domain.ProjectRecord{ID: "mer", Config: testRoleAgents()}
+			st.retainSpawnOwnerErr = tc.retainErr
+			stopErr := errors.New("runtime teardown timed out; host may still be alive")
+			startErr := errors.New("start commit or prompt delivery failed")
+			rt := &fakeRuntime{destroyErr: stopErr}
+			ws := &fakeWorkspace{}
+			lcm := &fakeLCM{store: st}
+			deps := Deps{Runtime: rt, Agents: singleAgent{agent: afterStartAgent{recordingAgent: &recordingAgent{}}},
+				Workspace: ws, Store: st, Messenger: &fakeMessenger{err: startErr}, Lifecycle: lcm,
+				LookPath: func(string) (string, error) { return "/bin/true", nil }}
+			cfg := ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, IssueID: "github:mer/demo#1", Prompt: "do it"}
+			if tc.rejectMarkSpawned {
+				deps.Lifecycle = &rejectInitialSpawnCommitLCM{fakeLCM: lcm, commitErr: startErr}
+			}
+			if tc.rejectAutomationUpdate {
+				deps.Store = &rejectAutomationSpawnUpdateStore{fakeStore: st, commitErr: startErr}
+				run := domain.AutomationRunID("run-1")
+				cfg.AutomationRunID = &run
+			}
+			m := New(deps)
+			_, _, _, err := m.Spawn(ctx, cfg)
+			if err == nil || !strings.Contains(err.Error(), "runtime teardown unconfirmed") ||
+				!strings.Contains(err.Error(), startErr.Error()) || !strings.Contains(err.Error(), stopErr.Error()) {
+				t.Fatalf("Spawn err = %v, want both start and stop failures", err)
+			}
+			if rt.created != 1 || rt.destroyed != 1 || ws.destroyed != 0 || ws.projectDestroyed != 0 || lcm.terminated["mer-1"] != 0 {
+				t.Fatalf("unexpected rollback create=%d stop=%d workspace=%d project=%d terminated=%v",
+					rt.created, rt.destroyed, ws.destroyed, ws.projectDestroyed, lcm.terminated)
+			}
+			rec, ok := st.sessions["mer-1"]
+			if !ok || rec.IsTerminated || rec.RuntimeReleased() || rec.IssueID != cfg.IssueID || rec.AutomationLaunchCompleted || rec.ClientRequestCommitted {
+				t.Fatalf("uncertain spawn falsely lost/settled owner: found=%v record=%+v", ok, rec)
+			}
+			if tc.retainErr != nil {
+				if !errors.Is(err, ErrSpawnRuntimeStopUnconfirmed) || !strings.Contains(err.Error(), tc.retainErr.Error()) {
+					t.Fatalf("missing explicit retention failure: %v", err)
+				}
+				// The automation scheduler's next rollback invokes Kill.
+				// That must not mistake the unretained seed for an absent
+				// runtime, archive it, or remove its worktree.
+				if _, killErr := m.Kill(ctx, rec.ID); !errors.Is(killErr, ErrSpawnRuntimeStopUnconfirmed) {
+					t.Fatalf("Kill = %v, want exact uncertainty hold", killErr)
+				}
+				if checkErr := m.checkSessionHealth(ctx, rec); !errors.Is(checkErr, ErrSpawnRuntimeStopUnconfirmed) {
+					t.Fatalf("startup = %v, want uncertainty hold", checkErr)
+				}
+				current, found := st.sessions[rec.ID]
+				if !found || current.IsTerminated || current.ProvisionAttempts != nil ||
+					rt.destroyed != 1 || ws.destroyed != 0 || lcm.terminated[rec.ID] != 0 {
+					t.Fatalf("unretained ownership was retired: found=%v record=%+v", found, current)
+				}
+				return // no durable claim when the store refused the retention write
+			}
+			if rec.Metadata.RuntimeHandleID != "h1" || rec.Metadata.RuntimeLaunchID == "" ||
+				rec.Metadata.WorkspacePath == "" || rec.Metadata.Branch == "" || !rec.LaunchClaimed() {
+				t.Fatalf("possible owner not retained: %+v", rec.Metadata)
+			}
+			// Simulate startup using the preserved row and the exact still-live
+			// fake runtime: no new Create, seed deletion or workspace cleanup.
+			if err := m.checkSessionHealth(ctx, rec); err != nil {
+				t.Fatalf("startup check: %v", err)
+			}
+			if rt.created != 1 || ws.destroyed != 0 || st.sessions[rec.ID].IsTerminated {
+				t.Fatal("startup changed preserved runtime ownership")
+			}
+		})
+	}
+}
+
+func TestUnretainedSpawnOwnerGuardIsExact(t *testing.T) {
+	m, st, rt, _ := newManager()
+	birth := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
+	st.retainSpawnOwnerErr = errors.New("retention unavailable")
+	rt.destroyErr = errors.New("stop unconfirmed")
+	recA := domain.SessionRecord{ID: "s", CreatedAt: birth, Mode: domain.SessionModeTUI}
+	ownerA := domain.SessionMetadata{RuntimeHandleID: "hA", RuntimeLaunchID: "LA", Branch: "b", WorkspacePath: "/ws"}
+	if err := m.stopFailedSpawnRuntime(ctx, recA, ownerA, ports.RuntimeHandle{ID: "hA"}); !errors.Is(err, ErrSpawnRuntimeStopUnconfirmed) {
+		t.Fatalf("first uncertain launch: %v", err)
+	}
+	if !m.unretainedSpawnOwnerBlocks(recA.ID, recA, true) || !m.unretainedSpawnOwnerBlocks(recA.ID, domain.SessionRecord{}, false) {
+		t.Fatal("missing durable owner escaped the hold")
+	}
+	recB := recA
+	recB.CreatedAt = birth.Add(time.Second)
+	if m.unretainedSpawnOwnerBlocks(recB.ID, recB, true) {
+		t.Fatal("new row birth inherited a stale hold")
+	}
+	ownerB := ownerA
+	ownerB.RuntimeHandleID, ownerB.RuntimeLaunchID = "hB", "LB"
+	if err := m.stopFailedSpawnRuntime(ctx, recB, ownerB, ports.RuntimeHandle{ID: "hB"}); !errors.Is(err, ErrSpawnRuntimeStopUnconfirmed) {
+		t.Fatalf("second uncertain launch: %v", err)
+	}
+	if !m.unretainedSpawnOwnerBlocks(recB.ID, recB, true) {
+		t.Fatal("second unretained launch hidden by reused session ID")
+	}
+	recA.Metadata = ownerA
+	if m.unretainedSpawnOwnerBlocks(recA.ID, recA, true) {
+		t.Fatal("exact earlier durable owner could not be addressed")
+	}
+	m.confirmUnretainedSpawnStopped(recA)
+	if !m.unretainedSpawnOwnerBlocks(recB.ID, recB, true) || !m.hasUnretainedSpawnOwner(recB.ID) {
+		t.Fatal("positive stop of earlier birth discarded later hold")
+	}
+	recB.Metadata = ownerB
+	if m.unretainedSpawnOwnerBlocks(recB.ID, recB, true) {
+		t.Fatal("exact durable owner could not be addressed by normal Kill")
+	}
+	// Even a second uncertain launch of this same row birth must block
+	// cleanup of the first owner's workspace until independently settled.
+	ownerC := ownerB
+	ownerC.RuntimeHandleID, ownerC.RuntimeLaunchID = "hC", "LC"
+	if err := m.stopFailedSpawnRuntime(ctx, recB, ownerC, ports.RuntimeHandle{ID: "hC"}); !errors.Is(err, ErrSpawnRuntimeStopUnconfirmed) {
+		t.Fatalf("third uncertain launch: %v", err)
+	}
+	if !m.unretainedSpawnOwnerBlocks(recB.ID, recB, true) {
+		t.Fatal("another launch of the same row birth was lost")
+	}
+	m.confirmUnretainedSpawnStopped(recB)
+	if !m.unretainedSpawnOwnerBlocks(recB.ID, recB, true) {
+		t.Fatal("earlier launch's stop discharged another possible owner")
+	}
+	recB.Metadata = ownerC
+	m.confirmUnretainedSpawnStopped(recB)
+	if m.hasUnretainedSpawnOwner(recB.ID) {
+		t.Fatal("positive exact stops did not clear the local holds")
 	}
 }
 
