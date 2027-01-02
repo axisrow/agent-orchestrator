@@ -20,7 +20,7 @@ func TestEndpointCredentialDoesNotEnterPaneCommand(t *testing.T) {
 			dir := t.TempDir()
 			t.Setenv("TMPDIR", dir)
 			var child *exec.Cmd
-			err := runPane(t.Context(), cfg, func(command string) error {
+			err := runPane(t.Context(), cfg, "/bin/sh", func(command string) error {
 				if strings.Contains(command, "fixture") {
 					t.Fatal("secret in argv")
 				}

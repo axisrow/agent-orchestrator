@@ -240,6 +240,9 @@ type RuntimeConfig struct {
 	WorkspacePath string
 	Argv          []string
 	Env           map[string]string
+	// StandaloneLifetime is an opaque non-secret fence for an ordinary shell.
+	// It is runtime metadata only, never exported to the shell or an agent.
+	StandaloneLifetime string
 	// ExitOnCommandCompletion prevents a recovery shell after Argv exits.
 	// User shell terminals and trusted command terminals enable it; it does
 	// not determine whether a terminal survives an app launch. Agent runtimes
@@ -428,20 +431,22 @@ type Workspace interface {
 }
 
 // WorkspaceDefaultBranchRefresher is an optional capability for Git-backed
-// workspaces. Resolution is local-only so callers can retain the canonical ref
-// even when the subsequent best-effort network refresh fails.
+// workspaces. Resolution may already fetch an automatic default. Otherwise
+// callers retain the canonical ref even if the best-effort refresh fails.
 type WorkspaceDefaultBranchRefresher interface {
 	ResolveDefaultBranch(ctx context.Context, repoPath, configuredBranch string) (WorkspaceDefaultBranch, error)
 	FetchDefaultBranch(ctx context.Context, repoPath string, target WorkspaceDefaultBranch) error
 }
 
-// WorkspaceDefaultBranch is a locally resolved default-branch target. BaseRef
+// WorkspaceDefaultBranch is a resolved default-branch target. BaseRef
 // is canonical (for example refs/remotes/upstream/main), so materialization
 // never has to reconstruct the remote decision from an ambiguous slash.
 type WorkspaceDefaultBranch struct {
 	Remote  string
 	Branch  string
 	BaseRef string
+	// Fetched is true only when this resolution successfully refreshed BaseRef.
+	Fetched bool
 }
 
 // WorkspaceObserver is an optional read-only capability implemented by

@@ -1481,6 +1481,9 @@ func TestResolveDefaultBranchBoundsStalledRemoteLookup(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > 9*time.Second {
 		t.Fatalf("resolve took %s; the remote lookup must be bounded by its own budget", elapsed)
 	}
+	if target.Fetched {
+		t.Fatal("cached resolution must still allow a best-effort fetch")
+	}
 	if target.BaseRef != "refs/remotes/origin/main" {
 		t.Fatalf("base ref = %q, want cached refs/remotes/origin/main", target.BaseRef)
 	}

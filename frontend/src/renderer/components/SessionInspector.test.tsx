@@ -961,6 +961,47 @@ describe("SessionInspector PR section", () => {
     expect(mergeButton()).toBeInTheDocument();
   });
 
+  it.each([
+    { name: "active", sessionOverrides: {} },
+    { name: "terminated", sessionOverrides: { isTerminated: true, status: "merged" as const } },
+  ])("removes Merge after an external merge for a $name session", async ({ sessionOverrides }) => {
+    const readyPR = prSummary(7, "open", {
+      url: "https://example.com/pr/7",
+      headSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      review: {
+        decision: "approved",
+        hasUnresolvedHumanComments: false,
+        unresolvedBy: [],
+      },
+    });
+    const respond = commonGetsResponder();
+    getMock.mockImplementation(async (path: string) => path === "/api/v1/sessions/{sessionId}/pr"
+      ? { data: { prs: [readyPR], linkedPrs: [] } }
+      : respond(path));
+    const { queryClient } = renderWithQuery(
+      <SessionInspector session={session([pr(7, "open")], sessionOverrides)} />,
+      undefined,
+      (client) => seedPRSummaries(client, [readyPR]),
+    );
+    const section = prSection("Pull request");
+    expect(await screen.findByRole("button", { name: "Merge PR #7" })).toBeInTheDocument();
+
+    const mergedAt = new Date().toISOString();
+    act(() => queryClient.setQueryData(sessionScmSummaryQueryKey("sess-1"), {
+      prs: [{
+        ...readyPR,
+        state: "merged",
+        stateChangedAt: mergedAt,
+        updatedAt: mergedAt,
+        mergeability: { ...readyPR.mergeability, state: "unknown" },
+      }],
+      linkedPrs: [],
+    }));
+
+    expect(await section.findByText("merged")).toBeInTheDocument();
+    expect(section.queryByRole("button", { name: "Merge PR #7" })).not.toBeInTheDocument();
+  });
+
   it("merges a ready pull request directly through the daemon", async () => {
     postMock.mockImplementation(async (path: string) => path === "/api/v1/prs/{id}/merge" ? {
       data: {
@@ -1321,6 +1362,9 @@ describe("SessionInspector PR section", () => {
     });
 
     const card = prSection("Pull request");
+    // The PR summary is cached before the first reviews response arrives.
+    expect(card.getByText("Checking merge readiness")).toBeInTheDocument();
+    expect(card.queryByText(/Draft is the only blocker|Approved —/)).not.toBeInTheDocument();
     expect(await card.findByText("AO review: failed")).toBeInTheDocument();
     expect(card.getByText(/A re-review must approve the latest commit/)).toBeInTheDocument();
     expect(card.queryByText(/Draft is the only blocker|Approved —|AO review: running/)).not.toBeInTheDocument();

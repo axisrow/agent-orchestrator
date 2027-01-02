@@ -2,6 +2,8 @@ package store_test
 
 import (
 	"context"
+	"database/sql"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"testing"
@@ -646,4 +648,48 @@ func TestBatchIntakeReplayReturnsStoredPlanFactsWithoutBackfill(t *testing.T) {
 		t.Fatalf("second replay EnqueueBatchIntake: %v", err)
 	}
 	assertStored(reopened, again)
+}
+
+func TestBatchIntakeCorruptPlanFactsAreNotLegacy(t *testing.T) {
+	for _, tc := range []struct{ field, hosts, needs string }{
+		{"allowed_hosts", "[", "[]"},
+		{"needs", `["worker"]`, "{"},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			store := sqlitetest.MustOpenAt(t, dir)
+			seedProject(t, store, "batched")
+			plan := batchIntakePlan("corrupt", 1)
+			plan[0].Plan = &domain.BatchIntakePlanFacts{AllowedHosts: []string{"worker"}}
+			if _, err := store.EnqueueBatchIntake(ctx, plan); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "ao.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+			if _, err := raw.ExecContext(ctx, "UPDATE batch_intake_plan_facts SET allowed_hosts = ?, needs = ? WHERE item_id = ?", tc.hosts, tc.needs, plan[0].ID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.ListBatchIntakeItems(ctx, plan[0].BatchID); err == nil {
+				t.Error("list accepted corrupt plan facts")
+			}
+			if _, err := store.EnqueueBatchIntake(ctx, plan); err == nil {
+				t.Error("replay accepted corrupt plan facts")
+			}
+			if _, ok, err := store.ClaimNextBatchIntakeItem(ctx, batchIntakeNow, batchIntakeNow.Add(time.Minute)); err == nil || ok {
+				t.Errorf("claim with corrupt facts: ok=%v err=%v", ok, err)
+			}
+			var status string
+			var attempts int
+			if err := raw.QueryRowContext(ctx, "SELECT status, attempt_count FROM batch_intake_items WHERE id = ?", plan[0].ID).Scan(&status, &attempts); err != nil {
+				t.Fatal(err)
+			}
+			if status != "pending" || attempts != 0 {
+				t.Errorf("expected untouched pending item, got status=%s attempts=%d", status, attempts)
+			}
+		})
+	}
 }

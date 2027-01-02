@@ -270,12 +270,8 @@ func (r MergeReadiness) ReadyToMerge() bool {
 	if r.Merged || r.Closed || r.Draft {
 		return false
 	}
-	ci := r.CI
-	if ci == "" {
-		ci = CIUnknown
-	}
-	switch ci {
-	case CIFailing, CIPending, CIUnknown:
+	// Only a passing rollup or confirmed absence of checks proves CI is clear.
+	if r.CI != CIPassing && r.CI != CINone {
 		return false
 	}
 	if r.Review == ReviewChangesRequest || r.UnresolvedComments {

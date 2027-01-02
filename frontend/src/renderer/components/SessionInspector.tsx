@@ -472,6 +472,7 @@ const SummaryView = memo(function SummaryView({
 							aoReview={aoReviewFor(pr)}
 							qa={session.cloud || usePreviewData ? undefined : qa}
 							workspaceId={session.workspaceId}
+							aoReviewLoading={reviewsQuery.isLoading}
 							hostId={hostId}
 							sessionId={session.id}
 							cloudOrgId={session.cloud?.orgId}
@@ -1032,6 +1033,7 @@ function PRSummaryCard({
 	onOpenReviews,
 	pr,
 	aoReview,
+	aoReviewLoading,
 	sessionId,
 }: {
 	canOpenReviews: boolean;
@@ -1043,6 +1045,7 @@ function PRSummaryCard({
 	aoReview?: PRReviewState;
 	qa?: ReturnType<typeof useSessionQA>;
 	workspaceId: string;
+	aoReviewLoading: boolean;
 	sessionId: string;
 }) {
 	const { t } = useTranslation();
@@ -1051,7 +1054,7 @@ function PRSummaryCard({
 	const { client: cloudClient, baseUrl: cloudBaseUrl } = useCloudCp();
 	// A card left open must notice by itself when its facts age into stale.
 	usePRFactsClock([pr]);
-	const presentation = prCardPresentation(pr, aoReview);
+	const presentation = prCardPresentation(pr, aoReview, aoReviewLoading);
 	// Merge acts on the snapshot, so it must be fresh: stale facts keep the
 	// button down until the refresh below reconciles them (#338).
 	// Merging an already-merged PR stays safe on its own (#315).

@@ -5,7 +5,9 @@ package e2e
 import (
 	"bufio"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -71,6 +73,136 @@ func TestFakeQAACP(t *testing.T) {
 		}
 	}
 	os.Exit(0)
+}
+
+// injectQAObservation retries only SQLite's stale-snapshot promotion failure.
+// The smoke fixture deliberately has a second Store while the real daemon is
+// writing. Its deferred transaction can read an old WAL snapshot, which
+// busy_timeout cannot repair. WriteSCMObservation rolls back before returning;
+// rerunning the whole fixture observation starts a fresh snapshot. This is
+// not a general production retry or permission to ignore DB errors.
+func injectQAObservation(ctx context.Context, write func() error) error {
+	const busySnapshot = 517 // SQLITE_BUSY_SNAPSHOT (extended SQLite result)
+	const maxAttempts = 5
+	for attempt := 1; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := write()
+		var coded interface{ Code() int }
+		if err == nil || attempt == maxAttempts || !errors.As(err, &coded) || coded.Code() != busySnapshot {
+			return err
+		}
+	}
+}
+
+type qaSQLiteTestError int
+
+func (e qaSQLiteTestError) Code() int     { return int(e) }
+func (e qaSQLiteTestError) Error() string { return fmt.Sprintf("sqlite code %d", e) }
+
+func TestInjectQAObservationRetriesOnlyStaleSnapshot(t *testing.T) {
+	stale := qaSQLiteTestError(517)
+	for _, tc := range []struct {
+		name      string
+		results   []error
+		wantCalls int
+		wantErr   error
+	}{
+		{"fresh", []error{nil}, 1, nil},
+		{"stale snapshot then fresh", []error{fmt.Errorf("write PR: %w", stale), nil}, 2, nil},
+		{"ordinary BUSY not retried", []error{qaSQLiteTestError(5), nil}, 1, qaSQLiteTestError(5)},
+		{"other constraint not retried", []error{qaSQLiteTestError(19), nil}, 1, qaSQLiteTestError(19)},
+		{"bounded stale snapshot", []error{stale, stale, stale, stale, stale}, 5, stale},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			err := injectQAObservation(context.Background(), func() error {
+				result := tc.results[calls]
+				calls++
+				return result
+			})
+			if calls != tc.wantCalls || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("calls=%d err=%v; want %d %v", calls, err, tc.wantCalls, tc.wantErr)
+			}
+		})
+	}
+	t.Run("cancel before retry", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		calls := 0
+		err := injectQAObservation(ctx, func() error {
+			calls++
+			cancel()
+			return stale
+		})
+		if calls != 1 || !errors.Is(err, context.Canceled) {
+			t.Fatalf("calls=%d err=%v", calls, err)
+		}
+	})
+}
+
+// Exercise the real SQLite driver with independent writer pools and an
+// explicitly ordered competing commit, rather than relying on daemon timing.
+func TestInjectQAObservationWithSQLiteWAL(t *testing.T) {
+	ctx := context.Background()
+	dsn := filepath.Join(t.TempDir(), "fixture.db") + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"
+	open := func() *sql.DB {
+		t.Helper()
+		db, err := sql.Open(sqlite.DriverName, dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		db.SetMaxOpenConns(1)
+		t.Cleanup(func() { _ = db.Close() })
+		return db
+	}
+	daemon, fixture := open(), open()
+	for _, statement := range []string{
+		"CREATE TABLE observation (head TEXT PRIMARY KEY)",
+		"CREATE TABLE worker (n INTEGER)",
+		"INSERT INTO worker VALUES (0)",
+	} {
+		if _, err := daemon.ExecContext(ctx, statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	attempts := 0
+	err := injectQAObservation(ctx, func() error {
+		attempts++
+		tx, err := fixture.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		var count int
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM observation").Scan(&count); err != nil {
+			return err
+		}
+		if count != 0 {
+			return fmt.Errorf("unexpected observation count %d", count)
+		}
+		if attempts == 1 {
+			if _, err := daemon.ExecContext(ctx, "UPDATE worker SET n=n+1"); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO observation VALUES ('exact-head')"); err != nil {
+			return fmt.Errorf("write observation: %w", err)
+		}
+		return tx.Commit()
+	})
+	if err != nil || attempts != 2 {
+		t.Fatalf("attempts=%d err=%v; want exactly one retry after stale snapshot", attempts, err)
+	}
+	var head string
+	var n int
+	if err := fixture.QueryRowContext(ctx, "SELECT head FROM observation").Scan(&head); err != nil || head != "exact-head" {
+		t.Fatalf("head=%q err=%v", head, err)
+	}
+	if err := fixture.QueryRowContext(ctx, "SELECT n FROM worker").Scan(&n); err != nil || n != 1 {
+		t.Fatalf("daemon update=%d err=%v", n, err)
+	}
 }
 
 func TestQARealDaemonOffline(t *testing.T) {
@@ -186,7 +318,9 @@ func TestQARealDaemonOffline(t *testing.T) {
 		}
 		now := time.Now().UTC()
 		pr := domain.PullRequest{URL: url, SessionID: worker.ID, Number: 1, Title: "Synthetic local QA test", Description: "Acceptance criterion: verify the synthetic output", HeadSHA: head, BaseSHA: base, SourceBranch: worker.Metadata.Branch, TargetBranch: "main"}
-		if err := st.WriteSCMObservation(ctx, pr, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
+		if err := injectQAObservation(ctx, func() error {
+			return st.WriteSCMObservation(ctx, pr, nil, nil, nil, nil, ports.ReviewWritePreserve)
+		}); err != nil {
 			t.Fatal(err)
 		}
 		rv := domain.Review{ID: "qa-review-" + string(worker.ID), SessionID: worker.ID, ProjectID: worker.ProjectID, Harness: domain.ReviewerClaudeCode, CreatedAt: now, UpdatedAt: now}

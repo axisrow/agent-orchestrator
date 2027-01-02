@@ -675,7 +675,8 @@ func scmObservationFromGraphQL(ref ports.SCMPRRef, pr map[string]any) ports.SCMO
 	review := string(reviewDecisionFromGraphQL(pr))
 	providerMergeable := str(pr["mergeable"])
 	providerMergeState := str(pr["mergeStateStatus"])
-	merged := boolv(pr["merged"])
+	mergedAt := parseGitHubTime(str(pr["mergedAt"]))
+	merged := boolv(pr["merged"]) || !mergedAt.IsZero()
 	closed := boolv(pr["closed"]) && !merged
 	draft := boolv(pr["isDraft"])
 	canonicalRepo := repoFullName(ref.Repo)
@@ -719,7 +720,7 @@ func scmObservationFromGraphQL(ref ports.SCMPRRef, pr map[string]any) ports.SCMO
 			HTMLURL:                  str(pr["url"]),
 			CreatedAtProvider:        parseGitHubTime(str(pr["createdAt"])),
 			UpdatedAtProvider:        parseGitHubTime(str(pr["updatedAt"])),
-			MergedAtProvider:         parseGitHubTime(str(pr["mergedAt"])),
+			MergedAtProvider:         mergedAt,
 			ClosedAtProvider:         parseGitHubTime(str(pr["closedAt"])),
 		},
 		CI: ports.SCMCIObservation{

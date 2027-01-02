@@ -166,8 +166,8 @@ func New(opts Options) (*Workspace, error) {
 	return w, nil
 }
 
-// ResolveDefaultBranch selects a canonical remote-tracking ref using only local
-// repository state. A slash is treated as a remote qualifier only when its
+// ResolveDefaultBranch fetches automatic defaults and resolves explicitly
+// configured branches locally. A slash qualifies a remote only when its
 // prefix exactly matches a configured remote; otherwise it remains part of an
 // origin branch name such as release/2026.
 func (w *Workspace) ResolveDefaultBranch(ctx context.Context, repoPath, configuredBranch string) (ports.WorkspaceDefaultBranch, error) {
@@ -191,6 +191,7 @@ func (w *Workspace) ResolveDefaultBranch(ctx context.Context, repoPath, configur
 			Remote:  resolution.Remote,
 			Branch:  resolution.Branch,
 			BaseRef: resolution.Ref,
+			Fetched: resolution.Source == gitdefault.SourceLiveRemoteHead,
 		}, nil
 	}
 	remote := "origin"
