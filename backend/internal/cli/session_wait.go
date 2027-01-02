@@ -151,6 +151,11 @@ func observeSessionWait(id string, s sessionDTO, prior *sessionWaitObservation) 
 		if s.TurnFailure != nil || strings.TrimSpace(s.LastTurnError) != "" {
 			return finish("turn_failed", 1)
 		}
+		// A derived working status contradicts raw idle activity. Neither
+		// observation can establish settlement while they disagree.
+		if r.Status == "working" {
+			return finish("unverified", 1)
+		}
 		if !prior.activeAt.IsZero() && at.After(prior.activeAt) {
 			return finish("activity_settled", 0)
 		}

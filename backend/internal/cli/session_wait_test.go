@@ -43,6 +43,32 @@ func TestSessionWaitRequiresObservedActivity(t *testing.T) {
 	}
 }
 
+func TestSessionWaitWorkingIdleContradiction(t *testing.T) {
+	for _, tc := range []struct {
+		status, want string
+		code         int
+	}{
+		{"working", "unverified", 1},
+		{"idle", "activity_settled", 0},
+		{"pr_open", "activity_settled", 0},
+	} {
+		t.Run(tc.status, func(t *testing.T) {
+			s := waitFixture()
+			s.Status, s.Activity.State = "working", "active"
+			var prior sessionWaitObservation
+			if _, done, _ := observeSessionWait(s.ID, s, &prior); done {
+				t.Fatal("active settled")
+			}
+			s.Status, s.Activity.State = tc.status, "idle"
+			s.Activity.LastActivityAt = s.Activity.LastActivityAt.Add(time.Second)
+			r, done, code := observeSessionWait(s.ID, s, &prior)
+			if !done || code != tc.code || r.State != tc.want || r.CompletionConfirmed {
+				t.Fatalf("observed settlement = %+v done=%v code=%d", r, done, code)
+			}
+		})
+	}
+}
+
 func TestSessionWaitRefusesUnverifiedOrReplaced(t *testing.T) {
 	for _, tc := range []struct {
 		name, want string
