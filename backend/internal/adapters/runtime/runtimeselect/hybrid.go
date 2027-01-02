@@ -306,3 +306,27 @@ func (r *hybridRuntime) route(handle ports.RuntimeHandle) (routedBackend, ports.
 	}
 	return r.legacy, handle
 }
+
+var _ ports.OwnedRuntimeBirthReader = (*hybridRuntime)(nil)
+
+// ReadOwnedRuntimeBirth routes only an exact direct handle to the optional
+// in-memory receipt reader. The legacy namespace has no such proof.
+func (r *hybridRuntime) ReadOwnedRuntimeBirth(ctx context.Context, ref ports.FencedRuntimeRef) (ports.OwnedRuntimeBirth, bool) {
+	if ctx.Err() != nil || ref.SessionID == "" || ref.Handle.ID != DirectHandleID(string(ref.SessionID)) || ref.Generation == "" {
+		return ports.OwnedRuntimeBirth{}, false
+	}
+	backend, raw := r.route(ref.Handle)
+	reader, ok := backend.(ports.OwnedRuntimeBirthReader)
+	if !ok {
+		return ports.OwnedRuntimeBirth{}, false
+	}
+	persisted := ref.Handle.ID
+	ref.Handle = raw
+	receipt, ok := reader.ReadOwnedRuntimeBirth(ctx, ref)
+	if !ok || ctx.Err() != nil || !receipt.Scope.Valid() || receipt.SessionID != ref.SessionID || receipt.HandleID != raw.ID ||
+		receipt.Generation != ref.Generation || receipt.PID <= 0 || receipt.Address == "" || receipt.Start == "" {
+		return ports.OwnedRuntimeBirth{}, false
+	}
+	receipt.HandleID = persisted
+	return receipt, true
+}
