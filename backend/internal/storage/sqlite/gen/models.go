@@ -706,6 +706,27 @@ type PRComment struct {
 	ReviewID         string
 }
 
+type PRMergeIntent struct {
+	IntentID            string
+	Provider            string
+	Host                string
+	RepositoryID        string
+	TargetBranch        string
+	PRProviderID        string
+	PRNumber            int64
+	ExpectedHead        string
+	ExpectedBase        string
+	EvidenceDigest      string
+	ObservedAtNs        int64
+	ReservedAtNs        int64
+	State               string
+	SettledHead         string
+	SettledBase         string
+	MergeCommit         string
+	SettledObservedAtNs sql.NullInt64
+	SettledAtNs         sql.NullInt64
+}
+
 type PRReview struct {
 	PRURL            string
 	ReviewID         string

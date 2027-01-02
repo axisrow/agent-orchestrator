@@ -270,6 +270,7 @@ var shippedMigrations = map[int64]string{
 	20261231180143819: "20261231180143819_run_quota_journal.sql",
 	20261231185755384: "20261231185755384_incoming_pr_receipt.sql",
 	20270102013500000: "20270102013500000_batch_intake_run_budget.sql",
+	20270102014500000: "20270102014500000_pr_merge_intents.sql",
 }
 
 // burnedVersion reports version numbers that must never be (re)used: they

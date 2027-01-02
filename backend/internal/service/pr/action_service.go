@@ -189,6 +189,13 @@ func (s *ActionService) GetIdentity(ctx context.Context, prID string) (Identity,
 // Merge re-fetches authoritative SCM state and then squash-merges only the
 // exact head the user saw. The provider repeats the SHA guard atomically.
 func (s *ActionService) Merge(ctx context.Context, request MergeRequest) (MergeResult, error) {
+	return s.mergeWithFinalCheck(ctx, request, nil)
+}
+
+// mergeWithFinalCheck shares the ordinary action with the private automatic
+// controller. Manual Merge never supplies this hook. The automatic hook sees
+// the actual later provider refresh and runs immediately before the write.
+func (s *ActionService) mergeWithFinalCheck(ctx context.Context, request MergeRequest, finalCheck func(context.Context, domain.PullRequest, ports.SCMObservation, ports.SCMReviewObservation) error) (MergeResult, error) {
 	prNumber, err := parsePRNumber(request.PRID)
 	if err != nil || strings.TrimSpace(request.PRURL) == "" {
 		return MergeResult{}, fmt.Errorf("%w: invalid pull request identity", ErrInvalidPR)
@@ -235,6 +242,10 @@ func (s *ActionService) Merge(ctx context.Context, request MergeRequest) (MergeR
 	// lost, or an outside merge). Report success instead of erroring on the
 	// readiness guard or attempting a second squash.
 	if fresh.PR.Merged {
+		if finalCheck != nil {
+			// Automatic outcomes belong to exact durable terminal reconciliation.
+			return MergeResult{}, ErrPRPreconditions
+		}
 		s.logger.Info("pr merge action found the pull request already merged", "pr", tracked.URL, "refresh_retries", refreshRetries, "duration", s.clock().Sub(started))
 		s.persistMergedOutcome(ctx, tracked, fresh, fresh.PR.MergeCommitSHA)
 		s.logNonDefaultBaseMerge(ctx, repo, fresh.PR, fresh.PR.MergeCommitSHA)
@@ -252,6 +263,11 @@ func (s *ActionService) Merge(ctx context.Context, request MergeRequest) (MergeR
 	if err := s.requirePassedQA(ctx, tracked, expectedHead); err != nil {
 		return MergeResult{}, err
 	}
+	if finalCheck != nil {
+		if err := finalCheck(ctx, tracked, fresh, review); err != nil {
+			return MergeResult{}, err
+		}
+	}
 
 	out, err := s.merger.MergePullRequest(ctx, ports.SCMMergeRequest{PR: ref, ExpectedHeadSHA: expectedHead, Method: ports.SCMMergeSquash})
 	if err != nil {
@@ -263,6 +279,11 @@ func (s *ActionService) Merge(ctx context.Context, request MergeRequest) (MergeR
 		case errors.Is(err, ports.ErrSCMNotMergeable):
 			return MergeResult{}, fmt.Errorf("%w: %w", ErrPRNotMergeable, err)
 		default:
+			if finalCheck != nil {
+				// The controller must reconcile the exact durable intent; do not
+				// apply manual eager readback, projection or lifecycle effects.
+				return MergeResult{}, fmt.Errorf("merge pull request: %w", err)
+			}
 			// The squash may have landed before the failure: an ambiguous error
 			// gets one recheck, and an already-merged provider state wins over
 			// surfacing an error the user would answer with a duplicate click.
@@ -282,6 +303,11 @@ func (s *ActionService) Merge(ctx context.Context, request MergeRequest) (MergeR
 			}
 			return MergeResult{}, fmt.Errorf("merge pull request: %w", err)
 		}
+	}
+	if finalCheck != nil {
+		// The provider response is not a durable terminal observation. Return
+		// only the raw effect receipt; exact reconciliation owns projection.
+		return MergeResult{PRNumber: tracked.Number, Method: string(ports.SCMMergeSquash), MergeCommitSHA: out.MergeCommitSHA}, nil
 	}
 	s.logger.Info("pr merge action completed", "pr", tracked.URL, "refresh_retries", refreshRetries, "duration", s.clock().Sub(started))
 	mergedAt := s.persistMergedOutcome(ctx, tracked, fresh, out.MergeCommitSHA)
