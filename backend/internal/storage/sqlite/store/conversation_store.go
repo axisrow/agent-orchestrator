@@ -1235,13 +1235,13 @@ func (s *Store) AppendUserMessage(
 	turnID string,
 	now time.Time,
 ) (created bool, err error) {
-	return s.appendUserMessage(ctx, conversationID, session, "", generation, msg, turnID, "", now)
+	return s.appendUserMessage(ctx, conversationID, session, "", generation, msg, turnID, "", now, nil)
 }
 
 // AppendReviewUserMessage preserves the worker session needed for lifecycle
 // projection while recording the typed reviewer that owns the turn.
 func (s *Store) AppendReviewUserMessage(ctx context.Context, conversationID string, session domain.SessionID, reviewID, generation string, msg domain.ConversationMessage, turnID string, now time.Time) (bool, error) {
-	return s.appendUserMessage(ctx, conversationID, session, reviewID, generation, msg, turnID, "", now)
+	return s.appendUserMessage(ctx, conversationID, session, reviewID, generation, msg, turnID, "", now, nil)
 }
 
 // AppendRetryUserMessage records a retry and its source as one transaction.
@@ -1257,12 +1257,117 @@ func (s *Store) AppendRetryUserMessage(
 	retryOfTurnID string,
 	now time.Time,
 ) (created bool, err error) {
-	return s.appendUserMessage(ctx, conversationID, session, "", generation, msg, turnID, retryOfTurnID, now)
+	return s.appendUserMessage(ctx, conversationID, session, "", generation, msg, turnID, retryOfTurnID, now, nil)
 }
 
 // AppendReviewRetryUserMessage atomically persists a retry for a reviewer chat.
 func (s *Store) AppendReviewRetryUserMessage(ctx context.Context, conversationID string, session domain.SessionID, reviewID, generation string, msg domain.ConversationMessage, turnID, retryOfTurnID string, now time.Time) (bool, error) {
-	return s.appendUserMessage(ctx, conversationID, session, reviewID, generation, msg, turnID, retryOfTurnID, now)
+	return s.appendUserMessage(ctx, conversationID, session, reviewID, generation, msg, turnID, retryOfTurnID, now, nil)
+}
+
+// AppendWakingUserMessage is an internal, exact-owner queue admission. A caller
+// must hold the active wake's admission gate; a ready row alone never permits it.
+func (s *Store) AppendWakingUserMessage(ctx context.Context, conversationID string, session domain.SessionID, expected domain.SessionControllerOwner, branchID string, requireAsleep bool, msg domain.ConversationMessage, turnID string, now time.Time) (bool, error) {
+	return s.appendUserMessage(ctx, conversationID, session, "", "", msg, turnID, "", now, &wakingQueueOwner{owner: expected, branchID: branchID, requireReady: true, requireAsleep: requireAsleep})
+}
+
+type wakingQueueOwner struct {
+	owner         domain.SessionControllerOwner
+	branchID      string
+	requireReady  bool
+	requireAsleep bool
+}
+
+func verifyWakingQueueOwner(ctx context.Context, q *gen.Queries, conversationID string, session domain.SessionID, expected wakingQueueOwner) error {
+	record, err := q.GetSession(ctx, session)
+	if err != nil {
+		return err
+	}
+	snapshot := rowToRecord(record)
+	actual := snapshot.ControllerOwner()
+	if (expected.requireReady && snapshot.ProvisionState.WithDefault() != domain.SessionProvisionReady) || (expected.requireAsleep && snapshot.HibernatedAt == nil) {
+		return domain.ErrSessionNotProvisioning
+	}
+	if actual.IsTerminated || actual.Mode != domain.SessionModeChat || actual != expected.owner {
+		return domain.ErrSessionNotProvisioning
+	}
+	conversation, err := q.SelectConversationByID(ctx, conversationID)
+	if err != nil {
+		return err
+	}
+	if conversation.CurrentSessionID == nil || *conversation.CurrentSessionID != session || conversation.ActiveBranchID != expected.branchID {
+		return domain.ErrConversationRebound
+	}
+	return nil
+}
+
+// ClaimWakingChatControllerGeneration transfers the exact admitted old owner
+// to the actual wake's generation in the same transaction as the queue fence.
+func (s *Store) ClaimWakingChatControllerGeneration(ctx context.Context, conversationID string, session domain.SessionID, expected domain.SessionControllerOwner, branchID, generation string) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.inTx(ctx, "claim waking chat controller", func(q *gen.Queries) error {
+		if err := verifyWakingQueueOwner(ctx, q, conversationID, session, wakingQueueOwner{owner: expected, branchID: branchID, requireReady: true}); err != nil {
+			return err
+		}
+		rows, err := q.ClaimChatControllerGeneration(ctx, gen.ClaimChatControllerGenerationParams{ControllerGeneration: generation, ID: session})
+		if err != nil {
+			return err
+		}
+		if rows != 1 {
+			return domain.ErrSessionNotProvisioning
+		}
+		return nil
+	})
+}
+
+// CancelWakingQueuedTurn cancels exactly one still-undispatched item for the
+// validated wake; it cannot cancel a later controller's queue or another turn.
+func (s *Store) CancelWakingQueuedTurn(ctx context.Context, conversationID string, session domain.SessionID, expected domain.SessionControllerOwner, branchID, turnID string, now time.Time) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.inTx(ctx, "cancel waking chat queue item", func(q *gen.Queries) error {
+		if err := verifyWakingQueueOwner(ctx, q, conversationID, session, wakingQueueOwner{owner: expected, branchID: branchID}); err != nil {
+			return err
+		}
+		rows, err := q.CancelQueuedConversationTurnByID(ctx, gen.CancelQueuedConversationTurnByIDParams{CompletedAt: timeToNullTime(now), ID: turnID, ConversationID: conversationID})
+		if err != nil {
+			return err
+		}
+		if rows != 1 {
+			return ErrQueuedTurnNotAvailable
+		}
+		return nil
+	})
+}
+
+// SettleWakingQueue closes only queued rows belonging to the exact wake owner.
+// A stale failure or Stop must not mutate a replacement conversation/controller.
+func (s *Store) SettleWakingQueue(ctx context.Context, conversationID string, session domain.SessionID, expected domain.SessionControllerOwner, branchID string, state domain.TurnState, message string, now time.Time) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.inTx(ctx, "settle waking chat queue", func(q *gen.Queries) error {
+		if err := verifyWakingQueueOwner(ctx, q, conversationID, session, wakingQueueOwner{owner: expected, branchID: branchID}); err != nil {
+			return err
+		}
+		if state != domain.TurnStateInterrupted && state != domain.TurnStateFailed {
+			return fmt.Errorf("invalid waking queue settlement state %s", state)
+		}
+		// The existing next-queued selector excludes an uncertain promotion.
+		// Never interrupt/fail a row that may already have reached a provider.
+		for {
+			row, err := q.SelectNextQueuedConversationTurn(ctx, conversationID)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if err := q.SettleConversationTurn(ctx, gen.SettleConversationTurnParams{State: state, ErrorMessage: message, CompletedAt: timeToNullTime(now), ID: row.ID}); err != nil {
+				return err
+			}
+		}
+	})
 }
 
 func (s *Store) appendUserMessage(
@@ -1275,10 +1380,15 @@ func (s *Store) appendUserMessage(
 	turnID string,
 	retryOfTurnID string,
 	now time.Time,
+	waking *wakingQueueOwner,
 ) (created bool, err error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if generation == "" && reviewID == "" {
+	if waking != nil {
+		if err := verifyWakingQueueOwner(ctx, s.qw, conversationID, session, *waking); err != nil {
+			return false, err
+		}
+	} else if generation == "" && reviewID == "" {
 		// A Send may have read "provisioning" just before Kill or Ready.
 		// Session writes share writeMu, so this check and the append are atomic.
 		record, readErr := s.qw.GetSession(ctx, session)
@@ -1346,6 +1456,11 @@ func (s *Store) appendUserMessage(
 	}
 
 	err = s.inTx(ctx, "append user message", func(q *gen.Queries) error {
+		if waking != nil {
+			if err := verifyWakingQueueOwner(ctx, q, conversationID, session, *waking); err != nil {
+				return err
+			}
+		}
 		sequence, err := q.NextConversationSequence(ctx, gen.NextConversationSequenceParams{
 			UpdatedAt: now,
 			ID:        conversationID,

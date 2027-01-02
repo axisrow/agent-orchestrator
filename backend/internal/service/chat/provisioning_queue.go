@@ -35,6 +35,20 @@ func (s *Service) queueWithoutController(
 	msg ports.ChatUserMessage,
 	behindAccountMove bool,
 ) (domain.ConversationTurn, error) {
+	return s.appendQueuedMessage(ctx, record, msg, behindAccountMove, nil, false)
+}
+
+// appendQueuedMessage separates durable queue insertion from the ordinary
+// inline drain. Wake admission holds a short queue gate and never calls a
+// provider under it.
+func (s *Service) appendQueuedMessage(
+	ctx context.Context,
+	record domain.SessionRecord,
+	msg ports.ChatUserMessage,
+	behindAccountMove bool,
+	wake *wakeRun,
+	noDrain bool,
+) (domain.ConversationTurn, error) {
 	if msg.ClientPayloadHash == "" {
 		var err error
 		msg.ClientPayloadHash, err = clientPayloadHash(msg)
@@ -42,12 +56,21 @@ func (s *Service) queueWithoutController(
 			return domain.ConversationTurn{}, err
 		}
 	}
-	if !behindAccountMove && !record.ProvisionState.IsProvisioning() && record.HibernatedAt == nil {
+	if wake == nil && !behindAccountMove && !record.ProvisionState.IsProvisioning() && record.HibernatedAt == nil {
 		return domain.ConversationTurn{}, ErrNotProvisioning
 	}
-	conversation, err := s.ensureConversation(ctx, record)
+	var conversation domain.ConversationRecord
+	var err error
+	if wake != nil {
+		conversation, err = s.store.ConversationForSession(ctx, record.ID)
+	} else {
+		conversation, err = s.ensureConversation(ctx, record)
+	}
 	if err != nil {
 		return domain.ConversationTurn{}, err
+	}
+	if wake != nil && (conversation.ID != wake.conversationID || conversation.ActiveBranchID != wake.branchID || record.ControllerOwner() != wake.owner) {
+		return domain.ConversationTurn{}, domain.ErrConversationRebound
 	}
 
 	msg, err = prepareContinuation(ctx, s.store, s.reader, conversation.ID, msg)
@@ -101,8 +124,17 @@ func (s *Service) queueWithoutController(
 		Continuation:        msg.Continuation,
 		InteractionAt:       msg.InteractionAt,
 	}
-	created, err := s.store.AppendUserMessage(ctx, conversation.ID, record.ID, "", message, turnID, now)
-	if errors.Is(err, domain.ErrConversationRebound) {
+	var created bool
+	if wake != nil {
+		writer, ok := s.store.(wakingQueueStore)
+		if !ok {
+			return domain.ConversationTurn{}, errors.New("exact waking queue store is unavailable")
+		}
+		created, err = writer.AppendWakingUserMessage(ctx, conversation.ID, record.ID, wake.owner, wake.branchID, s.activeWake(record.ID) != wake, message, turnID, now)
+	} else {
+		created, err = s.store.AppendUserMessage(ctx, conversation.ID, record.ID, "", message, turnID, now)
+	}
+	if wake == nil && errors.Is(err, domain.ErrConversationRebound) {
 		// An orchestrator's first controller moved its queue to the project
 		// conversation after ensureConversation returned the provisioning row
 		// (#6523). Queue there, after the prompts it moved.
@@ -131,8 +163,10 @@ func (s *Service) queueWithoutController(
 	// The controller may have appeared after Send read the provisioning row, or
 	// after a prior drain found the queue empty. Kicking the same serialized drain
 	// here closes both races; NextQueuedTurn still owns ordering.
-	if controller, controllerErr := s.Controller(record.ID); controllerErr == nil && controller.State() != ports.ChatControllerStopped {
-		_ = controller.drain(ctx) // The message is already accepted; drain logs failures.
+	if !noDrain {
+		if controller, controllerErr := s.Controller(record.ID); controllerErr == nil && controller.State() != ports.ChatControllerStopped {
+			_ = controller.drain(ctx) // The message is already accepted; drain logs failures.
+		}
 	}
 	return turn, nil
 }

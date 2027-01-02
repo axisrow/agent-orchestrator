@@ -7,6 +7,7 @@ import (
 	"path"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
@@ -21,6 +22,16 @@ type wakeRun struct {
 	done    chan struct{}
 	err     error
 	started time.Time
+	callers string
+	// All mutable fields below are protected by the session wake queue gate.
+	session        domain.SessionID
+	owner          domain.SessionControllerOwner
+	conversationID string
+	branchID       string
+	drain          bool
+	stopped        atomic.Bool
+	registered     *Controller
+	cancelAttempt  context.CancelFunc
 }
 
 // wakeCallers names the call chain that started a wake, nearest first. Wakes
@@ -492,6 +503,9 @@ func (s *Service) admitController(ctx context.Context, id domain.SessionID, wake
 	gate := s.controllerGate(domain.SessionConversationOwner(id))
 	for {
 		if !gate.tryLock() {
+			if !wakeAsleep && s.activeWake(id) != nil && !s.agentCanDrainWake(id) {
+				return nil, nil, errAsleep
+			}
 			if controller, err := s.Controller(id); err == nil {
 				controller.mu.Lock()
 				handoff := controller.handoff
@@ -547,8 +561,11 @@ func (s *Service) admitController(ctx context.Context, id domain.SessionID, wake
 			}
 		}
 		gate.unlock()
-		if rec.HibernatedAt != nil && !wakeAsleep {
-			return nil, nil, errAsleep
+		if !wakeAsleep {
+			if rec.HibernatedAt != nil || s.activeWake(id) != nil {
+				return nil, nil, errAsleep
+			}
+			return nil, nil, ErrNoController
 		}
 		if err := s.wakeHibernated(ctx, id); err != nil {
 			return nil, nil, err
@@ -565,7 +582,28 @@ const chatWakeAttempts = 2
 // chatWakeLimit bounds one wake attempt. Tests shorten it.
 var chatWakeLimit = ports.ChatStartLimit
 
+// wakeHibernated joins one exact wake. A caller cancellation stops only its
+// wait, not an already accepted message or the bounded shared wake.
 func (s *Service) wakeHibernated(ctx context.Context, id domain.SessionID) error {
+	queue := s.wakeQueueGate(id)
+	queue.Lock()
+	run, fresh, err := s.beginWakeLocked(ctx, id)
+	if err == nil && fresh {
+		s.launchWakeLocked(ctx, id, run)
+	}
+	queue.Unlock()
+	if err != nil || run == nil {
+		return err
+	}
+	select {
+	case <-run.done:
+		return run.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *Service) performWake(ctx context.Context, id domain.SessionID, run *wakeRun) error {
 	if s.wakeChat == nil {
 		return ErrNoController
 	}
@@ -601,69 +639,7 @@ func (s *Service) wakeHibernated(ctx context.Context, id domain.SessionID) error
 			}
 		}
 	}
-	s.wakeMu.Lock()
-	if run := s.wakeRuns[id]; run != nil {
-		s.wakeMu.Unlock()
-		joined := time.Now()
-		s.log.Info("chat wake joined an in-flight wake", "session", id,
-			"wakeRunningFor", joined.Sub(run.started).Round(time.Millisecond))
-		select {
-		case <-run.done:
-			if run.err != nil {
-				s.log.Warn("joined chat wake failed", "session", id,
-					"waited", time.Since(joined).Round(time.Millisecond), "err", run.err)
-			}
-			return run.err
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	// Read after joining any existing wake. A stale pre-lock snapshot must not
-	// create another automatic attempt after a failed wake clears the marker.
-	rec, err := s.requireChatSession(ctx, id)
-	if err != nil {
-		s.wakeMu.Unlock()
-		return err
-	}
-	if rec.HibernatedAt == nil {
-		s.wakeMu.Unlock()
-		if s.HasLiveChatController(id) {
-			return nil
-		}
-		return ErrNoController
-	}
-	run := &wakeRun{done: make(chan struct{}), started: time.Now()}
-	s.wakeRuns[id] = run
-	s.waking[id]++
-	s.wakeMu.Unlock()
-	// The caller chain tells a user's view or send apart from an automated relay.
-	s.log.Info("chat wake started", "session", id, "callers", wakeCallers())
-	finish := func(resultErr error) error {
-		if resultErr != nil {
-			s.log.Warn("chat wake failed", "session", id,
-				"took", time.Since(run.started).Round(time.Millisecond), "err", resultErr)
-		} else {
-			s.log.Info("chat wake finished", "session", id,
-				"took", time.Since(run.started).Round(time.Millisecond))
-		}
-		s.wakeMu.Lock()
-		run.err = resultErr
-		delete(s.wakeRuns, id)
-		s.waking[id]--
-		if s.waking[id] == 0 {
-			delete(s.waking, id)
-		}
-		close(run.done)
-		s.wakeMu.Unlock()
-		return resultErr
-	}
-	if err := s.wakeWithRetry(ctx, id); err != nil {
-		return finish(err)
-	}
-	if !s.HasLiveChatController(id) {
-		return finish(ErrNoController)
-	}
-	return finish(nil)
+	return s.wakeWithRetry(ctx, id, run)
 }
 
 // wakeWithRetry tries the wake once more when the first attempt ran out of
@@ -674,12 +650,27 @@ func (s *Service) wakeHibernated(ctx context.Context, id domain.SessionID) error
 // context deadline. A provider's refusal is never retried, even when it arrives
 // as the deadline passes. Each attempt resumes the stopped agent: a failed wake
 // has already cleared the hibernation marker.
-func (s *Service) wakeWithRetry(ctx context.Context, id domain.SessionID) error {
+func (s *Service) wakeWithRetry(ctx context.Context, id domain.SessionID, run *wakeRun) error {
 	for attempt := 1; ; attempt++ {
-		wakeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), chatWakeLimit)
+		queue := s.wakeQueueGate(id)
+		queue.Lock()
+		if run.stopped.Load() {
+			queue.Unlock()
+			return ErrNoController
+		}
+		wakeCtx, cancel := context.WithTimeout(context.WithValue(context.WithoutCancel(ctx), wakeRunKey{}, run), chatWakeLimit)
+		run.cancelAttempt = cancel
+		queue.Unlock()
 		err := s.wakeChat(wakeCtx, id)
 		timedOut := wakeTimedOut(wakeCtx, err)
 		cancel()
+		queue.Lock()
+		run.cancelAttempt = nil
+		stopped := run.stopped.Load()
+		queue.Unlock()
+		if stopped {
+			return ErrNoController
+		}
 		if !timedOut {
 			return err
 		}
@@ -717,63 +708,34 @@ func agentAnswered(err error) bool {
 	return errors.As(err, &caused) && caused.FailureCause() == "agent_error"
 }
 
-// startBackgroundWake accepts a hibernated send before provider startup. The
-// durable queue is the acknowledgement boundary; wake and drain happen after
-// the HTTP request returns so the composer never exposes startup latency.
+// startBackgroundWake also serves an explicit version refresh. Register the
+// run before starting provider work, so a new Send can join its durable queue.
 func (s *Service) startBackgroundWake(id domain.SessionID) {
-	s.wakeMu.Lock()
-	if s.backgroundWakes[id] {
-		s.wakeMu.Unlock()
+	ctx := context.Background()
+	queue := s.wakeQueueGate(id)
+	queue.Lock()
+	run, fresh, err := s.beginWakeLocked(ctx, id)
+	if err != nil {
+		queue.Unlock()
+		if !s.stoppedForUpdate(id) && !s.versionSwitchFailed(ctx, id, err) {
+			s.log.Warn("chat background wake could not be admitted", "session", id, "err", err)
+		}
 		return
 	}
-	s.backgroundWakes[id] = true
-	s.wakeMu.Unlock()
-	go func() {
-		defer func() {
-			s.wakeMu.Lock()
-			delete(s.backgroundWakes, id)
-			s.wakeMu.Unlock()
-		}()
-		ctx := context.Background()
-		if err := s.wakeHibernated(ctx, id); err != nil {
-			if s.stoppedForUpdate(id) {
-				s.log.Warn("chat session could not wake during a harness update; queued messages kept for its resume", "session", id, "err", err)
-				return
-			}
-			if s.versionSwitchFailed(ctx, id, err) {
-				return
-			}
-			s.log.Warn("chat session could not wake; failing its queued messages", "session", id, "err", err)
-			s.failQueuedTurns(ctx, id, fmt.Sprintf("could not wake the agent: %v", err))
-			return
-		}
+	if run == nil {
+		queue.Unlock()
+		// A concurrent same-native wake already finished. Any accepted queue
+		// work had its own drain request; only the refresh observation remains.
 		if version, switched := s.takeVersionSwitch(id); switched {
 			s.observeVersionSwitch(id, version, "succeeded")
 		}
-		if err := s.DrainQueued(ctx, id); err != nil {
-			s.log.Warn("chat session woke but could not deliver its queued messages", "session", id, "err", err)
-			s.failQueuedTurns(ctx, id, fmt.Sprintf("could not deliver the message: %v", err))
-		}
-	}()
-}
-
-func (s *Service) failQueuedTurns(ctx context.Context, id domain.SessionID, message string) {
-	conversation, err := s.store.ConversationForSession(ctx, id)
-	if err != nil {
 		return
 	}
-	for {
-		queued, err := s.store.NextQueuedTurn(ctx, conversation.ID)
-		if errors.Is(err, domain.ErrNoQueuedTurn) {
-			return
-		}
-		if err != nil {
-			return
-		}
-		if err := s.store.SettleTurnByID(ctx, queued.TurnID, domain.TurnStateFailed, message, s.now()); err != nil {
-			return
-		}
+	run.drain = true
+	if fresh {
+		s.launchWakeLocked(ctx, id, run)
 	}
+	queue.Unlock()
 }
 
 // isWaking also covers a session stopped for an update, so the start that

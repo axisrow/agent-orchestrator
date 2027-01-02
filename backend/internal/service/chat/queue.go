@@ -22,6 +22,9 @@ func (s *Service) CancelQueuedTurn(
 	if _, err := s.requireChatSession(ctx, id); err != nil {
 		return err
 	}
+	if handled, err := s.cancelWakeTurn(ctx, id, turnID); handled || err != nil {
+		return err
+	}
 	controller, err := s.Controller(id)
 	if err != nil {
 		return err

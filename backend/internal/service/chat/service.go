@@ -94,6 +94,7 @@ type Service struct {
 	viewLeases            map[domain.SessionID]map[string]time.Time
 	viewClosedAt          map[domain.SessionID]time.Time
 	wakeMu                sync.Mutex
+	wakeQueueGates        sync.Map
 	waking                map[domain.SessionID]int
 	wakeRuns              map[domain.SessionID]*wakeRun
 	backgroundWakes       map[domain.SessionID]bool
@@ -422,6 +423,10 @@ func (s *Service) Start(ctx context.Context, cfg StartConfig) (*Controller, erro
 		return nil, err
 	}
 	defer gate.unlock()
+	startWake, err := s.wakeForStart(ctx, cfg, owner)
+	if err != nil {
+		return nil, err
+	}
 	if target := cfg.AwakeReconnectTarget; target != nil {
 		s.mu.Lock()
 		candidate, exists := s.awakeInterrupted[owner]
@@ -741,6 +746,9 @@ func (s *Service) Start(ctx context.Context, cfg StartConfig) (*Controller, erro
 		providerScopeID = providerBoundaryID
 		providerHandleOwnedByActiveBranch = false
 	}
+	if startWake != nil && providerBoundaryID != "" {
+		return nil, domain.ErrConversationRebound
+	}
 	if cfg.ProviderConversationID != "" && providerHandleOwnedByActiveBranch {
 		if activeBranch.ProviderConversationID != "" &&
 			activeBranch.ProviderConversationID != cfg.ProviderConversationID {
@@ -929,9 +937,17 @@ func (s *Service) Start(ctx context.Context, cfg StartConfig) (*Controller, erro
 				}
 				return nil, errors.New("reviewer chat controller ownership changed")
 			}
-		} else if err := s.claimChatController(ctx, cfg.SessionID, generation, liveReconnect); err != nil {
-			_ = cleanupUnpublishedConversation(conv, cfg.ProviderConversationID == "")
-			return nil, fmt.Errorf("claim chat controller: %w", err)
+		} else {
+			var claimErr error
+			if startWake != nil {
+				claimErr = s.claimWakeGeneration(ctx, startWake, generation, liveReconnect)
+			} else {
+				claimErr = s.claimChatController(ctx, cfg.SessionID, generation, liveReconnect)
+			}
+			if claimErr != nil {
+				_ = cleanupUnpublishedConversation(conv, cfg.ProviderConversationID == "")
+				return nil, fmt.Errorf("claim chat controller: %w", claimErr)
+			}
 		}
 	}
 	if liveReconnect {
@@ -1095,6 +1111,21 @@ func (s *Service) Start(ctx context.Context, cfg StartConfig) (*Controller, erro
 			return nil, err
 		}
 	}
+	// Check the exact run before its durable callback. The callback can dispatch
+	// lifecycle notifications, so it must not hold the agentless queue gate.
+	// Start already owns the controller lifecycle gate: explicit teardown cannot
+	// pass it before this publication finishes.
+	previousControllerOwner := cfg.ExpectedControllerOwner
+	if startWake != nil {
+		queue := s.wakeQueueGate(cfg.SessionID)
+		queue.Lock()
+		valid := !startWake.stopped.Load() && s.activeWake(cfg.SessionID) == startWake && startWake.conversationID == conversation.ID
+		queue.Unlock()
+		if !valid {
+			_ = cleanupUnpublishedConversation(conv, false)
+			return nil, ErrNoController
+		}
+	}
 	commit, err := notifyControllerReady(
 		cfg, controller, providerBoundary, commitProviderHistory,
 	)
@@ -1147,6 +1178,21 @@ func (s *Service) Start(ctx context.Context, cfg StartConfig) (*Controller, erro
 		cfg.ExpectedControllerOwner.ProviderConversationID = controller.ProviderConversationID()
 		cfg.ExpectedControllerOwner.ControllerGeneration = controller.Generation()
 	}
+	// The callback committed ownership. Registry publication and its run binding
+	// are one short queue-gated operation, with no provider or notification I/O.
+	var publishGate *sync.Mutex
+	if owner.Kind == domain.ConversationOwnerSession {
+		publishGate = s.wakeQueueGate(cfg.SessionID)
+		publishGate.Lock()
+		if startWake == nil && providerBoundary == nil && cfg.ProviderHandoff == nil {
+			if pending := s.activeWake(cfg.SessionID); pending != nil && !pending.stopped.Load() &&
+				pending.registered == nil && pending.conversationID == conversation.ID && pending.branchID == conversation.ActiveBranchID &&
+				cfg.ProviderConversationID == pending.owner.ProviderConversationID && previousControllerOwner != (domain.SessionControllerOwner{}) &&
+				(pending.owner == previousControllerOwner || pending.owner == cfg.ExpectedControllerOwner) {
+				startWake = pending
+			}
+		}
+	}
 	s.mu.Lock()
 	s.ownerControllers[owner] = controller
 	if owner.Kind == domain.ConversationOwnerSession {
@@ -1162,6 +1208,16 @@ func (s *Service) Start(ctx context.Context, cfg StartConfig) (*Controller, erro
 	delete(s.awakeInterrupted, owner)
 	controller.start()
 	s.mu.Unlock()
+	if startWake != nil && !startWake.stopped.Load() && s.activeWake(cfg.SessionID) == startWake {
+		startWake.registered = controller
+		if commit.ControllerOwner != (domain.SessionControllerOwner{}) {
+			startWake.owner = commit.ControllerOwner
+		}
+		startWake.branchID = controller.conversation.ActiveBranchID
+	}
+	if publishGate != nil {
+		publishGate.Unlock()
+	}
 
 	// Drop the registry entry when the provider stream ends, so a later command
 	// reports ErrNoController instead of writing into a dead controller.
@@ -1329,8 +1385,11 @@ func (s *Service) Send(
 			msg.Text = reports.AppendToUserMessage(msg.Text)
 		}
 	}
-	var turn domain.ConversationTurn
-	if record.ProvisionState.IsProvisioning() || record.HibernatedAt != nil || behindAccountMove {
+	turn, wakeQueued, err := s.tryQueueWake(ctx, id, msg)
+	if wakeQueued {
+		// The message's durable queue commit is the acknowledgement boundary.
+		// Provider startup and drain run independently of this request.
+	} else if record.ProvisionState.IsProvisioning() || record.HibernatedAt != nil || behindAccountMove {
 		// Keep messages on the durable queue until provisioning finishes so a
 		// new message cannot overtake the opening prompt during handoff.
 		turn, err = s.queueWithoutController(ctx, record, msg, behindAccountMove)
@@ -1351,9 +1410,6 @@ func (s *Service) Send(
 					release()
 				}
 			}
-		}
-		if err == nil && record.HibernatedAt != nil && turn.ID != "" {
-			s.startBackgroundWake(id)
 		}
 	} else {
 		var controller *Controller
@@ -1584,6 +1640,9 @@ func (s *Service) Interrupt(ctx context.Context, id domain.SessionID) error {
 	if _, err := s.requireChatSession(ctx, id); err != nil {
 		return err
 	}
+	if handled, err := s.stopWakeQueue(ctx, id); handled || err != nil {
+		return err
+	}
 	controller, err := s.Controller(id)
 	if err != nil {
 		return err
@@ -1675,6 +1734,7 @@ func (s *Service) Stop(ctx context.Context, id domain.SessionID) error {
 		return err
 	}
 	defer gate.unlock()
+	wakeErr := s.retireWake(ctx, id)
 	s.viewMu.Lock()
 	delete(s.viewClosedAt, id)
 	delete(s.viewLeases, id)
@@ -1692,7 +1752,7 @@ func (s *Service) Stop(ctx context.Context, id domain.SessionID) error {
 		if s.stopProviderHost != nil {
 			stopErr = s.stopProviderHost(ctx, id)
 		}
-		return errors.Join(stopErr, s.clearHibernation(ctx, id))
+		return errors.Join(wakeErr, stopErr, s.clearHibernation(ctx, id))
 	}
 	controller.mu.Lock()
 	preserved := controller.preserveProviderOnStop
@@ -1731,7 +1791,7 @@ func (s *Service) Stop(ctx context.Context, id domain.SessionID) error {
 		s.mu.Unlock()
 	default:
 	}
-	return errors.Join(err, s.clearHibernation(ctx, id))
+	return errors.Join(wakeErr, err, s.clearHibernation(ctx, id))
 }
 
 // StopForOwner closes a typed-owner controller without touching its parent
@@ -2688,23 +2748,12 @@ func (s *Service) relayChatTurn(
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		record, err := s.requireChatSession(ctx, id)
-		if err != nil {
-			return "", err
-		}
-		if record.HibernatedAt != nil {
-			turn, err := s.queueWithoutController(ctx, record, msg, false)
-			if err == nil {
-				if turn.ID != "" {
-					s.startBackgroundWake(id)
-				}
-				return turn.ID, nil
-			}
-			if !errors.Is(err, ErrNotProvisioning) {
+		turn, handled, err := s.tryQueueWake(ctx, id, msg)
+		if handled {
+			if err != nil {
 				return "", err
 			}
-			// The store refused a stale queue append: the session woke after the
-			// read, so its controller takes the message.
+			return turn.ID, nil
 		}
 		controller, release, err := s.admitController(ctx, id, false)
 		if errors.Is(err, errAsleep) {
