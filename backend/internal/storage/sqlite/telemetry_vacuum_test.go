@@ -85,8 +85,15 @@ func TestTelemetryIncrementalVacuumUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	after := pages()
-	if reclaimed := before - after; reclaimed <= 0 || reclaimed > 256 {
-		t.Fatalf("reclaimed %d pages, want 1..256", reclaimed)
+	freeAfter, err := s.FreelistCount(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The incremental_vacuum limit applies to freelist pages. Truncating
+	// past a pointer-map page can also remove that metadata page, so the
+	// physical page count can shrink by more than the freelist limit.
+	if reclaimed := free - freeAfter; reclaimed <= 0 || reclaimed > 256 || before-after < reclaimed {
+		t.Fatalf("reclaimed %d freelist pages and %d physical pages, want 1..256 freelist pages and at least as many physical pages", reclaimed, before-after)
 	}
 	bytesAfter := fileSize()
 	if bytesAfter >= bytesBefore {

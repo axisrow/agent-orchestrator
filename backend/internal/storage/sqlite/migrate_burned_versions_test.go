@@ -269,6 +269,7 @@ var shippedMigrations = map[int64]string{
 	20261230195522143: "20261230195522143_conversation_turns_auth_completed.sql",
 	20261231180143819: "20261231180143819_run_quota_journal.sql",
 	20261231185755384: "20261231185755384_incoming_pr_receipt.sql",
+	20270102144000000: "20270102144000000_scm_webhook_inbox.sql",
 }
 
 // burnedVersion reports version numbers that must never be (re)used: they
