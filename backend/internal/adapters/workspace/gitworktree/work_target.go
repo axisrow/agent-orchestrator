@@ -220,7 +220,7 @@ func fullLocalOID(value string) bool {
 		return false
 	}
 	for i := range value {
-		if c := value[i]; !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+		if c := value[i]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
 			return false
 		}
 	}
@@ -475,8 +475,9 @@ func localTargetEnv() []string {
 // Reuse AO's process/cancellation transport while enforcing the local-only
 // object-read boundary and the same bounded-output pattern as workspace diff.
 func localTargetGit(ctx context.Context, binary, root string, limit int, args ...string) (string, error) {
-	global := []string{"--no-pager", "--no-optional-locks", "-c", "core.hooksPath=" + os.DevNull,
-		"-c", "diff.external=", "-c", "core.fsmonitor=false", "-c", "core.attributesFile=" + os.DevNull, "-C", root}
+	global := make([]string, 0, 12+len(args))
+	global = append(global, "--no-pager", "--no-optional-locks", "-c", "core.hooksPath="+os.DevNull,
+		"-c", "diff.external=", "-c", "core.fsmonitor=false", "-c", "core.attributesFile="+os.DevNull, "-C", root)
 	cmd := aoprocess.CommandContext(ctx, binary, append(global, args...)...)
 	aoprocess.ConfigureTreeCancellation(cmd)
 	cmd.WaitDelay = time.Second
