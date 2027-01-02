@@ -657,8 +657,8 @@ func (l *agentLauncher) launchReviewerTerminalWithMode(ctx context.Context, spec
 		// sandbox/permissions/env — which are applied only here at Create, never by
 		// Notify. Destroy is idempotent when no pane exists (first spawn / dead pane).
 		// A pane on the native PTY host is reachable only through its prefixed
-		// handle: left behind, it collides with the create below, which then
-		// reports it and falls back to tmux.
+		// handle: left behind, it can collide with direct creation below.
+		// Backend selection never falls back to another terminal.
 		_ = l.runtime.Destroy(ctx, ports.RuntimeHandle{ID: runtimeHandlePrefix + handleID})
 		if err := l.runtime.Destroy(ctx, ports.RuntimeHandle{ID: handleID}); err != nil {
 			return LaunchResult{}, fmt.Errorf("reviewer replace stale pane: %w", err)

@@ -62,7 +62,8 @@ type hostSession struct {
 	addr                string
 	pid                 int
 	launchID            string
-	standaloneHostStart string // creation time captured at a proven local spawn
+	standaloneHostStart string                  // creation time captured at a proven local spawn
+	ownedBirth          ports.OwnedRuntimeBirth // opt-in recorded ordinary-worker birth, not liveness
 	currentOwner        bool
 	protocolVersion     int
 	protocolResolved    bool
@@ -85,19 +86,29 @@ type Options struct {
 	// UnregisterHost overrides durable reservation cleanup. It exists for
 	// manager-level fault-contract tests; nil uses the registry adapter.
 	UnregisterHost func(context.Context, string) error
+
+	// CaptureOwnedBirth opts into an in-memory owned-spawn receipt for a
+	// supported platform. Default false: no new process birth probe. No
+	// daemon caller currently enables this inactive evidence capability.
+	CaptureOwnedBirth bool
+	// CurrentBirthScope returns trusted process-local daemon/open-store
+	// incarnation evidence. Without it capture is disabled, even with opt-in.
+	CurrentBirthScope func(context.Context) (ports.RuntimeBirthScope, bool)
 }
 
 // Runtime is the conpty runtime adapter.
 type Runtime struct {
-	spawner         hostSpawner
-	killHost        func(string) error
-	pidIsAlive      func(int) bool
-	standaloneStart func(int) string
-	processFinder   func(int) (processKiller, error)
-	registerHost    func(context.Context, ptyregistry.Entry) error
-	unregisterHost  func(context.Context, string) error
-	destroyWait     time.Duration
-	destroyPoll     time.Duration
+	spawner           hostSpawner
+	captureOwnedBirth bool
+	currentBirthScope func(context.Context) (ports.RuntimeBirthScope, bool)
+	killHost          func(string) error
+	pidIsAlive        func(int) bool
+	standaloneStart   func(int) string
+	processFinder     func(int) (processKiller, error)
+	registerHost      func(context.Context, ptyregistry.Entry) error
+	unregisterHost    func(context.Context, string) error
+	destroyWait       time.Duration
+	destroyPoll       time.Duration
 	// processTable reads every process, for RunningWorkloadCommands.
 	processTable func(context.Context) ([]procmem.Process, error)
 
@@ -117,17 +128,19 @@ func New(opts Options) *Runtime {
 		unregisterHost = opts.UnregisterHost
 	}
 	return &Runtime{
-		spawner:         sp,
-		killHost:        clientKill,
-		pidIsAlive:      pidAlive,
-		standaloneStart: standalonePIDStart,
-		processFinder:   findProcess,
-		registerHost:    ptyregistry.Register,
-		unregisterHost:  unregisterHost,
-		destroyWait:     500 * time.Millisecond,
-		destroyPoll:     25 * time.Millisecond,
-		processTable:    snapshotProcesses,
-		sessions:        make(map[string]*hostSession),
+		spawner:           sp,
+		captureOwnedBirth: opts.CaptureOwnedBirth,
+		currentBirthScope: opts.CurrentBirthScope,
+		killHost:          clientKill,
+		pidIsAlive:        pidAlive,
+		standaloneStart:   standalonePIDStart,
+		processFinder:     findProcess,
+		registerHost:      ptyregistry.Register,
+		unregisterHost:    unregisterHost,
+		destroyWait:       500 * time.Millisecond,
+		destroyPoll:       25 * time.Millisecond,
+		processTable:      snapshotProcesses,
+		sessions:          make(map[string]*hostSession),
 	}
 }
 
@@ -191,8 +204,14 @@ func (r *Runtime) Create(ctx context.Context, cfg ports.RuntimeConfig) (ports.Ru
 		return ports.RuntimeHandle{}, conptyCreateFailure(fmt.Errorf("conpty: reserve pty-host ownership for %q: %w", id, err))
 	}
 
-	addr, pid, err := r.spawner(ctx, id, cfg.WorkspacePath, cfg.Argv, cfg.Env,
-		HostOptions{StartOnAttach: cfg.StartOnAttach, LazySurface: cfg.LazyStyledOutput})
+	hostOpts := HostOptions{StartOnAttach: cfg.StartOnAttach, LazySurface: cfg.LazyStyledOutput}
+	if r.captureOwnedBirth && r.currentBirthScope != nil && cfg.StandaloneLifetime == "" && launchID != "" {
+		if scope, ok := r.currentBirthScope(ctx); ok && scope.Valid() && ctx.Err() == nil {
+			hostOpts.birth = &ownedBirthCapture{scope: scope}
+		}
+	}
+	addr, pid, err := r.spawner(ctx, id, cfg.WorkspacePath, cfg.Argv, cfg.Env, hostOpts)
+	birth, birthKnown := hostOpts.birth.seal(id, launchID, addr, pid, err == nil)
 	if err != nil {
 		cause := fmt.Errorf("conpty: spawn pty-host for %q: %w", id, err)
 		handle := ports.RuntimeHandle{ID: id}
@@ -275,6 +294,18 @@ func (r *Runtime) Create(ctx context.Context, cfg ports.RuntimeConfig) (ports.Ru
 		return ports.RuntimeHandle{}, conptyPartialCreateFailure(cause, handle, ports.RuntimeCleanupSucceeded)
 	}
 
+	if birthKnown && ctx.Err() == nil {
+		// Publish only after successful registry registration and only on
+		// the still-owned generation and original incarnation. Never rebind
+		// a birth captured before a daemon or store replacement.
+		if scope, ok := r.currentBirthScope(ctx); ok && scope == birth.Scope && ctx.Err() == nil {
+			r.mu.Lock()
+			if r.sessions[id] == sess && sess.currentOwner {
+				sess.ownedBirth = birth
+			}
+			r.mu.Unlock()
+		}
+	}
 	return ports.RuntimeHandle{ID: id}, nil
 }
 
