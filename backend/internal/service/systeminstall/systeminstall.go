@@ -53,6 +53,7 @@ const (
 	TargetPi         Target = "pi"
 	TargetAgy        Target = "agy"
 	TargetGrok       Target = "grok"
+	TargetCopilot    Target = "copilot"
 	TargetOMP        Target = "omp"
 	// TargetCloudflared is the optional connector that makes a paired phone
 	// reachable from outside the local network.
@@ -62,7 +63,7 @@ const (
 // agentTargets is the stable settings-page order.
 var agentTargets = []Target{
 	TargetClaudeCode, TargetCodex, TargetOpencodeV2, TargetPi,
-	TargetAgy, TargetOMP, TargetGrok,
+	TargetAgy, TargetOMP, TargetGrok, TargetCopilot,
 }
 
 var agentTargetSet = func() map[Target]bool {
@@ -295,7 +296,7 @@ const defaultPersistenceTimeout = 2 * time.Second
 
 // Job is the tracked state of one harness operation for a Target.
 type Job struct {
-	Target              Target `json:"target" enum:"tmux,gh,claude,claude-code,codex,opencode,opencode-v2,pi,agy,omp,grok,cloudflared" description:"Fixed install target this job ran (or is running) for."`
+	Target              Target `json:"target" enum:"tmux,gh,claude,claude-code,codex,opencode,opencode-v2,pi,agy,omp,grok,copilot,cloudflared" description:"Fixed install target this job ran (or is running) for."`
 	Status              Status `json:"status" enum:"idle,running,waiting_for_idle,installing,verifying,succeeded,failed,unsupported,interrupted" description:"Current lifecycle state of the job. waiting_for_idle: the update runs once every session using the harness is idle (Windows)."`
 	Method              string `json:"method,omitempty" description:"Server-owned installation method selected for this harness job."`
 	Command             string `json:"command,omitempty" description:"Human-readable install command, e.g. \"brew install tmux\", for display even before/without output."`
@@ -412,8 +413,9 @@ type Service struct {
 	// updateWhileRunningDisabled forces every update to wait for sessions.
 	updateWhileRunningDisabled bool
 	// managedRoot holds AO's versioned harness installs; "" turns them off.
-	managedRoot   string
-	grokTransport http.RoundTripper
+	managedRoot      string
+	grokTransport    http.RoundTripper
+	copilotTransport http.RoundTripper
 	// releases tracks the managed release each session launch runs.
 	releases ManagedReleaseStore
 	// invalidateBinary makes a harness adapter resolve its executable again.
@@ -702,7 +704,7 @@ func (s *Service) StartAgentOperation(ctx context.Context, target Target, method
 		return Job{}, fmt.Errorf("%w: unknown install operation %q", ErrInstallMethod, operation)
 	}
 	if operation == AgentOperationPin || operation == AgentOperationUninstall {
-		if target != TargetGrok || method != "" || (operation == AgentOperationPin && grokDigests[expected] == nil) || (operation == AgentOperationUninstall && expected != "") {
+		if !isPinnedModule(target) || method != "" || (operation == AgentOperationPin && !knownModulePin(target, expected)) || (operation == AgentOperationUninstall && expected != "") {
 			return Job{}, ErrInstallMethod
 		}
 	} else if expected != "" {
@@ -713,16 +715,16 @@ func (s *Service) StartAgentOperation(ctx context.Context, target Target, method
 	if !IsAgentTarget(target) {
 		return Job{}, fmt.Errorf("systeminstall: unknown harness target %q", target)
 	}
-	if target == TargetGrok && operation != AgentOperationPin && operation != AgentOperationUninstall {
+	if isPinnedModule(target) && operation != AgentOperationPin && operation != AgentOperationUninstall {
 		if operation != AgentOperationInstall {
-			return Job{}, fmt.Errorf("%w: Grok channel changes are disabled", ErrInstallMethod)
+			return Job{}, fmt.Errorf("%w: %s channel changes are disabled", ErrInstallMethod, target)
 		}
-		if err := requireAbsentGrok(ctx); err != nil {
+		if err := requireAbsentModule(ctx, target); err != nil {
 			return Job{}, err
 		}
 	}
 	var releaseHarness func()
-	requiresHarnessGate := operation != AgentOperationInstall || target == TargetGrok
+	requiresHarnessGate := operation != AgentOperationInstall || isPinnedModule(target)
 	if requiresHarnessGate {
 		s.mu.Lock()
 		if current, ok := s.jobs[target]; ok && activeStatus(current.Status) {
@@ -773,19 +775,22 @@ func (s *Service) StartAgentOperation(ctx context.Context, target Target, method
 	}
 
 	if operation == AgentOperationPin || operation == AgentOperationUninstall {
-		if err := s.checkManagedGrok(ctx); err != nil {
+		if err := s.checkPinnedModule(ctx, target); err != nil {
 			return Job{}, err
 		}
 		if operation == AgentOperationPin {
-			plan = planner.grokPinPlan(expected)
+			plan = planner.pinnedModulePlan(target, expected)
 		} else {
-			plan = Plan{Target: target, Method: "official-installer", Command: []string{"Uninstall", "AO-managed", "Grok", "Build"}}
+			plan = Plan{Target: target, Method: "official-installer", Command: []string{"Uninstall", "AO-managed", string(target)}}
+			if target == TargetGrok {
+				plan.Command = []string{"Uninstall", "AO-managed", "Grok", "Build"}
+			}
 		}
 	}
-	if target == TargetGrok {
-		plan.beforeManagedActivation = requireAbsentGrok
+	if isPinnedModule(target) {
+		plan.beforeManagedActivation = func(ctx context.Context) error { return requireAbsentModule(ctx, target) }
 		if operation == AgentOperationPin {
-			plan.beforeManagedActivation = s.checkManagedGrok
+			plan.beforeManagedActivation = func(ctx context.Context) error { return s.checkPinnedModule(ctx, target) }
 		}
 	}
 	var baseline *installedBaseline
@@ -1378,11 +1383,15 @@ func (s *Service) runAgentOperation(parent context.Context, plan Plan, operation
 	}
 	var runErr error
 	if operation == AgentOperationUninstall {
-		if err := s.uninstallGrok(ctx); err != nil {
+		if err := s.uninstallPinnedModule(ctx, plan.Target); err != nil {
 			s.finishAgentJob(job, StatusFailed, "", err.Error(), "")
 			return
 		}
-		s.finishAgentJob(job, StatusSucceeded, "Removed the AO-managed Grok Build launcher and release. User settings and sessions were preserved.", "", "")
+		label := "GitHub Copilot CLI"
+		if plan.Target == TargetGrok {
+			label = "Grok Build"
+		}
+		s.finishAgentJob(job, StatusSucceeded, "Removed the AO-managed "+label+" launcher and release. User settings and sessions were preserved.", "", "")
 		return
 	}
 	var verified VerifyResult
