@@ -6979,7 +6979,9 @@ func TestCodexRetryDoesNotReportReadyUntilHandshake(t *testing.T) {
 		ProvisionState:    domain.SessionProvisionReady,
 		ProvisionAttempts: &domain.SessionProvisionAttempts{SourceLaunchID: "old", Attempts: 3, Limit: 3, LastError: "exit code 23"},
 	}
-	view := func() domain.Session { return svc.toSessionWithFacts(t.Context(), rec, nil, nil, false, "", nil, false) }
+	view := func() domain.Session {
+		return svc.toSessionWithFacts(t.Context(), rec, nil, nil, false, "", nil, false)
+	}
 	if got := view(); got.ProvisionState != domain.SessionProvisionProvisioning {
 		t.Fatalf("waiting: %s", got.ProvisionState)
 	}

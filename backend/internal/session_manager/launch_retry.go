@@ -573,7 +573,10 @@ func (m *Manager) runLaunchAttempt(claim *launchRetryClaim, attempt int, lastErr
 		}
 		failure = state.LastError
 	} else {
-		_, _ = m.setLaunchAttempt(ctx, claim, finalState)
+		applied, writeErr := m.setLaunchAttempt(ctx, claim, finalState)
+		if writeErr != nil || !applied {
+			return
+		}
 	}
 	m.logger.Warn("launch retry: episode exhausted",
 		"sessionID", id, "attempt", attempt, "limit", launchRetryLimit, "error", failure)
