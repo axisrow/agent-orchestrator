@@ -15702,6 +15702,10 @@ components:
           type: string
         watchedCI:
           $ref: '#/components/schemas/WatchedCI'
+        workerWaits:
+          items:
+            $ref: '#/components/schemas/WorkerWait'
+          type: array
         workspaceCleanup:
           enum:
           - pending
@@ -18463,6 +18467,8 @@ components:
           - stuck_delivery
           - delivery_died
           type: string
+        workerWait:
+          $ref: '#/components/schemas/WorkerWait'
       required:
       - id
       - sessionId
@@ -22283,6 +22289,46 @@ components:
       - headSha
       - name
       - since
+      - state
+      type: object
+    WorkerWait:
+      properties:
+        description:
+          type: string
+        id:
+          type: string
+        reason:
+          enum:
+          - approval
+          - user_input
+          - instruction
+          - quota
+          - unknown
+          - ci
+          - reviewer
+          - dependency
+          type: string
+        startedAt:
+          format: date-time
+          type: string
+        state:
+          enum:
+          - pending
+          - resolved
+          type: string
+        unblocker:
+          enum:
+          - owner
+          - system
+          - reviewer
+          - unknown
+          type: string
+      required:
+      - id
+      - reason
+      - unblocker
+      - description
+      - startedAt
       - state
       type: object
     WorkspaceCommitSummary:

@@ -1580,7 +1580,7 @@ func (s *Service) List(ctx context.Context, filter ListFilter) ([]domain.Session
 	out := make([]domain.Session, 0, len(filtered))
 	for _, rec := range filtered {
 		facts, found := cleanupBySession[rec.ID]
-		sess := s.toSessionWithFacts(ctx, rec, prsBySession[rec.ID], runsBySession[rec.ID], interrupted[rec.ID], currentWorkspaceCleanup(rec, facts, found), watchedPRs[rec.ID], awaitingUser[rec.ID])
+		sess := s.toSessionWithFacts(ctx, rec, prsBySession[rec.ID], runsBySession[rec.ID], interrupted[rec.ID], currentWorkspaceCleanup(rec, facts, found), watchedPRs[rec.ID], len(awaitingUser[rec.ID]) > 0)
 		sess.LastTurnError = turnErrors[rec.ID]
 		stalled, silentForMs, inflight := deriveTurnStall(sess.SessionRecord, conversationLife[rec.ID], s.now(), s.turnStallAfter)
 		applyTurnStall(&sess, stalled, silentForMs, inflight)
@@ -1590,6 +1590,7 @@ func (s *Service) List(ctx context.Context, filter ListFilter) ([]domain.Session
 		out = append(out, sess)
 	}
 	s.attachQAWaits(ctx, out)
+	attachWorkerWaits(out, awaitingUser)
 	if s.statusRecoveryRevision() != recoveryRevision {
 		for i := range out {
 			out[i].StatusReadiness = "checking"
@@ -2143,7 +2144,7 @@ func (s *Service) toSession(ctx context.Context, rec domain.SessionRecord) (doma
 	}
 	watched := s.watchedPRURLsForSessions(ctx, []domain.SessionID{rec.ID})
 	awaitingUser := s.sessionsAwaitingUser(ctx, []domain.SessionRecord{rec})
-	sess := s.toSessionWithFacts(ctx, rec, prs, runs, interrupted[rec.ID], cleanup, watched[rec.ID], awaitingUser[rec.ID])
+	sess := s.toSessionWithFacts(ctx, rec, prs, runs, interrupted[rec.ID], cleanup, watched[rec.ID], len(awaitingUser[rec.ID]) > 0)
 	if rec.Mode == domain.SessionModeChat {
 		sess.LastTurnError = s.failedLatestTurns(ctx, []domain.SessionID{rec.ID})[rec.ID]
 	}
@@ -2151,6 +2152,7 @@ func (s *Service) toSession(ctx context.Context, rec domain.SessionRecord) (doma
 	applyTurnStall(&sess, stalled, silentForMs, inflight)
 	single := []domain.Session{sess}
 	s.attachQAWaits(ctx, single)
+	attachWorkerWaits(single, awaitingUser)
 	return single[0], nil
 }
 

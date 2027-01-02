@@ -80,6 +80,7 @@ WHERE status = 'unread'
 UPDATE notifications
 SET resolved_at = sqlc.arg(resolved_at)
 WHERE session_id = sqlc.arg(session_id)
+  AND source_key NOT LIKE 'worker-wait:%'
   AND type = sqlc.arg(type)
   AND resolved_at IS NULL
   AND dismissed_at IS NULL
@@ -90,6 +91,7 @@ RETURNING *;
 -- name: DeleteDismissedSessionNotificationsByType :execrows
 DELETE FROM notifications
 WHERE session_id = sqlc.arg(session_id)
+  AND source_key NOT LIKE 'worker-wait:%'
   AND type = sqlc.arg(type)
   AND resolved_at IS NULL
   AND dismissed_at IS NOT NULL;
@@ -127,6 +129,7 @@ WHERE type = 'ready_to_merge'
 UPDATE notifications
 SET resolved_at = sqlc.arg(resolved_at)
 WHERE type = 'needs_input'
+  AND source_key NOT LIKE 'worker-wait:%'
   AND resolved_at IS NULL
   AND dismissed_at IS NULL
   AND session_id IN (
@@ -139,6 +142,7 @@ RETURNING *;
 -- name: DeleteStaleDismissedNeedsInputNotifications :execrows
 DELETE FROM notifications
 WHERE type = 'needs_input'
+  AND source_key NOT LIKE 'worker-wait:%'
   AND resolved_at IS NULL
   AND dismissed_at IS NOT NULL
   AND session_id IN (
@@ -203,4 +207,12 @@ WHERE id = sqlc.arg(id)
   AND type = 'stuck_delivery'
   AND resolved_at IS NULL
   AND dismissed_at IS NULL
+RETURNING *;
+
+-- name: ResolveWorkerWaits :many
+UPDATE notifications SET resolved_at = sqlc.arg(resolved_at)
+WHERE type = 'needs_input' AND source_key LIKE 'worker-wait:%'
+  AND resolved_at IS NULL
+  AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = notifications.session_id AND s.is_terminated = 0 AND s.activity_state = 'exited')
+  AND source_key NOT IN (SELECT value FROM json_each(CAST(sqlc.arg(current_keys) AS TEXT)))
 RETURNING *;

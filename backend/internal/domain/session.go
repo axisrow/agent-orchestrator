@@ -631,6 +631,7 @@ type QAWait struct {
 // plus derived display facts. None of Status, SCMStatus, or KanbanColumn is
 // persisted.
 type Session struct {
+	WorkerWaits []WorkerWait `json:"workerWaits,omitempty"`
 	SessionRecord
 	WatchedCI         *WatchedCI `json:"watchedCI,omitempty"`
 	StackMergeGateURL string     `json:"stackMergeGateUrl,omitempty"`
