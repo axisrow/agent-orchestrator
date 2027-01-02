@@ -90,3 +90,86 @@ func TestListPRsByRepoDoesNotFillETagBodyCache(t *testing.T) {
 		t.Errorf("pulls endpoint hit %d times, want 8", n)
 	}
 }
+
+func TestPassportMergeActorFromGitHub(t *testing.T) {
+	obs := scmObservationFromGraphQL(ports.SCMPRRef{}, map[string]any{
+		"merged": true, "mergedBy": map[string]any{"login": "shared-bot"},
+		"author": map[string]any{"login": "worker"}, "title": "merged by owner",
+	})
+	if obs.PR.MergedBy != "shared-bot" {
+		t.Fatalf("merge actor %q", obs.PR.MergedBy)
+	}
+}
+
+func TestSCMObservationRecognizesVerifiedMergeTimestamp(t *testing.T) {
+	tests := []struct {
+		name             string
+		state            string
+		merged           bool
+		closed           bool
+		mergedAt         string
+		wantState        string
+		wantMerged       bool
+		wantClosed       bool
+		wantMergedAt     bool
+		wantMergeability string
+	}{
+		{
+			name:             "ordinary merge flag",
+			state:            "MERGED",
+			merged:           true,
+			closed:           true,
+			mergedAt:         "2026-10-19T11:06:22Z",
+			wantState:        "merged",
+			wantMerged:       true,
+			wantMergedAt:     true,
+			wantMergeability: "unknown",
+		},
+		{
+			name:             "squash merge timestamp receipt",
+			state:            "CLOSED",
+			closed:           true,
+			mergedAt:         "2026-10-19T11:06:22Z",
+			wantState:        "merged",
+			wantMerged:       true,
+			wantMergedAt:     true,
+			wantMergeability: "unknown",
+		},
+		{
+			name:      "open without merge receipt",
+			state:     "OPEN",
+			wantState: "open",
+		},
+		{
+			name:       "closed without merge receipt",
+			state:      "CLOSED",
+			closed:     true,
+			wantState:  "closed",
+			wantClosed: true,
+		},
+		{
+			name:         "malformed merge timestamp is not proof",
+			state:        "OPEN",
+			mergedAt:     "not-a-timestamp",
+			wantState:    "open",
+			wantMergedAt: false,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			obs := scmObservationFromGraphQL(ports.SCMPRRef{}, map[string]any{
+				"state": tc.state, "merged": tc.merged, "closed": tc.closed,
+				"mergedAt": tc.mergedAt, "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+			})
+			if obs.PR.State != tc.wantState || obs.PR.Merged != tc.wantMerged || obs.PR.Closed != tc.wantClosed {
+				t.Fatalf("PR state = %q merged=%v closed=%v, want %q merged=%v closed=%v", obs.PR.State, obs.PR.Merged, obs.PR.Closed, tc.wantState, tc.wantMerged, tc.wantClosed)
+			}
+			if tc.wantMergeability != "" && obs.Mergeability.State != tc.wantMergeability {
+				t.Fatalf("merged PR mergeability = %q, want %q", obs.Mergeability.State, tc.wantMergeability)
+			}
+			if got := !obs.PR.MergedAtProvider.IsZero(); got != tc.wantMergedAt {
+				t.Fatalf("mergedAt provider timestamp = %v, want present=%v", obs.PR.MergedAtProvider, tc.wantMergedAt)
+			}
+		})
+	}
+}

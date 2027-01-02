@@ -182,7 +182,8 @@ type gateGitHub struct {
 	headAtMerge string
 	mergeable   string
 	mergeState  string
-	decision    string
+	decision    any
+	initial     string
 	draft       bool
 	closed      bool
 	rollup      map[string]any
@@ -223,10 +224,14 @@ func gateReview(state, commit string) map[string]any {
 }
 
 func (g *gateGitHub) pullRequest() map[string]any {
+	decision := g.decision
+	if g.initial != "" {
+		decision = g.initial
+	}
 	return map[string]any{
 		"id": "PR_42", "number": 42, "url": prMergeTestURL, "state": "OPEN",
 		"isDraft": g.draft, "merged": false, "closed": g.closed,
-		"mergeable": g.mergeable, "mergeStateStatus": g.mergeState, "reviewDecision": g.decision,
+		"mergeable": g.mergeable, "mergeStateStatus": g.mergeState, "reviewDecision": decision,
 		"headRefName": "feat/x", "headRefOid": g.head, "baseRefName": "main",
 		"author":  map[string]any{"login": "octocat"},
 		"commits": map[string]any{"nodes": []any{map[string]any{"commit": map[string]any{"oid": g.head, "statusCheckRollup": g.rollup}}}},
@@ -376,6 +381,17 @@ func TestPRMergeCallsGitHubOnlyForAnApprovedCurrentHead(t *testing.T) {
 			g.decision = "REVIEW_REQUIRED"
 			g.reviews = nil
 		}},
+		{name: "approval dismissed between PR and review reads", wantCode: unmet, setup: func(g *gateGitHub) {
+			g.initial, g.decision = "APPROVED", "REVIEW_REQUIRED"
+			g.reviews = nil
+		}},
+		{name: "approval unverifiable on review recheck", wantCode: unmet, setup: func(g *gateGitHub) {
+			g.initial, g.decision = "APPROVED", nil
+		}},
+		{name: "no review required on either read", merges: 1, setup: func(g *gateGitHub) {
+			g.decision = nil
+			g.reviews = nil
+		}},
 		{name: "approval on an earlier head", wantCode: unmet, setup: func(g *gateGitHub) {
 			g.reviews = []any{gateReview("APPROVED", prMergeMovedHeadSHA)}
 		}},
@@ -488,5 +504,37 @@ func TestPRResolveCommentsRequiresPRNumber(t *testing.T) {
 	_, _, err := executeCLI(t, aliveDeps(), "pr", "resolve-comments")
 	if got := ExitCode(err); got != 2 {
 		t.Fatalf("exit code = %d, want 2; err=%v", got, err)
+	}
+}
+
+type passportStore struct{ gateStore }
+
+func (s passportStore) PRPassport(_ context.Context, ref string, n int) (domain.PRPassport, bool, error) {
+	if n != 42 || ref != prMergeTestURL {
+		return domain.PRPassport{}, false, nil
+	}
+	return domain.PRPassport{URL: ref, HeadSHA: prMergeTestHeadSHA}, true, nil
+}
+
+func TestPRPassport(t *testing.T) {
+	cfg := setConfigEnv(t)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	svc := prsvc.NewActionService(prsvc.ActionDeps{Store: passportStore{}, Logger: log})
+	srv := httptest.NewServer(httpd.NewRouterWithControl(config.Config{}, log, nil, httpd.APIDeps{PRs: svc}, httpd.ControlDeps{}))
+	defer srv.Close()
+	writeRunFileFor(t, cfg, srv)
+	out, stderr, err := executeCLI(t, aliveDeps(), "pr", "passport", prMergeTestURL)
+	if err != nil || !json.Valid([]byte(out)) || !strings.Contains(out, prMergeTestHeadSHA) {
+		t.Fatalf("output %s %s %v", out, stderr, err)
+	}
+	summary, _, err := executeCLI(t, aliveDeps(), "pr", "passport", "--compact", prMergeTestURL)
+	repeat, _, retryErr := executeCLI(t, aliveDeps(), "pr", "passport", "--compact", prMergeTestURL)
+	if err != nil || retryErr != nil || summary != repeat || !strings.Contains(summary, "reportSha256") || strings.Contains(summary, "github.com") {
+		t.Fatalf("compact %s %v %v", summary, err, retryErr)
+	}
+	for _, args := range [][]string{{"pr", "passport"}, {"pr", "passport", "bad"}, {"pr", "passport", "https://github.com/acme/other/pull/42"}} {
+		if _, _, err := executeCLI(t, aliveDeps(), args...); err == nil {
+			t.Errorf("accepted %v", args)
+		}
 	}
 }

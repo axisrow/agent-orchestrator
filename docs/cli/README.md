@@ -29,6 +29,7 @@ Every product command resolves to a daemon HTTP route. Run `ao <command>
 | `ao start`                    | Open the desktop application, downloading a release if necessary; the app supervises its daemon.                                                                        |
 | `ao stop`                     | Gracefully stop the daemon via loopback `POST /shutdown` after verifying daemon identity.                                         |
 | `ao status` / `--json`        | Report daemon state from `running.json`, process liveness, `/healthz`, and `/readyz`.                                             |
+| `ao service status [--json]` | Inspect the local launchd or systemd user service and daemon independently. A running daemon can exist without an installed service. |
 | `ao doctor` / `--json`        | Check config, data directory, DB-file presence, daemon state, `git`, and (on Darwin/Linux) `tmux`; on Windows conpty is built in. |
 | `ao completion <shell>`       | Generate completions for `bash`, `zsh`, `fish`, or `powershell`.                                                                  |
 | `ao version` / `ao --version` | Print build metadata.                                                                                                             |
@@ -64,8 +65,9 @@ addresses change on restart.
 | `ao automation create/list/get/update/delete/runs` | `POST/GET/PATCH/DELETE /api/v1/automations` |
 | `ao cue create/list`                | `POST/GET /api/v1/projects/{id}/cues`         |
 | `ao spawn`                          | Targeted launch ensure, then `POST /api/v1/sessions` |
-| `ao session ls`                     | `GET /api/v1/sessions` plus per-session PR summaries; shows branch, PR, CI, review, unresolved threads, activity, and age. |
-| `ao session get <id>`               | `GET /api/v1/sessions/{id}`                    |
+| `ao session ls`                     | `GET /api/v1/sessions` plus per-session PR summaries and project reports for idle artifact workers. |
+| `ao session get <id>`               | `GET /api/v1/sessions/{id}` plus project reports for an idle artifact worker. |
+| `ao session interrupt <id>`         | `POST /api/v1/sessions/{id}/stop-turn` (request only; keeps session/workspace) |
 | `ao session kill <id>`              | `POST /api/v1/sessions/{id}/kill`              |
 | `ao session restore <id>`           | `POST /api/v1/sessions/{id}/restore`           |
 | `ao session exit-agent <id>`        | `POST /api/v1/sessions/{id}/exit-agent`        |
@@ -79,11 +81,20 @@ addresses change on restart.
 | `ao session claim-pr [<id>] <pr-ref>` | `POST /api/v1/sessions/{id}/pr/claim`        |
 | `ao orchestrator ls`                | `GET /api/v1/orchestrators`                    |
 | `ao send`                           | `POST /api/v1/sessions/{id}/send` (a reviewer handle from `ao review ls --json` — `review-<worker>`, with or without its `ptyhost-v1:` prefix — delivers into that reviewer pane) |
+| `ao progress <session> ...`          | `GET/POST /api/v1/reports`, optional session CPU from `GET /api/v1/usage/sessions/memory` |
 | `ao report ...`                     | `POST /api/v1/reports`                         |
 | `ao preview [url]`                  | `POST /api/v1/sessions/{id}/preview`           |
 | `ao preview start/status/stop`      | `POST/GET/DELETE /api/v1/sessions/{id}/preview/server` |
 | `ao browser ...`                    | `GET /api/v1/browser/status`, `POST /api/v1/browser/commands` |
 | `ao hooks <agent> <event>`          | `POST /api/v1/sessions/{id}/activity` (hidden) |
+
+With a compatible local daemon, `ao send --session <id> --message '…' --wait --json`
+sends to a ready **Chat-mode** session and returns the reply correlated to that
+Chat turn. A busy session is refused, not queued; failures and timeouts exit
+nonzero. A timeout does not cancel the accepted turn: do not resend automatically.
+`--timeout` defaults to 10 minutes. Terminal-mode sessions and reviewer panes
+still support ordinary `ao send`, but do not support waiting for a reply in this
+fork. `--wait` does not combine with steering or recovery.
 
 `ao agent ls` asks the daemon to ensure display readiness, then prints the
 existing table or legacy JSON projection. The daemon alone decides whether a
@@ -162,14 +173,27 @@ takeover, concurrent provider changes, and worktree preservation can be handled
 together.
 
 `ao report` persists a worker-originated coordination claim before reporting
-success. Checkpoints, free-form messages, and output-only reports batch until
-another flush or the first report's one-hour fallback. The first `--done`
-report opens a fixed five-minute settlement window. `--needs-input` delivers
-immediately without interrupting current orchestrator work. `--stuck` requests
-an interrupt at most once per worker every three minutes and coalesces equal
-repeats. Reports route to the active project orchestrator at each attempt and
-remain pending when none is active. AO never spawns an orchestrator to deliver
-a report.
+success. The existing pull mailbox delivers reports at safe points. A report
+never starts a session or accepts work. Legacy free-form text, output-only,
+`--checkpoint`, `--needs-input` and `--stuck` remain available.
+
+```bash
+ao report --blocked --note "Need a reviewer" --request-id review-1
+ao report --waiting --condition checks-passed=https://github.com/o/r/pull/42 --for 10m --note "CI" --request-id ci-1
+ao report --done --note "Ready for review" --request-id result-1
+```
+
+A blocked note gives the reason. A wait names a GitHub PR or GitLab MR and
+a predicate (`checks-passed` or `merged`) for the recipient to verify. The
+daemon records a deadline 1m–24h from submission. The read projection exposes
+`waitCondition`, `waitUntil` and `waitExpired` (true once due). Expiry alone
+does not poll the provider, wake a worker or indicate success. A done note
+is a claim even if it includes outputs. Verify results independently.
+
+Reuse the optional `--request-id` within one worker session for retries of
+the same payload. This returns the original record without extending a wait.
+Changed payloads conflict. For keyed reports keep text within 1000 characters
+and attach longer content explicitly with `--artifact`.
 
 Scheduled delivery and exact same-turn user-message piggyback use Chat's
 durable semantic message boundary. Supported TUIs acknowledge delivery only
@@ -201,13 +225,22 @@ column: the session shows artifact output once a file exists in its artifact
 directory. Any other value exits 2; the API rejects unknown `requestedOutput` values
 with `400 INVALID_REQUESTED_OUTPUT`.
 
+For idle workers with artifact output and no PR, `ao session get` and
+`ao session ls` consult `GET /api/v1/reports?projectId=…`. When the latest
+report is an acknowledged `--done` with an artifact, the CLI shows a
+reported outcome of `completed` (`reportedOutcome` in JSON). A newer human
+prompt clears the indication. The session's status and activity stay intact.
+If the report lookup fails, the CLI omits the outcome.
+
 `ao preview` resolves its session from the `AO_SESSION_ID` environment variable
 (it is meant to run inside a session), not a flag. With no argument it
 autodetects an `index.html` in the session workspace. Relative file targets are
 resolved from the session workspace root, regardless of the shell's current
-directory, and served through AO's confined loopback preview origin. Absolute
-paths and `file://` URLs must resolve inside that workspace; explicit HTTP and
-HTTPS targets remain regular browser URLs.
+directory, and served through AO's confined loopback preview origin. An absolute
+path to a listed Markdown report opens on this session's artifact origin.
+Other absolute paths and `file://` URLs must resolve inside the workspace.
+HTTP and HTTPS targets remain regular browser URLs. If preview fails, report
+the error and stop. An external application requires explicit owner approval.
 
 `ao preview start [configuration]` loads `.ao/launch.json` from the session
 workspace, starts that exact command under a session-owned supervisor, selects
@@ -253,6 +286,26 @@ never read, sensitive headers are omitted, and URL credentials, fragments, and
 query values are redacted.
 
 `go run .` in `backend/` remains a compatibility wrapper around the daemon.
+
+Use `ao pr passport <pr-url>` to read the daemon's local JSON report.
+For each head, match the session ID and include configuration events up to
+`throughSeq` (zero means no captured settings). These are worker associations
+at first observation, not commit authorship. Terminal launch IDs and chat
+controller generations identify runs. Empty settings are unavailable.
+Each `sessionUsage` entry carries the head SHA at which AO first associated
+the worker. It lists native usage with an observed billing provider recorded
+by then. Later events cannot rewrite that snapshot. Heads tracked before
+usage snapshots were introduced have no usage evidence. A native session can
+span launches, so this evidence does not identify a particular turn or prove
+the backend model.
+A review's `matchesHead` only compares SHAs. It grants no merge authority.
+A shared GitHub merge actor supplies no evidence of owner authorization.
+
+`ao pr passport --compact <pr-url>` prints the PR number, head, associated worker
+count and a digest of the daemon JSON for a check or comment. A repeated read
+of the same snapshot yields the same summary. This digest identifies a report
+and does not authenticate a publisher. Neither command posts to GitHub.
+Keep the full report local because it contains internal IDs and route hosts.
 
 PR actions are available through `ao pr merge` and
 `ao pr resolve-comments`. Review actions are available through `ao review ls`,
@@ -384,3 +437,37 @@ versions do not support canonical claims and may drop this field when saving
 project settings.
 
 Desktop web links open in the system browser by default. Set `AO_LINKS_EXTERNAL=0` before launching the desktop app to use the built-in browser by default; the link context menu offers both choices.
+
+### Headless worker progress
+
+For a project worker, register one plan immediately after spawning it. Each
+deadline is an offset from plan registration. Use increasing whole seconds
+through 45 minutes. The final criterion describes the expected result.
+
+```sh
+ao progress ao-7 plan 5m=tick-1000 15m=valid-metrics 45m=finished
+ao progress ao-7 --json
+ao progress ao-7 confirm tick-1000 run-7/replay:tick=1000
+ao progress ao-7 wait valid-metrics test-7 "$(date -u -d '+2 minutes' +%FT%TZ)"
+ao progress ao-7 confirm valid-metrics run-7/fps=59
+ao progress ao-7 confirm finished run-7/report.json
+```
+
+The example uses GNU date. Supply any future RFC3339 timestamp for the next
+check. If the test fails, report it immediately with, for example,
+`ao progress ao-7 fail valid-metrics 'test-7: Lua exception'`. Failure and
+completion end the plan. Use a new worker session for another run.
+
+The harness must verify the criterion before calling `confirm` and provide
+a unique result reference. AO checks ordering and duplicates and records
+daemon time. It does not open the reference or infer success from logs.
+The versioned checkpoint notes use the existing report mailbox. The daemon
+queues one overdue report per missed stage without stopping or extending the
+worker. Delivery depends on an available orchestrator.
+
+JSON includes the current criterion, absolute deadline, remaining budget
+in seconds and last confirmed result. An unconfirmed start or expired wait
+is `unknown`. CPU fields are percentages of a core for the runtime root and
+its descendants. They are null for ambiguous trees, samples older than 30
+seconds or missing rates, including an all-zero first sample. Read with
+`--project ao` to skip session lookup when the project is already known.

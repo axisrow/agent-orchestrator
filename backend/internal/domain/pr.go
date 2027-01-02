@@ -12,6 +12,7 @@ import (
 // PRFacts is the per-session PR snapshot the status derivation reads from the
 // pr table.
 type PRFacts struct {
+	KanbanColumn   KanbanColumn `json:"-"` // Derived per PR on session reads.
 	URL            string
 	Number         int
 	Draft          bool
@@ -43,6 +44,11 @@ type PRFacts struct {
 	// reviewer re-reviews or dismisses: every review thread is resolved, or a
 	// turn completed after the changes request was submitted.
 	ChangesRequestedAddressed bool
+	// WatchingCI reports an active PR watch this session holds on the PR's
+	// exact head: while the head's checks are pending, the session is neither
+	// working nor idle, it is waiting for CI. Derived at read time from the
+	// subscription store; never persisted.
+	WatchingCI bool
 }
 
 // PullRequest is the app-level representation of one tracked pull request as
@@ -85,6 +91,7 @@ type PullRequest struct {
 	AuthorAvatarURL string
 	BaseSHA         string
 	MergeCommitSHA  string
+	MergedBy        string
 
 	ProviderState            string
 	ProviderMergeable        string
@@ -156,6 +163,7 @@ func IsActionableReviewComment(resolved, isBot bool, file string, line int) bool
 
 // PullRequestReviewThread is one normalized review thread for a pull request.
 type PullRequestReviewThread struct {
+	Outdated     bool
 	ThreadID     string
 	Path         string
 	Line         int
@@ -261,12 +269,8 @@ func (r MergeReadiness) ReadyToMerge() bool {
 	if r.Merged || r.Closed || r.Draft {
 		return false
 	}
-	ci := r.CI
-	if ci == "" {
-		ci = CIUnknown
-	}
-	switch ci {
-	case CIFailing, CIPending, CIUnknown:
+	// Only a passing rollup or confirmed absence of checks proves CI is clear.
+	if r.CI != CIPassing && r.CI != CINone {
 		return false
 	}
 	if r.Review == ReviewChangesRequest || r.UnresolvedComments {

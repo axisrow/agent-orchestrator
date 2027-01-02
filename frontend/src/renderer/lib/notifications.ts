@@ -488,15 +488,24 @@ export function getCachedNotifications(cache: NotificationsCache | undefined): N
 	return sortNotifications([...byID.values()]);
 }
 
+// Retain the cursor chain through the last page containing a live decision.
+// Moving individual rows to page one would give them the wrong refetch cursor.
 export function keepLatestNotificationsPage(
 	queryClient: QueryClient,
 	queryKey: NotificationsQueryKey = unreadNotificationsQueryKey,
+	keepRow?: (row: NotificationDTO) => boolean,
 ): void {
 	queryClient.setQueryData<NotificationsCache>(queryKey, (current) => {
 		if (!current || current.pages.length <= 1) return current;
+		let count = 1;
+		if (keepRow) {
+			count = current.pages.length;
+			while (count > 1 && !current.pages[count - 1].notifications.some(keepRow)) count--;
+		}
+		if (count === current.pages.length) return current;
 		return {
-			pages: [current.pages[0]],
-			pageParams: [current.pageParams[0]],
+			pages: current.pages.slice(0, count),
+			pageParams: current.pageParams.slice(0, count),
 		};
 	});
 	rebaseOversizedFirstPage(queryClient, queryKey);

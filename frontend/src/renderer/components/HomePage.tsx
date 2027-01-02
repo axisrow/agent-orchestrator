@@ -1,8 +1,10 @@
 import type { ProjectSource } from "@aoagents/product-ui";
 import { useNavigate } from "@tanstack/react-router";
 import { useTranslation } from "react-i18next";
-import { AlertTriangle, Cloud, Folder, Folders, FolderOpen, GitFork, Star } from "lucide-react";
-import { useMemo, useState, type CSSProperties, type ReactNode } from "react";
+import { AlertTriangle, Cloud, Folder, Folders, FolderOpen, GitFork, Server, Star } from "lucide-react";
+import { useMemo, useState, type ComponentProps, type CSSProperties, type ReactNode } from "react";
+import { RemoteHostDialogContent } from "./RemoteHostDialogContent";
+import { Dialog, DialogTrigger } from "./ui/dialog";
 import { useCloudGate } from "../hooks/useCloudGate";
 import { useSystemRequirementsGate } from "../hooks/useSystemRequirementsGate";
 import { useWorkspaceQuery } from "../hooks/useWorkspaceQuery";
@@ -15,8 +17,10 @@ import { useShell } from "../lib/shell-context";
 import { cn } from "../lib/utils";
 import { useUiStore } from "../stores/ui-store";
 import { type WorkspaceSummary } from "../types/workspace";
+import { FirstRunOnboarding, shouldShowOnboarding } from "./onboarding/FirstRunOnboarding";
 import { CreateProjectFlow } from "./CreateProjectFlow";
 import { DaemonStartupLoader } from "./DaemonStartupLoader";
+import { MigrationSection } from "./MigrationSection";
 import { GitHubOnboardingNotice } from "./GitHubOnboardingNotice";
 import { NAV_ROW_HIGHLIGHT_HOST_CLASS, NavRowHighlight } from "./NavRowHighlight";
 import { Badge } from "./ui/badge";
@@ -26,9 +30,8 @@ import { Badge } from "./ui/badge";
  * - One centered column (`max-w-[640px]`); no upward translate hack.
  * - "Star us" is a quiet text link with dashed underline on hover — NOT a
  *   TopbarButton / accent pill / bordered card.
- * - Primary actions are always a grid row. The fourth cell is Clone to the
- *   cloud, shown when Developer Mode and Cloud are both enabled. Never add a
- *   fifth row. Connect Mobile is settings-only.
+ * - Cell four is always remote setup, including when projects exist. Keep
+ *   optional developer/cloud cloning as a separate action below the grid.
  * - Recent rows use shared {@link NavRowHighlight} (same as sidebar), not a
  *   flat `hover:bg-interactive-hover` wash.
  * - One heading ({@link HOME_SECTION_TITLE_CLASS}) above the grid: Get started
@@ -106,25 +109,17 @@ function ProjectRow({ project, onClick, emptyTimeLabel }: { project: WorkspaceSu
 	);
 }
 
-function HomeActionCard({
-	disabled,
-	icon,
-	label,
-	onClick,
-}: {
-	disabled?: boolean;
+function HomeActionCard({ icon, label, ...props }: ComponentProps<"button"> & {
 	icon: ReactNode;
 	label: string;
-	onClick?: () => void;
 }) {
 	return (
 		<button
+			{...props}
 			className={cn(
 				HOME_BUTTON_CLASS,
 				"disabled:pointer-events-none disabled:opacity-50",
 			)}
-			disabled={disabled}
-			onClick={onClick}
 			type="button"
 		>
 			<span className={HOME_ICON_SLOT_CLASS} aria-hidden="true">
@@ -146,6 +141,8 @@ export function HomePage() {
 	const workspaceQuery = useWorkspaceQuery();
 	const [sourceSignal, setSourceSignal] = useState<{ source: ProjectSource | "cloud"; nonce: number } | null>(null);
 	const projects = workspaceQuery.data ?? [];
+	const [onboarding, setOnboarding] = useState(shouldShowOnboarding);
+	const [showImport, setShowImport] = useState(false);
 	const recentProjects = useMemo(
 		() =>
 			sortProjectsByActivity(projects).slice(
@@ -164,7 +161,8 @@ export function HomePage() {
 			(!workspaceQuery.isSuccess && !workspaceQuery.isError) ||
 			requirementsBlocked);
 
-	if (showStartup) return <DaemonStartupLoader />;
+	const showOnboarding = onboarding && workspaceQuery.isSuccess && projects.length === 0 && isDaemonReady;
+	if (showStartup && !showOnboarding) return <DaemonStartupLoader />;
 
 	const requestSource = (source: ProjectSource | "cloud") => {
 		setSourceSignal({ source, nonce: Date.now() });
@@ -198,7 +196,18 @@ export function HomePage() {
 					style={{ WebkitAppRegion: "drag" } as CSSProperties}
 				/>
 			) : null}
+			{showOnboarding && (
+				<FirstRunOnboarding
+					onFinish={() => setOnboarding(false)}
+					onProject={() => requestSource("local")}
+				/>
+			)}
 			<div className="w-full max-w-[640px]">
+				{aoBridge.launch?.superAO && projects.length === 0 && (
+					<button type="button" className="mb-3 px-3 text-sm text-primary hover:underline" onClick={() => setOnboarding(true)}>
+						{t("superSetup.replay")}
+					</button>
+				)}
 				<div className="space-y-6">
 					<section className="space-y-3 px-3">
 						<div className="flex items-baseline justify-between gap-4">
@@ -230,14 +239,20 @@ export function HomePage() {
 								label={t("createProject.addWorkspace")}
 								onClick={() => requestSource("workspace")}
 							/>
-							{developerMode && cloudEnabled ? (
-								<HomeActionCard
-									icon={<Cloud strokeWidth={1.8} />}
-									label={t("createProject.cloudTitle")}
-									onClick={() => requestSource("cloud")}
-								/>
-							) : null}
+							<Dialog>
+								<DialogTrigger asChild>
+									<HomeActionCard icon={<Server strokeWidth={1.8} />} label={t("home.connectRemote")} />
+								</DialogTrigger>
+								<RemoteHostDialogContent />
+							</Dialog>
 						</div>
+
+						{developerMode && cloudEnabled && (
+							<button type="button" className="inline-flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground" onClick={() => requestSource("cloud")}>
+								<Cloud aria-hidden="true" className="size-4" />
+								{t("createProject.cloudTitle")}
+							</button>
+						)}
 
 						{/* Same section as the grid so the gap matches the grid's gap-3. */}
 						{recentProjects.length > 0 && (
@@ -254,7 +269,14 @@ export function HomePage() {
 						)}
 					</section>
 
-					<GitHubOnboardingNotice />
+					{!aoBridge.launch?.superAO ? <GitHubOnboardingNotice /> : !showOnboarding && (
+						<div className="space-y-3 px-3">
+							<button type="button" className="text-sm text-muted-foreground hover:underline" aria-expanded={showImport} onClick={() => setShowImport(!showImport)}>
+								{t("migration.title")}
+							</button>
+							{showImport && <MigrationSection />}
+						</div>
+					)}
 				</div>
 
 				<CreateProjectFlow

@@ -155,6 +155,8 @@ func (s *Service) canStageAlongsideManagedRelease(target Target, baseline *insta
 // opencode-v2 launcher but installs bin/opencode.
 var managedCLINames = map[Target]string{
 	TargetOpencodeV2: "opencode",
+	TargetGrok:       "grok",
+	TargetCopilot:    "copilot",
 }
 
 // managedCLIName is the executable name sessions launch, taken from the
@@ -371,7 +373,12 @@ func (s *Service) runManagedInstall(ctx context.Context, plan Plan, baseline *in
 		}
 	}
 	var binRel string
-	if recipe, ok := s.officialManagedRecipeFor(plan); ok {
+	if isPinnedModule(plan.Target) {
+		binRel = string(plan.Target)
+		if err := s.stagePinnedModule(ctx, plan.Target, dir, pin, out); err != nil {
+			return err
+		}
+	} else if recipe, ok := s.officialManagedRecipeFor(plan); ok {
 		if err := s.runOfficialManagedInstall(ctx, plan, recipe, pin, dir, env, out); err != nil {
 			return err
 		}
@@ -396,9 +403,20 @@ func (s *Service) runManagedInstall(ctx context.Context, plan Plan, baseline *in
 	if _, err := os.Stat(binary); err != nil {
 		return installFailed(fmt.Sprintf("Installed, but %s was not found.", cli), fmt.Errorf("%s is missing", binary))
 	}
-	version, err := s.probeManagedVersion(ctx, cli, binary)
-	if err != nil {
-		return err
+	version := pin
+	if plan.Target != TargetCopilot {
+		version, err = s.probeManagedVersion(ctx, cli, binary)
+		if err != nil {
+			return err
+		}
+	} // Copilot staging already performed exact pinned identity check with updates disabled.
+	if isPinnedModule(plan.Target) {
+		if version != pin {
+			return ErrUpdateVersion
+		}
+		if plan.beforeManagedActivation == nil {
+			return ErrInstallMethod
+		}
 	}
 	scheme := versionSemver
 	if pin != "" {
@@ -410,7 +428,18 @@ func (s *Service) runManagedInstall(ctx context.Context, plan Plan, baseline *in
 	}
 	if plan.beforeManagedActivation != nil {
 		if err := plan.beforeManagedActivation(ctx); err != nil {
-			return installFailed("Could not acquire the launch gate to activate the staged release.", err)
+			return err
+		}
+	}
+	if plan.beforeStagedActivation != nil {
+		if plan.Target == TargetCodex && s.goos == "linux" {
+			if err := s.checkCodexSandbox(ctx, binary); err != nil {
+				return installFailed("Codex sandbox blocked or unverified. Check Linux namespace support and the candidate's read-only profile. The previous version remains active.", err)
+			}
+			_, _ = fmt.Fprintf(out, "Codex %s sandbox: read succeeded, write denied.\n", version)
+		}
+		if err := plan.beforeStagedActivation(ctx, version, name); err != nil {
+			return err
 		}
 	}
 	previous := s.currentManagedRelease(targetDir)
@@ -440,24 +469,26 @@ func (s *Service) runManagedInstall(ctx context.Context, plan Plan, baseline *in
 		}
 		return installFailed(switchFailed, err)
 	}
+	// The old release is still recorded. Restore its route before releasing
+	// the launch gate if either the adapter or the release store rejects the candidate.
+	rollback := func(cause error) error {
+		if err := s.restoreManagedCurrent(context.WithoutCancel(ctx), targetDir, previous); err != nil {
+			// Keep both releases and the intent for startup reconciliation.
+			keep = true
+			return installFailed(recordFailed, errors.Join(cause, fmt.Errorf("restore the previous release: %w", err)))
+		}
+		settle()
+		return installFailed(switchFailed, cause)
+	}
+	if plan.verifyStagedActivation != nil {
+		if err := plan.verifyStagedActivation(version); err != nil {
+			return rollback(fmt.Errorf("verify staged launcher: %w", err))
+		}
+	}
 	if s.releases != nil {
-		// Still under the harness lock: every launch from here on records this
-		// release, and every earlier launch recorded the one it started from.
-		// Recorded even if the update is cancelled now, so current and the
-		// database never disagree because of the cancel.
+		// Record even if cancelled after verification so launches and the store agree.
 		if err := s.releases.SetManagedHarnessRelease(context.WithoutCancel(ctx), domain.AgentHarness(plan.Target), name, time.Now().UTC()); err != nil {
-			recordErr := fmt.Errorf("record the new release: %w", err)
-			// Launches would run the new files while recording the old
-			// release, so switch back before anything launches.
-			if rollbackErr := s.restoreManagedCurrent(context.WithoutCancel(ctx), targetDir, previous); rollbackErr != nil {
-				// current and the database disagree: the mark stays, and
-				// every release is kept until no session that may have
-				// launched meanwhile is left.
-				keep = true
-				return installFailed(recordFailed, errors.Join(recordErr, fmt.Errorf("restore the previous release: %w", rollbackErr)))
-			}
-			settle()
-			return installFailed(switchFailed, recordErr)
+			return rollback(fmt.Errorf("record the new release: %w", err))
 		}
 		settle()
 	}
@@ -477,6 +508,51 @@ func (s *Service) runManagedInstall(ctx context.Context, plan Plan, baseline *in
 		invalidate(plan.Target)
 	}
 	return nil
+}
+
+// checkCodexSandbox exercises the staged CLI on the daemon host before the
+// launch gate is taken. This is a prerequisite, not proof of role-specific
+// readiness. No model, account or project is needed for codex sandbox.
+func (s *Service) checkCodexSandbox(ctx context.Context, binary string) error {
+	dir, err := os.MkdirTemp("", "ao-codex-sandbox-")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	home := filepath.Join(dir, ".install-home")
+	if err := os.Mkdir(home, 0o700); err != nil {
+		return err
+	}
+	evidence := filepath.Base(dir) + "\n"
+	check := filepath.Join(dir, "check")
+	if err := os.WriteFile(check, []byte(evidence), 0o600); err != nil {
+		return err
+	}
+	// The same file is writable by the daemon. A zero exit alone (e.g. a
+	// wrapper printing help) does not show that the shell actually ran.
+	const script = `IFS= read -r value < check || exit 1
+if (echo changed >> check) 2>/dev/null; then exit 1; fi
+printf '%s\n' "$value"`
+	probeCtx, cancel := context.WithTimeout(ctx, defaultVerifyTimeout)
+	defer cancel()
+	output := &capturedOutput{max: 256}
+	cmd := ports.InstallCommand{
+		Argv: []string{binary, "sandbox", "-P", ":read-only", "--include-managed-config", "--", "/bin/sh", "-c", script},
+		Dir:  dir, Isolated: true,
+		// The offline check has no use for inherited installer proxies.
+		Env: officialInstallerEnv(dir, "HTTP_PROXY=", "HTTPS_PROXY=", "ALL_PROXY=", "http_proxy=", "https_proxy=", "all_proxy="),
+	}
+	if err := s.installCommands.RunInstall(probeCtx, cmd, output, io.Discard); err != nil {
+		return err
+	}
+	data, err := os.ReadFile(check)
+	if err != nil {
+		return err
+	}
+	if output.String() != evidence || string(data) != evidence {
+		return errors.New("missing read evidence or modified sandbox fixture")
+	}
+	return probeCtx.Err()
 }
 
 // probeManagedVersion runs the new copy's --version.

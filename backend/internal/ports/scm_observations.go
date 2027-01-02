@@ -192,6 +192,7 @@ type SCMPRObservation struct {
 	BaseSHA string
 	// MergeCommitSHA is the merge commit SHA when the PR has one.
 	MergeCommitSHA string
+	MergedBy       string
 
 	// ProviderState preserves the provider's raw PR state enum/string.
 	ProviderState string
@@ -296,6 +297,8 @@ type SCMReviewSummaryObservation struct {
 
 // SCMReviewThreadObservation is a normalized review thread with comments.
 type SCMReviewThreadObservation struct {
+	// Outdated records an explicit provider flag, never inferred from a missing line.
+	Outdated bool
 	// ID is the provider's stable review thread identifier.
 	ID string
 	// Path is the file path the thread is anchored to.

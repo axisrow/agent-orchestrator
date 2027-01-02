@@ -139,6 +139,9 @@ type SessionService interface {
 	ListPRListing(ctx context.Context, id domain.SessionID) (sessionsvc.PRListing, error)
 	PeekSessionPRs(ctx context.Context, id domain.SessionID) ([]sessionsvc.PeekedPRFacts, error)
 	ClaimPR(ctx context.Context, id domain.SessionID, ref string, opts sessionsvc.ClaimPROptions) (sessionsvc.ClaimPRResult, error)
+	CreatePRSubscription(ctx context.Context, id domain.SessionID, in sessionsvc.CreatePRSubscriptionInput) (sessionsvc.CreatePRSubscriptionResult, error)
+	ListPRSubscriptions(ctx context.Context, id domain.SessionID) ([]domain.PRSubscription, error)
+	CancelPRSubscription(ctx context.Context, id domain.SessionID, subscriptionID string) (domain.PRSubscription, error)
 	StageAttachments(ctx context.Context, id domain.SessionID, attachments []ports.SpawnAttachment) ([]string, error)
 	WorkspaceWatchPaths(ctx context.Context, id domain.SessionID) ([]string, error)
 	GetWorkspaceManifest(ctx context.Context, id domain.SessionID) (sessionsvc.WorkspaceManifest, error)
@@ -146,6 +149,7 @@ type SessionService interface {
 	ReconcileWorkspaceManifest(ctx context.Context, id domain.SessionID) (sessionsvc.WorkspaceManifest, error)
 	GetWorkspaceHistory(ctx context.Context, id domain.SessionID) (sessionsvc.WorkspaceHistory, error)
 	ListWorkspaceFiles(ctx context.Context, id domain.SessionID) (sessionsvc.WorkspaceFiles, error)
+	ReadArchiveWorkspace(ctx context.Context, id domain.SessionID) (*domain.ArchiveWorkspace, error)
 	GetWorkspaceFile(ctx context.Context, id domain.SessionID, path string, section sessionsvc.WorkspaceFileSection) (sessionsvc.WorkspaceFileDetail, error)
 	GetWorkspaceFileAtCommit(ctx context.Context, id domain.SessionID, path, commitSHA string) (sessionsvc.WorkspaceFileDetail, error)
 	UpdateWorkspaceFile(ctx context.Context, id domain.SessionID, input sessionsvc.UpdateWorkspaceFileInput) (sessionsvc.WorkspaceFileDetail, error)
@@ -189,7 +193,7 @@ type PRRefresher interface {
 // opened to its session. It claims in the background, and never takes a PR
 // from another active session.
 type CreatedPRClaimer interface {
-	ClaimCreatedPRs(id domain.SessionID, urls []string)
+	ClaimCreatedPRs(ctx context.Context, id domain.SessionID, urls []string) error
 }
 
 // ManagedPreviewServer is the deterministic server lifecycle attached to a
@@ -305,6 +309,7 @@ func (c *SessionsController) Register(r chi.Router) {
 	r.Get("/sessions/{sessionId}/workspace/manifest", c.getWorkspaceManifest)
 	r.Get("/sessions/{sessionId}/workspace/history", c.getWorkspaceHistory)
 	r.Get("/sessions/{sessionId}/workspace/files", c.listWorkspaceFiles)
+	r.Get("/sessions/{sessionId}/workspace/archive-proof", c.readArchiveWorkspace)
 	r.Get("/sessions/{sessionId}/workspace/file", c.getWorkspaceFile)
 	r.Put("/sessions/{sessionId}/workspace/file", c.updateWorkspaceFile)
 	r.Get("/sessions/{sessionId}/workspace/file/blob", c.getWorkspaceFileBlob)
@@ -319,6 +324,9 @@ func (c *SessionsController) Register(r chi.Router) {
 	r.Get("/sessions/{sessionId}/pr", c.listPRs)
 	r.Post("/sessions/{sessionId}/pr/refresh", c.refreshPRs)
 	r.Post("/sessions/{sessionId}/pr/claim", c.claimPR)
+	r.Get("/sessions/{sessionId}/pr/subscriptions", c.listPRSubscriptions)
+	r.Post("/sessions/{sessionId}/pr/subscriptions", c.createPRSubscription)
+	r.Delete("/sessions/{sessionId}/pr/subscriptions/{subscriptionId}", c.cancelPRSubscription)
 	r.Patch("/sessions/{sessionId}", c.rename)
 	r.Patch("/sessions/{sessionId}/merge-policy", c.setMergePolicy)
 	r.Patch("/sessions/{sessionId}/auto-inject-review", c.setAutoInjectReviewPolicy)
@@ -466,7 +474,7 @@ func (c *SessionsController) spawn(w http.ResponseWriter, r *http.Request) {
 	if in.ClaimPr != "" {
 		claim = &ports.SpawnClaim{PR: in.ClaimPr, NoTakeover: in.ClaimNoTakeover}
 	}
-	sess, promptBytes, systemPromptBytes, err := c.Svc.Spawn(r.Context(), ports.SpawnConfig{ProjectID: in.ProjectID, IssueID: in.IssueID, ParentSessionID: in.ParentSessionID, TrackerProvider: in.TrackerProvider, Kind: in.Kind, Harness: in.Harness, Branch: in.Branch, RequestedMode: in.Mode, Prompt: in.Prompt, RequestedOutput: in.RequestedOutput, ReviewOnly: in.ReviewOnly, DisplayName: displayName, Attachments: attachments, AgentConfig: ports.AgentConfig{Model: in.Model, Effort: in.Effort, Permissions: in.ApprovalMode}, EffortOverride: strings.TrimSpace(in.Effort) != "", ClientRequestID: in.ClientRequestID, ClientRequestHash: requestHash, Async: async, Claim: claim})
+	sess, promptBytes, systemPromptBytes, err := c.Svc.Spawn(r.Context(), ports.SpawnConfig{ProjectID: in.ProjectID, IssueID: in.IssueID, ParentSessionID: in.ParentSessionID, TrackerProvider: in.TrackerProvider, Kind: in.Kind, Harness: in.Harness, Branch: in.Branch, RequestedMode: in.Mode, Prompt: in.Prompt, RequestedOutput: in.RequestedOutput, ReviewOnly: in.ReviewOnly, DisplayName: displayName, Attachments: attachments, AgentConfig: ports.AgentConfig{Model: in.Model, Effort: in.Effort, Permissions: in.ApprovalMode}, EffortOverride: strings.TrimSpace(in.Effort) != "", ClientRequestID: in.ClientRequestID, ClientRequestHash: requestHash, Async: async, Claim: claim, TargetHostID: in.TargetHostID, TaskRole: domain.TaskRole(in.TaskRole)})
 	if err != nil {
 		if claim != nil {
 			c.writeSessionPRError(w, r, err)
@@ -1075,6 +1083,20 @@ func previewRawRequested(r *http.Request) bool {
 	return err == nil && enabled
 }
 
+func (c *SessionsController) readArchiveWorkspace(w http.ResponseWriter, r *http.Request) {
+	if c.Svc == nil {
+		apispec.NotImplemented(w, r, "GET", "/api/v1/sessions/{sessionId}/workspace/archive-proof")
+		return
+	}
+	id := sessionID(r)
+	proof, err := c.Svc.ReadArchiveWorkspace(r.Context(), id)
+	if err != nil {
+		envelope.WriteError(w, r, err)
+		return
+	}
+	envelope.WriteJSON(w, http.StatusOK, ArchiveWorkspaceResponse{SessionID: id, ArchiveGit: proof})
+}
+
 func (c *SessionsController) listWorkspaceFiles(w http.ResponseWriter, r *http.Request) {
 	if c.Svc == nil {
 		apispec.NotImplemented(w, r, "GET", "/api/v1/sessions/{sessionId}/workspace/files")
@@ -1521,7 +1543,8 @@ func (c *SessionsController) streamWorkspaceChanges(w http.ResponseWriter, r *ht
 //     when no entry point exists.
 //   - An explicit workspace-local path (e.g. `index.html`, `./dist/index.html`)
 //     is served through the preview/files route so local files load.
-//   - Absolute paths and file: URLs are accepted only when their fully resolved
+//   - Absolute paths to listed Markdown reports use the session artifact origin.
+//   - Other absolute paths and file: URLs are accepted only when their fully resolved
 //     target remains inside the fully resolved session workspace. They use the
 //     workspace-confined preview origin rather than an automatable file: URL.
 //   - External http(s) URLs and host:port dev servers are kept verbatim.
@@ -1546,8 +1569,8 @@ func (c *SessionsController) setPreview(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	// Passive preview intentionally accepts an explicit external URL or an
-	// existing workspace-local file. Arbitrary local files are rejected by every
-	// browser surface because the target remains available to session automation.
+	// existing workspace-local file or listed report. Reject arbitrary files
+	// because the target remains available to session automation.
 	// Managed process execution uses the separately capability-protected
 	// /preview/server route.
 	previewURL := strings.TrimSpace(in.URL)
@@ -1571,7 +1594,7 @@ func (c *SessionsController) setPreview(w http.ResponseWriter, r *http.Request) 
 		}
 	} else {
 		var resolveErr error
-		previewURL, resolveErr = resolvePreviewTarget(r, sessionID(r), sess.Metadata.WorkspacePath, previewURL, in.RequireWorkspaceFile)
+		previewURL, resolveErr = resolveSessionPreview(r, sess, previewURL, in.RequireWorkspaceFile)
 		if resolveErr != nil {
 			writePreviewResolveError(w, r, resolveErr)
 			return
@@ -1865,6 +1888,99 @@ func (c *SessionsController) claimPR(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	envelope.WriteJSON(w, http.StatusOK, ClaimPRResponse{OK: true, SessionID: sessionID(r), PRs: sessionPRFacts(res.PRs), BranchChanged: res.BranchChanged, TakenOverFrom: nonNilSessionIDs(res.TakenOverFrom)})
+}
+
+func (c *SessionsController) createPRSubscription(w http.ResponseWriter, r *http.Request) {
+	if c.Svc == nil {
+		apispec.NotImplemented(w, r, "POST", "/api/v1/sessions/{sessionId}/pr/subscriptions")
+		return
+	}
+	var in CreatePRSubscriptionRequest
+	if err := decodeJSON(r, &in); err != nil {
+		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_JSON", "Invalid JSON body", nil)
+		return
+	}
+	events := make([]domain.PRSubscriptionEvent, 0, len(in.Events))
+	for _, raw := range in.Events {
+		events = append(events, domain.PRSubscriptionEvent(raw))
+	}
+	res, err := c.Svc.CreatePRSubscription(r.Context(), sessionID(r), sessionsvc.CreatePRSubscriptionInput{
+		PR:      in.PR,
+		Events:  events,
+		Note:    in.Note,
+		HeadSHA: in.HeadSHA,
+	})
+	if err != nil {
+		envelope.WriteError(w, r, err)
+		return
+	}
+	envelope.WriteJSON(w, http.StatusCreated, CreatePRSubscriptionResponse{
+		Subscription: prSubscriptionDTO(res.Subscription),
+		CurrentState: PRSubscriptionCurrentState{
+			CI:      string(res.CurrentCI),
+			Review:  string(res.CurrentReview),
+			HeadSHA: res.CurrentHeadSHA,
+		},
+	})
+}
+
+func (c *SessionsController) listPRSubscriptions(w http.ResponseWriter, r *http.Request) {
+	if c.Svc == nil {
+		apispec.NotImplemented(w, r, "GET", "/api/v1/sessions/{sessionId}/pr/subscriptions")
+		return
+	}
+	subs, err := c.Svc.ListPRSubscriptions(r.Context(), sessionID(r))
+	if err != nil {
+		envelope.WriteError(w, r, err)
+		return
+	}
+	all, _ := strconv.ParseBool(r.URL.Query().Get("all"))
+	out := make([]PRSubscriptionDTO, 0, len(subs))
+	for _, sub := range subs {
+		if !all && sub.Status != domain.PRSubscriptionActive {
+			continue
+		}
+		out = append(out, prSubscriptionDTO(sub))
+	}
+	envelope.WriteJSON(w, http.StatusOK, ListPRSubscriptionsResponse{Subscriptions: out})
+}
+
+func (c *SessionsController) cancelPRSubscription(w http.ResponseWriter, r *http.Request) {
+	if c.Svc == nil {
+		apispec.NotImplemented(w, r, "DELETE", "/api/v1/sessions/{sessionId}/pr/subscriptions/{subscriptionId}")
+		return
+	}
+	sub, err := c.Svc.CancelPRSubscription(r.Context(), sessionID(r), chi.URLParam(r, "subscriptionId"))
+	if err != nil {
+		envelope.WriteError(w, r, err)
+		return
+	}
+	envelope.WriteJSON(w, http.StatusOK, CancelPRSubscriptionResponse{Subscription: prSubscriptionDTO(sub)})
+}
+
+func prSubscriptionDTO(sub domain.PRSubscription) PRSubscriptionDTO {
+	var closedAt *time.Time
+	if !sub.ClosedAt.IsZero() {
+		closedAt = &sub.ClosedAt
+	}
+	events := make([]string, 0, len(sub.Events))
+	for _, e := range sub.Events {
+		events = append(events, string(e))
+	}
+	return PRSubscriptionDTO{
+		ID:           sub.ID,
+		SessionID:    sub.SessionID,
+		PRURL:        sub.PRURL,
+		PRNumber:     sub.PRNumber,
+		Events:       events,
+		Note:         sub.Note,
+		HeadSHA:      sub.HeadSHA,
+		Status:       string(sub.Status),
+		FiredEvent:   string(sub.FiredEvent),
+		FiredSummary: sub.FiredSummary,
+		CreatedAt:    sub.CreatedAt,
+		ClosedAt:     closedAt,
+	}
 }
 
 func (c *SessionsController) rename(w http.ResponseWriter, r *http.Request) {
@@ -2627,6 +2743,17 @@ func (c *SessionsController) activity(w http.ResponseWriter, r *http.Request) {
 			sig.RunningSubagentIDs = &running
 		}
 	}
+	// Persist the receipt before the activity projection can commit. This
+	// lets the existing bounded ACTIVITY_PROJECTION_BUSY retry safely replay
+	// the hook. Replaying a receipt is idempotent; replaying an applied Stop
+	// is not, so never return that retry code after the activity commits.
+	if urls := createdPRURLs(in.CreatedPRs); len(urls) > 0 && c.CreatedPRs != nil {
+		if err := c.CreatedPRs.ClaimCreatedPRs(hookCtx, sessionID(r), urls); err != nil {
+			w.Header().Set("Retry-After", "1")
+			envelope.WriteAPIError(w, r, http.StatusServiceUnavailable, "unavailable", "ACTIVITY_PROJECTION_BUSY", "Could not persist PR creation receipt; retry the hook", nil)
+			return
+		}
+	}
 	var activityErr error
 	if c.Activity != nil && (sig.Valid || sig.AgentSessionID != "" || sig.SubagentID != "") {
 		activityErr = c.Activity.ApplyActivitySignal(hookCtx, sessionID(r), sig)
@@ -2712,11 +2839,19 @@ func (c *SessionsController) activity(w http.ResponseWriter, r *http.Request) {
 		envelope.WriteAPIError(w, r, http.StatusServiceUnavailable, "unavailable", "ACTIVITY_PROJECTION_BUSY", "Concurrent session updates prevented this activity signal from committing; retry the hook", nil)
 		return
 	}
+	// Activity ingestion can be queued. Require the already established
+	// terminal identity in the service, even if enqueueing succeeded.
+	if in.CIWatchURL != "" && c.Activity != nil && sig.Event == "post-tool-use" &&
+		sig.ToolName == "Bash" && sig.State == domain.ActivityActive && sig.SubagentID == "" &&
+		sig.ToolUseID != "" && (sig.NativeEntrypoint == "" || sig.NativeEntrypoint == "cli") {
+		if watches, ok := c.Svc.(interface {
+			RecordCIWatch(context.Context, domain.SessionID, string, string, string, time.Time)
+		}); ok {
+			watches.RecordCIWatch(hookCtx, sessionID(r), sig.LaunchID, sig.AgentSessionID, in.CIWatchURL, in.ObservedAt)
+		}
+	}
 	if in.PRMayHaveChanged && c.PRRefresh != nil {
 		c.PRRefresh.RequestSessionRefresh(sessionID(r))
-	}
-	if urls := createdPRURLs(in.CreatedPRs); len(urls) > 0 && c.CreatedPRs != nil {
-		c.CreatedPRs.ClaimCreatedPRs(sessionID(r), urls)
 	}
 	envelope.WriteJSON(w, http.StatusOK, SetActivityResponse{OK: true, SessionID: sessionID(r), State: in.State})
 }
@@ -2987,6 +3122,27 @@ func resolveLocalPreview(r *http.Request, id domain.SessionID, workspacePath, ra
 	return resolved, true, err
 }
 
+// A report is identified by the session and its listed relative path. Never
+// turn an arbitrary absolute path into a new preview root.
+func resolveSessionPreview(r *http.Request, sess domain.Session, raw string, workspaceOnly bool) (string, error) {
+	dir := sess.Metadata.ArtifactDir
+	if !workspaceOnly && filepath.IsAbs(dir) && filepath.IsAbs(raw) && !containsParentPathSegment(raw) {
+		rel, err := filepath.Rel(dir, raw)
+		if err == nil && filepath.IsLocal(rel) {
+			name := filepath.ToSlash(rel)
+			if !previewutil.IsMarkdownPath(name) || !listsArtifactFile(sess.ArtifactFiles, name) {
+				return "", errPreviewFileOutsideWorkspace
+			}
+			entry, ok := previewutil.EntryAtPath(dir, name)
+			if !ok || entry.Path != name {
+				return "", errPreviewFileNotFound
+			}
+			return previewutil.ArtifactFileURL("http://"+r.Host, sess.ID, name)
+		}
+	}
+	return resolvePreviewTarget(r, sess.ID, sess.Metadata.WorkspacePath, raw, workspaceOnly)
+}
+
 func resolvePreviewTarget(r *http.Request, id domain.SessionID, workspacePath, raw string, requireWorkspaceFile bool) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if filePath, isFileURL, err := previewFileURLPath(raw); isFileURL {
@@ -3242,7 +3398,7 @@ func artifactRawURL(r *http.Request, id domain.SessionID, filePath string) (stri
 func sessionPRFacts(prs []domain.PRFacts) []SessionPRFacts {
 	out := make([]SessionPRFacts, 0, len(prs))
 	for _, pr := range prs {
-		out = append(out, SessionPRFacts{URL: pr.URL, Number: pr.Number, State: prState(pr), CI: pr.CI, Review: pr.Review, Mergeability: pr.Mergeability, ReviewComments: pr.ReviewComments, UpdatedAt: pr.UpdatedAt})
+		out = append(out, SessionPRFacts{KanbanColumn: pr.KanbanColumn, URL: pr.URL, Number: pr.Number, State: prState(pr), CI: pr.CI, Review: pr.Review, Mergeability: pr.Mergeability, ReviewComments: pr.ReviewComments, UpdatedAt: pr.UpdatedAt})
 	}
 	return out
 }

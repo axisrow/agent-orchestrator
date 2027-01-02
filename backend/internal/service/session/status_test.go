@@ -361,11 +361,57 @@ func TestDeriveStatusMapsAddressedChangesRequest(t *testing.T) {
 		t.Fatalf("deriveSCMStatus(addressed changes request) = %q, want %q", got, domain.StatusMergeBlocked)
 	}
 
-	presentation := deriveKanbanPresentation(statusRec(domain.ActivityIdle, false), pr, nil, false, statusNow, true)
+	presentation, _ := deriveKanbanPresentation(statusRec(domain.ActivityIdle, false), pr, nil, false, statusNow, true)
 	if presentation.Column != domain.KanbanNeedsReview {
 		t.Fatalf("kanban column = %q, want %q", presentation.Column, domain.KanbanNeedsReview)
 	}
 	if presentation.DisplayStatus != contract.DisplayNeedsHumanReview {
 		t.Fatalf("display status = %q, want %q", presentation.DisplayStatus, contract.DisplayNeedsHumanReview)
+	}
+}
+
+func TestSessionQuotaResetState(t *testing.T) {
+	rec := statusRec(domain.ActivityWaitingInput, false)
+	rec.Harness = domain.HarnessClaudeCode
+	reset := statusNow.Add(time.Hour)
+	failure := domain.TurnFailure{At: statusNow, Source: domain.TurnFailureSourceHook, Code: 429, ProviderCode: 1308, Reason: domain.TurnRefusalUsageLimit, ResetAt: &reset, Status: domain.TurnDiagIdentified}
+	rec.Metadata.TurnFailure = &failure
+	now := statusNow
+	svc := Service{clock: func() time.Time { return now }}
+	read := func(want string) domain.Session {
+		t.Helper()
+		got := svc.toSessionWithFacts(t.Context(), rec, statusPR(domain.PRFacts{CI: domain.CIPassing, Mergeability: domain.MergeMergeable}), nil, false, "", nil, false)
+		if got.QuotaResetState != want {
+			t.Errorf("quotaResetState=%q want %q", got.QuotaResetState, want)
+		}
+		return got
+	}
+	read("scheduled")
+	for _, at := range []time.Time{reset, reset.Add(time.Hour)} {
+		now = at
+		got := read("elapsed_unconfirmed")
+		f := got.Metadata.TurnFailure
+		if got.Status != domain.StatusNeedsInput || got.SCMStatus != domain.StatusMergeable ||
+			f == nil || f.ProviderCode != 1308 || f.Reason != domain.TurnRefusalUsageLimit ||
+			f.ResetAt == nil || !f.ResetAt.Equal(reset) {
+			t.Errorf("worker=%s PR=%s failure=%+v", got.Status, got.SCMStatus, got.Metadata.TurnFailure)
+		}
+	}
+	invalid := statusNow.Add(-time.Hour)
+	failure.ResetAt = &invalid
+	read("unknown")
+	failure.Source = domain.TurnFailureSourceScreen
+	failure.ResetAt = nil
+	read("unknown")
+	failure.Reason = domain.TurnRefusalRateLimit
+	read("")
+	failure.Reason = domain.TurnRefusalUsageLimit
+	rec.IsTerminated = true
+	read("")
+	rec.IsTerminated = false
+	rec.Activity.State = domain.ActivityActive
+	rec.Metadata.TurnFailure = nil
+	if got := read(""); got.Status != domain.StatusWorking {
+		t.Errorf("new turn=%s", got.Status)
 	}
 }

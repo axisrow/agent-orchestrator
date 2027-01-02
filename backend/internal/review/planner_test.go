@@ -1,6 +1,7 @@
 package review
 
 import (
+	"reflect"
 	"testing"
 	"time"
 
@@ -16,7 +17,10 @@ func TestPlanStatuses(t *testing.T) {
 		want StateStatus
 	}{
 		{name: "open needs review", pr: planPR("pr1", 1, "sha1"), want: ReviewStateNeedsReview},
-		{name: "draft needs review", pr: withDraft(planPR("pr1", 1, "sha1")), want: ReviewStateNeedsReview},
+		{name: "draft ineligible", pr: withDraft(planPR("pr1", 1, "sha1")), want: ReviewStateIneligible},
+		{name: "conflicting ineligible", pr: withMergeability(planPR("pr1", 1, "sha1"), domain.MergeConflicting), want: ReviewStateIneligible},
+		{name: "unknown mergeability needs review", pr: withMergeability(planPR("pr1", 1, "sha1"), domain.MergeUnknown), want: ReviewStateNeedsReview},
+		{name: "blocked mergeability needs review", pr: withMergeability(planPR("pr1", 1, "sha1"), domain.MergeBlocked), want: ReviewStateNeedsReview},
 		{name: "merged ineligible", pr: withMerged(planPR("pr1", 1, "sha1")), want: ReviewStateIneligible},
 		{name: "closed ineligible", pr: withClosed(planPR("pr1", 1, "sha1")), want: ReviewStateIneligible},
 		{name: "approved current sha up to date", pr: planPR("pr1", 1, "sha1"), runs: []domain.ReviewRun{
@@ -109,6 +113,46 @@ func TestPlanPreviousRunChoosesNewestQualifyingDifferentHead(t *testing.T) {
 	}
 }
 
+func TestPlanAutoDraftPolicy(t *testing.T) {
+	tests := []struct {
+		name string
+		run  domain.ReviewRun
+		want StateStatus
+	}{
+		{name: "unreviewed", want: ReviewStateIneligible},
+		{name: "failed", run: domain.ReviewRun{Status: domain.ReviewRunFailed}, want: ReviewStateIneligible},
+		{name: "cancelled", run: domain.ReviewRun{Status: domain.ReviewRunCancelled}, want: ReviewStateIneligible},
+		{name: "approved", run: domain.ReviewRun{Status: domain.ReviewRunComplete, Verdict: domain.VerdictApproved}, want: ReviewStateIneligible},
+		{name: "changes requested", run: domain.ReviewRun{Status: domain.ReviewRunComplete, Verdict: domain.VerdictChangesRequested}, want: ReviewStateIneligible},
+		{name: "running", run: domain.ReviewRun{Status: domain.ReviewRunRunning}, want: ReviewStateIneligible},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			prs := []domain.PullRequest{withDraft(planPR("draft", 2, "head")), planPR("ready", 1, "head")}
+			runs := []domain.ReviewRun{{ID: "previous", PRURL: "draft", TargetSHA: "old", Status: domain.ReviewRunComplete, Verdict: domain.VerdictApproved}}
+			if tt.run.Status != "" {
+				tt.run.ID, tt.run.PRURL, tt.run.TargetSHA = "current", "draft", "head"
+				runs = append(runs, tt.run)
+			}
+			originalPRs := append([]domain.PullRequest(nil), prs...)
+			originalRuns := append([]domain.ReviewRun(nil), runs...)
+			got := PlanAuto(prs, runs)
+			if len(got) != 2 || got[0].PRURL != "ready" || got[0].Status != ReviewStateNeedsReview || got[1].PRURL != "draft" || got[1].Status != tt.want {
+				t.Fatalf("automatic plan = %+v, want ready needs_review then draft %s", got, tt.want)
+			}
+			if got[1].TargetSHA != "head" || got[1].PreviousRun == nil || got[1].PreviousRun.ID != "previous" {
+				t.Fatalf("draft lost target or previous run: %+v", got[1])
+			}
+			if tt.run.Status != "" && (got[1].LatestRun == nil || got[1].LatestRun.ID != "current") {
+				t.Fatalf("draft lost latest run: %+v", got[1])
+			}
+			if !reflect.DeepEqual(prs, originalPRs) || !reflect.DeepEqual(runs, originalRuns) {
+				t.Fatal("automatic planning mutated PR facts or run history")
+			}
+		})
+	}
+}
+
 func planPR(url string, n int, sha string) domain.PullRequest {
 	return domain.PullRequest{URL: url, Number: n, HeadSHA: sha}
 }
@@ -126,4 +170,56 @@ func withMerged(pr domain.PullRequest) domain.PullRequest {
 func withClosed(pr domain.PullRequest) domain.PullRequest {
 	pr.Closed = true
 	return pr
+}
+
+func withMergeability(pr domain.PullRequest, mergeability domain.Mergeability) domain.PullRequest {
+	pr.Mergeability = mergeability
+	return pr
+}
+
+func TestPlanRejectsReviewRunsWhenPRBecomesIneligible(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		pr   domain.PullRequest
+		run  domain.ReviewRun
+	}{
+		{
+			name: "draft while a review is running",
+			pr:   withDraft(planPR("pr1", 1, "sha1")),
+			run:  domain.ReviewRun{ID: "running", PRURL: "pr1", TargetSHA: "sha1", Status: domain.ReviewRunRunning},
+		},
+		{
+			name: "conflict after an approval",
+			pr:   withMergeability(planPR("pr1", 1, "sha1"), domain.MergeConflicting),
+			run:  domain.ReviewRun{ID: "approved", PRURL: "pr1", TargetSHA: "sha1", Status: domain.ReviewRunComplete, Verdict: domain.VerdictApproved},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := Plan([]domain.PullRequest{tc.pr}, []domain.ReviewRun{tc.run})[0]
+			if got.Status != ReviewStateIneligible || got.LatestRun == nil || got.LatestRun.ID != tc.run.ID {
+				t.Fatalf("review state = %+v, want ineligible with latest run %q preserved", got, tc.run.ID)
+			}
+		})
+	}
+}
+
+func TestStalledRerunPreservesCurrentHeadVerdict(t *testing.T) {
+	prs := []domain.PullRequest{planPR("pr1", 1, "sha")}
+	runs := []domain.ReviewRun{
+		{ID: "requested", PRURL: "pr1", TargetSHA: "sha", Status: domain.ReviewRunDelivered, Verdict: domain.VerdictChangesRequested, CreatedAt: time.Unix(1, 0)},
+		{ID: "stalled", PRURL: "pr1", TargetSHA: "sha", Status: domain.ReviewRunFailed, Body: reviewerPickupExpired, CreatedAt: time.Unix(3, 0)},
+	}
+	got := Plan(prs, runs)[0]
+	if !got.Stalled || got.Status != ReviewStateNeedsReview || got.LatestRun.ID != "stalled" || got.PreviousRun == nil || got.PreviousRun.Verdict != domain.VerdictChangesRequested {
+		t.Fatalf("lost merge blocker: %+v", got)
+	}
+	// A stale approval on the failed pass must not clear the blocker either.
+	runs[1].Verdict = domain.VerdictApproved
+	if got := Plan(prs, runs)[0]; !got.Stalled || got.Status != ReviewStateNeedsReview || got.PreviousRun == nil || got.PreviousRun.ID != "requested" {
+		t.Fatalf("failed approval hid request for changes: %+v", got)
+	}
+	runs = append(runs, domain.ReviewRun{ID: "approved", PRURL: "pr1", TargetSHA: "sha", Status: domain.ReviewRunComplete, Verdict: domain.VerdictApproved, CreatedAt: time.Unix(2, 0)})
+	if got := Plan(prs, runs)[0]; got.PreviousRun == nil || got.PreviousRun.ID != "approved" {
+		t.Fatalf("lost newer approval: %+v", got)
+	}
 }

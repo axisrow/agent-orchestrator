@@ -688,6 +688,7 @@ func TestCodexLaunchEvidenceFencedByGeneration(t *testing.T) {
 	}
 	code := 23
 	apply("old", "process-exited", domain.ActivityExited, &code)
+	apply("", "process-exited", domain.ActivityExited, &code)
 	if pending, got := store.sessions["ao-1"].CodexLaunchEvidence(); !pending || got != nil {
 		t.Fatal("stale launch changed evidence")
 	}

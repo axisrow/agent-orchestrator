@@ -79,7 +79,8 @@ type setActivityAPIRequest struct {
 	Usage                        *usageHookMetadata                  `json:"usage,omitempty"`
 	// PRMayHaveChanged reports a finished shell command that probably changed
 	// the session's PR (gh pr merge, git push), so the daemon re-reads it early.
-	PRMayHaveChanged bool `json:"prMayHaveChanged,omitempty"`
+	PRMayHaveChanged bool   `json:"prMayHaveChanged,omitempty"`
+	CIWatchURL       string `json:"ciWatchUrl,omitempty"`
 	// CreatedPRs are the pull requests a finished shell command opened (`gh pr
 	// create`, `glab mr create`), so the daemon attaches them to the session.
 	CreatedPRs []string `json:"createdPRs,omitempty"`
@@ -115,6 +116,8 @@ type usageHookMetadata struct {
 // Reviewer hooks only persist reviewer-owned restore metadata for now; they do
 // not feed worker lifecycle/tool-flight state.
 type setReviewActivityAPIRequest struct {
+	RunID          string `json:"runId,omitempty"`
+	WorkerID       string `json:"workerId,omitempty"`
 	State          string `json:"state,omitempty"`
 	Event          string `json:"event,omitempty"`
 	AgentSessionID string `json:"agentSessionId,omitempty"`
@@ -422,7 +425,16 @@ func hookStopFailureCause(payload []byte, now time.Time) (string, int, domain.Tu
 	}
 	_ = json.Unmarshal(payload, &p)
 	refusal := domain.ParseTurnRefusal(p.ErrorDetails, p.Error, now)
-	return domain.SanitizeTurnFailureClass(p.Error), domain.ParseTurnErrorStatus(p.ErrorDetails), refusal
+	class := domain.SanitizeTurnFailureClass(p.Error)
+	// The diagnostic token needs the full provider wording, not a quoted
+	// banner or an arbitrary error-class token.
+	if class == domain.TurnFailureClassDNS {
+		class = "api_error"
+	}
+	if class == "api_error" && domain.IsClaudeDNSFailure(p.ErrorDetails) {
+		class = domain.TurnFailureClassDNS
+	}
+	return class, domain.ParseTurnErrorStatus(p.ErrorDetails), refusal
 }
 
 // hookUsageMetadata extracts provider-native usage metadata. It deliberately
@@ -701,6 +713,8 @@ func (c *commandContext) emitArtifactNudge(agent, event, sessionID string, paylo
 // since #5701.
 const reviewerSubmitJSONLiteral = `'[^']*(?:'\\''[^']*)*'`
 
+var reviewerPickupCommandPattern = regexp.MustCompile(`^ao review submit --session ([A-Za-z0-9_-]+) --run [A-Za-z0-9_-]+ --started --review-session [A-Za-z0-9_-]+ --launch [A-Za-z0-9_-]+$`)
+
 var reviewerSubmitCommandPattern = regexp.MustCompile(`^printf '%s' ` + reviewerSubmitJSONLiteral + ` \| ao review submit --session (?P<session>[A-Za-z0-9_-]+) --run [A-Za-z0-9_-]+ --verdict (?:approved|changes_requested) --body -(?: --comment-path [A-Za-z0-9_./-]+ --comment-line [0-9]+ --comment-body ` + reviewerSubmitJSONLiteral + `)*$`)
 
 const reviewerPermissionDenyMessage = "AO headless reviewer: no human can answer permission prompts. " +
@@ -708,22 +722,57 @@ const reviewerPermissionDenyMessage = "AO headless reviewer: no human can answer
 	"and the exact single-line `printf '%s' '<review markdown>' | ao review submit ...` command from the review task. " +
 	"AO publishes the GitHub review; do not run gh api."
 
+// Preserve simple unquoted paths. All other paths must be one nonempty
+// single-quoted shell word. Only the literal apostrophe escape may break it.
+const standaloneCommentPath = `(?:[A-Za-z0-9_./-]+|'(?:[^'\x00\r\n]|'\\'')+')`
+
+// Independent reviewers cannot pick up a worker's task or name a session.
+// Require at least one inline finding for changes_requested and none for
+// approved, matching SubmitStandalone before admitting a shell invocation.
+var standaloneSubmitCommand = regexp.MustCompile(`^printf '%s' ` + reviewerSubmitJSONLiteral +
+	` \| ao review submit --run ([A-Za-z0-9_-]+) --verdict (?:approved --body -|changes_requested --body -` +
+	`(?: --comment-path ` + standaloneCommentPath + ` --comment-line [1-9][0-9]* --comment-body ` + reviewerSubmitJSONLiteral + `)+)$`)
+
 // reviewerPermissionDecision answers a Claude Code reviewer's PermissionRequest:
 // allow the exact submit shapes, deny everything else so the session degrades
 // into a denial the model can route around instead of an unanswered prompt.
-func reviewerPermissionDecision(payload []byte, workerSessionID string) claudePermissionHookOutput {
+func reviewerPermissionDecision(payload []byte, workerSessionID, standaloneRunID string) claudePermissionHookOutput {
 	var p struct {
 		ToolName  string `json:"tool_name"`
 		ToolInput struct {
-			Command string `json:"command"`
+			Command  string `json:"command"`
+			FilePath string `json:"file_path"`
 		} `json:"tool_input"`
 	}
-	_ = json.Unmarshal(payload, &p)
 	var out claudePermissionHookOutput
 	out.HookSpecificOutput.HookEventName = "PermissionRequest"
 	out.HookSpecificOutput.Decision.Behavior = "deny"
 	out.HookSpecificOutput.Decision.Message = reviewerPermissionDenyMessage
+	if standaloneRunID != "" {
+		out.HookSpecificOutput.Decision.Message = "Only read the specified AO task file and submit its exact review command."
+	}
+	if json.Unmarshal(payload, &p) != nil {
+		return out
+	}
+	if standaloneRunID != "" {
+		if workerSessionID != "" {
+			return out
+		}
+		task := os.Getenv("AO_REVIEW_TASK_FILE")
+		read := p.ToolName == "Read" && filepath.IsAbs(task) && filepath.FromSlash(p.ToolInput.FilePath) == task
+		submit := standaloneSubmitCommand.FindStringSubmatch(strings.TrimSpace(p.ToolInput.Command))
+		if read || (p.ToolName == "Bash" && len(submit) == 2 && submit[1] == standaloneRunID) {
+			out.HookSpecificOutput.Decision.Behavior = "allow"
+			out.HookSpecificOutput.Decision.Message = ""
+		}
+		return out
+	}
 	if p.ToolName != "Bash" {
+		return out
+	}
+	if pickup := reviewerPickupCommandPattern.FindStringSubmatch(strings.TrimSpace(p.ToolInput.Command)); len(pickup) == 2 && pickup[1] == workerSessionID {
+		out.HookSpecificOutput.Decision.Behavior = "allow"
+		out.HookSpecificOutput.Decision.Message = ""
 		return out
 	}
 	m := reviewerSubmitCommandPattern.FindStringSubmatch(strings.TrimSpace(p.ToolInput.Command))
@@ -802,6 +851,29 @@ func (c *commandContext) runHook(ctx context.Context, agent, event string) error
 		// AGY requires every modern hook handler to return a JSON object, even
 		// when the command is running outside an AO-managed session.
 		_, _ = fmt.Fprintln(c.deps.Out, "{}")
+	}
+	if standalone := os.Getenv(envStandaloneReviewRunID); standalone != "" {
+		// Standalone jobs have no activity receiver in the worker lifecycle.
+		if agent == string(domain.HarnessClaudeCode) && (event == "pre-tool-use" || event == "permission-request") {
+			// Check every tool, including reads and commands auto-approved
+			// by account settings that never raise a PermissionRequest.
+			payload, err := c.readHookPayload(ctx)
+			if err != nil || !sessionIDPattern.MatchString(standalone) {
+				payload = nil
+			}
+			out := reviewerPermissionDecision(payload, os.Getenv("AO_REVIEW_WORKER_SESSION_ID"), standalone)
+			if event == "permission-request" {
+				return json.NewEncoder(c.deps.Out).Encode(out)
+			}
+			if out.HookSpecificOutput.Decision.Behavior != "allow" {
+				var deny claudePreToolUseDenyOutput
+				deny.HookSpecificOutput.HookEventName = "PreToolUse"
+				deny.HookSpecificOutput.PermissionDecision = "deny"
+				deny.HookSpecificOutput.PermissionDecisionReason = out.HookSpecificOutput.Decision.Message
+				return json.NewEncoder(c.deps.Out).Encode(deny)
+			}
+		}
+		return nil
 	}
 	reviewSessionID := strings.TrimSpace(os.Getenv("AO_REVIEW_SESSION_ID"))
 	if reviewSessionID != "" {
@@ -899,7 +971,7 @@ func (c *commandContext) runHook(ctx context.Context, agent, event string) error
 	switch domain.AgentHarness(agent) {
 	case domain.HarnessClaudeCode, domain.HarnessCodex:
 		conversation = hookConversationFacts(domain.AgentHarness(agent), event, payload)
-	case domain.HarnessOMP, domain.HarnessPi:
+	case domain.HarnessOMP, domain.HarnessPi, domain.HarnessGrok:
 		conversation = hookSemanticAcceptanceFacts(event, payload)
 	}
 	path := "sessions/" + url.PathEscape(sessionID) + "/activity"
@@ -923,6 +995,7 @@ func (c *commandContext) runHook(ctx context.Context, agent, event string) error
 		Usage:                        usage,
 		PRMayHaveChanged:             prMayHaveChanged,
 		CreatedPRs:                   createdPRs,
+		CIWatchURL:                   backgroundCIWatch(event, toolName, payload),
 		ErrorClass:                   errorClass,
 		ErrorStatus:                  errorStatus,
 		ErrorReason:                  refusal.Reason,
@@ -1049,7 +1122,7 @@ func (c *commandContext) runReviewHook(ctx context.Context, agent, event, review
 	}
 	if domain.AgentHarness(agent) == domain.HarnessClaudeCode && event == "permission-request" {
 		// Answered here, so the reviewer never parks in blocked (#4810).
-		out := reviewerPermissionDecision(payload, strings.TrimSpace(os.Getenv("AO_REVIEW_WORKER_SESSION_ID")))
+		out := reviewerPermissionDecision(payload, strings.TrimSpace(os.Getenv("AO_REVIEW_WORKER_SESSION_ID")), "")
 		if err := json.NewEncoder(c.deps.Out).Encode(out); err != nil {
 			c.reportHookFailure(agent, event, reviewSessionID, fmt.Errorf("write permission response: %w", err))
 		}
@@ -1193,4 +1266,32 @@ func appendHooksLog(dataDir, line string) {
 	}
 	defer func() { _ = f.Close() }()
 	_, _ = f.WriteString(line)
+}
+
+// An explicit repository and run avoid guessing from cwd, agent prose or a
+// generic pending check. Only forward the canonical URL, never shell output.
+var watchCommand = regexp.MustCompile(`^gh run watch ([1-9][0-9]{0,19}) (?:-R|--repo) ([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)(?: --exit-status)?$`)
+
+func backgroundCIWatch(event, tool string, payload []byte) string {
+	if event != "post-tool-use" || tool != "Bash" {
+		return ""
+	}
+	var p struct {
+		Input struct {
+			Command    string `json:"command"`
+			Background bool   `json:"run_in_background"`
+		} `json:"tool_input"`
+		Response struct {
+			Task        string `json:"backgroundTaskId"`
+			Interrupted bool   `json:"interrupted"`
+		} `json:"tool_response"`
+	}
+	if json.Unmarshal(normalizeHookPayload(payload), &p) != nil || !p.Input.Background || strings.TrimSpace(p.Response.Task) == "" || p.Response.Interrupted {
+		return ""
+	}
+	match := watchCommand.FindStringSubmatch(strings.TrimSpace(p.Input.Command))
+	if match == nil {
+		return ""
+	}
+	return "https://github.com/" + match[2] + "/actions/runs/" + match[1]
 }

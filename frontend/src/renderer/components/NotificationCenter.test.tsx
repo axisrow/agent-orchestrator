@@ -1,13 +1,20 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { remoteNotificationsQueryKey } from "../hooks/useRemoteNotifications";
+import { remoteSessionsQueryKey } from "../hooks/useWorkspaceQuery";
+import { refKey } from "../lib/hosts";
+import { appI18n } from "../i18n";
 import { aoBridge } from "../lib/bridge";
 import type { CloudCpNotification } from "../lib/cloud-cp/types";
 import {
 	applyNotificationsCleared,
+	unreadNotificationsQueryKey,
 	type NotificationDTO,
 	type NotificationListStatus,
+	recentNotificationsQueryKey,
+	type NotificationsCache,
 } from "../lib/notifications";
 import { useUiStore } from "../stores/ui-store";
 import { NotificationCenter, NotificationRuntime } from "./NotificationCenter";
@@ -161,7 +168,17 @@ vi.mock("../hooks/useRestoreSession", () => ({
 	useRestoreSession: () => restoreSessionMock,
 }));
 
-vi.mock("../hooks/useWorkspaceQuery", () => ({
+const { remoteGet, remoteClient } = vi.hoisted(() => {
+	const remoteGet = vi.fn();
+	return { remoteGet, remoteClient: vi.fn(() => ({ GET: remoteGet })) };
+});
+vi.mock("../lib/host-clients", async (importOriginal) => ({
+	...await importOriginal<typeof import("../lib/host-clients")>(),
+	clientForHost: remoteClient,
+}));
+
+vi.mock("../hooks/useWorkspaceQuery", async (importOriginal) => ({
+	...await importOriginal<typeof import("../hooks/useWorkspaceQuery")>(),
 	useWorkspaceQuery: () => workspaceQueryMock(),
 	useRemoteWorkspaces: () => ({ data: [], failedHostIds: [], loadedProjectHostIds: [], loadedSessionHostIds: [], refetch: vi.fn() }),
 	workspaceQueryKey: ["workspaces"],
@@ -308,6 +325,79 @@ describe("NotificationRuntime", () => {
 		return connectMock.mock.calls[0][1] as () => string | undefined;
 	}
 
+	it("resolves desktop clicks against current sessions without logging stale IDs", () => {
+		const client = new QueryClient();
+		client.setQueryData(unreadNotificationsQueryKey, notificationQueryResult("all").data);
+		client.setQueryData(["workspaces"], [{ id: "moved", sessions: [{ id: "sess-1" }] }]);
+		const listen = vi.spyOn(aoBridge.notifications, "onClick");
+		render(<QueryClientProvider client={client}><NotificationRuntime /></QueryClientProvider>);
+		const click = listen.mock.calls[0][0];
+		click("ntf_1");
+		expect(navigateMock).toHaveBeenCalledWith({
+			to: "/projects/$projectId/sessions/$sessionId",
+			params: { projectId: "moved", sessionId: "sess-1" },
+		});
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		client.setQueryData(["workspaces"], []);
+		click("ntf_1");
+		click("private?secret=fixture");
+		expect(navigateMock).toHaveBeenCalledTimes(1);
+		expect(warn.mock.calls).toEqual([
+			["ao.navigation.unavailable", { source: "notification", route: "session", reason: "target-unavailable" }],
+			["ao.navigation.unavailable", { source: "notification", route: "session", reason: "stale-reference" }],
+		]);
+	});
+
+	function remoteClick() {
+		const host = "https://fixture.invalid";
+		const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
+		client.setQueryData(remoteNotificationsQueryKey(host, "unread"), notificationQueryResult("all").data.pages[0]);
+		client.setQueryData(remoteSessionsQueryKey(host), []);
+		client.setQueryData(remoteSessionsQueryKey("other"), [{ id: "sess-1", projectId: "unrelated" }]);
+		remoteGet.mockReset();
+		remoteClient.mockClear();
+		useUiStore.setState({ globalToast: null, globalToasts: [] });
+		const listen = vi.spyOn(aoBridge.notifications, "onClick");
+		render(<QueryClientProvider client={client}><NotificationRuntime /></QueryClientProvider>);
+		const click = () => listen.mock.calls[0][0]("remote-notification:" + refKey({ host, id: "ntf_1" }));
+		return { click, host };
+	}
+
+	it("resolves a new remote desktop target before the next workspace poll", async () => {
+		const { click, host } = remoteClick();
+		remoteGet.mockResolvedValue({ data: { sessions: [{ id: "sess-1", projectId: "current" }] } });
+		click();
+		expect(useUiStore.getState().globalToasts).toHaveLength(0);
+		await waitFor(() => expect(navigateMock).toHaveBeenCalledWith({
+			to: "/host/$hostId/project/$projectId/session/$sessionId",
+			params: { hostId: host, projectId: "current", sessionId: "sess-1" },
+		}));
+		expect(remoteClient).toHaveBeenCalledWith(host);
+		expect(remoteGet).toHaveBeenCalledWith("/api/v1/sessions");
+		click();
+		expect(navigateMock).toHaveBeenCalledTimes(2);
+		expect(remoteGet).toHaveBeenCalledTimes(1);
+	});
+
+	it("shares the pending remote desktop refresh and navigates only once", async () => {
+		const { click } = remoteClick();
+		remoteGet.mockResolvedValue({ data: { sessions: [{ id: "sess-1", projectId: "current" }] } });
+		click();
+		click();
+		await waitFor(() => expect(navigateMock).toHaveBeenCalledTimes(1));
+		expect(remoteGet).toHaveBeenCalledTimes(1);
+	});
+
+	it.each(["deleted", "offline"])("keeps the %s remote desktop target unavailable after refresh", async (state) => {
+		const { click } = remoteClick();
+		if (state === "deleted") remoteGet.mockResolvedValue({ data: { sessions: [] } });
+		else remoteGet.mockRejectedValue(new Error("offline fixture"));
+		click();
+		await waitFor(() => expect(useUiStore.getState().globalToast?.title).toBe("Session unavailable"));
+		expect(remoteGet).toHaveBeenCalledTimes(1);
+		expect(navigateMock).not.toHaveBeenCalled();
+	});
+
 	it("reports the session while its agent terminal is the one on screen", () => {
 		paramsMock.mockReturnValue({ sessionId: "sess-1" });
 		useUiStore.setState({ visibleTerminalKindBySession: { "sess-1": "worker" } });
@@ -364,6 +454,34 @@ describe("NotificationCenter", () => {
 		expect(badge?.classList.contains("h-3")).toBe(true);
 		expect(badge?.classList.contains("min-w-3")).toBe(true);
 		expect(badge?.classList.contains("text-[7px]")).toBe(true);
+	});
+
+	it("keeps a read decision on an older page when the quiet bell closes (#618)", async () => {
+		const client = new QueryClient();
+		const decision = allNotifications.find((row) => row.id === "ntf_4")!;
+		const outcome = { ...allNotifications[0], status: "read" as const };
+		client.setQueryData<NotificationsCache>(recentNotificationsQueryKey, {
+			pageParams: ["", "older", "oldest"],
+			pages: [
+				{ notifications: [outcome], nextCursor: "older", unreadCount: 0, unresolvedCount: 1 },
+				{ notifications: [decision], nextCursor: "oldest", unreadCount: 0, unresolvedCount: 1 },
+				{ notifications: [{ ...outcome, id: "old" }], unreadCount: 0, unresolvedCount: 1 },
+			],
+		});
+		notificationQueryMock.mockImplementation((status: NotificationListStatus) => ({
+			...notificationQueryResult(status),
+			data: status === "all" ? client.getQueryData(recentNotificationsQueryKey) : undefined,
+		}));
+		renderNotificationCenter(client);
+		await clickOpen();
+		expect(screen.getByText(decision.title)).toBeInTheDocument();
+		await userEvent.keyboard("{Escape}");
+		await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+
+		expect(screen.getByRole("button", { name: "1 unread notifications" })).toBeInTheDocument();
+		expect(client.getQueryData<NotificationsCache>(recentNotificationsQueryKey)?.pageParams).toEqual(["", "older"]);
+		await clickOpen();
+		expect(screen.getByText(decision.title)).toBeInTheDocument();
 	});
 
 	it("opens once on click without a hover/focus remount and dismisses outside", async () => {
@@ -563,7 +681,7 @@ describe("NotificationCenter", () => {
 		await clickOpen();
 
 		expect(screen.queryByText("Handled prompt needs input")).not.toBeInTheDocument();
-		expect(screen.getByText("Resolved but unseen needs input")).toBeInTheDocument();
+		expect(screen.queryByText("Resolved but unseen needs input")).not.toBeInTheDocument();
 		expect(screen.getByText("Docs sweep needs input")).toBeInTheDocument();
 	});
 
@@ -584,6 +702,7 @@ describe("NotificationCenter", () => {
 	});
 
 	it("keeps later unread pages highlighted when they load after open", async () => {
+		useLoudMode();
 		const laterUnread: NotificationDTO = {
 			id: "ntf_later",
 			sessionId: "sess-1",
@@ -770,8 +889,18 @@ describe("NotificationCenter", () => {
 		});
 	});
 
-	// A projectless session (legacy standalone rows) has no page: the click says
-	// so instead of navigating to an address no route matches (fork issue #406).
+	it("uses the current project after a session moves", async () => {
+		const workspace = workspaceQueryMock();
+		workspaceQueryMock.mockReturnValue({ ...workspace, data: [{ ...workspace.data[0], id: "moved" }] });
+		renderNotificationCenter();
+		await clickOpen();
+		await userEvent.click(screen.getByText("The agent is waiting for your response."));
+		expect(navigateMock).toHaveBeenCalledWith({
+			to: "/projects/$projectId/sessions/$sessionId",
+			params: { projectId: "moved", sessionId: "sess-1" },
+		});
+	});
+
 	it("does not open a session that has no project and explains why", async () => {
 		const projectless: NotificationDTO = {
 			id: "ntf_projectless",
@@ -807,9 +936,14 @@ describe("NotificationCenter", () => {
 
 		await userEvent.click(screen.getByText("Standalone notes needs input"));
 		expect(navigateMock).not.toHaveBeenCalled();
-		expect(useUiStore.getState().globalToasts.map((toast) => toast.title)).toContain(
-			"Session standalone-1 has no project and cannot be opened here",
-		);
+		expect(screen.getByText("Standalone notes needs input").closest('[role="button"]')).toBeNull();
+		expect(screen.getByText("Session unavailable")).toBeInTheDocument();
+		try {
+			await act(() => appI18n.changeLanguage("ru"));
+			expect(screen.getByText("Сессия недоступна")).toBeInTheDocument();
+		} finally {
+			await act(() => appI18n.changeLanguage("en"));
+		}
 	});
 
 	// The PR-row mechanics below exercise a ready_to_merge row, which the quiet
@@ -914,6 +1048,43 @@ describe("NotificationCenter", () => {
 			to: "/projects/$projectId/sessions/$sessionId",
 			params: { projectId: "proj-1", sessionId: "sess-1" },
 		});
+	});
+
+	it("opens retained history without restoring when the project is no longer listed", async () => {
+		useLoudMode(); // Quiet mode hides read, resolved rows.
+		workspaceQueryMock.mockReturnValue({ data: [], isSuccess: true, isError: false, refetch: vi.fn() });
+		const retained = { ...allNotifications[3], resolvedAt: "2026-07-19T10:00:00Z" };
+		notificationQueryMock.mockImplementation((status: NotificationListStatus) => status === "all" ? {
+			...stableAllQuery,
+			data: { pageParams: [""], pages: [{ notifications: [retained], unreadCount: 0, unresolvedCount: 0 }] },
+		} : notificationQueryResult(status));
+		renderNotificationCenter();
+		await userEvent.click(screen.getByRole("button", { name: /notifications/i }));
+		expect(screen.queryByRole("button", { name: "Restore session" })).not.toBeInTheDocument();
+		await userEvent.click(await screen.findByText(retained.body));
+		expect(navigateMock).toHaveBeenCalledWith({
+			to: "/projects/$projectId/sessions/$sessionId",
+			params: { projectId: retained.projectId, sessionId: retained.sessionId },
+		});
+		expect(restoreSessionMock).not.toHaveBeenCalled();
+	});
+
+	it("does not open unresolved history with only a stale saved project", async () => {
+		useLoudMode();
+		workspaceQueryMock.mockReturnValue({ data: [], isSuccess: true, isError: false, refetch: vi.fn() });
+		const unresolved = allNotifications[3];
+		notificationQueryMock.mockImplementation((status: NotificationListStatus) => status === "all" ? {
+			...stableAllQuery,
+			data: { pageParams: [""], pages: [{ notifications: [unresolved], unreadCount: 0, unresolvedCount: 1 }] },
+		} : notificationQueryResult(status));
+		renderNotificationCenter();
+		await userEvent.click(screen.getByRole("button", { name: /notifications/i }));
+		const body = await screen.findByText(unresolved.body);
+		const row = body.closest<HTMLElement>('[role="listitem"]')!;
+		await userEvent.click(body);
+		expect(within(row).getByText("Session unavailable")).toBeInTheDocument();
+		expect(navigateMock).not.toHaveBeenCalled();
+		expect(restoreSessionMock).not.toHaveBeenCalled();
 	});
 
 	it("does not open terminated sessions from the row and restores them instead", async () => {
@@ -1171,13 +1342,47 @@ describe("NotificationCenter quiet feed", () => {
 				: notificationQueryResult(status);
 	}
 
+	it("restores only the read approval and clears it on resolution without removing delivery history (#618)", async () => {
+		const history: NotificationDTO[] = [
+			{ ...allNotifications[1], type: "delivery_died", id: "dead", status: "read",
+				title: "Report delivery died", body: "Superseded by a newer prompt" },
+			{ ...allNotifications[1], type: "stuck_delivery", id: "routing",
+				title: "Report delivery is failing", body: "No active orchestrator, zero attempts" },
+			{ ...allNotifications[1], id: "approval", status: "read",
+				title: "Approve deployment", body: "Deployment cannot proceed without approval." },
+		];
+		const original = structuredClone(history);
+		function load(rows: NotificationDTO[]) {
+			notificationQueryMock.mockImplementation((status: NotificationListStatus) =>
+				queryWith(status === "all" ? rows : rows.filter((item) => item.status === "unread"))("all"));
+			return renderNotificationCenter();
+		}
+		const first = load(history);
+		expect(screen.getByRole("button", { name: "1 unread notifications" })).toBeInTheDocument();
+		await clickOpen();
+		expect(screen.getAllByRole("listitem")).toHaveLength(1);
+		expect(screen.getByText("Approve deployment")).toBeInTheDocument();
+		first.unmount();
+		const refreshed = load(structuredClone(history));
+		await clickOpen();
+		expect(screen.getByText("Approve deployment")).toBeInTheDocument();
+		refreshed.unmount();
+		load(history.map((item) => item.id === "approval" ? { ...item, resolvedAt: "2026-12-25T12:00:00Z" } : item));
+		expect(screen.queryByRole("button", { name: /unread notifications/ })).not.toBeInTheDocument();
+		await userEvent.click(screen.getByRole("button", { name: "Notifications" }));
+		expect(await screen.findByText("No notifications yet.")).toBeInTheDocument();
+		expect(history).toEqual(original);
+		expect(clearOneMock).not.toHaveBeenCalled();
+		expect(clearAllMock).not.toHaveBeenCalled();
+	});
+
 	it("keeps informational outcomes and review findings out of the quiet feed and the bell count steady", async () => {
 		notificationQueryMock.mockImplementation(queryWith([...allNotifications, ...informationalRows]));
 		renderNotificationCenter();
 		await clickOpen();
 
 		expect(screen.getByText("Checkout flow needs input")).toBeInTheDocument();
-		expect(screen.getByText("Report delivery died")).toBeInTheDocument();
+		expect(screen.queryByText("Report delivery died")).not.toBeInTheDocument();
 		// Outcomes and review findings stay out of the feed (fork issue #370),
 		// including the ready_to_merge row of the default fixture (ntf_2).
 		expect(screen.queryByLabelText("Fix checkout totals · PR #67")).not.toBeInTheDocument();
@@ -1187,8 +1392,8 @@ describe("NotificationCenter quiet feed", () => {
 		expect(screen.queryByLabelText("PR #74 is ready to merge")).not.toBeInTheDocument();
 		expect(screen.queryByLabelText("Review found changes for PR #75")).not.toBeInTheDocument();
 		// The informational unread rows never reach the counter: the badge still
-		// counts only the needs_input row.
-		expect(screen.getByRole("button", { name: "1 unread notifications" })).toBeInTheDocument();
+		// counts all three pending input rows, including read ones.
+		expect(screen.getByRole("button", { name: "3 unread notifications" })).toBeInTheDocument();
 	});
 
 	// Fork issue #451: the badge counts the unread query while the feed lists
@@ -1265,6 +1470,8 @@ describe("NotificationCenter cloud rows", () => {
 					id: "proj-1",
 					name: "acme/app",
 					sessions: [
+						{ id: "cloud:csess-gone", isTerminated: false, status: "working", title: "Local prefixed ID" },
+						{ id: "csess-gone", isTerminated: false, status: "working", title: "Unrelated local session" },
 						{ id: "sess-1", isTerminated: false, status: "needs_input", title: "Checkout flow" },
 						{ id: "sess-2", isTerminated: false, status: "ready_to_merge", title: "Checkout flow" },
 						{ id: "sess-4", isTerminated: false, status: "needs_input", title: "Docs sweep" },
@@ -1321,7 +1528,7 @@ describe("NotificationCenter cloud rows", () => {
 		});
 	});
 
-	it("does not open a cloud row whose session is not in the workspace", async () => {
+	it("does not open a deleted cloud session through an unrelated local session with the same ID", async () => {
 		useLoudMode();
 		renderNotificationCenter();
 		await clickOpen();
@@ -1367,15 +1574,15 @@ describe("NotificationCenter cloud rows", () => {
 
 		expect(screen.queryByText("acme/cloud#8 is ready to merge.")).not.toBeInTheDocument();
 		expect(screen.queryByText("acme/cloud#2 has unresolved review feedback.")).not.toBeInTheDocument();
-		expect(screen.getByRole("button", { name: "1 unread notifications" })).toBeInTheDocument();
+		expect(screen.getByRole("button", { name: "3 unread notifications" })).toBeInTheDocument();
 	});
 
-	it("rings the bell only for signal-class unread rows", () => {
+	it("rings the bell for pending decisions including read rows", () => {
 		renderNotificationCenter();
 
 		// ntf_2 (ready_to_merge) and the cloud ready row never reach the badge:
-		// only the needs_input row counts (fork issue #370).
-		expect(screen.getByRole("button", { name: "1 unread notifications" })).toBeInTheDocument();
+		// only the three needs_input rows count.
+		expect(screen.getByRole("button", { name: "3 unread notifications" })).toBeInTheDocument();
 	});
 
 	it("rings the bell for every unread row in loud mode", async () => {
@@ -1458,8 +1665,8 @@ describe("NotificationCenter cloud rows", () => {
 			await clickOpen();
 
 			expect(screen.getByText("acme/cloud#1 is waiting for your response.")).toBeInTheDocument();
-			// Both counted rows — the local pending one and this cloud one — render.
-			expect(screen.getByRole("button", { name: "2 unread notifications" })).toBeInTheDocument();
+			// All three local decisions and the cloud decision count.
+			expect(screen.getByRole("button", { name: "4 unread notifications" })).toBeInTheDocument();
 		});
 	});
 

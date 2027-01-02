@@ -62,6 +62,13 @@ func TestAgentProcessSuperviseAcceptsDottedProjectSessionID(t *testing.T) {
 	if capture.path != "/api/v1/sessions/acme.dev-2/activity" {
 		t.Fatalf("exit report path = %q, want session activity endpoint", capture.path)
 	}
+	var req setActivityAPIRequest
+	if err := json.Unmarshal([]byte(capture.body), &req); err != nil {
+		t.Fatal(err)
+	}
+	if req.ExitCode == nil || *req.ExitCode != 0 {
+		t.Fatal("successful exit must preserve the present zero code")
+	}
 }
 
 func TestAgentProcessSuperviseRejectsDotPathSessionIDs(t *testing.T) {

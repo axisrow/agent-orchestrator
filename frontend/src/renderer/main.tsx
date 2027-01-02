@@ -113,9 +113,9 @@ async function renderApp(): Promise<void> {
 		<I18nextProvider i18n={appI18n}>
 			<TelemetryBoundary>
 				<QueryClientProvider client={queryClient}>
-					<CloudNotificationRuntime />
+					{!aoBridge.launch?.qaSshOnly && <CloudNotificationRuntime />}
 					<RouterProvider router={router} />
-					<CloudOnboardingGate />
+					{!aoBridge.launch?.qaSshOnly && <CloudOnboardingGate />}
 				</QueryClientProvider>
 			</TelemetryBoundary>
 		</I18nextProvider>,

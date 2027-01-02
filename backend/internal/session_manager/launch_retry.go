@@ -96,13 +96,22 @@ func (m *Manager) scheduleLaunchRetry(id domain.SessionID, cause error) {
 	if err != nil || !ok {
 		return
 	}
+	m.scheduleLaunchRetryObserved(rec, cause)
+}
+
+// scheduleLaunchRetryObserved retains the exact row from the failure hook.
+// A later generation with the same ID cannot inherit that failure.
+func (m *Manager) scheduleLaunchRetryObserved(rec domain.SessionRecord, cause error) {
+	if !retryableLaunchStage(cause) || !launchFailureRetryable(cause) {
+		return
+	}
 	spent := 0
 	// A closed episode does not hold the counter down: this failure is fresh
 	// evidence, and the claim still bounds the attempt number.
 	if state := rec.ProvisionAttempts; state != nil && !state.Done {
 		spent = state.Attempts
 	}
-	m.scheduleLaunchAttempt(rec, spent, cause.Error())
+	m.scheduleLaunchAttemptObserved(rec, spent, cause.Error())
 }
 
 // AutoRestartLaunches sweeps for sessions the supervisor may have to restart:
@@ -141,66 +150,71 @@ func (m *Manager) AutoRestartLaunches(ctx context.Context) error {
 // The payload's Done flag closes an episode unambiguously: only scheduled or
 // mid-flight episodes are ever re-armed here, never one that gave up.
 func (m *Manager) considerLaunchRetry(rec domain.SessionRecord) {
-	if !m.launchRetryEligibleWithRecovery(rec) {
+	attempt := m.dueLaunchAttempt(rec)
+	if attempt == 0 {
 		return
 	}
-	state := rec.ProvisionAttempts
-	if state == nil {
-		// A failed start without attempt state either failed terminally (no
-		// retry was ever armed) or predates the supervisor. An exited agent has
-		// no prior state by definition. Arm a fresh episode for exits only,
-		// while the exit is fresh — an old exit is a parked session, not a
-		// flap to ride out.
-		if rec.Activity.State == domain.ActivityExited && !rec.Activity.LastActivityAt.IsZero() &&
-			(m.clock().Sub(rec.Activity.LastActivityAt) <= launchRestartWindow || m.interruptedRecovery(rec)) {
-			m.scheduleLaunchAttempt(rec, 0, "")
-		}
+	if attempt > launchRetryLimit {
+		m.scheduleLaunchAttemptObserved(rec, attempt-1, "")
 		return
 	}
-	if state.Done || state.Attempts > launchRetryLimit ||
-		(state.Limit > 0 && state.Attempts > state.Limit) {
-		// The episode closed: the session keeps its final error and Resume.
-		// An un-done episode at the limit still owns its last reserved
-		// attempt — the re-arms below re-run the SAME attempt, and the claim
-		// keeps the counter at the limit, so nothing here starts a fourth.
+	// A sweep may have read the candidate just before a worker finished.
+	// Claim first, then recheck so we cannot overwrite Done, another
+	// generation's state, or a newer countdown with a stale reservation.
+	claim := m.claimLaunchAttempt(rec.ID, attempt)
+	if claim == nil {
 		return
 	}
-	// A changed launch proves the reserved restart committed. Only provider
-	// evidence earns a new budget. An unchanged generation retains #608's
-	// interrupted reservation semantics.
-	if state.SourceLaunchID != "" && state.SourceLaunchID != rec.Metadata.RuntimeLaunchID {
-		spent := state.Attempts
-		if pending, _ := rec.CodexLaunchEvidence(); !pending {
-			spent = 0
-		}
-		m.scheduleLaunchAttempt(rec, spent, "")
+	current, ok, err := m.store.GetSession(m.backgroundContext, rec.ID)
+	if err != nil || !ok || !sameLaunchRetrySnapshot(rec, current) || m.dueLaunchAttempt(current) != attempt {
+		m.releaseLaunchAttempt(claim)
 		return
 	}
-	if state.NextRetryAt != nil && state.NextRetryAt.After(m.clock()) {
-		// Still inside the backoff; the pending worker will fire.
-		return
+	lastError := ""
+	if state := current.ProvisionAttempts; state != nil {
+		lastError = state.LastError
 	}
-	if state.NextRetryAt == nil {
-		// An attempt is marked running but the daemon died mid-flight. Re-run
-		// the SAME attempt now — nothing else will finish it, and the budget
-		// should not pay twice for one interrupted attempt.
-		m.scheduleLaunchAttempt(rec, state.Attempts-1, state.LastError)
-		return
-	}
-	// Scheduled and due.
-	m.scheduleLaunchAttempt(rec, state.Attempts-1, state.LastError)
+	m.queueLaunchAttempt(claim, current, attempt, lastError)
 }
 
-func codexExitError(rec domain.SessionRecord) string {
-	pending, code := rec.CodexLaunchEvidence()
-	if !pending {
-		return ""
+// dueLaunchAttempt returns zero for parked exits, closed episodes and
+// countdowns that have not elapsed. Interrupted attempts keep their number.
+func (m *Manager) dueLaunchAttempt(rec domain.SessionRecord) int {
+	if !m.launchRetryEligibleWithRecovery(rec) {
+		return 0
 	}
-	reason := "exit code unavailable"
-	if code != nil {
-		reason = fmt.Sprintf("exit code %d", *code)
+	if state := rec.ProvisionAttempts; state != nil {
+		if !launchReservationOpen(state) {
+			return 0
+		}
+		// A replacement terminal before its first provider acknowledgment
+		// consumes one attempt. Proven acknowledgment earns a new episode.
+		if state.SourceLaunchID != "" && state.SourceLaunchID != rec.Metadata.RuntimeLaunchID {
+			// A missing or unrelated generation is not provider acknowledgment.
+			if rec.Metadata.RuntimeLaunchID == "" || rec.Harness != domain.HarnessCodex || domain.NormalizeSessionMode(rec.Mode) != domain.SessionModeTUI {
+				return 0
+			}
+			if pending, _ := rec.CodexLaunchEvidence(); pending {
+				return state.Attempts + 1
+			}
+			return 1
+		}
+		if state.NextRetryAt != nil && state.NextRetryAt.After(m.clock()) {
+			return 0
+		}
+		return state.Attempts
 	}
-	return fmt.Sprintf("Codex exited before session identity or prompt acknowledgement (launch %s, %s). Check the terminal and resume manually.", rec.Metadata.RuntimeLaunchID, reason)
+	if rec.Activity.State == domain.ActivityExited && !rec.Activity.LastActivityAt.IsZero() &&
+		(m.clock().Sub(rec.Activity.LastActivityAt) <= launchRestartWindow || m.interruptedRecovery(rec)) {
+		return 1
+	}
+	return 0
+}
+
+// An interrupted reservation at the limit still owns that last attempt (#608).
+func launchReservationOpen(state *domain.SessionProvisionAttempts) bool {
+	return state != nil && !state.Done && state.Attempts > 0 && state.Attempts <= launchRetryLimit &&
+		(state.Limit <= 0 || state.Attempts <= state.Limit)
 }
 
 // launchRetryEligible re-states the durable guards behind the sweep's SQL so
@@ -210,7 +224,7 @@ func launchRetryArchiveRequested(rec domain.SessionRecord) bool {
 }
 
 func launchRetryEligible(rec domain.SessionRecord) bool {
-	if rec.IsTerminated || rec.IsTaskPreparation || rec.HibernatedAt != nil || launchRetryArchiveRequested(rec) {
+	if rec.IsTerminated || rec.IsTaskPreparation || rec.IsManualClaude() || rec.HibernatedAt != nil || launchRetryArchiveRequested(rec) {
 		return false
 	}
 	if rec.Kind != domain.KindWorker && rec.Kind != domain.KindOrchestrator {
@@ -235,109 +249,196 @@ func launchRetryEligible(rec domain.SessionRecord) bool {
 	return rec.ProvisionState == domain.SessionProvisionFailed || rec.Activity.State == domain.ActivityExited
 }
 
-// claimLaunchAttempt reserves the right to run the next attempt for id,
-// returning its attempt number. False means an attempt is already scheduled or
-// running, or the budget is spent.
-func (m *Manager) claimLaunchAttempt(id domain.SessionID, current int) (int, bool) {
-	next := current + 1
-	if next > launchRetryLimit {
-		return 0, false
+// A manual resume can replace a pending countdown with another attempt
+// of the same number. Pointer identity distinguishes the two episodes.
+type launchRetryClaim struct {
+	id domain.SessionID
+}
+
+func (m *Manager) claimLaunchAttempt(id domain.SessionID, next int) *launchRetryClaim {
+	if next < 1 || next > launchRetryLimit {
+		return nil
 	}
 	m.launchRetryMu.Lock()
 	defer m.launchRetryMu.Unlock()
-	if m.launchRetryPending[id] {
-		return 0, false
+	if m.launchRetryPending[id] != nil {
+		return nil
 	}
-	m.launchRetryPending[id] = true
-	return next, true
+	claim := &launchRetryClaim{id: id}
+	m.launchRetryPending[id] = claim
+	return claim
 }
 
-// releaseLaunchAttempt marks no attempt as pending for id.
-func (m *Manager) releaseLaunchAttempt(id domain.SessionID) {
+func (m *Manager) ownsLaunchAttempt(claim *launchRetryClaim) bool {
 	m.launchRetryMu.Lock()
-	delete(m.launchRetryPending, id)
-	m.launchRetryMu.Unlock()
+	defer m.launchRetryMu.Unlock()
+	return m.launchRetryPending[claim.id] == claim
+}
+
+func (m *Manager) releaseLaunchAttempt(claim *launchRetryClaim) {
+	m.launchRetryMu.Lock()
+	defer m.launchRetryMu.Unlock()
+	if m.launchRetryPending[claim.id] == claim {
+		delete(m.launchRetryPending, claim.id)
+	}
+}
+
+// Keep the ownership check and short durable write in the same critical
+// section as manual clear. Never hold this lock while starting a runtime.
+func (m *Manager) setLaunchAttempt(ctx context.Context, claim *launchRetryClaim, attempts *domain.SessionProvisionAttempts) (bool, error) {
+	m.launchRetryMu.Lock()
+	defer m.launchRetryMu.Unlock()
+	if m.launchRetryPending[claim.id] != claim {
+		return false, nil
+	}
+	return m.store.SetSessionProvisionAttemptsUnlessArchived(ctx, claim.id, attempts, m.clock())
+}
+
+// A successful retry may finish after a manual Resume replaced its claim.
+// Only remove the exact interrupted generation's marker while ownership is held.
+func (m *Manager) clearInterruptedRecoveryForClaim(claim *launchRetryClaim, rec domain.SessionRecord) error {
+	m.launchRetryMu.Lock()
+	defer m.launchRetryMu.Unlock()
+	if m.launchRetryPending[claim.id] != claim || claim.id != rec.ID || !m.interruptedRecoveryIntentMatches(rec) {
+		return nil
+	}
+	return m.clearInterruptedRecovery(rec.ID)
 }
 
 // scheduleLaunchAttempt persists the next attempt's visible state and starts
 // the background worker that waits out the backoff and runs it. spent is the
 // number of attempts the episode has already consumed; the attempt about to
 // run is spent+1.
-func (m *Manager) scheduleLaunchAttempt(observed domain.SessionRecord, spent int, lastError string) {
-	id := observed.ID
-	ctx := m.backgroundContext
-	rec, ok, err := m.store.GetSession(ctx, id)
-	if err != nil || !ok || !m.launchRetryEligibleWithRecovery(rec) {
+func (m *Manager) scheduleLaunchAttempt(id domain.SessionID, spent int, lastError string) {
+	rec, ok, err := m.store.GetSession(m.backgroundContext, id)
+	if err != nil || !ok {
 		return
 	}
-	// A delayed sweep may still carry an earlier exit after a fast restart
-	// has already completed and exited. Never overwrite the newer budget.
-	if observed.Metadata.RuntimeLaunchID != rec.Metadata.RuntimeLaunchID {
+	m.scheduleLaunchAttemptObserved(rec, spent, lastError)
+}
+
+func (m *Manager) scheduleLaunchAttemptObserved(observed domain.SessionRecord, spent int, lastError string) {
+	next := spent + 1
+	claim := m.claimLaunchAttempt(observed.ID, min(next, launchRetryLimit))
+	if claim == nil {
 		return
 	}
-	source := ""
-	if pending, _ := rec.CodexLaunchEvidence(); pending && !rec.RuntimeReleased() {
-		source = rec.Metadata.RuntimeLaunchID
-		// The exit code may have arrived since the sweep read this launch.
-		lastError = codexExitError(rec)
-	}
-	if spent+1 > launchRetryLimit {
-		// The budget ran out between attempts — the last failure arrived
-		// through the spawn's own failure hook after a handed-off start.
-		// Close the episode so no sweep reads the row as mid-flight forever.
-		if state := rec.ProvisionAttempts; state == nil || !state.Done {
-			applied, err := m.store.SetSessionProvisionAttemptsUnlessArchived(ctx, id, &domain.SessionProvisionAttempts{
-				SourceLaunchID: source, Attempts: spent, Limit: launchRetryLimit, LastError: lastError, Done: true,
-			}, m.clock())
-			if applied && err == nil {
-				m.logger.Warn("launch retry: episode exhausted", "sessionID", id, "attempt", spent, "error", lastError)
-			}
+	if next > launchRetryLimit {
+		// Only the exact generation/reservation observed by this failure can
+		// close the budget. This is serialized with manual clear and claim writes.
+		defer m.releaseLaunchAttempt(claim)
+		_, state, applied, err := m.setScheduledLaunchAttempt(m.backgroundContext, claim, observed, &domain.SessionProvisionAttempts{
+			Attempts: spent, Limit: launchRetryLimit, LastError: lastError, Done: true,
+		})
+		if applied && err == nil {
+			m.logger.Warn("launch retry: episode exhausted", "sessionID", observed.ID, "attempt", spent, "error", state.LastError)
 		}
 		return
 	}
-	next, claimed := m.claimLaunchAttempt(id, spent)
-	if !claimed {
-		return
+	m.queueLaunchAttempt(claim, observed, next, lastError)
+}
+
+// sameLaunchRetrySnapshot is deliberately insensitive to the latest exit-code
+// evidence, but not to a replacement generation or changed retry reservation.
+func sameLaunchRetrySnapshot(observed, current domain.SessionRecord) bool {
+	if observed.ID != current.ID || !observed.CreatedAt.Equal(current.CreatedAt) ||
+		observed.ControllerOwner() != current.ControllerOwner() || observed.Metadata.RuntimeLaunchID != current.Metadata.RuntimeLaunchID {
+		return false
 	}
+	a, b := observed.ProvisionAttempts, current.ProvisionAttempts
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	if a.Attempts != b.Attempts || a.Limit != b.Limit || a.Done != b.Done ||
+		a.ArchiveRequested != b.ArchiveRequested || a.SourceLaunchID != b.SourceLaunchID {
+		return false
+	}
+	if a.NextRetryAt == nil || b.NextRetryAt == nil {
+		return a.NextRetryAt == nil && b.NextRetryAt == nil
+	}
+	return a.NextRetryAt.Equal(*b.NextRetryAt)
+}
+
+func codexExitError(rec domain.SessionRecord) string {
+	pending, code := rec.CodexLaunchEvidence()
+	if !pending {
+		return ""
+	}
+	reason := "exit code unavailable"
+	if code != nil {
+		reason = fmt.Sprintf("exit code %d", *code)
+	}
+	return fmt.Sprintf("Codex exited before session identity or prompt acknowledgement (launch %s, %s). Check the terminal and resume manually.", rec.Metadata.RuntimeLaunchID, reason)
+}
+
+// The final reservation read and write are one claim-owned critical section.
+// No runtime or provider work happens while the mutex is held.
+func (m *Manager) setScheduledLaunchAttempt(ctx context.Context, claim *launchRetryClaim, observed domain.SessionRecord, attempts *domain.SessionProvisionAttempts) (domain.SessionRecord, *domain.SessionProvisionAttempts, bool, error) {
+	m.launchRetryMu.Lock()
+	defer m.launchRetryMu.Unlock()
+	if m.launchRetryPending[claim.id] != claim {
+		return domain.SessionRecord{}, nil, false, nil
+	}
+	current, ok, err := m.store.GetSession(ctx, claim.id)
+	if err != nil || !ok || !sameLaunchRetrySnapshot(observed, current) || !m.launchRetryEligibleWithRecovery(current) {
+		return current, nil, false, err
+	}
+	if attempts.Done && (current.ProvisionAttempts == nil || current.ProvisionAttempts.Done || current.ProvisionAttempts.Attempts != attempts.Attempts) {
+		return current, nil, false, nil
+	}
+	if pending, _ := current.CodexLaunchEvidence(); pending && !current.RuntimeReleased() {
+		attempts.SourceLaunchID = current.Metadata.RuntimeLaunchID
+		attempts.LastError = codexExitError(current)
+	}
+	applied, err := m.store.SetSessionProvisionAttemptsUnlessArchived(ctx, claim.id, attempts, m.clock())
+	return current, attempts, applied, err
+}
+
+// queueLaunchAttempt takes ownership of the caller's pending claim.
+func (m *Manager) queueLaunchAttempt(claim *launchRetryClaim, rec domain.SessionRecord, next int, lastError string) {
+	ctx, id := m.backgroundContext, rec.ID
 	backoff := launchRetryBackoff[min(next-1, len(launchRetryBackoff)-1)]
 	nextAt := m.clock().Add(backoff)
-	if applied, err := m.store.SetSessionProvisionAttemptsUnlessArchived(ctx, id, &domain.SessionProvisionAttempts{
-		SourceLaunchID: source, Attempts: next, Limit: launchRetryLimit, LastError: lastError, NextRetryAt: &nextAt,
-	}, m.clock()); err != nil || !applied {
-		m.releaseLaunchAttempt(id)
+	current, state, applied, err := m.setScheduledLaunchAttempt(ctx, claim, rec, &domain.SessionProvisionAttempts{
+		Attempts: next, Limit: launchRetryLimit, LastError: lastError, NextRetryAt: &nextAt,
+	})
+	if err != nil || !applied {
+		m.releaseLaunchAttempt(claim)
 		return
 	}
 	m.logger.Warn("launch retry: attempt scheduled",
-		"sessionID", id, "attempt", next, "limit", launchRetryLimit, "backoff", backoff, "lastError", lastError)
-	startupRecovery := m.interruptedRecovery(rec)
-	m.runInBackground(func() { m.runLaunchAttempt(id, next, lastError, backoff, startupRecovery) })
+		"sessionID", id, "attempt", next, "limit", launchRetryLimit, "backoff", backoff, "lastError", state.LastError)
+	startupRecovery := m.interruptedRecovery(current)
+	m.runInBackground(func() { m.runLaunchAttempt(claim, next, state.LastError, backoff, startupRecovery) })
 }
 
 // runLaunchAttempt waits out the backoff, re-checks the record, and restarts
 // the session the way the user's Resume does. Its outcome arms the next
 // attempt, marks the episode exhausted, or leaves the counter visible on a
 // recovered session.
-func (m *Manager) runLaunchAttempt(id domain.SessionID, attempt int, lastError string, backoff time.Duration, startupRecovery bool) {
+func (m *Manager) runLaunchAttempt(claim *launchRetryClaim, attempt int, lastError string, backoff time.Duration, startupRecovery bool) {
+	id := claim.id
 	timer := time.NewTimer(backoff)
 	defer timer.Stop()
 	select {
 	case <-timer.C:
 	case <-m.backgroundContext.Done():
-		m.releaseLaunchAttempt(id)
+		m.releaseLaunchAttempt(claim)
 		return
 	}
 	ctx := m.backgroundContext
 	rec, ok, err := m.store.GetSession(ctx, id)
 	if err != nil || !ok {
-		m.releaseLaunchAttempt(id)
+		m.releaseLaunchAttempt(claim)
 		return
 	}
-	if (startupRecovery && (!m.interruptedRecovery(rec) || !m.launchRetryEligibleWithRecovery(rec))) ||
-		(!startupRecovery && !launchRetryEligible(rec)) || rec.ProvisionAttempts == nil || rec.ProvisionAttempts.Done || rec.ProvisionAttempts.Attempts != attempt ||
+	if !m.ownsLaunchAttempt(claim) || (startupRecovery && (!m.interruptedRecovery(rec) || !m.launchRetryEligibleWithRecovery(rec))) ||
+		(!startupRecovery && (!launchRetryEligible(rec) || m.directRuntimeEvidenceUnproven(rec))) ||
+		rec.ProvisionAttempts == nil || rec.ProvisionAttempts.Done || rec.ProvisionAttempts.Attempts != attempt ||
 		(rec.ProvisionAttempts.SourceLaunchID != "" && rec.ProvisionAttempts.SourceLaunchID != rec.Metadata.RuntimeLaunchID) {
 		// The session recovered, was terminated, or was stopped on purpose
 		// while we waited; nothing to do.
-		m.releaseLaunchAttempt(id)
+		m.releaseLaunchAttempt(claim)
 		return
 	}
 	// Clear the countdown while the attempt runs, so the pane shows an active
@@ -348,15 +449,20 @@ func (m *Manager) runLaunchAttempt(id domain.SessionID, attempt int, lastError s
 		Attempts: attempt, Limit: launchRetryLimit, LastError: lastError,
 		SourceLaunchID: rec.ProvisionAttempts.SourceLaunchID,
 	}
-	if applied, err := m.store.SetSessionProvisionAttemptsUnlessArchived(ctx, id, attemptState, m.clock()); err != nil || !applied {
-		m.releaseLaunchAttempt(id)
+	current, state, applied, err := m.setScheduledLaunchAttempt(ctx, claim, rec, attemptState)
+	if err != nil || !applied {
+		m.releaseLaunchAttempt(claim)
 		return
 	}
-	result, err := m.resumeWithLaunchRetry(ctx, id, attempt, startupRecovery)
+	rec, attemptState = current, state
+	result, err := m.resumeWithLaunchRetry(ctx, claim, attempt, startupRecovery)
+	if !m.ownsLaunchAttempt(claim) {
+		return
+	}
 	if attemptState.SourceLaunchID != "" && (err == nil || errors.Is(err, ErrAgentNotExited)) {
-		// Keep the reservation through PTY startup, including a liveness-only
-		// reconciliation. The next exit is charged against this generation.
-		m.releaseLaunchAttempt(id)
+		// A native PTY allocation or a liveness-only response is not a
+		// provider acknowledgment. Keep this durable budget for its next exit.
+		m.releaseLaunchAttempt(claim)
 		return
 	}
 	if err == nil {
@@ -364,30 +470,64 @@ func (m *Manager) runLaunchAttempt(id domain.SessionID, attempt int, lastError s
 			// The retry rebuilt the start in the background; that spawn's own
 			// outcome resolves the episode (success clears the counter below,
 			// a failure re-arms through the failure hook).
-			m.releaseLaunchAttempt(id)
+			m.releaseLaunchAttempt(claim)
 			return
 		}
-		// Recovered. The episode ends: the counter clears, so a later exit of
-		// the same session starts a fresh budget, and the pane shows a working
-		// session rather than a stale "attempt N".
-		_, _ = m.store.SetSessionProvisionAttemptsUnlessArchived(ctx, id, nil, m.clock())
 		if startupRecovery {
-			if err := m.clearInterruptedRecovery(id); err != nil {
+			if err := m.clearInterruptedRecoveryForClaim(claim, rec); err != nil {
 				m.logger.Warn("clear startup recovery intent", "sessionID", id, "error", err)
 			}
 		}
-		m.releaseLaunchAttempt(id)
+		// Resume can return an already exited generation, or an idle
+		// snapshot just before exit. Keep the claim and budget until the
+		// same launch survives one initial backoff interval (2s).
+		resumed := result.Session
+		if resumed.ProvisionState == domain.SessionProvisionReady && resumed.Activity.State != domain.ActivityExited {
+			timer.Reset(launchRetryBackoff[0])
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				m.releaseLaunchAttempt(claim)
+				return
+			}
+			current, found, readErr := m.store.GetSession(ctx, id)
+			if readErr != nil || !found || !m.ownsLaunchAttempt(claim) || current.Metadata.RuntimeLaunchID != resumed.Metadata.RuntimeLaunchID ||
+				current.Metadata.ControllerGeneration != resumed.Metadata.ControllerGeneration ||
+				current.ProvisionAttempts == nil || current.ProvisionAttempts.Done || current.ProvisionAttempts.Attempts != attempt {
+				// A newer launch or a manual operation owns its own outcome.
+				m.releaseLaunchAttempt(claim)
+				return
+			}
+			resumed = current
+		}
+		if resumed.ProvisionState == domain.SessionProvisionReady && resumed.Activity.State == domain.ActivityExited && launchRetryEligible(resumed) {
+			err = errors.New("agent exited during automatic resume")
+		}
+	}
+	if err == nil {
+		// Recovered. The episode ends: the counter clears, so a later exit of
+		// the same session starts a fresh budget, and the pane shows a working
+		// session rather than a stale "attempt N".
+		_, _ = m.setLaunchAttempt(ctx, claim, nil)
+		m.releaseLaunchAttempt(claim)
 		return
 	}
-	m.releaseLaunchAttempt(id)
 	if errors.Is(err, ErrAgentNotExited) {
+		defer m.releaseLaunchAttempt(claim)
 		// The agent is provably alive: the episode is over because it
 		// recovered, not because it failed. Clear the counter so the healthy
 		// session carries no stale attempt state.
-		_, _ = m.store.SetSessionProvisionAttemptsUnlessArchived(ctx, id, nil, m.clock())
+		_, _ = m.setLaunchAttempt(ctx, claim, nil)
+		return
+	}
+	if errors.Is(err, ports.ErrPersistedSessionRuntimeUnproven) {
+		// No provider was launched. Preserve the existing episode and let the
+		// exact evidence fence prevent the supervisor from rearming it.
+		m.releaseLaunchAttempt(claim)
 		return
 	}
 	if errors.Is(err, ErrResumeInProgress) || errors.Is(err, context.Canceled) {
+		m.releaseLaunchAttempt(claim)
 		// Someone else is starting the session. Leave the payload exactly as
 		// the attempt left it — a mid-flight episode another writer owns — so
 		// the sweep neither re-arms behind their back nor ratchets the counter
@@ -396,20 +536,45 @@ func (m *Manager) runLaunchAttempt(id domain.SessionID, attempt int, lastError s
 	}
 	failure := err.Error()
 	if attemptState.SourceLaunchID != "" {
-		// Adapter errors can contain argv or environment values. Only publish
-		// the supervisor's generation-scoped diagnostic for this path.
+		// Never publish adapter argv/environment through a Codex startup failure.
 		failure = codexExitError(rec)
+		if failure == "" {
+			failure = "Codex launch ended before its current generation was acknowledged."
+		}
 	}
 	if attempt < launchRetryLimit && launchFailureRetryable(err) {
-		m.scheduleLaunchAttempt(rec, attempt, failure)
+		// Hand the existing claim directly to the next countdown.
+		current, ok, readErr := m.store.GetSession(ctx, id)
+		if readErr != nil || !ok || !m.launchRetryEligibleWithRecovery(current) ||
+			(attemptState.SourceLaunchID != "" && current.Metadata.RuntimeLaunchID != rec.Metadata.RuntimeLaunchID) {
+			m.releaseLaunchAttempt(claim)
+			return
+		}
+		m.queueLaunchAttempt(claim, current, attempt+1, failure)
 		return
 	}
+	defer m.releaseLaunchAttempt(claim)
 	// The episode closes here: the budget ran out, or the failure cannot
 	// succeed on a retry. The session keeps its visible final state and the
 	// Resume affordance, and no sweep re-arms the episode.
-	_, _ = m.store.SetSessionProvisionAttemptsUnlessArchived(ctx, id, &domain.SessionProvisionAttempts{
+	finalState := &domain.SessionProvisionAttempts{
 		Attempts: attempt, Limit: launchRetryLimit, SourceLaunchID: attemptState.SourceLaunchID, LastError: failure, Done: true,
-	}, m.clock())
+	}
+	if attemptState.SourceLaunchID != "" {
+		// If another generation appeared, its next sweep must account for its
+		// own exit and evidence; the old callback cannot close its budget.
+		current, ok, readErr := m.store.GetSession(ctx, id)
+		if readErr != nil || !ok || current.Metadata.RuntimeLaunchID != rec.Metadata.RuntimeLaunchID {
+			return
+		}
+		_, state, applied, writeErr := m.setScheduledLaunchAttempt(ctx, claim, current, finalState)
+		if writeErr != nil || !applied {
+			return
+		}
+		failure = state.LastError
+	} else {
+		_, _ = m.setLaunchAttempt(ctx, claim, finalState)
+	}
 	m.logger.Warn("launch retry: episode exhausted",
 		"sessionID", id, "attempt", attempt, "limit", launchRetryLimit, "error", failure)
 }
@@ -417,10 +582,12 @@ func (m *Manager) runLaunchAttempt(id domain.SessionID, attempt int, lastError s
 // clearLaunchRetry drops the episode: a manual resume took over, so the
 // counter starts fresh on the next failure.
 func (m *Manager) clearLaunchRetry(ctx context.Context, id domain.SessionID) error {
+	m.launchRetryMu.Lock()
+	defer m.launchRetryMu.Unlock()
 	if err := m.store.SetSessionProvisionAttempts(ctx, id, nil, m.clock()); err != nil {
 		return err
 	}
-	m.releaseLaunchAttempt(id)
+	delete(m.launchRetryPending, id)
 	return nil
 }
 
@@ -428,12 +595,16 @@ func (m *Manager) clearLaunchRetry(ctx context.Context, id domain.SessionID) err
 // The seam field exists so tests can drive the state machine without the full
 // chat resume machinery (which its own tests already cover); it is always nil
 // in production. attempt names the attempt the supervisor is running.
-func (m *Manager) resumeWithLaunchRetry(ctx context.Context, id domain.SessionID, attempt int, startupRecovery bool) (RestoreResult, error) {
+func (m *Manager) resumeWithLaunchRetry(ctx context.Context, claim *launchRetryClaim, attempt int, startupRecovery bool) (RestoreResult, error) {
+	if !m.ownsLaunchAttempt(claim) {
+		return RestoreResult{}, context.Canceled
+	}
+	id := claim.id
 	if m.launchRetryResume != nil {
-		return RestoreResult{}, m.launchRetryResume(ctx, id, attempt)
+		return m.launchRetryResume(ctx, id, attempt)
 	}
 	if startupRecovery {
-		return m.resumeAgentWithOperation(ctx, id, true, "startup crash recovery", false)
+		return m.resumeAgentWithOperationClaim(ctx, id, true, "startup crash recovery", false, claim)
 	}
-	return m.resumeAgentWithOperation(ctx, id, false, "launch retry", false)
+	return m.resumeAgentWithOperationClaim(ctx, id, false, "launch retry", false, claim)
 }

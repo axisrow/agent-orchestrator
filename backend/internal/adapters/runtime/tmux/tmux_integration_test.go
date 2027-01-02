@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -616,4 +618,110 @@ func waitForOutput(t *testing.T, r *Runtime, h ports.RuntimeHandle, want string,
 		time.Sleep(100 * time.Millisecond)
 	}
 	return out
+}
+
+func TestStandaloneReviewTMUXIsolation(t *testing.T) {
+	bin, err := exec.LookPath("tmux")
+	if err != nil {
+		t.Skip("tmux unavailable")
+	}
+	// Keep both servers entirely separate from the developer's sockets.
+	root, err := os.MkdirTemp("/tmp", "ao-pr-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	t.Setenv("TMUX_TMPDIR", root)
+	t.Setenv("AO_GITHUB_TOKEN", "daemon-fixture")
+	t.Setenv("GH_TOKEN", "cli-fixture")
+	t.Setenv("GITHUB_TOKEN", "github-fixture")
+	const id = "review-pr-52850fe8-6b1c-41ab-afc3-0afc52bab416"
+	for _, socket := range []string{"workers", "ao-" + id} {
+		t.Cleanup(func() { _ = exec.Command(bin, "-L", socket, "kill-server").Run() })
+	}
+	if err := exec.Command(bin, "-L", "workers", "-f", os.DevNull, "new-session", "-d", "-s", "working", "sleep 30").Run(); err != nil {
+		t.Fatal(err)
+	}
+	opts := Options{Binary: bin, SocketName: "workers"}
+	r := New(opts)
+	h, err := r.Create(t.Context(), ports.RuntimeConfig{
+		SessionID: id, WorkspacePath: root,
+		Env: map[string]string{"AO_REVIEW_STANDALONE_RUN_ID": "run", "AO_SUPERVISED_PROCESS": "1", "ANTHROPIC_AUTH_TOKEN": "model-fixture"},
+		Argv: []string{"/bin/sh", "-c", `
+			test -z "$AO_GITHUB_TOKEN$GH_TOKEN$GITHUB_TOKEN" &&
+			test "$ANTHROPIC_AUTH_TOKEN" = model-fixture &&
+			! tmux show-environment -g | grep -Eq '^(AO_GITHUB_TOKEN|GH_TOKEN|GITHUB_TOKEN)=' &&
+			/bin/sh -c 'test -z "$AO_GITHUB_TOKEN$GH_TOKEN$GITHUB_TOKEN"' &&
+			echo isolated || echo leaked`},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(waitForOutput(t, r, h, "isolated", 5*time.Second), "isolated") {
+		t.Fatal("reviewer or server exposed the publication credential")
+	}
+	if err := New(opts).Destroy(t.Context(), h); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.Command(bin, "-L", "workers", "has-session", "-t", "working").Run(); err != nil {
+		t.Fatal("lost worker session")
+	}
+}
+
+func TestRuntimePOSIXPreludeWithFishPreference(t *testing.T) {
+	binary, err := exec.LookPath("tmux")
+	if err != nil {
+		t.Skip("tmux unavailable")
+	}
+	fish, err := exec.LookPath("fish")
+	if err != nil {
+		t.Skip("fish unavailable")
+	}
+	t.Setenv("TMUX", "")
+	t.Setenv("TMUX_PANE", "")
+	t.Setenv("SHELL", fish)
+	// Keep the socket path short and the server private, including on PID reuse.
+	tmp, err := os.MkdirTemp("/tmp", "ao8873-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.RemoveAll(tmp) }()
+	t.Setenv("TMUX_TMPDIR", tmp)
+	socket := "ao-posix-prelude-" + strconv.Itoa(os.Getpid())
+	r := New(Options{Binary: binary, SocketName: socket, Shell: fish, Timeout: 5 * time.Second})
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.Background(), 3*time.Second)
+		defer stop()
+		_ = exec.CommandContext(cleanup, binary, "-L", socket, "kill-server").Run()
+	}()
+	workspace := t.TempDir()
+	marker := filepath.Join(workspace, "marker")
+	cfg := ports.RuntimeConfig{
+		SessionID:     "posix-prelude",
+		WorkspacePath: workspace,
+		Argv:          []string{"/bin/sh", "-c", `printf '%s' "$VALUE" > "$1"`, "fixture", marker},
+		Env:           map[string]string{"VALUE": "created"},
+	}
+	wait := func(want string) {
+		t.Helper()
+		for ctx.Err() == nil {
+			if data, err := os.ReadFile(marker); err == nil && string(data) == want {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("launch marker %q not written", want)
+	}
+	h, err := r.Create(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wait("created")
+	cfg.Env["VALUE"] = "restarted"
+	if _, err := r.Restart(ctx, h, cfg); err != nil {
+		t.Fatal(err)
+	}
+	wait("restarted")
 }

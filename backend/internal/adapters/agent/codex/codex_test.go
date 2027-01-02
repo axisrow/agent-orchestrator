@@ -92,6 +92,51 @@ func TestCodexAuthStatusFromOutputRequiresAffirmativeEvidence(t *testing.T) {
 	}
 }
 
+func TestNativeHistoryReadyForUpdateRequiresPairedToolCalls(t *testing.T) {
+	const id = "019fc430-1234-7abc-8def-0123456789ab"
+	const meta = `{"type":"session_meta","payload":{"id":"` + id + `"}}` + "\n"
+	const call = `{"type":"response_item","payload":{"type":"function_call","call_id":"a","name":"exec_command","arguments":"{}"}}` + "\n"
+	const result = `{"type":"response_item","payload":{"type":"function_call_output","call_id":"a","output":[{"type":"input_text","text":"done"}]}}` + "\n"
+	home := t.TempDir()
+	env := map[string]string{"CODEX_HOME": home}
+	dir := filepath.Join(home, "sessions")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "rollout-2026-08-08T10-00-00-"+id+".jsonl")
+	p := &Plugin{}
+	for _, tc := range []struct {
+		name, rows string
+		ready      bool
+	}{
+		{"no calls", "", true},
+		{"pending", call, false},
+		{"duplicate pending ID", call + call + result, false},
+		{"result before call", result + call + result, false},
+		{"missing ID", strings.Replace(call, `"call_id":"a",`, "", 1) + result, false},
+		{"content items", call + result, true},
+		{"empty response item", `{"type":"response_item","payload":{}}` + "\n", false},
+		{"null response type", `{"type":"response_item","payload":{"type":null}}` + "\n", false},
+		{"unknown call type", `{"type":"response_item","payload":{"type":"future_tool_call","call_id":"new"}}` + "\n", false},
+		{"unknown output type", `{"type":"response_item","payload":{"type":"future_tool_call_output","call_id":"new","output":"ok"}}` + "\n", false},
+		{"known passive history", `{"type":"response_item","payload":{"type":"message","role":"assistant","content":[]}}` + "\n" + `{"type":"response_item","payload":{"type":"reasoning","summary":[]}}` + "\n", true},
+		{"passive item with call identity", `{"type":"response_item","payload":{"type":"message","call_id":"new"}}` + "\n", false},
+		{"passive item with output", `{"type":"response_item","payload":{"type":"message","output":"ok"}}` + "\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(path, []byte(meta+tc.rows), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if ready, err := p.NativeHistoryReadyForUpdate(t.Context(), ports.SessionRef{}, id, env); err != nil || ready != tc.ready {
+				t.Fatalf("update ready=%v, err=%v, want %v", ready, err, tc.ready)
+			}
+			if exists, err := p.NativeConversationExists(t.Context(), ports.SessionRef{}, id, env); err != nil || !exists {
+				t.Fatalf("manual recovery exists=%v, err=%v", exists, err)
+			}
+		})
+	}
+}
+
 func TestNativeConversationExistsRequiresActivePersistedCodexRollout(t *testing.T) {
 	p := &Plugin{}
 	id := "019fc430-1234-7abc-8def-0123456789ab"
@@ -183,7 +228,7 @@ func TestSessionHookFlagsRunTheAppImageLink(t *testing.T) {
 		t.Fatal(err)
 	}
 	var cmd []string
-	if err := appendSessionHookFlags(&cmd); err != nil {
+	if err := appendSessionHookFlags(&cmd, ports.PermissionModeDefault); err != nil {
 		t.Fatal(err)
 	}
 	link := filepath.Join(dataDir, "runtime", "ao-current", "ao")
@@ -196,7 +241,7 @@ func TestSessionHookFlagsRunTheAppImageLink(t *testing.T) {
 // asserted literally so accidental format drift fails loudly: Codex parses
 // these values as TOML. The absolute AO executable is load-bearing because
 // Codex invokes hooks through a login shell, which may replace PATH.
-func sessionHookFlags(t *testing.T) []string {
+func sessionHookFlags(t *testing.T, mode ports.PermissionMode) []string {
 	t.Helper()
 	executable, err := os.Executable()
 	if err != nil {
@@ -214,15 +259,19 @@ func sessionHookFlags(t *testing.T) []string {
 		executable = `'` + strings.ReplaceAll(executable, `'`, `'"'"'`) + `'`
 	}
 	prefix := executable + " hooks codex "
-	return []string{
+	flags := []string{
 		"-c", `hooks.SessionStart=[{hooks=[{type="command",command=` + codexTOMLBasicString(prefix+"session-start") + `,timeout=5}]}]`,
 		"-c", `hooks.UserPromptSubmit=[{hooks=[{type="command",command=` + codexTOMLBasicString(prefix+"user-prompt-submit") + `,timeout=5}]}]`,
-		"-c", `hooks.PermissionRequest=[{hooks=[{type="command",command=` + codexTOMLBasicString(prefix+"permission-request") + `,timeout=5}]}]`,
-		"-c", `hooks.PostToolUse=[{hooks=[{type="command",command=` + codexTOMLBasicString(prefix+"post-tool-use") + `,timeout=5}]}]`,
-		"-c", `hooks.SubagentStart=[{hooks=[{type="command",command=` + codexTOMLBasicString(prefix+"subagent-start") + `,timeout=5}]}]`,
-		"-c", `hooks.SubagentStop=[{hooks=[{type="command",command=` + codexTOMLBasicString(prefix+"subagent-stop") + `,timeout=5}]}]`,
-		"-c", `hooks.Stop=[{hooks=[{type="command",command=` + codexTOMLBasicString(prefix+"stop") + `,timeout=5}]}]`,
 	}
+	if mode != ports.PermissionModeAuto {
+		flags = append(flags, "-c", `hooks.PermissionRequest=[{hooks=[{type="command",command=`+codexTOMLBasicString(prefix+"permission-request")+`,timeout=5}]}]`)
+	}
+	return append(flags,
+		"-c", `hooks.PostToolUse=[{hooks=[{type="command",command=`+codexTOMLBasicString(prefix+"post-tool-use")+`,timeout=5}]}]`,
+		"-c", `hooks.SubagentStart=[{hooks=[{type="command",command=`+codexTOMLBasicString(prefix+"subagent-start")+`,timeout=5}]}]`,
+		"-c", `hooks.SubagentStop=[{hooks=[{type="command",command=`+codexTOMLBasicString(prefix+"subagent-stop")+`,timeout=5}]}]`,
+		"-c", `hooks.Stop=[{hooks=[{type="command",command=`+codexTOMLBasicString(prefix+"stop")+`,timeout=5}]}]`,
+	)
 }
 
 func TestExitDetectionUsesAOProcessSupervisor(t *testing.T) {
@@ -317,6 +366,37 @@ func TestLocateAndProbeNativeSessionTranscript(t *testing.T) {
 	}
 }
 
+// Codex compresses inactive rollouts and continues long threads in segments;
+// both remain resumable by thread id.
+func TestProbeNativeSessionFindsStoredRolloutForms(t *testing.T) {
+	sessionID := "019f9f7c-53c0-7f10-8d56-a8a979dd7001"
+	for name, file := range map[string]string{
+		"compressed":         "rollout-2026-08-04T00-00-00-" + sessionID + ".jsonl.zst",
+		"segment":            "rollout-2026-08-05T00-00-00-" + sessionID + "_019f9f7c-53c0-7f10-8d56-a8a979dd7002.jsonl",
+		"compressed segment": "rollout-2026-08-05T00-00-00-" + sessionID + "_019f9f7c-53c0-7f10-8d56-a8a979dd7002.jsonl.zst",
+		"other thread":       "rollout-2026-08-04T00-00-00-" + sessionID + "0.jsonl.zst",
+	} {
+		t.Run(name, func(t *testing.T) {
+			configDir := t.TempDir()
+			path := filepath.Join(configDir, "sessions", "2026", "08", "04", file)
+			if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			availability, err := (&Plugin{}).ProbeNativeSession(context.Background(), ports.NativeSessionRef{NativeSessionID: sessionID, ConfigDir: configDir})
+			want := ports.NativeSessionAvailabilityAvailable
+			if name == "other thread" {
+				want = ports.NativeSessionAvailabilityUnavailable
+			}
+			if err != nil || availability != want {
+				t.Fatalf("availability = %q, %v; want %q", availability, err, want)
+			}
+		})
+	}
+}
+
 func TestArchivedTranscriptIsDiscoverableButNotResumable(t *testing.T) {
 	configDir := t.TempDir()
 	sessionID := "019f9f7c-53c0-7f10-8d56-a8a979dd7001"
@@ -376,15 +456,13 @@ func TestGetLaunchCommandBuildsCrossPlatformArgv(t *testing.T) {
 		"codex",
 		"-c", "check_for_update_on_startup=false",
 		"-c", "notice.hide_rate_limit_model_nudge=true",
-		"--dangerously-bypass-hook-trust",
 		"--dangerously-bypass-approvals-and-sandbox",
 	}
-	want = append(want, sessionHookFlags(t)...)
+	want = append(want, sessionHookFlags(t, ports.PermissionModeDefault)...)
 	if runtime.GOOS == "windows" {
 		want = append(want, "--no-alt-screen")
 	}
 	want = append(want,
-		"-c", `projects={`+codexTOMLConfigString(workspace)+`={trust_level="trusted"}}`,
 		"-c", "model_instructions_file="+systemFile,
 		"--", "-fix this",
 	)
@@ -434,7 +512,7 @@ func TestGetLaunchCommandWithoutWorkspaceOmitsTrustFlag(t *testing.T) {
 			t.Fatalf("command %#v contains a projects trust flag without a workspace", cmd)
 		}
 	}
-	if !containsSubsequence(cmd, sessionHookFlags(t)) {
+	if !containsSubsequence(cmd, sessionHookFlags(t, ports.PermissionModeDefault)) {
 		t.Fatalf("command %#v missing session hook flags", cmd)
 	}
 }
@@ -567,9 +645,9 @@ func TestGetLaunchCommandMapsApprovalModes(t *testing.T) {
 		notExpected string
 	}{
 		{
-			name:       "default",
-			permission: ports.PermissionModeDefault,
-			want:       []string{"--dangerously-bypass-approvals-and-sandbox"},
+			name:        "default",
+			permission:  ports.PermissionModeDefault,
+			notExpected: "--dangerously-bypass-approvals-and-sandbox",
 		},
 		{
 			name:        "accept-edits",
@@ -589,9 +667,9 @@ func TestGetLaunchCommandMapsApprovalModes(t *testing.T) {
 			want:       []string{"--dangerously-bypass-approvals-and-sandbox"},
 		},
 		{
-			name:       "empty",
-			permission: "",
-			want:       []string{"--dangerously-bypass-approvals-and-sandbox"},
+			name:        "empty",
+			permission:  "",
+			notExpected: "--dangerously-bypass-approvals-and-sandbox",
 		},
 	}
 
@@ -607,6 +685,9 @@ func TestGetLaunchCommandMapsApprovalModes(t *testing.T) {
 			if len(tt.want) > 0 && !containsSubsequence(cmd, tt.want) {
 				t.Fatalf("command %#v does not contain %#v", cmd, tt.want)
 			}
+			if !containsSubsequence(cmd, sessionHookFlags(t, tt.permission)) {
+				t.Fatalf("unexpected hooks for %q: %q", tt.permission, cmd)
+			}
 			if tt.notExpected != "" && contains(cmd, tt.notExpected) {
 				t.Fatalf("command %#v contains %q", cmd, tt.notExpected)
 			}
@@ -614,41 +695,32 @@ func TestGetLaunchCommandMapsApprovalModes(t *testing.T) {
 	}
 }
 
-func TestAppendWorkspaceTrustFlagCoversLiteralAndResolvedPaths(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("symlink creation needs extra privileges on Windows")
-	}
-	base := canonicalTempDir(t)
-	target := filepath.Join(base, "real")
-	if err := os.Mkdir(target, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	link := filepath.Join(base, "link")
-	if err := os.Symlink(target, link); err != nil {
-		t.Fatal(err)
-	}
-
-	var cmd []string
-	appendWorkspaceTrustFlag(&cmd, link)
-	want := []string{
-		"-c",
-		`projects={'` + link + `'={trust_level="trusted"},'` + target + `'={trust_level="trusted"}}`,
-	}
-	if !reflect.DeepEqual(cmd, want) {
-		t.Fatalf("trust flag\nwant: %#v\n got: %#v", want, cmd)
-	}
-
-	cmd = nil
-	appendWorkspaceTrustFlag(&cmd, target)
-	want = []string{"-c", `projects={'` + target + `'={trust_level="trusted"}}`}
-	if !reflect.DeepEqual(cmd, want) {
-		t.Fatalf("canonical-path trust flag\nwant: %#v\n got: %#v", want, cmd)
-	}
-
-	cmd = nil
-	appendWorkspaceTrustFlag(&cmd, "   ")
-	if cmd != nil {
-		t.Fatalf("blank workspace produced %#v, want no flag", cmd)
+func TestLocalCodexTrustOnLaunchAndResume(t *testing.T) {
+	plugin := &Plugin{resolvedBinary: "codex"}
+	dir := t.TempDir()
+	for _, mode := range []ports.PermissionMode{"", ports.PermissionModeDefault, "unknown", ports.PermissionModeAuto, ports.PermissionModeAcceptEdits} {
+		launch, err := plugin.GetLaunchCommand(t.Context(), ports.LaunchConfig{WorkspacePath: dir, Permissions: mode})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resume, ok, err := plugin.GetRestoreCommand(t.Context(), ports.RestoreConfig{Permissions: mode, Session: ports.SessionRef{WorkspacePath: dir, Metadata: map[string]string{ports.MetadataKeyAgentSessionID: "thread"}}})
+		if err != nil || !ok {
+			t.Fatalf("restore: ok=%v err=%v", ok, err)
+		}
+		for _, cmd := range [][]string{launch, resume} {
+			for _, arg := range cmd {
+				if strings.HasPrefix(arg, "--dangerously-") || strings.HasPrefix(arg, "projects=") || strings.Contains(arg, "trust_level") || arg == "--sandbox" {
+					t.Errorf("%q unexpected override %q", mode, arg)
+				}
+			}
+			if !containsSubsequence(cmd, sessionHookFlags(t, mode)) {
+				t.Fatalf("missing session hooks for %q", mode)
+			}
+			permissionHook := strings.Contains(strings.Join(cmd, " "), "hooks.PermissionRequest=")
+			if permissionHook != (mode != ports.PermissionModeAuto) {
+				t.Errorf("%q unexpected PermissionRequest hook presence: %v", mode, permissionHook)
+			}
+		}
 	}
 }
 
@@ -901,16 +973,14 @@ func TestGetRestoreCommandReadsAgentSessionID(t *testing.T) {
 		"resume",
 		"-c", "check_for_update_on_startup=false",
 		"-c", "notice.hide_rate_limit_model_nudge=true",
-		"--dangerously-bypass-hook-trust",
 		"--ask-for-approval", "on-request",
 		"-c", `approvals_reviewer="auto_review"`,
 	}
-	want = append(want, sessionHookFlags(t)...)
+	want = append(want, sessionHookFlags(t, ports.PermissionModeAuto)...)
 	if runtime.GOOS == "windows" {
 		want = append(want, "--no-alt-screen")
 	}
 	want = append(want,
-		"-c", `projects={`+codexTOMLConfigString(workspace)+`={trust_level="trusted"}}`,
 		"-c", "model_instructions_file="+systemFile,
 		"thread-123",
 		"--", "continue from AO",
@@ -1123,7 +1193,7 @@ func TestDoctorLaunchProbesMirrorLaunchFlags(t *testing.T) {
 	if len(probes) != 2 {
 		t.Fatalf("probes = %d, want 2", len(probes))
 	}
-	if !reflect.DeepEqual(probes[0], []string{"--dangerously-bypass-hook-trust", "--version"}) {
+	if !reflect.DeepEqual(probes[0], []string{"--version"}) {
 		t.Fatalf("flag probe = %#v", probes[0])
 	}
 	override := probes[1]
@@ -1131,10 +1201,12 @@ func TestDoctorLaunchProbesMirrorLaunchFlags(t *testing.T) {
 		t.Fatalf("override probe must ride `features list`, got %#v", override)
 	}
 	joined := strings.Join(override, " ")
+	if strings.Contains(joined, "projects=") || strings.Contains(joined, "--dangerously-") {
+		t.Fatal("doctor must not grant trust")
+	}
 	for _, want := range []string{
 		"hooks.SessionStart=", "hooks.UserPromptSubmit=", "hooks.PermissionRequest=", "hooks.PostToolUse=", "hooks.SubagentStart=", "hooks.SubagentStop=", "hooks.Stop=",
 		"notice.hide_rate_limit_model_nudge=true",
-		`projects={`,
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("override probe missing %q in %s", want, joined)
