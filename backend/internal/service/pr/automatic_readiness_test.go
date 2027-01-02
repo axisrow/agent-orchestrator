@@ -29,8 +29,20 @@ func (v syntheticReviewApprovalVerifier) VerifyReviewApproval(ctx context.Contex
 // nonetheless fail closed if an adapter presents a newer nonpassing receipt.
 type automaticRecheckStore struct {
 	actionStore
-	newer *domain.QARun
-	off   bool
+	newer    *domain.QARun
+	off      bool
+	unmapped bool
+}
+
+// SQLite requires a real session foreign key for a tracked PR. Simulate an
+// adapter returning an unmapped association at the read boundary, never by
+// creating an invalid persisted PR row or weakening the database constraint.
+func (s automaticRecheckStore) GetPR(ctx context.Context, url string) (domain.PullRequest, bool, error) {
+	pr, ok, err := s.actionStore.GetPR(ctx, url)
+	if s.unmapped {
+		pr.SessionID = ""
+	}
+	return pr, ok, err
 }
 
 func (s automaticRecheckStore) ListQARunsBySession(ctx context.Context, id domain.SessionID) ([]domain.QARun, error) {
@@ -115,9 +127,6 @@ func TestEvaluateAutomaticMergeChecks(t *testing.T) {
 				t.Fatal(err)
 			}
 			pr.SessionID = worker.ID
-			if tc.qa == "unmapped" {
-				pr.SessionID = ""
-			}
 			if err := store.WriteSCMObservation(ctx, pr, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
 				t.Fatal(err)
 			}
@@ -223,12 +232,22 @@ func TestEvaluateAutomaticMergeChecks(t *testing.T) {
 			verifiers := AutomaticCheckVerifiers{QA: verifier, Review: reviewVerifier}
 			writer := &fakeActionWriter{}
 			lifecycle := &fakeActionLifecycle{}
-			svc := NewActionService(ActionDeps{Store: store, Reader: scm, Merger: scm, MergeWriter: writer,
+			var gateStore actionStore = store
+			manualPR := pr
+			if tc.qa == "unmapped" {
+				persisted, ok, err := store.GetPR(ctx, pr.URL)
+				if err != nil || !ok || persisted.SessionID != worker.ID {
+					t.Fatalf("fixture must preserve actual SQLite ownership: %v %v %v", persisted.SessionID, ok, err)
+				}
+				gateStore = automaticRecheckStore{actionStore: store, unmapped: true}
+				manualPR.SessionID = ""
+			}
+			svc := NewActionService(ActionDeps{Store: gateStore, Reader: scm, Merger: scm, MergeWriter: writer,
 				Lifecycle: lifecycle, Clock: func() time.Time { return now }})
 			// The separate automatic check must not silently change the legacy
 			// manual policy, which intentionally permits these three cases.
 			if tc.qa == "off" || tc.qa == "unmapped" || tc.qa == "unverified" {
-				if err := svc.requirePassedQA(ctx, pr, pr.HeadSHA); err != nil {
+				if err := svc.requirePassedQA(ctx, manualPR, pr.HeadSHA); err != nil {
 					t.Fatalf("manual QA behavior changed: %v", err)
 				}
 			}
@@ -240,6 +259,9 @@ func TestEvaluateAutomaticMergeChecks(t *testing.T) {
 				if check.State != tc.want[i] || check.Reason == "" {
 					t.Fatalf("check %d: %+v want %s", i, check, tc.want[i])
 				}
+			}
+			if tc.qa == "unmapped" && result.Checks[2].Reason != "qa_pass_required_worker_unmapped" {
+				t.Fatalf("missing adapter association must fail closed: %+v", result.Checks[2])
 			}
 			if tc.name == "verified" || tc.name == "direct provider timestamp unset" {
 				if result.Subject.ProviderPRID != pr.ProviderID || result.Subject.HeadSHA != pr.HeadSHA ||

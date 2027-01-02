@@ -126,8 +126,9 @@ func (s *ActionService) EvaluateAutomaticMergeChecks(ctx context.Context, reques
 	default:
 		result.Checks = append(result.Checks, checkResult(checkSCM, domain.WorkflowCheckPass, "scm_verified"))
 	}
-	result.Checks = append(result.Checks, independentReviewCheck(ctx, result.Subject, fresh, review, s.clock(), verifiers.Review))
-	result.Checks = append(result.Checks, s.independentQACheck(ctx, tracked, result.Subject.HeadSHA, verifiers.QA))
+	result.Checks = append(result.Checks,
+		independentReviewCheck(ctx, result.Subject, fresh, review, s.clock(), verifiers.Review),
+		s.independentQACheck(ctx, tracked, result.Subject.HeadSHA, verifiers.QA))
 	return result
 }
 
@@ -221,8 +222,8 @@ func (s *ActionService) independentQACheck(ctx context.Context, tracked domain.P
 			return blocked("qa_pass_required_evidence_unverified")
 		}
 		if latest == nil || run.CreatedAt.After(latest.CreatedAt) {
-			copy := run
-			latest, ambiguous = &copy, false
+			candidate := run
+			latest, ambiguous = &candidate, false
 		} else if run.CreatedAt.Equal(latest.CreatedAt) && run.ID != latest.ID {
 			ambiguous = true
 		}
