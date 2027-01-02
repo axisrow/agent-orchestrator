@@ -36,3 +36,19 @@ func TestProgressNoticeFailureIsIsolated(t *testing.T) {
 		t.Fatalf("err=%v notified=%q", err, st.created.SessionID)
 	}
 }
+
+func TestProgressStampedConfirmationRetry(t *testing.T) {
+	at := time.Unix(100, 0).UTC()
+	session := domain.SessionRecord{ID: "worker", ProjectID: "project"}
+	event := domain.ProgressEvent{Stage: "finish", Result: "verified"}
+	input := CreateInput{State: domain.ReportCheckpoint, Note: event.Note(), RequestID: "retry"}
+	event.VerifiedAt = &at
+	stored := domain.ReportRecord{SessionID: session.ID, ProjectID: session.ProjectID, State: input.State, Note: event.Note(), CreatedAt: at.Add(time.Minute)}
+	if got, err := reportReplay(stored, session, input, 0); err != nil || got.Note != stored.Note {
+		t.Fatalf("retry lost original stamp: %+v, %v", got, err)
+	}
+	input.Note = domain.ProgressEvent{Stage: "finish", Result: "different"}.Note()
+	if _, err := reportReplay(stored, session, input, 0); err == nil {
+		t.Fatal("accepted different evidence on retry")
+	}
+}

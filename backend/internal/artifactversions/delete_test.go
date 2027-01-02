@@ -318,3 +318,30 @@ func TestArchivedReportSurvivesVersionExpiry(t *testing.T) {
 		}
 	}
 }
+
+func TestDeleteSessionRefusesRedirectedArtifactsParent(t *testing.T) {
+	h := newHarness(t)
+	h.write("report.html", "original")
+	h.tick()
+	h.tick()
+
+	parent := filepath.Dir(h.dir)
+	if err := os.Rename(parent, parent+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	other := t.TempDir()
+	if err := os.Symlink(other, parent); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	h.write("report.html", "unrelated")
+
+	if err := h.cap.DeleteSession(h.ctx, h.sess.ID); err == nil {
+		t.Error("DeleteSession accepted a redirected artifacts parent")
+	}
+	if got, err := os.ReadFile(filepath.Join(other, string(h.sess.ID), "report.html")); err != nil || string(got) != "unrelated" {
+		t.Errorf("unrelated report = %q, err = %v", got, err)
+	}
+	if vs := h.versions("report.html"); len(vs) != 1 {
+		t.Errorf("versions after refused delete = %d, want 1", len(vs))
+	}
+}

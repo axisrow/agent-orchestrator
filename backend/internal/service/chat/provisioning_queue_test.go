@@ -206,6 +206,67 @@ func TestProvisioningSendPiggybacksReportsOnlyOnRecordedTurn(t *testing.T) {
 	}
 }
 
+func TestSendSettlesPiggybackAfterRequestCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		text    string
+		wantErr error
+		want    domain.ReportDeliveryState
+	}{
+		{"accepted", "start", nil, domain.ReportAcknowledged},
+		{"duplicate", "start", nil, domain.ReportPending},
+		{"refused", "changed", domain.ErrClientMessageConflict, domain.ReportPending},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, workerID := openProvisioningStore(t, domain.SessionProvisionReady)
+			ctx := t.Context()
+			now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+			orch, err := st.CreateSession(ctx, domain.SessionRecord{
+				ProjectID: testProject, Kind: domain.KindOrchestrator,
+				Harness: domain.HarnessCodex, Mode: domain.SessionModeChat,
+				ProvisionState: domain.SessionProvisionProvisioning, CreatedAt: now, UpdatedAt: now,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			probe := &probeStore{Store: st}
+			svc := provisioningServiceOver(t, probe, st)
+			svc.SetReportCoordinator(reportsvc.NewCoordinator(reportsvc.CoordinatorDeps{
+				Store: st, Now: func() time.Time { return now },
+			}))
+			msg := ports.ChatUserMessage{Text: "start", Origin: domain.MessageOriginHuman, ClientMessageID: "client-1"}
+			if tc.want == domain.ReportPending {
+				if _, err := svc.Send(ctx, orch.ID, msg); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := st.CreateReport(ctx, domain.ReportRecord{
+				ID: "report", SessionID: workerID, ProjectID: testProject,
+				State: domain.ReportCheckpoint, Note: "saved", CreatedAt: now, AvailableAt: now,
+				DeliveryState: domain.ReportPending, RepeatCount: 1,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			// Disconnect after SQLite decides the turn, before the claim is settled.
+			request, cancel := context.WithCancel(ctx)
+			defer cancel()
+			probe.afterAppend = cancel
+			msg.Text = tc.text
+			_, err = svc.Send(request, orch.ID, msg)
+			if request.Err() == nil || !errors.Is(err, tc.wantErr) {
+				t.Errorf("request = %v, send = %v, want %v", request.Err(), err, tc.wantErr)
+			}
+			got, found, err := st.GetReport(ctx, "report")
+			if err != nil || !found || got.DeliveryAttempts != 1 || got.RecipientSessionID != orch.ID {
+				t.Fatalf("expected one claim for %s, got %+v, found = %v, err = %v", orch.ID, got, found, err)
+			}
+			if got.DeliveryState != tc.want || got.Note != "saved" {
+				t.Fatalf("report state = %s, note = %q, want %s", got.DeliveryState, got.Note, tc.want)
+			}
+		})
+	}
+}
+
 // A batch released by a refused turn is unread work: the next user message
 // carries it (turn-start drain, fork issue #242) and the accepted turn
 // acknowledges it. Nothing suppresses the append — acknowledging a claim

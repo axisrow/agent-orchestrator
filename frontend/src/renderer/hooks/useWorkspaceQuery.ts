@@ -855,6 +855,7 @@ export function useWorkspaceTraySessions() {
 	const cloud = useCloudProjectsQuery();
 	const cloudSessions = useCloudSessionsQuery();
 	const { org, ready } = useCloudOrg();
+	const { baseUrl } = useCloudCp();
 	const queryClient = useQueryClient();
 	const cloudWorkspaces = useMemo(() => {
 		if (!ready || !org?.id || !cloud.data) return [];
@@ -865,11 +866,17 @@ export function useWorkspaceTraySessions() {
 	// menu opened, and subscribing to all sessions would wake the tray on every update.
 	const resolveProject = useCallback(({ cloudOrgId, projectId, sessionId }: TrayOpenSessionTarget) => {
 		// IDs can be reused across sources. Only follow moves inside the original scope.
-		const workspaces = cloudOrgId === null
-			? queryClient.getQueryData<WorkspaceSummary[]>(workspaceQueryKey) ?? []
-			: cloudWorkspaces.filter((workspace) => workspace.cloudOrgId === cloudOrgId);
+		if (cloudOrgId === null) {
+			return sessionDestination(queryClient.getQueryData<WorkspaceSummary[]>(workspaceQueryKey) ?? [], sessionId, projectId);
+		}
+		if (!ready || !cloudOrgId || cloudOrgId !== org?.id) return undefined;
+		// The click can arrive after a poll updates the cache but before React renders it.
+		const projects = queryClient.getQueryData<CloudCpProject[]>([...cloudProjectsQueryKey, baseUrl, cloudOrgId]);
+		const sessions = queryClient.getQueryData<CloudCpSession[]>([...cloudSessionsQueryKey, baseUrl, cloudOrgId]);
+		if (!projects || !sessions) return undefined;
+		const workspaces = projects.map((project) => toCloudWorkspace(project, sessions, cloudOrgId));
 		return sessionDestination(workspaces, sessionId, projectId);
-	}, [queryClient, cloudWorkspaces]);
+	}, [queryClient, baseUrl, org?.id, ready]);
 	const data = useMemo(() => {
 		if (local.data === undefined) return undefined;
 		return cloudEntries.length === 0 ? local.data : [...local.data, ...cloudEntries];

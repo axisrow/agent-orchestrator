@@ -50,7 +50,8 @@ async function openAgentManagement(label: string) {
 	await userEvent.click(await screen.findByLabelText(label));
 	const action = screen.queryByRole("menuitem", { name: /^Manage agents(?:…)?$/ }) ?? screen.getByRole("option", { name: /^Manage agents(?:…)?$/ });
 	await userEvent.click(action);
-	await screen.findByRole("textbox", { name: "Search harnesses" });
+	// The focused harness detail may open before the transient list search renders.
+	await screen.findByRole("tab", { name: "Account" });
 }
 
 function requireCodexLogin(client?: QueryClient) {
