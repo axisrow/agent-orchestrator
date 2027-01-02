@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -164,6 +165,8 @@ type Config struct {
 	// before any session or agent starts. Changing it is a deliberate operator
 	// action, never a runtime fallback.
 	HostRole domain.HostRole
+	// RuntimeBackend is the immutable operator-selected backend for new TUI sessions.
+	RuntimeBackend RuntimeBackend
 	// AllowedOrigins are the browser origins granted CORS read access (see
 	// DefaultAllowedOrigins). Overridden by AO_ALLOWED_ORIGINS.
 	AllowedOrigins []string
@@ -332,6 +335,12 @@ func Load() (Config, error) {
 		}
 		cfg.ShutdownTimeout = d
 	}
+
+	backend, err := ResolveRuntimeBackend(runtime.GOOS, RuntimeBackend(os.Getenv("AO_RUNTIME_BACKEND")))
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.RuntimeBackend = backend
 
 	if raw := os.Getenv("AO_AGENT"); raw != "" {
 		cfg.Agent = raw

@@ -1,5 +1,5 @@
-// Package qa starts QA acceptance passes for a worker's approved PR head and
-// records their reports.
+// Package qa starts QA acceptance passes for an eligible worker PR head and
+// records their reports independently of code review.
 package qa
 
 import (
@@ -29,10 +29,11 @@ var (
 
 // Reasons recorded on a pass that ended without a report.
 const (
-	FailureLaunchFailed      = "launch_failed"
-	FailureLaunchInterrupted = "launch_interrupted"
-	FailureQASessionEnded    = "qa_session_ended"
-	FailureSuperseded        = "superseded by a newer commit"
+	FailureLaunchFailed       = "launch_failed"
+	FailureLaunchInterrupted  = "launch_interrupted"
+	FailureQASessionEnded     = "qa_session_ended"
+	FailureSuperseded         = "superseded by a newer commit"
+	FailureEligibilityChanged = "eligibility_changed"
 )
 
 // ReasonRepeatByHand is the gate reason when a person may repeat a pass that
@@ -53,7 +54,6 @@ func (e *GateError) Unwrap() error { return ErrQAGateClosed }
 type Store interface {
 	GetSession(ctx context.Context, id domain.SessionID) (domain.SessionRecord, bool, error)
 	ListPRsBySession(ctx context.Context, id domain.SessionID) ([]domain.PullRequest, error)
-	ListReviewRunsBySession(ctx context.Context, id domain.SessionID) ([]domain.ReviewRun, error)
 	InsertQARun(ctx context.Context, run domain.QARun) error
 	GetQARun(ctx context.Context, id string) (domain.QARun, bool, error)
 	ListQARunsBySession(ctx context.Context, id domain.SessionID) ([]domain.QARun, error)
@@ -165,6 +165,8 @@ type evaluation struct {
 
 // List returns the worker's QA state without starting anything.
 func (s *Service) List(ctx context.Context, workerID domain.SessionID) (SessionQA, error) {
+	unlock := s.lockWorker(workerID)
+	defer unlock()
 	eval, err := s.evaluate(ctx, workerID)
 	if err != nil {
 		return SessionQA{}, err
@@ -173,12 +175,34 @@ func (s *Service) List(ctx context.Context, workerID domain.SessionID) (SessionQ
 }
 
 // Trigger starts one pass for a PR's current head when the gate is open, and
-// otherwise returns ErrQAGateClosed. The gate reuses the review planner: a
-// pass needs an actual approval of exactly the current commit, so nothing
-// starts while the review loop is still running or requesting changes.
+// otherwise returns ErrQAGateClosed. QA and code review judge the same
+// immutable head independently; neither verdict grants the other's authority.
 func (s *Service) Trigger(ctx context.Context, workerID domain.SessionID, prURL string, source domain.ReviewTriggerSource) (TriggerResult, error) {
 	unlock := s.lockWorker(workerID)
 	defer unlock()
+	return s.triggerLocked(ctx, workerID, prURL, source)
+}
+
+// TriggerAvailable is the coordinator-only nonblocking entry. If the existing
+// worker lock is held (including by a manual trigger), no admission is
+// attempted. A false second result tells the coordinator to retain its hint.
+func (s *Service) TriggerAvailable(ctx context.Context, workerID domain.SessionID, prURL string) (TriggerResult, bool, error) {
+	if ctx.Err() != nil {
+		return TriggerResult{}, true, ctx.Err()
+	}
+	lock := s.workerMutex(workerID)
+	if !lock.TryLock() {
+		return TriggerResult{}, false, nil
+	}
+	defer lock.Unlock()
+	if ctx.Err() != nil {
+		return TriggerResult{}, true, ctx.Err()
+	}
+	res, err := s.triggerLocked(ctx, workerID, prURL, domain.ReviewTriggerAuto)
+	return res, true, err
+}
+
+func (s *Service) triggerLocked(ctx context.Context, workerID domain.SessionID, prURL string, source domain.ReviewTriggerSource) (TriggerResult, error) {
 	eval, err := s.evaluate(ctx, workerID)
 	if err != nil {
 		return TriggerResult{}, err
@@ -218,6 +242,13 @@ func (s *Service) Trigger(ctx context.Context, workerID domain.SessionID, prURL 
 		}
 		return closed, &GateError{Reason: reason}
 	}
+	if !implementationWorker(eval.worker, workerID) {
+		return closed, &GateError{Reason: qacore.QAReasonIneligible}
+	}
+	observed, ok := exactObservedPR(eval.prs, workerID, state.PRURL, state.TargetSHA)
+	if !ok {
+		return closed, &GateError{Reason: qacore.QAReasonIneligible}
+	}
 	if eval.worker.IsTerminated {
 		return closed, &GateError{Reason: "terminated"}
 	}
@@ -234,6 +265,11 @@ func (s *Service) Trigger(ctx context.Context, workerID domain.SessionID, prURL 
 	if !available {
 		return closed, &GateError{Reason: ReasonSHAUnavailable}
 	}
+	// The checkout availability probe may outlive an SCM observation or a
+	// project/session policy update. Do not reserve yesterday's target.
+	if err := s.checkLaunchTarget(ctx, eval.worker, observed, source); err != nil {
+		return closed, err
+	}
 	run := domain.QARun{
 		ID: s.newID(), SessionID: workerID, PRURL: state.PRURL, TargetSHA: state.TargetSHA,
 		TriggerSource: source, Status: domain.ReviewRunRunning, CreatedAt: s.clock(),
@@ -242,7 +278,25 @@ func (s *Service) Trigger(ctx context.Context, workerID domain.SessionID, prURL 
 		if !errors.Is(err, domain.ErrDuplicateQARun) {
 			return closed, err
 		}
-		return existingResult(closed, eval.runs, state)
+		// Another admission can win the durable unique-head reservation.
+		// Re-read its actual state instead of launching a second QA worker.
+		runs, readErr := s.store.ListQARunsBySession(ctx, workerID)
+		if readErr != nil {
+			return closed, readErr
+		}
+		return existingResult(closed, runs, state)
+	}
+	// Re-read after the reservation as the observer is independent of this
+	// worker mutex. The reservation does not authorize stale launch work.
+	if err := s.checkLaunchTarget(ctx, eval.worker, observed, source); err != nil {
+		reason := FailureEligibilityChanged
+		if errors.Is(err, ErrQAStale) {
+			reason = FailureSuperseded
+		}
+		if _, failErr := s.store.FailQARun(ctx, run.ID, reason, s.clock()); failErr != nil {
+			return closed, errors.Join(err, failErr)
+		}
+		return closed, err
 	}
 	sessionID, err := s.launcher.Launch(ctx, run)
 	if err != nil {
@@ -251,9 +305,19 @@ func (s *Service) Trigger(ctx context.Context, workerID domain.SessionID, prURL 
 		closed.PR.Run = &run
 		return closed, fmt.Errorf("launch QA worker for run %s: %w", run.ID, err)
 	}
+	if sessionID == "" || sessionID == workerID {
+		if _, failErr := s.store.FailQARun(ctx, run.ID, FailureLaunchFailed, s.clock()); failErr != nil {
+			return closed, failErr
+		}
+		return closed, fmt.Errorf("%w: QA launcher returned no distinct session", ErrQAInvalid)
+	}
 	run.QASessionID = sessionID
-	if _, err := s.store.SetQARunSession(ctx, run.ID, sessionID); err != nil {
+	linked, err := s.store.SetQARunSession(ctx, run.ID, sessionID)
+	if err != nil {
 		return closed, fmt.Errorf("record the QA session of run %s: %w", run.ID, err)
+	}
+	if !linked {
+		return closed, fmt.Errorf("%w: QA session link no longer running", ErrQAConflict)
 	}
 	state.Run, state.Reason, state.CanStart, state.AutoStart = &run, qacore.QAReasonRunExists, false, false
 	return TriggerResult{Mode: eval.mode, PR: state, Run: run, Created: true}, nil
@@ -279,12 +343,22 @@ func (s *Service) Submit(ctx context.Context, workerID domain.SessionID, runID, 
 	if run.PRURL != prURL || run.TargetSHA != targetSHA {
 		return run, fmt.Errorf("%w: run %s is for %s at %s", ErrQAInvalid, runID, run.PRURL, run.TargetSHA)
 	}
-	prs, err := s.store.ListPRsBySession(ctx, workerID)
+	worker, observed, err := s.currentEligibleTarget(ctx, workerID, prURL, targetSHA)
 	if err != nil {
 		return run, err
 	}
-	if headOf(prs, prURL) != targetSHA {
-		return run, fmt.Errorf("%w: run %s tests %s at %s", ErrQAStale, runID, prURL, targetSHA)
+	// This is a linked-session/project consistency check, not caller
+	// authentication. The report authority is still established separately.
+	if run.QASessionID == "" || run.QASessionID == workerID {
+		return run, fmt.Errorf("%w: QA run has no distinct linked session", ErrQAInvalid)
+	}
+	qaSession, found, err := s.store.GetSession(ctx, run.QASessionID)
+	if err != nil {
+		return run, err
+	}
+	if !found || qaSession.ID != run.QASessionID || qaSession.ProjectID != worker.ProjectID ||
+		qaSession.Kind != domain.KindWorker || !qaSession.ReviewOnly || qaSession.Metadata.TaskRole != domain.TaskRoleQA {
+		return run, fmt.Errorf("%w: linked session is not a review-only QA worker in the implementation project", ErrQAInvalid)
 	}
 	verdict := domain.ReportVerdict(scenarios)
 	recorded, err := s.store.CompleteQARun(ctx, runID, verdict, scenarios, s.clock())
@@ -292,15 +366,31 @@ func (s *Service) Submit(ctx context.Context, workerID domain.SessionID, runID, 
 		return run, err
 	}
 	if !recorded {
-		current, _, _ := s.store.GetQARun(ctx, runID)
-		if current.Status == domain.ReviewRunComplete && current.Verdict == verdict && slices.Equal(current.Scenarios, scenarios) {
-			return current, nil
+		current, found, readErr := s.store.GetQARun(ctx, runID)
+		if readErr != nil {
+			return run, readErr
+		}
+		if found && current.Status == domain.ReviewRunComplete && current.Verdict == verdict && slices.Equal(current.Scenarios, scenarios) {
+			return current, s.confirmSubmitTarget(ctx, worker, observed)
 		}
 		return current, fmt.Errorf("%w: run %s is %s", ErrQAConflict, runID, current.Status)
 	}
 	endedAt := s.clock()
 	run.Status, run.Verdict, run.Scenarios, run.EndedAt = domain.ReviewRunComplete, verdict, scenarios, &endedAt
-	return run, nil
+	// A head change after the result CAS leaves historical evidence for the
+	// old commit, not a successful report for the new current target.
+	return run, s.confirmSubmitTarget(ctx, worker, observed)
+}
+
+func (s *Service) confirmSubmitTarget(ctx context.Context, previous domain.SessionRecord, previousPR domain.PullRequest) error {
+	worker, pr, err := s.currentEligibleTarget(ctx, previous.ID, previousPR.URL, previousPR.HeadSHA)
+	if err != nil {
+		return err
+	}
+	if worker.ProjectID != previous.ProjectID || !sameObservedTarget(previousPR, pr) {
+		return ErrQAStale
+	}
+	return nil
 }
 
 // ReconcileOrphans ends every running pass that can no longer get a report:
@@ -315,6 +405,37 @@ func (s *Service) ReconcileOrphans(ctx context.Context) error {
 	}
 	_, err = s.reconcileRuns(ctx, runs)
 	return err
+}
+
+// ReconcileAvailableOrphans applies the same orphan proof only under an
+// immediately available worker lock. A busy manual or automatic launch may
+// still link its reservation; it is skipped, never judged interrupted. The
+// caller retries skipped workers on completion or the next ordinary sweep.
+func (s *Service) ReconcileAvailableOrphans(ctx context.Context) (bool, error) {
+	runs, err := s.store.ListRunningQARuns(ctx)
+	if err != nil {
+		return false, err
+	}
+	skipped := false
+	for _, run := range runs {
+		if ctx.Err() != nil {
+			return skipped, ctx.Err()
+		}
+		if run.Status != domain.ReviewRunRunning {
+			continue
+		}
+		lock := s.workerMutex(run.SessionID)
+		if !lock.TryLock() {
+			skipped = true
+			continue
+		}
+		_, err := s.endOrphans(ctx, []domain.QARun{run})
+		lock.Unlock()
+		if err != nil {
+			return skipped, err
+		}
+	}
+	return skipped, nil
 }
 
 // reconcileRuns ends the orphaned passes among runs. It takes each worker's
@@ -389,9 +510,8 @@ func (s *Service) evaluate(ctx context.Context, workerID domain.SessionID) (eval
 	if eval.prs, err = s.store.ListPRsBySession(ctx, workerID); err != nil {
 		return eval, err
 	}
-	reviews, err := s.store.ListReviewRunsBySession(ctx, workerID)
-	if err != nil {
-		return eval, err
+	if !ownedPRs(eval.prs, workerID) {
+		return eval, fmt.Errorf("%w: PR observation belongs to another worker", ErrQAInvalid)
 	}
 	if eval.runs, err = s.store.ListQARunsBySession(ctx, workerID); err != nil {
 		return eval, err
@@ -403,25 +523,148 @@ func (s *Service) evaluate(ctx context.Context, workerID domain.SessionID) (eval
 	if s.mode != nil {
 		eval.mode = s.mode.QAMode(ctx, worker)
 	}
-	eval.states = qacore.Plan(eval.mode, eval.prs, reviews, eval.runs)
+	eval.states = qacore.Plan(eval.mode, eval.prs, nil, eval.runs)
+	for i := range eval.states {
+		state := &eval.states[i]
+		if _, ok := exactObservedPR(eval.prs, workerID, state.PRURL, state.TargetSHA); !ok &&
+			(state.CanStart || state.AutoStart) {
+			state.CanStart, state.AutoStart, state.Reason = false, false, qacore.QAReasonIneligible
+		}
+	}
 	return eval, nil
+}
+
+// implementationWorker excludes standalone/review-only and QA sessions from
+// initiating nested implementation acceptance.
+func implementationWorker(worker domain.SessionRecord, workerID domain.SessionID) bool {
+	return worker.ID == workerID && worker.ProjectID != "" && worker.Kind == domain.KindWorker &&
+		!worker.ReviewOnly && worker.Metadata.TaskRole != domain.TaskRoleQA
+}
+
+func ownedPRs(prs []domain.PullRequest, workerID domain.SessionID) bool {
+	for _, pr := range prs {
+		if pr.SessionID != workerID {
+			return false
+		}
+	}
+	return true
+}
+
+// exactObservedPR requires a durable, provider-observed PR identity and a
+// successful observer freshness cursor. Legacy weak PR rows or a first write
+// before TouchPRSeen are not current launch authority; recovery can retry.
+// There is deliberately no invented TTL or ordering between ObservedAt and
+// LastSeenAt (the observer captures those clocks at different points).
+func exactObservedPR(prs []domain.PullRequest, workerID domain.SessionID, prURL, sha string) (domain.PullRequest, bool) {
+	var found domain.PullRequest
+	count := 0
+	for _, pr := range prs {
+		if pr.URL != prURL {
+			continue
+		}
+		count++
+		found = pr
+	}
+	if count != 1 || found.SessionID != workerID || found.HeadSHA != sha ||
+		found.Number <= 0 || strings.TrimSpace(found.Provider) == "" ||
+		strings.TrimSpace(found.Host) == "" || strings.TrimSpace(found.Repo) == "" ||
+		strings.TrimSpace(found.ProviderID) == "" || found.LastSeenAt.IsZero() {
+		return domain.PullRequest{}, false
+	}
+	return found, true
+}
+
+func sameObservedTarget(before, after domain.PullRequest) bool {
+	return before.URL == after.URL && before.SessionID == after.SessionID &&
+		before.Provider == after.Provider && before.Host == after.Host &&
+		before.Repo == after.Repo && before.ProviderID == after.ProviderID &&
+		before.Number == after.Number && before.HeadSHA == after.HeadSHA &&
+		before.BaseSHA == after.BaseSHA && !after.LastSeenAt.Before(before.LastSeenAt) &&
+		!after.ObservedAt.Before(before.ObservedAt)
+}
+
+// currentEligibleTarget checks the latest stored PR facts, without any review
+// verdict or QA-run prerequisite. ModeManual with no runs asks the shared
+// planner only for current target eligibility.
+func (s *Service) currentEligibleTarget(ctx context.Context, workerID domain.SessionID, prURL, sha string) (domain.SessionRecord, domain.PullRequest, error) {
+	worker, found, err := s.store.GetSession(ctx, workerID)
+	if err != nil {
+		return worker, domain.PullRequest{}, err
+	}
+	if !found {
+		return worker, domain.PullRequest{}, ErrQANotFound
+	}
+	if !implementationWorker(worker, workerID) {
+		return worker, domain.PullRequest{}, &GateError{Reason: qacore.QAReasonIneligible}
+	}
+	prs, err := s.store.ListPRsBySession(ctx, workerID)
+	if err != nil {
+		return worker, domain.PullRequest{}, err
+	}
+	if !ownedPRs(prs, workerID) {
+		return worker, domain.PullRequest{}, fmt.Errorf("%w: PR observation belongs to another worker", ErrQAInvalid)
+	}
+	state, err := pickPR(qacore.Plan(qacore.ModeManual, prs, nil, nil), prURL)
+	if err != nil || state.TargetSHA != sha {
+		return worker, domain.PullRequest{}, ErrQAStale
+	}
+	pr, ok := exactObservedPR(prs, workerID, prURL, sha)
+	if !state.CanStart || !ok {
+		return worker, domain.PullRequest{}, &GateError{Reason: qacore.QAReasonIneligible}
+	}
+	return worker, pr, nil
+}
+
+func (s *Service) checkLaunchTarget(ctx context.Context, previous domain.SessionRecord, observed domain.PullRequest, source domain.ReviewTriggerSource) error {
+	worker, pr, err := s.currentEligibleTarget(ctx, previous.ID, observed.URL, observed.HeadSHA)
+	if err != nil {
+		return err
+	}
+	if worker.ProjectID != previous.ProjectID || worker.Metadata.WorkspacePath != previous.Metadata.WorkspacePath ||
+		worker.Metadata.Branch != previous.Metadata.Branch || !sameObservedTarget(observed, pr) {
+		return ErrQAStale
+	}
+	if worker.IsTerminated {
+		return &GateError{Reason: "terminated"}
+	}
+	mode := qacore.ModeOff
+	if s.mode != nil {
+		mode = s.mode.QAMode(ctx, worker)
+	}
+	if mode != qacore.ModeManual && mode != qacore.ModeAuto ||
+		source == domain.ReviewTriggerAuto && mode != qacore.ModeAuto {
+		return &GateError{Reason: qacore.QAReasonDisabled}
+	}
+	return nil
 }
 
 // retireStale ends a running pass whose PR has a new head.
 func (s *Service) retireStale(ctx context.Context, prs []domain.PullRequest, runs []domain.QARun) error {
 	for i, run := range runs {
-		if run.Status != domain.ReviewRunRunning || headOf(prs, run.PRURL) == "" || headOf(prs, run.PRURL) == run.TargetSHA {
+		head := headOf(prs, run.PRURL)
+		// A malformed, case-aliased, ambiguous, or weak observation is not
+		// evidence that an active QA pass has been superseded. A genuine
+		// canonical different head invalidates it even if the new PR is
+		// draft or conflicted and therefore cannot start another pass.
+		if run.Status != domain.ReviewRunRunning || !qacore.ValidImmutableHead(head) ||
+			strings.EqualFold(head, run.TargetSHA) {
 			continue
 		}
-		if _, err := s.store.FailQARun(ctx, run.ID, FailureSuperseded, s.clock()); err != nil {
+		if _, ok := exactObservedPR(prs, run.SessionID, run.PRURL, head); !ok {
+			continue
+		}
+		applied, err := s.store.FailQARun(ctx, run.ID, FailureSuperseded, s.clock())
+		if err != nil {
 			return err
 		}
-		runs[i].Status, runs[i].FailureReason = domain.ReviewRunFailed, FailureSuperseded
+		if applied {
+			runs[i].Status, runs[i].FailureReason = domain.ReviewRunFailed, FailureSuperseded
+		}
 	}
 	return nil
 }
 
-func (s *Service) lockWorker(id domain.SessionID) func() {
+func (s *Service) workerMutex(id domain.SessionID) *sync.Mutex {
 	s.mu.Lock()
 	if s.locks == nil {
 		s.locks = make(map[domain.SessionID]*sync.Mutex)
@@ -432,6 +675,11 @@ func (s *Service) lockWorker(id domain.SessionID) func() {
 		s.locks[id] = lock
 	}
 	s.mu.Unlock()
+	return lock
+}
+
+func (s *Service) lockWorker(id domain.SessionID) func() {
+	lock := s.workerMutex(id)
 	lock.Lock()
 	return lock.Unlock
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
@@ -399,6 +400,34 @@ func (s *Store) UpdateSession(ctx context.Context, rec domain.SessionRecord) err
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	return s.qw.UpdateSession(ctx, recordToUpdate(rec))
+}
+
+// RetainUnconfirmedSpawnOwner records the exact possible owner returned by a
+// successful Create after teardown could not be confirmed. It is not a launch
+// completion or liveness receipt, and cannot overwrite a newer owner.
+func (s *Store) RetainUnconfirmedSpawnOwner(ctx context.Context, rec domain.SessionRecord, metadata domain.SessionMetadata) (bool, error) {
+	if rec.ID == "" || rec.CreatedAt.IsZero() || rec.IsTerminated ||
+		domain.NormalizeSessionMode(rec.Mode) != domain.SessionModeTUI ||
+		strings.TrimSpace(metadata.RuntimeHandleID) == "" ||
+		strings.TrimSpace(metadata.RuntimeLaunchID) == "" ||
+		strings.TrimSpace(metadata.WorkspacePath) == "" {
+		return false, nil
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	rows, err := s.qw.RetainUnconfirmedSpawnOwner(ctx, gen.RetainUnconfirmedSpawnOwnerParams{
+		Branch:            metadata.Branch,
+		WorkspacePath:     metadata.WorkspacePath,
+		WorkspaceRepoPath: metadata.WorkspaceRepoPath,
+		RuntimeHandleID:   metadata.RuntimeHandleID,
+		RuntimeLaunchID:   metadata.RuntimeLaunchID,
+		ID:                rec.ID,
+		CreatedAt:         rec.CreatedAt,
+	})
+	if err != nil {
+		return false, fmt.Errorf("retain unconfirmed spawn owner %s: %w", rec.ID, err)
+	}
+	return rows > 0, nil
 }
 
 // SetSessionHibernated changes only the durable sleep marker if the caller's

@@ -1322,3 +1322,20 @@ func TestDoctorDeliveryMetricsEmptyAndSilentWithoutDaemon(t *testing.T) {
 		t.Fatalf("checks without daemon = %+v, want silent skip", checks)
 	}
 }
+
+func TestDoctorExplicitNativeRuntime(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("Unix native opt-in")
+	}
+	t.Setenv("AO_RUNTIME_BACKEND", "native")
+	c := commandContext{}
+	got := c.checkTerminalRuntime(t.Context())
+	if got.Level != doctorPass || got.Name != "native-pty" {
+		t.Fatalf("check=%+v", got)
+	}
+	t.Setenv("AO_RUNTIME_BACKEND", "typo")
+	got = c.checkTerminalRuntime(t.Context())
+	if got.Level != doctorFail {
+		t.Fatalf("invalid backend=%+v", got)
+	}
+}

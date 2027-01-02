@@ -286,6 +286,7 @@ func NewRootCommand(deps Deps) *cobra.Command {
 	root.AddCommand(newPsCommand(ctx))
 	root.AddCommand(newQACommand(ctx))
 	root.AddCommand(newQuotaCommand(ctx))
+	root.AddCommand(newBatchCommand(ctx))
 
 	return root
 }

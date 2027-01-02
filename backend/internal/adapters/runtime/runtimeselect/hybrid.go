@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strings"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/config"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
@@ -40,8 +41,8 @@ type routedBackend interface {
 type hybridRuntime struct {
 	legacy   routedBackend
 	direct   routedBackend
-	log      *slog.Logger
 	platform string
+	backend  config.RuntimeBackend
 }
 
 var _ Runtime = (*hybridRuntime)(nil)
@@ -53,36 +54,88 @@ var _ ports.RuntimeProcessRootInspector = (*hybridRuntime)(nil)
 var _ ports.SupervisedProcessRecordInspector = (*hybridRuntime)(nil)
 
 func newHybridRuntime(legacy, direct routedBackend, log *slog.Logger, platform string) *hybridRuntime {
+	return newHybridRuntimeWithBackend(legacy, direct, log, platform, config.RuntimeBackendTmux)
+}
+
+func newHybridRuntimeWithBackend(legacy, direct routedBackend, log *slog.Logger, platform string, backend config.RuntimeBackend) *hybridRuntime {
 	if log == nil {
 		log = slog.Default()
 	}
 	if platform == "" {
 		platform = "native"
 	}
-	return &hybridRuntime{legacy: legacy, direct: direct, log: log, platform: platform}
+	log.Debug("terminal backend selected for new sessions", "platform", platform, "backend", backend)
+	return &hybridRuntime{legacy: legacy, direct: direct, platform: platform, backend: backend}
 }
 
-// Create opts only new sessions into the native PTY host. If host startup
-// fails before a handle is returned, tmux remains a compatibility fallback so
-// a host-specific problem does not prevent an agent session from starting.
+// RequiresTmuxForNewSessions exposes the actual immutable runtime selection to
+// the existing session prerequisite gate. It says nothing about old handles.
+func (r *hybridRuntime) RequiresTmuxForNewSessions() bool {
+	return r.backend == config.RuntimeBackendTmux
+}
+
+// Create selects precisely one explicitly configured backend, even on failure.
+// A failed Create can have already applied an external side effect, so trying
+// another backend could create a second terminal for the same session.
 func (r *hybridRuntime) Create(ctx context.Context, cfg ports.RuntimeConfig) (ports.RuntimeHandle, error) {
+	id := string(cfg.SessionID)
+	standalone := domain.ValidStandaloneShellHandle(id)
+	// Worker IDs are project-number pairs; shellterm-1 is a legitimate
+	// worker. Reject malformed shell identities only with explicit shell
+	// capability intent, not from a prefix alone.
+	shellIntent := cfg.StandaloneLifetime != "" ||
+		((cfg.StartOnAttach || cfg.LazyStyledOutput) && strings.HasPrefix(id, "shellterm-"))
+	if IsDirectHandle(id) || (shellIntent && !standalone) {
+		return ports.RuntimeHandle{}, fmt.Errorf("invalid runtime session identity %q", id)
+	}
+	// Standalone/auth shells and native-only launch capabilities are not
+	// ordinary workers. Preserve deferred start and the passive native fence.
+	if r.backend == config.RuntimeBackendNative || standalone || cfg.StartOnAttach || cfg.StandaloneLifetime != "" || cfg.LazyStyledOutput {
+		return r.createDirect(ctx, cfg)
+	}
+	handle, err := r.legacy.Create(ctx, cfg)
+	if err != nil {
+		return handle, fmt.Errorf("%s tmux backend (check ao doctor and tmux availability): %w", r.platform, err)
+	}
+	return handle, nil
+}
+
+// directEffectError preserves all effect and cleanup outcomes, but translates
+// a possible native handle into the same opaque ID that successful creates
+// use. Returning a bare possible handle would route cleanup to tmux.
+type directEffectError struct {
+	err    error
+	effect ports.RuntimeEffectError
+}
+
+func (e directEffectError) Error() string { return e.err.Error() }
+func (e directEffectError) Unwrap() error { return e.err }
+func (e directEffectError) PossibleHandle() ports.RuntimeHandle {
+	return directHandle(e.effect.PossibleHandle())
+}
+func (e directEffectError) EffectOutcome() ports.RuntimeEffectOutcome {
+	return e.effect.EffectOutcome()
+}
+func (e directEffectError) CleanupOutcome() ports.RuntimeCleanupOutcome {
+	return e.effect.CleanupOutcome()
+}
+func directHandle(handle ports.RuntimeHandle) ports.RuntimeHandle {
+	if handle.ID != "" {
+		handle.ID = DirectHandleID(handle.ID)
+	}
+	return handle
+}
+func (r *hybridRuntime) createDirect(ctx context.Context, cfg ports.RuntimeConfig) (ports.RuntimeHandle, error) {
 	handle, err := r.direct.Create(ctx, cfg)
 	if err == nil {
-		handle.ID = directHandlePrefix + handle.ID
-		return handle, nil
+		return directHandle(handle), nil
 	}
-	r.log.Warn(r.platform+" direct PTY host unavailable; falling back to tmux",
-		"session_id", cfg.SessionID,
-		"err", err,
-	)
-	fallback, fallbackErr := r.legacy.Create(ctx, cfg)
-	if fallbackErr != nil {
-		return ports.RuntimeHandle{}, errors.Join(
-			fmt.Errorf("%s direct PTY host: %w", r.platform, err),
-			fmt.Errorf("%s tmux fallback: %w", r.platform, fallbackErr),
-		)
+	wrapped := fmt.Errorf("%s native PTY host: %w", r.platform, err)
+	var effect ports.RuntimeEffectError
+	if errors.As(err, &effect) {
+		return directHandle(handle), directEffectError{err: wrapped, effect: effect}
 	}
-	return fallback, nil
+	return directHandle(handle), wrapped
 }
 
 // CreateNativeContextIfAbsent keeps the existing legacy namespace. Unlike
@@ -237,9 +290,8 @@ func (r *hybridRuntime) Restart(ctx context.Context, handle ports.RuntimeHandle,
 	if err := r.direct.Destroy(ctx, raw); err != nil {
 		return ports.RuntimeHandle{}, err
 	}
-	// Re-enter the normal creation policy so an unavailable replacement host
-	// can still recover the session on tmux and return its unprefixed handle.
-	return r.Create(ctx, cfg)
+	// The old handle owns the backend, irrespective of the boot preference.
+	return r.createDirect(ctx, cfg)
 }
 
 func (r *hybridRuntime) ProcessRootPIDs(ctx context.Context, handle ports.RuntimeHandle) ([]int, error) {
@@ -253,4 +305,28 @@ func (r *hybridRuntime) route(handle ports.RuntimeHandle) (routedBackend, ports.
 		return r.direct, handle
 	}
 	return r.legacy, handle
+}
+
+var _ ports.OwnedRuntimeBirthReader = (*hybridRuntime)(nil)
+
+// ReadOwnedRuntimeBirth routes only an exact direct handle to the optional
+// in-memory receipt reader. The legacy namespace has no such proof.
+func (r *hybridRuntime) ReadOwnedRuntimeBirth(ctx context.Context, ref ports.FencedRuntimeRef) (ports.OwnedRuntimeBirth, bool) {
+	if ctx.Err() != nil || ref.SessionID == "" || ref.Handle.ID != DirectHandleID(string(ref.SessionID)) || ref.Generation == "" {
+		return ports.OwnedRuntimeBirth{}, false
+	}
+	backend, raw := r.route(ref.Handle)
+	reader, ok := backend.(ports.OwnedRuntimeBirthReader)
+	if !ok {
+		return ports.OwnedRuntimeBirth{}, false
+	}
+	persisted := ref.Handle.ID
+	ref.Handle = raw
+	receipt, ok := reader.ReadOwnedRuntimeBirth(ctx, ref)
+	if !ok || ctx.Err() != nil || !receipt.Scope.Valid() || receipt.SessionID != ref.SessionID || receipt.HandleID != raw.ID ||
+		receipt.Generation != ref.Generation || receipt.PID <= 0 || receipt.Address == "" || receipt.Start == "" {
+		return ports.OwnedRuntimeBirth{}, false
+	}
+	receipt.HandleID = persisted
+	return receipt, true
 }
