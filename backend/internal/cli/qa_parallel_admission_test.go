@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -40,8 +41,11 @@ func (l *parallelQALauncher) Launch(ctx context.Context, run domain.QARun) (doma
 	// The older recorder created a plain worker; this fixture creates the
 	// same synthetic link with the actual QA role at insertion.
 	worker, ok, err := l.store.GetSession(ctx, run.SessionID)
-	if err != nil || !ok {
-		return "", fmt.Errorf("fixture QA owner unavailable: %v", err)
+	if err != nil {
+		return "", fmt.Errorf("fixture QA owner unavailable: %w", err)
+	}
+	if !ok {
+		return "", errors.New("fixture QA owner unavailable")
 	}
 	now := time.Now().UTC()
 	rec, err := l.store.CreateSession(ctx, domain.SessionRecord{
