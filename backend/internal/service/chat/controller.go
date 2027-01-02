@@ -2140,6 +2140,7 @@ func (c *Controller) drainLocked(ctx context.Context, allowDispatch bool) error 
 	c.cancelQueuedAt = time.Time{}
 	busy := c.pendingTurnID != ""
 	handoff := c.handoff
+	closing := c.explicitClose
 	c.mu.Unlock()
 
 	if busy {
@@ -2156,7 +2157,10 @@ func (c *Controller) drainLocked(ctx context.Context, allowDispatch bool) error 
 		}
 		allowDispatch = true
 	}
-	if handoff != controllerHandoffNone && handoff != controllerHandoffInterfaceDrain {
+	// An already-read completion can settle during Close or Terminate, but it
+	// cannot promote another durable queued turn into the closing provider.
+	// Close is irreversible for the ACP bridge, even when its stop fails.
+	if closing || (handoff != controllerHandoffNone && handoff != controllerHandoffInterfaceDrain) {
 		return nil
 	}
 	if !allowDispatch {
@@ -2214,6 +2218,13 @@ func (c *Controller) drainLocked(ctx context.Context, allowDispatch bool) error 
 				}
 				return err
 			}
+		}
+		// Close may have begun while reading or preparing the queued message.
+		c.mu.Lock()
+		closing = c.explicitClose
+		c.mu.Unlock()
+		if closing {
+			return nil
 		}
 		if _, err := c.dispatch(ctx, queued.TurnID, queuedMessage, c.now()); err != nil {
 			// dispatch already settled this turn as failed. Stopping here rather than

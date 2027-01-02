@@ -319,3 +319,114 @@ func TestAwakeReconnectProofIsInvalidatedByExplicitStop(t *testing.T) {
 		t.Fatalf("stale proof reached provider startup: %v", err)
 	}
 }
+
+type closeCompletionConversation struct {
+	*fakeConversation
+	completedTurn string
+	closeErr      error
+	barrier       chan struct{}
+}
+
+func (c *closeCompletionConversation) PreservesProviderOnClose() bool { return true }
+
+func (c *closeCompletionConversation) AcknowledgeProviderEvent(_ context.Context, id string) error {
+	if id == "after-close-completion" {
+		close(c.barrier)
+	}
+	return nil
+}
+
+func (c *closeCompletionConversation) Close() error {
+	// Model ACP's irreversible local bridge close before its process operation
+	// returns. The already-read completion still reaches the controller.
+	c.mu.Lock()
+	c.sendErr = errors.New("bridge already closed")
+	c.mu.Unlock()
+	c.emit(
+		ports.ChatEvent{Kind: ports.ChatEventTurnCompleted, ProviderTurnID: c.completedTurn, ProviderEventID: "closing-completion", TurnState: domain.TurnStateCompleted},
+		ports.ChatEvent{Kind: ports.ChatEventControllerState, ControllerState: ports.ChatControllerReady, ProviderEventID: "after-close-completion"},
+	)
+	if c.closeErr != nil {
+		return c.closeErr
+	}
+	return c.fakeConversation.Close()
+}
+
+func (c *closeCompletionConversation) Terminate() error { return c.Close() }
+
+func TestPersistentCompletionDuringCloseDoesNotDispatchWaitingTurn(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		terminate bool
+		fails     bool
+	}{
+		{name: "detach preserves accepted queue"},
+		{name: "failed detach cannot reopen closed bridge", fails: true},
+		{name: "failed termination cannot reopen closed bridge", terminate: true, fails: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+			conv := &closeCompletionConversation{fakeConversation: newFakeConversation(), barrier: make(chan struct{})}
+			if test.fails {
+				conv.closeErr = errors.New("unconfirmed stop")
+			}
+			h := newHarnessWithConversation(t, conv)
+			// A refused close leaves the event stream live; retire it only after
+			// assertions so the existing teardown cleanup can finish.
+			defer conv.fakeConversation.Close()
+			first, err := h.ctrl.Send(ctx, ports.ChatUserMessage{Text: "first"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			conv.completedTurn = first.ProviderTurnID
+			conv.emit(ports.ChatEvent{Kind: ports.ChatEventTurnStarted, ProviderTurnID: first.ProviderTurnID})
+			h.awaitSnapshot(t, func(s store.ConversationSnapshot) bool {
+				return len(s.Turns) == 1 && s.Turns[0].State == domain.TurnStateRunning
+			})
+			queued, err := h.ctrl.Send(ctx, ports.ChatUserMessage{Text: "second"})
+			if err != nil || queued.State != domain.TurnStateQueued {
+				t.Fatalf("queue: %+v, %v", queued, err)
+			}
+			closeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			if test.fails {
+				// Make the close wait return without interpreting the error as
+				// evidence that the underlying provider has gone.
+				cancel()
+			}
+			defer cancel()
+			if test.terminate {
+				err = h.ctrl.Terminate(closeCtx)
+			} else {
+				err = h.ctrl.Close(closeCtx)
+			}
+			if test.fails {
+				if !errors.Is(err, conv.closeErr) {
+					t.Fatalf("close result = %v, want %v", err, conv.closeErr)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			// This second event is acknowledged only after the completion's
+			// projection and afterProject drain have both returned.
+			select {
+			case <-conv.barrier:
+			case <-time.After(3 * time.Second):
+				t.Fatal("completion did not finish projection")
+			}
+			snapshot, err := h.st.LoadConversationSnapshot(ctx, h.ctrl.ConversationID())
+			if err != nil {
+				t.Fatal(err)
+			}
+			states := turnStateByText(t, snapshot)
+			if states["first"] != domain.TurnStateCompleted || states["second"] != domain.TurnStateQueued {
+				t.Fatalf("completion/queue state = %+v, want completed/queued", states)
+			}
+			conv.mu.Lock()
+			calls := conv.sendCalls
+			conv.mu.Unlock()
+			if calls != 1 {
+				t.Fatalf("provider saw %d send attempts, want only original", calls)
+			}
+		})
+	}
+}
