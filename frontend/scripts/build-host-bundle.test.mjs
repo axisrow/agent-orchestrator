@@ -46,3 +46,41 @@ test("headless archive contains the daemon, Claude ACP runtime, and tmux in the 
 		rmSync(root, { recursive: true, force: true });
 	}
 });
+
+test("windows archive carries the daemon and ACP runtime in the layout install.ps1 verifies", () => {
+	const root = mkdtempSync(join(tmpdir(), "ao-host-bundle-win-test-"));
+	try {
+		const daemon = join(root, "daemon", "ao.exe");
+		const node = join(root, "resources", "acp-runtime", "node", "node.exe");
+		const adapter = join(root, "resources", "acp-runtime", "node_modules", "@agentclientprotocol", "claude-agent-acp", "dist", "index.js");
+		for (const file of [daemon, node, adapter]) {
+			mkdirSync(dirname(file), { recursive: true });
+			writeFileSync(file, file);
+		}
+		const archive = buildHostBundle({ source: root, platform: "win32", arch: "x64" });
+		assert.equal(archive, join(root, "dist-host", "ao-host-windows-x64.zip"));
+		const windows = process.platform === "win32";
+		const windowsTar = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe");
+		const listing = execFileSync(windows ? windowsTar : "unzip", windows ? ["-tf", archive] : ["-l", archive]).toString();
+		// scripts/install.ps1 refuses a package missing any of these entries.
+		for (const entry of [
+			"resources/daemon/ao.exe",
+			"resources/acp-runtime/node/node.exe",
+			"resources/acp-runtime/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js",
+		]) {
+			assert.ok(listing.includes(entry), `archive is missing ${entry}`);
+		}
+		assert.ok(!listing.includes("resources/tmux"), "the windows bundle carries no tmux");
+
+		const extracted = join(root, "extracted");
+		mkdirSync(extracted);
+		execFileSync(windows ? windowsTar : "unzip", windows ? ["-xf", archive, "-C", extracted] : ["-o", archive, "-d", extracted]);
+		assert.equal(readFileSync(join(extracted, "resources", "daemon", "ao.exe"), "utf8"), daemon);
+		assert.equal(readFileSync(join(extracted, "resources", "acp-runtime", "node", "node.exe"), "utf8"), node);
+
+		rmSync(node);
+		assert.throws(() => buildHostBundle({ source: root, platform: "win32", arch: "x64" }), /Headless bundle requires/);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
