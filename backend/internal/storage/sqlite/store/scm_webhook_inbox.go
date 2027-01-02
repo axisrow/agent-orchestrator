@@ -94,11 +94,7 @@ func (i *SCMWebhookInbox) Persist(ctx context.Context, r scmwebhook.Receipt) (bo
 
 // SCMWebhookClaim identifies one delivery attempt. Its random token is a
 // storage fencing token, not a credential and not merge authority.
-type SCMWebhookClaim struct {
-	Receipt        scmwebhook.Receipt
-	Token          string
-	LeaseExpiresAt time.Time
-}
+type SCMWebhookClaim = scmwebhook.Claim
 
 // Claim returns at most one pending or expired receipt. Callers must invoke
 // it only on an explicit event/wake or bounded startup recovery; this method
