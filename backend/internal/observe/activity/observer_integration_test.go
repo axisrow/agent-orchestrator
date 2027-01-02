@@ -2,7 +2,9 @@ package activity
 
 import (
 	"context"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -16,7 +18,8 @@ import (
 )
 
 func TestObserverIntegrationReconcilesRealTmuxOutputIntoSQLite(t *testing.T) {
-	if _, err := exec.LookPath("tmux"); err != nil {
+	binary, err := exec.LookPath("tmux")
+	if err != nil {
 		t.Skip("tmux unavailable")
 	}
 
@@ -70,7 +73,7 @@ func TestObserverIntegrationReconcilesRealTmuxOutputIntoSQLite(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			runtime := tmux.New(tmux.Options{Timeout: 5 * time.Second, ReapGrace: 100 * time.Millisecond})
+			runtime := observerFixtureRuntime(t, binary)
 			handle, err := runtime.Create(ctx, ports.RuntimeConfig{
 				SessionID:     session.ID,
 				WorkspacePath: workspace,
@@ -113,6 +116,35 @@ func TestObserverIntegrationReconcilesRealTmuxOutputIntoSQLite(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Keep real tmux fixtures off the user's or other tests' shared server.
+// Use a short directory for the Unix socket path limit. A private TMPDIR
+// also isolates the legacy default-socket probe, not just the named socket.
+func observerFixtureRuntime(t *testing.T, binary string) *tmux.Runtime {
+	t.Helper()
+	root, err := os.MkdirTemp("/tmp", "ao-observer-tmux-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	t.Setenv("TMUX_TMPDIR", root)
+	t.Setenv("TMUX", "")
+	// The private server must not load a user's tmux.conf. Use the same
+	// test-only wrapper for the current client and legacy probe.
+	wrapper := filepath.Join(root, "tmux")
+	if err := os.WriteFile(wrapper, []byte("#!/bin/sh\nexec "+shellQuote(binary)+" -f /dev/null \"$@\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const socket = "ao-observer-fixture"
+	// Register before Create: a partially created server is also ours to
+	// remove. Cleanup runs before the environment and directory are restored.
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = exec.CommandContext(ctx, wrapper, "-L", socket, "kill-server").Run()
+	})
+	return tmux.New(tmux.Options{Binary: wrapper, LegacyBinary: wrapper, Shell: "/bin/sh", SocketName: socket, Timeout: 5 * time.Second, ReapGrace: 100 * time.Millisecond})
 }
 
 func waitForTerminalOutput(t *testing.T, runtime *tmux.Runtime, handle ports.RuntimeHandle, want string) {
