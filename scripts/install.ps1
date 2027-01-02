@@ -106,7 +106,13 @@ function Assert-PlainDirectoryChain([string]$Path) {
 }
 function Get-OwnedCurrentTarget {
 	$item = Get-Item -LiteralPath $Current -Force -ErrorAction SilentlyContinue
-	if (-not $item) { return }
+	if (-not $item) {
+		# An inaccessible or dangling existing path is not a confirmed absence.
+		try { [void][IO.File]::GetAttributes($Current) }
+		catch [System.IO.FileNotFoundException] { return }
+		catch [System.IO.DirectoryNotFoundException] { return }
+		throw "current metadata is unavailable"
+	}
 	if (-not $item.PSIsContainer -or $item.LinkType -ne "Junction") {
 		throw "refusing a current path that is not an installer junction: $Current"
 	}
@@ -119,6 +125,61 @@ function Get-OwnedCurrentTarget {
 	$binary = Get-Item -LiteralPath (Join-Path $full "resources\daemon\ao.exe") -Force -ErrorAction SilentlyContinue
 	if (-not $binary -or $binary.PSIsContainer -or ($binary.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "current junction target is not an installed release" }
 	return $full
+}
+
+# Remove only this invocation's new release, and only after both previous
+# activation paths are verified restored. A unique marker is created with the
+# directory; old releases are never candidates for this cleanup.
+function Remove-OwnedFailedRelease([string]$Release, [string]$Owner, [string]$PreviousTarget, [string]$Launcher, [string]$PreviousLauncherHash) {
+	try {
+		$full = [IO.Path]::GetFullPath($Release).TrimEnd("\")
+		$releases = [IO.Path]::GetFullPath((Join-Path $HostRoot "releases")).TrimEnd("\")
+		if ([IO.Path]::GetDirectoryName($full) -ine $releases) { throw "release is outside installer storage" }
+		Assert-PlainDirectoryChain $full
+		$currentTarget = Get-OwnedCurrentTarget
+		if (([string]$currentTarget) -ine $PreviousTarget -or $currentTarget -ieq $full) { throw "current was not restored" }
+		Assert-PlainDirectoryChain ([IO.Path]::GetDirectoryName($Launcher))
+		$launcherItem = Get-Item -LiteralPath $Launcher -Force -ErrorAction SilentlyContinue
+		if ($PreviousLauncherHash) {
+			if (-not $launcherItem -or $launcherItem.PSIsContainer -or ($launcherItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (Get-Sha256 $Launcher) -ne $PreviousLauncherHash) {
+				throw "previous launcher was not restored"
+			}
+		} else {
+			# GetAttributes distinguishes a dangling reparse point from absence.
+			$launcherAbsent = $false
+			try { [void][IO.File]::GetAttributes($Launcher) }
+			catch [System.IO.FileNotFoundException] { $launcherAbsent = $true }
+			catch [System.IO.DirectoryNotFoundException] { $launcherAbsent = $true }
+			if (-not $launcherAbsent) { throw "launcher was not restored to absence" }
+		}
+		$markerPath = Join-Path $full ".ao-install-owner"
+		$markerAttrs = [IO.File]::GetAttributes($markerPath)
+		if (($markerAttrs -band ([IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint)) -or [IO.File]::ReadAllText($markerPath) -cne $Owner) {
+			throw "release ownership marker is missing or different"
+		}
+		# Walk one level at a time; never recursively enumerate through a
+		# reparse point. This protects foreign targets even inside our release.
+		$pending = [System.Collections.Generic.Stack[string]]::new()
+		$pending.Push($full)
+		while ($pending.Count -gt 0) {
+			$directory = $pending.Pop()
+			Assert-PlainDirectoryChain $directory
+			foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($directory)) {
+				$attrs = [IO.File]::GetAttributes($entry)
+				if ($attrs -band [IO.FileAttributes]::ReparsePoint) { throw "release contains a reparse point" }
+				if ($attrs -band [IO.FileAttributes]::Directory) { $pending.Push($entry) }
+			}
+		}
+		Assert-PlainDirectoryChain $full
+		$markerAttrs = [IO.File]::GetAttributes($markerPath)
+		if (($markerAttrs -band ([IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint)) -or [IO.File]::ReadAllText($markerPath) -cne $Owner -or ([string](Get-OwnedCurrentTarget)) -ine $PreviousTarget) {
+			throw "release ownership or current changed during cleanup"
+		}
+		[IO.Directory]::Delete($full, $true)
+	}
+	catch {
+		Write-Warning "failed installation release retained for inspection: $Release. $_"
+	}
 }
 
 # Validate both installer destinations before creating either one.
@@ -195,7 +256,8 @@ try {
 		Die "$launcher exists and was not written by install.ps1; move it away first"
 	}
 
-	if ($previousTarget -and -not $oldLauncher) { Die "current exists without an installer-owned launcher; refusing automatic replacement" }
+	# A validated managed current can be reinstalled even if its launcher
+	# was deleted or the operator selected a different bin directory.
 
 	Assert-PlainDirectoryChain (Join-Path $HostRoot "releases")
 	# Every install gets its own release folder, so a same-version reinstall keeps
@@ -207,6 +269,12 @@ try {
 		$release = Join-Path $HostRoot "releases\$newVersion-$copy"
 	}
 	New-Item -ItemType Directory -Path $release | Out-Null
+	$releaseOwner = [Guid]::NewGuid().ToString("N")
+	$ownerPath = Join-Path $release ".ao-install-owner"
+	$ownerBytes = [Text.Encoding]::ASCII.GetBytes($releaseOwner)
+	$ownerStream = [IO.File]::Open($ownerPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+	try { $ownerStream.Write($ownerBytes, 0, $ownerBytes.Length) }
+	finally { $ownerStream.Dispose() }
 	Move-Item $resources (Join-Path $release "resources")
 
 	# Prepare a unique same-volume launcher file before touching current.
@@ -231,6 +299,7 @@ try {
 	$previousMoved = $false
 	$newMoved = $false
 	$launcherAttempted = $false
+	$rollbackRestored = $false
 	try {
 		Assert-PlainDirectoryChain (Join-Path $HostRoot "releases")
 		Assert-PlainDirectoryChain $BinDir
@@ -259,12 +328,17 @@ try {
 				if ((Get-OwnedCurrentTarget) -ine ([IO.Path]::GetFullPath($release))) { throw "current changed before rollback" }
 				[IO.Directory]::Delete($Current)
 			}
-			if ($previousMoved) { [IO.Directory]::Move($old, $Current) }
+			if ($previousMoved) {
+				# Exercise the conservative retention branch with the existing
+				# explicit activation-failure fixture, never on a normal install.
+				if ($env:AO_INSTALL_TEST_FAIL_ACTIVATION -eq "rollback") { throw "forced rollback failure (fixture)" }
+				[IO.Directory]::Move($old, $Current)
+			}
 		}
 		catch {
 			$keepStage = $true
 			$keepLauncherBackup = $true
-			throw "installation failed and could not restore current; prior state preserved in $stage (launcher backup: $launcherBackup) : $_"
+			throw "installation failed and could not restore current; prior state preserved in $stage (launcher backup: $launcherBackup), release retained: $release : $_"
 		}
 		if ($launcherAttempted) {
 			try {
@@ -283,9 +357,12 @@ try {
 			}
 			catch {
 				$keepLauncherBackup = $true
-				throw "installation failed; current restored, launcher recovery requires attention (backup: $launcherBackup) : $_"
+				throw "installation failed; current restored, launcher recovery requires attention (backup: $launcherBackup), release retained: $release : $_"
 			}
 		}
+		# Both rollback paths completed. The finally block first unlinks
+		# our staged junctions, then verifies old identities before cleanup.
+		$rollbackRestored = $true
 		throw
 	}
 	finally {
@@ -293,12 +370,35 @@ try {
 		# Never recursively remove a stage still containing a recovery junction.
 		foreach ($link in @($next, $old)) {
 			$item = Get-Item -LiteralPath $link -Force -ErrorAction SilentlyContinue
+			if (-not $item -and -not $keepStage) {
+				try {
+					[void][IO.File]::GetAttributes($link)
+					$keepStage = $true
+				}
+				catch [System.IO.FileNotFoundException] { }
+				catch [System.IO.DirectoryNotFoundException] { }
+				catch { $keepStage = $true }
+			}
 			if ($item -and -not $keepStage) {
 				if ($item.LinkType -ne "Junction") { $keepStage = $true }
 				else {
-					try { [IO.Directory]::Delete($link) }
+					try {
+						$target = if ($item.PSObject.Properties["LinkTarget"]) { $item.LinkTarget } else { $item.Target }
+						$expected = if ($link -eq $next) { [IO.Path]::GetFullPath($release) } else { $previousTarget }
+						if (@($target).Count -ne 1 -or [IO.Path]::GetFullPath([string]$target).TrimEnd("\") -ine $expected) {
+							throw "staged junction ownership changed"
+						}
+						[IO.Directory]::Delete($link)
+					}
 					catch { $keepStage = $true; Write-Warning "installer cleanup deferred: $stage" }
 				}
+			}
+		}
+		if ($rollbackRestored) {
+			if ($keepStage) {
+				Write-Warning "failed installation release retained because staged junction cleanup was uncertain: $release"
+			} else {
+				Remove-OwnedFailedRelease -Release $release -Owner $releaseOwner -PreviousTarget $previousTarget -Launcher $launcher -PreviousLauncherHash $oldLauncherHash
 			}
 		}
 	}
@@ -325,14 +425,17 @@ try {
 				$env:Path = $env:Path + ";" + $BinDir
 				Say "Added $BinDir to your user PATH (open a new terminal to use it)"
 			}
-			elseif (-not $onPath) {
-				Say "$BinDir is not on your PATH; add it to run ao from anywhere"
-			}
 		}
 		catch {
 			Write-Warning "Orchestrator was installed but updating the user PATH failed. Use the launcher directly: $launcher. $_"
 			$onPath = $false
 		}
+	}
+
+	if ($NoPath) {
+		Say "User PATH unchanged (-NoPath). Ensure $BinDir is on your PATH to run ao from anywhere."
+	} elseif (-not $onPath) {
+		Say "$BinDir is not on your PATH; add it to run ao from anywhere"
 	}
 
 	Say "Installed Orchestrator $newVersion in $release"

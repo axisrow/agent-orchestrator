@@ -38,6 +38,9 @@ function Invoke-Installer([string[]]$InstallerArgs) {
 	return $exit
 }
 function Pass([string]$Message) { Write-Host "ok: $Message" }
+function ReleaseNames {
+	@(Get-ChildItem -LiteralPath (Join-Path $homeDir ".ao\host\releases") -Directory -Force | Select-Object -ExpandProperty Name | Sort-Object)
+}
 function RawUserPath {
 	$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $false)
 	if (-not $key) { return "absent" }
@@ -117,6 +120,7 @@ try {
 	Pass "a malformed checksum is refused"
 
 	# A failed junction swap must leave the working installation in place.
+	$releasesBeforeFailure = @(ReleaseNames)
 	$env:AO_INSTALL_TEST_FAIL_ACTIVATION = "1"
 	try { $code = Invoke-Installer @("-Bundle", $bundlePath, "-Sha256", $digest, "-NoPath") }
 	finally { Remove-Item Env:AO_INSTALL_TEST_FAIL_ACTIVATION -ErrorAction SilentlyContinue }
@@ -126,7 +130,8 @@ try {
 	if (-not $restored) { Fail "a failed activation left current without a target" }
 	if ($restored -ne $second) { Fail "a failed activation left current at $restored, want $second" }
 	if (-not (Test-Path (Join-Path $current "resources\daemon\ao.exe"))) { Fail "a failed activation left current without a daemon" }
-	Pass "a failed activation restores the previous current ($second)"
+	if (Compare-Object $releasesBeforeFailure @(ReleaseNames)) { Fail "failed activation leaked a release or removed a prior release" }
+	Pass "a failed activation restores the previous current and removes only its own release ($second)"
 
 	# Actual launcher replacement failure must restore the prior junction and bytes.
 	$launcherBefore = (Get-FileHash -LiteralPath $launcher -Algorithm SHA256).Hash
@@ -136,7 +141,8 @@ try {
 	if ($code -eq 0 -or (LinkTargetOf $current) -ne $second -or (Get-FileHash -LiteralPath $launcher -Algorithm SHA256).Hash -ne $launcherBefore) {
 		Fail "locked launcher did not preserve the previous activation and launcher"
 	}
-	Pass "locked launcher publication preserves prior activation"
+	if (Compare-Object $releasesBeforeFailure @(ReleaseNames)) { Fail "launcher publication rollback leaked a release or removed a prior release" }
+	Pass "locked launcher publication preserves prior activation and removes only its own release"
 
 	# The shared installer lock rejects another install before staging.
 	$installLock = [IO.File]::Open((Join-Path $homeDir ".ao\host\.install.lock"), [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
@@ -197,6 +203,76 @@ try {
 		}
 	}
 	Pass "default and override ancestor junctions are refused"
+
+	# The generated launcher promises it is safe to delete. Reinstall must
+	# recreate it using the already validated current; changing override is
+	# the same case, and the previous launcher remains untouched.
+	Remove-Item -LiteralPath $launcher -Force
+	$missingLauncherReleases = @(ReleaseNames)
+	$env:AO_INSTALL_TEST_FAIL_ACTIVATION = "1"
+	try { $code = Invoke-Installer @("-Bundle", $bundlePath, "-Sha256", $digest, "-NoPath") }
+	finally { Remove-Item Env:AO_INSTALL_TEST_FAIL_ACTIVATION -ErrorAction SilentlyContinue }
+	if ($code -eq 0 -or (Test-Path -LiteralPath $launcher) -or (LinkTargetOf $current) -ne $second -or (Compare-Object $missingLauncherReleases @(ReleaseNames))) { Fail "missing-launcher rollback changed prior state" }
+	$messages = (& pwsh -NoProfile -File $installer -Bundle $bundlePath -Sha256 $digest -NoPath | Out-String)
+	$code = $LASTEXITCODE
+	if ($code -ne 0 -or -not (Test-Path -LiteralPath $launcher) -or $messages -notmatch "User PATH unchanged") {
+		Fail "missing launcher was not recreated or -NoPath hint missing"
+	}
+	$second = LinkTargetOf $current
+	if (-not (Test-Path (Join-Path $current "resources\daemon\ao.exe"))) { Fail "reinstall lost current" }
+	$launcherBefore = (Get-FileHash -LiteralPath $launcher -Algorithm SHA256).Hash
+	Pass "missing managed launcher recreated; -NoPath gives manual hint"
+
+	$originalLauncher = $launcher
+	$env:AO_INSTALL_BIN_DIR = Join-Path $homeDir "bin-alternate"
+	$altLauncher = Join-Path $env:AO_INSTALL_BIN_DIR "ao.cmd"
+	$overrideReleases = @(ReleaseNames)
+	$env:AO_INSTALL_TEST_FAIL_ACTIVATION = "1"
+	try { $code = Invoke-Installer @("-Bundle", $bundlePath, "-Sha256", $digest, "-NoPath") }
+	finally { Remove-Item Env:AO_INSTALL_TEST_FAIL_ACTIVATION -ErrorAction SilentlyContinue }
+	if ($code -eq 0 -or (Test-Path -LiteralPath $altLauncher) -or (LinkTargetOf $current) -ne $second -or (Get-FileHash -LiteralPath $originalLauncher -Algorithm SHA256).Hash -ne $launcherBefore -or (Compare-Object $overrideReleases @(ReleaseNames))) { Fail "changed-override rollback changed prior state" }
+	$code = Invoke-Installer @("-Bundle", $bundlePath, "-Sha256", $digest, "-NoPath")
+	if ($code -ne 0 -or -not (Test-Path -LiteralPath $altLauncher) -or (Get-FileHash -LiteralPath $originalLauncher -Algorithm SHA256).Hash -ne $launcherBefore) {
+		Fail "changed override failed or overwrote prior launcher"
+	}
+	$second = LinkTargetOf $current
+	$altHash = (Get-FileHash -LiteralPath $altLauncher -Algorithm SHA256).Hash
+	Pass "ordinary changed override gets its own managed launcher"
+
+	$env:AO_INSTALL_BIN_DIR = Join-Path $homeDir "bin-foreign"
+	New-Item -ItemType Directory -Path $env:AO_INSTALL_BIN_DIR | Out-Null
+	$foreignLauncher = Join-Path $env:AO_INSTALL_BIN_DIR "ao.cmd"
+	Set-Content -LiteralPath $foreignLauncher -Value "foreign sentinel"
+	$releasesBeforeForeign = @(ReleaseNames)
+	$code = Invoke-Installer @("-Bundle", $bundlePath, "-Sha256", $digest, "-NoPath")
+	if ($code -eq 0 -or (Get-Content -LiteralPath $foreignLauncher) -ne "foreign sentinel" -or (LinkTargetOf $current) -ne $second -or (Compare-Object $releasesBeforeForeign @(ReleaseNames))) {
+		Fail "foreign launcher was overwritten or changed activation"
+	}
+	Pass "foreign launcher refused even with managed current"
+	$env:AO_INSTALL_BIN_DIR = Split-Path -Parent $altLauncher
+
+	# Force the existing fixture's rollback boundary to be unresolved. Keep
+	# both old junction and only this run's new release for manual recovery.
+	$releasesBeforeUncertain = @(ReleaseNames)
+	$hostRoot = Join-Path $homeDir ".ao\host"
+	$stagesBefore = @(Get-ChildItem -LiteralPath $hostRoot -Directory -Force | Where-Object Name -like ".install.*" | Select-Object -ExpandProperty FullName)
+	$env:AO_INSTALL_TEST_FAIL_ACTIVATION = "rollback"
+	try { $code = Invoke-Installer @("-Bundle", $bundlePath, "-Sha256", $digest, "-NoPath") }
+	finally { Remove-Item Env:AO_INSTALL_TEST_FAIL_ACTIVATION -ErrorAction SilentlyContinue }
+	$newReleases = @(ReleaseNames | Where-Object { $_ -notin $releasesBeforeUncertain })
+	$newStages = @(Get-ChildItem -LiteralPath $hostRoot -Directory -Force | Where-Object { $_.Name -like ".install.*" -and $_.FullName -notin $stagesBefore })
+	if ($code -eq 0 -or (Test-Path -LiteralPath $current) -or $newReleases.Count -ne 1 -or $newStages.Count -ne 1 -or
+		(Get-FileHash -LiteralPath $altLauncher -Algorithm SHA256).Hash -ne $altHash) { Fail "uncertain rollback did not preserve recovery state" }
+	$recovery = Join-Path $newStages[0].FullName "current.previous"
+	$retainedRelease = Join-Path (Join-Path $hostRoot "releases") $newReleases[0]
+	if ((LinkTargetOf $recovery) -ne $second -or -not (Test-Path -LiteralPath (Join-Path $retainedRelease ".ao-install-owner")) -or -not (Test-Path -LiteralPath (Join-Path $retainedRelease "resources\daemon\ao.exe"))) {
+		Fail "old junction or owned new release lost despite uncertain rollback"
+	}
+	# Restore only our disposable fixture's old junction for final checks.
+	[IO.Directory]::Move($recovery, $current)
+	if ((LinkTargetOf $current) -ne $second -or (Get-FileHash -LiteralPath $altLauncher -Algorithm SHA256).Hash -ne $altHash) { Fail "fixture recovery failed" }
+	Pass "uncertain rollback retained owned release and recovery junction"
+
 	if ((RawUserPath) -cne $pathBefore) { Fail "-NoPath changed the raw user PATH or its registry type" }
 	Pass "-NoPath preserves the raw user PATH and registry type"
 }
