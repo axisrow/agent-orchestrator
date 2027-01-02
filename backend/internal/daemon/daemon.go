@@ -33,6 +33,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/reviewer"
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/runtime/conpty/ptyregistry"
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/runtime/runtimeselect"
+	scmgithub "github.com/aoagents/agent-orchestrator/backend/internal/adapters/scm/github"
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/systemexec"
 	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/attachmentstore"
@@ -927,7 +928,15 @@ func Run() error {
 		lcStack.LCM.SetUsageFinalizer(usageCollector)
 	}
 	startReviewBot(ctx, reviewSvc, store, wiredSessMgr, lcStack.LCM, log)
-	lcStack.scmDone = startSCMObserver(ctx, store, lcStack.LCM, cfg.GitLab, log, scmHTTP, scmKick, sessionSvc)
+	mergeHooks := prsvc.StartOrdinaryMerge(ctx, store, operatorMergeGrant(), func() (*scmgithub.Provider, error) {
+		return newGitHubSCMProvider(log, scmHTTP)
+	}, log)
+	defer mergeHooks.Stop()
+	if mergeHooks.Observe != nil {
+		unsubscribe := cdcPipe.Broadcaster.Subscribe(mergeHooks.Observe)
+		defer unsubscribe()
+	}
+	lcStack.scmDone = startSCMObserver(ctx, store, lcStack.LCM, cfg.GitLab, log, scmHTTP, scmKick, sessionSvc, mergeHooks.PRCommitted)
 	var prActions prsvc.ActionManager
 	prReader := newMultiSCMProvider(cfg.GitLab, log, scmHTTP)
 	prMerger := newMultiSCMMerger(cfg.GitLab, log, scmHTTP)
@@ -1128,7 +1137,7 @@ func Run() error {
 	qaMode := qasvc.ProjectModeResolver{Projects: store}
 	qaSvc := qasvc.New(store, qasvc.WithMode(qaMode),
 		qasvc.WithLauncher(qasvc.SessionLauncher{Sessions: sessionSvc, Store: store}),
-		qasvc.WithSHAChecker(qasvc.WorkspaceSHAChecker{Commits: sessionSvc}))
+		qasvc.WithSHAChecker(qasvc.WorkspaceSHAChecker{Commits: sessionSvc}), qasvc.WithCommittedResultWake(mergeHooks.QA))
 	qaCoordinator := qasvc.NewCoordinator(store, qaMode, qaSvc, log)
 	unsubscribeQA := cdcPipe.Broadcaster.Subscribe(qaCoordinator.Observe)
 	defer unsubscribeQA()
@@ -1280,7 +1289,9 @@ func Run() error {
 		go func() {
 			defer close(done)
 			defer lcStack.StartReaperLoop()
+			mergeRecoveryReady := true
 			if reconcileErr := reconcilePersistentChatHosts(ctx, cfg.DataDir, store, cfg.AppRunID); reconcileErr != nil {
+				mergeRecoveryReady = false
 				log.Error("persistent chat host reconciliation on boot failed", "err", reconcileErr)
 			}
 			close(persistentHostsReconciled)
@@ -1288,6 +1299,7 @@ func Run() error {
 			// Recover them only after the listener is ready and the gate is closed, or
 			// startup can deadlock before the daemon binds its port.
 			if reconcileErr := reviewSvc.RecoverChatReviewers(ctx); reconcileErr != nil {
+				mergeRecoveryReady = false
 				log.Warn("reviewer chat recovery deferred", "err", reconcileErr)
 			}
 			close(reviewerChatsRecovered)
@@ -1295,6 +1307,7 @@ func Run() error {
 			// per-session List: convert the ones whose carrier provably died
 			// before any restore can re-point a review row at a fresh pane.
 			if sweepErr := reviewSvc.SweepDaemonRestartOrphans(ctx); sweepErr != nil {
+				mergeRecoveryReady = false
 				log.Warn("review orphan sweep incomplete", "err", sweepErr)
 			}
 			// Fork issue #407: publications whose outcome the previous daemon
@@ -1302,19 +1315,29 @@ func Run() error {
 			// retry within a persisted budget — never a blind repost, so a
 			// restart cannot duplicate a review.
 			if recoverErr := reviewSvc.RecoverUncertainPublications(ctx); recoverErr != nil {
+				mergeRecoveryReady = false
 				log.Warn("review publication recovery incomplete", "err", recoverErr)
 			}
 			// Fork issue #539: verdicts the previous daemon left undelivered
 			// (the submit-time nudge is one shot) reach their worker here, and
 			// the retry pass keeps trying while the verdict is still owed.
 			if deliverErr := reviewSvc.RedeliverUndeliveredReviewRuns(ctx); deliverErr != nil {
+				mergeRecoveryReady = false
 				log.Warn("review verdict redelivery incomplete", "err", deliverErr)
 			}
 			if reconcileErr := sessMgr.ReconcileBackground(ctx); reconcileErr != nil {
+				mergeRecoveryReady = false
 				log.Error("background session reconciliation on boot failed", "err", reconcileErr)
 			}
 			if reconcileErr := lcStack.ReconcileRuntime(ctx); reconcileErr != nil {
+				mergeRecoveryReady = false
 				log.Error("background agent-process reconciliation on boot failed", "err", reconcileErr)
+			}
+			// Listener is live and ordinary recovery has finished successfully.
+			// A disabled actor has no readiness callback. Do not arm after
+			// uncertain startup recovery, and never retry activation by timer.
+			if mergeRecoveryReady && mergeHooks.Ready != nil && ctx.Err() == nil {
+				mergeHooks.Ready()
 			}
 		}()
 		go func() {

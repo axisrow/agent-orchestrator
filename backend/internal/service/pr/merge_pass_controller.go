@@ -93,6 +93,7 @@ type automaticMergeSnapshot struct {
 // terminal observation, then call the existing v4 durable intent store.
 type automaticMergeController struct {
 	mode       automaticMergeExecutionMode
+	recordedQA *ordinaryStoredQAPolicy // explicit daemon-owned policy; nil keeps strict verifier
 	journal    mergePassJournal
 	observe    func(context.Context, mergePassScope, time.Time) (automaticMergeSnapshot, error)
 	check      func(context.Context, MergeRequest) domain.WorkflowCheckSet
@@ -117,8 +118,16 @@ func (s *ActionService) automaticMergePass(ctx context.Context, scope mergePassS
 	if s == nil {
 		return automaticMergePassResult{Reason: "action_unavailable"}, nil
 	}
-	controller.check = func(ctx context.Context, request MergeRequest) domain.WorkflowCheckSet {
-		return s.EvaluateAutomaticMergeChecks(ctx, request, verifiers)
+	if controller.recordedQA != nil {
+		policy := *controller.recordedQA // immutable for this pass; revalidate current grant below
+		controller.recordedQA = &policy
+		controller.check = func(ctx context.Context, request MergeRequest) domain.WorkflowCheckSet {
+			return s.evaluateOrdinaryAutomaticMergeChecks(ctx, request, verifiers.Review, &policy)
+		}
+	} else {
+		controller.check = func(ctx context.Context, request MergeRequest) domain.WorkflowCheckSet {
+			return s.EvaluateAutomaticMergeChecks(ctx, request, verifiers)
+		}
 	}
 	controller.ownerScope = s.automaticMergeOwnerScope
 	controller.merge = nil
@@ -271,7 +280,10 @@ func automaticImplementationRole(role domain.TaskRole) bool {
 // independent check evidence at the provider boundary. The last read is not
 // an atomic base CAS: an external change after it is still a residual race.
 func (c automaticMergeController) finalCheck(ctx context.Context, selected automaticMergeSelected, tracked domain.PullRequest, fresh ports.SCMObservation, review ports.SCMReviewObservation) error {
-	if !automaticMergeObservationMatches(selected.subject, tracked, fresh, review) {
+	if !automaticMergeObservationMatches(selected.subject, tracked, fresh, review, c.recordedQA != nil && c.recordedQA.InternalReview) {
+		return ErrPRPreconditions
+	}
+	if c.recordedQA != nil && c.recordedQA.RequireOwnerAuthorship && !ordinaryOwnerAuthorship(c.recordedQA.Grant.OwnerID, tracked, fresh) {
 		return ErrPRPreconditions
 	}
 	started := c.clock()
@@ -286,7 +298,7 @@ func (c automaticMergeController) finalCheck(ctx context.Context, selected autom
 	return ctx.Err()
 }
 
-func automaticMergeObservationMatches(subject domain.WorkflowCheckSubject, tracked domain.PullRequest, fresh ports.SCMObservation, review ports.SCMReviewObservation) bool {
+func automaticMergeObservationMatches(subject domain.WorkflowCheckSubject, tracked domain.PullRequest, fresh ports.SCMObservation, review ports.SCMReviewObservation, internalReview bool) bool {
 	return tracked.URL == subject.PRURL && tracked.Number == subject.Number &&
 		tracked.Provider == subject.Provider && tracked.Host == subject.Host && tracked.Repo == subject.Repository &&
 		tracked.ProviderID == subject.ProviderPRID && tracked.HeadSHA == subject.HeadSHA &&
@@ -300,7 +312,7 @@ func automaticMergeObservationMatches(subject domain.WorkflowCheckSubject, track
 		fresh.PR.State == "open" && !fresh.PR.Draft && !fresh.PR.Merged && !fresh.PR.Closed &&
 		fresh.CI.HeadSHA == subject.HeadSHA && fresh.CI.Summary == string(domain.CIPassing) && !fresh.CI.Partial &&
 		!fresh.Review.Partial && fresh.Review.Error == nil && !review.Partial && review.Error == nil &&
-		fresh.Review.Decision == string(domain.ReviewApproved) && review.Decision == string(domain.ReviewApproved)
+		((internalReview && ordinaryProviderReviewPermits(fresh, review)) || (!internalReview && fresh.Review.Decision == string(domain.ReviewApproved) && review.Decision == string(domain.ReviewApproved)))
 }
 
 func (c automaticMergeController) reconcileOnly(ctx context.Context, intent mergePassIntentRef, attempted bool) (automaticMergePassResult, error) {
@@ -358,10 +370,13 @@ func (c automaticMergeController) selectVerified(ctx context.Context, scope merg
 		return snapshot, empty, "owner_or_subject_unverified", nil
 	}
 
+	if c.recordedQA != nil && (c.mode != automaticMergeExpectedHeadOnly || !ordinaryRecordedGrantMatches(c.recordedQA, *binding.Grant)) {
+		return snapshot, empty, "recorded_qa_policy_unverified", nil
+	}
 	req := MergeRequest{PRID: strconv.Itoa(r.Number), PRURL: binding.Subject.PRURL, ExpectedHeadSHA: r.Head}
 	checks := c.check(ctx, req)
 	now := c.clock()
-	if !validAutomaticCheckSet(checks, binding.Subject, in.ObservedAt, now) {
+	if !validAutomaticCheckSet(checks, binding.Subject, in.ObservedAt, now, c.recordedQA != nil, c.recordedQA != nil && c.recordedQA.InternalReview) {
 		return snapshot, empty, "independent_checks_unverified", nil
 	}
 	owned, err := c.ownerScope(ctx, binding.Subject, *binding.Grant)
@@ -428,7 +443,19 @@ func validAutomaticBinding(r mergePassRevision, e mergePassEvidence, b automatic
 		validAutomaticTime(g.VerifiedAt, observedAt, now)
 }
 
-func validAutomaticCheckSet(set domain.WorkflowCheckSet, subject domain.WorkflowCheckSubject, observedAt, now time.Time) bool {
+// Match the injected owner policy against the fresh grant; only the
+// observation timestamps may change between reads.
+func ordinaryRecordedGrantMatches(policy *ordinaryStoredQAPolicy, fresh automaticMergeOwnerGrant) bool {
+	if policy == nil || !policy.Enabled || !fresh.Enabled || !fresh.AllowExpectedHeadOnly {
+		return false
+	}
+	old := policy.Grant
+	return old.Enabled && old.AllowExpectedHeadOnly && old.OwnerID == fresh.OwnerID && old.ProjectID == fresh.ProjectID &&
+		old.WorkerID == fresh.WorkerID && old.WorkerCreatedAt.Equal(fresh.WorkerCreatedAt) && old.RepositoryID == fresh.RepositoryID &&
+		old.Revision == fresh.Revision && old.Subject == fresh.Subject
+}
+
+func validAutomaticCheckSet(set domain.WorkflowCheckSet, subject domain.WorkflowCheckSubject, observedAt, now time.Time, recordedQA, internalReview bool) bool {
 	if set.Subject != subject || !validAutomaticTime(set.CheckedAt, observedAt, now) || len(set.Checks) != 3 {
 		return false
 	}
@@ -440,8 +467,12 @@ func validAutomaticCheckSet(set domain.WorkflowCheckSet, subject domain.Workflow
 		switch check.Kind {
 		case checkSCM:
 		case checkReview, checkQA:
-			// #911 passes these checks only with independently authenticated
-			// run+receipt identities. A bare boolean is not a receipt.
+			// Strict #911 evidence remains the default. Ordinary stored QA is
+			// explicitly labeled and can only pass with its own configured policy.
+			if check.Kind == checkQA && (check.Reason == "qa_pass_recorded_operational") != recordedQA ||
+				check.Kind == checkReview && (check.Reason == "ao_review_recorded_operational") != internalReview {
+				return false
+			}
 			if len(check.EvidenceIDs) < 2 {
 				return false
 			}

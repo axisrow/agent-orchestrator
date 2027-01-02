@@ -113,23 +113,58 @@ func (p *Provider) AuthenticatedIdentity(ctx context.Context) (ports.SCMIdentity
 	if p.identityResolved {
 		return p.identity, nil
 	}
-	resp, err := p.client.doREST(ctx, http.MethodGet, "/user", nil, nil)
+	identity, err := p.ReadAuthenticatedIdentity(ctx)
 	if err != nil {
 		return ports.SCMIdentity{}, err
 	}
-	var user struct {
-		Login string `json:"login"`
-		Type  string `json:"type"`
-	}
-	if err := json.Unmarshal(resp.Body, &user); err != nil {
-		return ports.SCMIdentity{}, fmt.Errorf("github scm: decode authenticated user: %w", err)
-	}
-	p.identity = ports.SCMIdentity{
-		Login: strings.TrimSpace(user.Login),
-		Human: strings.EqualFold(strings.TrimSpace(user.Type), "User"),
-	}
+	p.identity = identity
 	p.identityResolved = true
 	return p.identity, nil
+}
+
+// ReadAuthenticatedIdentity is the uncached native account read used at the
+// ordinary automatic-merge evidence boundary. It does not grant permission.
+func (p *Provider) ReadAuthenticatedIdentity(ctx context.Context) (ports.SCMIdentity, error) {
+	user, err := p.readAuthenticatedUser(ctx)
+	if err != nil {
+		return ports.SCMIdentity{}, err
+	}
+	return ports.SCMIdentity{Login: strings.TrimSpace(user.Login), Human: strings.EqualFold(strings.TrimSpace(user.Type), "User")}, nil
+}
+
+type authenticatedGitHubUser struct {
+	ID    json.RawMessage `json:"id"`
+	Login string          `json:"login"`
+	Type  string          `json:"type"`
+}
+
+func (p *Provider) readAuthenticatedUser(ctx context.Context) (authenticatedGitHubUser, error) {
+	var user authenticatedGitHubUser
+	resp, err := p.client.doREST(ctx, http.MethodGet, "/user", nil, nil)
+	if err != nil {
+		return user, err
+	}
+	if err := json.Unmarshal(resp.Body, &user); err != nil {
+		return authenticatedGitHubUser{}, fmt.Errorf("github scm: decode authenticated user: %w", err)
+	}
+	return user, nil
+}
+
+// ReadAuthenticatedMergeOwner is uncached and preserves exact provider
+// spelling for the explicit ordinary ownership fence. Missing/invalid
+// native IDs, unknown/bot type, and malformed names cannot satisfy its grant.
+func (p *Provider) ReadAuthenticatedMergeOwner(ctx context.Context) (ports.SCMMergeOwnerIdentity, error) {
+	user, err := p.readAuthenticatedUser(ctx)
+	if err != nil {
+		return ports.SCMMergeOwnerIdentity{}, err
+	}
+	var id int64
+	if len(user.ID) > 0 {
+		if err := json.Unmarshal(user.ID, &id); err != nil {
+			return ports.SCMMergeOwnerIdentity{}, fmt.Errorf("github scm: decode native account ID: %w", err)
+		}
+	}
+	return ports.SCMMergeOwnerIdentity{Login: user.Login, ID: id, Human: user.Type == "User"}, nil
 }
 
 // Observe fetches the current state of one PR by its github.com URL and

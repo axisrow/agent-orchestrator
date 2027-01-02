@@ -2,6 +2,9 @@ package pr
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"strings"
 	"time"
 
@@ -66,6 +69,25 @@ func checkResult(kind domain.WorkflowCheckKind, state domain.WorkflowCheckState,
 // changes manual Merge. Its result is input to a future scoped workflow/intent
 // boundary, not a replacement for owner authority or provider protection.
 func (s *ActionService) EvaluateAutomaticMergeChecks(ctx context.Context, request MergeRequest, verifiers AutomaticCheckVerifiers) domain.WorkflowCheckSet {
+	return s.evaluateAutomaticMergeChecks(ctx, request, verifiers, nil)
+}
+
+// ordinaryStoredQAPolicy is supplied only by the daemon-owned, explicitly
+// enabled project policy. It is not a request option or an authenticated QA
+// receipt; repository identity and owner grant must still be verified by the
+// dispatch controller. No production issuer is wired by this read-only slice.
+type ordinaryStoredQAPolicy struct {
+	Enabled                bool
+	InternalReview         bool // explicitly configured ordinary AO evidence, not provider APPROVED
+	RequireOwnerAuthorship bool // first production scope only, never automatic for foreign PRs
+	Grant                  automaticMergeOwnerGrant
+}
+
+func (s *ActionService) evaluateOrdinaryAutomaticMergeChecks(ctx context.Context, request MergeRequest, review ReviewApprovalVerifier, policy *ordinaryStoredQAPolicy) domain.WorkflowCheckSet {
+	return s.evaluateAutomaticMergeChecks(ctx, request, AutomaticCheckVerifiers{Review: review}, policy)
+}
+
+func (s *ActionService) evaluateAutomaticMergeChecks(ctx context.Context, request MergeRequest, verifiers AutomaticCheckVerifiers, recorded *ordinaryStoredQAPolicy) domain.WorkflowCheckSet {
 	subject := domain.WorkflowCheckSubject{PRURL: request.PRURL, HeadSHA: request.ExpectedHeadSHA}
 	result := domain.WorkflowCheckSet{Subject: subject}
 	blocked := func(reason string) domain.WorkflowCheckSet {
@@ -112,6 +134,8 @@ func (s *ActionService) EvaluateAutomaticMergeChecks(ctx context.Context, reques
 	}
 	published, err := s.publishedReviewIDs(ctx, tracked.URL)
 	switch {
+	case recorded != nil && recorded.RequireOwnerAuthorship && !ordinaryOwnerAuthorship(recorded.Grant.OwnerID, tracked, fresh):
+		result.Checks = append(result.Checks, checkResult(checkSCM, domain.WorkflowCheckBlocked, "owner_authorship_unverified"))
 	case err != nil || fresh.CI.Partial || review.Partial || fresh.Review.Partial || review.Error != nil || fresh.Review.Error != nil:
 		result.Checks = append(result.Checks, checkResult(checkSCM, domain.WorkflowCheckBlocked, "scm_evidence_incomplete"))
 	case tracked.Draft || tracked.Merged || tracked.Closed || fresh.PR.Draft || fresh.PR.Merged || fresh.PR.Closed:
@@ -132,10 +156,22 @@ func (s *ActionService) EvaluateAutomaticMergeChecks(ctx context.Context, reques
 	default:
 		result.Checks = append(result.Checks, checkResult(checkSCM, domain.WorkflowCheckPass, "scm_verified"))
 	}
-	result.Checks = append(result.Checks,
-		independentReviewCheck(ctx, result.Subject, fresh, review, s.clock(), verifiers.Review),
-		s.independentQACheck(ctx, tracked, result.Subject.HeadSHA, verifiers.QA))
+	var reviewed domain.WorkflowCheckResult
+	if recorded != nil && recorded.InternalReview {
+		reviewed = s.ordinaryInternalReviewCheck(ctx, tracked, result.Subject, fresh, review, published, recorded)
+	} else {
+		reviewed = independentReviewCheck(ctx, result.Subject, fresh, review, s.clock(), verifiers.Review)
+	}
+	result.Checks = append(result.Checks, reviewed,
+		s.independentQACheck(ctx, tracked, result.Subject.HeadSHA, verifiers.QA, recorded, result.Subject))
 	return result
+}
+
+// This compares the fresh provider author and stored exact PR against the
+// explicitly scoped owner login. The independent REST preview additionally
+// verifies the immutable author ID against the authenticated account.
+func ordinaryOwnerAuthorship(owner string, tracked domain.PullRequest, fresh ports.SCMObservation) bool {
+	return owner != "" && strings.TrimSpace(owner) == owner && tracked.Author == owner && fresh.PR.Author == owner
 }
 
 func independentReviewCheck(ctx context.Context, subject domain.WorkflowCheckSubject, fresh ports.SCMObservation, review ports.SCMReviewObservation, now time.Time, verifier ReviewApprovalVerifier) domain.WorkflowCheckResult {
@@ -195,7 +231,7 @@ func independentReviewCheck(ctx context.Context, subject domain.WorkflowCheckSub
 	return checkResult(checkReview, domain.WorkflowCheckBlocked, "exact_head_independent_approval_required")
 }
 
-func (s *ActionService) independentQACheck(ctx context.Context, tracked domain.PullRequest, head string, verifier QAReportVerifier) domain.WorkflowCheckResult {
+func (s *ActionService) independentQACheck(ctx context.Context, tracked domain.PullRequest, head string, verifier QAReportVerifier, recorded *ordinaryStoredQAPolicy, subject domain.WorkflowCheckSubject) domain.WorkflowCheckResult {
 	blocked := func(reason string, evidence ...string) domain.WorkflowCheckResult {
 		return checkResult(checkQA, domain.WorkflowCheckBlocked, reason, evidence...)
 	}
@@ -275,13 +311,36 @@ func (s *ActionService) independentQACheck(ctx context.Context, tracked domain.P
 			return blocked("qa_pass_required_report_unverified", run.ID)
 		}
 	}
-	if run.QASessionID == "" || run.QASessionID == worker.ID || verifier == nil {
+	if run.QASessionID == "" || run.QASessionID == worker.ID || (verifier == nil && recorded == nil) {
 		return blocked("qa_pass_required_submitter_unverified", run.ID)
 	}
 	qa, ok, err := s.store.GetSession(ctx, run.QASessionID)
 	if err != nil || !ok || qa.ID != run.QASessionID || qa.ProjectID != worker.ProjectID ||
 		qa.Kind != domain.KindWorker || !qa.ReviewOnly || qa.Metadata.TaskRole != domain.TaskRoleQA {
 		return blocked("qa_pass_required_submitter_unverified", run.ID)
+	}
+	if recorded != nil {
+		grant := recorded.Grant
+		if !recorded.Enabled || !grant.Enabled || !grant.AllowExpectedHeadOnly || grant.Subject != subject ||
+			grant.ProjectID != string(project.ID) || grant.WorkerID != worker.ID ||
+			worker.CreatedAt.IsZero() || !worker.CreatedAt.Equal(grant.WorkerCreatedAt) || worker.CreatedAt.After(run.CreatedAt) ||
+			qa.CreatedAt.IsZero() || qa.CreatedAt.Before(run.CreatedAt) || qa.CreatedAt.After(*run.EndedAt) ||
+			!automaticImplementationRole(worker.Metadata.TaskRole) ||
+			!validPreparedMergeText(grant.OwnerID) || !validPreparedMergeText(grant.RepositoryID) || !validPreparedMergeText(grant.Revision) {
+			return blocked("qa_pass_required_recorded_policy_unverified", run.ID)
+		}
+		// The digest detects a changed persisted report between reads. It is
+		// explicitly not a token, signature or proof of the submitting actor.
+		encoded, err := json.Marshal(struct {
+			Run                          domain.QARun
+			ProjectID, PolicyRevision    string
+			WorkerCreatedAt, QACreatedAt time.Time
+		}{run, string(project.ID), grant.Revision, worker.CreatedAt.UTC(), qa.CreatedAt.UTC()})
+		if err != nil {
+			return blocked("qa_pass_required_report_unverified", run.ID)
+		}
+		digest := sha256.Sum256(encoded)
+		return checkResult(checkQA, domain.WorkflowCheckPass, "qa_pass_recorded_operational", run.ID, "recorded-qa:"+hex.EncodeToString(digest[:]))
 	}
 	receipt, err := verifier.VerifyQAReport(ctx, run)
 	if err != nil || receipt.ID == "" || receipt.RunID != run.ID || receipt.WorkerID != worker.ID ||

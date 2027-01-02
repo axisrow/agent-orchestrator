@@ -215,6 +215,10 @@ type Config struct {
 	// hung check-runs response would otherwise consume the HTTP client's
 	// full timeout for every tracked PR in the same poll.
 	GuardTimeout time.Duration
+	// PRCommitted is a bounded, nonblocking notification after a changed
+	// authoritative PR observation and its freshness cursor are committed.
+	// The consumer still re-reads all facts. No callback when config is nil.
+	PRCommitted func(domain.SessionID, string)
 }
 
 // ObserverCache stores provider ETags and review polling timestamps in memory.
@@ -319,6 +323,7 @@ type Observer struct {
 	lifecycleTimeout time.Duration
 	// guardTimeout bounds one CommitChecksGuard provider call.
 	guardTimeout time.Duration
+	prCommitted  func(domain.SessionID, string)
 	// readinessMu guards readinessFailures and readinessCheckingSince. The
 	// poll goroutine writes; HTTP handlers read via ReadinessFailures.
 	readinessMu sync.Mutex
@@ -341,6 +346,7 @@ func New(provider Provider, store Store, lifecycle Lifecycle, cfg Config) *Obser
 		o.tick = DefaultTickInterval
 	}
 	o.guardTimeout = cfg.GuardTimeout
+	o.prCommitted = cfg.PRCommitted
 	if o.guardTimeout <= 0 {
 		o.guardTimeout = DefaultGuardTimeout
 	}
@@ -768,6 +774,10 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 			if !localOnlyObservations[key] {
 				if err := o.store.TouchPRSeen(ctx, local.URL, now); err != nil {
 					o.logger.Warn("scm observer: pr seen touch failed", "pr", local.URL, "err", err)
+				} else if local.LastSeenAt.IsZero() && o.prCommitted != nil && subj.session.ID != "" {
+					// First committed cursor can follow an earlier PR CDC event.
+					// An unchanged already-seen poll is not a new merge wake.
+					o.prCommitted(subj.session.ID, local.URL)
 				}
 			}
 			// A review watch deferred by the delivery guard can still be active
@@ -837,6 +847,8 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 		if !localOnlyObservations[key] {
 			if err := o.store.TouchPRSeen(ctx, finalPR.URL, now); err != nil {
 				o.logger.Warn("scm observer: pr seen touch failed", "pr", finalPR.URL, "err", err)
+			} else if o.prCommitted != nil && subj.session.ID != "" {
+				o.prCommitted(subj.session.ID, finalPR.URL)
 			}
 		}
 		facts[keyIndex[key]] = appliedFacts{prURL: firstNonEmpty(prepared.PR.URL, local.URL), merged: prepared.PR.Merged, closed: prepared.PR.Closed,
