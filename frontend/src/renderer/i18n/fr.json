@@ -2851,6 +2851,8 @@
 	"pr.review.verdictAge": "{{age}} ago",
 	"pr.review.verdictJustNow": "Just now",
 	"pr.review.viewDetails": "View review details",
+	"workers.byProject": "Par projet",
+	"workers.byHost": "Par hôte",
 	"inspector.workers": "Workers",
 	"inspector.workersCount": "Workers ({{count}})",
 	"inspector.workersEmpty": "Aucun worker lancé pour l'instant.",

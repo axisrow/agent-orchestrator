@@ -2814,6 +2814,8 @@
 	"pr.review.verdictAge": "{{age}} ago",
 	"pr.review.verdictJustNow": "Just now",
 	"pr.review.viewDetails": "View review details",
+	"workers.byProject": "Nach Projekt",
+	"workers.byHost": "Nach Host",
 	"inspector.workers": "Worker",
 	"inspector.workersCount": "Worker ({{count}})",
 	"inspector.workersEmpty": "Noch keine Worker gestartet.",

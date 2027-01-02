@@ -3031,6 +3031,8 @@
 	"automations.customFrequency.daily": "Daily",
 	"automations.customFrequency.weekly": "Weekly",
 	"automations.customFrequency.monthly": "Monthly",
+	"workers.byProject": "By project",
+	"workers.byHost": "By host",
 	"inspector.workers": "Workers",
 	"inspector.workersCount": "Workers ({{count}})",
 	"inspector.workersEmpty": "No workers spawned yet.",
