@@ -1,7 +1,7 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import { useQueries } from "@tanstack/react-query";
 import { StickyNote } from "lucide-react";
-import { useEffect, useMemo } from "react";
+import { type ReactNode, useEffect, useMemo } from "react";
 import { useUiStore } from "../stores/ui-store";
 import { useTranslation } from "react-i18next";
 import { useRemoteWorkspaces, useWorkspaceQuery } from "../hooks/useWorkspaceQuery";
@@ -122,61 +122,77 @@ export function NewTaskDialog({ open, projectId, hostId, onProjectChange, onCrea
 		}
 	}, [open, projectAvatars]);
 	return (
-		<Dialog.Root open={open && !settingsOpen} onOpenChange={onOpenChange}>
+		<NewTaskDialogFrame open={open && !settingsOpen} onOpenChange={onOpenChange} title={
+			<>
+				<SettingsOptionMenu
+					aria-label={t("newTask.project")}
+					value={selectedProjectId}
+					options={projectOptions}
+					onChange={(value) => onProjectChange?.(value)}
+					menuAlign="start"
+					menuClassName="w-48 max-h-72"
+					triggerClassName="w-fit max-w-[45vw] min-w-0 gap-1 rounded-md bg-transparent! px-1! py-0! text-[length:inherit]! font-semibold leading-[inherit]! text-foreground hover:bg-interactive-hover! hover:text-foreground data-[state=open]:bg-transparent! data-[state=open]:hover:bg-interactive-hover! data-[state=open]:text-foreground"
+					menuItemClassName="gap-1!"
+					renderTrigger={() => (
+						<span className="inline-flex min-w-0 items-center gap-1.5">
+							{selectedProjectAvatar ? (
+								<ProjectOwnerAvatar avatar={selectedProjectAvatar} className="size-[1em]" />
+							) : <StickyNote aria-hidden="true" className="size-[0.85em] shrink-0 -translate-y-px text-muted-foreground" />}
+							<span className="min-w-0 -translate-y-px truncate">{selectedProjectName}</span>
+						</span>
+					)}
+					renderMenuItem={(option) => {
+						const avatars = projectAvatars.get(option.value) ?? [];
+						return (
+							<>
+								<span className="relative flex w-5 shrink-0 items-center justify-center">
+									<span className="flex items-center -space-x-2">
+										{avatars.slice(0, 2).map((avatar) => (
+											<ProjectOwnerAvatar key={`${avatar.owner}:${avatar.url}`} avatar={avatar} className="size-[18px]" />
+										))}
+									</span>
+									{avatars.length > 2 ? <span className="absolute -bottom-1 -right-1 flex size-3 items-center justify-center rounded-full border border-card bg-muted text-[8px] text-muted-foreground">+{avatars.length - 2}</span> : null}
+								</span>
+								<span className="min-w-0 truncate text-settings-label">{option.label}</span>
+							</>
+						);
+					}}
+				/>
+				{hostId ? <span className="text-settings-muted">· {labelForHost(hostId) ?? hostId}</span> : null}
+			</>
+		}>
+			<TaskComposer
+				projectId={selectedProjectId}
+				hostId={hostId}
+				createLabel={t("newTask.create")}
+				autoFocusTitle
+				onCreated={(sessionId) => {
+					onCreated(sessionId);
+					onOpenChange(false);
+				}}
+			/>
+		</NewTaskDialogFrame>
+	);
+}
+
+export function NewTaskDialogFrame({ open, onOpenChange, title, children }: Pick<NewTaskDialogProps, "open" | "onOpenChange"> & {
+	title: ReactNode;
+	children: ReactNode;
+}) {
+	const { t } = useTranslation();
+	return (
+		<Dialog.Root open={open} onOpenChange={onOpenChange}>
 			<Dialog.Portal>
 				<Dialog.Overlay className="dialog-overlay data-[state=open]:animate-overlay-in data-[state=closed]:animate-overlay-out" />
 				<Dialog.Content className="fixed left-1/2 top-1/2 z-overlay w-dialog-xl -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-lg border border-border bg-popover p-0 text-popover-foreground shadow-xl data-[state=open]:animate-modal-in data-[state=closed]:animate-modal-out motion-reduce:animate-none">
 					{/* The selected project is the dialog title; the composer remains the main surface. */}
 					<Dialog.Title className="settings-dialog-title flex flex-wrap items-center gap-x-1.5 px-3 pt-3">
-						<SettingsOptionMenu
-							aria-label={t("newTask.project")}
-							value={selectedProjectId}
-							options={projectOptions}
-							onChange={(value) => onProjectChange?.(value)}
-							menuAlign="start"
-							menuClassName="w-48 max-h-72"
-							triggerClassName="w-fit max-w-[45vw] min-w-0 gap-1 rounded-md bg-transparent! px-1! py-0! text-[length:inherit]! font-semibold leading-[inherit]! text-foreground hover:bg-interactive-hover! hover:text-foreground data-[state=open]:bg-transparent! data-[state=open]:hover:bg-interactive-hover! data-[state=open]:text-foreground"
-							menuItemClassName="gap-1!"
-							renderTrigger={() => (
-								<span className="inline-flex min-w-0 items-center gap-1.5">
-									{selectedProjectAvatar ? (
-										<ProjectOwnerAvatar avatar={selectedProjectAvatar} className="size-[1em]" />
-									) : <StickyNote aria-hidden="true" className="size-[0.85em] shrink-0 -translate-y-px text-muted-foreground" />}
-									<span className="min-w-0 -translate-y-px truncate">{selectedProjectName}</span>
-								</span>
-							)}
-							renderMenuItem={(option) => {
-								const avatars = projectAvatars.get(option.value) ?? [];
-								return (
-									<>
-										<span className="relative flex w-5 shrink-0 items-center justify-center">
-											<span className="flex items-center -space-x-2">
-												{avatars.slice(0, 2).map((avatar) => (
-													<ProjectOwnerAvatar key={`${avatar.owner}:${avatar.url}`} avatar={avatar} className="size-[18px]" />
-												))}
-											</span>
-											{avatars.length > 2 ? <span className="absolute -bottom-1 -right-1 flex size-3 items-center justify-center rounded-full border border-card bg-muted text-[8px] text-muted-foreground">+{avatars.length - 2}</span> : null}
-										</span>
-										<span className="min-w-0 truncate text-settings-label">{option.label}</span>
-									</>
-								);
-							}}
-						/>
-						{hostId ? <span className="text-settings-muted">· {labelForHost(hostId) ?? hostId}</span> : null}
+						{title}
 					</Dialog.Title>
 					<Dialog.Description className="sr-only">
 						{t("newTask.description")}
 					</Dialog.Description>
-					<TaskComposer
-						projectId={selectedProjectId}
-						hostId={hostId}
-						createLabel={t("newTask.create")}
-						autoFocusTitle
-						onCreated={(sessionId) => {
-							onCreated(sessionId);
-							onOpenChange(false);
-						}}
-					/>
+					{children}
 				</Dialog.Content>
 			</Dialog.Portal>
 		</Dialog.Root>

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useTranslation } from "react-i18next";
 import { ChevronDown, ChevronRight } from "lucide-react";
@@ -12,11 +12,15 @@ import { effectiveRemoteWorker, terminalWorkerInvalidated, type RemoteWorkerTerm
 import { useSshHostView } from "../stores/ssh-host-view";
 import { LOCAL_HOST } from "../lib/hosts";
 import { getAgentActivityView, getAttentionZoneView, getSessionStatusView } from "../lib/session-presentation";
-import { useResolvedTheme } from "../stores/ui-store";
+import { useResolvedTheme, useUiStore } from "../stores/ui-store";
 import { LazyChunkBoundary } from "./LazyChunkBoundary";
 import { Input } from "./ui/input";
 import { Button } from "./ui/button";
 import { NewTaskButton } from "./NewTaskButton";
+import { requestEndpoint } from "../hooks/useAgentEndpoint";
+import { createSshTask, createTaskRouteEpoch } from "../lib/ssh-task";
+import { TaskComposerForm } from "@aoagents/product-ui";
+import { NewTaskDialogFrame } from "./NewTaskDialog";
 
 const XtermTerminal = lazy(() => import("./XtermTerminal").then((module) => ({ default: module.XtermTerminal })));
 const SshEndpointAccount = lazy(() => import("./settings/harness/CustomEndpointMethod").then(module => ({ default: module.SshEndpointAccount })));
@@ -306,9 +310,33 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 	const onInputEnd = useCallback((reason: InputEnd) => { setInputGrant(undefined); setInputEnd(reason); }, []);
 	const [settings, setSettings] = useState(false);
 	const [taskError, setTaskError] = useState<string>();
-	const taskPending = useRef(false);
-	const activeHost = useRef(hostId); activeHost.current = hostId;
-	const taskRequest = useRef<{ hostId: string; projectId: string; id: string } | undefined>(undefined);
+	const taskEpoch = useRef(createTaskRouteEpoch()).current;
+	const taskAttempt = useRef<{ epoch: object } | undefined>(undefined);
+	const [taskBusy, setTaskBusy] = useState(false);
+	const request = useUiStore(s => s.newTaskRequest);
+	const lastNonce = useRef(request?.nonce ?? 0);
+	const [composer, setComposer] = useState<{ connection: SshRead; epoch: object }>();
+	useLayoutEffect(() => {
+		const epoch = taskEpoch.enter();
+		lastNonce.current = useUiStore.getState().newTaskRequest?.nonce ?? 0;
+		setComposer(undefined);
+		setTaskBusy(false);
+		setTaskError(undefined);
+		setManualWorker(undefined);
+		return () => taskEpoch.retire(epoch);
+	}, [routeKey, taskEpoch]);
+	useEffect(() => {
+		if (!request || lastNonce.current === request.nonce) return;
+		lastNonce.current = request.nonce;
+		const epoch = taskEpoch.capture();
+		if (!epoch || request.transport !== "ssh" || request.hostId !== hostId || request.projectId !== project ||
+			!current || current.snapshot.hostId !== hostId || current.snapshot.taskProject !== project ||
+			current.snapshot.endpointAgent !== "claude-code" || !current.snapshot.projects.some(p => p.id === project) ||
+			busy || taskBusy || composer?.connection === current) return;
+		setTaskError(undefined);
+		setSettings(false);
+		setComposer({ connection: current, epoch });
+	}, [request, current, hostId, project, busy, taskBusy, composer, taskEpoch]);
 	function leave() {
 		disconnectSsh(hostId);
 		void navigate({ to: "/", replace: true });
@@ -348,34 +376,43 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 		} catch { if (request === shellAttempt.current) setShellEnd("ended"); }
 		finally { if (request === shellAttempt.current) setShellWarning(false); }
 	}
-	const taskProject = snapshot.taskProject && (!project || project === snapshot.taskProject) ? snapshot.taskProject : undefined;
+	const taskProject = selected && selected.id === snapshot.taskProject && snapshot.endpointAgent === "claude-code" ? selected.id : undefined;
 	async function startTask() {
-		if (taskPending.current || !taskProject || !window.ao?.sshTask || !current) return;
-		taskPending.current = true;
-		setBusy(true);
+		const epoch = taskEpoch.capture();
+		if (!epoch || composer?.epoch !== epoch || composer.connection !== current || taskAttempt.current?.epoch === epoch ||
+			!taskProject || !window.ao?.sshTask || !current || busy) return;
+		const attempt = { epoch };
+		taskAttempt.current = attempt;
+		setTaskBusy(true);
 		setTaskError(undefined);
-		const previous = taskRequest.current;
-		const id = previous?.hostId === hostId && previous.projectId === taskProject ? previous.id : crypto.randomUUID();
-		taskRequest.current = { hostId, projectId: taskProject, id };
+		const selectedConnection = (refreshed?: typeof snapshot) => {
+			if (!taskEpoch.isCurrent(epoch) || taskAttempt.current !== attempt) return undefined;
+			const latest = sshConnection(useSshRead.getState(), hostId);
+			return refreshed ? latest?.snapshot === refreshed ? latest : undefined : latest === current ? latest : undefined;
+		};
 		try {
-			const reply = await window.ao.sshTask(target, hostId, taskProject, id);
-			if (activeHost.current !== hostId || sshConnection(useSshRead.getState(), hostId) !== current) return;
-			if (!reply || !("sessionId" in reply)) {
-				setTaskError(reply && "code" in reply ? reply.code : "REMOTE_TASK_UNCONFIRMED");
-				return;
+			const reply = await createSshTask(current, hostId, taskProject, {
+				selected: selectedConnection,
+				profile: () => requestEndpoint({ target, hostId }, { action: "get" }, hostId),
+				task: window.ao.sshTask,
+				refresh: readSsh,
+				accept: (id, refreshed) => {
+					if (!selectedConnection(refreshed)) return false;
+					setSettings(false);
+					setComposer(undefined);
+					setManualWorker(id);
+					return true;
+				},
+			});
+			if ("code" in reply && taskEpoch.isCurrent(epoch) && taskAttempt.current === attempt) setTaskError(reply.code);
+		} finally {
+			if (taskAttempt.current === attempt) {
+				taskAttempt.current = undefined;
+				if (taskEpoch.isCurrent(epoch)) setTaskBusy(false);
 			}
-			const refreshed = await readSsh(target, hostId);
-			if (activeHost.current !== hostId) return;
-			if (!refreshed || refreshed.hostId !== hostId || !refreshed.sessions.some(s => s.id === reply.sessionId && s.projectId === taskProject && s.manual)) {
-				setTaskError("REMOTE_TASK_UNCONFIRMED");
-				return;
-			}
-			taskRequest.current = undefined;
-			setSettings(false);
-			setManualWorker(reply.sessionId);
-		} catch { setTaskError("REMOTE_TASK_UNCONFIRMED"); }
-		finally { taskPending.current = false; setBusy(false); }
+		}
 	}
+	const taskAlert = taskError && <p role="alert" className="px-3 text-destructive">{t("home.sshTaskFailed", { defaultValue: "Could not confirm the remote task. Check the host and retry." })} ({taskError})</p>;
 	if (worker) {
 		// Only a session of the verified snapshot opens; the host resolves the rest.
 		const selectedWorker = sessions.find(s => s.id === worker && (!manual || s.manual));
@@ -510,9 +547,20 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 			{project && !selected ? <p role="alert">{t("home.sshFailed")}</p> : <>
 				<div className="flex items-center justify-between gap-3">
 					<h2 className="font-medium">{selected && selected.name + " · "}{t("command.group.sessions")} ({sessions.length})</h2>
-					{taskProject && window.ao?.sshTask && <NewTaskButton disabled={busy} onClick={() => void startTask()} />}
+					{taskProject && window.ao?.sshTask && <NewTaskButton disabled={busy || taskBusy} onClick={() => useUiStore.getState().requestNewTask(taskProject, hostId, "ssh")} />}
 				</div>
-				{taskError && <p role="alert" className="text-destructive">{t("home.sshTaskFailed", { defaultValue: "Could not confirm the remote task. Check the host and retry." })} ({taskError})</p>}
+				{taskProject && composer?.connection === current && (
+					<NewTaskDialogFrame open title={`${selected?.name} · ${target.user}@${target.host}:${target.port}`}
+						onOpenChange={open => { if (!open && !taskBusy) { setComposer(undefined); setTaskError(undefined); } }}>
+						<TaskComposerForm canSubmit={!busy && !taskBusy} isSubmitting={taskBusy} onCreate={() => void startTask()}
+							labels={{ start: t("newTask.create"), starting: t("newTask.starting") }}
+							controls={<span className="flex-1">{t("home.sshManual")}</span>}>
+							<p className="p-3">{t("home.sshTaskHint", { defaultValue: "Create a session using this host’s saved profile. Type your first prompt in the terminal." })}</p>
+							{taskAlert}
+						</TaskComposerForm>
+					</NewTaskDialogFrame>
+				)}
+				{composer?.connection !== current && taskAlert}
 				<ul className="space-y-2">{sessions.map(s => <li className="flex items-center gap-3" key={s.id}>
 					<div className="min-w-0 flex-1 break-all"><span>{s.projectId} · {s.id}</span><WorkerState session={s} checkedAt={current.checkedAt} /></div>
 					{s.manual

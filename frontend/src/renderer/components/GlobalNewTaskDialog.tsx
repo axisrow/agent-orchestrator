@@ -27,7 +27,7 @@ export function GlobalNewTaskDialog() {
 		// Consume requests that arrive while this dialog is already open. In
 		// particular, do not retarget a populated form to another project, and do
 		// not replay the ignored request when the user later closes the dialog.
-		if (open) return;
+		if (open || newTaskRequest.transport === "ssh") return;
 		setProjectId(newTaskRequest.projectId);
 		setHostId(newTaskRequest.hostId);
 		setOpen(true);
