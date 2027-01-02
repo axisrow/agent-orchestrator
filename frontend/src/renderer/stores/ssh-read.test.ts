@@ -1,5 +1,5 @@
 import { expect, it, vi } from "vitest";
-import { cancelSshRead, disconnectSsh, invalidateSshWorkerTerminal, readSsh, useSshRead, type SshRead } from "./ssh-read";
+import { checkKnownSshHealth, cancelSshRead, disconnectSsh, invalidateSshWorkerTerminal, readSsh, useSshRead, type SshRead } from "./ssh-read";
 import { effectiveRemoteWorker, type RemoteWorkerTerminalBinding } from "../lib/remote-worker-terminal-invalidation";
 import type { HostSnapshot, SshAutoRequest, SshAutoReply, SshTarget } from "../../shared/host-snapshot";
 
@@ -180,4 +180,60 @@ it("publishes only the concrete Auto result and ignores a late cancelled or fore
 		expect(useSshRead.getState().current?.target).toEqual(target);
 		expect(useSshRead.getState().current?.target.profile).toBe("windows-pilot");
 	} finally { window.ao = original; disconnectSsh(); }
+});
+
+it("bound read atomically adopts a newer independent binding and passive health retains connection identity", async () => {
+	const target = { host: "fixture.invalid", user: "fixture", port: 22, profile: "pilot" as const };
+	const hostId = "h_11111111-1111-1111-1111-111111111111";
+	const snapshot = { apiVersion: 1, hostId, projects: [], sessions: [] };
+	const firstBinding = { hostId, targetKey: "pilot:fixture@fixture.invalid:22", epoch: 1 };
+	const nextBinding = { ...firstBinding, epoch: 2 };
+	const view = (binding: typeof firstBinding) => ({ binding, phase: "connected" as const, needsFreshVerification: false });
+	const hold = Promise.withResolvers<unknown>();
+	const original = window.ao;
+	try {
+		const readSshBound = vi.fn().mockResolvedValueOnce({ target, snapshot, health: view(firstBinding) }).mockResolvedValueOnce({ target, snapshot, health: view(nextBinding) });
+		const checkSshHealth = vi.fn().mockResolvedValueOnce({ binding: firstBinding, phase: "reconnecting-silent", needsFreshVerification: true, failure: "unanswered" }).mockReturnValueOnce(hold.promise);
+		window.ao = { ...original!, readSshBound, sshHealth: vi.fn(), checkSshHealth, readSshHost: vi.fn() };
+		await readSsh(target);
+		const selected = useSshRead.getState().current;
+		expect(selected?.healthBinding).toEqual(firstBinding);
+		await checkKnownSshHealth(hostId);
+		expect(useSshRead.getState().current).toBe(selected);
+		expect(useSshRead.getState().healthViews?.[hostId]?.phase).toBe("reconnecting-silent");
+		const late = checkKnownSshHealth(hostId);
+		await readSsh(target);
+		hold.resolve({ binding: firstBinding, phase: "unreachable", needsFreshVerification: true, failure: "unanswered" });
+		await late;
+		expect(useSshRead.getState().current?.healthBinding).toEqual(nextBinding);
+		expect(useSshRead.getState().healthViews?.[hostId]?.phase).toBe("connected");
+		expect(window.ao.readSshHost).not.toHaveBeenCalled();
+	} finally { window.ao = original; disconnectSsh(); }
+});
+
+it("partial or malformed bound bridge never falls back to a legacy read", async () => {
+	const target = { host: "fixture.invalid", user: "fixture", port: 22, profile: "pilot" as const };
+	const original = window.ao;
+	try {
+		const readSshHost = vi.fn();
+		window.ao = { ...original!, readSshHost, readSshBound: vi.fn() };
+		expect(await readSsh(target)).toBeNull();
+		expect(readSshHost).not.toHaveBeenCalled();
+		expect(useSshRead.getState().current).toBeNull();
+	} finally { window.ao = original; disconnectSsh(); }
+});
+
+it("fresh Auto strengthens the own catalog pin without dropping its atomic bound snapshot", async () => {
+	const target = { host: "fixture.invalid", user: "fixture", port: 22, profile: "pilot" as const };
+	const hostId = "h_11111111-1111-1111-1111-111111111111";
+	const snapshot = { apiVersion: 1, hostId, osFamily: "unix" as const, projects: [], sessions: [] };
+	const binding = { hostId, targetKey: "pilot:fixture@fixture.invalid:22", epoch: 5 };
+	const original = window.ao;
+	try {
+		useSshRead.setState({ saved: [{ ...target, hostId }] });
+		window.ao = { ...original!, readSshBound: vi.fn().mockResolvedValue({ target, snapshot, autoOSFamily: "unix", health: { binding, phase: "connected", needsFreshVerification: false } }), sshHealth: vi.fn(), checkSshHealth: vi.fn(), listSshHosts: vi.fn().mockResolvedValue([{ ...target, hostId, autoOSFamily: "unix" }]) };
+		expect(await readSsh({ ...target, profile: "auto" }, hostId)).toEqual(snapshot);
+		expect(useSshRead.getState().current?.healthBinding).toEqual(binding);
+		expect(useSshRead.getState().current?.catalogAutoOSFamily).toBe("unix");
+	} finally { window.ao = original; disconnectSsh(); useSshRead.setState({ saved: [] }); }
 });

@@ -1,4 +1,6 @@
-import type { SshTarget, SshTerminalBridge } from "../../shared/host-snapshot";
+import type { SshTarget, SshTerminalBridge, SshTerminalRetirement } from "../../shared/host-snapshot";
+import type { PassiveSshBinding } from "../../shared/ssh-host-health";
+import { sameSshHealthBinding } from "../../shared/ssh-health-view";
 
 type Handler = (event: { data?: string }) => void;
 
@@ -36,9 +38,11 @@ export class SshTerminalSocket {
 		shell = false,
 		interactive = false,
 		shellInput = false,
+		private expectedHealthBinding?: PassiveSshBinding,
 	) {
 		this.bridge = bridge;
-		bridge.open(target, sessionId, shellInput ? "shell-input" : shell ? "shell" : manual ? "manual" : interactive ? "interactive" : undefined).then(
+		const mode = shellInput ? "shell-input" : shell ? "shell" : manual ? "manual" : interactive ? "interactive" : undefined;
+		(expectedHealthBinding ? bridge.open(target, sessionId, mode, expectedHealthBinding) : bridge.open(target, sessionId, mode)).then(
 			(id) => {
 				// Closed while the main process was still answering.
 				if (this.readyState !== 0) {
@@ -47,7 +51,11 @@ export class SshTerminalSocket {
 				}
 				if (id === null) return this.refuse();
 				this.id = id;
-				this.off = bridge.onFrame(id, (frame, sshFailed) => {
+				this.off = bridge.onFrame(id, (frame, sshFailed, retirement) => {
+					if (retirement !== undefined) {
+						if (frame === null && this.acceptRetirement(retirement)) this.retireLocally();
+						return;
+					}
 					if (this.readyState === 0) {
 						// The relay answers with its ready frame, or with a terminal
 						// error when it failed before the stream. Any other first frame
@@ -89,6 +97,30 @@ export class SshTerminalSocket {
 		this.emit("close");
 	}
 
+	// A health notice is local, distinct from a pane exit or SSH EOF.
+	// Main binds it to the exact attachment owner; a bound-mode renderer
+	// independently checks the accepted connection receipt too.
+	private acceptRetirement(notice: SshTerminalRetirement): boolean {
+		return this.readyState !== 3 && this.id !== null && notice?.kind === "local-health-retired" &&
+			notice.attachmentId === this.id && (notice.reason === "unreachable" || notice.reason === "refused") &&
+			!!notice.binding && typeof notice.binding.hostId === "string" && typeof notice.binding.targetKey === "string" &&
+			Number.isSafeInteger(notice.binding.epoch) && notice.binding.epoch >= 0 &&
+			(!this.expectedHealthBinding || sameSshHealthBinding(this.expectedHealthBinding, notice.binding));
+	}
+
+	private retireLocally() {
+		// The main process has already closed this local relay. Drop the id
+		// before releasing an opening mux; no queued frame can reach it, no
+		// remote exit is synthesized, and pane error stops auto-reconnect.
+		this.id = null;
+		if (this.readyState === 0) {
+			this.readyState = 1;
+			this.emit("open");
+		}
+		this.emit("message", JSON.stringify({ ch: "terminal", type: "error", error: "SSH view closed locally; remote worker status unknown. Reconnect to verify the host." }));
+		this.close();
+	}
+
 	// A bridge the main process or the host refused is reported as an error,
 	// never as a plain drop, which the attachment would retry forever.
 	private refuse(sshFailed = false) {
@@ -123,10 +155,11 @@ export function sshTerminalSocket(
 	shell = false,
 	interactive = false,
 	shellInput = false,
+	expectedHealthBinding?: PassiveSshBinding,
 ) {
 	return class extends SshTerminalSocket {
 		constructor() {
-			super(bridge, target, sessionId, refused, unreachable, manual, shell, interactive, shellInput);
+			super(bridge, target, sessionId, refused, unreachable, manual, shell, interactive, shellInput, expectedHealthBinding);
 		}
 	};
 }

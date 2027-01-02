@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { expect, it, vi } from "vitest";
-import type { SshTerminalBridge, SshTarget } from "../../shared/host-snapshot";
+import type { SshTerminalBridge, SshTarget, SshTerminalRetirement } from "../../shared/host-snapshot";
 import { sshTerminalSocket } from "./ssh-terminal-socket";
 import { createTerminalMux, type MuxConnectionState } from "./terminal-mux";
 
@@ -8,7 +8,7 @@ const target: SshTarget = { host: "127.0.0.1", port: 24817, user: "fixture" };
 const settle = () => new Promise<void>((resolve) => { setTimeout(resolve, 0); });
 
 function fakeBridge(id: number | null) {
-	const receive = new Map<number, (frame: string | null, sshFailed?: boolean) => void>();
+	const receive = new Map<number, (frame: string | null, sshFailed?: boolean, retirement?: SshTerminalRetirement) => void>();
 	const sent: string[] = [];
 	const bridge: SshTerminalBridge = {
 		open: vi.fn(async () => id),
@@ -160,4 +160,57 @@ it("opens the explicit standalone QA shell as a read-only shell selection", asyn
  expect(output).toEqual(["OK"]);
  expect(sent).toHaveLength(1);
  mux.dispose();
+});
+
+const healthBinding = { hostId: "h_01234567-1234-1234-1234-123456789abc", targetKey: "local:fixture@127.0.0.1:24817", epoch: 5 };
+const notice: SshTerminalRetirement = { kind: "local-health-retired", binding: healthBinding, attachmentId: 7, reason: "unreachable" };
+
+it("local health retirement yields one terminal error, never remote exit or stale send", async () => {
+	const { bridge, sent, receive } = fakeBridge(7);
+	const Socket = sshTerminalSocket(bridge, target, "s1", "refused", "unreachable", false, false, false, false, healthBinding);
+	const mux = createTerminalMux("ssh", Socket as unknown as typeof WebSocket);
+	const errors: string[] = [], exits: number[] = [], states: MuxConnectionState[] = [];
+	mux.onError("s1", message => errors.push(message));
+	mux.onExit("s1", () => exits.push(1));
+	mux.onConnectionChange(state => states.push(state));
+	mux.open("s1", 80, 24);
+	await settle();
+	expect(bridge.open).toHaveBeenCalledWith(target, "s1", undefined, healthBinding);
+	const deliver = receive.get(7)!;
+	deliver('{"ch":"system","type":"ready"}');
+	deliver('{"ch":"terminal","id":"s1","type":"opened"}');
+	const sentBefore = sent.length;
+	deliver(null, false, { ...notice, attachmentId: 8 });
+	deliver(null, false, { ...notice, binding: { ...healthBinding, epoch: 4 } });
+	expect(errors).toEqual([]);
+	expect(states).toEqual(["open"]);
+	deliver(null, false, notice);
+	expect(errors).toEqual(["SSH view closed locally; remote worker status unknown. Reconnect to verify the host."]);
+	expect(exits).toEqual([]);
+	expect(states).toEqual(["open", "closed"]);
+	expect(bridge.close).not.toHaveBeenCalled();
+	mux.sendInput("s1", "later");
+	deliver(null, true);
+	deliver(null, false, notice);
+	expect(errors).toHaveLength(1);
+	expect(sent).toHaveLength(sentBefore);
+	expect(receive.has(7)).toBe(false);
+	mux.dispose();
+});
+
+it("local retirement before relay ready releases no queued open frame", async () => {
+	const { bridge, sent, receive } = fakeBridge(7);
+	const Socket = sshTerminalSocket(bridge, target, "s1", "refused", "unreachable", false, false, false, false, healthBinding);
+	const mux = createTerminalMux("ssh", Socket as unknown as typeof WebSocket);
+	const errors: string[] = [], exits: number[] = [];
+	mux.onError("s1", message => errors.push(message));
+	mux.onExit("s1", () => exits.push(1));
+	mux.open("s1", 80, 24);
+	await settle();
+	receive.get(7)!(null, false, notice);
+	expect(errors).toEqual(["SSH view closed locally; remote worker status unknown. Reconnect to verify the host."]);
+	expect(exits).toEqual([]);
+	expect(sent).toEqual([]);
+	expect(bridge.close).not.toHaveBeenCalled();
+	mux.dispose();
 });

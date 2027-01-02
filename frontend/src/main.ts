@@ -2946,7 +2946,7 @@ registerSshRead(ipcMain, getShellWebContents, createSshBridge(undefined, sshCata
 	const warning = shellInputWarning(settings.locale, target);
 	const result = await dialog.showMessageBox(warning);
 	return result.response === 1;
-});
+}, sender => sender === getShellWebContents() ? mainWindow : null);
 registerRemotesIpc(ipcMain, {
 	file: remotesFilePath(),
 	registry: remoteRegistry,

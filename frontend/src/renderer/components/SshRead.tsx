@@ -3,6 +3,8 @@ import { useNavigate } from "@tanstack/react-router";
 import { useTranslation } from "react-i18next";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import type { SshTarget, SshConnectRequest, SshTerminalBridge, SshCatalogEntry, SshHostFailure, RemoteSessionSummary } from "../../shared/host-snapshot";
+import type { PassiveSshBinding } from "../../shared/ssh-host-health";
+import { boundSshHealthBlocksNewAction, isExactRetainedSshRelay, matchSshHealthView, retainSshRelayOnHealth, type RetainedSshRelay } from "../../shared/ssh-health-view";
 import { remoteWorkerEnded as workerEnded } from "../../shared/host-snapshot";
 import { useTerminalSession, type AttachableTerminal } from "../hooks/useTerminalSession";
 import { sshTerminalSocket } from "../lib/ssh-terminal-socket";
@@ -141,7 +143,8 @@ export function SshSidebar({ localConfigured = true, catalogReady = true }: { lo
 	const grouped = multi && grouping === "host";
 	const connect = async (entry: SshCatalogEntry) => {
 		if (connectingRef.current.has(entry.hostId)) return;
-		if (sshConnection(useSshRead.getState(), entry.hostId)) {
+		const latest = useSshRead.getState(), selected = sshConnection(latest, entry.hostId);
+		if (selected && !boundSshHealthBlocksNewAction(!!selected.healthBinding, selected.healthBinding, latest.healthViews?.[entry.hostId])) {
 			selectSshHost(entry.hostId); void navigate(destination(entry.hostId)); return;
 		}
 		connectingRef.current.add(entry.hostId); setConnecting(new Set(connectingRef.current));
@@ -152,7 +155,7 @@ export function SshSidebar({ localConfigured = true, catalogReady = true }: { lo
 	};
 	const renderProjects = (entry: SshCatalogEntry, connection: SshRead, label: boolean) => connection.snapshot.projects.map(p => <div key={JSON.stringify([entry.hostId, p.id])} className="grid gap-0.5">
 		<button className="truncate rounded px-4 py-1 text-left hover:bg-muted" onClick={() => { selectSshHost(entry.hostId); void navigate(destination(entry.hostId, p.id)); }}>{p.name}{label && <span className="ml-1 text-xs text-muted-foreground"> · {hostLabel(entry)}</span>}</button>
-		{connection.snapshot.sessions.filter(s => s.projectId === p.id).flatMap(s => effectiveRemoteWorker(connection, s.id) ?? []).map(s => <div key={JSON.stringify([entry.hostId, p.id, s.id])} className="flex min-w-0 items-center"><button className="min-w-0 truncate rounded pl-7 py-1 text-left hover:bg-muted" onClick={() => { selectSshHost(entry.hostId); void navigate({ ...destination(entry.hostId, p.id), search: { project: p.id, session: s.id } }); }}>{s.id}</button><WorkerState session={s} checkedAt={connection.checkedAt} compact /></div>)}
+		{connection.snapshot.sessions.filter(s => s.projectId === p.id).flatMap(s => effectiveRemoteWorker(connection, s.id) ?? []).map(s => <div key={JSON.stringify([entry.hostId, p.id, s.id])} className="flex min-w-0 items-center"><button className="min-w-0 truncate rounded pl-7 py-1 text-left hover:bg-muted" onClick={() => { selectSshHost(entry.hostId); void navigate({ ...destination(entry.hostId, p.id), search: { project: p.id, session: s.id } }); }}>{s.id}</button>{!boundSshHealthBlocksNewAction(!!connection.healthBinding, connection.healthBinding, state.healthViews?.[entry.hostId]) ? <WorkerState session={s} checkedAt={connection.checkedAt} compact /> : <span className="text-xs text-muted-foreground">{t("activity.unknown")}</span>}</div>)}
 	</div>);
 	const renderStale = (entry: SshCatalogEntry) => {
 		const previous = state.stale[entry.hostId];
@@ -172,7 +175,7 @@ export function SshSidebar({ localConfigured = true, catalogReady = true }: { lo
 			return <div key={entry.hostId} data-ssh-host-id={entry.hostId} className="grid gap-1">
 				{(multi || !connection) && <div className="flex items-center gap-1">
 					{grouped ? <button className="flex min-w-0 flex-1 items-center gap-1 rounded px-1 py-1 text-left hover:bg-muted" aria-expanded={opened} onClick={() => toggle(entry.hostId)}>{opened ? <ChevronDown size={16}/> : <ChevronRight size={16}/>}<span className="truncate">{label}</span></button> : <button className="min-w-0 flex-1 truncate rounded px-1 py-1 text-left hover:bg-muted" onClick={() => void connect(entry)}>{label}</button>}
-					<span className="text-xs text-muted-foreground">{connecting.has(entry.hostId) ? t("common.loading") : connection ? t("remote.sshSavedOnline") : failure ? t("remote.sshSavedUnverified") : t("remote.sshSavedDisconnected")}</span>
+					<span className="text-xs text-muted-foreground">{connecting.has(entry.hostId) ? t("common.loading") : connection ? t(boundSshHealthBlocksNewAction(!!connection.healthBinding, connection.healthBinding, state.healthViews?.[entry.hostId]) ? "remote.sshSavedUnverified" : "remote.sshSavedOnline") : failure ? t("remote.sshSavedUnverified") : t("remote.sshSavedDisconnected")}</span>
 				</div>}
 				{failure && <div className="text-xs text-error"><SshFailureNotice failure={failure} role="status" /></div>}
 				{(!grouped || opened) && <>
@@ -193,32 +196,56 @@ export function SshSidebar({ localConfigured = true, catalogReady = true }: { lo
 
 type InputEnd = "expired" | "ended";
 
-function SshTerminal({ target, session, manual, shell = false, interactive = false, shellInput = false, inputExpiresAt, onInputEnd, onWorkerTerminalLoss }: {
+function SshTerminal({ target, session, manual, shell = false, interactive = false, shellInput = false, inputExpiresAt, onInputEnd, onWorkerTerminalLoss, healthBinding, onRelayAttached, onRelayLost }: {
 	target: SshTarget; session: string; manual: boolean; shell?: boolean; interactive?: boolean; shellInput?: boolean;
 	inputExpiresAt?: string; onInputEnd?: (reason: InputEnd) => void; onWorkerTerminalLoss?: () => void;
+	healthBinding?: PassiveSshBinding; onRelayAttached?: (token: symbol) => void; onRelayLost?: (token: symbol) => void;
 }) {
 	const { t } = useTranslation();
 	const bridge = window.ao?.sshTerminal;
 	if (!bridge) return <p className="p-6" role="alert">{t("home.sshTerminalUnavailable")}</p>;
-	return <SshAttachment target={target} session={session} manual={manual} shell={shell} interactive={interactive} shellInput={shellInput} inputExpiresAt={inputExpiresAt} onInputEnd={onInputEnd} onWorkerTerminalLoss={onWorkerTerminalLoss} bridge={bridge} refused={t("home.sshTerminalUnavailable")}
+	return <SshAttachment target={target} session={session} manual={manual} shell={shell} interactive={interactive} shellInput={shellInput} inputExpiresAt={inputExpiresAt} onInputEnd={onInputEnd} onWorkerTerminalLoss={onWorkerTerminalLoss} healthBinding={healthBinding} onRelayAttached={onRelayAttached} onRelayLost={onRelayLost} bridge={bridge} refused={t("home.sshTerminalUnavailable")}
 		unreachable={t("home.sshTerminalUnreachable")} />;
 }
 
-function SshAttachment({ target, session, manual, shell, interactive, shellInput, inputExpiresAt, onInputEnd, onWorkerTerminalLoss, bridge, refused, unreachable }: {
+function SshAttachment({ target, session, manual, shell, interactive, shellInput, inputExpiresAt, onInputEnd, onWorkerTerminalLoss, healthBinding, onRelayAttached, onRelayLost, bridge, refused, unreachable }: {
 	target: SshTarget; session: string; manual: boolean; shell: boolean; interactive: boolean; shellInput: boolean; bridge: SshTerminalBridge; refused: string; unreachable: string;
 	inputExpiresAt?: string; onInputEnd?: (reason: InputEnd) => void; onWorkerTerminalLoss?: () => void;
+	healthBinding?: PassiveSshBinding; onRelayAttached?: (token: symbol) => void; onRelayLost?: (token: symbol) => void;
 }) {
 	const { t } = useTranslation();
 	const theme = useResolvedTheme();
 	const createMux = useCallback(() => createTerminalMux(
-		"ssh", sshTerminalSocket(bridge, target, session, refused, unreachable, manual, shell, interactive, shellInput) as unknown as typeof WebSocket,
-	), [bridge, target, session, manual, shell, interactive, shellInput, refused, unreachable]);
+		"ssh", sshTerminalSocket(bridge, target, session, refused, unreachable, manual, shell, interactive, shellInput, healthBinding) as unknown as typeof WebSocket,
+	), [bridge, target, session, manual, shell, interactive, shellInput, refused, unreachable, healthBinding]);
 	const { attach, state, error } = useTerminalSession(undefined, {
-		daemonReady: true, autoReattach: !onWorkerTerminalLoss, readOnly: !manual && !interactive && !shellInput, manualInputOnly: interactive || shellInput, shellTerminalHandleId: session, createMux,
+		daemonReady: true, autoReattach: !healthBinding && !onWorkerTerminalLoss, readOnly: !manual && !interactive && !shellInput, manualInputOnly: interactive || shellInput, shellTerminalHandleId: session, createMux,
 		// SSH, the host and its daemon all answer before the pane opens.
 		openTimeoutMs: 15000,
 	});
 	const [terminal, setTerminal] = useState<AttachableTerminal | null>(null);
+	const attachmentReported = useRef(false);
+	const relayToken = useRef(Symbol("local SSH attachment"));
+	const relayLossReported = useRef(false);
+	const relayLostCallback = useRef(onRelayLost);
+	relayLostCallback.current = onRelayLost;
+	// React may remove this local pane even without a transport EOF (route
+	// change, early nonterminal details, missing bridge). Retire only this
+	// actual mount token, never a later pane that reused the route.
+	useEffect(() => () => {
+		if (attachmentReported.current) relayLostCallback.current?.(relayToken.current);
+		attachmentReported.current = false;
+	}, []);
+	useEffect(() => {
+		if (state === "attached" && !attachmentReported.current && !relayLossReported.current) {
+			attachmentReported.current = true;
+			onRelayAttached?.(relayToken.current);
+		}
+		if (["error", "exited", "reattaching"].includes(state) && !relayLossReported.current) {
+			relayLossReported.current = true;
+			onRelayLost?.(relayToken.current);
+		}
+	}, [state, onRelayAttached, onRelayLost]);
 	useEffect(() => {
 		if (!terminal) return;
 		let current = true;
@@ -280,6 +307,13 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 	const navigate = useNavigate();
 	const current = useSshRead(s => sshConnection(s, hostId));
 	const savedHost = useSshRead(s => s.saved.find(e => e.hostId === hostId));
+	const health = useSshRead(s => s.healthViews?.[hostId]);
+	const healthView = matchSshHealthView(current?.healthBinding, health);
+	const blocked = boundSshHealthBlocksNewAction(!!current?.healthBinding, current?.healthBinding, health);
+	// Only a previously confirmed attached pane of this exact route and
+	// accepted snapshot may remain during passive uncertainty.
+	const retainedRelay = useRef<RetainedSshRelay<SshRead> | undefined>(undefined);
+	const [, forceRelayRetirement] = useState(0);
 	const [busy, setBusy] = useState(false);
 	// A route or deep link can only open a read-only viewer. Launch requires a click.
 	const [manualWorker, setManualWorker] = useState<string>();
@@ -329,6 +363,7 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 		</div>
 	);
 	if (!current || current.snapshot.hostId !== hostId) {
+		retainedRelay.current = undefined;
 		activeWorkerTerminal.current = undefined;
 		return failed;
 	}
@@ -342,7 +377,7 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 	const shellDescriptor = shell ? snapshot.shells?.find(s => s.id === worker) : undefined;
 	const shellInput = !!shellDescriptor?.inputGeneration && !!shellApproval && shellApproval.connection === current && shellApproval.alias === worker;
 	const shellKey = shellDescriptor?.inputGeneration ? JSON.stringify([hostId, worker, shellDescriptor.inputGeneration, current.checkedAt]) : undefined;
-	const canEnableShell = !!shellKey && shellConsumed !== shellKey && !shellWarning && target.profile === "windows-pilot" && !!window.ao?.sshTerminal?.authorizeShellInput;
+	const canEnableShell = !blocked && !!shellKey && shellConsumed !== shellKey && !shellWarning && target.profile === "windows-pilot" && !!window.ao?.sshTerminal?.authorizeShellInput;
 	async function enableShellInput() {
 		if (!canEnableShell || !current || !worker || !shellKey || !window.ao?.sshTerminal?.authorizeShellInput) return;
 		const request = ++shellAttempt.current;
@@ -359,7 +394,7 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 	}
 	const taskProject = snapshot.taskProject && (!project || project === snapshot.taskProject) ? snapshot.taskProject : undefined;
 	async function startTask() {
-		if (taskPending.current || !taskProject || !window.ao?.sshTask || !current) return;
+		if (blocked || taskPending.current || !taskProject || !window.ao?.sshTask || !current) return;
 		taskPending.current = true;
 		setBusy(true);
 		setTaskError(undefined);
@@ -389,10 +424,12 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 		// Only a session of the verified snapshot opens; the host resolves the rest.
 		const selectedWorker = sessions.find(s => s.id === worker && (!manual || s.manual));
 		if (!shell && !selectedWorker) {
+			retainedRelay.current = undefined;
 			activeWorkerTerminal.current = undefined;
 			return failed;
 		}
 		if (!shell && !manual && selectedWorker && (marker || retiredRoute === routeKey)) {
+			retainedRelay.current = undefined;
 			activeWorkerTerminal.current = undefined;
 			return (
 				<main className="flex h-full w-full flex-col gap-4 p-4">
@@ -417,6 +454,7 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 		// Ordinary ended workers never start a terminal or advertise input. The
 		// separately opt-in manual QA launch remains reachable only by its explicit click.
 		if (!shell && !manual && selectedWorker && workerEnded(selectedWorker)) {
+			retainedRelay.current = undefined;
 			activeWorkerTerminal.current = undefined;
 			return (
 			<main className="flex h-full w-full flex-col gap-4 p-4">
@@ -433,8 +471,10 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 		const grant = !manual && !shell ? selectedWorker?.interactive : undefined;
 		const grantKey = grant && target.profile === "pilot" ? JSON.stringify([hostId, worker, grant.generation, grant.grantId, grant.expiresAt]) : undefined;
 		const interactive = !!grantKey && inputGrant === grantKey;
-		const canEnable = !!grant && !!grantKey && consumedInput !== grantKey && Date.parse(grant.expiresAt) > Date.now();
-		const terminalKey = JSON.stringify([target, worker, manual, interactive, shellInput, ...(!manual && !shell ? [hostId, project] : [])]);
+		const canEnable = !blocked && !!grant && !!grantKey && consumedInput !== grantKey && Date.parse(grant.expiresAt) > Date.now();
+		const terminalKey = JSON.stringify([target, worker, manual, interactive, shellInput, current.healthBinding?.epoch, ...(!manual && !shell ? [hostId, project] : [])]);
+		retainedRelay.current = retainSshRelayOnHealth(retainedRelay.current, terminalKey, current, healthView);
+		if (blocked && !retainedRelay.current) return <main className="p-6 space-y-3"><p role="status">{t("remote.sshSavedUnverified")}</p><Button variant="outline" onClick={() => void navigate(destination(hostId, project))}>{t("home.sshTerminalBack")}</Button><Button disabled={busy} onClick={async () => { setBusy(true); try { await readSsh(target, hostId); } finally { setBusy(false); } }}>{t("settings.project.refresh")}</Button></main>;
 		let onWorkerTerminalLoss: (() => void) | undefined;
 		if (!manual && !shell) {
 			// Bind once per actual pane (including mode switches). A replacement
@@ -448,6 +488,7 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 				// selection. A still-active pane must retire even when a newer
 				// verified snapshot makes its older observation ineligible for CAS.
 				if (activeWorkerTerminal.current?.binding !== evidence) return;
+				retainedRelay.current = undefined;
 				invalidateSshWorkerTerminal(evidence, evidence);
 				activeWorkerTerminal.current = undefined;
 				setRetiredRoute(routeKey);
@@ -465,7 +506,8 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 						void navigate(destination(hostId, project));
 					}}>{t("home.sshTerminalBack")}</Button>
 					<span className="truncate font-mono text-xs">{target.user}@{target.host}:{target.port} · {shell ? t(shellInput ? "terminal.sessionAria" : "home.sshQaShell") : worker}</span>
-					{!manual && !shell && selectedWorker && <WorkerState session={selectedWorker} checkedAt={current.checkedAt} compact />}
+					{!manual && !shell && selectedWorker && !blocked && <WorkerState session={selectedWorker} checkedAt={current.checkedAt} compact />}
+					{blocked && <span role="status">{t("remote.sshSavedUnverified")}</span>}
 					<span className="ml-auto text-muted-foreground">{manual ? t("home.sshManual") : interactive ? t("home.sshInteractiveHint") : shellInput ? null : t("home.sshTerminalHint")}</span>
 					{shell && (shellInput ? <Button variant="outline" onClick={() => onShellInputEnd("ended")}>{t("home.sshDisableInput")}</Button> : canEnableShell && <Button variant="outline" onClick={() => void enableShellInput()}>{t("home.sshEnableInput")}</Button>)}
 					{interactive ? <Button variant="outline" onClick={() => setInputGrant(undefined)}>{t("home.sshDisableInput")}</Button> : canEnable && <Button variant="outline" onClick={(event) => {
@@ -482,15 +524,22 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 					{!canEnable && <p>{t("home.sshInputGrantHelp")}</p>}
 				</div>}
 				{shell && !shellInput && shellEnd && <p role="status" className="border-b px-4 py-2 text-xs">{t(shellEnd === "expired" ? "home.sshInputExpired" : "home.sshInputEnded")}</p>}
-				<SshTerminal key={terminalKey} target={target} session={worker} manual={manual} shell={shell} interactive={interactive} shellInput={shellInput}
+				<SshTerminal key={terminalKey} healthBinding={current.healthBinding} onRelayAttached={token => { retainedRelay.current = { key: terminalKey, connection: current, token }; }} onRelayLost={token => {
+					const live = retainedRelay.current;
+					if (!isExactRetainedSshRelay(live, terminalKey, current, token)) return;
+					retainedRelay.current = undefined;
+					forceRelayRetirement(value => value + 1);
+				}} target={target} session={worker} manual={manual} shell={shell} interactive={interactive} shellInput={shellInput}
 					inputExpiresAt={shellInput ? shellApproval?.expiresAt : grant?.expiresAt} onInputEnd={shellInput ? onShellInputEnd : onInputEnd} onWorkerTerminalLoss={onWorkerTerminalLoss} />
 			</main>
 		);
 	}
+	retainedRelay.current = undefined;
 	return (
 		<main className="mx-auto h-full w-full max-w-3xl space-y-5 overflow-auto px-8 py-12 text-sm">
 			<h1 className="text-xl font-medium">{target.user}@{target.host}:{target.port}</h1>
 			<p className="break-all text-muted-foreground">
+				{blocked && <>{t("remote.sshSavedUnverified")} · </>}
 				{!sessions.some(s => s.manual) && <>{t("home.sshRead")} · </>}
 				{target.profile === "windows-pilot" && <>{t("home.sshHostWindows")} · </>}
 				{target.profile === "pilot" && <>{t("home.sshHostUnix")} · </>}
@@ -503,15 +552,15 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 					await readSsh(target, hostId);
 					setBusy(false);
 				}}>{busy ? t("common.loading") : t("settings.project.refresh")}</Button>
-				{snapshot.endpointAgent && <Button variant="outline" disabled={busy} aria-expanded={settings} onClick={() => setSettings(!settings)}>{t("settings.title")} · {t("settings.project.agents")}</Button>}
+				{snapshot.endpointAgent && <Button variant="outline" disabled={busy || blocked} aria-expanded={settings} onClick={() => setSettings(!settings)}>{t("settings.title")} · {t("settings.project.agents")}</Button>}
 				<Button variant="outline" onClick={leave}>{t("home.sshDisconnect")}</Button>
 			</div>
-			{settings && snapshot.endpointAgent && !busy && <LazyChunkBoundary>
+			{settings && snapshot.endpointAgent && !busy && !blocked && <LazyChunkBoundary>
 				<Suspense fallback={<p>{t("common.loading")}</p>}><SshEndpointAccount connection={current} /></Suspense>
 			</LazyChunkBoundary>}
 			{!project && snapshot.shells?.map(s => <div key={s.id} className="flex items-center gap-3">
 				<span className="flex-1">{t("home.sshQaShell")}</span>
-				<Button size="sm" variant="outline" onClick={() => void navigate({
+				<Button size="sm" variant="outline" disabled={blocked} onClick={() => void navigate({
 					to: "/ssh/$sshHost", params: { sshHost: hostId }, search: { project: undefined, session: s.id },
 				})}>{t("home.sshTerminal")}</Button>
 			</div>)}
@@ -521,13 +570,13 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 			{project && !selected ? <p role="alert">{t("home.sshFailed")}</p> : <>
 				<div className="flex items-center justify-between gap-3">
 					<h2 className="font-medium">{selected && selected.name + " · "}{t("command.group.sessions")} ({sessions.length})</h2>
-					{taskProject && window.ao?.sshTask && <NewTaskButton disabled={busy} onClick={() => void startTask()} />}
+					{taskProject && window.ao?.sshTask && <NewTaskButton disabled={busy || blocked} onClick={() => void startTask()} />}
 				</div>
 				{taskError && <p role="alert" className="text-destructive">{t("home.sshTaskFailed", { defaultValue: "Could not confirm the remote task. Check the host and retry." })} ({taskError})</p>}
 				<ul className="space-y-2">{sessions.map(s => <li className="flex items-center gap-3" key={s.id}>
-					<div className="min-w-0 flex-1 break-all"><span>{s.projectId} · {s.id}</span><WorkerState session={s} checkedAt={current.checkedAt} /></div>
+					<div className="min-w-0 flex-1 break-all"><span>{s.projectId} · {s.id}</span>{!blocked && <WorkerState session={s} checkedAt={current.checkedAt} />}</div>
 					{s.manual
-						? <Button size="sm" disabled={busy} onClick={() => setManualWorker(s.id)}>{t("home.sshOpenClaude")}</Button>
+						? <Button size="sm" disabled={busy || blocked} onClick={() => setManualWorker(s.id)}>{t("home.sshOpenClaude")}</Button>
 						: <Button size="sm" variant="outline" onClick={() => void navigate({
 							to: "/ssh/$sshHost", params: { sshHost: hostId }, search: { project, session: s.id },
 						})}>{t(workerEnded(s) || terminalWorkerInvalidated(current, s.id) ? "remote.sshWorkerDetails" : "home.sshTerminal")}</Button>}

@@ -1,4 +1,6 @@
 import type { components } from "../api/schema";
+import type { PassiveSshBinding } from "./ssh-host-health";
+import type { SshHealthView } from "./ssh-health-view";
 
 export interface DockerTarget {
 	containerId: string;
@@ -117,6 +119,9 @@ export interface SshFailureDiagnostic {
 export type SshHostFailure = "agent-unavailable" | "catalog-unavailable" | "identity-mismatch" | "unverified" | "auto-platform" | SshFailureDiagnostic;
 export type SshAutoReply = { target: SshTarget; snapshot: HostSnapshot } | { failure: SshHostFailure };
 export type ReadSshAuto = (target: SshAutoRequest, expectedHostId?: string, label?: string) => Promise<SshAutoReply | null>;
+export type SshBoundReply = { target: SshTarget; snapshot: HostSnapshot; health: SshHealthView; autoOSFamily?: HostSnapshot["osFamily"] } | { failure: SshHostFailure };
+export type ReadSshBound = (target: SshConnectRequest, expectedHostId?: string, label?: string) => Promise<SshBoundReply | null>;
+export type ReadSshHealth = (target: SshTarget, binding: PassiveSshBinding) => Promise<SshHealthView | null>;
 export type ReadSshHost = (target: SshTarget, expectedHostId?: string, label?: string) => Promise<HostSnapshot | null>;
 
 export type EndpointInput = components["schemas"]["SetAgentEndpointRequest"];
@@ -127,13 +132,21 @@ export type SshEndpoint = (target: SshTarget, hostId: string, request: EndpointR
 export type SshTaskReply = { sessionId: string } | { code: string };
 export type SshTask = (target: SshTarget, hostId: string, projectId: string, requestId: string) => Promise<SshTaskReply | null>;
 
+/** Local attachment retirement is not a remote terminal exit or stop. */
+export type SshTerminalRetirement = Readonly<{
+	kind: "local-health-retired";
+	binding: PassiveSshBinding;
+	attachmentId: number;
+	reason: "unreachable" | "refused";
+}>;
+
 // One opened bridge carries one session's terminal frames in both directions.
 export interface SshTerminalBridge {
-	open(target: SshTarget, sessionId: string, mode?: "manual" | "shell" | "interactive" | "shell-input"): Promise<number | null>;
+	open(target: SshTarget, sessionId: string, mode?: "manual" | "shell" | "interactive" | "shell-input", binding?: PassiveSshBinding): Promise<number | null>;
 	authorizeShellInput?(target: SshTarget, shellId: string): Promise<boolean>;
 	cancelShellInput?(target: SshTarget): void;
 	send(id: number, frame: string): void;
 	close(id: number): void;
 	/** A null frame means the SSH channel ended; sshFailed is set when ssh itself reported the failure. */
-	onFrame(id: number, listener: (frame: string | null, sshFailed?: boolean) => void): () => void;
+	onFrame(id: number, listener: (frame: string | null, sshFailed?: boolean, retirement?: SshTerminalRetirement) => void): () => void;
 }
