@@ -1,0 +1,268 @@
+package pr
+
+import (
+	"context"
+	"strings"
+	"time"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	qacore "github.com/aoagents/agent-orchestrator/backend/internal/qa"
+)
+
+const (
+	checkSCM    domain.WorkflowCheckKind = "scm_readiness"
+	checkReview domain.WorkflowCheckKind = "independent_review"
+	checkQA     domain.WorkflowCheckKind = "independent_qa"
+)
+
+// QAReportReceipt is returned only by an internal trusted report verifier.
+// It binds the authenticated QA submitter to the existing durable run. The
+// receipt ID is evidence, not a token; the existing QASessionID is not itself
+// proof that the assigned QA worker submitted the report.
+type QAReportReceipt struct {
+	ID, RunID, PRURL, TargetSHA string
+	WorkerID, QASessionID       domain.SessionID
+	Verdict                     domain.QAVerdict
+}
+
+// QAReportVerifier checks authenticated provenance of the exact persisted
+// report (including its scenarios). There is deliberately no default verifier
+// and no HTTP/CLI parameter for this interface. Legacy QA submissions do not
+// prove caller identity and must not be used by an automatic merge.
+type QAReportVerifier interface {
+	VerifyQAReport(context.Context, domain.QARun) (QAReportReceipt, error)
+}
+
+// ReviewApprovalReceipt attests that the exact provider approval belongs to
+// an independently authorized reviewer. A distinct login or provider aggregate
+// APPROVED alone cannot establish that authorization for this head.
+type ReviewApprovalReceipt struct {
+	ID, ReviewID, Reviewer string
+	Subject                domain.WorkflowCheckSubject
+}
+
+// ReviewApprovalVerifier is an internal trusted authority adapter. The current
+// provider summary exposes login/type, not membership or review permission;
+// without trusted verification the automatic check remains blocked.
+type ReviewApprovalVerifier interface {
+	VerifyReviewApproval(context.Context, domain.WorkflowCheckSubject, ports.SCMReviewSummaryObservation) (ReviewApprovalReceipt, error)
+}
+
+// AutomaticCheckVerifiers are daemon-owned dependencies, never caller input.
+// There is deliberately no production default for either verifier.
+type AutomaticCheckVerifiers struct {
+	Review ReviewApprovalVerifier
+	QA     QAReportVerifier
+}
+
+func checkResult(kind domain.WorkflowCheckKind, state domain.WorkflowCheckState, reason string, evidence ...string) domain.WorkflowCheckResult {
+	return domain.WorkflowCheckResult{Kind: kind, State: state, Reason: reason, EvidenceIDs: evidence}
+}
+
+// EvaluateAutomaticMergeChecks reads authoritative SCM and durable QA facts
+// using the existing ActionService. It never writes, merges, enqueues, or
+// changes manual Merge. Its result is input to a future scoped workflow/intent
+// boundary, not a replacement for owner authority or provider protection.
+func (s *ActionService) EvaluateAutomaticMergeChecks(ctx context.Context, request MergeRequest, verifiers AutomaticCheckVerifiers) domain.WorkflowCheckSet {
+	subject := domain.WorkflowCheckSubject{PRURL: request.PRURL, HeadSHA: strings.ToLower(strings.TrimSpace(request.ExpectedHeadSHA))}
+	result := domain.WorkflowCheckSet{Subject: subject}
+	blocked := func(reason string) domain.WorkflowCheckSet {
+		result.Checks = []domain.WorkflowCheckResult{
+			checkResult(checkSCM, domain.WorkflowCheckBlocked, reason),
+			checkResult(checkReview, domain.WorkflowCheckBlocked, "subject_unverified"),
+			checkResult(checkQA, domain.WorkflowCheckBlocked, "qa_pass_required_subject_unverified"),
+		}
+		return result
+	}
+	number, err := parsePRNumber(request.PRID)
+	if err != nil || strings.TrimSpace(request.PRURL) == "" || !gitSHAPattern.MatchString(subject.HeadSHA) || s.store == nil || s.reader == nil {
+		return blocked("invalid_or_unavailable_subject")
+	}
+	tracked, ok, err := s.store.GetPR(ctx, request.PRURL)
+	if err != nil || !ok || tracked.URL != request.PRURL || tracked.Number != number || !strings.EqualFold(tracked.HeadSHA, subject.HeadSHA) {
+		return blocked("tracked_head_unverified")
+	}
+	repo, ok := scmRepoForPR(tracked)
+	if !ok || tracked.Provider == "" || tracked.Host == "" || tracked.ProviderID == "" {
+		return blocked("repository_identity_unverified")
+	}
+	ref := ports.SCMPRRef{Repo: repo, Number: tracked.Number, URL: tracked.URL}
+	started := s.clock()
+	fresh, review, err := s.fetchMergeReadiness(ctx, ref)
+	checkedAt := s.clock()
+	result.CheckedAt = checkedAt
+	// Direct GitHub ActionService reads are synchronous and authoritative
+	// but the observer normally stamps ObservedAt only when persisting them.
+	// Use the local read completion; reject a supplied stale/future stamp.
+	if started.IsZero() || checkedAt.Before(started) || err != nil || !fresh.Fetched || fresh.Error != nil || fresh.PR.Number != number ||
+		fresh.Provider != repo.Provider || fresh.Host != repo.Host || fresh.Repo != repo.Repo ||
+		fresh.PR.ProviderID != tracked.ProviderID || fresh.PR.URL != tracked.URL ||
+		!strings.EqualFold(fresh.PR.HeadSHA, subject.HeadSHA) || !gitSHAPattern.MatchString(fresh.PR.BaseSHA) ||
+		(!fresh.ObservedAt.IsZero() && (fresh.ObservedAt.Before(started) || fresh.ObservedAt.After(checkedAt))) {
+		return blocked("current_provider_subject_unverified")
+	}
+	result.Subject = domain.WorkflowCheckSubject{
+		Provider: fresh.Provider, Host: fresh.Host, Repository: fresh.Repo, ProviderPRID: fresh.PR.ProviderID,
+		PRURL: fresh.PR.URL, Number: fresh.PR.Number, HeadSHA: subject.HeadSHA, BaseSHA: strings.ToLower(fresh.PR.BaseSHA),
+	}
+	published, err := s.publishedReviewIDs(ctx, tracked.URL)
+	switch {
+	case err != nil || fresh.CI.Partial || review.Partial || fresh.Review.Partial || review.Error != nil || fresh.Review.Error != nil:
+		result.Checks = append(result.Checks, checkResult(checkSCM, domain.WorkflowCheckBlocked, "scm_evidence_incomplete"))
+	case tracked.Draft || tracked.Merged || tracked.Closed || fresh.PR.Draft || fresh.PR.Merged || fresh.PR.Closed:
+		result.Checks = append(result.Checks, checkResult(checkSCM, domain.WorkflowCheckFail, "pr_not_open_ready"))
+	case fresh.CI.HeadSHA != fresh.PR.HeadSHA || fresh.CI.Summary == string(domain.CIUnknown) || fresh.CI.Summary == string(domain.CIPending):
+		result.Checks = append(result.Checks, checkResult(checkSCM, domain.WorkflowCheckBlocked, "ci_not_verified"))
+	case fresh.CI.Summary == string(domain.CIFailing):
+		result.Checks = append(result.Checks, checkResult(checkSCM, domain.WorkflowCheckFail, "ci_failed"))
+	case !fresh.Mergeability.Mergeable || fresh.Mergeability.Conflict || fresh.Mergeability.BehindBase ||
+		len(fresh.Mergeability.Blockers) != 0 || !(domain.MergeReadiness{
+		CI: domain.CIState(fresh.CI.Summary), Review: domain.ReviewApproved,
+		Mergeability:       domain.Mergeability(fresh.Mergeability.State),
+		UnresolvedComments: hasUnresolvedHumanComments(review.Threads, published),
+	}).ReadyToMerge():
+		result.Checks = append(result.Checks, checkResult(checkSCM, domain.WorkflowCheckBlocked, "merge_preconditions_not_met"))
+	default:
+		result.Checks = append(result.Checks, checkResult(checkSCM, domain.WorkflowCheckPass, "scm_verified"))
+	}
+	result.Checks = append(result.Checks, independentReviewCheck(ctx, result.Subject, fresh, review, s.clock(), verifiers.Review))
+	result.Checks = append(result.Checks, s.independentQACheck(ctx, tracked, result.Subject.HeadSHA, verifiers.QA))
+	return result
+}
+
+func independentReviewCheck(ctx context.Context, subject domain.WorkflowCheckSubject, fresh ports.SCMObservation, review ports.SCMReviewObservation, now time.Time, verifier ReviewApprovalVerifier) domain.WorkflowCheckResult {
+	if review.Partial || fresh.Review.Partial || review.Error != nil || fresh.Review.Error != nil ||
+		fresh.PR.Author == "" || fresh.Provider != "github" {
+		return checkResult(checkReview, domain.WorkflowCheckBlocked, "review_evidence_unverified")
+	}
+	if review.Decision == string(domain.ReviewChangesRequest) || fresh.Review.Decision == string(domain.ReviewChangesRequest) {
+		return checkResult(checkReview, domain.WorkflowCheckFail, "review_changes_requested")
+	}
+	if review.Decision != string(domain.ReviewApproved) || fresh.Review.Decision != string(domain.ReviewApproved) {
+		return checkResult(checkReview, domain.WorkflowCheckBlocked, "exact_head_approval_required")
+	}
+	// The provider adapter returns only the latest 20 summaries. A different
+	// author and exact current head must be present in that visible evidence.
+	// An equally timed or newer decisive review by that author makes an older
+	// approval ambiguous; never select it as proof.
+	seen := make(map[string]bool, len(review.Reviews))
+	for _, summary := range review.Reviews {
+		if summary.ID == "" || seen[summary.ID] {
+			return checkResult(checkReview, domain.WorkflowCheckBlocked, "review_evidence_unverified")
+		}
+		seen[summary.ID] = true
+	}
+	candidateFound := false
+	for _, approval := range review.Reviews {
+		if approval.State != string(domain.ReviewApproved) || approval.ID == "" ||
+			strings.TrimSpace(approval.Author) == "" || strings.EqualFold(strings.TrimSpace(approval.Author), strings.TrimSpace(fresh.PR.Author)) ||
+			!strings.EqualFold(approval.TargetSHA, fresh.PR.HeadSHA) || approval.SubmittedAt.IsZero() || approval.SubmittedAt.After(now) {
+			continue
+		}
+		superseded := false
+		for _, other := range review.Reviews {
+			if other.ID != approval.ID && strings.EqualFold(strings.TrimSpace(other.Author), strings.TrimSpace(approval.Author)) &&
+				(other.State == string(domain.ReviewApproved) || other.State == string(domain.ReviewChangesRequest)) &&
+				(other.SubmittedAt.IsZero() || !other.SubmittedAt.Before(approval.SubmittedAt)) {
+				superseded = true
+				break
+			}
+		}
+		if superseded {
+			continue
+		}
+		candidateFound = true
+		if verifier == nil {
+			continue
+		}
+		receipt, err := verifier.VerifyReviewApproval(ctx, subject, approval)
+		if err == nil && receipt.ID != "" && receipt.ReviewID == approval.ID &&
+			strings.EqualFold(strings.TrimSpace(receipt.Reviewer), strings.TrimSpace(approval.Author)) && receipt.Subject == subject {
+			return checkResult(checkReview, domain.WorkflowCheckPass, "exact_head_independent_approval", approval.ID, receipt.ID)
+		}
+	}
+	if candidateFound {
+		return checkResult(checkReview, domain.WorkflowCheckBlocked, "review_authority_unverified")
+	}
+	return checkResult(checkReview, domain.WorkflowCheckBlocked, "exact_head_independent_approval_required")
+}
+
+func (s *ActionService) independentQACheck(ctx context.Context, tracked domain.PullRequest, head string, verifier QAReportVerifier) domain.WorkflowCheckResult {
+	blocked := func(reason string, evidence ...string) domain.WorkflowCheckResult {
+		return checkResult(checkQA, domain.WorkflowCheckBlocked, reason, evidence...)
+	}
+	if tracked.SessionID == "" {
+		return blocked("qa_pass_required_worker_unmapped")
+	}
+	worker, ok, err := s.store.GetSession(ctx, tracked.SessionID)
+	if err != nil || !ok || worker.ID != tracked.SessionID || worker.ProjectID == "" ||
+		worker.Kind != domain.KindWorker || worker.ReviewOnly || worker.Metadata.TaskRole == domain.TaskRoleQA {
+		return blocked("qa_pass_required_worker_unverified")
+	}
+	project, ok, err := s.store.GetProject(ctx, string(worker.ProjectID))
+	if err != nil || !ok || project.ID != string(worker.ProjectID) || !project.ArchivedAt.IsZero() {
+		return blocked("qa_pass_required_project_unverified")
+	}
+	if qacore.Mode(project.Config.QAMode) != qacore.ModeManual && qacore.Mode(project.Config.QAMode) != qacore.ModeAuto {
+		return blocked("qa_pass_required_disabled")
+	}
+	runs, err := s.store.ListQARunsBySession(ctx, worker.ID)
+	if err != nil {
+		return blocked("qa_pass_required_evidence_unavailable")
+	}
+	var latest *domain.QARun
+	ambiguous := false
+	for _, run := range runs {
+		if run.PRURL != tracked.URL || !strings.EqualFold(run.TargetSHA, head) {
+			continue
+		}
+		if run.SessionID != worker.ID {
+			return blocked("qa_pass_required_evidence_unverified")
+		}
+		if latest == nil || run.CreatedAt.After(latest.CreatedAt) {
+			copy := run
+			latest, ambiguous = &copy, false
+		} else if run.CreatedAt.Equal(latest.CreatedAt) && run.ID != latest.ID {
+			ambiguous = true
+		}
+	}
+	if latest == nil || ambiguous || latest.ID == "" || latest.CreatedAt.IsZero() {
+		return blocked("qa_pass_required_current_head")
+	}
+	run := *latest
+	if run.Status != domain.ReviewRunComplete || run.FailureReason != "" || run.EndedAt == nil || run.EndedAt.Before(run.CreatedAt) || run.EndedAt.After(s.clock()) {
+		return blocked("qa_pass_required_incomplete", run.ID)
+	}
+	if run.TriggerSource != domain.ReviewTriggerManual && run.TriggerSource != domain.ReviewTriggerAuto {
+		return blocked("qa_pass_required_trigger_unverified", run.ID)
+	}
+	if run.Verdict == domain.QAVerdictFailed {
+		return checkResult(checkQA, domain.WorkflowCheckFail, "qa_failed", run.ID)
+	}
+	if run.Verdict != domain.QAVerdictPassed || len(run.Scenarios) == 0 {
+		return blocked("qa_pass_required_not_passed", run.ID)
+	}
+	for _, scenario := range run.Scenarios {
+		if scenario.Outcome != domain.QAVerdictPassed || strings.TrimSpace(scenario.Title) == "" ||
+			strings.TrimSpace(scenario.Action) == "" || strings.TrimSpace(scenario.Expected) == "" ||
+			strings.TrimSpace(scenario.Actual) == "" || strings.TrimSpace(scenario.Evidence) == "" {
+			return blocked("qa_pass_required_report_unverified", run.ID)
+		}
+	}
+	if run.QASessionID == "" || run.QASessionID == worker.ID || verifier == nil {
+		return blocked("qa_pass_required_submitter_unverified", run.ID)
+	}
+	qa, ok, err := s.store.GetSession(ctx, run.QASessionID)
+	if err != nil || !ok || qa.ID != run.QASessionID || qa.ProjectID != worker.ProjectID ||
+		qa.Kind != domain.KindWorker || !qa.ReviewOnly || qa.Metadata.TaskRole != domain.TaskRoleQA {
+		return blocked("qa_pass_required_submitter_unverified", run.ID)
+	}
+	receipt, err := verifier.VerifyQAReport(ctx, run)
+	if err != nil || receipt.ID == "" || receipt.RunID != run.ID || receipt.WorkerID != worker.ID ||
+		receipt.QASessionID != qa.ID || receipt.PRURL != run.PRURL ||
+		!strings.EqualFold(receipt.TargetSHA, head) || receipt.Verdict != domain.QAVerdictPassed {
+		return blocked("qa_pass_required_submitter_unverified", run.ID)
+	}
+	return checkResult(checkQA, domain.WorkflowCheckPass, "qa_pass_verified", run.ID, receipt.ID)
+}
