@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/sshcatalog"
 )
 
 // Keep the local CLI boundary narrow. Never serialize connection details,
@@ -25,8 +27,9 @@ type snapshotProjects struct {
 	} `json:"projects"`
 }
 type snapshotSession struct {
-	ID          string              `json:"id"`
-	ProjectID   string              `json:"projectId"`
+	ID        string `json:"id"`
+	ProjectID string `json:"projectId"`
+	sshcatalog.SessionState
 	Manual      *manualClaudeTarget `json:"manual,omitempty"`
 	Interactive *remoteInputTarget  `json:"interactive,omitempty"`
 }
@@ -90,18 +93,14 @@ func readLocalSnapshot(ctx context.Context, expected string, read func(context.C
 					}
 				}
 			}
-			if sshShellAvailable(ctx, expected, read) {
-				result.Shells = []snapshotShell{{ID: sshShellAlias(expected)}}
+			if shell := sshShellSnapshot(ctx, expected, read); shell != nil {
+				result.Shells = []snapshotShell{*shell}
 			}
 			break
 		}
 		headers := map[string]string{"X-AO-Expected-Host-ID": expected}
 		var sessions struct {
-			Sessions []struct {
-				ID, ProjectID, Kind, Mode, Harness, TerminalGeneration string
-				IsTerminated, ReviewOnly                               bool
-				Activity                                               sessionActivity
-			} `json:"sessions"`
+			Sessions []json.RawMessage `json:"sessions"`
 		}
 		var out any = &result.snapshotProjects
 		if path != "projects" {
@@ -121,16 +120,35 @@ func readLocalSnapshot(ctx context.Context, expected string, read func(context.C
 			// Only the SSH account's explicit opt-in can advertise an interactive worker.
 			allowed := os.Getenv("AO_QA_CLAUDE_WORKER")
 			result.Sessions = make([]snapshotSession, 0, len(sessions.Sessions))
-			for _, s := range sessions.Sessions {
-				item := snapshotSession{ID: s.ID, ProjectID: s.ProjectID}
-				start := s.Activity.State == "exited"
+			for _, raw := range sessions.Sessions {
+				var s struct {
+					ID, ProjectID, Kind, Mode, Harness, TerminalGeneration string
+					ReviewOnly                                             bool
+				}
+				if err := json.Unmarshal(raw, &s); err != nil {
+					return nil, err
+				}
+				item := snapshotSession{ID: s.ID, ProjectID: s.ProjectID, SessionState: sshcatalog.ProjectDaemonSessionState(raw)}
+				// Old, null, malformed or unknown optional facts are still valid
+				// read-only rows. They cannot establish non-terminated worker authority.
+				var authority struct {
+					IsTerminated bool
+					Activity     sessionActivity
+				}
+				if item.IsTerminated == nil || *item.IsTerminated ||
+					item.Activity == nil || item.Activity.State == "" || item.Activity.State == "unknown" ||
+					json.Unmarshal(raw, &authority) != nil {
+					result.Sessions = append(result.Sessions, item)
+					continue
+				}
+				start := authority.Activity.State == "exited"
 				workerAllowed := allowed != "" && s.ID == allowed || result.TaskProject != "" && s.ProjectID == result.TaskProject && strings.HasPrefix(s.TerminalGeneration, domain.ManualClaudeLaunchPrefix)
 				if workerAllowed && s.Kind == "worker" && s.Harness == "claude-code" && s.Mode == "tui" &&
-					!s.IsTerminated && !s.ReviewOnly && s.TerminalGeneration != "" &&
+					!authority.IsTerminated && !s.ReviewOnly && s.TerminalGeneration != "" &&
 					(start || strings.HasPrefix(s.TerminalGeneration, domain.ManualClaudeLaunchPrefix)) {
 					item.Manual = &manualClaudeTarget{Worker: s.ID, Generation: s.TerminalGeneration, Start: start}
 				}
-				if item.Manual == nil && !start && s.Kind == "worker" && s.Mode == "tui" && !s.IsTerminated && !s.ReviewOnly && validTerminalSession(s.TerminalGeneration) && !strings.HasPrefix(s.TerminalGeneration, domain.ManualClaudeLaunchPrefix) {
+				if item.Manual == nil && !start && s.Kind == "worker" && s.Mode == "tui" && !authority.IsTerminated && !s.ReviewOnly && validTerminalSession(s.TerminalGeneration) && !strings.HasPrefix(s.TerminalGeneration, domain.ManualClaudeLaunchPrefix) {
 					eligible[s.ID] = s.TerminalGeneration
 				}
 				result.Sessions = append(result.Sessions, item)

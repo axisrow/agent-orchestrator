@@ -300,6 +300,10 @@ func shouldEmitCLIInvocation(cmd *cobra.Command) bool {
 		return false
 	}
 	switch commandPath {
+	case "ao session archive":
+		// The archive preview promises GET-only loopback traffic.
+		dryRun, _ := cmd.Flags().GetBool("dry-run")
+		return !dryRun
 	// "ao daemon"/"ao start" are supervisor-driven bootstrapping, and
 	// "ao completion"/"ao help" are shell setup and self-documentation.
 	// "ao pty-host", "ao agent-process", and "ao mcp" are internal runtime
