@@ -213,6 +213,7 @@ var legacyActorlessUserCLICommands = map[string]struct{}{
 	"ao session claim-pr":    {},
 	"ao session cleanup":     {},
 	"ao session exit-agent":  {},
+	"ao session history":     {},
 	"ao session interrupt":   {},
 	"ao session kill":        {},
 	"ao session rename":      {},
