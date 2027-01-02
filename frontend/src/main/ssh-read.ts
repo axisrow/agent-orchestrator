@@ -170,7 +170,7 @@ function streamInvocation(target: SshTarget, operation: "terminal" | "endpoint" 
 	};
 }
 
-type TerminalCall = ReturnType<typeof terminalInvocation> & { shellInputStillCurrent?: () => boolean; plainShellStillCurrent?: () => boolean };
+type TerminalCall = ReturnType<typeof terminalInvocation> & { interactiveStillCurrent?: () => boolean; shellInputStillCurrent?: () => boolean; plainShellStillCurrent?: () => boolean };
 
 // A process that could not start failed the way ssh reports it.
 export function terminalProcess(child: Pick<ChildProcess, "stdin" | "stdout" | "kill" | "on">): TerminalProcess {
@@ -418,7 +418,7 @@ export function createSshReader(run = readViaSsh) {
 // One SSH process at a time carries one session's terminal frames to the shell.
 export function createSshTerminal(launch = openTerminal) {
 	let next = 0;
-	let live: { id: number; child: TerminalProcess; connectionKey: string; readOnlySession?: string; interactiveSession?: RemoteInputTarget; shellInputSession?: RemoteShellInput; ready?: boolean; shellOpenSent?: boolean; shellOpened?: boolean; shellClosed?: boolean; shellExpiresAt?: number; shellInputStillCurrent?: () => boolean; plainShell?: { stillCurrent: () => boolean; deliver: (frame: string | null, sshFailed?: boolean) => void } } | null = null;
+	let live: { id: number; child: TerminalProcess; connectionKey: string; readOnlySession?: string; interactiveSession?: RemoteInputTarget; interactiveStillCurrent?: () => boolean; shellInputSession?: RemoteShellInput; ready?: boolean; shellOpenSent?: boolean; shellOpened?: boolean; shellClosed?: boolean; shellExpiresAt?: number; shellInputStillCurrent?: () => boolean; plainShell?: { stillCurrent: () => boolean; deliver: (frame: string | null, sshFailed?: boolean) => void } } | null = null;
 	const stop = (child: TerminalProcess) => {
 		child.stdin?.end();
 		child.kill();
@@ -435,7 +435,7 @@ export function createSshTerminal(launch = openTerminal) {
 			const child = launch(call);
 			const id = ++next;
 			if (live) stop(live.child);
-			live = { id, child, connectionKey: call.connectionKey, readOnlySession: call.readOnlySession, interactiveSession: call.interactiveSession, shellInputSession: call.shellInputSession, shellExpiresAt: call.shellInputSession ? Date.now() + 60 * 60_000 : undefined, shellInputStillCurrent: call.shellInputStillCurrent, plainShell: call.plainShellStillCurrent ? { stillCurrent: call.plainShellStillCurrent, deliver } : undefined };
+			live = { id, child, connectionKey: call.connectionKey, readOnlySession: call.readOnlySession, interactiveSession: call.interactiveSession, interactiveStillCurrent: call.interactiveStillCurrent, shellInputSession: call.shellInputSession, shellExpiresAt: call.shellInputSession ? Date.now() + 60 * 60_000 : undefined, shellInputStillCurrent: call.shellInputStillCurrent, plainShell: call.plainShellStillCurrent ? { stillCurrent: call.plainShellStillCurrent, deliver } : undefined };
 			if (!child.stdin || !child.stdout) {
 				live = null;
 				stop(child);
@@ -460,6 +460,7 @@ export function createSshTerminal(launch = openTerminal) {
 			});
 			createInterface({ input: child.stdout }).on("line", (line) => {
 				if (live?.child !== child) return;
+				if (live.interactiveStillCurrent && !live.interactiveStillCurrent()) { live = null; stop(child); return; }
 				if (line.length > outputLimit) {
 					// Not a frame the daemon sends. End the stream rather than
 					// lose output without a word.
@@ -510,6 +511,7 @@ export function createSshTerminal(launch = openTerminal) {
 				} catch { return; }
 			}
 			if (live.interactiveSession) {
+				if (live.interactiveStillCurrent && !live.interactiveStillCurrent()) { const child = live.child; live = null; stop(child); return; }
 				if (!live.ready || Date.parse(live.interactiveSession.expiresAt) <= Date.now()) return;
 				try {
 					const value = JSON.parse(frame); const session = live.interactiveSession.session;
@@ -567,6 +569,7 @@ export function registerSshRead(
 	let consent: { key: string; shell: string; generation: string; hostId: string; expiresAt: number; owner: ShellOwner } | undefined;
 	let warning: { key: string; request: number; owner: ShellOwner } | undefined;
 	let activeShellOwner: { key: string; owner: ShellOwner } | undefined;
+	let activeInteractiveOwner: ShellOwner | undefined;
 	let consentSequence = 0;
 	const ownerCurrent = (owner: ShellOwner) => shell() === owner.sender && !owner.sender.isDestroyed() &&
 		owner.sender.mainFrame === owner.frame && ownerEpoch.get(owner.sender) === owner.epoch;
@@ -579,9 +582,10 @@ export function registerSshRead(
 				if (consent?.owner.sender === sender) consent = undefined;
 				if (warning?.owner.sender === sender) { warning = undefined; ++consentSequence; }
 				if (activeShellOwner?.owner.sender === sender) { activeShellOwner = undefined; terminal.closeShellInput(); }
+				if (activeInteractiveOwner?.sender === sender) { activeInteractiveOwner = undefined; terminal.closeInteractive(); }
 			};
-			// A frame object may survive navigation; never inherit a prior consent
-			// across reload, renderer loss, or destruction of the warning's owner.
+			// A frame object may survive navigation; never inherit prior input authority
+			// across reload, renderer loss, or destruction of its owner.
 			sender.on("did-start-navigation", retire);
 			sender.on("render-process-gone", retire);
 			sender.once("destroyed", retire);
@@ -668,15 +672,22 @@ export function registerSshRead(
 		// Moving to any other verified terminal invalidates unanswered consent and
 		// closes only the old local shell-input relay, never the remote owned shell.
 		if (!shellInput) cancelShellInput();
+		// The one-use host grant authorizes this renderer lifetime, not a future
+		// renderer which happens to receive the same local stream ID.
+		const interactiveOwner = interactive ? captureOwner(event) : undefined;
+		if (interactiveOwner && !ownerCurrent(interactiveOwner)) return null;
+		activeInteractiveOwner = interactiveOwner;
+		const interactiveStillCurrent = interactiveOwner ? () => ownerCurrent(interactiveOwner) && pin(target) === expectHost && sessionFor(target, session) === selected && !terminalReadOnlyFromEnv(process.env) : undefined;
 		let id = 0;
 		const plainShellStillCurrent = mode === "shell" ? () => pin(target) === expectHost && shellFor(target, session) : undefined;
-		const call = { ...terminalInvocation(target, session, expectHost, manual, shell, interactive, shellInput), ...(shellInputStillCurrent && { shellInputStillCurrent }), ...(plainShellStillCurrent && { plainShellStillCurrent }) };
+		const call = { ...terminalInvocation(target, session, expectHost, manual, shell, interactive, shellInput), ...(interactiveStillCurrent && { interactiveStillCurrent }), ...(shellInputStillCurrent && { shellInputStillCurrent }), ...(plainShellStillCurrent && { plainShellStillCurrent }) };
 		if (interactive && selected) delete selected.interactive; // no reconnect or replay of this grant
 		// Consume the launch action once. Reconnects can only attach to the
 		// generation returned by this host, even if the SSH stream drops.
 		if (manual) manual.start = false;
 		let awaitingReady = !!manual || !!interactive || !!shellInput;
 		id = terminal.connect(call, (frame, sshFailed) => {
+			if (interactiveStillCurrent && !interactiveStillCurrent()) { terminal.close(id, true); return; }
 			if (awaitingReady && frame) {
 				awaitingReady = false;
 				try {
