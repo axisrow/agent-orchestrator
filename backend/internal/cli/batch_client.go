@@ -159,8 +159,8 @@ func validateBatchPlan(plan controllers.EnqueueBatchRequest) error {
 // explicitly is the existing server-side idempotency contract.
 func batchCallError(err error, submitting bool) error {
 	var apiErr apiResponseError
-	if errors.As(err, &apiErr) && apiErr.StatusCode >= 400 && apiErr.StatusCode < 500 && apiErr.StatusCode != 408 {
-		if !submitting && apiErr.StatusCode == 404 {
+	if errors.As(err, &apiErr) && apiErr.StatusCode >= 400 && apiErr.StatusCode < 500 && apiErr.StatusCode != http.StatusRequestTimeout {
+		if !submitting && apiErr.StatusCode == http.StatusNotFound {
 			return errors.New("batch not found")
 		}
 		return fmt.Errorf("daemon refused batch request (HTTP %d)", apiErr.StatusCode)
