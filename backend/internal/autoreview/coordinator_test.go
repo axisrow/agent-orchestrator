@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/cdc"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
 )
@@ -629,4 +630,51 @@ func TestCoordinatorPeriodicallyEvaluatesPersistedFacts(t *testing.T) {
 
 	cancel()
 	<-done
+}
+
+func TestObservedReadyWakeUsesNormalReviewGate(t *testing.T) {
+	now := time.Date(2026, 8, 5, 12, 0, 0, 0, time.UTC)
+	store := &fakeStore{
+		session: domain.SessionRecord{ID: "s1", ProjectID: "p1", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode, AutoReviewEnabled: true, Activity: domain.Activity{State: domain.ActivityActive, LastActivityAt: now}},
+		project: domain.ProjectRecord{ID: "p1"},
+		prs:     []domain.PullRequest{{URL: "pr1", Number: 1, HeadSHA: "sha1", Draft: true}},
+	}
+	trigger := &fakeTrigger{}
+	c := New(store, trigger, Config{Clock: func() time.Time { return now }})
+	bcast := cdc.NewBroadcaster()
+	defer bcast.Subscribe(c.ObservePR)()
+	bcast.Publish(cdc.Event{Seq: 1, SessionID: "s1", Type: cdc.EventPRUpdated, Payload: []byte(`{"url":"pr1","state":"draft"}`)})
+	if len(c.observedPending) != 0 {
+		t.Fatal("draft wake queued")
+	}
+	ready := cdc.Event{Seq: 2, SessionID: "s1", Type: cdc.EventPRUpdated, Payload: []byte(`{"url":"pr1","state":"open","headSha":"sha1","ci":"pending"}`)}
+	// A misleading Ready hint cannot override the durable draft/active gate.
+	bcast.Publish(ready)
+	c.runObserved(context.Background())
+	if trigger.calls != 0 {
+		t.Fatal("hint bypassed normal gate")
+	}
+	store.prs[0].Draft = false
+	bcast.Publish(ready)
+	c.runObserved(context.Background())
+	if trigger.calls != 0 {
+		t.Fatal("Ready wake bypassed active/idle gate")
+	}
+	store.session.Activity = domain.Activity{State: domain.ActivityIdle, LastActivityAt: now.Add(-time.Minute)}
+	for range 100 {
+		bcast.Publish(ready)
+	}
+	if len(c.observedPending) != 1 {
+		t.Fatal("repeated Ready not coalesced")
+	}
+	c.runObserved(context.Background())
+	if trigger.calls != 1 {
+		t.Fatalf("Ready at same head called review %d times", trigger.calls)
+	}
+	store.runs = []domain.ReviewRun{{PRURL: "pr1", TargetSHA: "sha1", Status: domain.ReviewRunComplete, Verdict: domain.VerdictApproved}}
+	bcast.Publish(ready)
+	c.runObserved(context.Background())
+	if trigger.calls != 1 {
+		t.Fatal("current approved head was reviewed again")
+	}
 }

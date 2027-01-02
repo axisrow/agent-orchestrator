@@ -4,11 +4,13 @@ package autoreview
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"sync"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/cdc"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
 )
@@ -71,6 +73,13 @@ type Coordinator struct {
 	pendingHeads map[domain.SessionID]map[string]string
 	nudging      map[domain.SessionID]bool
 	pushedAt     map[domain.SessionID]time.Time
+
+	// Observed PR updates use the existing normal evaluation loop, never
+	// the push-only bypass of idle eligibility.
+	observedMu       sync.Mutex
+	observedPending  map[domain.SessionID]struct{}
+	observedWake     chan struct{}
+	observedOverflow bool
 }
 
 // Config customizes coordinator timing and logging.
@@ -83,7 +92,7 @@ type Config struct {
 
 // New constructs an auto-review coordinator.
 func New(store Store, reviews Trigger, cfg Config) *Coordinator {
-	c := &Coordinator{store: store, reviews: reviews, clock: cfg.Clock, idleThreshold: cfg.IdleThreshold, sweepInterval: cfg.SweepInterval, logger: cfg.Logger}
+	c := &Coordinator{store: store, reviews: reviews, clock: cfg.Clock, idleThreshold: cfg.IdleThreshold, sweepInterval: cfg.SweepInterval, logger: cfg.Logger, observedPending: make(map[domain.SessionID]struct{}), observedWake: make(chan struct{}, 1)}
 	if c.clock == nil {
 		c.clock = time.Now
 	}
@@ -454,6 +463,64 @@ func pushSessionGate(session domain.SessionRecord) string {
 	return ""
 }
 
+// ObservePR schedules normal evaluation after a committed provider PR update.
+// The CDC state is only a wake hint: EvaluateSession reads current session,
+// project, PR and review-run facts, including the original idle gate.
+func (c *Coordinator) ObservePR(event cdc.Event) {
+	if event.Seq <= 0 || event.SessionID == "" || len(event.Payload) > 4096 ||
+		(event.Type != cdc.EventPRCreated && event.Type != cdc.EventPRUpdated) {
+		return
+	}
+	var pr struct {
+		State string `json:"state"`
+		URL   string `json:"url"`
+	}
+	if json.Unmarshal(event.Payload, &pr) != nil || pr.State != string(domain.PRStateOpen) || pr.URL == "" {
+		return
+	}
+	c.observedMu.Lock()
+	id := domain.SessionID(event.SessionID)
+	if _, exists := c.observedPending[id]; !exists {
+		if len(c.observedPending) < 512 {
+			c.observedPending[id] = struct{}{}
+		} else {
+			c.observedOverflow = true
+		}
+	}
+	c.observedMu.Unlock()
+	select {
+	case c.observedWake <- struct{}{}:
+	default:
+	}
+}
+
+func (c *Coordinator) runObserved(ctx context.Context) {
+	c.observedMu.Lock()
+	pending, overflow := c.observedPending, c.observedOverflow
+	c.observedPending, c.observedOverflow = make(map[domain.SessionID]struct{}), false
+	c.observedMu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
+	if overflow {
+		if err := c.Sweep(ctx); err != nil {
+			c.logger.Error("auto-review: observed overflow sweep failed", "err", err)
+		}
+		return
+	}
+	for id := range pending {
+		if ctx.Err() != nil {
+			return
+		}
+		result, err := c.EvaluateSession(ctx, id)
+		if err != nil {
+			c.logger.Error("auto-review: observed PR evaluation failed", "session_id", id, "err", err)
+		} else if result.Triggered {
+			c.logger.Info("auto-review: observed PR review started", "session_id", id)
+		}
+	}
+}
+
 // Sweep evaluates every known session, isolating per-session failures.
 func (c *Coordinator) Sweep(ctx context.Context) error {
 	sessions, err := c.store.ListAllSessions(ctx)
@@ -486,6 +553,8 @@ func (c *Coordinator) Start(ctx context.Context) <-chan struct{} {
 			select {
 			case <-ctx.Done():
 				return
+			case <-c.observedWake:
+				c.runObserved(ctx)
 			case <-ticker.C:
 				if err := c.Sweep(ctx); err != nil {
 					c.logger.Error("auto-review: sweep failed", "err", err)
