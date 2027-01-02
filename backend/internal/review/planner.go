@@ -19,8 +19,8 @@ const (
 	ReviewStateUpToDate = contract.AOReviewUpToDate
 	// ReviewStateChangesRequested means AO requested changes on the PR's current head.
 	ReviewStateChangesRequested = contract.AOReviewChangesRequested
-	// ReviewStateIneligible means the PR is closed, merged, missing required facts,
-	// or a draft excluded from automatic review.
+	// ReviewStateIneligible means the PR is closed, merged, missing required
+	// facts, draft, or has a confirmed merge conflict.
 	ReviewStateIneligible = contract.AOReviewIneligible
 )
 
@@ -36,9 +36,36 @@ type PRReviewState struct {
 	PreviousRun *domain.ReviewRun `json:"previousRun,omitempty"`
 }
 
+// reviewIneligibility is derived only from the same current PR facts used by
+// the shared manual/automatic planner. It does not conflate CI or required
+// reviews with confirmed merge conflicts.
+type reviewIneligibility string
+
+const (
+	reviewEligible      reviewIneligibility = ""
+	reviewMissingFacts  reviewIneligibility = "missing_facts"
+	reviewClosed        reviewIneligibility = "closed"
+	reviewDraft         reviewIneligibility = "draft"
+	reviewMergeConflict reviewIneligibility = "merge_conflict"
+)
+
+func prReviewIneligibility(pr domain.PullRequest) reviewIneligibility {
+	switch {
+	case pr.URL == "" || pr.HeadSHA == "":
+		return reviewMissingFacts
+	case pr.Merged || pr.Closed:
+		return reviewClosed
+	case pr.Draft:
+		return reviewDraft
+	case pr.Mergeability == domain.MergeConflicting:
+		return reviewMergeConflict
+	default:
+		return reviewEligible
+	}
+}
+
 // Plan computes per-PR review work from the currently observed PRs and existing
-// review runs for explicit triggers and the API read model. Automatic review
-// paths must use PlanAuto to apply the draft policy.
+// review runs for explicit triggers and the API read model.
 func Plan(prs []domain.PullRequest, runs []domain.ReviewRun) []PRReviewState {
 	latest := latestRunsByPRAndSHA(runs)
 	reviews := make([]PRReviewState, 0, len(prs))
@@ -53,7 +80,7 @@ func Plan(prs []domain.PullRequest, runs []domain.ReviewRun) []PRReviewState {
 		if run, ok := latestCompletedRun(runs, review.PRURL, review.TargetSHA, false); ok {
 			review.PreviousRun = &run
 		}
-		if pr.URL == "" || pr.HeadSHA == "" || pr.Merged || pr.Closed {
+		if prReviewIneligibility(pr) != reviewEligible {
 			review.Status = ReviewStateIneligible
 			if run, ok := latest[review.PRURL+"\x00"+review.TargetSHA]; ok {
 				review.LatestRun = &run
@@ -66,7 +93,7 @@ func Plan(prs []domain.PullRequest, runs []domain.ReviewRun) []PRReviewState {
 			switch {
 			case run.Status == domain.ReviewRunRunning:
 				review.Status = ReviewStateRunning
-			case run.Verdict == domain.VerdictApproved:
+			case run.Verdict == domain.VerdictApproved && reviewCompleted(run.Status):
 				review.Status = ReviewStateUpToDate
 			case run.Verdict == domain.VerdictChangesRequested:
 				review.Status = ReviewStateChangesRequested
@@ -95,20 +122,13 @@ func Plan(prs []domain.PullRequest, runs []domain.ReviewRun) []PRReviewState {
 	return reviews
 }
 
-// PlanAuto is the planner for every automatic review path. It excludes draft PRs
-// from new work while retaining active passes.
+// PlanAuto is the planner for every automatic review path.
 func PlanAuto(prs []domain.PullRequest, runs []domain.ReviewRun) []PRReviewState {
-	reviews := Plan(prs, runs)
-	drafts := make(map[string]bool, len(prs))
-	for _, pr := range prs {
-		drafts[pr.URL] = pr.Draft
-	}
-	for i := range reviews {
-		if drafts[reviews[i].PRURL] && reviews[i].Status != ReviewStateRunning {
-			reviews[i].Status = ReviewStateIneligible
-		}
-	}
-	return reviews
+	return Plan(prs, runs)
+}
+
+func reviewCompleted(status domain.ReviewRunStatus) bool {
+	return status == domain.ReviewRunComplete || status == domain.ReviewRunDelivered
 }
 
 func latestCompletedRun(runs []domain.ReviewRun, prURL, targetSHA string, sameHead bool) (domain.ReviewRun, bool) {
@@ -121,7 +141,7 @@ func latestCompletedRun(runs []domain.ReviewRun, prURL, targetSHA string, sameHe
 		if run.PRURL != prURL || run.TargetSHA == "" || (run.TargetSHA == targetSHA) != sameHead {
 			continue
 		}
-		if run.Status != domain.ReviewRunComplete && run.Status != domain.ReviewRunDelivered {
+		if !reviewCompleted(run.Status) {
 			continue
 		}
 		if run.Verdict != domain.VerdictApproved && run.Verdict != domain.VerdictChangesRequested {

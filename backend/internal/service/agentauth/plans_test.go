@@ -27,6 +27,7 @@ func TestPlansMatchAuthenticationMatrix(t *testing.T) {
 		{"agy", "Log in to Agy", "agy", "Native first-run browser sign-in", "https://github.com/google-antigravity/antigravity-cli", "", ActionLogin, []string{"agy"}},
 		{"omp", "Log in to OMP", "omp", "Sign in to a provider in OMP's setup wizard, then finish or skip the remaining setup steps", "https://github.com/can1357/oh-my-pi", "", ActionLogin, []string{"omp", "setup"}},
 		{"grok", "Log in to Grok Build", "grok", "Use Grok Build account sign-in", "https://docs.x.ai/build/overview", "", ActionLogin, []string{"grok", "--no-auto-update", "login"}},
+		{"copilot", "Log in to GitHub Copilot", "copilot", "Confirm folder trust yourself, then use /login in Copilot", "https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli", "", ActionLogin, []string{"copilot", "--no-auto-update"}},
 	}
 
 	svc := New(foundExecutables(cases), nil)

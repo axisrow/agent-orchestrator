@@ -193,6 +193,12 @@ type Controller struct {
 	harness      domain.AgentHarness
 
 	conv                   ports.ChatConversation
+	backgroundMu           sync.Mutex
+	backgroundInFlight     chan struct{}
+	backgroundTasks        []ports.ChatBackgroundTask
+	backgroundSampledAt    time.Time
+	backgroundPartial      bool
+	backgroundErr          error
 	store                  Store
 	continuationReader     SnapshotReader
 	activity               ActivityRecorder

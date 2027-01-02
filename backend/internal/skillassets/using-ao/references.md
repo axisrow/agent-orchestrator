@@ -33,6 +33,7 @@ Natural-language-to-command mappings for common AO tasks.
 | See a session's details | `ao session get <id>` |
 | Open the desktop app | `ao start` |
 | Check the daemon is up | `ao status` |
+| Inspect the macOS or Linux user service | `ao service status --json` |
 | Run health checks | `ao doctor` |
 | Clear the preview panel | `ao preview clear` |
 | List orchestrator sessions | `ao orchestrator ls` |
