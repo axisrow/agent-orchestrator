@@ -57,14 +57,15 @@ type Target struct {
 type Entry struct {
 	HostID string `json:"hostId"`
 	Target
-	Label string `json:"label,omitempty"`
+	Label        string `json:"label,omitempty"`
+	AutoOSFamily string `json:"autoOSFamily,omitempty"` // Positive Auto-origin pin; absent for explicit legacy profiles.
 }
 
 // Identity is the minimal identity evidence from the existing snapshot.
 type Identity struct {
 	HostID     string
 	APIVersion int
-	OSFamily   string // Optional coarse CLI build family, never persisted.
+	OSFamily   string // Optional coarse CLI build family; pinned only on explicit Auto verification.
 	Projection *SnapshotProjection
 }
 
@@ -252,7 +253,7 @@ func validLabel(s string) bool {
 func ValidHostID(id string) bool { return hostIDPattern.MatchString(id) }
 
 func validEntry(e Entry) bool {
-	return hostIDPattern.MatchString(e.HostID) && validTarget(e.Target) && validLabel(e.Label)
+	return hostIDPattern.MatchString(e.HostID) && validTarget(e.Target) && validLabel(e.Label) && validExpectedOSFamily(e.Target, e.AutoOSFamily)
 }
 
 // Open validates existing owner-local state and fails closed on malformed,
@@ -394,6 +395,7 @@ func (c *Catalog) registerExpectedFamily(ctx context.Context, target Target, lab
 	}
 	var previous *Entry
 	expected := expectedHostID
+	requiredFamily := expectedFamily
 	index := c.targetIndex(target)
 	if index >= 0 {
 		current := c.hosts[index]
@@ -403,6 +405,14 @@ func (c *Catalog) registerExpectedFamily(ctx context.Context, target Target, lab
 		}
 		previous = &current
 		expected = current.HostID
+		// An explicit/manual call cannot downgrade a stored Auto pin.
+		if current.AutoOSFamily != "" {
+			if expectedFamily != "" && expectedFamily != current.AutoOSFamily {
+				c.mu.Unlock()
+				return Entry{}, ErrConflict
+			}
+			requiredFamily = current.AutoOSFamily
+		}
 	} else if len(c.hosts) >= maxHosts {
 		c.mu.Unlock()
 		return Entry{}, ErrStorage
@@ -412,7 +422,7 @@ func (c *Catalog) registerExpectedFamily(ctx context.Context, target Target, lab
 	if err != nil {
 		return Entry{}, err
 	}
-	if expectedFamily != "" && id.OSFamily != expectedFamily {
+	if requiredFamily != "" && id.OSFamily != requiredFamily {
 		return Entry{}, ErrUnverified
 	}
 	c.mu.Lock()
@@ -438,7 +448,7 @@ func (c *Catalog) registerExpectedFamily(ctx context.Context, target Target, lab
 			return Entry{}, ErrConflict
 		}
 	}
-	entry := Entry{HostID: id.HostID, Target: target}
+	entry := Entry{HostID: id.HostID, Target: target, AutoOSFamily: requiredFamily}
 	if label != nil {
 		entry.Label = *label
 	} else if index >= 0 {
@@ -515,17 +525,40 @@ func (c *Catalog) refreshFamily(ctx context.Context, selector string, expectedTa
 		return Entry{}, err
 	}
 	defer c.finish(op)
+	requiredFamily := e.AutoOSFamily
+	if expectedFamily != "" {
+		if requiredFamily != "" && requiredFamily != expectedFamily {
+			return Entry{}, ErrConflict
+		}
+		requiredFamily = expectedFamily
+	}
 	id, err := c.check(ctx, e.Target, e.HostID)
 	if err != nil {
 		return Entry{}, err
 	}
-	if expectedFamily != "" && id.OSFamily != expectedFamily {
+	if requiredFamily != "" && id.OSFamily != requiredFamily {
 		return Entry{}, ErrUnverified
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.selectedStillLocked(ctx, op, selector, e) {
 		return Entry{}, ErrUnverified
+	}
+	// An explicit Auto refresh may strengthen an existing manual entry.
+	// Ordinary refreshes never infer Auto provenance from the snapshot.
+	// Use the original selected operation so Forget cannot recreate a row.
+	if e.AutoOSFamily == "" && expectedFamily != "" {
+		i, err := c.resolve(selector)
+		if err != nil {
+			return Entry{}, err
+		}
+		e.AutoOSFamily = expectedFamily
+		next := slices.Clone(c.hosts)
+		next[i] = e
+		if err := c.save(next); err != nil {
+			return Entry{}, err
+		}
+		c.hosts = next
 	}
 	return e, nil
 }
@@ -539,7 +572,7 @@ func (c *Catalog) ReadSnapshot(ctx context.Context, selector string) (Snapshot, 
 	}
 	defer c.finish(op)
 	id, err := c.check(ctx, e.Target, e.HostID)
-	if err != nil || id.Projection == nil || id.Projection.Projects == nil || id.Projection.Sessions == nil {
+	if err != nil || (e.AutoOSFamily != "" && id.OSFamily != e.AutoOSFamily) || id.Projection == nil || id.Projection.Projects == nil || id.Projection.Sessions == nil {
 		return Snapshot{}, ErrUnverified
 	}
 	c.mu.Lock()

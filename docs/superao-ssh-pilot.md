@@ -13,13 +13,21 @@ there (including `.cmd` extension resolution on Windows). No PATH-based AO
 lookup or guessed-profile retry is attempted. The host CLI adds only
 `osFamily` (`unix` or `windows`) to the v1 snapshot. Desktop verifies the
 family and host identity, then checks the exact concrete wrapper again before
-registering the concrete profile and identity through the existing catalog
-transaction. An already saved host uses its exact concrete profile and
-existing identity; Auto never persists a profile, grants input, or overrides
-an old host pin. For an older CLI without this field, an incompatible login
-shell, or a failed discovery, select the OS manually. Explicit profile reads
-remain compatible with older snapshots; a conflicting reported family refuses
-connection. Native portable wrapper behavior depends on the provisioned host.
+registering the concrete profile, identity and positive Auto family pin
+through the existing catalog transaction. Auto itself is never a transport
+profile. A saved Auto entry requires the same coarse family on every ordinary
+refresh/reconnect, including after Desktop or daemon restart; missing or changed
+family is refused. Explicitly manual saved entries without a pin remain
+compatible with older wrappers and are not silently upgraded. Selecting Auto
+explicitly may strengthen the same manual entry after fresh verification; an
+existing Auto pin cannot be downgraded by a manual read (forget and explicitly
+register again if appropriate). Existing version-1 catalog rows without
+`autoOSFamily` remain readable as manual entries; an older daemon that does not
+confirm the durable pin cannot complete Auto registration and may refuse to
+read a catalog containing the new field rather than silently drop it.
+An incompatible login shell or failed discovery requires explicit manual OS
+selection for a new/manual entry. Native portable wrapper behavior depends on
+the provisioned host.
 
 The explicit Unix profile commands remain the literal
 `~/.local/bin/superao-qa remote-host snapshot` and

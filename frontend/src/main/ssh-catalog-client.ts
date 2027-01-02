@@ -9,11 +9,11 @@ const hostIdPattern = /^h_[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 function entry(value: unknown): SshCatalogEntry {
 	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid SSH catalog entry");
 	const row = value as SshCatalogEntry;
-	const { host, port, user, profile, hostId, label } = row;
+	const { host, port, user, profile, hostId, label, autoOSFamily } = row;
 	const target = { host, port, user, ...(profile !== undefined && { profile }) };
 	const keys = Object.keys(row);
-	if (!keys.every(k => ["host", "port", "user", "profile", "hostId", "label"].includes(k)) || !isTrustedSshTarget(target) || typeof hostId !== "string" || !hostIdPattern.test(hostId) || (label !== undefined && (typeof label !== "string" || label.length > 128 || /[\p{Cc}\p{Cf}]/u.test(label)))) throw new Error("Invalid SSH catalog entry");
-	return { ...target, hostId, ...(label !== undefined && { label }) };
+	if (!keys.every(k => ["host", "port", "user", "profile", "hostId", "label", "autoOSFamily"].includes(k)) || !isTrustedSshTarget(target) || (autoOSFamily !== undefined && !((autoOSFamily === "unix" && profile === "pilot") || (autoOSFamily === "windows" && profile === "windows-pilot"))) || typeof hostId !== "string" || !hostIdPattern.test(hostId) || (label !== undefined && (typeof label !== "string" || label.length > 128 || /[\p{Cc}\p{Cf}]/u.test(label)))) throw new Error("Invalid SSH catalog entry");
+	return { ...target, hostId, ...(label !== undefined && { label }), ...(autoOSFamily !== undefined && { autoOSFamily }) };
 }
 
 async function boundedJSON(response: Response): Promise<unknown> {
@@ -56,7 +56,7 @@ export class SshCatalogClient {
 		if (!isTrustedSshTarget(target) || !hostIdPattern.test(expectedHostId) || (expectedOSFamily !== undefined && !((expectedOSFamily === "unix" && target.profile === "pilot") || (expectedOSFamily === "windows" && target.profile === "windows-pilot")))) throw new Error("Invalid SSH catalog identity");
 		const body = await this.request(path, input) as { host?: unknown };
 		const verified = entry(body?.host);
-		if (verified.hostId !== expectedHostId || verified.host !== target.host || verified.port !== target.port || verified.user !== target.user || verified.profile !== target.profile) throw new Error("SSH catalog identity mismatch");
+		if (verified.hostId !== expectedHostId || verified.host !== target.host || verified.port !== target.port || verified.user !== target.user || verified.profile !== target.profile || (expectedOSFamily !== undefined && verified.autoOSFamily !== expectedOSFamily)) throw new Error("SSH catalog identity mismatch");
 		return verified;
 	}
 	async remove(hostId: string): Promise<boolean> {

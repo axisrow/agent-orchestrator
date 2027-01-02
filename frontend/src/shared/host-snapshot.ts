@@ -100,6 +100,8 @@ export type SshConnectRequest = SshTarget | SshAutoRequest;
 export interface SshCatalogEntry extends SshTarget {
 	hostId: string;
 	label?: string;
+	/** Positive Auto evidence pinned to the concrete profile; absent on legacy/manual entries. */
+	autoOSFamily?: HostSnapshot["osFamily"];
 }
 
 export type ListSshHosts = () => Promise<SshCatalogEntry[] | null>;

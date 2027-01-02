@@ -296,7 +296,7 @@ export function createSshBridge(run = readViaSsh, catalog?: SharedSshCatalog, lo
 	// Catalog owns the durable pins. Each in-memory connection has its own generation
 	// and exact target, independently of another host with the same project/session IDs.
 	const pins = new Map<string, string>();
-	type Selection = { sessions: HostSnapshot["sessions"]; shells?: HostSnapshot["shells"]; endpointAgent?: string; taskProject?: string };
+	type Selection = { sessions: HostSnapshot["sessions"]; shells?: HostSnapshot["shells"]; endpointAgent?: string; taskProject?: string; autoOSFamily?: HostSnapshot["osFamily"] };
 	const selections = new Map<string, Selection>();
 	const generations = new Map<string, number>();
 	const failures = new Map<string, SshHostFailure>();
@@ -310,16 +310,21 @@ export function createSshBridge(run = readViaSsh, catalog?: SharedSshCatalog, lo
 	const cancelAuto = (target: unknown) => { if (isTrustedSshAutoRequest(target)) invalidate(autoKey(target)); };
 	const pin = (target: unknown) => (isTrustedSshTarget(target) ? pins.get(pinKey(target)) ?? null : null);
 	const getFailure = (target: unknown) => isTrustedSshTarget(target) ? failures.get(targetKey(target)) ?? null : null;
-	const list = async (onInvalidated?: (key: string) => void) => {
+	const list = async (onInvalidated?: (key: string) => void, onPinChanged?: (target: SshTarget) => void) => {
 		if (!catalog) return null;
 		try {
 			const before = [...selections.entries()];
 			const entries = await catalog.list();
 			for (const [key, selection] of before) {
 				if (selections.get(key) !== selection) continue;
-				if (!entries.some(entry => targetKey(catalogTarget(entry)) === key && pins.get(pinKey(catalogTarget(entry))) === entry.hostId)) {
+				const entry = entries.find(entry => targetKey(catalogTarget(entry)) === key && pins.get(pinKey(catalogTarget(entry))) === entry.hostId);
+				if (!entry || entry.autoOSFamily !== selection.autoOSFamily) {
 					invalidate(key);
 					onInvalidated?.(key);
+					// Another trusted client can strengthen the same durable pin.
+					// Retire the old selection and local relay; a fresh read must
+					// authenticate positive family evidence before reconnecting.
+					if (entry) onPinChanged?.(catalogTarget(entry));
 				}
 			}
 			return entries;
@@ -406,20 +411,27 @@ export function createSshBridge(run = readViaSsh, catalog?: SharedSshCatalog, lo
 			let data: HostSnapshot;
 			try { data = verifiedSnapshot(raw, expected ?? discoveryHost); } catch { return fail("identity-mismatch"); }
 			const family = target.profile === "pilot" ? "unix" : target.profile === "windows-pilot" ? "windows" : undefined;
-			// Old snapshots remain supported by explicit profiles. Auto requires
-			// positive matching OS evidence from the concrete command as well.
-			if (family && (data.osFamily ? data.osFamily !== family : automatic)) return fail("auto-platform");
+			// Auto provenance is durable catalog evidence, not a transient
+			// renderer/profile label. A saved Auto target requires the same
+			// positive family on normal reads, including after app restart.
+			const pinnedFamily = registered?.autoOSFamily;
+			if (pinnedFamily !== undefined && pinnedFamily !== family) return fail("identity-mismatch");
+			const requiredFamily = automatic ? family : pinnedFamily;
+			// Only explicit/manual entries without a pin accept old snapshots.
+			if (family && (data.osFamily ? data.osFamily !== family : requiredFamily !== undefined)) return fail("auto-platform");
 			if (automatic && registered && !resolveSshAutoTarget(request, raw, isTrustedSshTarget, registered)) return fail("identity-mismatch");
 			if (localIdentity && data.hostId === await localIdentity()) return fail("identity-mismatch");
 			if (!active()) return null;
 			if ([...pins.entries()].some(([other, id]) => other !== identityKey && id === data.hostId)) return fail("identity-mismatch");
 			if (catalog) {
 				// Refresh refuses an entry removed in flight; never recreate a previously pinned host.
-				const accepted = await (automatic
-					? expected ? catalog.refresh(target, expected, family) : catalog.register(target, data.hostId, label, family)
+				const accepted = await (requiredFamily !== undefined
+					? expected ? catalog.refresh(target, expected, requiredFamily) : catalog.register(target, data.hostId, label, requiredFamily)
 					: expected ? catalog.refresh(target, expected) : label === undefined ? catalog.register(target, data.hostId) : catalog.register(target, data.hostId, label)).catch(() => null);
 				if (!active()) return null;
-				if (!accepted || accepted.hostId !== data.hostId || targetKey(catalogTarget(accepted)) !== key || accepted.host !== target.host) return fail("unverified");
+				// An old daemon may validate transient family evidence without
+				// persisting it. Never publish an Auto connection on such an ack.
+				if (!accepted || accepted.hostId !== data.hostId || targetKey(catalogTarget(accepted)) !== key || accepted.host !== target.host || accepted.autoOSFamily !== requiredFamily) return fail("unverified");
 			}
 			if ([...pins.entries()].some(([other, id]) => other !== identityKey && id === data.hostId)) return fail("identity-mismatch");
 			pins.set(identityKey, data.hostId);
@@ -435,7 +447,7 @@ export function createSshBridge(run = readViaSsh, catalog?: SharedSshCatalog, lo
 			if (isLocalTarget(target)) delete data.shells;
 			if (target.profile !== "windows-pilot" || terminalReadOnlyFromEnv(process.env)) for (const shell of data.shells ?? []) delete shell.inputGeneration;
 			if (target.profile !== "pilot" || terminalReadOnlyFromEnv(process.env)) for (const session of data.sessions) delete session.interactive;
-			selections.set(key, { sessions: structuredClone(data.sessions), shells: structuredClone(data.shells), endpointAgent: data.endpointAgent, taskProject: data.taskProject });
+			selections.set(key, { sessions: structuredClone(data.sessions), shells: structuredClone(data.shells), endpointAgent: data.endpointAgent, taskProject: data.taskProject, autoOSFamily: requiredFamily });
 			failures.delete(requestKey);
 			return { target, snapshot: data };
 		} catch { return fail("unverified"); }
@@ -736,7 +748,10 @@ export function registerSshRead(
 			}
 		}
 	});
-	ipc.handle("local-ssh:catalog", (event, ...extra) => extra.length || !fromShell(event) ? null : list(terminal.revalidatePlainShell));
+	ipc.handle("local-ssh:catalog", (event, ...extra) => extra.length || !fromShell(event) ? null : list(terminal.revalidatePlainShell, target => {
+		cancelShellInput(target);
+		terminal.closeConnection(target);
+	}));
 	ipc.handle("local-ssh:failure", (event, target, ...extra) => extra.length || !fromShell(event) ? null : getFailure(target));
 	ipc.handle("local-ssh:forget", async (event, target, hostId, ...extra) => {
 		if (extra.length || !fromShell(event)) return false;

@@ -727,3 +727,127 @@ func TestQueuedAliasRegistrationCannotResurrectForgottenIdentity(t *testing.T) {
 		})
 	}
 }
+
+func TestAutoFamilyPinIsDurableAndCannotBeDowngraded(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	family := "unix"
+	verify := func(_ context.Context, target Target, _ string) (Identity, error) {
+		if target != other {
+			t.Fatalf("unexpected target: %+v", target)
+		}
+		return Identity{HostID: one, APIVersion: 1, OSFamily: family, Projection: &SnapshotProjection{Projects: []ProjectSummary{}, Sessions: []SessionSummary{}}}, nil
+	}
+	c, err := Open(dir, verify)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, err := c.registerExpectedFamily(ctx, other, nil, one, "unix")
+	if err != nil || entry.HostID != one {
+		t.Fatalf("Auto registration failed: %+v %v", entry, err)
+	}
+	family = ""
+	t.Run("ordinary-refresh", func(t *testing.T) {
+		if _, err := c.Refresh(ctx, one); !errors.Is(err, ErrUnverified) {
+			t.Fatalf("saved Auto normal refresh accepted missing family: %v", err)
+		}
+	})
+	reopened, err := Open(dir, verify)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("reopen-refresh", func(t *testing.T) {
+		if _, err := reopened.Refresh(ctx, one); !errors.Is(err, ErrUnverified) {
+			t.Fatalf("saved Auto reconnect after restart accepted missing family: %v", err)
+		}
+	})
+	if got, err := reopened.Get(one); err != nil || got != entry {
+		t.Fatalf("Auto pin lost after restart: %+v %v", got, err)
+	}
+	for _, observed := range []string{"", "windows"} {
+		family = observed
+		if _, err := reopened.Refresh(ctx, one); !errors.Is(err, ErrUnverified) {
+			t.Fatalf("ordinary refresh accepted %q: %v", observed, err)
+		}
+		if _, err := reopened.RegisterExpected(ctx, other, nil, one); !errors.Is(err, ErrUnverified) {
+			t.Fatalf("manual registration downgraded pin %q: %v", observed, err)
+		}
+		if _, err := reopened.ReadSnapshot(ctx, one); !errors.Is(err, ErrUnverified) {
+			t.Fatalf("read-only snapshot accepted %q: %v", observed, err)
+		}
+	}
+	family = "unix"
+	if got, err := reopened.Refresh(ctx, one); err != nil || got != entry {
+		t.Fatalf("valid family refresh: %+v %v", got, err)
+	}
+	if got, err := reopened.RegisterExpected(ctx, other, nil, one); err != nil || got != entry {
+		t.Fatalf("manual verified registration changed pin: %+v %v", got, err)
+	}
+	if _, err := reopened.ReadSnapshot(ctx, one); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAutoFamilyCatalogRejectsInvalidPersistedPin(t *testing.T) {
+	for _, entry := range []string{
+		`{"hostId":"` + one + `","host":"127.0.0.1","port":17843,"user":"fixture","autoOSFamily":"unix"}`,
+		`{"hostId":"` + one + `","host":"qa.example.invalid","port":2222,"user":"fixture","profile":"pilot","autoOSFamily":"windows"}`,
+		`{"hostId":"` + one + `","host":"qa.example.invalid","port":2222,"user":"fixture","profile":"pilot","autoOSFamily":"unsupported"}`,
+	} {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, fileName), []byte(`{"version":1,"hosts":[`+entry+`]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Open(dir, func(context.Context, Target, string) (Identity, error) {
+			t.Fatal("invalid catalog invoked verifier")
+			return Identity{}, ErrUnverified
+		}); !errors.Is(err, ErrStorage) {
+			t.Fatalf("invalid persisted pin accepted: %v", err)
+		}
+	}
+}
+
+func TestExplicitAutoUpgradeCannotResurrectForgottenManualEntry(t *testing.T) {
+	ctx := t.Context()
+	enter := make(chan struct{})
+	resume := make(chan struct{})
+	var calls atomic.Int32
+	c, err := Open(t.TempDir(), func(_ context.Context, _ Target, _ string) (Identity, error) {
+		if calls.Add(1) == 2 {
+			close(enter)
+			<-resume
+		}
+		return Identity{HostID: one, APIVersion: 1, OSFamily: "unix"}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, err := c.Register(ctx, other, "Manual")
+	if err != nil || entry.AutoOSFamily != "" {
+		t.Fatalf("manual entry: %+v %v", entry, err)
+	}
+	result := make(chan error, 1)
+	go func() { _, err := c.refreshFamily(ctx, one, &other, "unix"); result <- err }()
+	select {
+	case <-enter:
+	case <-time.After(3 * time.Second):
+		close(resume)
+		t.Fatal("explicit Auto did not start verification")
+	}
+	removeErr := c.Remove(one)
+	close(resume)
+	if removeErr != nil {
+		t.Fatal(removeErr)
+	}
+	select {
+	case err := <-result:
+		if !errors.Is(err, ErrUnverified) {
+			t.Fatalf("forgotten Auto upgrade accepted: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Auto upgrade did not settle")
+	}
+	if len(c.List()) != 0 {
+		t.Fatal("forgotten manual entry resurrected by Auto")
+	}
+}
