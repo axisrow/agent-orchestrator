@@ -2763,7 +2763,7 @@ func (s *Service) relayChatTurn(
 		if err != nil {
 			return "", err
 		}
-		turn, err := controller.Send(ctx, msg)
+		turn, err = controller.Send(ctx, msg)
 		release()
 		if err != nil {
 			return "", err
