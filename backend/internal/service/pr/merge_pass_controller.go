@@ -246,7 +246,7 @@ func (c automaticMergeController) run(ctx context.Context, scope mergePassScope,
 	}
 	// No retry loop here. A timeout, result decoding error or even success
 	// remains unresolved until independently read back and durably recorded.
-	if selected.boundContext == nil || selected.boundContext.Err() != nil {
+	if !automaticContextUsable(selected.boundContext) {
 		return result, nil
 	}
 	_, attempted, mergeErr := c.merge(selected.boundContext, selected.request, selected)
@@ -376,7 +376,7 @@ func (c automaticMergeController) selectVerified(ctx context.Context, scope merg
 			return snapshot, empty, "base_fence_unavailable", err
 		}
 		if fence.Capability != automaticMergeFenceExactIntegration || fence.Revision != r || fence.Subject != binding.Subject ||
-			fence.BoundContext == nil || fence.BoundContext.Err() != nil || !validAutomaticTime(fence.VerifiedAt, checks.CheckedAt, now) {
+			!automaticContextUsable(fence.BoundContext) || !validAutomaticTime(fence.VerifiedAt, checks.CheckedAt, now) {
 			return snapshot, empty, "base_fence_unsupported", nil
 		}
 		boundContext = fence.BoundContext
@@ -400,6 +400,12 @@ func (c automaticMergeController) selectVerified(ctx context.Context, scope merg
 		}
 	}
 	return snapshot, automaticMergeSelected{revision: r, request: req, subject: binding.Subject, evidence: evidence, boundContext: boundContext}, "", nil
+}
+
+// A missing or cancelled secondary provider-bound context is a normal
+// admission refusal, not an error returned by the owning caller's context.
+func automaticContextUsable(ctx context.Context) bool {
+	return ctx != nil && ctx.Err() == nil
 }
 
 func validAutomaticTime(value, after, now time.Time) bool {

@@ -297,6 +297,14 @@ func TestAutomaticMergePassFailsClosedBeforeReservation(t *testing.T) {
 			c.mode = automaticMergeStrictIntegration
 			f.editFence = func(p *automaticMergeFenceProof, _ int32) { p.BoundContext = nil }
 		}},
+		{"cancelled bound context", func(f *automaticTestFixture, c *automaticMergeController) {
+			c.mode = automaticMergeStrictIntegration
+			f.editFence = func(p *automaticMergeFenceProof, _ int32) {
+				ctx, cancel := context.WithCancel(p.BoundContext)
+				cancel()
+				p.BoundContext = ctx
+			}
+		}},
 		{"missing reconcile", func(_ *automaticTestFixture, c *automaticMergeController) { c.reconcile = nil }},
 		{"missing gate evaluator", func(_ *automaticTestFixture, c *automaticMergeController) { c.check = nil }},
 		{"missing owner scope reader", func(_ *automaticTestFixture, c *automaticMergeController) { c.ownerScope = nil }},
@@ -532,5 +540,33 @@ func TestAutomaticImplementationRole(t *testing.T) {
 		if got := automaticImplementationRole(tc.role); got != tc.want {
 			t.Errorf("role %q: got %v want %v", tc.role, got, tc.want)
 		}
+	}
+}
+
+type automaticBoundContextExpires struct {
+	context.Context
+	checks int
+}
+
+func (c *automaticBoundContextExpires) Err() error {
+	c.checks++
+	if c.checks > 1 {
+		return context.Canceled
+	}
+	return nil
+}
+
+func TestAutomaticMergePassExpiredSecondaryContext(t *testing.T) {
+	f := newAutomaticTestFixture()
+	c := f.controller(t)
+	c.mode = automaticMergeStrictIntegration
+	f.editFence = func(p *automaticMergeFenceProof, n int32) {
+		if n == 2 {
+			p.BoundContext = &automaticBoundContextExpires{Context: p.BoundContext}
+		}
+	}
+	got, err := c.run(t.Context(), f.input.Scope, "expired-bound")
+	if err != nil || got.Attempted || got.Reason != "reserved_not_dispatched" || f.journal.reservations != 1 || f.journal.pending == nil || f.writes.Load() != 0 {
+		t.Fatalf("expired provider-bound context: %+v %v, reservations=%d writes=%d", got, err, f.journal.reservations, f.writes.Load())
 	}
 }
