@@ -150,6 +150,12 @@ func (s *Service) dispatch(ctx context.Context, store schedulerStore, run domain
 	})
 	if spawnErr != nil {
 		var apiError *apierr.Error
+		// Do not immediately turn an unconfirmed stop into a second teardown
+		// or release the occurrence. The existing recovery lease may retry
+		// only through the manager's exact-owner guard.
+		if errors.As(spawnErr, &apiError) && apiError.Code == "SPAWN_RUNTIME_STOP_UNCONFIRMED" {
+			return spawnErr
+		}
 		if session, ok, lookupErr := store.GetSessionByAutomationRunID(context.WithoutCancel(ctx), run.ID); lookupErr != nil {
 			return errors.Join(spawnErr, lookupErr)
 		} else if ok {

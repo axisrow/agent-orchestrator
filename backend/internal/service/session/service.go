@@ -1822,6 +1822,8 @@ func mapSessionError(err error) error {
 	switch {
 	case err == nil:
 		return nil
+	case errors.Is(err, sessionmanager.ErrSpawnRuntimeStopUnconfirmed):
+		return apierr.Conflict("SPAWN_RUNTIME_STOP_UNCONFIRMED", err.Error()+"; inspect the retained session before starting again", nil)
 	case errors.Is(err, sessionmanager.ErrNotFound):
 		return apierr.NotFound("SESSION_NOT_FOUND", "Unknown session")
 	case errors.Is(err, ports.ErrAgentAccountUnknown):
@@ -2040,6 +2042,9 @@ func mapSessionError(err error) error {
 // preflight) still win via toAPIError. Already-mapped *apierr.Error values are
 // returned as-is so emitSpawnFailed can classify raw or pre-mapped errors.
 func toSpawnAPIError(err error) error {
+	if errors.Is(err, sessionmanager.ErrSpawnRuntimeStopUnconfirmed) {
+		return toAPIError(err)
+	}
 	if err == nil {
 		return nil
 	}

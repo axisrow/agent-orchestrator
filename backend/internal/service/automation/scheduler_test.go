@@ -328,6 +328,34 @@ func TestTickFailsRunWhenSpawnErrorLeavesIncompleteAutomationSession(t *testing.
 	}
 }
 
+func TestTickDoesNotRollbackUnconfirmedRuntimeStop(t *testing.T) {
+	now := time.Date(2026, time.August, 25, 12, 0, 0, 0, time.UTC)
+	store := newSchedulerStore()
+	store.automations["automation-1"] = domain.Automation{ID: "automation-1", ProjectID: "scheduled", Enabled: true, NextRunAt: now.Add(time.Hour)}
+	runID := domain.AutomationRunID("run-1")
+	store.runs[runID] = domain.AutomationRun{ID: runID, AutomationID: "automation-1", ScheduledFor: now, Status: domain.AutomationRunPending}
+	uncertain := apierr.Conflict("SPAWN_RUNTIME_STOP_UNCONFIRMED", "runtime stop unconfirmed; inspect retained session", nil)
+	spawner := &recordingSpawner{store: store, spawnErr: uncertain, killErr: uncertain, leaveSeedOnErr: true}
+	svc := New(Deps{Store: store, Spawner: spawner, Clock: func() time.Time { return now }})
+	if err := svc.Tick(context.Background(), now); err == nil {
+		t.Fatal("Tick succeeded, want uncertainty")
+	}
+	if run := store.runs[runID]; run.Status != domain.AutomationRunSpawning || run.FinishedAt != nil ||
+		len(spawner.calls) != 1 || len(spawner.kills) != 0 {
+		t.Fatalf("uncertain spawn immediately rolled back or released: run=%+v calls=%d kills=%v", run, len(spawner.calls), spawner.kills)
+	}
+	// Expired recovery may ask the manager to settle the exact owner.
+	// Its uncertainty guard refuses before any actual teardown, so the
+	// scheduler must keep the original occurrence and never spawn again.
+	if err := svc.Tick(context.Background(), now.Add(spawnLease+time.Second)); err == nil {
+		t.Fatal("expired recovery succeeded despite unconfirmed stop")
+	}
+	if run := store.runs[runID]; run.Status != domain.AutomationRunSpawning || run.FinishedAt != nil ||
+		len(spawner.calls) != 1 || len(spawner.kills) != 1 || store.sessions["scheduled-session-1"].IsTerminated {
+		t.Fatalf("uncertain lease was released or relaunched: run=%+v calls=%d kills=%v", run, len(spawner.calls), spawner.kills)
+	}
+}
+
 func TestTickFailsRunWhenRetainedSessionKillPreservesWorkspace(t *testing.T) {
 	now := time.Date(2026, time.August, 25, 12, 0, 0, 0, time.UTC)
 	store := newSchedulerStore()
