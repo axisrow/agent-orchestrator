@@ -413,12 +413,23 @@ func TestPersistentCompletionDuringCloseDoesNotDispatchWaitingTurn(t *testing.T)
 			case <-time.After(3 * time.Second):
 				t.Fatal("completion did not finish projection")
 			}
+			// A delayed Ready/completion event must not reopen explicit intake.
+			// Reject a new human draft (including idle-only sends) rather than
+			// appending a third row and failing it on the already-closed bridge.
+			for _, requireIdle := range []bool{false, true} {
+				result, sendErr := h.ctrl.Send(ctx, ports.ChatUserMessage{
+					Text: "third", ClientMessageID: "third-draft", RequireIdle: requireIdle,
+				})
+				if !errors.Is(sendErr, chatsvc.ErrNoController) || result.ID != "" {
+					t.Fatalf("closed Send idle=%v: %+v, %v", requireIdle, result, sendErr)
+				}
+			}
 			snapshot, err := h.st.LoadConversationSnapshot(ctx, h.ctrl.ConversationID())
 			if err != nil {
 				t.Fatal(err)
 			}
 			states := turnStateByText(t, snapshot)
-			if states["first"] != domain.TurnStateCompleted || states["second"] != domain.TurnStateQueued {
+			if len(snapshot.Turns) != 2 || states["first"] != domain.TurnStateCompleted || states["second"] != domain.TurnStateQueued {
 				t.Fatalf("completion/queue state = %+v, want completed/queued", states)
 			}
 			conv.mu.Lock()
@@ -426,6 +437,74 @@ func TestPersistentCompletionDuringCloseDoesNotDispatchWaitingTurn(t *testing.T)
 			conv.mu.Unlock()
 			if calls != 1 {
 				t.Fatalf("provider saw %d send attempts, want only original", calls)
+			}
+		})
+	}
+}
+
+func TestRetryTurnAfterFailedCloseRefusesNewAttemptButKeepsReplay(t *testing.T) {
+	for _, replay := range []bool{false, true} {
+		name := "new attempt refused"
+		if replay {
+			name = "existing attempt replayed"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			conv := &stuckConversation{fakeConversation: newFakeConversation(), closeErr: errors.New("unconfirmed stop")}
+			h := newHarnessWithConversation(t, conv)
+			defer conv.fakeConversation.Close()
+			source, err := h.ctrl.Send(ctx, ports.ChatUserMessage{Text: "retry source", Origin: domain.MessageOriginHuman})
+			if err != nil {
+				t.Fatal(err)
+			}
+			conv.emit(ports.ChatEvent{
+				Kind: ports.ChatEventTurnCompleted, ProviderTurnID: source.ProviderTurnID,
+				TurnState: domain.TurnStateFailed, Err: errors.New("original failure"),
+			})
+			failedTurnSnapshot(t, h, source.ID)
+			var existing domain.ConversationTurn
+			wantTotal := 1
+			if replay {
+				existing, err = h.ctrl.RetryTurn(ctx, source.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				conv.emit(ports.ChatEvent{
+					Kind: ports.ChatEventTurnCompleted, ProviderTurnID: existing.ProviderTurnID,
+					TurnState: domain.TurnStateCompleted,
+				})
+				h.awaitSnapshot(t, func(s store.ConversationSnapshot) bool {
+					turn, found := turnByID(s, existing.ID)
+					return found && turn.State == domain.TurnStateCompleted
+				})
+				wantTotal++
+			}
+			conv.mu.Lock()
+			conv.sendErr = errors.New("bridge already closed")
+			conv.mu.Unlock()
+			closeCtx, cancel := context.WithCancel(ctx)
+			cancel()
+			if err := h.ctrl.Close(closeCtx); !errors.Is(err, conv.closeErr) {
+				t.Fatalf("Close: %v, want %v", err, conv.closeErr)
+			}
+			got, err := h.ctrl.RetryTurn(ctx, source.ID)
+			if replay {
+				if err != nil || got.ID != existing.ID || got.State != domain.TurnStateCompleted {
+					t.Fatalf("read-only replay: %+v, %v, want completed %s", got, err, existing.ID)
+				}
+			} else if !errors.Is(err, chatsvc.ErrNoController) || got.ID != "" {
+				t.Fatalf("new closed retry: %+v, %v", got, err)
+			}
+			snapshot, err := h.st.LoadConversationSnapshot(ctx, h.ctrl.ConversationID())
+			if err != nil {
+				t.Fatal(err)
+			}
+			original, found := turnByID(snapshot, source.ID)
+			conv.mu.Lock()
+			calls := conv.sendCalls
+			conv.mu.Unlock()
+			if !found || original.State != domain.TurnStateFailed || len(snapshot.Turns) != wantTotal || calls != wantTotal {
+				t.Fatalf("closed retry altered original or created work: original %+v turns %d calls %d, want %d", original, len(snapshot.Turns), calls, wantTotal)
 			}
 		})
 	}

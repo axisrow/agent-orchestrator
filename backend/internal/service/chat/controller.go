@@ -1596,6 +1596,9 @@ func (c *Controller) Send(ctx context.Context, msg ports.ChatUserMessage) (domai
 	c.sendMu.Lock()
 	defer c.sendMu.Unlock()
 
+	if c.closingOrStopped() {
+		return domain.ConversationTurn{}, ErrNoController
+	}
 	if msg.RequireIdle {
 		if c.State() != ports.ChatControllerReady || c.busy() {
 			return domain.ConversationTurn{}, ErrTurnRunning
@@ -1607,6 +1610,15 @@ func (c *Controller) Send(ctx context.Context, msg ports.ChatUserMessage) (domai
 		}
 	}
 	return c.sendLocked(ctx, msg, !msg.RequireIdle)
+}
+
+// closingOrStopped refuses new intake on an irreversible old bridge, even if a
+// late completion changed its presentation state back to Ready. A fresh
+// controller has a separate generation and an open intake boundary.
+func (c *Controller) closingOrStopped() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.explicitClose || c.state == ports.ChatControllerStopped
 }
 
 func (c *Controller) sendLocked(
@@ -1623,7 +1635,11 @@ func (c *Controller) sendLocked(
 	}
 	c.mu.Lock()
 	handoff := c.handoff != controllerHandoffNone
+	closing := c.explicitClose || c.state == ports.ChatControllerStopped
 	c.mu.Unlock()
+	if closing {
+		return domain.ConversationTurn{}, ErrNoController
+	}
 	if handoff {
 		return domain.ConversationTurn{}, ErrControllerHandoff
 	}
@@ -1674,6 +1690,11 @@ func (c *Controller) sendLocked(
 		InteractionAt:       msg.InteractionAt,
 	}
 
+	// A close may have started while continuation context was prepared. Refuse
+	// before the durable append so the client retains its unsent draft.
+	if c.closingOrStopped() {
+		return domain.ConversationTurn{}, ErrNoController
+	}
 	var created bool
 	if c.reviewID == "" {
 		created, err = c.store.AppendUserMessage(ctx, c.conversation.ID, c.sessionID, c.generation, record, turnID, now)
@@ -1780,6 +1801,11 @@ func (c *Controller) RetryTurn(ctx context.Context, turnID string) (domain.Conve
 		return existing, nil
 	}
 
+	// Existing retry replays above remain read-only even on a retired bridge.
+	// Only a new attempt needs a live controller.
+	if c.closingOrStopped() {
+		return domain.ConversationTurn{}, ErrNoController
+	}
 	if c.busy() {
 		return domain.ConversationTurn{}, ErrTurnRunning
 	}
