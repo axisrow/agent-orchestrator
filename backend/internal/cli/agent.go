@@ -216,8 +216,8 @@ func newAgentInstallCommand(ctx *commandContext) *cobra.Command {
 			return writeJSON(cmd.OutOrStdout(), job)
 		},
 	}
-	cmd.Flags().StringVar(&pin, "pin", "", "Switch idle AO-managed Grok to an approved version (upgrade or rollback)")
-	cmd.Flags().BoolVar(&uninstall, "uninstall", false, "Uninstall idle AO-managed Grok, keeping user settings")
+	cmd.Flags().StringVar(&pin, "pin", "", "Switch an idle AO-managed optional module to an approved version (upgrade or rollback)")
+	cmd.Flags().BoolVar(&uninstall, "uninstall", false, "Uninstall an idle AO-managed optional module, keeping user settings")
 	cmd.Flags().BoolVar(&status, "status", false, "Read the last job without starting an install")
 	cmd.MarkFlagsMutuallyExclusive("pin", "uninstall", "status")
 	return cmd

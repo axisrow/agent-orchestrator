@@ -191,3 +191,23 @@ test("unknown transport outcome stays blocked across restart without resubmissio
 	assert.equal(restored.blocked(), true);
 	assert.equal(POST.mock.callCount(), 1);
 });
+
+test("a new question during queue drain stops the next message across restart", async t => {
+	const { worker, restart } = setup(t);
+	worker.ask(snapshot());
+	await worker.decide(target, accept);
+	worker.queue({ text: "first", clientMessageId: "queued-1" });
+	worker.queue({ text: "second", clientMessageId: "queued-2" });
+	POST.mock.mockImplementationOnce(async () => {
+		worker.ask(snapshot("00"));
+		return { response: { status: 204 } };
+	});
+	await worker.observe(ack);
+	const restored = restart();
+	await restored.observe(ack);
+	await restored.drain();
+	assert.equal(restored.current().target.requestId, "00");
+	assert.equal(restored.blocked(), true);
+	assert.deepEqual(POST.mock.calls.slice(1).map(call => call.arguments[1].body.clientMessageId), ["queued-1"]);
+	assert.deepEqual(restored.history().filter(e => e.sent).map(e => e.sent), ["queued-1"]);
+});

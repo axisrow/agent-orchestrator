@@ -35,6 +35,7 @@ func snapshot() bot.Snapshot {
 }
 
 type fixture struct {
+	dataDir, deliveryKey                               string
 	t                                                  *testing.T
 	cfg                                                Config
 	store                                              *sqlite.Store
@@ -57,14 +58,28 @@ type fixture struct {
 
 func setup(t *testing.T) *fixture {
 	t.Helper()
-	st, err := sqlitetest.Open(t.TempDir())
+	dir := t.TempDir()
+	st, err := sqlitetest.Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = st.Close() })
-	f := &fixture{t: t, store: st, cfg: Config{Scope: scope, Automatic: true, Publish: true}, now: time.Unix(1000, 0).UTC(), target: target(12), snap: snapshot(), result: cleanResult(), owner: "executor"}
+	f := &fixture{t: t, dataDir: dir, store: st, cfg: Config{Scope: scope, Automatic: true, Publish: true}, now: time.Unix(1000, 0).UTC(), target: target(12), snap: snapshot(), result: cleanResult(), owner: "executor"}
+	t.Cleanup(func() { _ = f.store.Close() })
 	f.boot()
 	return f
+}
+
+func (f *fixture) reopen() {
+	f.t.Helper()
+	if err := f.store.Close(); err != nil {
+		f.t.Fatal(err)
+	}
+	st, err := sqlite.Open(f.dataDir)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.store = st
+	f.boot()
 }
 
 func (f *fixture) boot() {
@@ -168,9 +183,10 @@ func (f *fixture) Resolve(context.Context, bot.Target) (string, error) {
 }
 
 func (f *fixture) Deliver(_ context.Context, t bot.Target, id, key, body string) error {
-	if id != f.owner || key == "" || !strings.Contains(body, "AO Mate · CHANGES_REQUESTED") || !strings.Contains(body, "guard nil") || !strings.Contains(body, t.Head) {
+	if !t.Same(f.target) || id != f.owner || key == "" || !strings.Contains(body, "AO Mate · CHANGES_REQUESTED") || !strings.Contains(body, "guard nil") || !strings.Contains(body, t.Head) {
 		f.t.Fatal("unsafe delivery")
 	}
+	f.deliveryKey = key
 	f.deliveries++
 	return f.sendError
 }
@@ -404,6 +420,58 @@ func TestReconciliationAfterRestartAndBoundedRecovery(t *testing.T) {
 		if g.posts+g.retries != before {
 			t.Fatal("manual reconciliation posted")
 		}
+	}
+}
+
+func TestManualReconcileRecordsChangesWithoutWakingExecutor(t *testing.T) {
+	f := setup(t)
+	f.result = defect()
+	f.postError = bot.ErrUnavailable
+	f.cmd(bot.Review)
+	f.step(true)
+	f.phase("publishing")
+	runID := f.jobs()[0].Run.ID
+
+	f.found = bot.Proof{ID: "98", ActorID: scope.ActorID, State: "CHANGES_REQUESTED", Commit: f.target.Head}
+	f.cmd("reconcile")
+	f.reopen()
+	f.step(true)
+	if f.resolves != 0 || f.deliveries != 0 {
+		t.Fatalf("read-only reconciliation resolved %d executors and sent %d messages", f.resolves, f.deliveries)
+	}
+	f.reopen()
+	f.step(false)
+	j := f.jobs()[0]
+	st, err := f.s.load(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := st.Meta[runID]
+	if !m.LookupOnly || !m.Target.Same(f.target) || m.ExecutorID != "" || m.DeliveryID != "" || j.Run.ID != runID {
+		t.Fatal("unexpected reconciled metadata", m)
+	}
+	if j.Run.PublishState != domain.ReviewPublishPublished || j.Run.GithubReviewID != "98" || j.Run.GithubReviewState != domain.GithubReviewChangesRequested || j.Routing != "blocked" {
+		t.Fatal(j)
+	}
+
+	f.cmd("retry delivery")
+	f.step(true)
+	f.reopen()
+	f.phase("complete")
+	st, err = f.s.load(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m = st.Meta[runID]
+	if m.LookupOnly || m.ExecutorID != f.owner || m.DeliveryID == "" || m.DeliveryID != f.deliveryKey || !m.Target.Same(f.target) {
+		t.Fatal("delivery receipt mismatch", m)
+	}
+	if _, err := f.s.Request(t.Context(), f.target.Number, "retry delivery"); err == nil || err.Error() != bot.ErrDenied.Error() {
+		t.Fatalf("repeat delivery returned %v", err)
+	}
+	f.step(false)
+	if f.calls != 1 || f.posts != 1 || f.retries != 0 || f.reads != 1 || f.resolves != 1 || f.deliveries != 1 {
+		t.Fatal(f.calls, f.posts, f.retries, f.reads, f.resolves, f.deliveries)
 	}
 }
 
