@@ -789,6 +789,7 @@ type fakeRuntime struct {
 	outputErr          error
 	interruptErr       error
 	interrupts         []string
+	inputs             []string
 	onInterrupt        func(ports.RuntimeHandle)
 	// aliveByHandle maps a RuntimeHandle.ID to its liveness; missing = false.
 	aliveByHandle           map[string]bool
@@ -810,6 +811,11 @@ func (r *fakeRuntime) Interrupt(_ context.Context, handle ports.RuntimeHandle) e
 		r.onInterrupt(handle)
 	}
 	return r.interruptErr
+}
+
+func (r *fakeRuntime) SendInput(ctx context.Context, handle ports.RuntimeHandle, input string) error {
+	r.inputs = append(r.inputs, input)
+	return r.Interrupt(ctx, handle)
 }
 
 type fakePreviewLifecycle struct {
@@ -1014,6 +1020,8 @@ func (r *fakeRuntime) GetStyledOutput(ctx context.Context, handle ports.RuntimeH
 }
 
 type fakeAgent struct{}
+
+func (fakeAgent) InterruptKey() string { return "\x03" }
 
 func (fakeAgent) GetConfigSpec(context.Context) (ports.ConfigSpec, error) {
 	return ports.ConfigSpec{}, nil
@@ -5055,6 +5063,32 @@ func TestKill_RuntimeDestroyFailureLeavesSessionActive(t *testing.T) {
 	}
 }
 
+func TestRestoreUnavailableProject(t *testing.T) {
+	for _, state := range []string{"archived", "missing"} {
+		t.Run(state, func(t *testing.T) {
+			m, st, rt, ws := newManager()
+			seedTerminal(st, "mer-1", domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "b", AgentSessionID: "agent-x"})
+			before := st.sessions["mer-1"]
+			if state == "archived" {
+				st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer", ArchivedAt: time.Now()}
+			} else {
+				delete(st.projects, "mer")
+			}
+
+			_, err := m.RestoreWithMode(ctx, "mer-1")
+			if !errors.Is(err, ErrProjectNotResolvable) {
+				t.Fatalf("restore = %v, want ErrProjectNotResolvable", err)
+			}
+			if len(ws.restoreConfigs) != 0 || ws.createCount != 0 || ws.destroyed != 0 || rt.created != 0 {
+				t.Fatal("restore touched workspace or runtime")
+			}
+			if !reflect.DeepEqual(before, st.sessions["mer-1"]) {
+				t.Fatal("restore changed terminated session")
+			}
+		})
+	}
+}
+
 func TestRestore_ReopensTerminal(t *testing.T) {
 	m, st, rt, _ := newManager()
 	seedTerminal(st, "mer-1", domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "b", AgentSessionID: "agent-x"})
@@ -6564,6 +6598,43 @@ func TestSpawn_SkipsNeedsInitWorkspaceChildrenDuringRefreshAndCreate(t *testing.
 	}
 }
 
+type countingRefreshWorkspace struct {
+	*gitworktree.Workspace
+	fetches int
+}
+
+func (w *countingRefreshWorkspace) FetchDefaultBranch(ctx context.Context, repo string, target ports.WorkspaceDefaultBranch) error {
+	w.fetches++
+	return w.Workspace.FetchDefaultBranch(ctx, repo, target)
+}
+
+func TestSpawn_DoesNotRefetchLiveDefaultBranch(t *testing.T) {
+	m, st, ws, repo := newGitTaskPreparationManager(t)
+	counting := &countingRefreshWorkspace{Workspace: ws}
+	m.workspace = counting
+	project := st.projects["mer"]
+	project.Config.DefaultBranch = domain.DefaultBranchAuto
+	st.projects["mer"] = project
+	origin := newManagerGitRepo(t)
+	runManagerGit(t, repo, "remote", "add", "origin", origin)
+
+	// A new spawn must still pick up a newer remote tip.
+	for i := 0; i < 2; i++ {
+		runManagerGit(t, origin, "commit", "--allow-empty", "-m", "advance main")
+		want := runManagerGit(t, origin, "rev-parse", "HEAD")
+		session, _, _, err := m.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := runManagerGit(t, session.Metadata.WorkspacePath, "rev-parse", "HEAD"); got != want {
+			t.Fatalf("spawn %d HEAD = %q, want current origin/main %q", i, got, want)
+		}
+	}
+	if counting.fetches != 0 {
+		t.Fatalf("extra fetches after live resolution = %d, want 0", counting.fetches)
+	}
+}
+
 func TestRefreshDefaultBranchesUsesOneOverallFetchBudget(t *testing.T) {
 	m, st, _, ws := newManager()
 	project := domain.ProjectRecord{ID: "mer", Path: "/repo/mer", Kind: domain.ProjectKindWorkspace, Config: testRoleAgents()}
@@ -7026,6 +7097,7 @@ func TestSpawnOrchestrator_UsesCoordinatorPrompt(t *testing.T) {
 		"Use `ao send` for session communication",
 		"`ao session ls --project mer`",
 		"`ao session get <worker-session-id>`",
+		"`ao session interrupt <session-id>`",
 		"Delegate implementation, fixes, tests, and PR ownership to worker sessions",
 		filepath.ToSlash(filepath.Join("skills", "using-ao", "SKILL.md")),
 		"AO desktop Browser panel",
@@ -7430,6 +7502,7 @@ func TestRestore_OrchestratorRederivesSystemPrompt(t *testing.T) {
 
 func TestRestore_FallsBackToInlineWhenPromptFileUnavailable(t *testing.T) {
 	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID: "mer-1", ProjectID: "mer", Kind: domain.KindOrchestrator, Harness: domain.HarnessClaudeCode, IsTerminated: true,
 		Metadata: domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "b", AgentSessionID: "agent-x"},
@@ -7464,6 +7537,7 @@ func TestRestore_FallsBackToInlineWhenPromptFileUnavailable(t *testing.T) {
 
 func TestRestore_PromptFileFailureBlocksFileOnlyHarness(t *testing.T) {
 	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessAgy, IsTerminated: true,
 		Metadata: domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "b", AgentSessionID: "agent-x", Prompt: "do it"},
@@ -7496,6 +7570,7 @@ func TestRestore_PromptFileFailureBlocksFileOnlyHarness(t *testing.T) {
 // system prompt alongside the persisted task prompt.
 func TestRestore_FallbackLaunchCarriesSystemPrompt(t *testing.T) {
 	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID: "mer-1", ProjectID: "mer", Kind: domain.KindOrchestrator, IsTerminated: true,
 		Metadata: domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "b", Prompt: "kick off"},
@@ -7599,6 +7674,7 @@ func TestRestore_NativeAfterStartAgentResumesPassively(t *testing.T) {
 
 func TestRestore_CodexWithoutAgentSessionIDFallsBackToSavedPrompt(t *testing.T) {
 	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, IsTerminated: true,
 		Metadata: domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "b", Prompt: "continue the task"},
@@ -7641,6 +7717,7 @@ func TestRestore_CodexWithoutAgentSessionIDFallsBackToSavedPrompt(t *testing.T) 
 
 func TestRestore_OpenCodeWithoutAgentSessionIDFallsBackToSavedPrompt(t *testing.T) {
 	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessOpenCodeV2, IsTerminated: true,
 		Metadata: domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "b", Prompt: "continue the task"},
@@ -7687,6 +7764,7 @@ func TestRestore_AgyAndOMPWithoutAgentSessionIDFallBackToSavedPrompt(t *testing.
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := newFakeStore()
+			st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 			st.sessions["mer-1"] = domain.SessionRecord{
 				ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, Harness: tc.harness, IsTerminated: true,
 				Metadata: domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "b", Prompt: "continue the task"},
@@ -7735,6 +7813,7 @@ func TestRestore_AgyAndOMPWithAgentSessionIDUseNativeResume(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := newFakeStore()
+			st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 			st.sessions["mer-1"] = domain.SessionRecord{
 				ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, Harness: tc.harness, IsTerminated: true,
 				Metadata: domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "b", AgentSessionID: tc.name + "-native-1", Prompt: "continue the task"},
@@ -7787,6 +7866,7 @@ func TestRestore_AgyAndOMPPromptlessWorkersWithoutAgentSessionIDNotResumable(t *
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := newFakeStore()
+			st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 			st.sessions["mer-1"] = domain.SessionRecord{
 				ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, Harness: tc.harness, IsTerminated: true,
 				Metadata: domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "b"},
@@ -7825,6 +7905,7 @@ func TestRestore_AgyAndOMPPromptlessWorkersWithoutAgentSessionIDNotResumable(t *
 
 func TestRestore_ClaudeCodeWithoutRestoreCommandFallsBackToSavedPrompt(t *testing.T) {
 	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode, IsTerminated: true,
 		Metadata: domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "b", Prompt: "continue the task"},
@@ -7868,6 +7949,7 @@ func TestRestore_ClaudeCodeWithoutRestoreCommandFallsBackToSavedPrompt(t *testin
 // every boot abandoned the orchestrator and spawned a fresh one.
 func TestRestore_PromptlessOrchestratorResumesViaAdapter(t *testing.T) {
 	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID: "mer-1", ProjectID: "mer", Kind: domain.KindOrchestrator, IsTerminated: true,
 		// No AgentSessionID, no Prompt: exactly how orchestrators are persisted.
@@ -7897,6 +7979,7 @@ func TestRestore_PromptlessOrchestratorResumesViaAdapter(t *testing.T) {
 // abandon it and mint a new one (which caused the id-increment bug).
 func TestRestore_PromptlessUnresumableRelaunchesFresh(t *testing.T) {
 	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID: "mer-1", ProjectID: "mer", Kind: domain.KindOrchestrator, IsTerminated: true,
 		// No AgentSessionID, no Prompt: exactly how an orchestrator is persisted.
@@ -7928,6 +8011,7 @@ func TestRestore_PromptlessUnresumableRelaunchesFresh(t *testing.T) {
 // (runtime.Create must NOT be called).
 func TestRestore_PromptlessWorkerNotResumable(t *testing.T) {
 	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, IsTerminated: true,
 		// No AgentSessionID, no Prompt: promptless worker with no resume handle.
@@ -8002,6 +8086,7 @@ func (a *lostDerivedConversationAgent) NativeConversationExists(
 // workspace instead of being stranded.
 func TestRestore_LostNativeConversationRelaunchesFresh(t *testing.T) {
 	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, IsTerminated: true,
 		// An id was reserved, but no prompt was saved: without the probe this
@@ -8069,6 +8154,7 @@ func TestRestore_PromptlessLostNativeConversationDeliversStandingInstructions(t 
 
 func TestRestore_LostDerivedNativeConversationRelaunchesFresh(t *testing.T) {
 	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, IsTerminated: true,
 		Metadata: domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "ao/mer-1/root"},
@@ -8099,6 +8185,7 @@ func TestRestore_LostDerivedNativeConversationRelaunchesFresh(t *testing.T) {
 // not the one from its original spawn.
 func TestRestore_WorkerPointsAtCurrentOrchestrator(t *testing.T) {
 	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer"}
 	st.sessions["mer-9"] = domain.SessionRecord{ID: "mer-9", ProjectID: "mer", Kind: domain.KindOrchestrator}
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, IsTerminated: true,
@@ -12013,6 +12100,9 @@ func TestSendSemanticTUIDoesNotAcceptPaneWrite(t *testing.T) {
 	defer cancel()
 
 	err := m.SendSemantic(ctx, "s1", "report", "report-batch:unaccepted")
+	if !errors.Is(err, ports.ErrReportOutcomeUnknown) {
+		t.Fatalf("missing post-dispatch uncertainty: %v", err)
+	}
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("SendSemantic error = %v, want context deadline", err)
 	}
@@ -12065,6 +12155,168 @@ func TestSendSemanticTUIRejectsAdapterWithoutAcceptanceSignal(t *testing.T) {
 	}
 	if len(msg.msgs) != 0 {
 		t.Fatalf("pane writes = %d, want 0", len(msg.msgs))
+	}
+}
+
+// The report coordinator interrupts before delivering a --stuck batch. If the
+// harness cannot confirm delivery the batch is retried, so an interrupt sent
+// anyway would hit the orchestrator again on every retry.
+func TestInterruptTUIRequiresSemanticAcceptance(t *testing.T) {
+	m, st, rt, _ := newManager()
+	st.sessions["s1"] = domain.SessionRecord{
+		ID: "s1", Harness: domain.HarnessClaudeCode, Mode: domain.SessionModeTUI,
+		Activity: domain.Activity{State: domain.ActivityActive},
+		Metadata: domain.SessionMetadata{RuntimeHandleID: "runtime-1"},
+	}
+	if err := m.InterruptTUI(context.Background(), "s1"); !errors.Is(err, ErrSemanticAcceptanceUnsupported) {
+		t.Fatalf("InterruptTUI error = %v, want unsupported", err)
+	}
+	if len(rt.interrupts) != 0 {
+		t.Fatalf("runtime interrupts = %v, want none", rt.interrupts)
+	}
+}
+
+func TestStopTUITurnWithoutSemanticAcceptance(t *testing.T) {
+	m, st, rt, _ := newManager()
+	st.sessions["s1"] = domain.SessionRecord{
+		ID: "s1", Harness: domain.HarnessClaudeCode, Mode: domain.SessionModeTUI,
+		Activity: domain.Activity{State: domain.ActivityActive},
+		Metadata: domain.SessionMetadata{RuntimeHandleID: "runtime-1"},
+	}
+	if err := m.StopTUITurn(context.Background(), "s1"); err != nil {
+		t.Fatalf("StopTUITurn: %v", err)
+	}
+	if got := rt.interrupts; !reflect.DeepEqual(got, []string{"runtime-1"}) {
+		t.Fatalf("runtime interrupts = %v", got)
+	}
+}
+
+// Ctrl+C on an idle Claude Code, Codex or Gemini prompt arms "press again to
+// exit", so a second stop request could quit the agent.
+func TestStopTUITurnRefusesIdleSession(t *testing.T) {
+	for _, state := range []domain.ActivityState{domain.ActivityIdle, domain.ActivityWaitingInput, domain.ActivityBlocked, ""} {
+		m, st, rt, _ := newManager()
+		st.sessions["s1"] = domain.SessionRecord{
+			ID: "s1", Harness: domain.HarnessClaudeCode, Mode: domain.SessionModeTUI,
+			Activity: domain.Activity{State: state},
+			Metadata: domain.SessionMetadata{RuntimeHandleID: "runtime-1"},
+		}
+		if err := m.StopTUITurn(context.Background(), "s1"); !errors.Is(err, ErrNoActiveTurn) {
+			t.Fatalf("StopTUITurn(%q) error = %v, want no active turn", state, err)
+		}
+		if len(rt.interrupts) != 0 {
+			t.Fatalf("StopTUITurn(%q) interrupts = %v, want none", state, rt.interrupts)
+		}
+	}
+}
+
+// A stopped turn can still read active until the agent reports its next state.
+// A repeat in that window would send a second Ctrl+C to an idle prompt.
+func TestStopTUITurnSendsOneInterruptPerTurn(t *testing.T) {
+	m, st, rt, _ := newManager()
+	turn := time.Date(2026, 11, 16, 10, 0, 0, 0, time.UTC)
+	st.sessions["s1"] = domain.SessionRecord{
+		ID: "s1", Harness: domain.HarnessClaudeCode, Mode: domain.SessionModeTUI,
+		Activity: domain.Activity{State: domain.ActivityActive, LastActivityAt: turn},
+		Metadata: domain.SessionMetadata{RuntimeHandleID: "runtime-1"},
+	}
+	ctx := context.Background()
+	if err := m.StopTUITurn(ctx, "s1"); err != nil {
+		t.Fatalf("first StopTUITurn: %v", err)
+	}
+	if err := m.StopTUITurn(ctx, "s1"); !errors.Is(err, ErrTurnStopPending) {
+		t.Fatalf("repeat StopTUITurn error = %v, want stop pending", err)
+	}
+	if len(rt.interrupts) != 1 {
+		t.Fatalf("interrupts after repeat = %v, want one", rt.interrupts)
+	}
+
+	// A new active turn can be stopped again.
+	rec := st.sessions["s1"]
+	rec.Activity.LastActivityAt = turn.Add(time.Minute)
+	st.sessions["s1"] = rec
+	if err := m.StopTUITurn(ctx, "s1"); err != nil {
+		t.Fatalf("StopTUITurn on next turn: %v", err)
+	}
+	if len(rt.interrupts) != 2 {
+		t.Fatalf("interrupts after next turn = %v, want two", rt.interrupts)
+	}
+}
+
+// A stopped turn can stay active (Claude Code sends no hook on Ctrl+C), and a
+// prompt submitted then keeps active without moving LastActivityAt. The new
+// prompt still starts a new turn that must be stoppable.
+func TestStopTUITurnStopsPromptSubmittedWithoutIdle(t *testing.T) {
+	m, st, rt, _ := newManager()
+	turn := time.Date(2026, 11, 16, 10, 0, 0, 0, time.UTC)
+	st.sessions["s1"] = domain.SessionRecord{
+		ID: "s1", Harness: domain.HarnessClaudeCode, Mode: domain.SessionModeTUI,
+		Activity: domain.Activity{State: domain.ActivityActive, LastActivityAt: turn},
+		Metadata: domain.SessionMetadata{
+			RuntimeHandleID:    "runtime-1",
+			LatestUserPrompt:   "run the tests",
+			LatestUserPromptAt: turn,
+		},
+	}
+	ctx := context.Background()
+	if err := m.StopTUITurn(ctx, "s1"); err != nil {
+		t.Fatalf("first StopTUITurn: %v", err)
+	}
+
+	rec := st.sessions["s1"]
+	rec.Metadata.LatestUserPrompt = "fix the lint instead"
+	rec.Metadata.LatestUserPromptAt = turn.Add(time.Minute)
+	st.sessions["s1"] = rec
+	if err := m.StopTUITurn(ctx, "s1"); err != nil {
+		t.Fatalf("StopTUITurn after a new prompt: %v", err)
+	}
+
+	// A coordination turn changes only the checkpoint turn ID.
+	rec = st.sessions["s1"]
+	rec.Metadata.ConversationCheckpointTurnID = "coord-1"
+	st.sessions["s1"] = rec
+	if err := m.StopTUITurn(ctx, "s1"); err != nil {
+		t.Fatalf("StopTUITurn after a coordination prompt: %v", err)
+	}
+	if len(rt.interrupts) != 3 {
+		t.Fatalf("interrupts = %v, want three", rt.interrupts)
+	}
+}
+
+func TestStopTUITurnRetriesAfterFailedDelivery(t *testing.T) {
+	m, st, rt, _ := newManager()
+	st.sessions["s1"] = domain.SessionRecord{
+		ID: "s1", Harness: domain.HarnessClaudeCode, Mode: domain.SessionModeTUI,
+		Activity: domain.Activity{State: domain.ActivityActive, LastActivityAt: time.Now()},
+		Metadata: domain.SessionMetadata{RuntimeHandleID: "runtime-1"},
+	}
+	ctx := context.Background()
+	rt.interruptErr = errors.New("pane gone")
+	if err := m.StopTUITurn(ctx, "s1"); err == nil {
+		t.Fatal("StopTUITurn error = nil, want delivery failure")
+	}
+	rt.interruptErr = nil
+	if err := m.StopTUITurn(ctx, "s1"); err != nil {
+		t.Fatalf("retry StopTUITurn: %v", err)
+	}
+	if len(rt.interrupts) != 2 {
+		t.Fatalf("interrupts = %v, want two attempts", rt.interrupts)
+	}
+}
+
+func TestStopTUITurnWaitsForExclusiveOperation(t *testing.T) {
+	m, st, rt, _ := newManager()
+	st.sessions["s1"] = domain.SessionRecord{
+		ID: "s1", Harness: domain.HarnessClaudeCode, Mode: domain.SessionModeTUI,
+		Activity: domain.Activity{State: domain.ActivityActive},
+		Metadata: domain.SessionMetadata{RuntimeHandleID: "runtime-1"},
+	}
+	m.agentOperations["s1"] = agentOperationKill
+	if err := m.StopTUITurn(context.Background(), "s1"); !errors.Is(err, ErrOperationInProgress) {
+		t.Fatalf("StopTUITurn error = %v, want operation in progress", err)
+	}
+	if len(rt.interrupts) != 0 {
+		t.Fatalf("interrupts = %v, want none during kill", rt.interrupts)
 	}
 }
 
@@ -13388,5 +13640,49 @@ func TestResumeAgent_RuntimeFailureNamesRelaunchStep(t *testing.T) {
 	var relaunchErr *RelaunchError
 	if !errors.As(err, &relaunchErr) || relaunchErr.Step != "runtime" {
 		t.Fatalf("resume error = %v, want RelaunchError step runtime", err)
+	}
+}
+
+func TestKillPreservesReportAndRelativeLinksAcrossWorkspaceCleanup(t *testing.T) {
+	m, st, _, ws := newManager()
+	m.dataDir = t.TempDir()
+	rec := mkLive("mer-1")
+	rec.Metadata.ArtifactDir = m.reserveArtifactDir(rec.ID)
+	st.sessions[rec.ID] = rec
+	files := map[string]string{"report.md": "![chart](chart.png)", "chart.png": "chart"}
+	for path, body := range files {
+		if err := os.WriteFile(filepath.Join(rec.Metadata.ArtifactDir, path), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := m.Kill(ctx, rec.ID); err != nil {
+		t.Fatal(err)
+	}
+	archived := st.sessions[rec.ID]
+	if !archived.IsTerminated || ws.destroyed != 1 || archived.Metadata.ArtifactDir != rec.Metadata.ArtifactDir {
+		t.Fatalf("terminated=%v destroyed=%d dir=%q", archived.IsTerminated, ws.destroyed, archived.Metadata.ArtifactDir)
+	}
+	for path, want := range files {
+		data, err := os.ReadFile(filepath.Join(archived.Metadata.ArtifactDir, path))
+		if err != nil || string(data) != want {
+			t.Fatalf("%s = %q, %v", path, data, err)
+		}
+	}
+}
+
+func TestSpawn_WorkspaceFailureCannotRemoveExistingArtifact(t *testing.T) {
+	m, _, _, ws := newManager()
+	m.dataDir = t.TempDir()
+	report := filepath.Join(m.reserveArtifactDir("mer-1"), "report.md")
+	if err := os.WriteFile(report, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ws.createErr = errors.New("create worktree failed")
+	_, _, _, err := m.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode})
+	if !errors.Is(err, ErrWorkspaceCreate) {
+		t.Fatalf("spawn = %v", err)
+	}
+	if got, err := os.ReadFile(report); err != nil || string(got) != "keep" {
+		t.Fatalf("report = %q, %v", got, err)
 	}
 }

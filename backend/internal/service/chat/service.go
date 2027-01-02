@@ -64,7 +64,7 @@ type Service struct {
 	now                    Clock
 	onAccountChanged       func(domain.SessionID, string, domain.AgentHarness)
 	prChanged              func(domain.SessionID)
-	prCreated              func(domain.SessionID, []string)
+	prCreated              func(context.Context, domain.SessionID, []string) error
 	onCodexCapacityChanged func(domain.SessionID, string, ports.CodexCapacityObservation)
 	// onModelChanged syncs ChatUI's model override (including clearing it) to
 	// session metadata before the next prompt routes or a later TUI rebuild.
@@ -192,7 +192,7 @@ type Options struct {
 	// (`gh pr create`, `glab mr create`), so they are attached to the session
 	// without the agent claiming them. It must not block. Nil leaves them to
 	// branch attribution and the agent's own claim.
-	PRCreated func(domain.SessionID, []string)
+	PRCreated func(context.Context, domain.SessionID, []string) error
 	// ReconcileOutputType updates a session's output type at once after a
 	// render is kept as an artifact. Nil leaves it to the artifact observer.
 	ReconcileOutputType func(context.Context, domain.SessionID) error
@@ -1282,7 +1282,11 @@ func (s *Service) Send(
 	if err != nil {
 		return domain.ConversationTurn{}, err
 	}
-	if s.switchBeforeSend(ctx, record) {
+	if msg.RequireIdle && (record.ProvisionState.IsProvisioning() || record.HibernatedAt != nil) {
+		return domain.ConversationTurn{}, ErrTurnRunning
+	}
+
+	if !msg.RequireIdle && s.switchBeforeSend(ctx, record) {
 		// The provider stopped on its old release. The hibernated path below
 		// queues this message and wakes the session on the installed one.
 		if record, err = s.requireChatSession(ctx, id); err != nil {
@@ -1291,6 +1295,10 @@ func (s *Service) Send(
 	}
 	behindAccountMove := !record.ProvisionState.IsProvisioning() && record.HibernatedAt == nil &&
 		s.accountMoveAwaitingTarget(ctx, id)
+	if msg.RequireIdle && (behindAccountMove || record.HibernatedAt != nil || record.ProvisionState.IsProvisioning()) {
+		return domain.ConversationTurn{}, ErrTurnRunning
+	}
+
 	if msg.ClientMessageID != "" && len(msg.Excerpts) > 0 {
 		if controller, controllerErr := s.Controller(id); controllerErr == nil {
 			if existing, found, lookupErr := controller.store.ConversationMessageByClientID(ctx, controller.conversation.ID, msg.ClientMessageID); lookupErr != nil {

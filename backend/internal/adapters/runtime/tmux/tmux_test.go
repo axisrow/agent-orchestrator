@@ -507,7 +507,7 @@ func TestCreateLaunchCommandContainsKeepAliveShell(t *testing.T) {
 	// The launch command is the last argument to new-session (after shellPath -c).
 	args := fr.calls[0].args
 	launchCmd := args[len(args)-1]
-	if !strings.Contains(launchCmd, `exec "${SHELL:-/bin/sh}" -i`) {
+	if !strings.Contains(launchCmd, `if [ -n "${SHELL:-}" ]; then exec "$SHELL" -i; else exec '/bin/sh' -i; fi`) {
 		t.Fatalf("launch command missing keep-alive shell: %q", launchCmd)
 	}
 	if !strings.HasPrefix(launchCmd, "cd '/tmp/ws' || exit; ") {
@@ -536,7 +536,7 @@ func TestCreateCommandTerminalExitsWhenCommandCompletes(t *testing.T) {
 	if !strings.HasSuffix(launchCmd, "; exit $?") {
 		t.Fatalf("command terminal launch = %q, want command exit propagation", launchCmd)
 	}
-	if strings.Contains(launchCmd, `exec "${SHELL:-/bin/sh}" -i`) || strings.Contains(launchCmd, `exec cat >/dev/null`) {
+	if strings.Contains(launchCmd, `exec "$SHELL" -i`) || strings.Contains(launchCmd, `exec cat >/dev/null`) {
 		t.Fatalf("command terminal launch unexpectedly keeps the pane alive: %q", launchCmd)
 	}
 }
@@ -588,7 +588,7 @@ func TestBuildLaunchCommandPreservesExplicitNoColor(t *testing.T) {
 		WorkspacePath: "/tmp/ws",
 		Argv:          []string{"myagent"},
 		Env:           map[string]string{"NO_COLOR": "1"},
-	})
+	}, "/bin/sh")
 
 	if !strings.Contains(launchCmd, "export NO_COLOR='1';") {
 		t.Fatalf("launch command does not preserve configured NO_COLOR: %q", launchCmd)
@@ -2688,4 +2688,93 @@ func TestRuntime_ServerPID(t *testing.T) {
 			t.Fatalf("display-message calls = %d, want 0", n)
 		}
 	})
+}
+
+func TestStandaloneReviewPrivateServer(t *testing.T) {
+	const id = "review-pr-52850fe8-6b1c-41ab-afc3-0afc52bab416"
+	t.Setenv("AO_TMUX_SOCKET_NAME", "workers")
+	r, commands := newTestRuntime(0)
+	dir := t.TempDir()
+	commands.outputs = [][]byte{nil, []byte(dir)}
+	h, err := r.Create(t.Context(), ports.RuntimeConfig{
+		SessionID: id, WorkspacePath: dir, Argv: []string{"ao", "agent-process", "supervise"},
+		Env: map[string]string{"AO_REVIEW_STANDALONE_RUN_ID": "run", "GH_TOKEN": "publish-fixture", "ANTHROPIC_AUTH_TOKEN": "model-fixture"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.ID != id {
+		t.Fatal("unexpected handle")
+	}
+	for _, call := range commands.calls {
+		if len(call.args) < 3 || call.args[0] != "-L" || call.args[1] != "ao-"+id {
+			t.Fatal("review used a shared tmux server")
+		}
+		if strings.Contains(strings.Join(call.args, " "), "-fixture") || strings.Contains(strings.Join(call.env, " "), "publish-fixture") {
+			t.Fatal("credential in tmux argv or publication token in launch environment")
+		}
+	}
+	first := commands.calls[0]
+	if !strings.Contains(strings.Join(first.env, " "), "ANTHROPIC_AUTH_TOKEN=model-fixture") || !strings.Contains(strings.Join(first.args, " "), "-f /dev/null") {
+		t.Fatal("expected model auth and no user tmux startup config")
+	}
+	// A restarted daemon must still find this terminal for cleanup.
+	recovered, probe := newTestRuntime(0)
+	if err := recovered.Destroy(t.Context(), h); err != nil {
+		t.Fatal(err)
+	}
+	for _, call := range probe.calls {
+		if len(call.args) < 3 || call.args[1] != "ao-"+id {
+			t.Fatal("recovery reached the worker server")
+		}
+	}
+}
+
+func TestStandaloneReviewExecRunnerCredentials(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "tmux")
+	if err := os.WriteFile(bin, []byte(`#!/bin/sh
+test -z "$AO_GITHUB_TOKEN$GH_TOKEN$GITHUB_TOKEN" &&
+test "$GIT_DIR" = /dev/null &&
+test "$ANTHROPIC_AUTH_TOKEN" = model-fixture
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AO_GITHUB_TOKEN", "publish-fixture")
+	t.Setenv("GITHUB_TOKEN", "github-fixture")
+	_, err := (execRunner{}).Run(t.Context(), []string{"GH_TOKEN=gh-fixture", "ANTHROPIC_AUTH_TOKEN=model-fixture"}, bin, "-L", "ao-review-pr-52850fe8-6b1c-41ab-afc3-0afc52bab416", "new-session")
+	if err != nil {
+		t.Fatal("review tmux inherited SCM access or lost model auth")
+	}
+}
+
+func TestCreateAndRestartUsePOSIXLaunchPrelude(t *testing.T) {
+	for _, preferred := range []string{"/usr/bin/fish", "/bin/zsh", "/bin/bash"} {
+		t.Run(filepath.Base(preferred), func(t *testing.T) {
+			r, fr := newTestRuntime(0)
+			r.shell = preferred
+			fr.outputs = [][]byte{nil, []byte("/tmp/ws\n"), nil, nil, nil, nil, nil}
+			cfg := ports.RuntimeConfig{SessionID: "sess-1", WorkspacePath: "/tmp/ws", Argv: []string{"myagent"}}
+			handle, err := r.Create(t.Context(), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check := func(args []string) {
+				t.Helper()
+				if len(args) < 3 || args[len(args)-3] != "/bin/sh" || args[len(args)-2] != "-c" {
+					t.Fatalf("launch args = %q; POSIX shell required", args)
+				}
+				script := args[len(args)-1]
+				if !strings.HasPrefix(script, "cd '/tmp/ws' || exit; ") || !strings.Contains(script, `if [ -n "${SHELL:-}" ]; then exec "$SHELL" -i; else exec `+shellQuote(preferred)+` -i; fi`) {
+					t.Fatalf("prelude or interactive fallback changed: %q", script)
+				}
+			}
+			check(fr.calls[0].args)
+			fr.calls = nil
+			fr.outputs = nil
+			if _, err := r.Restart(t.Context(), handle, cfg); err != nil {
+				t.Fatal(err)
+			}
+			check(fr.calls[0].args)
+		})
+	}
 }

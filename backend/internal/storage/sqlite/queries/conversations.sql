@@ -57,6 +57,69 @@ WHERE (
     LIMIT 1
 ) = 'interrupted';
 
+-- Sessions in the batch whose latest Chat turn failed, with the provider's
+-- error. The conversation is the one SelectConversationBySession picks, and the
+-- latest turn is SelectLatestConversationTurn's: on the active branch lineage,
+-- not rolled back or promoted. A withdrawn queued turn never counts, so any
+-- newer real turn (completed, working, queued) clears the failure.
+-- name: ListFailedLatestTurns :many
+WITH RECURSIVE wanted_session AS (
+    SELECT CAST(j.value AS TEXT) AS session_id
+    FROM json_each(?) AS j
+    JOIN sessions ON sessions.id = CAST(j.value AS TEXT)
+    WHERE sessions.session_mode = 'chat'
+),
+session_conversation AS (
+    SELECT wanted_session.session_id, (
+        SELECT conversations.id FROM conversations
+        WHERE conversations.current_session_id = wanted_session.session_id
+        ORDER BY conversations.scope = 'project' DESC, conversations.created_at DESC, conversations.id DESC
+        LIMIT 1
+    ) AS conversation_id
+    FROM wanted_session
+),
+active_path(conversation_id, branch_id, max_sequence) AS (
+    SELECT conversations.id, conversations.active_branch_id, CAST(NULL AS INTEGER)
+    FROM conversations
+    JOIN session_conversation ON session_conversation.conversation_id = conversations.id
+    UNION ALL
+    SELECT path.conversation_id, branch.parent_branch_id,
+           CASE
+               WHEN path.max_sequence IS NULL THEN branch.fork_after_sequence
+               WHEN branch.fork_after_sequence < path.max_sequence THEN branch.fork_after_sequence
+               ELSE path.max_sequence
+           END
+    FROM active_path AS path
+    JOIN conversation_branches AS branch ON branch.id = path.branch_id
+    WHERE branch.parent_branch_id IS NOT NULL
+)
+SELECT CAST(session_conversation.session_id AS TEXT) AS session_id,
+       conversation_turns.error_message
+FROM session_conversation
+JOIN conversation_turns ON conversation_turns.id = (
+    SELECT latest.id FROM conversation_turns AS latest
+    JOIN active_path AS path
+      ON path.conversation_id = latest.conversation_id AND path.branch_id = latest.branch_id
+    WHERE latest.conversation_id = session_conversation.conversation_id
+      AND latest.promoted_to_turn_id IS NULL
+      AND latest.rolled_back_at IS NULL
+      AND latest.state <> 'cancelled'
+      AND (path.max_sequence IS NULL OR EXISTS (
+          SELECT 1 FROM conversation_messages AS lineage_message
+          WHERE lineage_message.turn_id = latest.id
+            AND lineage_message.conversation_id = latest.conversation_id
+            AND lineage_message.sequence <= path.max_sequence
+          UNION ALL
+          SELECT 1 FROM conversation_activities AS lineage_activity
+          WHERE lineage_activity.turn_id = latest.id
+            AND lineage_activity.conversation_id = latest.conversation_id
+            AND lineage_activity.sequence <= path.max_sequence
+      ))
+    ORDER BY latest.requested_at DESC, latest.rowid DESC
+    LIMIT 1
+)
+WHERE conversation_turns.state = 'failed';
+
 -- The session-scoped rows a session is bound to besides the given conversation:
 -- where an orchestrator's provisioning-time prompts wait for its project row.
 -- name: SelectProvisioningConversationsForSession :many
@@ -901,6 +964,16 @@ WHERE conversation_turns.conversation_id = sqlc.arg(conversation_id)
       WHERE lineage_activity.turn_id = conversation_turns.id
         AND lineage_activity.sequence <= path.max_sequence
   ))
+ORDER BY conversation_turns.requested_at, conversation_turns.rowid;
+
+-- name: ListTurnsForSession :many
+-- Read-only session-level report input: every durable turn this session
+-- handled, across its conversations and branches, oldest first. Rolled-back
+-- turns stay out: the agent does not remember that work, and the report must
+-- not resurrect it.
+SELECT conversation_turns.* FROM conversation_turns
+WHERE conversation_turns.handled_by_session_id = sqlc.arg(session_id)
+  AND conversation_turns.rolled_back_at IS NULL
 ORDER BY conversation_turns.requested_at, conversation_turns.rowid;
 
 -- The latest non-discarded turn uses the same active lineage and ordering as
@@ -1843,12 +1916,14 @@ WHERE t.conversation_id = sqlc.arg(conversation_id)
   AND t.branch_id = c.active_branch_id
   AND t.state = 'completed' AND t.rolled_back_at IS NULL
   AND t.provider_turn_id <> ''
-  AND EXISTS (
-    SELECT 1 FROM conversation_provider_events e
-    JOIN conversation_branches b ON b.id = c.active_branch_id
-    WHERE e.conversation_id = c.id AND e.branch_id = c.active_branch_id
+  AND t.provider_turn_id IN (
+    SELECT json_extract(e.payload_json, '$.providerTurnId')
+    FROM conversations owner
+    JOIN conversation_branches b ON b.id = owner.active_branch_id
+    JOIN conversation_provider_events e ON e.branch_id = b.id AND e.conversation_id = owner.id
+    WHERE owner.id = sqlc.arg(conversation_id)
       AND e.method = 'turn.completed'
-      AND json_extract(e.payload_json, '$.providerTurnId') = t.provider_turn_id
+      AND (sqlc.arg(provider_turn_id) = '' OR json_extract(e.payload_json, '$.providerTurnId') = sqlc.arg(provider_turn_id))
       AND json_extract(e.payload_json, '$.turnState') = 'completed'
       AND json_extract(e.payload_json, '$.error') IS NULL
       AND COALESCE(json_extract(e.payload_json, '$.providerConversationId'), '') IN ('', b.provider_conversation_id)

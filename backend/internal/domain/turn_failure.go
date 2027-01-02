@@ -12,6 +12,8 @@ const (
 	// TurnFailureSourceHook is a StopFailure hook delivery: the provider told
 	// AO the turn failed, naming a class it may not classify further.
 	TurnFailureSourceHook = "hook"
+	// TurnFailureSourceScreen is a refusal on the current rendered terminal frame.
+	TurnFailureSourceScreen = "screen"
 	// TurnFailureSourceTranscript is the turn journal (native transcript)
 	// proving the turn's boundary record carries an error.
 	TurnFailureSourceTranscript = "transcript"
@@ -52,7 +54,7 @@ const (
 // reach this record.
 type TurnFailure struct {
 	At time.Time `json:"at"`
-	// Source is the evidence origin: hook or transcript.
+	// Source is the evidence origin: hook, transcript or screen.
 	Source string `json:"source"`
 	// Class is the sanitized provider error-class token (e.g. api_error) when
 	// the delivery named one, empty when the event arrived cause-less.
@@ -69,6 +71,55 @@ type TurnFailure struct {
 	// ResetAt is the reset time the provider stated explicitly and that parsed
 	// to a plausible instant. Nil when it stated none or an unusable one.
 	ResetAt *time.Time `json:"resetAt,omitempty"`
+	// Reconcile is the one automatic decision taken for a quota-interrupted
+	// turn (fork issue #678). It rides the record into the durable hook-fact
+	// blob, so a duplicate tick or a daemon restart never repeats it.
+	Reconcile *TurnReconcile `json:"reconcile,omitempty"`
+}
+
+// Turn-reconcile outcomes (fork issue #678).
+const (
+	// TurnReconcilePending is the durable intent before any dispatch. It does
+	// not prove either that the prompt was sent or that the agent accepted it.
+	TurnReconcilePending = "pending"
+	// TurnReconcileResumed is recorded only after the agent accepted the exact
+	// correlated continuation.
+	TurnReconcileResumed = "resumed"
+	// TurnReconcileMergedExternally: the session's PR merged elsewhere while it
+	// was interrupted; the stale resume is retired.
+	TurnReconcileMergedExternally = "merged_externally"
+	// TurnReconcilePRClosedUnmerged: the PR closed without a merge; the work is
+	// not complete and is left to the user.
+	TurnReconcilePRClosedUnmerged = "pr_closed_unmerged"
+	// TurnReconcileBlocked: the turn was not resumed and will not be
+	// automatically; Reason says why.
+	TurnReconcileBlocked = "blocked"
+)
+
+// TurnReconcile is the durable receipt of the one decision taken for a
+// quota-interrupted turn. It never carries provider text.
+type TurnReconcile struct {
+	At time.Time `json:"at"`
+	// Outcome is one of TurnReconcilePending, TurnReconcileResumed, TurnReconcileMergedExternally,
+	// TurnReconcilePRClosedUnmerged, or TurnReconcileBlocked.
+	Outcome string `json:"outcome"`
+	Reason  string `json:"reason,omitempty"`
+	// PRURL, HeadSHA and MergeCommitSHA identify the pull request an
+	// external-merge receipt was read at, and the exact head that merged.
+	PRURL          string `json:"prURL,omitempty"`
+	HeadSHA        string `json:"headSHA,omitempty"`
+	MergeCommitSHA string `json:"mergeCommitSHA,omitempty"`
+	// ReviewRetiredAt is when the worker's pending review of that merged PR
+	// was retired. Nil while it still is not.
+	ReviewRetiredAt *time.Time `json:"reviewRetiredAt,omitempty"`
+	// DeliveryID names the one resume message. AcceptedAt is when its session
+	// accepted it; nil means not accepted. Attempts counts dispatch intents,
+	// not proof of delivery. Retryable is set only by a proven pre-send
+	// failure; an unacknowledged or crashed dispatch must never be replayed.
+	DeliveryID string     `json:"deliveryID,omitempty"`
+	AcceptedAt *time.Time `json:"acceptedAt,omitempty"`
+	Attempts   int        `json:"attempts,omitempty"`
+	Retryable  bool       `json:"retryable,omitempty"`
 }
 
 // TurnRefusal is the structured cause of a refused turn: the provider's own
@@ -83,9 +134,19 @@ type TurnRefusal struct {
 // code and its message. The trailing request-id bracket is never captured.
 var turnRefusalRe = regexp.MustCompile(`\[(\d{4})\]\[([^\[\]]*)\]`)
 
-// turnResetRe reads a reset time the provider stated: "reset at 7am" or
-// "reset at 3pm (America/Los_Angeles)".
-var turnResetRe = regexp.MustCompile(`(?i)\bresets? at\s+(\d{1,2}:\d{2}\s*(?:am|pm)?|\d{1,2}\s*(?:am|pm))(?:\s*\(\s*([A-Za-z0-9_+\-/ ]{1,40}?)\s*\))?`)
+var directUsageLimitRe = regexp.MustCompile(`(?i)^(?:⏺\s*)?(?:api error:\s*)?http\s+429\s*/\s*\[1308\]\s*(usage limit reached\b[^\[\]]*)`)
+
+// IsDirectUsageLimit identifies the provider's HTTP usage banner with or without
+// Claude's API Error prefix. The terminal observer cannot date its reset.
+func IsDirectUsageLimit(details string) bool {
+	return directUsageLimitRe.MatchString(details)
+}
+
+// Match exactly one reset clause and its complete clock and optional zone.
+// A partial match could silently interpret an unsupported zone as local time.
+var turnResetClauseRe = regexp.MustCompile(`(?i)\bresets? at\s+`)
+var turnResetRe = regexp.MustCompile(`(?i)^((?:0?[1-9]|1[0-2])(?::[0-5]\d)?\s*(?:am|pm)|(?:[01]?\d|2[0-3]):[0-5]\d)` +
+	`(?:\s*\(\s*([A-Za-z0-9_+\-/ ]{1,40}?)\s*\))?\s*[.!]?\s*$`)
 
 // turnResetMaxAhead bounds a stated reset time: a clock time names its next
 // occurrence, and no limit window lasts a week.
@@ -101,15 +162,14 @@ const turnResetMaxAhead = 7 * 24 * time.Hour
 func ParseTurnRefusal(details, class string, now time.Time) TurnRefusal {
 	var refusal TurnRefusal
 	details = strings.Join(strings.Fields(details), " ")
+	if m := directUsageLimitRe.FindStringSubmatch(details); m != nil {
+		return TurnRefusal{Reason: TurnRefusalUsageLimit, ProviderCode: 1308, ResetAt: parseTurnReset(m[1], now)}
+	}
 	if m := turnRefusalRe.FindStringSubmatch(details); m != nil {
 		refusal.ProviderCode, _ = strconv.Atoi(m[1])
-		switch refusal.ProviderCode {
-		case 1302:
-			refusal.Reason = TurnRefusalRateLimit
-		case 1308:
-			refusal.Reason, refusal.ResetAt = TurnRefusalUsageLimit, parseTurnReset(m[2], now)
-		case 1311:
-			refusal.Reason = TurnRefusalModelUnavailable
+		refusal.Reason = providerRefusalReason(refusal.ProviderCode)
+		if refusal.Reason == TurnRefusalUsageLimit {
+			refusal.ResetAt = parseTurnReset(m[2], now)
 		}
 	}
 	if refusal.Reason == "" {
@@ -121,6 +181,30 @@ func ParseTurnRefusal(details, class string, now time.Time) TurnRefusal {
 		}
 	}
 	return refusal
+}
+
+// RefusalReason returns only known reasons, including for older facts that
+// carried the provider code without a reason.
+func (f TurnFailure) RefusalReason() string {
+	if reason := providerRefusalReason(f.ProviderCode); reason != "" {
+		return reason
+	}
+	return TurnRefusalReason(f.Reason, f.Class, f.Code)
+}
+
+// providerRefusalReason maps the documented structured code without requiring
+// a provider message or request ID.
+func providerRefusalReason(code int) string {
+	switch code {
+	case 1302:
+		return TurnRefusalRateLimit
+	case 1308:
+		return TurnRefusalUsageLimit
+	case 1311:
+		return TurnRefusalModelUnavailable
+	default:
+		return ""
+	}
 }
 
 // TurnRefusalReason validates a delivered refusal reason against the known
@@ -152,7 +236,11 @@ func TurnResetValid(reset, now time.Time) bool {
 // — and the result must be a plausible future; anything else is no reset time
 // rather than a guessed one.
 func parseTurnReset(message string, now time.Time) *time.Time {
-	m := turnResetRe.FindStringSubmatch(message)
+	parts := turnResetClauseRe.Split(message, 3)
+	if len(parts) != 2 {
+		return nil
+	}
+	m := turnResetRe.FindStringSubmatch(parts[1])
 	if m == nil {
 		return nil
 	}
@@ -172,16 +260,35 @@ func parseTurnReset(message string, now time.Time) *time.Time {
 		if err != nil {
 			continue
 		}
-		reset := time.Date(local.Year(), local.Month(), local.Day(), t.Hour(), t.Minute(), 0, 0, loc)
-		if !reset.After(now) {
-			reset = reset.AddDate(0, 0, 1)
+		for day := 0; day <= 1; day++ {
+			date := local.AddDate(0, 0, day)
+			reset := time.Date(date.Year(), date.Month(), date.Day(), t.Hour(), t.Minute(), 0, 0, loc)
+			if reset.Hour() != t.Hour() || reset.Minute() != t.Minute() || repeatedClock(reset) {
+				return nil
+			}
+			if TurnResetValid(reset, now) {
+				return &reset
+			}
 		}
-		if !TurnResetValid(reset, now) {
-			return nil
-		}
-		return &reset
 	}
 	return nil
+}
+
+// repeatedClock checks whether a neighboring zone offset gives another
+// instant with the same wall time. Offset changes need not be one hour.
+func repeatedClock(t time.Time) bool {
+	start, end := t.ZoneBounds()
+	_, offset := t.Zone()
+	for _, adjacent := range []time.Time{start.Add(-time.Second), end} {
+		_, other := adjacent.In(t.Location()).Zone()
+		if other != offset {
+			_, actual := t.Add(time.Duration(offset-other) * time.Second).Zone()
+			if actual == other {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // SameTurn reports whether a recorded failure and an incoming delivery
@@ -196,18 +303,31 @@ func (f *TurnFailure) SameTurn(in *TurnFailure) bool {
 
 // turnErrorContextRe parses a status code the provider stated explicitly
 // ("status 429", "HTTP 503", "code: 529").
-var turnErrorContextRe = regexp.MustCompile(`(?i)(?:status(?:\s*code)?|code|http)\D{0,3}(\d{3})`)
+var turnErrorContextRe = regexp.MustCompile(`(?i)(?:^|[\s(])(?:status(?:\s*code)?|code|http|request rejected)[\s:=(]{0,3}(\d{3})(?:$|[\s),:;·]|\.(?:\s|$))`)
 
 // turnErrorBareRe parses a rate-limit status named on its own. Only the two
 // provider rate-limit codes match bare: other three-digit numbers are too
 // likely to be fragments of ids or quoted log text.
-var turnErrorBareRe = regexp.MustCompile(`\b(429|529)\b`)
+var turnErrorBareRe = regexp.MustCompile(`(?:^|[\s(:=])(429|529)(?:$|[\s),:;·]|\.(?:\s|$))`)
+
+// A request identifier can itself be numeric or contain a colon and a status-like suffix.
+var turnRequestIDRe = regexp.MustCompile(`(?i)\brequest[-_ ]?id\s*[:=]\s*\S+`)
+
+// TurnFailureClassDNS is the recognized Claude API DNS failure class.
+const TurnFailureClassDNS = "enotfound"
+
+// IsClaudeDNSFailure matches only the provider's complete DNS diagnosis on a
+// caller-verified API error boundary, never quoted or partial error text.
+func IsClaudeDNSFailure(details string) bool {
+	return strings.TrimSpace(details) == "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)"
+}
 
 // ParseTurnErrorStatus extracts a provider status code from a failure's own
 // error details. It reads only explicit statements — a status/code/http
 // prefix, or a bare provider rate-limit code — never free text, quoted error
 // examples, or id fragments. 0 means nothing reliable.
 func ParseTurnErrorStatus(details string) int {
+	details = turnRequestIDRe.ReplaceAllString(details, " ")
 	for _, re := range []*regexp.Regexp{turnErrorContextRe, turnErrorBareRe} {
 		if m := re.FindStringSubmatch(details); m != nil {
 			code, err := strconv.Atoi(m[1])

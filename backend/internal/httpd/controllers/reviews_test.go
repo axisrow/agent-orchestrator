@@ -672,3 +672,82 @@ func TestReviewsListIncludesEveryActiveReviewer(t *testing.T) {
 		t.Fatalf("body = %s, want an empty activeReviewers array, never null", body)
 	}
 }
+
+func TestReviewsTrigger_StaleRetryReturns409(t *testing.T) {
+	svc := &fakeReviewService{triggerErr: reviewsvc.ErrStalledRunChanged}
+	srv := newReviewTestServer(t, svc)
+	body, status, _ := doRequest(t, srv, "POST", "/api/v1/sessions/mer-1/reviews/trigger", `{"prUrl":"https://github.com/o/r/pull/3","rerun":true,"stalledRunId":"failed-2"}`)
+	assertErrorCode(t, body, status, http.StatusConflict, "REVIEW_STALLED_RUN_CHANGED")
+	if req := svc.triggerRequest; !req.Rerun || req.StalledRunID != "failed-2" || req.PRURL != "https://github.com/o/r/pull/3" {
+		t.Fatalf("retry: %+v", req)
+	}
+}
+
+func TestReviewActivityForwardsRunPickup(t *testing.T) {
+	svc := &fakeReviewService{}
+	srv := newReviewTestServer(t, svc)
+	body, status, _ := doRequest(t, srv, "POST", "/api/v1/reviews/review-1/activity", `{"event":"review-started","state":"active","launchId":"launch-1","workerId":"mer-1","runId":"run-2"}`)
+	if status != http.StatusOK || svc.activitySignal.RunID != "run-2" || svc.activitySignal.WorkerID != "mer-1" || svc.activitySignal.LaunchID != "launch-1" {
+		t.Fatalf("%d %s %+v", status, body, svc.activitySignal)
+	}
+}
+
+// Controller-only fixtures never launch a reviewer or contact a provider.
+type projectStandaloneLegacy struct {
+	*fakeReviewService
+	ordinary int
+}
+
+func (s *projectStandaloneLegacy) RequestStandalone(context.Context, string) (domain.StandaloneReview, error) {
+	s.ordinary++
+	return domain.StandaloneReview{}, nil
+}
+func (*projectStandaloneLegacy) ListStandalone(context.Context) ([]domain.StandaloneReview, error) {
+	return []domain.StandaloneReview{}, nil
+}
+
+type projectStandaloneService struct {
+	*projectStandaloneLegacy
+	projectID, prURL string
+	calls            int
+}
+
+func (s *projectStandaloneService) RequestStandaloneWithProject(_ context.Context, prURL, projectID string) (domain.StandaloneReview, error) {
+	s.calls++
+	s.projectID, s.prURL = projectID, prURL
+	return domain.StandaloneReview{Run: domain.ReviewRun{ID: "fixture"}, Model: "model-fixture", Effort: "low"}, nil
+}
+func TestStandaloneProjectRouteDoesNotFallBack(t *testing.T) {
+	legacy := &projectStandaloneLegacy{fakeReviewService: &fakeReviewService{}}
+	old := newReviewTestServer(t, legacy)
+	_, status, _ := doRequest(t, old, "POST", "/api/v1/reviews/standalone/project", `{"prUrl":"https://github.com/o/r/pull/42","projectId":"matching"}`)
+	if status != http.StatusNotImplemented || legacy.ordinary != 0 {
+		t.Fatalf("unsupported request fell through: %d / %d", status, legacy.ordinary)
+	}
+
+	svc := &projectStandaloneService{projectStandaloneLegacy: legacy}
+	srv := newReviewTestServer(t, svc)
+	body, status, _ := doRequest(t, srv, "GET", "/api/v1/reviews/standalone", "")
+	var out controllers.StandaloneReviewsResponse
+	mustJSON(t, body, &out)
+	if status != http.StatusOK || !out.ProjectSettingsSupported {
+		t.Fatalf("capability missing: %d %s", status, body)
+	}
+	for _, input := range []string{
+		`{"prUrl":"https://github.com/o/r/pull/42"}`,
+		`{"prUrl":"https://github.com/o/r/pull/42","projectId":" "}`,
+		`{"prUrl":"https://github.com/o/r/pull/42","projectId":"matching","botCommand":"review"}`,
+		`{"prUrl":"https://github.com/o/r/pull/42","projectId":"matching","provider":"foreign"}`,
+	} {
+		_, status, _ = doRequest(t, srv, "POST", "/api/v1/reviews/standalone/project", input)
+		if status != http.StatusBadRequest || svc.calls != 0 || legacy.ordinary != 0 {
+			t.Fatalf("invalid input admitted: %d %s", status, input)
+		}
+	}
+	body, status, _ = doRequest(t, srv, "POST", "/api/v1/reviews/standalone/project", `{"prUrl":"https://github.com/o/r/pull/42","projectId":"matching"}`)
+	mustJSON(t, body, &out)
+	if status != http.StatusOK || svc.calls != 1 || legacy.ordinary != 0 || svc.projectID != "matching" || svc.prURL != "https://github.com/o/r/pull/42" ||
+		len(out.Jobs) != 1 || out.Jobs[0].Model != "model-fixture" || out.Jobs[0].Effort != "low" {
+		t.Fatalf("unexpected explicit request: %d %s", status, body)
+	}
+}

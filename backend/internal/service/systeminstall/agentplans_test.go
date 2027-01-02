@@ -124,8 +124,8 @@ func TestAgentPlansCoverEveryHarnessOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(plans) != 6 {
-		t.Fatalf("got %d plans, want 6", len(plans))
+	if len(plans) != 8 {
+		t.Fatalf("got %d plans, want 8", len(plans))
 	}
 	seen := make(map[string]bool, len(plans))
 	for _, plan := range plans {

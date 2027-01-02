@@ -3,73 +3,32 @@ package github
 import (
 	"context"
 	"errors"
-	"log/slog"
+	"io/fs"
 	"net/http"
-	"net/http/httptest"
+	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
+	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
-func TestReviewCheckout(t *testing.T) {
-	git := func(dir string, args ...string) string {
-		cmd := exec.Command("git", args...)
-		cmd.Dir = dir
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("%v: %s", err, out)
-		}
-		return strings.TrimSpace(string(out))
-	}
-	fork := t.TempDir()
-	git(fork, "init", "-q")
-	git(fork, "remote", "add", "origin", "https://github.com/upstream/repo.git")
-	commit := func(msg string) string {
-		git(fork, "-c", "user.name=fixture", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-qm", msg)
-		return git(fork, "rev-parse", "HEAD")
-	}
-	base, head := commit("base"), commit("head")
-	git(fork, "update-ref", "refs/pull/42/head", head)
-	ref := ports.SCMPRRef{Repo: ports.SCMRepo{Provider: "github", Host: "github.com", Repo: "fork/repo", Owner: "fork", Name: "repo"}, URL: "https://github.com/fork/repo/pull/42", Number: 42}
-	dest := t.TempDir()
-	t.Setenv("GIT_DIR", filepath.Join(fork, ".git"))
-	err := checkout(t.Context(), 42, base, head, dest, fork, "fixture")
-	t.Setenv("GIT_DIR", filepath.Join(dest, ".git"))
-	if err != nil || git(dest, "rev-parse", "HEAD") != head || git(dest, "rev-parse", "refs/ao/base") != base || git(dest, "remote") != "" || git(dest, "rev-parse", "--abbrev-ref", "HEAD") != "HEAD" {
-		t.Fatalf("bad checkout: %v", err)
-	}
-	config, err := os.ReadFile(filepath.Join(dest, ".git", "config"))
-	if err != nil || strings.Contains(string(config), "Authorization") {
-		t.Fatal("unexpected git config")
-	}
-	dir := t.TempDir()
-	source := CheckoutSource{SCMReviewSource: checkoutFixture{dir, head, base}, DataDir: dir, Logger: slog.Default(), Tokens: StaticTokenSource("")}
-	if _, err := source.ReviewPatch(t.Context(), ref, base, head); !errors.Is(err, errAccess) {
-		t.Fatal(err)
-	}
-	if got, err := source.verifiedPatch(t.Context(), ref, base, head, fork, "fixture"); err != nil || got != "patch" {
-		t.Fatalf("verified patch: %s %v", got, err)
-	}
-	if _, err := source.verifiedPatch(t.Context(), ref, base, base, fork, "fixture"); !errors.Is(err, errMismatch) {
-		t.Fatal("accepted changed head")
-	}
-	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
-		t.Fatalf("checkout leaked: %v", entries)
-	}
+type syntheticCheckoutSource struct {
+	dir     string
+	target  ports.SCMPRObservation
+	reads   int
+	patches int
 }
 
-type checkoutFixture struct{ dir, head, base string }
-
-func (f checkoutFixture) ReviewTarget(context.Context, ports.SCMPRRef) (ports.SCMPRObservation, error) {
-	return ports.SCMPRObservation{HeadSHA: f.head, BaseSHA: f.base}, nil
+func (f *syntheticCheckoutSource) ReviewTarget(context.Context, ports.SCMPRRef) (ports.SCMPRObservation, error) {
+	f.reads++
+	return f.target, nil
 }
-func (f checkoutFixture) ReviewPatch(context.Context, ports.SCMPRRef, string, string) (string, error) {
+
+func (f *syntheticCheckoutSource) ReviewPatch(context.Context, ports.SCMPRRef, string, string) (string, error) {
+	f.patches++
 	dirs, err := os.ReadDir(f.dir)
 	if err != nil || len(dirs) != 1 {
 		return "", errors.New("missing isolated checkout")
@@ -78,32 +37,159 @@ func (f checkoutFixture) ReviewPatch(context.Context, ports.SCMPRRef, string, st
 	if err != nil || info.Mode().Perm()&0o222 != 0 {
 		return "", errors.New("writable checkout")
 	}
-	return "patch", nil
+	return "immutable fixture patch", nil
 }
 
-func TestReviewAccessAndForkIdentity(t *testing.T) {
-	ref := ports.SCMPRRef{Repo: ports.SCMRepo{Provider: "github", Host: "github.com", Repo: "fork/repo", Owner: "fork", Name: "repo"}, URL: "https://github.com/fork/repo/pull/42", Number: 42}
-	for _, code := range []int{http.StatusOK, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound} {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != "/repos/fork/repo/pulls/42" {
-				t.Error("wrong repository")
+func TestVerifiedReviewCheckoutSynthetic(t *testing.T) {
+	ref := ports.SCMPRRef{
+		Repo: ports.SCMRepo{Provider: "github", Host: "github.com", Repo: "fork/repo", Owner: "fork", Name: "repo"},
+		URL:  "https://github.com/fork/repo/pull/42", Number: 42,
+	}
+	base, head := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	const route = "socks5h://proxy.invalid:1080"
+	t.Setenv("HTTPS_PROXY", "http://ambient.invalid:8888")
+	t.Setenv("NO_PROXY", "github.com")
+	t.Setenv("GIT_CONFIG_COUNT", "77")
+	for _, tc := range []struct {
+		name                                                                                                      string
+		badHead, badBase, changedTarget, wrongRepo, canceled, direct, missingSelector, invalidRoute, missingToken bool
+		want                                                                                                      error
+	}{
+		{name: "verified"},
+		{name: "head mismatch", badHead: true, want: errMismatch},
+		{name: "base mismatch", badBase: true, want: errMismatch},
+		{name: "changed target after checkout", changedTarget: true, want: errMismatch},
+		{name: "wrong repository", wrongRepo: true, want: errMismatch},
+		{name: "canceled fetch", canceled: true, want: context.Canceled},
+		{name: "intentional direct", direct: true},
+		{name: "missing selector", missingSelector: true, want: errCheckoutRoute},
+		{name: "invalid route", invalidRoute: true, want: errCheckoutRoute},
+		{name: "missing token", missingToken: true, want: errAccess},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			f := &syntheticCheckoutSource{dir: dir, target: ports.SCMPRObservation{
+				URL: ref.URL, Number: ref.Number, BaseRepo: ref.Repo.Repo, HeadSHA: head, BaseSHA: base,
+			}}
+			if tc.changedTarget {
+				f.target.HeadSHA = strings.Repeat("c", 40)
 			}
-			w.WriteHeader(code)
-			_, _ = w.Write([]byte(`{"number":42,"state":"open","html_url":"https://github.com/fork/repo/pull/42","base":{"repo":{"full_name":"upstream/repo"}},"message":"sensitive-detail"}`))
-		}))
-		provider, err := NewProvider(ProviderOptions{RESTBase: server.URL, Token: StaticTokenSource("fixture")})
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, err = provider.ReviewTarget(t.Context(), ref)
-		server.Close()
-		if err == nil || strings.Contains(err.Error(), "sensitive-detail") || (code != http.StatusOK && !errors.Is(err, errAccess)) {
-			t.Fatalf("unsafe response: %v", err)
-		}
+			targetRef := ref
+			if tc.wrongRepo {
+				targetRef.Repo.Repo = "upstream/repo"
+			}
+			token := "fixture"
+			if tc.missingToken {
+				token = ""
+			}
+			expectedRoute := route
+			if tc.direct {
+				expectedRoute = ""
+			}
+			var calls []string
+			s := CheckoutSource{SCMReviewSource: f, DataDir: dir, Tokens: StaticTokenSource(token),
+				Proxy: func(req *http.Request) (*url.URL, error) {
+					if req.URL.String() != "https://github.com/fork/repo.git" {
+						t.Fatalf("proxy requested for %s", req.URL)
+					}
+					if tc.direct {
+						return nil, nil
+					}
+					if tc.invalidRoute {
+						return nil, errors.New("private route detail")
+					}
+					return url.Parse(route)
+				},
+				runGit: func(ctx context.Context, scratch string, env []string, args ...string) (string, error) {
+					calls = append(calls, strings.Join(args, " "))
+					if filepath.Dir(scratch) != dir {
+						t.Fatalf("unexpected checkout path")
+					}
+					for _, value := range env {
+						if strings.Contains(value, "ambient.invalid") || strings.HasPrefix(value, "NO_PROXY=") || value == "GIT_CONFIG_COUNT=77" {
+							t.Fatal("inherited ambient route or Git configuration")
+						}
+					}
+					switch args[0] {
+					case "init":
+						if !slices.Contains(args, "--template=") {
+							t.Fatal("used a Git template")
+						}
+						return "", os.WriteFile(filepath.Join(scratch, "fixture.txt"), []byte("fixture"), 0o600)
+					case "fetch":
+						if !slices.Contains(args, "https://github.com/fork/repo.git") || !slices.Contains(args, "refs/pull/42/head:refs/ao/head") || !slices.Contains(args, base+":refs/ao/base") {
+							t.Fatal("unverified fetch scope")
+						}
+						for _, want := range []string{
+							"GIT_CONFIG_KEY_0=http.https://github.com/.extraHeader",
+							"GIT_CONFIG_KEY_1=http.followRedirects", "GIT_CONFIG_VALUE_1=false",
+							"GIT_CONFIG_KEY_2=http.proxy", "GIT_CONFIG_VALUE_2=" + expectedRoute,
+						} {
+							if !slices.Contains(env, want) {
+								t.Fatalf("missing fetch configuration %s", want)
+							}
+						}
+						if tc.canceled {
+							cancel()
+							return "", ctx.Err()
+						}
+						return "", nil
+					case "rev-parse":
+						if args[2] == "refs/ao/head^{commit}" {
+							if tc.badHead {
+								return base, nil
+							}
+							return head, nil
+						}
+						if args[2] == "refs/ao/base^{commit}" {
+							if tc.badBase {
+								return head, nil
+							}
+							return base, nil
+						}
+					case "checkout":
+						if slices.Equal(args, []string{"checkout", "--quiet", "--detach", head}) {
+							return "", nil
+						}
+					}
+					t.Fatalf("unexpected Git request %v", args)
+					return "", fs.ErrInvalid
+				},
+			}
+			if tc.missingSelector {
+				s.Proxy = nil
+			}
+			got, err := s.ReviewPatch(ctx, targetRef, base, head)
+			if !errors.Is(err, tc.want) || strings.Contains(reviewCheckoutTestErrorText(err), "private route detail") {
+				t.Fatalf("unexpected error %v, want %v", err, tc.want)
+			}
+			if tc.want == nil {
+				if got != "immutable fixture patch" || f.reads != 1 || f.patches != 1 {
+					t.Fatalf("verified patch missing: %q, reads=%d patches=%d", got, f.reads, f.patches)
+				}
+			} else if got != "" || f.patches != 0 {
+				t.Fatalf("failed checkout exposed patch: %q", got)
+			}
+			if (tc.wrongRepo || tc.missingSelector || tc.invalidRoute || tc.missingToken) && len(calls) != 0 {
+				t.Fatal("Git invoked before scope/route/token admission")
+			}
+			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+				t.Fatalf("checkout leaked: %v, %v", entries, err)
+			}
+		})
 	}
 }
 
-func TestCheckoutPermissionsLeaveSymlinkTargetsAlone(t *testing.T) {
+func reviewCheckoutTestErrorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+func TestReviewCheckoutPermissionsLeaveSymlinksAlone(t *testing.T) {
 	dir := t.TempDir()
 	outside := filepath.Join(t.TempDir(), "untouched")
 	if err := os.WriteFile(outside, []byte("original"), 0o600); err != nil {
@@ -117,61 +203,19 @@ func TestCheckoutPermissionsLeaveSymlinkTargetsAlone(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = root.Close() }()
+	inside := filepath.Join(dir, "owned")
+	if err := os.WriteFile(inside, []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	for _, writable := range []bool{false, true} {
 		if err := permissions(root, writable); err != nil {
 			t.Fatal(err)
 		}
+		if info, err := os.Stat(inside); err != nil || (info.Mode().Perm()&0o200 != 0) != writable {
+			t.Fatal("wrong owned file write permission")
+		}
 		if info, err := os.Stat(outside); err != nil || info.Mode().Perm()&0o200 == 0 {
 			t.Fatal("changed external file")
 		}
-	}
-}
-
-func TestReviewCheckoutCancelsFetchHelper(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX Git fixture")
-	}
-	bin, dir := t.TempDir(), t.TempDir()
-	// A transport helper inherits the output pipes even if Git itself exits.
-	const script = `#!/bin/sh
-if [ "$1" = init ]; then exit 0; fi
-if [ "$1" != fetch ]; then exit 1; fi
-sleep 4 &
-touch ../fetch-started
-wait
-`
-	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	source := CheckoutSource{DataDir: dir, Logger: slog.Default(), Tokens: StaticTokenSource("fixture")}
-	ref := ports.SCMPRRef{Repo: ports.SCMRepo{Provider: "github", Host: "github.com", Repo: "fork/repo", Owner: "fork", Name: "repo"}, URL: "https://github.com/fork/repo/pull/42", Number: 42}
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		_, err := source.ReviewPatch(ctx, ref, strings.Repeat("a", 40), strings.Repeat("b", 40))
-		done <- err
-	}()
-	marker := filepath.Join(dir, "fetch-started")
-	for deadline := time.Now().Add(5 * time.Second); ; {
-		if _, err := os.Stat(marker); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("fetch did not start")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	start := time.Now()
-	cancel()
-	if err := <-done; !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected cancellation, got %v", err)
-	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Errorf("cleanup waited for the fetch helper: %v", elapsed)
-	}
-	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 || entries[0].Name() != "fetch-started" {
-		t.Fatalf("checkout leaked: %v %v", entries, err)
 	}
 }

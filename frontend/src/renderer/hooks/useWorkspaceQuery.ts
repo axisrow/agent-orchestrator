@@ -1,7 +1,8 @@
-import { type QueryClient, useQueries, useQuery, useQueryClient, type Query } from "@tanstack/react-query";
+import { type QueryClient, queryOptions, useQueries, useQuery, useQueryClient, type Query } from "@tanstack/react-query";
 import { sessionLifecycleState } from "@aoagents/product-ui";
-import type { TraySessionEntry } from "../../shared/tray";
-import { useEffect, useMemo } from "react";
+import { sessionDestination } from "../lib/session-destination";
+import type { TrayOpenSessionTarget, TraySessionEntry } from "../../shared/tray";
+import { useCallback, useEffect, useMemo } from "react";
 import type { components } from "../../api/schema";
 import { apiClient, apiErrorCode, hasTrustedApiBaseUrl } from "../lib/api-client";
 import { CloudCpError, type CloudCpProject, type CloudCpSession } from "../lib/cloud-cp";
@@ -48,6 +49,7 @@ function toAgentSwitchSummary(agentSwitch: components["schemas"]["AgentSwitch"])
 function toPullRequestFacts(pr: components["schemas"]["SessionPRFacts"]): PullRequestFacts {
 	return {
 		url: pr.url,
+		kanbanColumn: pr.kanbanColumn,
 		number: pr.number,
 		state: pr.state as PRState,
 		ci: pr.ci,
@@ -120,8 +122,13 @@ export function toWorkspaceSession(
 		status,
 		scmStatus,
 		kanbanColumn,
+		turnFailure: statusReadiness === "ready" ? session.turnFailure : undefined,
 		displayStatus: session.displayStatus || undefined,
 		statusReadiness,
+		stackMergeGateUrl: session.stackMergeGateUrl,
+		qaWaitUnavailable: session.qaWaitUnavailable,
+		watchedCI: session.watchedCI,
+		qaWait: session.qaWait,
 		provisionState: session.provisionState,
 		provisionError: session.provisionError || undefined,
 		provisionSteps: session.provisionSteps?.map((step) => ({
@@ -270,6 +277,13 @@ async function fetchRemoteSessions(hostId: string) {
 			inlineUrl: undefined,
 		}))),
 	})));
+}
+
+export function remoteSessionsQueryOptions(hostId: string) {
+	return queryOptions({
+		queryKey: remoteSessionsQueryKey(hostId),
+		queryFn: () => fetchRemoteSessions(hostId),
+	});
 }
 
 function toRemoteWorkspaces(
@@ -533,8 +547,7 @@ export function useRemoteWorkspaces(options: WorkspaceSubscriptionOptions = {}) 
 	});
 	const sessions = useQueries({
 		queries: connected.map((hostId) => ({
-			queryKey: remoteSessionsQueryKey(hostId),
-			queryFn: () => fetchRemoteSessions(hostId),
+			...remoteSessionsQueryOptions(hostId),
 			retry: 1,
 			refetchInterval: 15_000,
 			subscribed: options.subscribed,
@@ -805,6 +818,7 @@ export function useWorkspaceScope(projectId?: string, sessionId?: string, hostId
 export function selectTraySessions(workspaces: WorkspaceSummary[]): TraySessionEntry[] {
 	const entries: TraySessionEntry[] = [];
 	for (const workspace of workspaces) {
+		if (workspace.kind === "cloud" && !workspace.cloudOrgId) continue;
 		for (const session of workerSessions(workspace.sessions)) {
 			// The badge is a human-input queue and nothing else (#353): a session
 			// counts while the lifecycle contract has it waiting on the user —
@@ -817,7 +831,8 @@ export function selectTraySessions(workspaces: WorkspaceSummary[]): TraySessionE
 			const lifecycle = sessionLifecycleState(session);
 			if (lifecycle !== "waiting_input" && lifecycle !== "blocked") continue;
 			entries.push({
-				projectId: session.workspaceId,
+				cloudOrgId: workspace.cloudOrgId ?? null,
+				projectId: workspace.id,
 				projectName: workspace.name,
 				sessionId: session.id,
 				title: session.title,
@@ -840,13 +855,31 @@ export function useWorkspaceTraySessions() {
 	const cloud = useCloudProjectsQuery();
 	const cloudSessions = useCloudSessionsQuery();
 	const { org, ready } = useCloudOrg();
-	const cloudEntries = useMemo(() => {
+	const { baseUrl } = useCloudCp();
+	const queryClient = useQueryClient();
+	const cloudWorkspaces = useMemo(() => {
 		if (!ready || !org?.id || !cloud.data) return [];
-		return selectTraySessions(cloud.data.map((project) => toCloudWorkspace(project, cloudSessions.data ?? [], org.id)));
+		return cloud.data.map((project) => toCloudWorkspace(project, cloudSessions.data ?? [], org.id));
 	}, [cloud.data, cloudSessions.data, org?.id, ready]);
+	const cloudEntries = useMemo(() => selectTraySessions(cloudWorkspaces), [cloudWorkspaces]);
+	// Read the full cache only on click. Attention may have cleared since the
+	// menu opened, and subscribing to all sessions would wake the tray on every update.
+	const resolveProject = useCallback(({ cloudOrgId, projectId, sessionId }: TrayOpenSessionTarget) => {
+		// IDs can be reused across sources. Only follow moves inside the original scope.
+		if (cloudOrgId === null) {
+			return sessionDestination(queryClient.getQueryData<WorkspaceSummary[]>(workspaceQueryKey) ?? [], sessionId, projectId);
+		}
+		if (!ready || !cloudOrgId || cloudOrgId !== org?.id) return undefined;
+		// The click can arrive after a poll updates the cache but before React renders it.
+		const projects = queryClient.getQueryData<CloudCpProject[]>([...cloudProjectsQueryKey, baseUrl, cloudOrgId]);
+		const sessions = queryClient.getQueryData<CloudCpSession[]>([...cloudSessionsQueryKey, baseUrl, cloudOrgId]);
+		if (!projects || !sessions) return undefined;
+		const workspaces = projects.map((project) => toCloudWorkspace(project, sessions, cloudOrgId));
+		return sessionDestination(workspaces, sessionId, projectId);
+	}, [queryClient, baseUrl, org?.id, ready]);
 	const data = useMemo(() => {
 		if (local.data === undefined) return undefined;
 		return cloudEntries.length === 0 ? local.data : [...local.data, ...cloudEntries];
 	}, [cloudEntries, local.data]);
-	return { ...local, data };
+	return { ...local, data, resolveProject };
 }

@@ -266,6 +266,14 @@ type AgentBinaryResolutionInvalidator interface {
 	InvalidateBinaryResolution()
 }
 
+// AgentVersionResolver confirms the resolved executable and its supported launch mode.
+type AgentVersionResolver interface {
+	InstalledVersion(ctx context.Context) (path, version string, err error)
+}
+
+// ErrAgentIncompatible identifies a present binary that cannot safely be launched.
+var ErrAgentIncompatible = errors.New("incompatible agent executable")
+
 // AgentBinaryPresenceResolver is an optional startup-only refinement for an
 // adapter whose normal binary resolution performs additional validation. It
 // must only inspect local executable paths; it must not start the agent CLI.
@@ -320,6 +328,13 @@ type AgentInterfaceHandoffHistoryProbe interface {
 		nativeConversationID string,
 		env map[string]string,
 	) (bool, error)
+}
+
+// AgentUpdateHistoryProbe checks whether a running terminal's persisted
+// history is readable and belongs to the launch before an update stops it.
+// An inconclusive check must keep the worker running.
+type AgentUpdateHistoryProbe interface {
+	NativeHistoryReadyForUpdate(ctx context.Context, session SessionRef, nativeConversationID string, env map[string]string) (bool, error)
 }
 
 // AgentInterfaceHandoffStorageBridge is an OPTIONAL capability for adapters
@@ -553,6 +568,8 @@ type TerminalActivityDetector interface {
 type TurnEnd struct {
 	At      time.Time
 	Message string
+	// FailureClass is a sanitized adapter-verified diagnostic; never provider text.
+	FailureClass string
 	// Interrupted marks a turn the user interrupted (Esc) rather than one
 	// that ended on an error.
 	Interrupted bool
@@ -576,6 +593,12 @@ type TranscriptTurnEndDetector interface {
 	LastTurnEnd(ctx context.Context, transcriptPath string) (end TurnEnd, ok bool, err error)
 }
 
+// TerminalRefusalDetector extracts sanitized refusal evidence from the same
+// frame that proved waiting_input. It must never return terminal text.
+type TerminalRefusalDetector interface {
+	TerminalRefusal(output string, observedAt time.Time) *domain.TurnFailure
+}
+
 // TerminalActivityOptions lets an adapter declare how the shared observer
 // should read its terminal and which native decision states it can report.
 type TerminalActivityOptions struct {
@@ -586,6 +609,12 @@ type TerminalActivityOptions struct {
 // TerminalActivityOptionsProvider exposes an adapter's terminal observation needs.
 type TerminalActivityOptionsProvider interface {
 	TerminalActivityOptions() TerminalActivityOptions
+}
+
+// TurnInterruptKey declares a key that stops a running turn without exiting
+// the harness. Harnesses without this capability refuse explicit Stop turn.
+type TurnInterruptKey interface {
+	InterruptKey() string
 }
 
 // EmptyComposerDetector is an opt-in safety capability for unsolicited
@@ -628,11 +657,12 @@ type WaitingTerminalActivityDetector interface {
 // TerminalActivityDetector, in which case AO waits for an authoritative idle
 // detection. A non-positive timeout always preserves immediate delivery.
 type PromptReadinessHints struct {
-	InitialDelay time.Duration
-	Patterns     []string
-	PollInterval time.Duration
-	Timeout      time.Duration
-	Lines        int
+	InitialDelay     time.Duration
+	Patterns         []string
+	BlockingPatterns []string // Never inject prompts into matching dialogs.
+	PollInterval     time.Duration
+	Timeout          time.Duration
+	Lines            int
 }
 
 // AgentResolver maps a session's harness onto the Agent adapter that drives it,

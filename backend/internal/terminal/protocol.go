@@ -80,6 +80,8 @@ type serverMsg struct {
 	Rows    uint16         `json:"rows,omitempty"`
 	Error   string         `json:"error,omitempty"`
 	Session *sessionUpdate `json:"session,omitempty"`
+	// InputRefused marks an "error" that dropped one write; the attachment stays open.
+	InputRefused bool `json:"inputRefused,omitempty"`
 
 	// raw holds a data frame's PTY output until the writer encodes it into
 	// Data, so consecutive queued output for one terminal can be merged.

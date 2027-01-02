@@ -416,8 +416,11 @@ const SummaryView = memo(function SummaryView({
 	const artifactSectionTitle = artifacts.length > 1
 		? t("inspector.artifacts", { count: artifacts.length })
 		: t("inspector.artifact");
-	// CI, review, and merge policies act on a PR.
-	const showSessionControls = hasPRs;
+	// CI, review, and merge policies act on a PR. Stop turn does not.
+	const stopEligible = canStopTurn(session);
+	const agentsQuery = useAgentReadinessQuery(stopEligible, hostId);
+	const stopTurn = stopEligible && agentsQuery.data?.agents.some((agent) => agent.id === session.provider && agent.canStopTurn) === true;
+	const showSessionControls = hasPRs || stopTurn;
 	// Cloud orchestrators list the workers they spawned; local orchestrators
 	// have no parent/child model and every other session has no children.
 	const showWorkers =
@@ -465,6 +468,7 @@ const SummaryView = memo(function SummaryView({
 							onOpenReviews={onOpenReviews}
 							pr={pr}
 							aoReview={aoReviewFor(pr)}
+							aoReviewLoading={reviewsQuery.isLoading}
 							hostId={hostId}
 							sessionId={session.id}
 							cloudOrgId={session.cloud?.orgId}
@@ -474,7 +478,7 @@ const SummaryView = memo(function SummaryView({
 				</>
 			) : undefined}
 			pullRequestTitle={hasPRs ? prSectionTitle : undefined}
-			completion={showSessionControls ? <SessionControls hostId={hostId} session={session} /> : undefined}
+			completion={showSessionControls ? <SessionControls hostId={hostId} policies={hasPRs} session={session} stopTurn={stopTurn} /> : undefined}
 			scripts={session.cloud ? <CloudScriptRunSections cloud={session.cloud} sessionId={session.id} /> : undefined}
 			workers={showWorkers ? <OrchestratorChildrenSection session={session} /> : undefined}
 		/>
@@ -858,11 +862,17 @@ function updateSessionAutoInjectCI(
 	}));
 }
 
-function SessionControls({ session, hostId }: { session: WorkspaceSession; hostId?: string }) {
+function canStopTurn(session: WorkspaceSession): boolean {
+	return !session.isTerminated && !session.cloud && session.mode !== "chat" && session.activity?.state === "active";
+}
+
+function SessionControls({ session, hostId, policies, stopTurn }: { session: WorkspaceSession; hostId?: string; policies: boolean; stopTurn: boolean }) {
 	const { t } = useTranslation();
 	const navigate = useNavigate();
 	const queryClient = useQueryClient();
 	const workspaceKey = workspaceQueryKeyForHost(hostId);
+	const [stoppedTurn, setStoppedTurn] = useState<string>();
+	const turnKey = JSON.stringify([hostId, session.id, session.activity?.state, session.activity?.lastActivityAt, session.lastUserMessageAt, session.lastInteractionAt]);
 	const terminate = useTerminateSession();
 	const { client: cloudClient } = useCloudCp();
 	const policy = useMutation({
@@ -889,6 +899,21 @@ function SessionControls({ session, hostId }: { session: WorkspaceSession; hostI
 		onError: (_error, _next, context) => {
 			if (context?.previous) queryClient.setQueryData(workspaceKey, context.previous);
 		},
+		onSettled: () => {
+			void queryClient.invalidateQueries({ queryKey: workspaceKey });
+		},
+	});
+	const interrupt = useMutation({
+		mutationFn: async (_turn: string) => {
+			if (usePreviewData) return;
+			const { error, response } = await clientForSessionHost(hostId).POST(
+				"/api/v1/sessions/{sessionId}/stop-turn",
+				{ params: { path: { sessionId: session.id } } },
+			);
+			if (error?.code === "SESSION_TURN_STOP_PENDING") return;
+			if (error) throw new Error(apiErrorMessage(error, `Unable to stop turn (${response.status})`));
+		},
+		onSuccess: (_data, turn) => setStoppedTurn(turn),
 		onSettled: () => {
 			void queryClient.invalidateQueries({ queryKey: workspaceKey });
 		},
@@ -935,9 +960,25 @@ function SessionControls({ session, hostId }: { session: WorkspaceSession; hostI
 			</Tooltip>
 		</div>
 	);
+	const interruptAction = stopTurn ? (
+		<div className="py-1">
+			<div className="flex items-center justify-between gap-3">
+				<span className="text-xs font-medium text-settings-label">{t("inspector.currentTurn")}</span>
+				<Button disabled={interrupt.isPending || stoppedTurn === turnKey} onClick={() => interrupt.mutate(turnKey)} size="sm" type="button" variant="outline">
+					{stoppedTurn === turnKey ? t("inspector.stopRequested") : interrupt.isPending ? t("inspector.stoppingTurn") : t("inspector.stopTurn")}
+				</Button>
+			</div>
+			{interrupt.error ? <p className="mt-1 text-2xs text-error" role="alert">{interrupt.error.message}</p> : null}
+		</div>
+	) : null;
+
+	if (!policies) {
+		return <Section title={t("inspector.sessionControls")}>{interruptAction}</Section>;
+	}
 
 	return (
 		<Section title={t("inspector.sessionControls")}>
+			{interruptAction}
 			<AutoInjectCIPolicyControl hostId={hostId} session={session} />
 			<AutoInjectReviewPolicyControl hostId={hostId} session={session} />
 			{session.kind === "orchestrator" ? null : canTerminateNow ? (
@@ -986,6 +1027,7 @@ function PRSummaryCard({
 	onOpenReviews,
 	pr,
 	aoReview,
+	aoReviewLoading,
 	sessionId,
 }: {
 	canOpenReviews: boolean;
@@ -995,6 +1037,7 @@ function PRSummaryCard({
 	pr: SessionPRSummary;
 	/** AO reviewer verdict for this PR, from the shared reviews query. */
 	aoReview?: PRReviewState;
+	aoReviewLoading: boolean;
 	sessionId: string;
 }) {
 	const { t } = useTranslation();
@@ -1003,7 +1046,7 @@ function PRSummaryCard({
 	const { client: cloudClient, baseUrl: cloudBaseUrl } = useCloudCp();
 	// A card left open must notice by itself when its facts age into stale.
 	usePRFactsClock([pr]);
-	const presentation = prCardPresentation(pr, aoReview);
+	const presentation = prCardPresentation(pr, aoReview, aoReviewLoading);
 	// Merge acts on the snapshot, so it must be fresh: stale facts keep the
 	// button down until the refresh below reconciles them (#338).
 	// Merging an already-merged PR stays safe on its own (#315).
@@ -1020,6 +1063,25 @@ function PRSummaryCard({
 	// Children still stacked on this PR's branch, offered for retargeting once
 	// the merge lands; empty again once each one moves to the default branch.
 	const [retargetable, setRetargetable] = useState<number[]>([]);
+	const canMarkReady = !cloudOrgId && !usePreviewData && pr.provider === "github" &&
+		pr.state === "draft" && Boolean(pr.url) && /^[a-f0-9]{40}([a-f0-9]{24})?$/i.test(pr.headSha);
+	const markReady = useMutation({
+		mutationKey: ["ready-for-review", hostId, pr.url, pr.headSha],
+		retry: false,
+		mutationFn: async () => {
+			const { error } = await clientForSessionHost(hostId).POST("/api/v1/prs/{id}/ready", {
+				params: { path: { id: String(pr.number) } },
+				body: { prUrl: pr.url, expectedHeadSha: pr.headSha },
+			});
+			if (error) throw new Error(apiErrorMessage(error, t("pr.ready.failed")));
+		},
+		onSettled: async () => {
+			await Promise.all([
+				queryClient.invalidateQueries({ queryKey: sessionScmSummaryQueryKey(sessionId, hostId) }),
+				queryClient.invalidateQueries({ queryKey: workspaceKey }),
+			]);
+		},
+	});
 	const mergePr = useMutation({
 		mutationFn: async () => {
 			if (usePreviewData) return;
@@ -1115,7 +1177,17 @@ function PRSummaryCard({
 			externalIcon={<ArrowUpRight aria-hidden="true" className="size-icon-2xs shrink-0" strokeWidth={2} />}
 			externalLink={ProductExternalLink}
 			mergeAction={
-				canMerge ? (
+				canMarkReady ? (
+					<Button
+						disabled={markReady.isPending}
+						onClick={() => markReady.mutate()}
+						size="sm"
+						type="button"
+					>
+						{markReady.isPending && <Loader2 className="size-icon-sm animate-spin" aria-hidden="true" />}
+						{t("pr.ready.action")}
+					</Button>
+				) : canMerge ? (
 					<Button
 						aria-label={t("pr.merge.actionFor", { number: pr.number })}
 						className="gap-1 bg-success px-2 text-xs text-on-foreground hover:bg-success/80"
@@ -1136,7 +1208,7 @@ function PRSummaryCard({
 					</Button>
 				) : undefined
 			}
-			mergeError={mergeError}
+			mergeError={canMarkReady ? markReady.error?.message ?? null : mergeError}
 			openLabel={t("inspector.openPR", { number: pr.number })}
 			openedViaLabel={t("pr.openedVia")}
 			pr={viewModel}
@@ -1499,7 +1571,7 @@ function LocalReviewsSection({
 	const queryClient = useQueryClient();
 	const workspaceKey = workspaceQueryKeyForHost(hostId);
 	const reviewsKey = sessionReviewsQueryKey(session.id, hostId);
-	const [rerunConfirmation, setRerunConfirmation] = useState<{ ownerKey: string; heads: string } | null>(null);
+	const [rerunConfirmation, setRerunConfirmation] = useState<{ ownerKey: string; heads: string; retry?: { prUrl: string; stalledRunId: string } } | null>(null);
 	const reviewsQuery = useQuery({
 		...sessionReviewsQueryOptions(session, hasPr, undefined, hostId),
 		refetchInterval: (query) => {
@@ -1590,7 +1662,7 @@ function LocalReviewsSection({
 		},
 	});
 	const triggerReview = useMutation({
-		mutationFn: async ({ ownerKey, rerun = false }: { ownerKey: string; rerun?: boolean }) => {
+		mutationFn: async ({ ownerKey, rerun = false, prUrl, stalledRunId }: { ownerKey: string; rerun?: boolean; prUrl?: string; stalledRunId?: string }) => {
 			// Keep agent/model overrides scoped to this pass; the daemon selects the surface.
 			const reviewerConfig = reviewerModel || reviewerMode
 				? { ...(reviewerModel ? { model: reviewerModel } : {}), ...(reviewerMode ? { mode: reviewerMode } : {}) }
@@ -1598,10 +1670,16 @@ function LocalReviewsSection({
 			const selectedHarness = reviewerOverride || undefined;
 			const { data, error, response } = await clientForSessionHost(hostId).POST("/api/v1/sessions/{sessionId}/reviews/trigger", {
 				params: { path: { sessionId: session.id } },
-				body: { ...(selectedHarness ? { harness: selectedHarness } : {}), ...(reviewerConfig ? { agentConfig: reviewerConfig } : {}), ...(rerun ? { rerun: true } : {}) },
+				body: {
+					...(prUrl ? { prUrl } : {}),
+					...(stalledRunId ? { stalledRunId } : {}),
+					...(selectedHarness ? { harness: selectedHarness } : {}),
+					...(reviewerConfig ? { agentConfig: reviewerConfig } : {}),
+					...(rerun ? { rerun: true } : prUrl ? { rejectReviewedHead: true } : {}),
+				},
 			});
 			if (error) throw new Error(apiErrorMessage(error, t("inspector.unableStartReview")));
-			return { data, reused: response?.status === 200, rerun, ownerKey, reviewsKey, workspaceKey };
+			return { data, reused: !prUrl && response?.status === 200, rerun, ownerKey, reviewsKey, workspaceKey };
 		},
 		onMutate: async () => {
 			await queryClient.cancelQueries({ queryKey: reviewsKey });
@@ -1690,6 +1768,17 @@ function LocalReviewsSection({
 				onCancel={() => cancelReview.mutate()}
 				onAutoReviewChange={(enabled) => saveAutoReview.mutate(enabled)}
 				onKill={() => killReview.mutate()}
+				onRetryStalled={({ prUrl, targetSha, latestRun }) => {
+					const reviewed = reviewsQuery.data?.runs?.some((run) =>
+						run.prUrl === prUrl && run.targetSha === targetSha &&
+						(run.verdict === "approved" || run.verdict === "changes_requested"),
+					);
+					if (reviewed && latestRun) {
+						setRerunConfirmation({ ownerKey: reviewerOwnerKey, heads: reviewHeads, retry: { prUrl, stalledRunId: latestRun.id } });
+					} else {
+						triggerReview.mutate({ ownerKey: reviewerOwnerKey, prUrl });
+					}
+				}}
 				onTrigger={() => {
 					if (currentHeadReviewed) setRerunConfirmation({ ownerKey: reviewerOwnerKey, heads: reviewHeads });
 					else triggerReview.mutate({ ownerKey: reviewerOwnerKey });
@@ -1729,7 +1818,7 @@ function LocalReviewsSection({
 				onConfirm={() => {
 					if (rerunConfirmation?.ownerKey !== reviewerOwnerKey || rerunConfirmation.heads !== reviewHeads) return;
 					setRerunConfirmation(null);
-					triggerReview.mutate({ ownerKey: reviewerOwnerKey, rerun: true });
+					triggerReview.mutate({ ownerKey: reviewerOwnerKey, rerun: true, ...rerunConfirmation.retry });
 				}}
 			/>
 
@@ -2502,6 +2591,7 @@ function ReviewPanel({
 	onReviewerOverrideChange,
 	onReviewerHarnessPreviewChange,
 	onTrigger,
+	onRetryStalled,
 	onCancel,
 	onAutoReviewChange,
 	onKill,
@@ -2529,6 +2619,7 @@ function ReviewPanel({
 	onReviewerOverrideChange: (next: ReviewerHarness | "", config: { model?: string; mode?: string }) => void;
 	onReviewerHarnessPreviewChange: (next: ReviewerHarness | "") => void;
 	onTrigger: () => void;
+	onRetryStalled?: (review: PRReviewState) => void;
 	onCancel: () => void;
 	onAutoReviewChange: (enabled: boolean) => void;
 	isAutoReviewSaving: boolean;
@@ -2611,6 +2702,18 @@ function ReviewPanel({
 							{apiErrorMessage(error, t("inspector.reviewRequestFailed"))}
 					</p>
 				) : null}
+				{onRetryStalled && openReviewStates.filter((review) => review.stalled && review.status === "needs_review").map((review) => (
+					<Button
+						key={review.prUrl}
+						disabled={runDisabled || reviewRunning || isCancelling}
+						onClick={() => onRetryStalled(review)}
+						size="sm"
+						type="button"
+						variant="secondary"
+					>
+						{t("inspector.review.rerun")} #{review.prNumber}
+					</Button>
+				))}
 				{reviewFailure ? (
 					<p className="m-0 rounded-md border border-error/28 bg-error/8 px-2.5 py-2 text-xs leading-normal text-error" role="status">
 						<span className="font-semibold">

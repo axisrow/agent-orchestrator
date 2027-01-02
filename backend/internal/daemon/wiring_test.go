@@ -21,6 +21,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/cdc"
 	"github.com/aoagents/agent-orchestrator/backend/internal/config"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
 	"github.com/aoagents/agent-orchestrator/backend/internal/lifecycle"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/systeminstall"
@@ -345,7 +346,7 @@ func TestWiring_StartSessionBuildsSessionService(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildAgentResolver: %v", err)
 	}
-	svc, reviewSvc, lc, err := startSession(context.Background(), cfg, rt, store, lcm, nil, messenger, telemetryadapter.NoopSink{}, nil, agents, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, log)
+	svc, reviewSvc, lc, err := startSession(context.Background(), cfg, "h_test", nil, rt, store, lcm, nil, messenger, telemetryadapter.NoopSink{}, nil, agents, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, log)
 	if err != nil {
 		t.Fatalf("startSession: %v", err)
 	}
@@ -357,6 +358,48 @@ func TestWiring_StartSessionBuildsSessionService(t *testing.T) {
 	}
 	if lc == nil {
 		t.Fatal("startSession returned nil session lifecycle")
+	}
+}
+
+func TestWiring_StartSessionEnforcesTariff(t *testing.T) {
+	t.Setenv("AO_TARIFF_POLICY", "1")
+	store, err := sqlitetest.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	lcm := lifecycle.New(store, nil)
+	cfg := config.Config{DataDir: t.TempDir()}
+
+	rt := &selectableRuntime{}
+	messenger := newSessionMessenger(store, rt, log)
+	agents, err := buildAgentResolver(config.DefaultAgent, log)
+	if err != nil {
+		t.Fatalf("buildAgentResolver: %v", err)
+	}
+	svc, _, _, err := startSession(context.Background(), cfg, "h_test", nil, rt, store, lcm, nil, messenger, telemetryadapter.NoopSink{}, nil, agents, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, log)
+	if err != nil {
+		t.Fatalf("startSession: %v", err)
+	}
+
+	// Center the fixture on the real daemon clock, including across midnight.
+	now := time.Now().UTC()
+	minute := now.Hour()*60 + now.Minute()
+	policy := fmt.Sprintf(`{"Version":"fixture","Scope":{"Provider":"codex","Account":"device-codex","Plan":"monthly","Model":"fixture"},
+ "Zone":"UTC","StartMinute":%d,"EndMinute":%d,"QuotaAvailable":true,"QuotaValidUntil":%q}`,
+		(minute+1380)%1440, (minute+60)%1440, now.Add(2*time.Hour).Format(time.RFC3339))
+	if err := os.WriteFile(filepath.Join(cfg.DataDir, "tariff.json"), []byte(policy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, err = svc.Spawn(t.Context(), ports.SpawnConfig{
+		Kind: domain.KindWorker, Harness: domain.HarnessCodex, AgentAccountID: "device-codex",
+		AgentConfig: ports.AgentConfig{Model: "fixture"},
+	})
+	var denied *apierr.Error
+	if !errors.As(err, &denied) || denied.Details["reason"] != "tariff_window" || rt.lastCfg.WorkspacePath != "" {
+		t.Fatalf("expected a tariff hold before runtime launch, got %v", err)
 	}
 }
 
@@ -406,7 +449,7 @@ func TestWiring_StartSessionSpawnsScratchWithoutGitRepo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildAgentResolver: %v", err)
 	}
-	svc, _, _, err := startSession(context.Background(), cfg, runtime, store, lcm, nil, messenger, telemetryadapter.NoopSink{}, nil, agents, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, log)
+	svc, _, _, err := startSession(context.Background(), cfg, "h_test", nil, runtime, store, lcm, nil, messenger, telemetryadapter.NoopSink{}, nil, agents, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, log)
 	if err != nil {
 		t.Fatalf("startSession: %v", err)
 	}
@@ -498,7 +541,7 @@ func TestWiring_StartSessionLaunchCarriesStoredGatewayEntry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildAgentResolver: %v", err)
 	}
-	svc, _, _, err := startSession(context.Background(), cfg, runtime, store, lcm, nil, messenger, telemetryadapter.NoopSink{}, nil, agents, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, log)
+	svc, _, _, err := startSession(context.Background(), cfg, "h_test", nil, runtime, store, lcm, nil, messenger, telemetryadapter.NoopSink{}, nil, agents, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, log)
 	if err != nil {
 		t.Fatalf("startSession: %v", err)
 	}
@@ -549,7 +592,7 @@ func TestStartSession_SpawnDoesNotPanicWhenNoTrackerToken(t *testing.T) {
 	if agentsErr != nil {
 		t.Fatalf("buildAgentResolver: %v", agentsErr)
 	}
-	svc, _, _, err := startSession(context.Background(), cfg, rt, store, lcm, nil, messenger, telemetryadapter.NoopSink{}, nil, agents, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, log)
+	svc, _, _, err := startSession(context.Background(), cfg, "h_test", nil, rt, store, lcm, nil, messenger, telemetryadapter.NoopSink{}, nil, agents, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, log)
 	if err != nil {
 		t.Fatalf("startSession: %v", err)
 	}
@@ -583,7 +626,7 @@ func TestStartTrackerIntake_RunsEvenWithoutEnabledProjects(t *testing.T) {
 	if agentsErr != nil {
 		t.Fatalf("buildAgentResolver: %v", agentsErr)
 	}
-	svc, _, _, err := startSession(context.Background(), cfg, rt, store, lcm, nil, messenger, telemetryadapter.NoopSink{}, nil, agents, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, log)
+	svc, _, _, err := startSession(context.Background(), cfg, "h_test", nil, rt, store, lcm, nil, messenger, telemetryadapter.NoopSink{}, nil, agents, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, log)
 	if err != nil {
 		t.Fatalf("startSession: %v", err)
 	}
@@ -686,6 +729,7 @@ func TestGhTokenSourceFallsBackToGITHUBToken(t *testing.T) {
 }
 
 type captureRuntimeSender struct {
+	err     error
 	handle  ports.RuntimeHandle
 	message string
 }
@@ -693,7 +737,7 @@ type captureRuntimeSender struct {
 func (c *captureRuntimeSender) SendMessage(_ context.Context, handle ports.RuntimeHandle, message string) error {
 	c.handle = handle
 	c.message = message
-	return nil
+	return c.err
 }
 
 // TestWiring_SessionMessengerSendsToRuntimePane asserts the daemon wires ao
@@ -729,6 +773,14 @@ func TestWiring_SessionMessengerSendsToRuntimePane(t *testing.T) {
 	if runtime.message != "hello agent" {
 		t.Fatalf("message = %q, want hello agent", runtime.message)
 	}
+	runtime.err = io.ErrShortWrite
+	err = messenger.Send(ctx, rec.ID, domain.WrapReportDelivery("report-batch:partial", "report"))
+	if !errors.Is(err, ports.ErrReportOutcomeUnknown) || !errors.Is(err, io.ErrShortWrite) || !strings.Contains(err.Error(), "runtime write to "+string(rec.ID)) {
+		t.Fatalf("partial report write lost its stage or cause: %v", err)
+	}
+	if err := messenger.Send(ctx, rec.ID, "plain message"); !errors.Is(err, io.ErrShortWrite) || errors.Is(err, ports.ErrReportOutcomeUnknown) {
+		t.Fatalf("non-report write changed: %v", err)
+	}
 }
 
 func TestWiring_SessionMessengerWrapsLookupErrors(t *testing.T) {
@@ -763,8 +815,12 @@ func TestWiring_SessionMessengerRequiresRuntimeHandle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	messenger := newSessionMessenger(store, &captureRuntimeSender{}, nil)
-	err = messenger.Send(ctx, rec.ID, "hello")
+	sender := &captureRuntimeSender{}
+	messenger := newSessionMessenger(store, sender, nil)
+	err = messenger.Send(ctx, rec.ID, domain.WrapReportDelivery("report-batch:missing", "hello"))
+	if sender.message != "" || errors.Is(err, ports.ErrReportOutcomeUnknown) || err == nil || !strings.Contains(err.Error(), "before runtime write") {
+		t.Fatalf("expected refusal before write, sender=%+v err=%v", sender, err)
+	}
 	if !errors.Is(err, sessionmanager.ErrIncompleteHandle) {
 		t.Fatalf("missing runtime handle should wrap ErrIncompleteHandle, got %v", err)
 	}
@@ -920,33 +976,48 @@ func TestWiring_MergeConflictNudgeReArmsAfterConflictClears(t *testing.T) {
 	t.Cleanup(stack.Stop)
 	t.Cleanup(cancel)
 
-	observe := func(state domain.Mergeability) {
+	observe := func(state domain.Mergeability, providerMergeable, providerMergeState string) {
 		t.Helper()
 		if err := stack.LCM.ApplySCMObservation(ctx, rec.ID, ports.SCMObservation{
-			Fetched:      true,
-			PR:           ports.SCMPRObservation{URL: prURL, Number: 1},
+			Fetched: true,
+			PR: ports.SCMPRObservation{
+				URL:                      prURL,
+				Number:                   1,
+				ProviderMergeable:        providerMergeable,
+				ProviderMergeStateStatus: providerMergeState,
+			},
 			Mergeability: ports.SCMMergeabilityObservation{State: string(state), Conflict: state == domain.MergeConflicting},
 		}); err != nil {
 			t.Fatalf("ApplySCMObservation(%s): %v", state, err)
 		}
 	}
 
-	observe(domain.MergeMergeable)
-	observe(domain.MergeConflicting)
+	observe(domain.MergeMergeable, "", "")
+	observe(domain.MergeConflicting, "CONFLICTING", "DIRTY")
 	if len(messenger.msgs) != 1 {
 		t.Fatalf("first conflict should nudge once, got %d: %v", len(messenger.msgs), messenger.msgs)
 	}
-	observe(domain.MergeConflicting)
+	observe(domain.MergeConflicting, "CONFLICTING", "DIRTY")
 	if len(messenger.msgs) != 1 {
 		t.Fatalf("an unchanged conflict must stay deduplicated, got %d: %v", len(messenger.msgs), messenger.msgs)
 	}
-	observe(domain.MergeMergeable)
-	observe(domain.MergeConflicting)
+	observe(domain.MergeMergeable, "", "")
+	observe(domain.MergeConflicting, "CONFLICTING", "DIRTY")
 	if len(messenger.msgs) != 2 {
 		t.Fatalf("a conflict returning after the PR went mergeable should nudge again, got %d: %v", len(messenger.msgs), messenger.msgs)
 	}
 	if messenger.msgs[1].id != rec.ID || !strings.Contains(messenger.msgs[1].msg, "merge conflicts") {
 		t.Fatalf("second nudge is not the merge-conflict nudge for this session: %+v", messenger.msgs[1])
+	}
+	observe(domain.MergeBlocked, "UNKNOWN", "BLOCKED")
+	observe(domain.MergeConflicting, "CONFLICTING", "DIRTY")
+	if len(messenger.msgs) != 2 {
+		t.Fatalf("blocked with UNKNOWN mergeability must not re-arm, got %d: %v", len(messenger.msgs), messenger.msgs)
+	}
+	observe(domain.MergeBlocked, "MERGEABLE", "BLOCKED")
+	observe(domain.MergeConflicting, "CONFLICTING", "DIRTY")
+	if len(messenger.msgs) != 3 {
+		t.Fatalf("a conflict returning after blocked+MERGEABLE should nudge again, got %d: %v", len(messenger.msgs), messenger.msgs)
 	}
 
 	// A daemon restart rebuilds the lifecycle manager with empty in-memory dedup
@@ -1012,6 +1083,8 @@ type fakeSessionLifecycle struct {
 	reapTerminatedCalled      bool
 	reconcileErr              error
 	restoreErr                error
+	interrupted               domain.SessionID
+	interruptErr              error
 }
 
 func (f *fakeSessionLifecycle) Send(context.Context, domain.SessionID, string, *ports.SpawnAttachment) error {
@@ -1020,6 +1093,11 @@ func (f *fakeSessionLifecycle) Send(context.Context, domain.SessionID, string, *
 
 func (f *fakeSessionLifecycle) Kill(_ context.Context, _ domain.SessionID) (bool, error) {
 	return false, nil
+}
+
+func (f *fakeSessionLifecycle) StopTUITurn(_ context.Context, id domain.SessionID) error {
+	f.interrupted = id
+	return f.interruptErr
 }
 
 func (f *fakeSessionLifecycle) Reconcile(_ context.Context) error {
@@ -1090,7 +1168,13 @@ func (*fakeSessionLifecycle) ReapOrphanWorkers(context.Context) ([]string, error
 }
 
 func (f *fakeSessionLifecycle) SetShellTerminalCloser(sessionmanager.ShellTerminalCloser) {}
-func (f *fakeSessionLifecycle) SetTerminalInputGate(sessionmanager.TerminalInputGate)     {}
+func (f *fakeSessionLifecycle) OpenManualClaude(context.Context, domain.SessionID, string, bool) (ports.FencedRuntimeRef, error) {
+	panic("unexpected manual launch")
+}
+func (f *fakeSessionLifecycle) OpenRemoteInput(context.Context, domain.SessionID, string) (ports.FencedRuntimeRef, error) {
+	panic("unexpected remote input")
+}
+func (f *fakeSessionLifecycle) SetTerminalInputGate(sessionmanager.TerminalInputGate) {}
 func (f *fakeSessionLifecycle) AcquireSessionInput(domain.SessionID) (func(), bool) {
 	return func() {}, true
 }
@@ -1118,6 +1202,10 @@ func (f *fakeSessionLifecycle) PersistChatEffort(_ context.Context, _ domain.Ses
 
 func (f *fakeSessionLifecycle) StopAllSessionProcesses(context.Context) error {
 	return nil
+}
+
+func (*fakeSessionLifecycle) ActiveWorkerIDs(context.Context) ([]domain.SessionID, error) {
+	return nil, nil
 }
 
 // TestWiring_SessionLifecycleInterfaceInvokedByDaemon asserts the

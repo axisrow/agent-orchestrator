@@ -36,6 +36,7 @@ var (
 	ErrNotFound             = reviewcore.ErrNotFound
 	ErrConflict             = reviewcore.ErrConflict
 	ErrReviewAlreadyRunning = reviewcore.ErrReviewAlreadyRunning
+	ErrStalledRunChanged    = reviewcore.ErrStalledRunChanged
 	ErrHeadAlreadyReviewed  = reviewcore.ErrHeadAlreadyReviewed
 	ErrPROwnedElsewhere     = reviewcore.ErrPROwnedElsewhere
 	ErrAgentBinaryNotFound  = ports.ErrAgentBinaryNotFound
@@ -110,9 +111,10 @@ type Reducer interface {
 
 // Service is the API-facing review service. It delegates to the core engine.
 type Service struct {
-	standalone *standaloneQueue
-	engine     *reviewcore.Engine
-	store      Store
+	independent *botBinding
+	standalone  *standaloneQueue
+	engine      *reviewcore.Engine
+	store       Store
 	// publishMu serializes provider publication attempts so concurrent or
 	// repeated identical submissions observe each other's outcome instead of
 	// creating duplicate reviews.
@@ -173,6 +175,7 @@ func (s *Service) ReconcileStalledReviewerTurns(ctx context.Context) error {
 // Store is the review_run persistence surface owned by the service submit path.
 type Store interface {
 	GetReviewByID(ctx context.Context, id string) (domain.Review, bool, error)
+	StartReviewRun(context.Context, string, string, domain.SessionID, string) (bool, error)
 	UpdateReviewActivity(ctx context.Context, id string, state domain.ActivityState, agentSessionID, launchID string) (bool, error)
 	GetReviewRun(ctx context.Context, id string) (domain.ReviewRun, bool, error)
 	GetSession(ctx context.Context, id domain.SessionID) (domain.SessionRecord, bool, error)
@@ -552,6 +555,7 @@ type TriggerRequest struct {
 	// AO does not track it yet.
 	PRURL              string
 	RejectReviewedHead bool
+	StalledRunID       string
 	Rerun              bool
 	// EnableAutoInject turns on the worker session's review auto-inject once a
 	// pass has started, so the reviewer's PR review comments reach the worker.
@@ -591,6 +595,7 @@ func (s *Service) TriggerRequested(ctx context.Context, workerID domain.SessionI
 		InterfaceMode:           req.InterfaceMode,
 		PRURL:                   strings.TrimSpace(req.PRURL),
 		RejectReviewedHead:      req.RejectReviewedHead,
+		StalledRunID:            req.StalledRunID,
 		Rerun:                   req.Rerun,
 		BranchPRLookupFoundNone: branchLookupFoundNone,
 	})
@@ -870,6 +875,8 @@ func (s *Service) acquireReviewerCodexAdmission(ctx context.Context, workerID do
 
 // ActivitySignal is reviewer-owned hook metadata.
 type ActivitySignal struct {
+	RunID          string
+	WorkerID       domain.SessionID
 	Event          string
 	State          domain.ActivityState
 	AgentSessionID string
@@ -887,6 +894,19 @@ func (s *Service) ApplyReviewActivitySignal(ctx context.Context, reviewSessionID
 		return err
 	} else if !ok {
 		return fmt.Errorf("%w: review session %q", ErrNotFound, reviewSessionID)
+	}
+	if signal.RunID != "" {
+		if signal.Event != "review-started" || signal.State != domain.ActivityActive || signal.LaunchID == "" || signal.WorkerID != review.SessionID {
+			return fmt.Errorf("%w: invalid review pickup", ErrInvalid)
+		}
+		ok, err := s.store.StartReviewRun(ctx, signal.RunID, reviewSessionID, signal.WorkerID, signal.LaunchID)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("%w: inactive run or stale reviewer launch", ErrNotFound)
+		}
+		return nil
 	}
 	if signal.AgentSessionID == "" && signal.State == "" {
 		return nil
@@ -1199,17 +1219,21 @@ func (s *Service) RetryPublication(ctx context.Context, workerID domain.SessionI
 	if run.PublishState == domain.ReviewPublishPublished {
 		return run, nil
 	}
-	// Facts AO held when the run finished may be hours stale; refresh the PR
-	// so head validation below compares against the provider's current head.
-	// A failed refresh keeps the stored facts, matching the trigger path.
-	if s.prRefresher != nil {
+	// Stored facts can be stale. A marker still proves an existing publication
+	// when the provider cannot confirm that a new POST is safe.
+	var refreshErr error
+	if s.prRefresher == nil {
+		refreshErr = errors.New("pull request refresher unavailable")
+	} else {
 		refreshCtx, cancel := context.WithTimeout(ctx, prRefreshTimeout)
-		if err := s.prRefresher.RefreshPR(refreshCtx, workerID, run.PRURL); err != nil {
-			slog.Default().WarnContext(ctx, "review publication retry: refresh PR failed; using stored facts", "session", workerID, "run", runID, "err", err)
-		}
+		refreshErr = s.prRefresher.RefreshPR(refreshCtx, workerID, run.PRURL)
 		cancel()
 	}
-	s.publishOne(ctx, workerID, &run, publishExplicit, "")
+	if refreshErr != nil {
+		s.publishOne(ctx, workerID, &run, publishReconcile, fmt.Sprintf("pull request metadata could not be confirmed (%v); retry `ao review publish --session %s --run %s` when the provider is available", refreshErr, workerID, run.ID))
+	} else {
+		s.publishOne(ctx, workerID, &run, publishExplicit, "")
+	}
 	published, _, err := s.store.GetReviewRun(ctx, runID)
 	if err != nil {
 		return run, nil
@@ -1347,6 +1371,12 @@ func (s *Service) publishOne(ctx context.Context, workerID domain.SessionID, run
 		// An unconfirmed uncertain outcome stays reported: recovery only ever
 		// upgrades to published on proof, never reposts blindly.
 		return false
+	default:
+		// Pending and failed runs skip lookup, but still require a fresh PR.
+		if mode == publishReconcile {
+			s.recordPublishState(ctx, run, domain.ReviewPublishFailed, "", "", unconfirmedReason)
+			return false
+		}
 	}
 	if mode == publishAuto && run.PublishAttempts >= maxPublicationAttempts {
 		s.recordPublishState(ctx, run, domain.ReviewPublishUncertain, "", "", exhaustedPublicationError(workerID, run))
@@ -1365,6 +1395,15 @@ func (s *Service) publishOne(ctx context.Context, workerID domain.SessionID, run
 	// A newer PR head means the verdict is about code that is no longer on the
 	// PR, so publishing it there would look like an approval of the wrong
 	// change; the run is failed with the reason instead.
+	if (mode == publishExplicit || mode == publishAuto) && strings.TrimSpace(pr.HeadSHA) == "" {
+		// Only an unresolved POST belongs in the startup recovery sweep.
+		state := domain.ReviewPublishFailed
+		if run.PublishState == domain.ReviewPublishPublishing || run.PublishState == domain.ReviewPublishUncertain {
+			state = domain.ReviewPublishUncertain
+		}
+		s.recordPublishState(ctx, run, state, "", "", "pull request head is unknown; retry publication when the provider reports the current commit")
+		return false
+	}
 	if pr.HeadSHA != "" && pr.HeadSHA != run.TargetSHA {
 		s.recordPublishState(ctx, run, domain.ReviewPublishFailed, "", "", fmt.Sprintf("pull request head %.12s has moved past the reviewed commit %.12s; rerun the review instead of publishing a stale verdict", pr.HeadSHA, run.TargetSHA))
 		return false
@@ -1393,8 +1432,8 @@ func (s *Service) publishOne(ctx context.Context, workerID domain.SessionID, run
 	return publishVerdict(ctx, s.publisher, ref, run, s.recordPublishState)
 }
 
-// publishVerdict shares the provider write and self-review fallback between
-// session and standalone runs. The caller durably records intent first.
+// publishVerdict submits a session review with the self-review fallback.
+// The caller durably records intent first.
 func publishVerdict(ctx context.Context, publisher ports.SCMReviewPublisher, ref ports.SCMPRRef, run *domain.ReviewRun, record func(context.Context, *domain.ReviewRun, domain.ReviewRunPublishState, string, domain.GithubReviewState, string)) bool {
 	comments := make([]ports.SCMReviewComment, 0, len(run.Findings))
 	for _, finding := range run.Findings {
@@ -1517,10 +1556,14 @@ func reviewPublishMarker(run *domain.ReviewRun) string {
 func renderFindingsAsText(findings []domain.ReviewFinding) string {
 	var b strings.Builder
 	b.WriteString("**Inline findings (the provider rejected inline anchors; kept as text):**")
-	for _, finding := range findings {
-		fmt.Fprintf(&b, "\n- `%s:%d` — %s", finding.Path, finding.Line, finding.Body)
-	}
+	writeFindings(&b, findings)
 	return b.String()
+}
+
+func writeFindings(b *strings.Builder, findings []domain.ReviewFinding) {
+	for _, finding := range findings {
+		fmt.Fprintf(b, "\n- `%s:%d` — %s", finding.Path, finding.Line, finding.Body)
+	}
 }
 
 // findPublishedReview asks the provider whether this run's publication already

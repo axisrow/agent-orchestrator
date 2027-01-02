@@ -56,30 +56,73 @@ func (s *Store) WriteSCMObservation(ctx context.Context, pr domain.PullRequest, 
 func (s *Store) TouchPRSeen(ctx context.Context, prURL string, at time.Time) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if err := s.qw.TouchPRSeen(ctx, gen.TouchPRSeenParams{LastSeenAt: timeToNullTime(at), URL: prURL}); err != nil {
-		return fmt.Errorf("touch pr seen %s: %w", prURL, err)
+	return s.inTx(ctx, "touch PR seen", func(q *gen.Queries) error {
+		if err := q.TouchPRSeen(ctx, gen.TouchPRSeenParams{LastSeenAt: timeToNullTime(at), URL: prURL}); err != nil {
+			return fmt.Errorf("touch pr seen %s: %w", prURL, err)
+		}
+		// An unchanged observer poll does not rewrite the PR. Initialize its
+		// receipt from the original provider opening after an upgrade.
+		pr, err := q.GetPR(ctx, prURL)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil // Preserve the prior no-op for a missing PR.
+		}
+		if err != nil {
+			return err
+		}
+		opened := timeFromNull(pr.CreatedAtProvider)
+		if !validIncomingPROpening(opened, timeFromNull(pr.ObservedAt), pr.UpdatedAt) || opened.After(at) {
+			return nil
+		}
+		return q.EnsureIncomingPRReceipt(ctx, gen.EnsureIncomingPRReceiptParams{
+			PRURL: pr.URL, Deadline: opened.Add(domain.IncomingPRDecisionWindow),
+		})
+	})
+}
+
+// validIncomingPROpening validates evidence against the recorded observation,
+// not the wall clock on a later refresh. Never invent an opening timestamp.
+func validIncomingPROpening(opened, observed, updated time.Time) bool {
+	if observed.IsZero() {
+		observed = updated
 	}
-	return nil
+	return !opened.IsZero() && !observed.IsZero() && !opened.After(observed)
 }
 
 // MarkPRMerged records the authoritative success returned by the provider's
 // merge endpoint without replacing concurrently refreshed CI or review facts.
 // The pr_cdc_update trigger emits the corresponding pr_updated event.
-func (s *Store) MarkPRMerged(ctx context.Context, prURL, mergeCommitSHA string, mergedAt time.Time) error {
+func (s *Store) MarkPRMerged(ctx context.Context, prURL string, outcome ports.SCMPRObservation, mergedAt time.Time) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	rows, err := s.qr.MarkPRMerged(ctx, gen.MarkPRMergedParams{
-		MergeCommitSha: mergeCommitSHA,
-		StateChangedAt: timeToNullTime(mergedAt),
-		UpdatedAt:      mergedAt,
-		ObservedAt:     timeToNullTime(mergedAt),
-		URL:            prURL,
+	return s.inTx(ctx, "persist merge outcome", func(q *gen.Queries) error {
+		rows, err := q.MarkPRMerged(ctx, gen.MarkPRMergedParams{
+			HeadSha:          outcome.HeadSHA,
+			MergedAtProvider: timeToNullTime(outcome.MergedAtProvider),
+			MergeCommitSha:   outcome.MergeCommitSHA,
+			StateChangedAt:   timeToNullTime(mergedAt),
+			UpdatedAt:        mergedAt,
+			ObservedAt:       timeToNullTime(mergedAt),
+			URL:              prURL,
+		})
+		if err != nil {
+			return fmt.Errorf("mark pr merged %s: %w", prURL, err)
+		}
+		if rows != 1 {
+			return fmt.Errorf("mark pr merged %s: updated %d rows", prURL, rows)
+		}
+		return recordPassportHead(ctx, q, prURL, outcome.HeadSHA, true, outcome.MergedBy)
 	})
-	if err != nil {
-		return fmt.Errorf("mark pr merged %s: %w", prURL, err)
+}
+
+func recordPassportHead(ctx context.Context, q *gen.Queries, url, head string, merged bool, actor string) error {
+	if err := q.RecordPassportHead(ctx, gen.RecordPassportHeadParams{URL: url, ObservedHead: head}); err != nil {
+		return fmt.Errorf("record PR association: %w", err)
 	}
-	if rows != 1 {
-		return fmt.Errorf("mark pr merged %s: updated %d rows", prURL, rows)
+	actor = strings.TrimSpace(actor)
+	if merged && actor != "" && !strings.EqualFold(actor, "unknown") && head != "" {
+		if err := q.RecordPassportMerge(ctx, gen.RecordPassportMergeParams{PRURL: url, HeadSha: strings.ToLower(head), Actor: actor}); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -117,6 +160,13 @@ func (s *Store) ClaimPR(ctx context.Context, pr domain.PullRequest, checks []dom
 			outcome.OwnerTerminated = owner.IsTerminated
 			if owner.SessionID != pr.SessionID && !owner.IsTerminated && !allowActiveTakeover {
 				return ports.PRClaimedByActiveSessionError{Owner: owner.SessionID}
+			}
+		}
+		// Permission to take over a worker does not make its earlier
+		// fetch current. Reject before changing the owner or emitting CDC.
+		for _, existing := range candidates {
+			if (existing.PRState == domain.PRStateMerged && !pr.Merged) || olderPRObservation(existing, pr) {
+				return ports.ErrSCMHeadChanged
 			}
 		}
 		if err := q.ClaimPRForSession(ctx, gen.ClaimPRForSessionParams{
@@ -178,7 +228,53 @@ func writePRRows(ctx context.Context, q *gen.Queries, pr domain.PullRequest, che
 			return err
 		}
 	} else {
-		if err := upsertPRWithIdentity(ctx, q, pr, rejectReassignment); err != nil {
+		candidates, err := findPRIdentityCandidates(ctx, q, pr)
+		if err != nil {
+			return err
+		}
+		// Drop the entire stale snapshot, including review/check replacement.
+		// A rename still needs the merged row moved to its canonical URL.
+		for _, existing := range candidates {
+			if existing.PRState == domain.PRStateMerged && !pr.Merged {
+				if existing.URL == pr.URL {
+					return nil
+				}
+				continue
+			}
+			if olderPRObservation(existing, pr) {
+				return nil
+			}
+		}
+		// Partial refreshes and transfers must not restart the decision clock.
+		// Prefer the canonical row, then the earliest valid alias opening.
+		// A future provider timestamp must not become an immutable receipt.
+		var opened time.Time
+		for _, existing := range candidates {
+			at := timeFromNull(existing.CreatedAtProvider)
+			if validIncomingPROpening(at, timeFromNull(existing.ObservedAt), existing.UpdatedAt) && (opened.IsZero() || at.Before(opened)) {
+				opened = at
+			}
+		}
+		canonical := candidates[pr.URL]
+		if at := timeFromNull(canonical.CreatedAtProvider); validIncomingPROpening(at, timeFromNull(canonical.ObservedAt), canonical.UpdatedAt) {
+			opened = at
+		}
+		if !opened.IsZero() {
+			pr.CreatedAtProvider = opened
+		} else if !validIncomingPROpening(pr.CreatedAtProvider, pr.ObservedAt, pr.UpdatedAt) {
+			pr.CreatedAtProvider = time.Time{}
+		}
+		if err := upsertPRWithIdentity(ctx, q, pr, candidates, rejectReassignment); err != nil {
+			return err
+		}
+		if !pr.CreatedAtProvider.IsZero() {
+			if err := q.EnsureIncomingPRReceipt(ctx, gen.EnsureIncomingPRReceiptParams{
+				PRURL: pr.URL, Deadline: pr.CreatedAtProvider.Add(domain.IncomingPRDecisionWindow),
+			}); err != nil {
+				return fmt.Errorf("persist incoming PR deadline: %w", err)
+			}
+		}
+		if err := recordPassportHead(ctx, q, pr.URL, pr.HeadSHA, pr.Merged, pr.MergedBy); err != nil {
 			return err
 		}
 	}
@@ -208,7 +304,13 @@ func writePRRows(ctx context.Context, q *gen.Queries, pr domain.PullRequest, che
 	}
 	if reviewMode == ports.ReviewWriteReplace || reviewMode == ports.ReviewWriteMerge {
 		for _, review := range reviews {
-			if err := q.UpsertPRReview(ctx, genReviewParams(pr.URL, review)); err != nil {
+			params := genReviewParams(pr.URL, review)
+			if params.ReviewID != "" {
+				if err := q.RecordPassportReview(ctx, gen.RecordPassportReviewParams{PRURL: pr.URL, ReviewID: params.ReviewID, TargetSha: params.TargetSha, Author: params.Author, State: params.State}); err != nil {
+					return err
+				}
+			}
+			if err := q.UpsertPRReview(ctx, params); err != nil {
 				return fmt.Errorf("review %q: %w", review.ID, err)
 			}
 		}
@@ -345,13 +447,23 @@ func resolveWeakPRAlias(ctx context.Context, q *gen.Queries, pr domain.PullReque
 	return pr, nil
 }
 
-func upsertPRWithIdentity(ctx context.Context, q *gen.Queries, pr domain.PullRequest, rejectReassignment bool) error {
+// Provider timestamps order snapshots even when a slow fetch finishes
+// later. For ties or missing provider times use the observation clock.
+// A confirmed merge wins over an open row regardless of delivery order.
+func olderPRObservation(existing gen.PR, incoming domain.PullRequest) bool {
+	if existing.HeadSha == "" || (incoming.Merged && existing.PRState != domain.PRStateMerged) {
+		return false
+	}
+	storedAt, incomingAt := timeFromNull(existing.UpdatedAtProvider), incoming.UpdatedAtProvider
+	if !storedAt.IsZero() && !incomingAt.IsZero() && !storedAt.Equal(incomingAt) {
+		return incomingAt.Before(storedAt)
+	}
+	return !incoming.ObservedAt.IsZero() && incoming.ObservedAt.Before(timeFromNull(existing.ObservedAt))
+}
+
+func upsertPRWithIdentity(ctx context.Context, q *gen.Queries, pr domain.PullRequest, candidates map[string]gen.PR, rejectReassignment bool) error {
 	if pr.ProviderID == "" && pr.URLAlias == "" {
 		return q.UpsertPR(ctx, genPRParams(pr))
-	}
-	candidates, err := findPRIdentityCandidates(ctx, q, pr)
-	if err != nil {
-		return err
 	}
 	for _, existing := range candidates {
 		if existing.HeadSha == pr.HeadSHA && existing.CIPendingSince.Valid &&
@@ -361,6 +473,15 @@ func upsertPRWithIdentity(ctx context.Context, q *gen.Queries, pr domain.PullReq
 		}
 		if rejectReassignment && existing.SessionID != pr.SessionID {
 			return fmt.Errorf("pr %s already belongs to session %s", existing.URL, existing.SessionID)
+		}
+		// A rename can insert a fresh canonical row, bypassing UpsertPR's
+		// conflict guard against a pre-merge poll arriving after the merge.
+		if existing.URL != pr.URL && existing.PRState == domain.PRStateMerged && !pr.Merged {
+			previous := prRowFromGen(existing)
+			pr.Merged, pr.Closed, pr.Draft = true, false, false
+			pr.HeadSHA, pr.MergeCommitSHA = previous.HeadSHA, previous.MergeCommitSHA
+			pr.MergedAtProvider, pr.StateChangedAt = previous.MergedAtProvider, previous.StateChangedAt
+			pr.UpdatedAt, pr.ObservedAt = previous.UpdatedAt, previous.ObservedAt
 		}
 		if existing.URL != pr.URL && existing.ProviderID != "" {
 			if err := q.ClearPRProviderIdentity(ctx, existing.URL); err != nil {
@@ -430,6 +551,24 @@ func findPRIdentityCandidates(ctx context.Context, q *gen.Queries, pr domain.Pul
 }
 
 func movePRAliasRows(ctx context.Context, q *gen.Queries, previousURL, canonicalURL string) error {
+	if err := q.DropLaterPassportHeads(ctx, gen.DropLaterPassportHeadsParams{CanonicalURL: canonicalURL, PreviousURL: previousURL}); err != nil {
+		return err
+	}
+	if err := q.MovePRAliasPassportHeads(ctx, gen.MovePRAliasPassportHeadsParams{CanonicalURL: canonicalURL, PreviousURL: previousURL}); err != nil {
+		return err
+	}
+	if err := q.MovePRAliasPassportReviews(ctx, gen.MovePRAliasPassportReviewsParams{CanonicalURL: canonicalURL, PreviousURL: previousURL}); err != nil {
+		return err
+	}
+	if err := q.DeletePRAliasPassportReviews(ctx, previousURL); err != nil {
+		return err
+	}
+	if err := q.MovePRAliasPassportMerges(ctx, gen.MovePRAliasPassportMergesParams{CanonicalURL: canonicalURL, PreviousURL: previousURL}); err != nil {
+		return err
+	}
+	if err := q.DeletePRAliasPassportMerges(ctx, previousURL); err != nil {
+		return err
+	}
 	if err := q.MovePRAliasChecks(ctx, gen.MovePRAliasChecksParams{CanonicalURL: canonicalURL, PreviousURL: previousURL}); err != nil {
 		return err
 	}
@@ -589,6 +728,20 @@ func (s *Store) ListPRsBySession(ctx context.Context, sessionID domain.SessionID
 	out := make([]domain.PullRequest, 0, len(rows))
 	for _, p := range rows {
 		out = append(out, prRowFromGen(p))
+	}
+	return out, nil
+}
+
+// ListDetachedOpenPRs returns the not-yet-merged PRs whose owning session is
+// terminated or gone, so the observer keeps their later review and merge facts.
+func (s *Store) ListDetachedOpenPRs(ctx context.Context) ([]domain.PullRequest, error) {
+	rows, err := s.qr.ListDetachedOpenPRs(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list detached open prs: %w", err)
+	}
+	out := make([]domain.PullRequest, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, prRowFromGen(row.PR))
 	}
 	return out, nil
 }
@@ -918,7 +1071,7 @@ func genReviewThreadParams(prURL string, th domain.PullRequestReviewThread) gen.
 		PRURL: prURL, ThreadID: th.ThreadID, Path: th.Path,
 		Line: int64(th.Line), Resolved: boolInt(th.Resolved),
 		IsBot: boolInt(th.IsBot), SemanticHash: th.SemanticHash,
-		UpdatedAt: th.UpdatedAt,
+		UpdatedAt: th.UpdatedAt, Outdated: boolInt(th.Outdated),
 	}
 }
 
@@ -926,7 +1079,7 @@ func reviewThreadFromGen(th gen.PRReviewThread) domain.PullRequestReviewThread {
 	return domain.PullRequestReviewThread{
 		ThreadID: th.ThreadID, Path: th.Path, Line: int(th.Line),
 		Resolved: th.Resolved != 0, IsBot: th.IsBot != 0,
-		SemanticHash: th.SemanticHash, UpdatedAt: th.UpdatedAt,
+		SemanticHash: th.SemanticHash, UpdatedAt: th.UpdatedAt, Outdated: th.Outdated != 0,
 	}
 }
 

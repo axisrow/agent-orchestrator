@@ -12,7 +12,7 @@ import {
 	isAgentActivityWorking,
 	isSessionIdle,
 } from "./session-presentation";
-import { DISPLAY_STATUSES } from "./session-models";
+import { DISPLAY_STATUSES, isDisplayStatus } from "./session-models";
 
 describe("session presentation", () => {
 	it.each([
@@ -42,6 +42,7 @@ describe("session presentation", () => {
 	it.each([
 		["approved", "merge"],
 		["needs_input", "action"],
+		["commented", "pending"],
 		["review_pending", "pending"],
 		["merge_blocked", "pending"],
 		["working", "working"],
@@ -76,6 +77,14 @@ describe("session presentation", () => {
 		expect(getSessionStatusView("merge_blocked").label).toBe("Merge blocked");
 	});
 
+	it("presents a known failure with an unknown cause distinctly from unrecognized statuses", () => {
+		expect(getSessionStatusView("unknown_error")).toMatchObject({
+			label: "Unknown error",
+			dotClassName: "bg-status-exited",
+		});
+		expect(attentionZone("unknown_error")).toBe("action");
+	});
+
 	it("falls back to the unknown tone for an unrecognized status", () => {
 		expect(getSessionStatusView("nonsense" as never)).toMatchObject({
 			className: "text-status-unknown",
@@ -106,6 +115,15 @@ describe("session presentation", () => {
 		}
 	});
 
+	it("translates the daemon's Waiting for CI phrase instead of printing raw English", () => {
+		// The backend's new phrase must be a known display status: an unknown
+		// phrase falls back to raw English on every locale's board card.
+		expect(isDisplayStatus("Waiting for CI")).toBe(true);
+		expect(getDisplayStatusLabel("Waiting for CI", (key) => `translated:${key}`)).toBe(
+			"translated:displayStatus.waitingForCi",
+		);
+	});
+
 	it("shows an unrecognized display status as raw text instead of a translation key", () => {
 		expect(getDisplayStatusLabel("Rebasing onto main", (key) => `translated:${key}`)).toBe(
 			"Rebasing onto main",
@@ -131,6 +149,7 @@ describe("session presentation", () => {
 		["changes_requested", "needs_review"],
 		["needs_input", "needs_review"],
 		["ci_failed", "needs_review"],
+		["commented", "validating"],
 		["review_pending", "validating"],
 		["draft", "validating"],
 		["pr_open", "validating"],

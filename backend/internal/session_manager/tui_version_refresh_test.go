@@ -215,7 +215,7 @@ func (g *refreshInputGate) BeginInputDrain(string) (time.Time, func()) {
 func (*refreshInputGate) TerminalOnScreen(string) bool { return false }
 
 func TestRefreshStaleTerminalWithoutChatHandoff(t *testing.T) {
-	for _, scenario := range []string{"success", "active", "typing", "workload", "unverified identity", "restart failure", "startup failure", "delayed startup failure", "history missing", "history probe failure", "unknown startup probe"} {
+	for _, scenario := range []string{"success", "active", "typing", "workload", "unverified identity", "unverified Codex rollout", "restart failure", "startup failure", "delayed startup failure", "history missing", "history probe failure", "unknown startup probe"} {
 		t.Run(scenario, func(t *testing.T) {
 			rt := &refreshTestRuntime{fakeRestartRuntime: &fakeRestartRuntime{fakeRuntime: &fakeRuntime{aliveByHandle: map[string]bool{"tmux-mer-1": true}}}}
 			agent := refreshTestAgent{supervisedLaunchAgent{launchArgvAgent{argv: []string{"pi", "--session", "agent-x"}}}}
@@ -237,6 +237,8 @@ func TestRefreshStaleTerminalWithoutChatHandoff(t *testing.T) {
 				gate.lastInput = time.Now()
 			case "workload":
 				rt.commands = 1
+			case "unverified Codex rollout":
+				rec.Harness = domain.HarnessCodex
 			case "unverified identity":
 				rec.Metadata.AgentSessionIDLaunchID = "other"
 			case "restart failure":
@@ -390,7 +392,9 @@ func TestRefreshCapableHarnessLaunchesAreSupervised(t *testing.T) {
 func TestTerminalRefreshSupportMatrix(t *testing.T) {
 	supported := map[string]bool{}
 	for _, harness := range domain.AllHarnesses {
-		supported[string(harness)] = true
+		// Copilot intentionally withholds unattended native-session restart until
+		// exact-conversation native QA is complete. Discovery/install is not proof.
+		supported[string(harness)] = harness != domain.HarnessCopilot
 	}
 	for _, adapter := range agentregistry.Constructors() {
 		name := adapter.Manifest().ID

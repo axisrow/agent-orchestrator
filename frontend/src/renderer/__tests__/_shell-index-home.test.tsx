@@ -11,7 +11,8 @@ const routeMocks = vi.hoisted(() => ({
 		sourceSignal?: { source: string; nonce: number } | null;
 	},
 	navigate: vi.fn(),
-	post: vi.fn(),
+	getReviewQueue: vi.fn(),
+	postReview: vi.fn(),
 	workspaces: [] as WorkspaceSummary[],
 	requirements: [] as Array<{ id: string; label: string; satisfied: boolean; required: boolean; detail: string }>,
 	authRequirement: undefined as { id: string; label: string; satisfied: boolean; required: boolean; detail: string } | undefined,
@@ -26,10 +27,10 @@ vi.mock("@tanstack/react-router", async (importOriginal) => ({
 	useNavigate: () => routeMocks.navigate,
 }));
 
-vi.mock("../lib/api-client", () => ({
-	apiClient: { GET: async () => ({ data: { jobs: [] } }), POST: routeMocks.post },
-	apiErrorMessage: String,
-}));
+vi.mock("../lib/api-client", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("../lib/api-client")>();
+	return { ...actual, apiClient: { ...actual.apiClient, GET: routeMocks.getReviewQueue, POST: routeMocks.postReview } };
+});
 
 vi.mock("../hooks/useWorkspaceQuery", () => ({
 	useWorkspaceQuery: () => ({ data: routeMocks.workspaces, isSuccess: true }),
@@ -74,6 +75,8 @@ import { HomePage } from "../components/HomePage";
 beforeEach(() => {
 	useUiStore.setState({ developerMode: false, newTaskRequest: null });
 	routeMocks.navigate.mockReset();
+	routeMocks.getReviewQueue.mockReset().mockResolvedValue({ data: { isolatedLaunchConfigured: true, projectSettingsSupported: true, jobs: [] } });
+	routeMocks.postReview.mockReset().mockResolvedValue({ data: { jobs: [] } });
 	routeMocks.workspaces = [];
 	routeMocks.createProjectFlowProps = null;
 	routeMocks.requirements = [];
@@ -93,29 +96,60 @@ describe("shell index route", () => {
 		expect(screen.getByRole("button", { name: "Clone a repo" })).toBeInTheDocument();
 		expect(screen.getByRole("button", { name: "Open a local folder" })).toBeInTheDocument();
 		expect(screen.getByRole("button", { name: "Open a workspace" })).toBeInTheDocument();
+		expect(screen.getByRole("button", { name: "Connect to a remote host" })).toBeEnabled();
 		expect(screen.queryByRole("button", { name: "Clone to the cloud" })).not.toBeInTheDocument();
 		expect(routeMocks.navigate).not.toHaveBeenCalled();
 	});
 
 	it("requests a standalone review from Home with an empty registry", async () => {
 		const url = "https://github.com/fork/repo/pull/42";
-		routeMocks.post.mockResolvedValue({ data: { jobs: [] } });
 		render(<QueryClientProvider client={new QueryClient()}><HomePage /></QueryClientProvider>);
 		fireEvent.click(screen.getByText("Standalone PR reviews"));
 		fireEvent.change(await screen.findByLabelText("GitHub pull request URL"), { target: { value: url } });
-		fireEvent.click(screen.getByRole("button", { name: "Review and publish" }));
-		await waitFor(() => expect(routeMocks.post).toHaveBeenCalledExactlyOnceWith(
-			"/api/v1/reviews/standalone", { body: { prUrl: url } },
-		));
+		const button = screen.getByRole("button", { name: "Review and comment" });
+		await waitFor(() => expect(button).toBeEnabled());
+		fireEvent.click(button);
+		await waitFor(() => expect(routeMocks.postReview).toHaveBeenCalledExactlyOnceWith("/api/v1/reviews/standalone", { body: { prUrl: url }, redirect: "error" }));
 		expect(routeMocks.navigate).not.toHaveBeenCalled();
 		expect(routeMocks.startGitHubAuth).not.toHaveBeenCalled();
 	});
 
-	it("opens the clone flow from the empty home page", () => {
-		render(<HomePage />);
+	it.each([false, true])("opens the actual SSH dialog as fourth action (existing projects: %s)", (hasProjects) => {
+		if (hasProjects) {
+			routeMocks.workspaces = [
+				{ id: "proj-1", name: "Project One", kind: "single_repo", path: "/repo/project-one", sessions: [] },
+			];
+		}
+		const previous = window.ao;
+		const readSshHost = vi.fn(async () => null);
+		try {
+			window.ao = { ...previous!, readSshHost };
+			render(<HomePage />);
+			const remote = screen.getByRole("button", { name: "Connect to a remote host" });
+			expect(remote).toBeEnabled();
+			expect(Array.from(remote.parentElement!.children).indexOf(remote)).toBe(3);
+			fireEvent.click(remote);
+			expect(screen.getByRole("dialog", { name: "Connect to a remote host" })).toBeVisible();
+			expect(screen.getByLabelText("Host")).toHaveValue("127.0.0.1");
+			expect(screen.getByLabelText("Port")).toHaveValue(22);
+			expect(screen.getByLabelText("User")).toBeEnabled();
+			expect(readSshHost).not.toHaveBeenCalled();
+			expect(routeMocks.navigate).not.toHaveBeenCalled();
+			fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+			expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+		} finally {
+			window.ao = previous;
+		}
+	});
 
-		fireEvent.click(screen.getByRole("button", { name: "Clone a repo" }));
-		expect(routeMocks.createProjectFlowProps?.sourceSignal?.source).toBe("clone");
+	it.each([
+		["Clone a repo", "clone"],
+		["Open a local folder", "local"],
+		["Open a workspace", "workspace"],
+	])("preserves the %s action", (name, source) => {
+		render(<HomePage />);
+		fireEvent.click(screen.getByRole("button", { name }));
+		expect(routeMocks.createProjectFlowProps?.sourceSignal?.source).toBe(source);
 	});
 
 	it("shows cloud project creation when Developer Mode and Cloud are enabled", () => {
@@ -123,6 +157,7 @@ describe("shell index route", () => {
 		routeMocks.cloudEnabled = true;
 		render(<HomePage />);
 
+		expect(screen.getByRole("button", { name: "Connect to a remote host" })).toBeEnabled();
 		fireEvent.click(screen.getByRole("button", { name: "Clone to the cloud" }));
 		expect(routeMocks.createProjectFlowProps?.sourceSignal?.source).toBe("cloud");
 	});
@@ -144,6 +179,9 @@ describe("shell index route", () => {
 
 		expect(screen.getByText("Jump back right in")).toBeInTheDocument();
 		expect(screen.getByRole("button", { name: "Clone to the cloud" })).toBeInTheDocument();
+		expect(screen.getByRole("button", { name: "Connect to a remote host" })).toBeEnabled();
+		fireEvent.click(screen.getByRole("button", { name: "Clone to the cloud" }));
+		expect(routeMocks.createProjectFlowProps?.sourceSignal?.source).toBe("cloud");
 		expect(screen.queryByRole("button", { name: "Connect mobile" })).not.toBeInTheDocument();
 		expect(routeMocks.navigate).not.toHaveBeenCalled();
 	});

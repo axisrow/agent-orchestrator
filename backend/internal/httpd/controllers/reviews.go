@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apispec"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/envelope"
@@ -117,6 +118,8 @@ func (c *ReviewsController) Register(r chi.Router) {
 	r.Post("/reviews/{reviewSessionID}/activity", c.activity)
 	r.Get("/reviews/standalone", c.standalone)
 	r.Post("/reviews/standalone", c.standalone)
+	r.Post("/reviews/standalone/project", c.standaloneWithProject)
+	r.Post("/reviews/standalone/submit", c.submitStandalone)
 	r.Get("/sessions/{sessionId}/reviews", c.list)
 	r.Post("/sessions/{sessionId}/reviews/trigger", c.trigger)
 	r.Post("/sessions/{sessionId}/reviews/rerequest", c.rerequest)
@@ -180,11 +183,12 @@ func (c *ReviewsController) activity(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	agentSessionID := capActivityMeta(domain.SanitizeControlChars(strings.TrimSpace(in.AgentSessionID)))
-	if state == "" && agentSessionID == "" {
+	if state == "" && agentSessionID == "" && in.RunID == "" {
 		envelope.WriteJSON(w, http.StatusOK, SetReviewActivityResponse{OK: true, ReviewSessionID: reviewSessionID})
 		return
 	}
 	if err := c.Svc.ApplyReviewActivitySignal(r.Context(), reviewSessionID, reviewsvc.ActivitySignal{
+		RunID: in.RunID, WorkerID: domain.SessionID(in.WorkerID),
 		Event:          capActivityMeta(domain.SanitizeControlChars(in.Event)),
 		State:          state,
 		AgentSessionID: agentSessionID,
@@ -239,6 +243,7 @@ func (c *ReviewsController) trigger(w http.ResponseWriter, r *http.Request) {
 		InterfaceMode:      in.InterfaceMode,
 		PRURL:              strings.TrimSpace(in.PRURL),
 		RejectReviewedHead: in.RejectReviewedHead,
+		StalledRunID:       in.StalledRunID,
 		Rerun:              in.Rerun,
 		EnableAutoInject:   in.EnableAutoInject,
 	})
@@ -485,12 +490,18 @@ func findingsFromInput(comments []SubmitReviewComment) []domain.ReviewFinding {
 
 func writeReviewError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
+	case errors.Is(err, ports.ErrSCMAuthRequired):
+		envelope.WriteAPIError(w, r, http.StatusConflict, "conflict", "REVIEW_SCM_AUTH_REQUIRED", err.Error(), nil)
+	case errors.Is(err, ports.ErrSCMAccessDenied):
+		envelope.WriteAPIError(w, r, http.StatusForbidden, "forbidden", "REVIEW_SCM_ACCESS_DENIED", err.Error(), nil)
 	case errors.Is(err, reviewsvc.ErrInvalid):
 		envelope.WriteAPIError(w, r, http.StatusUnprocessableEntity, "unprocessable", "REVIEW_INVALID", err.Error(), nil)
 	case errors.Is(err, reviewsvc.ErrNotFound):
 		envelope.WriteAPIError(w, r, http.StatusNotFound, "not_found", "REVIEW_NOT_FOUND", err.Error(), nil)
 	case errors.Is(err, reviewsvc.ErrReviewAlreadyRunning):
 		envelope.WriteAPIError(w, r, http.StatusConflict, "conflict", "REVIEW_ALREADY_RUNNING", err.Error(), nil)
+	case errors.Is(err, reviewsvc.ErrStalledRunChanged):
+		envelope.WriteAPIError(w, r, http.StatusConflict, "conflict", "REVIEW_STALLED_RUN_CHANGED", err.Error(), nil)
 	case errors.Is(err, reviewsvc.ErrHeadAlreadyReviewed):
 		envelope.WriteAPIError(w, r, http.StatusConflict, "conflict", "REVIEW_HEAD_ALREADY_REVIEWED", err.Error(), nil)
 	case errors.Is(err, reviewsvc.ErrPROwnedElsewhere):
@@ -519,41 +530,133 @@ func writeReviewError(w http.ResponseWriter, r *http.Request, err error) {
 
 // StandaloneReviewInput accepts a PR URL, never a worker or claimed identity.
 type StandaloneReviewInput struct {
-	ProjectID string `json:"projectId,omitempty"`
+	BotCommand string `json:"botCommand,omitempty" enum:"review,full review,pause,resume,cancel,reconcile,retry delivery"`
+	PRURL      string `json:"prUrl"`
+}
+
+// StandaloneProjectReviewInput selects preferences from an explicit matching project.
+type StandaloneProjectReviewInput struct {
 	PRURL     string `json:"prUrl"`
+	ProjectID string `json:"projectId"`
+}
+
+// StandaloneSubmitInput binds a single result to an active reviewer launch.
+type StandaloneSubmitInput struct {
+	RunID    string                `json:"runId"`
+	LaunchID string                `json:"launchId"`
+	Verdict  string                `json:"verdict"`
+	Body     string                `json:"body"`
+	Comments []SubmitReviewComment `json:"comments,omitempty"`
+}
+
+func (c *ReviewsController) submitStandalone(w http.ResponseWriter, r *http.Request) {
+	svc, ok := c.Svc.(interface {
+		SubmitStandalone(context.Context, string, reviewsvc.SubmittedReview) (domain.ReviewRun, error)
+	})
+	if !ok {
+		apispec.NotImplemented(w, r, r.Method, "/api/v1/reviews/standalone/submit")
+		return
+	}
+	var in StandaloneSubmitInput
+	if decodeJSONStrict(r, &in) != nil {
+		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_BODY", "Invalid request body", nil)
+		return
+	}
+	run, err := svc.SubmitStandalone(r.Context(), in.LaunchID, reviewsvc.SubmittedReview{
+		RunID: in.RunID, Verdict: domain.ReviewVerdict(in.Verdict), Body: in.Body, Findings: findingsFromInput(in.Comments),
+	})
+	if err != nil {
+		writeReviewError(w, r, err)
+		return
+	}
+	envelope.WriteJSON(w, http.StatusOK, ReviewRunResponse{Review: run})
 }
 
 // StandaloneReviewsResponse contains the requested job or the saved queue.
 type StandaloneReviewsResponse struct {
-	Jobs []domain.StandaloneReview `json:"jobs"`
+	Bot                      *domain.ReviewBotStatus   `json:"bot,omitempty"`
+	Jobs                     []domain.StandaloneReview `json:"jobs"`
+	IsolatedLaunchConfigured bool                      `json:"isolatedLaunchConfigured" description:"Supported host and sandbox setting. The daemon verifies isolation before queuing and again at launch."`
+	ProjectSettingsSupported bool                      `json:"projectSettingsSupported,omitempty"`
 }
 
 func (c *ReviewsController) standalone(w http.ResponseWriter, r *http.Request) {
 	svc, ok := c.Svc.(interface {
-		RequestStandaloneWithProject(context.Context, string, string) (domain.StandaloneReview, error)
+		RequestStandalone(context.Context, string) (domain.StandaloneReview, error)
 		ListStandalone(context.Context) ([]domain.StandaloneReview, error)
 	})
 	if !ok {
 		apispec.NotImplemented(w, r, r.Method, "/api/v1/reviews/standalone")
 		return
 	}
-	var out StandaloneReviewsResponse
+	_, projectSettings := c.Svc.(interface {
+		RequestStandaloneWithProject(context.Context, string, string) (domain.StandaloneReview, error)
+	})
+	out := StandaloneReviewsResponse{IsolatedLaunchConfigured: agentlaunch.StandaloneSandboxConfigured(), ProjectSettingsSupported: projectSettings}
 	var err error
 	if r.Method == http.MethodPost {
 		var in StandaloneReviewInput
-		if decodeJSONStrict(r, &in) != nil {
+		if decodeJSON(r, &in) != nil {
 			envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_BODY", "Invalid request body", nil)
 			return
 		}
 		var job domain.StandaloneReview
-		job, err = svc.RequestStandaloneWithProject(r.Context(), in.PRURL, in.ProjectID)
-		out.Jobs = []domain.StandaloneReview{job}
+		if in.BotCommand != "" {
+			b, ok := c.Svc.(interface {
+				BotCommand(context.Context, string, string) (domain.StandaloneReview, error)
+			})
+			if !ok {
+				err = reviewsvc.ErrInvalid
+			} else {
+				job, err = b.BotCommand(r.Context(), in.PRURL, in.BotCommand)
+			}
+		} else {
+			job, err = svc.RequestStandalone(r.Context(), in.PRURL)
+		}
+		out.Jobs = []domain.StandaloneReview{}
+		if job.Run.ID != "" {
+			out.Jobs = append(out.Jobs, job)
+		}
 	} else {
 		out.Jobs, err = svc.ListStandalone(r.Context())
+	}
+	if b, ok := c.Svc.(interface {
+		BotStatus(context.Context) (*domain.ReviewBotStatus, error)
+	}); ok && err == nil {
+		out.Bot, err = b.BotStatus(r.Context())
 	}
 	if err != nil {
 		writeReviewError(w, r, err)
 		return
+	}
+	envelope.WriteJSON(w, http.StatusOK, out)
+}
+
+// A dedicated path makes explicit project settings fail closed on older daemons.
+func (c *ReviewsController) standaloneWithProject(w http.ResponseWriter, r *http.Request) {
+	svc, ok := c.Svc.(interface {
+		RequestStandaloneWithProject(context.Context, string, string) (domain.StandaloneReview, error)
+	})
+	if !ok {
+		apispec.NotImplemented(w, r, r.Method, "/api/v1/reviews/standalone/project")
+		return
+	}
+	var in StandaloneProjectReviewInput
+	if decodeJSONStrict(r, &in) != nil || strings.TrimSpace(in.PRURL) == "" || strings.TrimSpace(in.ProjectID) == "" || strings.TrimSpace(in.ProjectID) != in.ProjectID {
+		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_BODY", "An explicit project ID and PR URL are required", nil)
+		return
+	}
+	job, err := svc.RequestStandaloneWithProject(r.Context(), in.PRURL, in.ProjectID)
+	if err != nil {
+		writeReviewError(w, r, err)
+		return
+	}
+	out := StandaloneReviewsResponse{
+		Jobs: []domain.StandaloneReview{}, IsolatedLaunchConfigured: agentlaunch.StandaloneSandboxConfigured(),
+		ProjectSettingsSupported: true,
+	}
+	if job.Run.ID != "" {
+		out.Jobs = append(out.Jobs, job)
 	}
 	envelope.WriteJSON(w, http.StatusOK, out)
 }

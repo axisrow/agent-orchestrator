@@ -105,6 +105,8 @@ type ReviewerPromptReadinessProvider interface {
 // the reviewer needs are passed explicitly here (and embedded in the prompt /
 // message), never through environment variables.
 type ReviewInvocation struct {
+	// Standalone reviews read an AO-supplied comparison and need no SCM tools.
+	Standalone bool
 	// ReviewerID is a stable id for the reviewer's runtime instance (pane,
 	// native session id), derived from the worker session.
 	ReviewerID string
@@ -192,9 +194,4 @@ type ReviewCommandSpec struct {
 // adapter is registered for that harness.
 type ReviewerResolver interface {
 	Reviewer(harness domain.ReviewerHarness) (Reviewer, bool)
-}
-
-// SnapshotReviewer reviews untrusted diff text without a worker or a checkout.
-type SnapshotReviewer interface {
-	ReviewSnapshot(context.Context, string, string, domain.AgentConfig) ([]byte, error)
 }

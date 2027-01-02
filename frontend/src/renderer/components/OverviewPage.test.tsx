@@ -9,6 +9,9 @@ const h = vi.hoisted(() => ({
 	worktrees: [] as { sessionId: string; projectId?: string; path: string; bytes: number; terminated: boolean }[],
 	stuckBySession: new Map<string, number>(),
 	inventory: undefined as Record<string, unknown> | undefined,
+	daemonState: "ready",
+	remoteHosts: [] as { hostId: string; label: string; status: string }[],
+	cpu: undefined as { cpuMeasured: boolean; cpuPercent: number } | undefined,
 	navigate: vi.fn(),
 	toast: vi.fn(),
 	cleanupMutate: vi.fn(),
@@ -19,10 +22,20 @@ const h = vi.hoisted(() => ({
 	setInspectorView: vi.fn(),
 	setInspectorOpen: vi.fn(),
 	processKill: vi.fn(),
+	get: vi.fn(),
 }));
 
 vi.mock("@tanstack/react-router", () => ({
 	useNavigate: () => h.navigate,
+}));
+
+vi.mock("../lib/shell-context", () => ({
+	useShellMaybe: () => ({ daemonStatus: { state: h.daemonState }, remoteHosts: h.remoteHosts }),
+}));
+
+vi.mock("../hooks/useSessionMemory", () => ({
+	useSystemMemory: () => ({ data: h.cpu, isEnabled: true }),
+	formatCPU: (percent: number) => `${percent}%`,
 }));
 
 vi.mock("../hooks/useWorkspaceQuery", () => ({
@@ -76,7 +89,7 @@ vi.mock("../stores/ui-store", () => ({
 
 vi.mock("../lib/api-client", () => ({
 	apiClient: {
-		GET: vi.fn(),
+		GET: h.get,
 		POST: h.processKill,
 	},
 	apiErrorMessage: (error: unknown) => `api error: ${String(error)}`,
@@ -249,14 +262,134 @@ afterEach(() => {
 	h.processKill.mockReset();
 	h.stuckBySession = new Map();
 	h.inventory = undefined;
+	h.cpu = undefined;
+	h.remoteHosts = [];
+	h.daemonState = "ready";
 });
 
 describe("OverviewPage", () => {
+	it("refreshes on reopen without treating publication as receipt or an unstarted rerun as active", async () => {
+		const url = "https://github.com/acme/payments/pull/9";
+		const worker = session({ id: "payments", prs: [pr({ number: 9, url })] });
+		h.workspaces = [{ ...workspaces()[0]!, sessions: [worker] }];
+		const run = {
+			sessionId: worker.id, prUrl: url, status: "complete", targetSha: "aaa1111",
+			verdict: "changes_requested", publishState: "uncertain", githubReviewState: "APPROVED", autoInjectReview: true,
+		};
+		renderPage();
+		const trigger = screen.getByRole("button", { name: "Review summary · payments" });
+		const user = userEvent.setup();
+		await user.hover(trigger);
+		expect(await screen.findByRole("tooltip")).toHaveTextContent("Review summary · payments");
+		async function check(status: string, latestRun: typeof run & { startedAt?: string; deliveredAt?: string }, expected: string) {
+			const review = { prNumber: 9, prUrl: url, targetSha: latestRun.targetSha, status, latestRun };
+			h.get.mockResolvedValueOnce({ data: { reviews: [review] } });
+			await user.click(trigger);
+			const dialog = await screen.findByRole("dialog");
+			await within(dialog).findByText(expected);
+			expect(dialog).not.toHaveTextContent("GitHub · Approved");
+			await user.keyboard("{Escape}");
+		}
+		await check("changes_requested", run, "GitHub · Unknown");
+		await check("changes_requested", { ...run, publishState: "failed" }, "GitHub · Failed");
+		await check("changes_requested", { ...run, publishState: "published", githubReviewState: "COMMENTED" }, "Awaiting automatic delivery to the worker.");
+		await check("changes_requested", { ...run, autoInjectReview: false }, "Automatic delivery is off. Send the review from the inspector.");
+		await check("changes_requested", { ...run, status: "delivered", deliveredAt: worker.updatedAt }, "Sent to the worker. Receipt unconfirmed.");
+		const rerun = { ...run, targetSha: "bbb2222", status: "running", verdict: "" };
+		await check("running", rerun, "AO review: queued");
+		await check("running", { ...rerun, startedAt: worker.updatedAt }, "AO review: running");
+		await check("up_to_date", { ...rerun, status: "complete", verdict: "approved" }, "AO review: approved");
+	}, 15000);
+
+	it("loads review facts only for the expanded worker and separates same-number PRs by URL and head", async () => {
+		const url = "https://github.com/acme/payments/pull/7";
+		const other = "https://github.com/acme/store/pull/7";
+		const sessions = Array.from({ length: 100 }, (_, i) => session({
+			id: "worker-" + i,
+			prs: i ? [pr({ number: i, url: "https://github.com/acme/other/pull/" + i })]
+				: [pr({ url, number: 7, review: "review_required" }), pr({ url: other, number: 7 })],
+		}));
+		h.workspaces = [{ ...workspaces()[0]!, sessions }];
+		const run = {
+			sessionId: "worker-0", prUrl: url, status: "complete", targetSha: "abc1234",
+			verdict: "approved", publishState: "published", githubReviewState: "COMMENTED",
+			body: "diff --git a/payments b/payments",
+		};
+		const first = { prNumber: 7, prUrl: url, targetSha: run.targetSha, status: "up_to_date", latestRun: run };
+		const second = { ...first, prUrl: other, targetSha: "def5678", latestRun: { ...run, prUrl: other } };
+		h.get.mockClear().mockResolvedValueOnce({ data: { reviews: [second, first] } });
+		const { container } = renderPage();
+		expect(container.querySelectorAll("[data-session-row]")).toHaveLength(100);
+		expect(h.get).not.toHaveBeenCalled();
+		const row = container.querySelector<HTMLElement>('[data-session-id="worker-0"]')!;
+		const trigger = within(row).getByRole("button", { name: "Review summary · worker-0" });
+		trigger.focus();
+		expect(await screen.findByRole("tooltip")).toHaveTextContent("Review summary · worker-0");
+		await userEvent.keyboard("{Enter}");
+		const dialog = await screen.findByRole("dialog", { name: "Review summary · worker-0" });
+		await within(dialog).findByText("AO review: approved");
+		expect(h.get).toHaveBeenCalledTimes(1);
+		expect(h.get).toHaveBeenCalledWith("/api/v1/sessions/{sessionId}/reviews", { params: { path: { sessionId: "worker-0" } } });
+		expect(within(dialog).getByRole("link", { name: /payments/ }).parentElement).toHaveTextContent("GitHub · Commented");
+		expect(within(dialog).getByRole("link", { name: /store/ }).parentElement).toHaveTextContent("Review pending");
+		expect(dialog).not.toHaveTextContent(/diff --git|GitHub · Approved/);
+		await userEvent.keyboard("{Escape}");
+		expect(trigger).toHaveFocus();
+		h.get.mockResolvedValueOnce({ error: "offline" });
+		await userEvent.keyboard("{Enter}");
+		const reopened = await screen.findByRole("dialog", { name: "Review summary · worker-0" });
+		await within(reopened).findByText("Unknown");
+		expect(reopened).not.toHaveTextContent("AO review: approved");
+	}, 15000);
+
+	it("shows only detected local workers and measured load alongside an offline remote", () => {
+		h.workspaces = [];
+		h.remoteHosts = [{ hostId: "test", label: "Lab machine", status: "offline" }];
+		h.cpu = { cpuMeasured: true, cpuPercent: 23 };
+		h.inventory = {
+			trees: [
+				{ state: "owned", kind: "worker", sessionId: "one" },
+				{ state: "owned", kind: "worker", sessionId: "one" },
+				{ state: "owned", kind: "orchestrator", sessionId: "two" },
+				{ state: "orphan", kind: "worker", sessionId: "three" },
+			],
+			host: { usedBytes: 2 ** 30, totalBytes: 2 ** 33 },
+		};
+		renderPage();
+		const panel = within(screen.getByRole("region", { name: "Hosts" }));
+		expect(panel.getByText("Lab machine").parentElement).toHaveTextContent("Offline");
+		expect(panel.getByText("This computer").parentElement).toHaveTextContent("Connected");
+		expect(panel.getByText("Detected workers").nextElementSibling).toHaveTextContent(/^1$/);
+		expect(panel.getByText("23%")).toBeVisible();
+		expect(panel.getByText("1 GB / 8 GB")).toBeVisible();
+		expect(panel.getByText("Available slots").nextElementSibling).toHaveTextContent("Unknown");
+		expect(panel.getAllByRole("button")).toEqual([panel.getByRole("button", { name: "Connect to a remote host" })]);
+		expect(screen.queryByRole("dialog")).toBeNull();
+	});
+
+	it("keeps incomplete inventory and an unmeasured first CPU sample unknown", () => {
+		h.workspaces = [];
+		h.cpu = { cpuMeasured: false, cpuPercent: 0 };
+		h.inventory = { trees: [{ state: "owned" }], host: { totalBytes: 100 } };
+		renderPage();
+		expect(within(screen.getByRole("region", { name: "Hosts" })).getAllByText("Unknown")).toHaveLength(4);
+	});
+
+	it("does not present cached metrics after a daemon failure", () => {
+		h.workspaces = [];
+		h.daemonState = "error";
+		h.inventory = { trees: [], host: { usedBytes: 0, totalBytes: 1024 } };
+		h.cpu = { cpuMeasured: true, cpuPercent: 10 };
+		renderPage();
+		expect(within(screen.getByRole("region", { name: "Hosts" })).getAllByText("Unknown")).toHaveLength(5);
+	});
+
 	it("groups sessions under project bands with worktree totals and a cleanup action", () => {
 		h.workspaces = workspaces();
 		h.worktrees = worktrees();
 		renderPage();
 
+		expect(screen.queryByRole("region", { name: "Hosts" })).toBeNull();
 		expect(screen.getByText("beamcraft")).toBeInTheDocument();
 		expect(screen.getByText("note-tauri")).toBeInTheDocument();
 		expect(screen.getByText("10 KB · 1 to reclaim")).toBeInTheDocument();
@@ -266,31 +399,148 @@ describe("OverviewPage", () => {
 		expect(screen.getByText("No sessions.")).toBeInTheDocument();
 	});
 
-	it("renders the lifecycle stage and merge gate per session row", () => {
+	it("shows the worker state and leaves PR details on the accessible link (#511)", async () => {
 		h.workspaces = workspaces();
-		h.worktrees = worktrees();
+		const worker = h.workspaces[0].sessions.find((item) => item.id === "s-gate-open")!;
+		worker.activity = { state: "active", lastActivityAt: "" };
 		renderPage();
+		const row = screen.getByRole("button", { name: "gate open" }).closest("div")!;
+		expect(row).toHaveTextContent("Working");
+		expect(row).not.toHaveTextContent("Ready");
+		const link = within(row).getByRole("link", { name: "PR #1 · Ready · Gate open" });
+		expect(link).toHaveAttribute("href", worker.prs[0].url);
+		link.focus();
+		expect(await screen.findByRole("tooltip")).toHaveTextContent("PR #1 · Ready · Gate open");
+		expect(screen.getByRole("link", { name: /PR #2 .*Checks running/ })).toBeInTheDocument();
+		expect(screen.getByRole("link", { name: /PR #3 .*Changes requested/ })).toBeInTheDocument();
+		expect(screen.getByRole("link", { name: /PR #4 .*Closed without merge/ })).toBeInTheDocument();
+		expect(screen.getByRole("link", { name: /PR #5/ })).not.toHaveAccessibleName(/Blocked by provider/);
+		expect(screen.getByRole("link", { name: "PR #6 · Merged" })).toBeInTheDocument();
+		expect(screen.getByTestId("overview-running-count")).toHaveTextContent("Running (2)");
+	});
 
-		// Stages from kanbanColumn/status: building → Working, ready → Ready,
-		// provisioning → Spawning; a merged PR reads as Merged, and the one
-		// archive-column survivor (closed PR, not terminated) stays Archive.
-		expect(screen.getByText("Spawning")).toBeInTheDocument();
-		expect(screen.getAllByText("Working").length).toBeGreaterThan(0);
-		expect(screen.getAllByText("Ready").length).toBeGreaterThan(0);
-		expect(screen.getAllByText("Merged").length).toBeGreaterThan(0);
-		expect(screen.getAllByText("Archive").length).toBeGreaterThanOrEqual(1);
+	it.each([
+		["pending", "Waiting for CI"],
+		["passing", "CI · Passing"],
+		["failing", "CI · Failing"],
+		["cancelled", "CI · Cancelled"],
+	] as const)("shows a verified watch separately from PR status (%s)", (state, label) => {
+		const url = "https://github.com/acme/app/actions/runs/123";
+		const prUrl = "https://github.com/acme/app/pull/912";
+		const since = "2026-12-26T01:02:03Z";
+		const gate = "https://github.com/acme/app/pull/911";
+		h.workspaces = [{ ...workspaces()[0], sessions: [session({
+			id: "worker-7", status: "ci_failed",
+			stackMergeGateUrl: state === "pending" ? gate : undefined,
+			prs: [pr({ number: 911, url: gate }), pr({ number: 912, url: prUrl, ci: "failing" })],
+			watchedCI: { state, name: "stand", headSha: "abc123", url, prUrl, since },
+		})] }];
+		renderPage();
+		const counts = within(screen.getByTestId("overview-worker-counts"));
+		expect(counts.getByText(state === "pending" ? "Waiting for QA / CI (1)" : "Idle (1)")).toBeInTheDocument();
+		expect(screen.getByRole("link", { name: [label, "stand", "worker-7", "abc123", since].join(" · ") })).toHaveAttribute("href", url);
+		if (state === "pending") expect(screen.getByRole("link", { name: "Merge gate #911" })).toHaveAttribute("href", gate);
+	});
 
-		// Merge gate: open only when the PR facts allow a merge; a closed PR
-		// shows the split-archive phrase, and unknown CI (cancelled checks on
-		// the fork) renders no verdict instead of a false provider-block.
-		expect(screen.getAllByText("Gate open").length).toBeGreaterThanOrEqual(1);
-		expect(screen.getByText("Checks running")).toBeInTheDocument();
-		expect(screen.getByText("Changes requested")).toBeInTheDocument();
-		expect(screen.getByText("Closed without merge")).toBeInTheDocument();
-		expect(screen.getByText("#1")).toBeInTheDocument();
-		const unknownCiRow = screen.getByRole("button", { name: "cancelled checks" }).closest("div")!;
-		expect(unknownCiRow.textContent).toContain("#5");
-		expect(unknownCiRow.textContent).not.toContain("Blocked by provider");
+	it("partitions seven workers and clears waits on the next snapshot (#511)", async () => {
+		const user = userEvent.setup();
+		const now = "2026-12-26T01:02:03Z";
+		const activity = (state: NonNullable<WorkspaceSession["activity"]>["state"]) => ({ state, lastActivityAt: now });
+		const workers = [
+			session({ id: "running", activity: activity("active"), kanbanColumn: "ready", prs: [pr({ number: 884, url: "https://example.org/pull/884" })] }),
+			session({ id: "gate", activity: activity("blocked"), status: "needs_input" }),
+			session({
+				id: "test", status: "ci_failed",
+				stackMergeGateUrl: "https://example.org/pull/911",
+				prs: [pr({ number: 911, url: "https://example.org/pull/911" }), pr({ number: 912, url: "https://example.org/pull/912", ci: "failing" })],
+				qaWait: { runId: "pass-1", qaSessionId: "tester", prUrl: "https://example.org/pull/912", prNumber: 912, startedAt: now },
+			}),
+			session({ id: "quota", activity: activity("waiting_input"), turnFailure: { at: now, reason: "usage_limit", source: "hook", status: "identified" } }),
+			session({ id: "idle", prs: [pr({ number: 3, url: "https://example.org/pull/3", ci: "pending" })] }),
+			session({ id: "unavailable", statusReadiness: "unavailable", activity: activity("active") }),
+			session({ id: "finished", activity: activity("exited") }),
+			session({ id: "archived", isTerminated: true }),
+			session({ id: "orch", kind: "orchestrator", activity: activity("active") }),
+		];
+		h.workspaces = [{ ...workspaces()[0], sessions: workers }];
+		renderPage();
+		const counts = within(screen.getByTestId("overview-worker-counts"));
+		for (const text of ["Running (1)", "Waiting (3)", "Waiting for gate (1)", "Waiting for QA / CI (1)", "Waiting for quota (1)", "Idle (1)", "Unknown (1)", "Exited (1)"]) {
+			expect(counts.getByText(text)).toBeInTheDocument();
+		}
+		expect(screen.getByRole("button", { name: "idle" }).closest("div")).toHaveTextContent("Idle");
+		expect(screen.getByRole("link", { name: "Merge gate #911" })).toHaveAttribute("href", "https://example.org/pull/911");
+		fireEvent.click(screen.getByRole("button", { name: /Waiting for QA #912/ }));
+		expect(h.navigate).toHaveBeenCalledWith(expect.objectContaining({ params: { projectId: "proj-beam", sessionId: "tester" } }));
+		const filter = async (label: string) => {
+			await user.click(screen.getByRole("combobox", { name: "Status" }));
+			await user.click(screen.getByRole("option", { name: label }));
+		};
+		await filter("Waiting");
+		expect(document.querySelectorAll("[data-session-row]")).toHaveLength(3);
+		expect(counts.getByText("Running (0)")).toBeInTheDocument();
+		h.workspaces = [{
+			...h.workspaces[0],
+			sessions: workers.map((item) => item.id === "test" ? { ...item, qaWait: undefined } : item),
+		}];
+		await filter("Waiting for gate");
+		expect(counts.getByText("Waiting for gate (2)")).toBeInTheDocument();
+		expect(screen.getByRole("button", { name: "test" }).closest("div")).toHaveTextContent("Waiting for gate");
+		h.workspaces = [{
+			...h.workspaces[0],
+			sessions: workers.map((item) => ["gate", "test", "running"].includes(item.id)
+				? { ...item, activity: activity("idle"), status: "idle" as const, qaWait: undefined, stackMergeGateUrl: undefined }
+				: item),
+		}];
+		await filter("All");
+		expect(counts.getByText("Waiting (1)")).toBeInTheDocument();
+		expect(counts.getByText("Idle (4)")).toBeInTheDocument();
+		expect(counts.getByText("Running (0)")).toBeInTheDocument();
+		expect(screen.queryByRole("button", { name: /Waiting for QA #912/ })).not.toBeInTheDocument();
+		expect(screen.getByRole("link", { name: /PR #884 · Ready/ })).toBeInTheDocument();
+	});
+
+	it("shows a confirmed unclassified failure without overriding live work or confirmed waits", () => {
+		const now = "2026-12-26T01:02:03Z";
+		const activity = (state: NonNullable<WorkspaceSession["activity"]>["state"]) => ({ state, lastActivityAt: now });
+		h.workspaces = [{ ...workspaces()[0], sessions: [
+			session({ id: "failed", status: "unknown_error", displayStatus: "Awaiting PR" }),
+			session({ id: "failed-no-activity", status: "unknown_error", activity: undefined }),
+			session({ id: "working", status: "unknown_error", activity: activity("active") }),
+			session({ id: "gated", status: "unknown_error", activity: activity("blocked") }),
+			session({ id: "quota", status: "unknown_error", activity: activity("waiting_input"), turnFailure: { at: now, reason: "usage_limit", source: "hook", status: "identified" } }),
+			session({ id: "unavailable", status: "unknown_error", statusReadiness: "unavailable" }),
+		] }];
+		renderPage();
+		const row = (id: string) => screen.getByRole("button", { name: id }).closest("[data-session-row]")!;
+		expect(row("failed")).toHaveTextContent("Unknown error");
+		expect(row("failed-no-activity")).toHaveTextContent("Unknown error");
+		expect(row("failed")).not.toHaveTextContent("Awaiting PR");
+		expect(row("working")).toHaveTextContent("Working");
+		expect(row("gated")).toHaveTextContent("Waiting for gate");
+		expect(row("quota")).toHaveTextContent("Waiting for quota");
+		expect(row("unavailable")).not.toHaveTextContent("Unknown error");
+		const counts = within(screen.getByTestId("overview-worker-counts"));
+		expect(counts.getByText("Waiting (4)")).toBeInTheDocument();
+		expect(counts.getByText("Idle (0)")).toBeInTheDocument();
+	});
+
+	it("does not infer a wait from pending CI, a past refusal, or missing QA data", () => {
+		const now = "2026-12-26T01:02:03Z";
+		h.workspaces = [{
+			...workspaces()[0],
+			sessions: [
+				session({ id: "qa-unavailable", qaWaitUnavailable: true }),
+				session({ id: "no-activity", activity: undefined }),
+				session({ id: "recovered", turnFailure: { at: now, reason: "rate_limit", source: "hook", status: "identified" } }),
+				session({ id: "pending", prs: [pr({ number: 2, url: "https://example.org/pull/2", ci: "pending" })] }),
+			],
+		}];
+		renderPage();
+		const counts = within(screen.getByTestId("overview-worker-counts"));
+		expect(counts.getByText("Unknown (2)")).toBeInTheDocument();
+		expect(counts.getByText("Idle (2)")).toBeInTheDocument();
+		expect(counts.getByText("Waiting (0)")).toBeInTheDocument();
 	});
 
 	it("shows an idle orchestrator as Idle, not Building, in the Stage column (#355)", () => {
@@ -313,19 +563,18 @@ describe("OverviewPage", () => {
 		expect(row.textContent).not.toContain("Building");
 	});
 
-	it("keeps Building for sessions with real delivery facts and Spawning for provisioning", () => {
+	it("keeps idle workers idle even with PR facts and shows Spawning for provisioning", () => {
 		h.workspaces = workspaces();
 		h.worktrees = worktrees();
 		renderPage();
 
-		// A worker with a PR still shows its lane; the running check row stays
-		// in its delivery lane; only a real in-flight start says Spawning.
 		const checksRow = screen.getByRole("button", { name: "cancelled checks" }).closest("div")!;
-		expect(checksRow.textContent).toContain("Building");
+		expect(checksRow.textContent).toContain("Idle");
 		expect(screen.getByText("Spawning")).toBeInTheDocument();
 		// A PR-less worker executing a turn says Working, not Building.
 		const idleRow = screen.getByRole("button", { name: "executing worker" }).closest("div")!;
 		expect(idleRow.textContent).toContain("Working");
+		expect(within(idleRow).queryByRole("link")).toBeNull();
 		expect(idleRow.textContent).not.toContain("Building");
 	});
 
@@ -433,17 +682,80 @@ describe("OverviewPage", () => {
 		expect(screen.queryByTestId("overview-archived-count")).not.toBeInTheDocument();
 	});
 
-	it("treats an Exited status filter as an explicit request for archived rows", async () => {
-		const user = userEvent.setup();
-		h.workspaces = workspaces();
-		h.worktrees = worktrees();
+	it("keeps the linked PR stage separate from the session lane", () => {
+		h.workspaces = [{ ...workspaces()[0], sessions: [session({
+			id: "stack", kanbanColumn: "ready",
+			prs: [
+				pr({ number: 7, url: "https://github.com/acme/a/pull/7", ci: "failing", kanbanColumn: "validating" }),
+				pr({ number: 8, url: "https://github.com/acme/a/pull/8", kanbanColumn: "ready" }),
+			],
+		})] }];
 		renderPage();
+		const link = screen.getByRole("link");
+		expect(link).toHaveAttribute("href", "https://github.com/acme/a/pull/7");
+		expect(link).toHaveAccessibleName("PR #7 · Validating · CI failing");
+	});
 
+	it.each(["a", "b"])("attributes QA only to the matching repository (%s)", (repo) => {
+		const url = "https://github.com/acme/a/pull/7";
+		h.workspaces = [{ ...workspaces()[0], sessions: [session({
+			id: "two-repos", kanbanColumn: "ready",
+			prs: [pr({ number: 7, url, kanbanColumn: "ready" }), pr({ number: 7, url: "https://github.com/acme/b/pull/7" })],
+			qaWait: { runId: "run", qaSessionId: "tester", prNumber: 7, prUrl: `https://github.com/acme/${repo}/pull/7`, startedAt: "2026-12-26T01:02:03Z" },
+		})] }];
+		renderPage();
+		const link = screen.getByRole("link");
+		expect(link).toHaveAttribute("href", url);
+		expect(link).toHaveAccessibleName(repo === "a" ? "PR #7 · Ready · Waiting for QA" : "PR #7 · Ready · Gate open");
+	});
+
+	it("keeps Exited rows aligned with the count even when showing archives", async () => {
+		const user = userEvent.setup();
+		h.workspaces = [{ ...workspaces()[0], sessions: [
+			session({ id: "finished", activity: { state: "exited", lastActivityAt: "" } }),
+			session({ id: "archived", isTerminated: true }),
+		] }];
+		renderPage();
+		await user.click(screen.getByRole("button", { name: "Show archived" }));
+		expect(screen.getByRole("button", { name: "archived" })).toBeInTheDocument();
 		await user.click(screen.getByRole("combobox", { name: "Status" }));
 		await user.click(screen.getByRole("option", { name: "Exited" }));
+		expect(screen.getByText("Exited (1)")).toBeInTheDocument();
+		expect(screen.getByRole("button", { name: "finished" })).toBeInTheDocument();
+		expect(document.querySelectorAll("[data-session-row]")).toHaveLength(1);
+	});
 
-		expect(screen.getByRole("button", { name: "stale review" })).toBeInTheDocument();
-		expect(screen.queryByTestId("overview-archived-count")).not.toBeInTheDocument();
+	it("opens saved reports without confusing retirement, uncertainty or a missing recipient with acceptance", async () => {
+		h.workspaces = workspaces().slice(0, 1);
+		const reasons = [
+			"superseded by a newer prompt to this session",
+			"source session terminated before delivery",
+			"project has no active orchestrator",
+			"report delivery outcome unknown: awaiting acceptance from orch",
+			"",
+		];
+		const reports = reasons.map((lastError, i) => ({
+			id: "rpt_" + i, sessionId: "worker-" + i, projectId: "proj-beam", createdAt: "2026-12-01T10:00:00Z",
+			deliveryState: ["stale", "stale", "pending", "stale", "acknowledged"][i],
+			recipientSessionId: i === 2 ? undefined : "original-orch",
+			deliveryAttempts: i === 2 ? undefined : 1, lastError, note: "Saved text " + i,
+		}));
+		h.get.mockResolvedValueOnce({ data: { reports } });
+		renderPage();
+		await userEvent.click(screen.getByRole("button", { name: "Worker reports" }));
+		const dialog = within(await screen.findByRole("dialog"));
+		await dialog.findByText(/No active orchestrator/);
+		expect(h.get).toHaveBeenCalledWith("/api/v1/reports", { params: { query: { projectId: "proj-beam" } } });
+		expect(dialog.getByText(/No active orchestrator/)).toHaveTextContent("Attempts 0");
+		expect(dialog.getAllByText(/Ended without confirmation/)).toHaveLength(3);
+		expect(dialog.getAllByText(/Confirmed/)).toHaveLength(1);
+		for (const [i, reason] of reasons.entries()) {
+			const summary = dialog.getByText(new RegExp("worker-" + i));
+			expect(summary).toHaveTextContent(i === 2 ? "→ —" : "→ original-orch");
+			if (reason) expect(summary).toHaveTextContent(reason);
+			await userEvent.click(summary);
+			expect(dialog.getByText("Saved text " + i)).toBeVisible();
+		}
 	});
 
 	it("shows undelivered counters from the delivery journal", () => {
@@ -504,19 +816,17 @@ describe("OverviewPage", () => {
 		h.worktrees = worktrees();
 		renderPage();
 
-		// Two live agents in the fixture: the executing worker and the project
-		// orchestrator. The counter reads the same before and after the toggle,
-		// so it always answers "how many sessions are executing right now".
-		expect(screen.getByTestId("overview-running-count").textContent).toBe("Running (2)");
+		// The active orchestrator is not a worker.
+		expect(screen.getByTestId("overview-running-count").textContent).toBe("Running (1)");
 
 		await user.click(screen.getByRole("button", { name: "Running" }));
 
 		expect(screen.getByRole("button", { name: "executing worker" })).toBeInTheDocument();
-		expect(screen.getByRole("button", { name: "orchestrator" })).toBeInTheDocument();
+		expect(screen.queryByRole("button", { name: "orchestrator" })).not.toBeInTheDocument();
 		expect(screen.queryByRole("button", { name: "gate open" })).not.toBeInTheDocument();
 		expect(screen.queryByRole("button", { name: "needs you" })).not.toBeInTheDocument();
 		expect(screen.queryByRole("button", { name: "merged worker" })).not.toBeInTheDocument();
-		expect(screen.getByTestId("overview-running-count").textContent).toBe("Running (2)");
+		expect(screen.getByTestId("overview-running-count").textContent).toBe("Running (1)");
 		expect(screen.getByText("beamcraft")).toBeInTheDocument();
 	});
 
@@ -535,10 +845,10 @@ describe("OverviewPage", () => {
 		expect(screen.queryByRole("button", { name: "old worker" })).not.toBeInTheDocument();
 		expect(screen.queryByRole("button", { name: "stale review" })).not.toBeInTheDocument();
 		expect(screen.queryByRole("button", { name: "archive with pr" })).not.toBeInTheDocument();
-		expect(screen.getByTestId("overview-running-count").textContent).toBe("Running (2)");
+		expect(screen.getByTestId("overview-running-count").textContent).toBe("Running (1)");
 	});
 
-	it("passes an orchestrator through Running only while its agent is live", async () => {
+	it("excludes an idle orchestrator from Running", async () => {
 		const user = userEvent.setup();
 		const spaces = workspaces();
 		for (const project of spaces) {

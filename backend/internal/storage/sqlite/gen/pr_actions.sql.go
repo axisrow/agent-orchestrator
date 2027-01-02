@@ -17,23 +17,29 @@ SET pr_state = 'merged',
     is_draft = FALSE,
     is_merged = TRUE,
     is_closed = FALSE,
-    merge_commit_sha = ?,
-    state_changed_at = ?,
-    updated_at = ?,
-    observed_at = ?
-WHERE url = ?
+    head_sha = ?1,
+    merged_at_provider = COALESCE(?2, merged_at_provider),
+    merge_commit_sha = ?3,
+    state_changed_at = ?4,
+    updated_at = ?5,
+    observed_at = ?6
+WHERE url = ?7
 `
 
 type MarkPRMergedParams struct {
-	MergeCommitSha string
-	StateChangedAt sql.NullTime
-	UpdatedAt      time.Time
-	ObservedAt     sql.NullTime
-	URL            string
+	HeadSha          string
+	MergedAtProvider sql.NullTime
+	MergeCommitSha   string
+	StateChangedAt   sql.NullTime
+	UpdatedAt        time.Time
+	ObservedAt       sql.NullTime
+	URL              string
 }
 
 func (q *Queries) MarkPRMerged(ctx context.Context, arg MarkPRMergedParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, markPRMerged,
+		arg.HeadSha,
+		arg.MergedAtProvider,
 		arg.MergeCommitSha,
 		arg.StateChangedAt,
 		arg.UpdatedAt,

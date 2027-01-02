@@ -462,6 +462,19 @@ func (m *Provider) FindOpenPRsByBaseBranch(ctx context.Context, repo ports.SCMRe
 	return lister.FindOpenPRsByBaseBranch(ctx, repo, base)
 }
 
+// MarkPullRequestReadyForReview dispatches only to providers supporting draft promotion.
+func (m *Provider) MarkPullRequestReadyForReview(ctx context.Context, pr ports.SCMPRRef, expectedHead string) error {
+	p, err := m.resolve(pr.Repo.Provider)
+	if err != nil {
+		return err
+	}
+	marker, ok := p.(ports.SCMReadyMarker)
+	if !ok {
+		return ports.ErrSCMUnsupported
+	}
+	return marker.MarkPullRequestReadyForReview(ctx, pr, expectedHead)
+}
+
 func (m *Provider) reviewSource(ref ports.SCMPRRef) (ports.SCMReviewSource, error) {
 	p, err := m.resolve(ref.Repo.Provider)
 	if err != nil {

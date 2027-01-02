@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
@@ -19,11 +19,30 @@ import (
 func (q *standaloneQueue) standaloneSettings(ctx context.Context, ref ports.SCMPRRef, projectID string) (domain.AgentConfig, error) {
 	reviewer := domain.ReviewerConfig{Harness: domain.ReviewerClaudeCode}
 	if projectID == "" {
-		data, err := os.ReadFile(filepath.Join(q.dir, "review-defaults.json"))
-		if err == nil {
-			err = json.Unmarshal(data, &reviewer)
+		root, err := os.OpenRoot(q.dir)
+		if err != nil {
+			return domain.AgentConfig{}, fmt.Errorf("%w: cannot read standalone review defaults", ErrInvalid)
 		}
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		defer func() { _ = root.Close() }()
+		if info, err := root.Lstat("review-defaults.json"); err == nil {
+			if !info.Mode().IsRegular() || info.Size() > 65536 {
+				return domain.AgentConfig{}, fmt.Errorf("%w: cannot read review-defaults.json", ErrInvalid)
+			}
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return domain.AgentConfig{}, fmt.Errorf("%w: cannot read review-defaults.json", ErrInvalid)
+		}
+		file, err := root.Open("review-defaults.json")
+		if err == nil {
+			defer func() { _ = file.Close() }()
+			info, statErr := file.Stat()
+			if statErr != nil || !info.Mode().IsRegular() || info.Size() > 65536 {
+				return domain.AgentConfig{}, fmt.Errorf("%w: cannot read review-defaults.json", ErrInvalid)
+			}
+			data, readErr := io.ReadAll(io.LimitReader(file, 65537))
+			if readErr != nil || len(data) > 65536 || json.Unmarshal(data, &reviewer) != nil {
+				return domain.AgentConfig{}, fmt.Errorf("%w: cannot read review-defaults.json", ErrInvalid)
+			}
+		} else if !errors.Is(err, fs.ErrNotExist) {
 			return domain.AgentConfig{}, fmt.Errorf("%w: cannot read review-defaults.json", ErrInvalid)
 		}
 	} else {
@@ -42,9 +61,11 @@ func (q *standaloneQueue) standaloneSettings(ctx context.Context, ref ports.SCMP
 		reviewer = p.Config.Reviewers[0]
 	}
 	cfg := domain.AgentConfig{Model: reviewer.AgentConfig.Model, Effort: reviewer.AgentConfig.Effort}
-	if reviewer.Harness != domain.ReviewerClaudeCode || reviewer.Provider != "" || strings.HasPrefix(cfg.Model, "-") || strings.HasPrefix(cfg.Effort, "-") ||
-		strings.ContainsAny(cfg.Model+cfg.Effort, "\x00 \n\r\t") {
-		return domain.AgentConfig{}, fmt.Errorf("%w: standalone review requires Claude Code model and effort settings without a provider override", ErrInvalid)
+	if reviewer.Harness != domain.ReviewerClaudeCode || reviewer.Provider != "" {
+		return domain.AgentConfig{}, fmt.Errorf("%w: standalone review requires Claude Code preferences without a provider override", ErrInvalid)
+	}
+	if err := domain.ValidateStandaloneReviewPreferences(cfg.Model, cfg.Effort); err != nil {
+		return domain.AgentConfig{}, fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
 	return cfg, nil
 }

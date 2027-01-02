@@ -24,7 +24,12 @@ import (
 // poll errors other than context.Canceled are logged via logger with name as a
 // prefix, e.g. name="scm observer" -> "scm observer: initial poll failed".
 func StartPollLoop(ctx context.Context, tick time.Duration, poll func(context.Context) error, logger *slog.Logger, name string) <-chan struct{} {
-	return StartTriggeredPollLoop(ctx, tick, nil, poll, logger, name)
+	return StartStaggeredTriggeredPollLoop(ctx, tick, 0, nil, poll, logger, name)
+}
+
+// StartStaggeredPollLoop is StartPollLoop with initialOffset added before the first periodic tick.
+func StartStaggeredPollLoop(ctx context.Context, tick, initialOffset time.Duration, poll func(context.Context) error, logger *slog.Logger, name string) <-chan struct{} {
+	return StartStaggeredTriggeredPollLoop(ctx, tick, initialOffset, nil, poll, logger, name)
 }
 
 // StartTriggeredPollLoop is StartPollLoop that also polls as soon as trigger
@@ -32,6 +37,11 @@ func StartPollLoop(ctx context.Context, tick time.Duration, poll func(context.Co
 // the next tick. A trigger arriving mid-poll runs one more poll right after it.
 // A nil trigger never fires.
 func StartTriggeredPollLoop(ctx context.Context, tick time.Duration, trigger <-chan struct{}, poll func(context.Context) error, logger *slog.Logger, name string) <-chan struct{} {
+	return StartStaggeredTriggeredPollLoop(ctx, tick, 0, trigger, poll, logger, name)
+}
+
+// StartStaggeredTriggeredPollLoop is StartTriggeredPollLoop with initialOffset added before the first periodic tick.
+func StartStaggeredTriggeredPollLoop(ctx context.Context, tick, initialOffset time.Duration, trigger <-chan struct{}, poll func(context.Context) error, logger *slog.Logger, name string) <-chan struct{} {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -41,13 +51,30 @@ func StartTriggeredPollLoop(ctx context.Context, tick time.Duration, trigger <-c
 		if err := poll(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			logger.Error(name+": initial poll failed", "err", err)
 		}
-		t := time.NewTicker(tick)
-		defer t.Stop()
+		firstWait := tick
+		if initialOffset > 0 {
+			firstWait += initialOffset
+		}
+		if tick <= 0 {
+			panic("non-positive interval for observer poll loop")
+		}
+		next := time.Now().Add(firstWait)
+		timer := time.NewTimer(time.Until(next))
+		defer timer.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-t.C:
+			case <-timer.C:
+				// Keep the periodic phase anchored even when a poll runs long.
+				// Like a ticker, drop elapsed ticks rather than drifting or
+				// queueing each missed poll.
+				now := time.Now()
+				next = next.Add(tick)
+				if !next.After(now) {
+					next = now.Add(tick - now.Sub(next)%tick)
+				}
+				timer.Reset(time.Until(next))
 			case <-trigger:
 			}
 			if err := poll(ctx); err != nil && !errors.Is(err, context.Canceled) {

@@ -22,6 +22,54 @@ AO's review is internal. An AO approval is not a GitHub approval: it does not
 satisfy required or independent-account reviews or branch protection, and it
 does not authorize merging.
 
+## Monitoring worker, reviewer and CI independently
+
+An idle worker is not necessarily stuck. The sidebar timer measures the worker's
+last activity, not the native reviewer's progress. For a PR, inspect
+`ao session get <worker> --json`, `ao review ls <worker> --json` and the SCM/CI
+state on the exact current head. A reviewer can be active while its worker
+waits; CI can be running or awaiting a receipt at the same time. Show the
+separate elapsed times, reason for waiting, responsible party and next action.
+Do not start a duplicate worker or review just because one timer is old. When
+both parties are idle, check whether a permission, user decision, delivery
+acknowledgement, or external gate is actually outstanding.
+
+### Proposed adaptive watchdog contract (issues #596 and #612)
+
+This is the intended monitoring policy, not a claim that AO already implements
+an adaptive p95 detector.
+
+- **Measure progress gaps, not session age.** Use meaningful progress such as
+  new commits or diffs, completed tests, distinct tool results, active reviewer
+  results and exact-head CI events. Track independent timestamps for worker,
+  reviewer and external gate. Token consumption, repeated tool calls and
+  cosmetic UI activity alone do not prove progress.
+- **Learn the normal gap.** The simplest candidate is the empirical p95 of
+  recent progress gaps in successful comparable operations, stratified by
+  user, project, operation/role and harness when sample sizes permit. Require
+  a minimum useful sample (for example 20); fall back to a documented broader
+  comparable cohort or report insufficient data. Explicit user policies and
+  known deadlines take priority. Do not mix model, CI and human-wait times.
+  Exclude paused, scheduled, quota Retry-After, required permission and
+  unavailable-provider periods. Do not learn pathological stalls as normal.
+- **Above p95 is a diagnostic signal, not a kill timeout.** A user's normal
+  workflow may contain productive 12-hour jobs. Check whether meaningful
+  progress continues and whether another gate is working; show elapsed gap,
+  threshold, reason and responsibility. Repeated identical calls/results,
+  errors or A-B-A transitions without progress corroborate a cycle. One
+  diagnostic incident per signature; recheck on meaningful change or bounded
+  backoff rather than notification storms.
+- **Act on the cause.** Route to the existing capable owner; if that session
+  cannot act, make the capability or approval blocker explicit. Never
+  automatically elevate permissions, launch another worker or terminate
+  solely because p95 was exceeded. For new pathological patterns, deduplicate
+  an incident and verify a source-code fix with a regression test.
+- **Acceptance:** productive 12-hour job; idle worker with live reviewer;
+  both idle awaiting a human; above-p95 repeated failure; cold start;
+  head changes; daemon restart; different users with different normal times.
+  Preserve timestamps and avoid duplicate alerts. Reuse existing lifecycle
+  events and loop/stall detection rather than adding a second monitoring stack.
+
 ## Syntax
 
 ```
@@ -39,45 +87,83 @@ The review loop can be inspected, submitted, cancelled, or triggered again.
 ```bash
 ao review standalone https://github.com/acme/widgets/pull/42
 ao review standalone --json
+ao review standalone https://github.com/acme/widgets/pull/42 --project PROJECT_ID
 ```
 
-With a full GitHub URL, this requests one independent review and GitHub
-publication. The equivalent command is `ao review pr <url> --mode standalone`.
-Omit the URL to see saved jobs, or expand **Standalone PR reviews** on Home or in Overview.
-The daemon sends the exact base-to-head diff to Claude Code using its
-`ANTHROPIC_API_KEY`. Use only for repositories authorized for this provider.
-The reviewer runs without tools in an empty temporary directory. Missing
+With a full GitHub URL, this requests one independent review. The AO daemon
+posts the verdict, summary, findings and both commit SHAs in one ordinary PR
+conversation comment, including on your own PRs. This does not submit a formal
+GitHub approval or change request. Use `ao review pr <url> --mode standalone`
+for the same behavior.
+Omit the URL to see saved jobs, or expand **Standalone PR reviews** in Home or Overview.
+The daemon may read model and effort preferences from its local
+`review-defaults.json`. To explicitly use the reviewer preferences of an already
+registered active project matching the PR repository, pass `--project PROJECT_ID`
+(or the optional project field in the review form). This copies model/effort only;
+it does not use a project checkout, credentials, permissions, sessions, or create
+a project. An explicit override is not supported for AO Mate pilot commands.
+A daemon without the project-specific request route refuses rather than silently
+using defaults.
+AO launches its regular read-only Claude Code reviewer with the existing
+Z.AI Coding Plan sign-in. No project, worker, or additional key
+is required. Only request reviews for repositories authorized for this provider.
+The reviewer gets the exact base-to-head diff in a private directory. Missing
 patches, comparisons with 300 or more files, and diffs exceeding 256 KiB
 block review. Set `AO_STANDALONE_REVIEW_CAPACITY` on the daemon to limit
 concurrent jobs (default 2, maximum 32).
 
-The URL alone works without a registered project or local repository. AO uses
-existing GitHub credentials to verify the PR number and owning repository,
-then fetches the PR ref and exact base commit into a private, temporary
-checkout. It checks both SHAs again and removes the checkout before the
-reviewer sees the provider diff. A changed revision or failed checkout
-blocks the job. No local origin, project setup or branch is used.
+Standalone review requires isolation on Debian Linux amd64. Set
+`AO_STANDALONE_REVIEW_SANDBOX=bwrap` on the **daemon** before startup.
+It requires bubblewrap with unprivileged user namespaces, systemd socket
+utilities, a native Claude Code binary and an existing paired Z.AI Coding
+Plan gateway login for `https://api.z.ai/api/anthropic`. AO checks the
+configuration before queuing and again at launch. A missing or unsupported
+setting or an unavailable sandbox blocks the request. There is no unconfined
+retry. Reviewing a worker session does not require this setting.
 
-To set reviewer defaults, put the following optional JSON in
-`$AO_DATA_DIR/review-defaults.json` (normally `~/.ao/data/review-defaults.json`):
+On macOS, open **Overview → Standalone PR reviews** and select an already
+connected, trusted HTTPS host before entering the URL. Both the desktop
+and host need a version of AO that reports the isolation setting. The host
+must meet the Linux requirements above and have its own existing Claude
+Code and GitHub access. The desktop sends the PR URL using the paired AO
+connection. The selected host owns the queue, reviewer and publication.
+For CLI use, run the same command on that host.
 
-```json
-{"harness":"claude-code","agentConfig":{"model":"sonnet","effort":"high"}}
-```
+AO has no supported local sandbox for the full Claude Code process on
+macOS. Without a compatible host, standalone launch stays blocked.
+Disconnecting never moves a request to another host. Reconnect to the
+same host to check an in-flight review before resubmitting.
 
-With no file, Claude Code chooses its defaults. Use `--project <id>` or the
-optional project ID in the form to take the first configured reviewer from an
-active project whose canonical repository matches the URL. The registered
-origin is checked only if no canonical repository is configured. Only Claude
-Code model and effort are applied. Provider overrides and other harnesses
-are unsupported. The saved job pins these settings. A conflicting request
-for the same revision is blocked to prevent a duplicate publication.
+The isolated reviewer has a fresh home and private PID and network
+namespaces. Its two local connections carry the current run's submit and
+TLS to the fixed model destination. Only the daemon publishes. The reviewer
+and its descendants can see the native model credential. Use a trusted
+Claude Code installation and a host approved for this provider.
 
-Results describe the saved revisions. Resubmit the URL to check the current
-head and base, retry an interrupted run, or reconcile an uncertain publication.
-An uncertain write is never automatically repeated. Check GitHub for its
-run marker if the outcome remains unknown. GitHub may accept only a comment
-for self-review. Check the GitHub state separately from AO's verdict.
+The isolated launch sets Claude Code's permission mode to `default` so the
+fresh profile can use AO's permission hooks without interactive auto-mode
+consent. To request native reasoning effort, set `CLAUDE_CODE_EFFORT_LEVEL`
+on the daemon (`low`, `medium`, `high`, `xhigh` or `max`). If unset, Claude
+chooses the level. Provider support varies by model.
+
+For a stalled review, check the daemon's reviewer auth probe, terminal
+creation, sandbox progress and submit acceptance. `configured` indicates
+local credentials. `relay_dials` counts outbound TCP attempts and
+`relay_connected` counts successful connections. Neither verifies an API
+response or the effort applied by the provider. A missing supervisor
+snapshot is reported as `sandbox=unobserved`. After an exit or timeout,
+`ao review standalone --json` includes the last available progress in the
+job's problem description.
+
+If sign-in is required, reconnect GitHub on the machine running AO
+(`gh auth login`) or sign in to Claude Code in AO as directed, then resubmit
+the URL. If GitHub denied the comment, check the account's permission to comment.
+Resubmitting the same head and base reuses the saved verdict without a model
+call. After an uncertain response, AO uses GitHub's GraphQL viewer to verify
+the current account or bot. The author's ID and login, full comment and run
+marker must match. If verification fails, the outcome remains uncertain and
+resubmitting checks again without posting. Check `ao review standalone` for
+the link or error.
 
 Approval ends the job. A claim alone cannot prove which session originally
 implemented the change. When routing is blocked, verify the original AO or

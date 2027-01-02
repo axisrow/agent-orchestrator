@@ -77,9 +77,9 @@ type chatViewService interface {
 	SetChatView(context.Context, domain.SessionID, string, bool) error
 }
 
-// ConversationsController owns the Chat routes for a session.
+// ConversationsController owns the Chat routes and the explicit Stop turn route.
 //
-// Every route dispatches from the session's persisted mode inside the service, so
+// Chat routes dispatch from the session's persisted mode inside the service, so
 // a client cannot reach the Chat path for a session that was created in TUI mode
 // even by calling these URLs directly. UI visibility is not the boundary.
 type ConversationsController struct {
@@ -97,6 +97,7 @@ func (c *ConversationsController) Register(r chi.Router) {
 	r.Post("/sessions/{sessionId}/conversation/approvals/{requestId}/resolve", c.resolve)
 	r.Post("/sessions/{sessionId}/conversation/inputs/{requestId}/resolve", c.resolveInput)
 	r.Post("/sessions/{sessionId}/conversation/interrupt", c.interrupt)
+	r.Post("/sessions/{sessionId}/stop-turn", c.stopTurn)
 	r.Post("/sessions/{sessionId}/conversation/steer", c.steer)
 	r.Post("/sessions/{sessionId}/conversation/steer-or-send", c.steerOrSend)
 	r.Post("/sessions/{sessionId}/conversation/turns/{turnId}/steer", c.promoteQueuedTurn)
@@ -706,6 +707,7 @@ func (c *ConversationsController) snapshot(w http.ResponseWriter, r *http.Reques
 	// Excerpt verification is owned by AO, independently of provider capabilities.
 	// Older daemons ignore this request field, so clients must negotiate support.
 	response.SupportsExcerpts = true
+	response.SupportsRequireIdle = true
 	envelope.WriteJSON(w, http.StatusOK, response)
 }
 
@@ -758,14 +760,27 @@ func (c *ConversationsController) send(w http.ResponseWriter, r *http.Request) {
 			Revision: excerpt.Revision, Text: excerpt.Text,
 		})
 	}
+	origin := domain.MessageOriginHuman
+	sender := ""
+	if req.RequireIdle && strings.TrimSpace(req.SenderSessionID) != "" {
+		origin = domain.MessageOriginAutomation
+		sender = strings.TrimSpace(req.SenderSessionID)
+	}
 	turn, err := c.Svc.Send(r.Context(), domain.SessionID(chi.URLParam(r, "sessionId")), ports.ChatUserMessage{
+		RequireIdle:     req.RequireIdle,
 		Text:            text,
 		Content:         content,
 		Excerpts:        excerpts,
 		ClientMessageID: req.ClientMessageID,
-		Origin:          domain.MessageOriginHuman,
+		Origin:          origin,
+		SenderSessionID: sender,
 		Continuation:    req.Continuation,
 	})
+	if req.RequireIdle && errors.Is(err, chatsvc.ErrTurnRunning) {
+		envelope.WriteAPIError(w, r, http.StatusConflict, "conflict", "CHAT_SEND_BUSY",
+			"The chat already has work; the message was not sent", nil)
+		return
+	}
 	if err != nil {
 		writeConversationErrorWithCode(w, r, err, "CHAT_DELIVERY_FAILED", "Chat delivery failed")
 		return
@@ -879,6 +894,21 @@ func (c *ConversationsController) resolveInput(w http.ResponseWriter, r *http.Re
 		requestID,
 		ports.ChatInputResponse{Action: action, Content: req.Content},
 	); err != nil {
+		writeConversationError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (c *ConversationsController) stopTurn(w http.ResponseWriter, r *http.Request) {
+	svc, ok := c.Svc.(interface {
+		StopTurn(context.Context, domain.SessionID) error
+	})
+	if !ok {
+		apispec.NotImplemented(w, r, "POST", "/api/v1/sessions/{sessionId}/stop-turn")
+		return
+	}
+	if err := svc.StopTurn(r.Context(), domain.SessionID(chi.URLParam(r, "sessionId"))); err != nil {
 		writeConversationError(w, r, err)
 		return
 	}

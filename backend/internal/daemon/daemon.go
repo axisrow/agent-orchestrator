@@ -44,7 +44,9 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/dailylog"
 	"github.com/aoagents/agent-orchestrator/backend/internal/datadirlock"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/harnessendpoint"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd"
+	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/controllers"
 	"github.com/aoagents/agent-orchestrator/backend/internal/lifecycle"
 	"github.com/aoagents/agent-orchestrator/backend/internal/mobilebridge"
@@ -120,6 +122,12 @@ func daemonShutdownContext() (ctx context.Context, cancelWorkers, stopSignals co
 // Run starts the daemon and blocks until it exits. SIGINT/SIGTERM drive
 // graceful shutdown through the HTTP server and background workers.
 func Run() error {
+	// Validate a Preview's isolated HOME before config loading can discover
+	// harnesses, authenticate providers, or write daemon state.
+	leakedHome, homeRepaired, err := agentlaunch.RepairForeignHome()
+	if err != nil {
+		return err
+	}
 	cfg, err := config.Load()
 	if err != nil {
 		return err
@@ -139,9 +147,9 @@ func Run() error {
 	// would hand that HOME to every child it spawns: pty hosts and the tmux
 	// server inherit os.Environ(), and their panes inherit the server's env
 	// (issue #248). Repair the process env before any child can start.
-	if leaked, repaired := agentlaunch.RepairForeignHome(); repaired {
+	if homeRepaired {
 		log.Warn("daemon environment carried a foreign HOME; reset to the account home",
-			"previous", leaked, "home", agentlaunch.RealUserHome())
+			"previous", leakedHome, "home", agentlaunch.RealUserHome())
 	}
 	var browserRuntimeToken string
 	if os.Getenv(browserruntime.RuntimeTokenStdinEnv) == "1" {
@@ -531,7 +539,15 @@ func Run() error {
 		return codexagent.New().ResolveBinary(resolveCtx)
 	}, log)
 	accountFactory.Proxy = codexProxy
+	// All routing, catalog and credential checks share the same machine-bound
+	// identity. A failed initialization disables host-scoped settings.
+	hostIdentity, identityErr := mobilebridge.EnsureLocalIdentity(cfg.DataDir)
+	if identityErr != nil {
+		log.Warn("could not establish host identity; /api/v1/identity will report unimplemented", "error", identityErr)
+	}
+	endpoints := harnessendpoint.ForDataDir(cfg.DataDir, hostIdentity.HostID)
 	agentDeps := agentsvc.Deps{
+		Endpoints:  endpoints,
 		CodexProxy: codexProxy,
 		Cache:      store, Discoverer: modelDiscoverer, Projects: store, Sessions: store, Context: ctx, Logger: log,
 		ProviderEntries:        providerEntryLookup(store),
@@ -557,7 +573,8 @@ func Run() error {
 		}
 		return fmt.Errorf("reviewer resolver: %w", err)
 	}
-	sessionSvc, reviewSvc, wiredSessMgr, err := startSession(ctx, cfg, runtimeAdapter, store, lcStack.LCM, lcStack.ArtifactVersions, messenger, telemetrySink, notificationWriter, agents, agentSvc, managedPreview, browserBroker, browserAuthority, chatLauncher{svc: chatSvc, persistentHostReconcileDone: persistentHostsReconciled}, reviewerChatsRecovered, settingsSvc, tracker, codexOperationGate, reviewers, scmHTTP, log)
+
+	sessionSvc, reviewSvc, wiredSessMgr, err := startSession(ctx, cfg, hostIdentity.HostID, endpoints, runtimeAdapter, store, lcStack.LCM, lcStack.ArtifactVersions, messenger, telemetrySink, notificationWriter, agents, agentSvc, managedPreview, browserBroker, browserAuthority, chatLauncher{svc: chatSvc, persistentHostReconcileDone: persistentHostsReconciled}, reviewerChatsRecovered, settingsSvc, tracker, codexOperationGate, reviewers, scmHTTP, log)
 	if err != nil {
 		stop()
 		lcStack.Stop()
@@ -568,11 +585,16 @@ func Run() error {
 	}
 	createdPRs.Bind(sessionSvc)
 	sessionSvc.SetChatProviderPreserver(chatSvc.PreservesProviderOnRestart)
+	sessionSvc.SetBackgroundCIEnabled(func(ctx context.Context) bool {
+		snapshot, err := settingsSvc.Get(ctx)
+		return err == nil && snapshot.BackgroundCI
+	})
 	memoryReader := usagesvc.NewMemoryReader(usagesvc.MemoryReaderDeps{
 		Store: store, Runtime: runtimeAdapter, Reviewers: store, CacheTTL: 2 * time.Second,
 		ChatHostPID: func(id domain.SessionID) (int, bool) {
 			return persistenthost.HostPID(cfg.DataDir, string(id))
 		},
+		SharedChatHostPID: func(id domain.SessionID) (int, bool) { return persistenthost.SharedHostPID(cfg.DataDir, string(id)) },
 		// The desktop shell spawns an app-owned daemon, so its parent is
 		// the Electron main process and that tree is the rest of AO. Once
 		// Electron dies the daemon is reparented to init, whose tree is the
@@ -673,12 +695,17 @@ func Run() error {
 		return errors.New("wire report delivery: session manager lacks semantic send support")
 	}
 	var reportCoordinator *reportsvc.Coordinator
-	reportSvc := reportsvc.New(reportsvc.Deps{Store: store, Artifacts: chatSvc, OnCreated: func(domain.ReportRecord) {
+	batchIntakeSvc := startBatchIntake(ctx, store, sessionSvc, hostIdentity.HostID, cfg.HostRole, log)
+	reportSvc := reportsvc.New(reportsvc.Deps{Store: store, Artifacts: chatSvc, OnCreated: func(rec domain.ReportRecord) {
 		if reportCoordinator != nil {
 			reportCoordinator.Wake()
 		}
+		if rec.State == domain.ReportDone {
+			batchIntakeSvc.Kick()
+		}
 	}})
 	reportCoordinator = reportsvc.NewCoordinator(reportsvc.CoordinatorDeps{
+		Progress:  reportSvc.CheckProgress,
 		Store:     store,
 		Delivery:  reportSemanticDelivery{chat: chatSvc, sessions: reportSessions, store: store},
 		Log:       log,
@@ -811,6 +838,7 @@ func Run() error {
 	systemChecks.SetGitHubAuthTerminalOpener(shellTermSvc)
 	agentAuthSvc := agentauth.NewWithAgentResolver(hostCommands, agentSvc, shellTermSvc, cfg.DataDir)
 	agentAuthSvc.CodexProxy = codexProxy
+	agentAuthSvc.Endpoints = endpoints
 	agentSvc.SetCodexAccountLoginTerminalOpener(shellTermSvc)
 	agentAccountSvc.SetTerminals(shellTermSvc)
 	// Late-bound so Kill/Cleanup close a session's scoped shells before its
@@ -891,12 +919,16 @@ func Run() error {
 		}()
 		lcStack.LCM.SetUsageFinalizer(usageCollector)
 	}
+	startReviewBot(ctx, reviewSvc, store, wiredSessMgr, lcStack.LCM, log)
 	lcStack.scmDone = startSCMObserver(ctx, store, lcStack.LCM, cfg.GitLab, log, scmHTTP, scmKick, sessionSvc)
 	var prActions prsvc.ActionManager
 	prReader := newMultiSCMProvider(cfg.GitLab, log, scmHTTP)
 	prMerger := newMultiSCMMerger(cfg.GitLab, log, scmHTTP)
 	if prReader != nil && prMerger != nil {
 		prActions = prsvc.NewActionService(prsvc.ActionDeps{
+			ReadyMarker:    prReader,
+			RefreshSession: scmKick.RequestSessionRefresh,
+
 			Store:        store,
 			Merger:       prMerger,
 			Reader:       prReader,
@@ -1024,14 +1056,8 @@ func Run() error {
 	})
 
 	// Stable, machine-bound host identity, served by the unauthenticated
-	// GET /api/v1/identity probe. A failure here is not fatal: the probe then
-	// answers 501 and the phone falls back to pairing without identity
-	// verification, which is how it behaved before the probe existed.
-	hostIdentity, identityErr := mobilebridge.EnsureLocalIdentity(cfg.DataDir)
-	if identityErr != nil {
-		log.Warn("could not establish host identity; /api/v1/identity will report unimplemented", "error", identityErr)
-	}
-
+	// GET /api/v1/identity probe. Loaded above so spawn routing can check it
+	// from the first request.
 	bs.HostID = hostIdentity.HostID
 	// Pushes include the authoritative host identity so a phone can reject
 	// same-numbered sessions on another machine. No identity means no push.
@@ -1096,6 +1122,7 @@ func Run() error {
 		qasvc.WithSHAChecker(qasvc.WorkspaceSHAChecker{Commits: sessionSvc}))
 	qasvc.NewCoordinator(store, qaMode, qaSvc, log).Start(ctx)
 	srv, err := httpd.NewWithDeps(cfg, log, termMgr, httpd.APIDeps{
+		ActiveWorkers:      wiredSessMgr.ActiveWorkerIDs,
 		Awake:              awakeSvc,
 		Projects:           projectSvc,
 		ArtifactVersions:   lcStack.ArtifactVersions,
@@ -1110,8 +1137,11 @@ func Run() error {
 		Orphans:            wiredSessMgr,
 		Installer:          systemInstall,
 		Sessions:           sessionSvc,
+		OpenManualClaude:   wiredSessMgr.OpenManualClaude,
+		OpenRemoteInput:    wiredSessMgr.OpenRemoteInput,
 		PushWatch:          pushDetector,
 		Automations:        automationSvc,
+		BatchIntake:        batchIntakeSvc,
 		DesktopWorkspaces:  sessionSvc,
 		PRs:                prActions,
 		Reviews:            reviewSvc,
@@ -1130,7 +1160,7 @@ func Run() error {
 		Cues:               cuesvc.New(cuesvc.Deps{Store: store, Sessions: sessionSvc, Terminals: shellTermSvc}),
 		AgentAuth:          agentAuthSvc,
 		GitHub:             newGitHubStatusService(githubpat.New(cfg.DataDir), prReader),
-		Conversations:      chatSvc,
+		Conversations:      sessionConversationService{Service: chatSvc, sessions: sessMgr},
 		Settings:           settingsSvc,
 		ScmProxy:           settingsSvc,
 		Gateway:            newGatewayService(projectSvc),
@@ -1347,6 +1377,22 @@ func Run() error {
 				}
 			}
 		}()
+		// Reconcile durable receipts at startup and after provider outages.
+		// This is a bounded read-only provider sweep, never a repeated PR POST.
+		go func() {
+			ticker := time.NewTicker(time.Minute)
+			defer ticker.Stop()
+			for {
+				if err := sessionSvc.RecoverCreatedPRClaims(ctx); err != nil && ctx.Err() == nil {
+					log.Warn("created PR claim recovery failed", "err", err)
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+				}
+			}
+		}()
 		go runVersionRefreshSweep(ctx, cfg, settingsSvc, sessMgr, systemInstall, telemetrySink, log)
 	})
 
@@ -1485,6 +1531,37 @@ func (s orchestratorNoticeSender) NotifyOrchestrator(ctx context.Context, projec
 		return nil
 	}
 	return s.sessions.SendSemantic(ctx, target.ID, message, idempotencyKey)
+}
+
+// sessionConversationService adds an explicit Stop turn endpoint. The existing
+// conversation interrupt keeps its Chat-only contract.
+type sessionConversationService struct {
+	*chatsvc.Service
+	sessions sessionLifecycle
+}
+
+func (s sessionConversationService) StopTurn(ctx context.Context, id domain.SessionID) error {
+	err := s.Interrupt(ctx, id)
+	if errors.Is(err, chatsvc.ErrNotChatMode) {
+		err = s.sessions.StopTUITurn(ctx, id)
+		switch {
+		case errors.Is(err, sessionmanager.ErrNotFound):
+			return apierr.NotFound("SESSION_NOT_FOUND", "session not found")
+		case errors.Is(err, sessionmanager.ErrTerminated):
+			return apierr.Conflict("SESSION_TERMINATED", "session is terminated", nil)
+		case errors.Is(err, sessionmanager.ErrNoActiveTurn):
+			return apierr.Conflict("SESSION_NO_ACTIVE_TURN", "there is no turn in flight to interrupt", nil)
+		case errors.Is(err, sessionmanager.ErrInterruptUnsupported):
+			return apierr.Conflict("SESSION_INTERRUPT_UNAVAILABLE", "Stop turn is unavailable for this harness; use its terminal controls", nil)
+		case errors.Is(err, sessionmanager.ErrComposerBusy):
+			return apierr.Conflict("SESSION_COMPOSER_BUSY", "Clear or submit the draft in the terminal before stopping the turn", nil)
+		case errors.Is(err, sessionmanager.ErrTurnStopPending):
+			return apierr.Conflict("SESSION_TURN_STOP_PENDING", "a stop was already sent for this turn", nil)
+		case errors.Is(err, sessionmanager.ErrOperationInProgress):
+			return apierr.Conflict("SESSION_OPERATION_IN_PROGRESS", "Another operation is already running on this session", nil)
+		}
+	}
+	return err
 }
 
 type reportSemanticDelivery struct {

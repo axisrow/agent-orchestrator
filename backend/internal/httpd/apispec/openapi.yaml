@@ -72,6 +72,259 @@ paths:
       summary: Open the fixed native authentication flow for one agent
       tags:
       - agents
+  /api/v1/agents/{agent}/endpoint:
+    delete:
+      operationId: clearAgentEndpoint
+      parameters:
+      - description: Agent adapter identifier.
+        in: path
+        name: agent
+        required: true
+        schema:
+          description: Agent adapter identifier.
+          type: string
+      - in: header
+        name: X-AO-Expected-Host-ID
+        required: true
+        schema:
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentEndpointResponse'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+        "503":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Service Unavailable
+      summary: Return future launches to native settings
+      tags:
+      - agents
+    get:
+      operationId: getAgentEndpoint
+      parameters:
+      - description: Agent adapter identifier.
+        in: path
+        name: agent
+        required: true
+        schema:
+          description: Agent adapter identifier.
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentEndpointResponse'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+        "503":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Service Unavailable
+      summary: Read the non-secret profile of an installed harness
+      tags:
+      - agents
+    put:
+      operationId: setAgentEndpoint
+      parameters:
+      - description: Agent adapter identifier.
+        in: path
+        name: agent
+        required: true
+        schema:
+          description: Agent adapter identifier.
+          type: string
+      - in: header
+        name: X-AO-Expected-Host-ID
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetAgentEndpointRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentEndpointResponse'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+        "503":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Service Unavailable
+      summary: Save one complete endpoint profile on the selected host
+      tags:
+      - agents
+  /api/v1/agents/{agent}/endpoint/models:
+    post:
+      operationId: listAgentEndpointModels
+      parameters:
+      - description: Agent adapter identifier.
+        in: path
+        name: agent
+        required: true
+        schema:
+          description: Agent adapter identifier.
+          type: string
+      - in: header
+        name: X-AO-Expected-Host-ID
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetAgentEndpointRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentEndpointModelsResponse'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+        "503":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Service Unavailable
+      summary: Preview an endpoint catalog without saving changes
+      tags:
+      - agents
   /api/v1/agents/{agent}/install:
     get:
       operationId: getAgentInstallStatus
@@ -2287,6 +2540,94 @@ paths:
       summary: Manage desktop Stay Awake
       tags:
       - settings
+  /api/v1/batches:
+    post:
+      operationId: enqueueBatch
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EnqueueBatchRequest'
+        required: true
+      responses:
+        "202":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchIntakeResponse'
+          description: Accepted
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Accept a durable batch spawn plan
+      tags:
+      - batches
+  /api/v1/batches/{batchId}:
+    get:
+      operationId: getBatch
+      parameters:
+      - description: Batch identifier.
+        in: path
+        name: batchId
+        required: true
+        schema:
+          description: Batch identifier.
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchIntakeResponse'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Read one batch's durable rows and derived counts
+      tags:
+      - batches
   /api/v1/browser/commands:
     post:
       operationId: executeBrowserCommand
@@ -4563,6 +4904,117 @@ paths:
       summary: Squash-merge a pull request
       tags:
       - prs
+  /api/v1/prs/{id}/passport:
+    get:
+      operationId: getPRPassport
+      parameters:
+      - description: PR number.
+        in: path
+        name: id
+        required: true
+        schema:
+          description: PR number.
+          type: string
+      - description: The pull request's URL.
+        in: query
+        name: prUrl
+        required: true
+        schema:
+          description: The pull request's URL.
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DomainPRPassport'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "422":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Unprocessable Entity
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Read local PR provenance by exact head
+      tags:
+      - prs
+  /api/v1/prs/{id}/ready:
+    post:
+      operationId: readyPR
+      parameters:
+      - description: PR number.
+        in: path
+        name: id
+        required: true
+        schema:
+          description: PR number.
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReadyPRRequest'
+        required: true
+      responses:
+        "204":
+          description: No Content
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "422":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Unprocessable Entity
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+        "503":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Service Unavailable
+      summary: Mark a draft pull request ready for review
+      tags:
+      - prs
   /api/v1/prs/{id}/resolve-comments:
     post:
       operationId: resolveComments
@@ -5413,6 +5865,80 @@ paths:
                 $ref: '#/components/schemas/APIError'
           description: Not Implemented
       summary: Request an independent PR review without a worker
+      tags:
+      - reviews
+  /api/v1/reviews/standalone/project:
+    post:
+      operationId: requestStandaloneProjectReview
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StandaloneProjectReviewInput'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandaloneReviewsResponse'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "422":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Unprocessable Entity
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Request an independent PR review with explicit project settings
+      tags:
+      - reviews
+  /api/v1/reviews/standalone/submit:
+    post:
+      operationId: submitStandaloneReview
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StandaloneSubmitInput'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReviewRunResponse'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "422":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Unprocessable Entity
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Record the active independent reviewer's result
       tags:
       - reviews
   /api/v1/sessions:
@@ -8469,6 +8995,153 @@ paths:
       summary: Fetch a session's pull requests fresh from the provider, read-only
       tags:
       - sessions
+  /api/v1/sessions/{sessionId}/pr/subscriptions:
+    get:
+      operationId: listSessionPRSubscriptions
+      parameters:
+      - description: Session identifier, e.g. project-1.
+        in: path
+        name: sessionId
+        required: true
+        schema:
+          description: Session identifier, e.g. project-1.
+          type: string
+      - description: Include fired and canceled subscriptions.
+        in: query
+        name: all
+        schema:
+          description: Include fired and canceled subscriptions.
+          type: boolean
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListPRSubscriptionsResponse'
+          description: OK
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: List pull request event subscriptions for a session
+      tags:
+      - sessions
+    post:
+      operationId: createSessionPRSubscription
+      parameters:
+      - description: Session identifier, e.g. project-1.
+        in: path
+        name: sessionId
+        required: true
+        schema:
+          description: Session identifier, e.g. project-1.
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreatePRSubscriptionRequest'
+        required: true
+      responses:
+        "201":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreatePRSubscriptionResponse'
+          description: Created
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Subscribe a session to exact-head pull request CI events
+      tags:
+      - sessions
+  /api/v1/sessions/{sessionId}/pr/subscriptions/{subscriptionId}:
+    delete:
+      operationId: cancelSessionPRSubscription
+      parameters:
+      - description: Session identifier, e.g. project-1.
+        in: path
+        name: sessionId
+        required: true
+        schema:
+          description: Session identifier, e.g. project-1.
+          type: string
+      - description: PR subscription identifier.
+        in: path
+        name: subscriptionId
+        required: true
+        schema:
+          description: PR subscription identifier.
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CancelPRSubscriptionResponse'
+          description: OK
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Cancel an active pull request event subscription
+      tags:
+      - sessions
   /api/v1/sessions/{sessionId}/preview:
     delete:
       operationId: clearSessionPreview
@@ -10142,6 +10815,47 @@ paths:
       summary: Send a message to a running session's agent
       tags:
       - sessions
+  /api/v1/sessions/{sessionId}/stop-turn:
+    post:
+      operationId: stopSessionTurn
+      parameters:
+      - description: Session identifier, e.g. project-1.
+        in: path
+        name: sessionId
+        required: true
+        schema:
+          description: Session identifier, e.g. project-1.
+          type: string
+      responses:
+        "204":
+          description: No Content
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Stop an active turn without ending the session
+      tags:
+      - sessions
   /api/v1/sessions/{sessionId}/switch-agent:
     post:
       operationId: switchSessionAgent
@@ -10197,6 +10911,45 @@ paths:
                 $ref: '#/components/schemas/APIError'
           description: Not Implemented
       summary: Switch a logical AO session to another agent harness
+      tags:
+      - sessions
+  /api/v1/sessions/{sessionId}/workspace/archive-proof:
+    get:
+      operationId: readArchiveWorkspace
+      parameters:
+      - description: Session identifier, e.g. project-1.
+        in: path
+        name: sessionId
+        required: true
+        schema:
+          description: Session identifier, e.g. project-1.
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ControllersArchiveWorkspaceResponse'
+          description: OK
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Read live Git facts for a single-repository archive decision
       tags:
       - sessions
   /api/v1/sessions/{sessionId}/workspace/diffs:
@@ -11044,6 +11797,43 @@ paths:
                 $ref: '#/components/schemas/APIError'
           description: Not Implemented
       summary: Read the daemon-owned user preferences
+      tags:
+      - settings
+  /api/v1/settings/background-ci:
+    patch:
+      operationId: updateBackgroundCI
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateBackgroundCIRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SettingsResponse'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Turn Background CI on or off for this machine
       tags:
       - settings
   /api/v1/settings/chat-hibernation:
@@ -12429,6 +13219,106 @@ components:
         workerPromptOverride:
           type: string
       type: object
+    AgentEndpointModelsResponse:
+      properties:
+        agentId:
+          type: string
+        hostId:
+          type: string
+        models:
+          items:
+            type: string
+          type: array
+      required:
+      - hostId
+      - agentId
+      - models
+      type: object
+    AgentEndpointResponse:
+      properties:
+        agentId:
+          type: string
+        endpoint:
+          $ref: '#/components/schemas/AgentEndpointStatus'
+        hostId:
+          type: string
+      required:
+      - hostId
+      - agentId
+      - endpoint
+      type: object
+    AgentEndpointStatus:
+      properties:
+        authStyle:
+          enum:
+          - bearer
+          - api-key
+          type: string
+        authStyles:
+          items:
+            type: string
+          type: array
+        autoCompactWindow:
+          type:
+          - "null"
+          - integer
+        baseUrl:
+          type: string
+        configured:
+          type: boolean
+        credentialHeld:
+          type: boolean
+        credentialMode:
+          enum:
+          - keychain
+          - session
+          - hostEnv
+          type: string
+        defaultAuthStyle:
+          type: string
+        effort:
+          enum:
+          - low
+          - medium
+          - high
+          - xhigh
+          - max
+          type: string
+        haiku:
+          type: string
+        hasApiKey:
+          type: boolean
+        maxContextTokens:
+          type:
+          - "null"
+          - integer
+        model:
+          type: string
+        models:
+          items:
+            type: string
+          type: array
+        opus:
+          type: string
+        sonnet:
+          type: string
+        subagent:
+          type: string
+        supportsModel:
+          type: boolean
+      required:
+      - baseUrl
+      - authStyle
+      - model
+      - models
+      - configured
+      - hasApiKey
+      - credentialMode
+      - credentialHeld
+      - authStyles
+      - defaultAuthStyle
+      - supportsModel
+      type: object
     AgentInfo:
       properties:
         authStatus:
@@ -12444,6 +13334,8 @@ components:
           type: string
         id:
           type: string
+        installation:
+          type: string
         label:
           type: string
         lastUsedAt:
@@ -12453,9 +13345,15 @@ components:
           type:
           - "null"
           - string
+        module:
+          $ref: '#/components/schemas/HarnessModule'
+        readiness:
+          type: string
         usageCount:
           description: Number of retained sessions currently attributed to this agent.
           type: integer
+        version:
+          type: string
       required:
       - id
       - label
@@ -12566,6 +13464,8 @@ components:
           - installed
           - not_installed
           - unknown
+          type: string
+        version:
           type: string
       required:
       - state
@@ -12717,6 +13617,8 @@ components:
       properties:
         authentication:
           $ref: '#/components/schemas/AgentAuthenticationObservation'
+        canStopTurn:
+          type: boolean
         effectiveReadiness:
           enum:
           - ready
@@ -12734,6 +13636,8 @@ components:
           type:
           - "null"
           - string
+        module:
+          $ref: '#/components/schemas/HarnessModule'
         usageCount:
           type: integer
       required:
@@ -13549,6 +14453,111 @@ components:
       - paused
       - networkOutcome
       type: object
+    BatchIntakeItemResponse:
+      properties:
+        attemptCount:
+          format: int64
+          type: integer
+        batchId:
+          type: string
+        createdAt:
+          format: date-time
+          type: string
+        errorMessage:
+          type: string
+        finishedAt:
+          format: date-time
+          type:
+          - "null"
+          - string
+        id:
+          type: string
+        sessionId:
+          type: string
+        spawnClientRequestId:
+          type: string
+        status:
+          enum:
+          - pending
+          - claimed
+          - done
+          - failed
+          type: string
+      required:
+      - id
+      - batchId
+      - spawnClientRequestId
+      - status
+      - attemptCount
+      - createdAt
+      type: object
+    BatchIntakeNeedRequest:
+      properties:
+        requires:
+          type: string
+        taskId:
+          type: string
+      required:
+      - taskId
+      - requires
+      type: object
+    BatchIntakePlanFactsRequest:
+      properties:
+        account:
+          type: string
+        allowedHosts:
+          items:
+            type: string
+          type: array
+        harness:
+          type: string
+        heavy:
+          type: boolean
+        needs:
+          items:
+            $ref: '#/components/schemas/BatchIntakeNeedRequest'
+          type: array
+        provider:
+          type: string
+        repository:
+          type: string
+        revision:
+          type: string
+        spawnIssue:
+          type: string
+        unknownOutcome:
+          type: boolean
+        worktree:
+          type: string
+      type: object
+    BatchIntakeResponse:
+      properties:
+        batchId:
+          type: string
+        claimed:
+          format: int64
+          type: integer
+        done:
+          format: int64
+          type: integer
+        failed:
+          format: int64
+          type: integer
+        items:
+          items:
+            $ref: '#/components/schemas/BatchIntakeItemResponse'
+          type: array
+        pending:
+          format: int64
+          type: integer
+      required:
+      - batchId
+      - pending
+      - claimed
+      - done
+      - failed
+      - items
+      type: object
     BrowserCommandRequest:
       properties:
         action:
@@ -13592,6 +14601,13 @@ components:
       - sessionId
       - connected
       - transport
+      type: object
+    CancelPRSubscriptionResponse:
+      properties:
+        subscription:
+          $ref: '#/components/schemas/PRSubscription'
+      required:
+      - subscription
       type: object
     CancelReviewResponse:
       properties:
@@ -14289,6 +15305,15 @@ components:
         disabled:
           type: boolean
       type: object
+    ControllersArchiveWorkspaceResponse:
+      properties:
+        archiveGit:
+          $ref: '#/components/schemas/DomainArchiveWorkspace'
+        sessionId:
+          type: string
+      required:
+      - sessionId
+      type: object
     ControllersGatewayConfigResponse:
       properties:
         app:
@@ -14521,6 +15546,7 @@ components:
           - Review failed
           - Review pending
           - Draft
+          - Waiting for CI
           - CI failing
           - Commented
           - Changes requested
@@ -14566,6 +15592,11 @@ components:
           type:
           - "null"
           - string
+        lastTurnError:
+          description: 'Error of the session''s latest Chat turn when that turn failed;
+            absent once a newer turn starts. Best effort: also absent when the turn
+            could not be read, so its absence does not prove the latest turn succeeded.'
+          type: string
         lastUserMessageAt:
           format: date-time
           type:
@@ -14615,6 +15646,16 @@ components:
           items:
             $ref: '#/components/schemas/SessionPRFacts'
           type: array
+        qaWait:
+          $ref: '#/components/schemas/QAWait'
+        qaWaitUnavailable:
+          type: boolean
+        quotaResetState:
+          enum:
+          - unknown
+          - scheduled
+          - elapsed_unconfirmed
+          type: string
         requestedOutput:
           enum:
           - artifact
@@ -14644,6 +15685,8 @@ components:
           - mergeable
           - merged
           type: string
+        stackMergeGateUrl:
+          type: string
         staleBinary:
           $ref: '#/components/schemas/SessionStaleBinary'
         status:
@@ -14652,6 +15695,7 @@ components:
           - pr_open
           - draft
           - ci_failed
+          - waiting_for_ci
           - review_pending
           - merge_blocked
           - changes_requested
@@ -14693,6 +15737,8 @@ components:
         updatedAt:
           format: date-time
           type: string
+        watchedCI:
+          $ref: '#/components/schemas/WatchedCI'
         workspaceCleanup:
           enum:
           - pending
@@ -15362,6 +16408,8 @@ components:
           $ref: '#/components/schemas/ConversationTurnSettingsPayload'
         supportsExcerpts:
           type: boolean
+        supportsRequireIdle:
+          type: boolean
         threadState:
           $ref: '#/components/schemas/ConversationThreadStatePayload'
         title:
@@ -15548,6 +16596,38 @@ components:
       - kind
       - timezone
       type: object
+    CreatePRSubscriptionRequest:
+      properties:
+        events:
+          description: 'Events to wait for: ci_passed, ci_failed or ci_finished.'
+          items:
+            type: string
+          minItems: 1
+          type: array
+        headSha:
+          description: The exact commit the watch waits on; empty means the PR's current
+            head.
+          type: string
+        note:
+          description: Free-form note delivered with the watch's wake.
+          type: string
+        pr:
+          description: 'A tracked PR reference (URL or #number); empty means the session''s
+            own single open PR.'
+          type: string
+      required:
+      - events
+      type: object
+    CreatePRSubscriptionResponse:
+      properties:
+        currentState:
+          $ref: '#/components/schemas/PRSubscriptionCurrentState'
+        subscription:
+          $ref: '#/components/schemas/PRSubscription'
+      required:
+      - subscription
+      - currentState
+      type: object
     CreateReportRequest:
       properties:
         message:
@@ -15560,6 +16640,9 @@ components:
           items:
             $ref: '#/components/schemas/ReportOutputRequest'
           type: array
+        requestId:
+          maxLength: 128
+          type: string
         sessionId:
           type: string
         state:
@@ -15568,6 +16651,12 @@ components:
           - needs_input
           - stuck
           - done
+          - blocked
+          - waiting
+          type: string
+        waitCondition:
+          type: string
+        waitFor:
           type: string
       required:
       - sessionId
@@ -15672,6 +16761,8 @@ components:
           - agy
           - pi
           - omp
+          - grok
+          - copilot
           - fake
           type: string
         approvalMode:
@@ -15896,6 +16987,108 @@ components:
       - state
       - lastActivityAt
       type: object
+    DomainArchiveWorkspace:
+      properties:
+        branch:
+          type: string
+        dirty:
+          type: boolean
+        headSha:
+          type: string
+        originRepository:
+          type: string
+        verifiedPrUrl:
+          type: string
+      required:
+      - headSha
+      - branch
+      - dirty
+      - originRepository
+      type: object
+    DomainHeadWorker:
+      properties:
+        headSha:
+          type: string
+        sessionId:
+          type: string
+        throughSeq:
+          format: int64
+          type: integer
+      required:
+      - headSha
+      - sessionId
+      - throughSeq
+      type: object
+    DomainPRPassport:
+      properties:
+        associations:
+          items:
+            $ref: '#/components/schemas/DomainHeadWorker'
+          type: array
+        backendModel:
+          type: string
+        configurations:
+          items:
+            $ref: '#/components/schemas/DomainWorkerConfig'
+          type: array
+        headSha:
+          type: string
+        mergeActor:
+          type: string
+        mergeCommitSha:
+          type: string
+        merged:
+          type: boolean
+        ownerAuthorization:
+          type: string
+        reviews:
+          items:
+            $ref: '#/components/schemas/DomainPassportReview'
+          type: array
+        sessionUsage:
+          items:
+            $ref: '#/components/schemas/DomainUsageModel'
+          type: array
+        url:
+          type: string
+      required:
+      - url
+      - headSha
+      - associations
+      - configurations
+      - sessionUsage
+      - backendModel
+      - reviews
+      - merged
+      - mergeCommitSha
+      - mergeActor
+      - ownerAuthorization
+      type: object
+    DomainPassportReview:
+      properties:
+        id:
+          type: string
+        matchesHead:
+          type: boolean
+        reviewer:
+          type: string
+        source:
+          type: string
+        state:
+          type: string
+        targetSha:
+          type: string
+        verdict:
+          type: string
+      required:
+      - source
+      - id
+      - reviewer
+      - targetSha
+      - state
+      - verdict
+      - matchesHead
+      type: object
     DomainReviewFinding:
       properties:
         body:
@@ -15971,6 +17164,8 @@ components:
           type: integer
         reason:
           type: string
+        reconcile:
+          $ref: '#/components/schemas/DomainTurnReconcile'
         resetAt:
           format: date-time
           type:
@@ -15985,6 +17180,92 @@ components:
       - source
       - status
       type: object
+    DomainTurnReconcile:
+      properties:
+        acceptedAt:
+          format: date-time
+          type:
+          - "null"
+          - string
+        at:
+          format: date-time
+          type: string
+        attempts:
+          type: integer
+        deliveryID:
+          type: string
+        headSHA:
+          type: string
+        mergeCommitSHA:
+          type: string
+        outcome:
+          type: string
+        prURL:
+          type: string
+        reason:
+          type: string
+        retryable:
+          type: boolean
+        reviewRetiredAt:
+          format: date-time
+          type:
+          - "null"
+          - string
+      required:
+      - at
+      - outcome
+      type: object
+    DomainUsageModel:
+      properties:
+        headSha:
+          type: string
+        model:
+          type: string
+        provider:
+          type: string
+        sessionId:
+          type: string
+      required:
+      - headSha
+      - sessionId
+      - provider
+      - model
+      type: object
+    DomainWorkerConfig:
+      properties:
+        effort:
+          type: string
+        harness:
+          type: string
+        requestedModel:
+          type: string
+        routeHost:
+          type: string
+        routeModel:
+          type: string
+        runId:
+          type: string
+        seq:
+          format: int64
+          type: integer
+        sessionId:
+          type: string
+        taskId:
+          type: string
+        turnId:
+          type: string
+      required:
+      - seq
+      - sessionId
+      - runId
+      - turnId
+      - taskId
+      - harness
+      - requestedModel
+      - effort
+      - routeHost
+      - routeModel
+      type: object
     EndpointsResponse:
       properties:
         endpoints:
@@ -15993,6 +17274,35 @@ components:
           type: array
       required:
       - endpoints
+      type: object
+    EnqueueBatchItemRequest:
+      properties:
+        id:
+          type: string
+        plan:
+          $ref: '#/components/schemas/BatchIntakePlanFactsRequest'
+        prompt:
+          maxLength: 16384
+          type: string
+        spawnClientRequestId:
+          type: string
+      required:
+      - spawnClientRequestId
+      - prompt
+      type: object
+    EnqueueBatchRequest:
+      properties:
+        batchId:
+          type: string
+        items:
+          items:
+            $ref: '#/components/schemas/EnqueueBatchItemRequest'
+          type: array
+        projectId:
+          type: string
+      required:
+      - projectId
+      - items
       type: object
     EnsureAgentReadinessRequest:
       properties:
@@ -16248,6 +17558,34 @@ components:
           maxItems: 20000
           type: array
       type: object
+    HarnessModule:
+      properties:
+        adapterVersion:
+          type: string
+        compatibleMajors:
+          items:
+            type: integer
+          type: array
+        operations:
+          items:
+            type: string
+          type: array
+        platforms:
+          items:
+            type: string
+          type: array
+        schemaVersion:
+          type: integer
+        source:
+          type: string
+      required:
+      - schemaVersion
+      - adapterVersion
+      - platforms
+      - source
+      - compatibleMajors
+      - operations
+      type: object
     IdentityResponse:
       properties:
         apiVersion:
@@ -16416,6 +17754,8 @@ components:
           - pi
           - agy
           - omp
+          - grok
+          - copilot
           - cloudflared
           type: string
         updatedAt:
@@ -16652,6 +17992,15 @@ components:
       - commits
       - truncated
       - summary
+      type: object
+    ListPRSubscriptionsResponse:
+      properties:
+        subscriptions:
+          items:
+            $ref: '#/components/schemas/PRSubscription'
+          type: array
+      required:
+      - subscriptions
       type: object
     ListProjectsResponse:
       properties:
@@ -17269,6 +18618,8 @@ components:
           type: string
         previousRun:
           $ref: '#/components/schemas/ReviewRun'
+        stalled:
+          type: boolean
         status:
           enum:
           - needs_review
@@ -17287,6 +18638,65 @@ components:
       - title
       - targetSha
       - status
+      type: object
+    PRSubscription:
+      properties:
+        closedAt:
+          format: date-time
+          type:
+          - "null"
+          - string
+        createdAt:
+          format: date-time
+          type: string
+        events:
+          items:
+            type: string
+          type: array
+        firedEvent:
+          type: string
+        firedSummary:
+          type: string
+        headSha:
+          type: string
+        id:
+          type: string
+        note:
+          type: string
+        prNumber:
+          type: integer
+        prUrl:
+          type: string
+        sessionId:
+          type: string
+        status:
+          description: A fired watch delivered its event once; a canceled one was
+            closed by the user or because the PR settled.
+          enum:
+          - active
+          - fired
+          - canceled
+          type: string
+      required:
+      - id
+      - sessionId
+      - prUrl
+      - prNumber
+      - events
+      - status
+      - createdAt
+      type: object
+    PRSubscriptionCurrentState:
+      properties:
+        ci:
+          type: string
+        headSha:
+          type: string
+        review:
+          type: string
+      required:
+      - ci
+      - review
       type: object
     PeekedSessionPRFacts:
       properties:
@@ -17963,6 +19373,38 @@ components:
       - evidence
       - outcome
       type: object
+    QAWait:
+      properties:
+        prNumber:
+          type: integer
+        prUrl:
+          type: string
+        qaSessionId:
+          type: string
+        runId:
+          type: string
+        startedAt:
+          format: date-time
+          type: string
+      required:
+      - prUrl
+      - runId
+      - qaSessionId
+      - prNumber
+      - startedAt
+      type: object
+    ReadyPRRequest:
+      properties:
+        expectedHeadSha:
+          minLength: 40
+          type: string
+        prUrl:
+          minLength: 1
+          type: string
+      required:
+      - prUrl
+      - expectedHeadSha
+      type: object
     RefreshSessionPRsResponse:
       properties:
         ok:
@@ -18222,6 +19664,8 @@ components:
           type: array
         projectId:
           type: string
+        recipientSessionId:
+          type: string
         repeatCount:
           format: int64
           type: integer
@@ -18229,6 +19673,15 @@ components:
           type: string
         state:
           type: string
+        waitCondition:
+          type: string
+        waitExpired:
+          type: boolean
+        waitUntil:
+          format: date-time
+          type:
+          - "null"
+          - string
       required:
       - id
       - sessionId
@@ -18381,6 +19834,26 @@ components:
         turnId:
           type: string
       type: object
+    ReviewBotStatus:
+      properties:
+        automatic:
+          type: boolean
+        enabled:
+          type: boolean
+        paused:
+          items:
+            type: string
+          type: array
+        publish:
+          type: boolean
+        repository:
+          type: string
+      required:
+      - enabled
+      - repository
+      - automatic
+      - publish
+      type: object
     ReviewRun:
       properties:
         autoInjectReview:
@@ -18421,6 +19894,11 @@ components:
           type: string
         sessionId:
           type: string
+        startedAt:
+          format: date-time
+          type:
+          - "null"
+          - string
         status:
           type: string
         targetSha:
@@ -18532,10 +20010,14 @@ components:
           items:
             $ref: '#/components/schemas/ConversationExcerptReferenceRequest'
           type: array
+        requireIdle:
+          type: boolean
         resources:
           items:
             $ref: '#/components/schemas/ConversationResourceContentRequest'
           type: array
+        senderSessionId:
+          type: string
         text:
           type: string
       required:
@@ -18831,6 +20313,12 @@ components:
           - passing
           - failing
           - none
+          type: string
+        kanbanColumn:
+          enum:
+          - validating
+          - needs_review
+          - ready
           type: string
         mergeability:
           enum:
@@ -19276,6 +20764,11 @@ components:
         agentSessionId:
           description: Native agent session identifier used to resume its transcript.
           type: string
+        ciWatchUrl:
+          description: GitHub Actions run explicitly watched by a background shell.
+            Never a command or its output.
+          maxLength: 256
+          type: string
         conversationCheckpointOrigin:
           description: Whether the main-turn boundary came from a human or AO coordination.
           enum:
@@ -19413,6 +20906,60 @@ components:
       - sessionId
       - state
       type: object
+    SetAgentEndpointRequest:
+      properties:
+        apiKey:
+          type: string
+          writeOnly: true
+        authStyle:
+          enum:
+          - bearer
+          - api-key
+          type: string
+        autoCompactWindow:
+          type:
+          - "null"
+          - integer
+        baseUrl:
+          type: string
+        effort:
+          enum:
+          - low
+          - medium
+          - high
+          - xhigh
+          - max
+          type: string
+        haiku:
+          type: string
+        maxContextTokens:
+          type:
+          - "null"
+          - integer
+        model:
+          type: string
+        models:
+          items:
+            type: string
+          type: array
+        opus:
+          type: string
+        sonnet:
+          type: string
+        storageMode:
+          enum:
+          - keychain
+          - session
+          - hostEnv
+          type: string
+        subagent:
+          type: string
+      required:
+      - baseUrl
+      - authStyle
+      - model
+      - models
+      type: object
     SetChatViewRequest:
       properties:
         active:
@@ -19478,6 +21025,8 @@ components:
         launchId:
           description: AO process generation that produced the signal.
           type: string
+        runId:
+          type: string
         state:
           description: Reviewer activity state reported by a hook. Used for reviewer-pane
             live status, not worker session state.
@@ -19487,6 +21036,8 @@ components:
           - waiting_input
           - blocked
           - exited
+          type: string
+        workerId:
           type: string
       type: object
     SetReviewActivityResponse:
@@ -19601,6 +21152,10 @@ components:
       type: object
     SettingsResponse:
       properties:
+        backgroundCi:
+          description: Allow sessions to subscribe to exact-head PR CI events and
+            be woken once when the event lands.
+          type: boolean
         chatHarnesses:
           items:
             type: string
@@ -19656,6 +21211,7 @@ components:
       - cloudOffering
       - chatHibernationEnabled
       - versionRefresh
+      - backgroundCi
       - codexProxyUrl
       - scmProxyUrl
       - scmProxyActiveLayer
@@ -19771,6 +21327,8 @@ components:
           - agy
           - pi
           - omp
+          - grok
+          - copilot
           type: string
         issueId:
           type: string
@@ -19800,6 +21358,14 @@ components:
           type: string
         reviewOnly:
           type: boolean
+        targetHostId:
+          maxLength: 128
+          type: string
+        taskRole:
+          enum:
+          - implementation
+          - qa
+          type: string
         trackerProvider:
           enum:
           - github
@@ -19842,11 +21408,33 @@ components:
       - sessionId
       - paths
       type: object
+    StandaloneProjectReviewInput:
+      properties:
+        prUrl:
+          type: string
+        projectId:
+          type: string
+      required:
+      - prUrl
+      - projectId
+      type: object
     StandaloneReview:
       properties:
         baseSha:
           type: string
+        botCoverage:
+          type: string
+        botMode:
+          type: string
+        botModel:
+          type: string
+        botScope:
+          type: string
         effort:
+          type: string
+        githubCommentId:
+          type: string
+        githubCommentUrl:
           type: string
         model:
           type: string
@@ -19866,21 +21454,58 @@ components:
       type: object
     StandaloneReviewInput:
       properties:
-        prUrl:
+        botCommand:
+          enum:
+          - review
+          - full review
+          - pause
+          - resume
+          - cancel
+          - reconcile
+          - retry delivery
           type: string
-        projectId:
+        prUrl:
           type: string
       required:
       - prUrl
       type: object
     StandaloneReviewsResponse:
       properties:
+        bot:
+          $ref: '#/components/schemas/ReviewBotStatus'
+        isolatedLaunchConfigured:
+          description: Supported host and sandbox setting. The daemon verifies isolation
+            before queuing and again at launch.
+          type: boolean
         jobs:
           items:
             $ref: '#/components/schemas/StandaloneReview'
           type: array
+        projectSettingsSupported:
+          type: boolean
       required:
       - jobs
+      - isolatedLaunchConfigured
+      type: object
+    StandaloneSubmitInput:
+      properties:
+        body:
+          type: string
+        comments:
+          items:
+            $ref: '#/components/schemas/ControllersSubmitReviewComment'
+          type: array
+        launchId:
+          type: string
+        runId:
+          type: string
+        verdict:
+          type: string
+      required:
+      - runId
+      - launchId
+      - verdict
+      - body
       type: object
     StartAgentAccountLoginRequest:
       properties:
@@ -19928,11 +21553,12 @@ components:
     StartAgentInstallRequest:
       properties:
         expectedVersion:
-          description: For updates, the available version explicitly approved by the
-            user. The update must reach it. It is installed only when it lies between
-            the installed version and the latest release AO found; otherwise that
-            latest release is installed. A version at or below the installed one,
-            or one sent with another operation, is rejected with INVALID_UPDATE_VERSION.
+          description: For pin, the exact approved managed Grok version. For updates,
+            the available version explicitly approved by the user. The update must
+            reach it. It is installed only when it lies between the installed version
+            and the latest release AO found; otherwise that latest release is installed.
+            A version at or below the installed one, or one sent with another operation,
+            is rejected with INVALID_UPDATE_VERSION.
           type: string
         method:
           description: Server-issued installation method id. Omit to use the recommended
@@ -19945,6 +21571,8 @@ components:
           - install
           - reinstall
           - update
+          - pin
+          - uninstall
           type: string
       type: object
     StartAwakeRequest:
@@ -20432,6 +22060,10 @@ components:
           - manual
           - agent
           type: string
+        stalledRunId:
+          description: For a confirmed manual rerun of one PR, require this stalled
+            run to still be current.
+          type: string
       type: object
     TriggerReviewResponse:
       properties:
@@ -20526,6 +22158,15 @@ components:
           type:
           - "null"
           - string
+      type: object
+    UpdateBackgroundCIRequest:
+      properties:
+        enabled:
+          type:
+          - "null"
+          - boolean
+      required:
+      - enabled
       type: object
     UpdateChatHibernationRequest:
       properties:
@@ -20662,6 +22303,34 @@ components:
           type: string
       required:
       - status
+      type: object
+    WatchedCI:
+      properties:
+        headSha:
+          type: string
+        name:
+          type: string
+        prUrl:
+          type: string
+        since:
+          format: date-time
+          type: string
+        state:
+          enum:
+          - pending
+          - passing
+          - failing
+          - cancelled
+          type: string
+        url:
+          type: string
+      required:
+      - url
+      - prUrl
+      - headSha
+      - name
+      - since
+      - state
       type: object
     WorkspaceCommitSummary:
       properties:

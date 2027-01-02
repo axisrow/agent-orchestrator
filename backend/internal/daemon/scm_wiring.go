@@ -176,8 +176,12 @@ func isSCMDialFailure(err error) bool {
 // set whole rather than cloned from http.DefaultTransport, whose list may
 // already carry h2.
 func newSCMHTTPClient(src scmProxySource, logger *slog.Logger) *http.Client {
+	return newSCMHTTPClientWithProxy(scmProxyFunc(src, logger))
+}
+
+func newSCMHTTPClientWithProxy(proxy func(*http.Request) (*url.URL, error)) *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone() //nolint:errcheck // DefaultTransport is always a *http.Transport; the assertion cannot fail
-	transport.Proxy = scmProxyFunc(src, logger)
+	transport.Proxy = proxy
 	transport.DialContext = scmDialer.DialContext
 	transport.TLSHandshakeTimeout = scmTLSHandshakeTimeout
 	transport.ResponseHeaderTimeout = scmResponseHeaderTimeout
@@ -301,6 +305,35 @@ func githubTokens() scmgithub.TokenSource {
 	return scmgithub.FallbackTokenSource{
 		scmgithub.EnvTokenSource{EnvVars: []string{"AO_GITHUB_TOKEN"}},
 		&scmgithub.GHTokenSource{},
+	}
+}
+
+// A credential-bearing standalone review never falls back from an invalid
+// explicit SCM route; an unset preference keeps the standard environment/direct route.
+func scmCheckoutProxy(src scmProxySource) func(*http.Request) (*url.URL, error) {
+	return scmCheckoutProxyWithEnvironment(src, http.ProxyFromEnvironment)
+}
+
+func scmCheckoutProxyWithEnvironment(src scmProxySource, environment func(*http.Request) (*url.URL, error)) func(*http.Request) (*url.URL, error) {
+	return func(req *http.Request) (*url.URL, error) {
+		raw := ""
+		if src != nil {
+			raw = strings.TrimSpace(src.ScmProxyURL(req.Context()))
+		}
+		if raw == "" {
+			// Preserve the existing deliberate environment/direct semantics.
+			return environment(req)
+		}
+		parsed, err := url.Parse(raw)
+		if err != nil || parsed.Hostname() == "" || parsed.Opaque != "" || parsed.RawQuery != "" || parsed.Fragment != "" || (parsed.Path != "" && parsed.Path != "/") {
+			return nil, errors.New("SCM checkout route invalid")
+		}
+		switch parsed.Scheme {
+		case "http", "https", "socks5", "socks5h":
+			return parsed, nil
+		default:
+			return nil, errors.New("SCM checkout route invalid")
+		}
 	}
 }
 

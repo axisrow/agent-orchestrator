@@ -19,6 +19,10 @@ var ErrDuplicateReviewRun = errors.New("domain: review run already exists for se
 // the coordinator re-arms the same target SHA.
 const ReviewRunCancelledByKill = "cancelled because reviewer session was killed"
 
+// ReviewRunSkipped is recorded when a sequential reviewer picks up another
+// task in the same batch without submitting its previous result.
+const ReviewRunSkipped = "reviewer moved to another task without submitting a result"
+
 // Review is the per-worker, per-reviewer-harness code-review record. A repeat
 // trigger for the same harness reuses this row; the per-pass facts live on
 // ReviewRun.
@@ -73,9 +77,11 @@ type ReviewerSurface struct {
 
 // ReviewRun is one review pass against a worker's PR.
 type ReviewRun struct {
-	ID        string    `json:"id"`
-	ReviewID  string    `json:"reviewId"`
-	SessionID SessionID `json:"sessionId"`
+	// PickupWaitSince excludes time spent behind other tasks in a shared queue.
+	PickupWaitSince time.Time `json:"-"`
+	ID              string    `json:"id"`
+	ReviewID        string    `json:"reviewId"`
+	SessionID       SessionID `json:"sessionId"`
 	// BatchID groups review runs created by one trigger so worker feedback can
 	// be delivered once after the whole trigger batch is terminal. Empty marks
 	// legacy/single-run delivery.
@@ -127,6 +133,7 @@ type ReviewRun struct {
 	// daemon restarts. An operator's explicit `ao review publish` is not
 	// budgeted; it reconciles before posting, so it cannot duplicate a review.
 	PublishAttempts int        `json:"publishAttempts"`
+	StartedAt       *time.Time `json:"startedAt,omitempty"`
 	CreatedAt       time.Time  `json:"createdAt"`
 	DeliveredAt     *time.Time `json:"deliveredAt,omitempty"`
 	// AutoInjectReview snapshots the session policy when this result is first
@@ -239,11 +246,31 @@ type ReviewerHandle struct {
 // StandaloneReview keeps the provider revision separate from worker ownership.
 // Run.SessionID is always empty. A completed verdict describes this pair only.
 type StandaloneReview struct {
-	Model   string    `json:"model,omitempty"`
-	Effort  string    `json:"effort,omitempty"`
-	Run     ReviewRun `json:"run"`
-	BaseSHA string    `json:"baseSha"`
-	Phase   string    `json:"phase"`
-	Routing string    `json:"routing"`
-	Problem string    `json:"problem,omitempty"`
+	// LaunchID and HandleID fence submissions and cleanup to one attempt.
+	// The store persists them privately, outside the public queue.
+	HandleID    string    `json:"-"`
+	LaunchID    string    `json:"-"`
+	Model       string    `json:"model,omitempty"`  // Selected preference; empty uses native defaults.
+	Effort      string    `json:"effort,omitempty"` // Selected preference; empty uses native defaults.
+	BotMode     string    `json:"botMode,omitempty"`
+	BotModel    string    `json:"botModel,omitempty"`
+	BotCoverage string    `json:"botCoverage,omitempty"`
+	BotScope    string    `json:"botScope,omitempty"`
+	Run         ReviewRun `json:"run"`
+	BaseSHA     string    `json:"baseSha"`
+	// Conversation comments have their own identity and no GitHub review state.
+	GithubCommentID  string `json:"githubCommentId,omitempty"`
+	GithubCommentURL string `json:"githubCommentUrl,omitempty"`
+	Phase            string `json:"phase"`
+	Routing          string `json:"routing"`
+	Problem          string `json:"problem,omitempty"`
+}
+
+// ReviewBotStatus exposes policy without any account, receipt or key paths.
+type ReviewBotStatus struct {
+	Enabled    bool     `json:"enabled"`
+	Repository string   `json:"repository"`
+	Automatic  bool     `json:"automatic"`
+	Publish    bool     `json:"publish"`
+	Paused     []string `json:"paused,omitempty"`
 }

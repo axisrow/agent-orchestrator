@@ -18,6 +18,8 @@ import (
 )
 
 type reportOptions struct {
+	waiting, blocked                    bool
+	waitFor, condition, requestID       string
 	note, noteFile                      string
 	noteSet                             bool
 	artifacts, prsCreated, prsReviewed  []string
@@ -30,6 +32,10 @@ type reportAPIOutput struct {
 }
 
 type reportAPIRequest struct {
+	WaitFor       string `json:"waitFor,omitempty"`
+	WaitCondition string `json:"waitCondition,omitempty"`
+	RequestID     string `json:"requestId,omitempty"`
+
 	SessionID string            `json:"sessionId"`
 	State     string            `json:"state,omitempty"`
 	Note      string            `json:"note,omitempty"`
@@ -61,6 +67,11 @@ func newReportCommand(ctx *commandContext) *cobra.Command {
 	f.BoolVar(&o.checkpoint, "checkpoint", false, "Report a checkpoint")
 	f.BoolVar(&o.needsInput, "needs-input", false, "Report that input is needed")
 	f.BoolVar(&o.stuck, "stuck", false, "Report that work is stuck")
+	f.BoolVar(&o.blocked, "blocked", false, "Report a blocker with its reason in --note")
+	f.BoolVar(&o.waiting, "waiting", false, "Report a bounded wait with --condition and --for")
+	f.StringVar(&o.waitFor, "for", "", "Waiting duration (1m to 24h)")
+	f.StringVar(&o.condition, "condition", "", "Waiting predicate: checks-passed=<PR URL> or merged=<PR URL>")
+	f.StringVar(&o.requestID, "request-id", "", "Stable per-session retry key for this report")
 	f.BoolVar(&o.done, "done", false, "Report that work is done")
 	return cmd
 }
@@ -69,7 +80,11 @@ func (c *commandContext) report(ctx context.Context, args []string, o reportOpti
 	states := []struct {
 		on    bool
 		state domain.ReportState
-	}{{o.checkpoint, domain.ReportCheckpoint}, {o.needsInput, domain.ReportNeedsInput}, {o.stuck, domain.ReportStuck}, {o.done, domain.ReportDone}}
+	}{
+		{o.checkpoint, domain.ReportCheckpoint}, {o.needsInput, domain.ReportNeedsInput},
+		{o.stuck, domain.ReportStuck}, {o.done, domain.ReportDone},
+		{o.blocked, domain.ReportBlocked}, {o.waiting, domain.ReportWaiting},
+	}
 	selected := domain.ReportState("")
 	count := 0
 	for _, candidate := range states {
@@ -82,6 +97,12 @@ func (c *commandContext) report(ctx context.Context, args []string, o reportOpti
 		return usageError{errors.New("usage: state flags are mutually exclusive")}
 	}
 
+	if _, err := domain.ParseReportWait(selected, o.condition, o.waitFor); err != nil {
+		return usageError{errors.New("usage: only --waiting requires --condition checks-passed=<URL> or merged=<URL> and --for 1m..24h")}
+	}
+	if !domain.ValidReportRequestID(o.requestID) {
+		return usageError{errors.New("usage: invalid --request-id")}
+	}
 	outputs := make([]domain.ReportOutput, 0, len(o.artifacts)+len(o.prsCreated)+len(o.prsReviewed))
 	for _, reference := range o.artifacts {
 		outputs = append(outputs, domain.ReportOutput{Kind: domain.ReportOutputArtifact, Reference: reference})
@@ -132,6 +153,10 @@ func (c *commandContext) report(ctx context.Context, args []string, o reportOpti
 	if message == "" {
 		text = o.note
 	}
+	// Auto-spill generates a fresh path, which cannot be retried verbatim.
+	if o.requestID != "" && utf8.RuneCountInString(text) > domain.MaxReportTextCharacters {
+		return usageError{errors.New("usage: attach long text with --artifact when using --request-id")}
+	}
 	inline, spilledPath, err := spillReportText(text, sessionID)
 	if err != nil {
 		return err
@@ -139,7 +164,7 @@ func (c *commandContext) report(ctx context.Context, args []string, o reportOpti
 	if spilledPath != "" {
 		apiOutputs = append(apiOutputs, reportAPIOutput{Kind: string(domain.ReportOutputArtifact), Reference: spilledPath})
 	}
-	req := reportAPIRequest{SessionID: sessionID, State: string(selected), Outputs: apiOutputs}
+	req := reportAPIRequest{WaitFor: o.waitFor, WaitCondition: o.condition, RequestID: o.requestID, SessionID: sessionID, State: string(selected), Outputs: apiOutputs}
 	if message != "" {
 		req.Message = inline
 	} else {

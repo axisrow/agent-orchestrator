@@ -76,7 +76,7 @@ export function describeHarness(input: HarnessDescribeInput) {
 	// A failed background fetch is not a new observation. Keep the last
 	// action; the click-time probe still verifies target and ownership.
 	const updateAvailable = hasConfirmedHarnessUpdate(advisory);
-	const currentVersion = advisory?.currentVersion?.trim();
+	const currentVersion = readinessAgent?.installation.version || advisory?.currentVersion?.trim();
 	const busy = pending || isActiveInstallJob(job);
 	const currentOperation = attempt && (pending || actionError || attempt.startedAt === job?.startedAt) ? attempt.operation : undefined;
 	const jobFailed = isFailedInstallJob(job);
@@ -109,7 +109,9 @@ export function describeHarness(input: HarnessDescribeInput) {
 	const needsLogin = needsHarnessLogin(authPlan, authStatus);
 	const showUpdate = updateAvailable && !input.authPlansPending && !input.authPlansFailed;
 	const hasDiagnostics = Boolean(job && jobFailed && (job.error || job.output || job.method || job.expectedDestination));
-	const authSummary = authStatus === "configured" || authStatus === "authorized" ? t(isSetupAction ? "settings.harness.configured" : "settings.harness.loggedIn")
+	const unverifiedModule = Boolean(readinessAgent?.module && authStatus === "configured");
+	const authSummary = unverifiedModule ? t("settings.harness.loginUnknown")
+		: authStatus === "configured" || authStatus === "authorized" ? t(isSetupAction ? "settings.harness.configured" : "settings.harness.loggedIn")
 		: authStatus === "not_applicable" || (!input.authPlansPending && (!authPlan || authPlan.action === "instructions")) ? t("settings.harness.installed")
 		: authPlan && !authPlan.available ? (authPlan.reason ?? t("settings.harness.authFailed"))
 		: authStatus === "unauthorized" ? t(isSetupAction ? "settings.harness.notConfigured" : "settings.harness.loginRequired")
@@ -118,9 +120,11 @@ export function describeHarness(input: HarnessDescribeInput) {
 		: job?.status === "verifying" ? t("settings.harness.verifying")
 		: currentOperation === "update" ? t("settings.harness.updating")
 		: currentOperation === "install" ? t("settings.harness.installing") : t("settings.harness.working");
-	const rowError = actionError ?? authState?.error ?? (jobFailed ? job?.error ?? t("settings.harness.installFailed") : undefined);
+	const checkError = readinessAgent?.installation;
+	const probeError = checkError && ["incompatible", "install_check_failed", "install_check_timeout"].includes(checkError.reasonCode) ? checkError.reason : undefined;
+	const rowError = probeError ?? actionError ?? authState?.error ?? (jobFailed ? job?.error ?? t("settings.harness.installFailed") : undefined);
 	const listTone: HarnessTone = !isInstalled ? (rowError ? "error" : "off")
-		: rowError || needsLogin ? "error" : "ok";
+		: rowError || needsLogin ? "error" : unverifiedModule ? "off" : "ok";
 	const authProgress = rowAuthWorkflow?.phase === "verifying" ? t(rowAuthWorkflow.action === "logout" ? "settings.harness.checkingLogout" : "settings.harness.checkingLogin")
 		: rowAuthWorkflow?.phase === "closing" ? t("settings.harness.authClosing")
 		: rowAuthWorkflow && rowAuthWorkflow.phase !== "running" ? rowAuthWorkflow.reason ?? t("settings.harness.loginUnknown")
@@ -130,7 +134,7 @@ export function describeHarness(input: HarnessDescribeInput) {
 		: job?.status === "interrupted" ? t("settings.harness.interrupted")
 		: installMethod && availableMethodsLabel ? t("settings.harness.availableWith", { method: availableMethodsLabel }) : plan?.reason ?? t("settings.harness.manualRequired");
 	const statusLabel = isInstalled ? rowError ?? (authBusy ? authProgress : authSummary)
-		: installationPending ? t("settings.harness.installationUnknown")
+		: installationPending ? probeError ?? t("settings.harness.installationUnknown")
 		: job?.status === "interrupted" ? t("settings.harness.interrupted")
 		: rowError ?? installNote;
 	const versionText = currentVersion ? versionLabel(currentVersion) : t("settings.harness.versionUnavailable");
