@@ -188,26 +188,27 @@ var (
 	// "spawn <id>:" so wrapping them does not change daemon-log wording, while
 	// errors.Is can tell the service which stage failed. More specific wrapped
 	// sentinels (branch, agent binary, chat preflight) still match first.
-	ErrSpawnPrompt             = errors.New("prompt")
-	ErrSpawnCreate             = errors.New("create")
-	ErrSpawnSystemPrompt       = errors.New("system prompt file")
-	ErrSpawnArtifactDir        = errors.New("artifact dir")
-	ErrSpawnAgentAccount       = errors.New("agent account")
-	ErrWorkspaceCreate         = errors.New("workspace")
-	ErrWorkspaceProvision      = errors.New("provision")
-	ErrSpawnAttachments        = errors.New("attachments")
-	ErrSpawnBrowser            = errors.New("browser capability")
-	ErrSpawnPrepare            = errors.New("prepare")
-	ErrSpawnPromptDelivery     = errors.New("prompt delivery")
-	ErrSpawnLaunchCommand      = errors.New("launch command")
-	ErrSpawnSupervisor         = errors.New("supervisor")
-	ErrSpawnPrepareLaunch      = errors.New("prepare launch")
-	ErrRuntimeCreate           = errors.New("runtime")
-	ErrSpawnCommit             = errors.New("completed")
-	ErrSpawnDeliverPrompt      = errors.New("deliver prompt")
-	ErrClientRequestConflict   = errors.New("client request id belongs to a different task")
-	ErrClientRequestIncomplete = errors.New("client request has an incomplete prior spawn")
-	ErrChatController          = errors.New("chat controller")
+	ErrSpawnPrompt                 = errors.New("prompt")
+	ErrSpawnCreate                 = errors.New("create")
+	ErrSpawnSystemPrompt           = errors.New("system prompt file")
+	ErrSpawnArtifactDir            = errors.New("artifact dir")
+	ErrSpawnAgentAccount           = errors.New("agent account")
+	ErrWorkspaceCreate             = errors.New("workspace")
+	ErrWorkspaceProvision          = errors.New("provision")
+	ErrSpawnAttachments            = errors.New("attachments")
+	ErrSpawnBrowser                = errors.New("browser capability")
+	ErrSpawnPrepare                = errors.New("prepare")
+	ErrSpawnPromptDelivery         = errors.New("prompt delivery")
+	ErrSpawnLaunchCommand          = errors.New("launch command")
+	ErrSpawnSupervisor             = errors.New("supervisor")
+	ErrSpawnPrepareLaunch          = errors.New("prepare launch")
+	ErrRuntimeCreate               = errors.New("runtime")
+	ErrSpawnCommit                 = errors.New("completed")
+	ErrSpawnDeliverPrompt          = errors.New("deliver prompt")
+	ErrSpawnRuntimeStopUnconfirmed = errors.New("spawn rollback: runtime teardown unconfirmed")
+	ErrClientRequestConflict       = errors.New("client request id belongs to a different task")
+	ErrClientRequestIncomplete     = errors.New("client request has an incomplete prior spawn")
+	ErrChatController              = errors.New("chat controller")
 )
 
 // wrapSpawnStage annotates a spawn failure with a stage sentinel. The original
@@ -589,12 +590,16 @@ type Manager struct {
 	statusRecoveryFailed        bool
 	statusRecoveryRevision      uint64
 	statusRecoveries            map[domain.SessionID]statusRecovery
-	statusVerificationLimit     time.Duration
-	startupChatRetryDelays      []time.Duration
-	agentOpMu                   sync.Mutex
-	agentOperations             map[domain.SessionID]agentOperationKind
-	interfaceRecoveryMu         sync.Mutex
-	deferredInterfaceRecovery   map[domain.SessionID]string
+	// A failed retention write leaves this daemon with possible runtime ownership
+	// absent from the durable row. This is not a restart-safe receipt.
+	unretainedSpawnOwnersMu   sync.Mutex
+	unretainedSpawnOwners     map[unretainedSpawnOwner]struct{}
+	statusVerificationLimit   time.Duration
+	startupChatRetryDelays    []time.Duration
+	agentOpMu                 sync.Mutex
+	agentOperations           map[domain.SessionID]agentOperationKind
+	interfaceRecoveryMu       sync.Mutex
+	deferredInterfaceRecovery map[domain.SessionID]string
 	// switchDecisionInput opens a narrow human-only terminal lane while the
 	// source is blocked on permission during a mandatory switch.
 	switchDecisionInput map[domain.SessionID]domain.AgentSwitchID
@@ -1857,24 +1862,30 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 		rec.Metadata = metadata
 		rec.UpdatedAt = m.clock()
 		if err := m.store.UpdateSession(ctx, rec); err != nil {
-			runtimeDestroyed := m.destroySpawnRuntimeAfterFailure(ctx, handle)
-			workspaceDestroyed := m.rollbackPreparedSpawnWorkspaceAfterFailure(ctx, rec, ws, workspaceProject, runtimeDestroyed)
-			m.markSpawnFailedTerminatedAfterFailure(ctx, id, runtimeDestroyed && workspaceDestroyed)
+			if stopErr := m.stopFailedSpawnRuntime(ctx, rec, metadata, handle); stopErr != nil {
+				return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnCommit, errors.Join(err, stopErr))
+			}
+			workspaceDestroyed := m.rollbackPreparedSpawnWorkspaceAfterFailure(ctx, rec, ws, workspaceProject)
+			m.markSpawnFailedTerminatedAfterFailure(ctx, id, workspaceDestroyed)
 			return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnCommit, err)
 		}
 	}
 	if err := m.lcm.MarkSpawned(ctx, id, metadata); err != nil {
-		runtimeDestroyed := m.destroySpawnRuntimeAfterFailure(ctx, handle)
-		m.rollbackPreparedSpawnWorkspaceAfterFailure(ctx, rec, ws, workspaceProject, runtimeDestroyed)
+		if stopErr := m.stopFailedSpawnRuntime(ctx, rec, metadata, handle); stopErr != nil {
+			return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnCommit, errors.Join(err, stopErr))
+		}
+		m.rollbackPreparedSpawnWorkspaceAfterFailure(ctx, rec, ws, workspaceProject)
 		m.markSpawnFailedTerminatedAfterFailure(ctx, id, false)
 		return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnCommit, err)
 	}
 	timings.mark("record")
 	if delivery == ports.PromptDeliveryAfterStart {
 		if err := m.deliverAfterStartPrompt(ctx, agent, launchCfg, handle, id, afterStartPrompt); err != nil {
-			runtimeDestroyed := m.destroySpawnRuntimeAfterFailure(ctx, handle)
-			workspaceDestroyed := m.rollbackPreparedSpawnWorkspaceAfterFailure(ctx, rec, ws, workspaceProject, runtimeDestroyed)
-			m.markSpawnFailedTerminatedAfterFailure(ctx, id, runtimeDestroyed && workspaceDestroyed)
+			if stopErr := m.stopFailedSpawnRuntime(ctx, rec, metadata, handle); stopErr != nil {
+				return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnDeliverPrompt, errors.Join(err, stopErr))
+			}
+			workspaceDestroyed := m.rollbackPreparedSpawnWorkspaceAfterFailure(ctx, rec, ws, workspaceProject)
+			m.markSpawnFailedTerminatedAfterFailure(ctx, id, workspaceDestroyed)
 			return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnDeliverPrompt, err)
 		}
 		timings.mark("promptDelivery")
@@ -2523,10 +2534,125 @@ func spawnRollbackContext(ctx context.Context) (context.Context, context.CancelF
 	return context.WithTimeout(context.WithoutCancel(ctx), spawnRollbackBudget)
 }
 
-func (m *Manager) destroySpawnRuntimeAfterFailure(ctx context.Context, handle ports.RuntimeHandle) bool {
+func (m *Manager) destroySpawnRuntimeAfterFailure(ctx context.Context, handle ports.RuntimeHandle) {
 	cleanupCtx, cancel := spawnRollbackContext(ctx)
 	defer cancel()
-	return m.runtime.Destroy(cleanupCtx, handle) == nil
+	_ = m.runtime.Destroy(cleanupCtx, handle)
+}
+
+// stopFailedSpawnRuntime is the rollback boundary after Create returned a
+// handle. A failed Destroy is not a stop receipt, even if a later liveness
+// probe cannot dial the host. Preserve resource ownership and return an error
+// before any worktree, prompt or session-termination cleanup.
+func (m *Manager) stopFailedSpawnRuntime(ctx context.Context, rec domain.SessionRecord, metadata domain.SessionMetadata, handle ports.RuntimeHandle) error {
+	cleanupCtx, cancel := spawnRollbackContext(ctx)
+	destroyErr := m.runtime.Destroy(cleanupCtx, handle)
+	cancel()
+	if destroyErr == nil {
+		return nil
+	}
+
+	// MarkSpawned may have failed before publishing the successful Create's
+	// handle. Persist only those possible-owner facts, never a successful
+	// launch, activity transition or release, and never overwrite a replacement.
+	cleanupCtx, cancel = spawnRollbackContext(ctx)
+	defer cancel()
+	var retainErr error
+	writer, ok := m.store.(interface {
+		RetainUnconfirmedSpawnOwner(context.Context, domain.SessionRecord, domain.SessionMetadata) (bool, error)
+	})
+	if !ok {
+		retainErr = errors.New("spawn rollback: durable ownership retention unavailable")
+	} else if retained, err := writer.RetainUnconfirmedSpawnOwner(cleanupCtx, rec, metadata); err != nil {
+		retainErr = fmt.Errorf("spawn rollback: retain unconfirmed runtime ownership: %w", err)
+	} else if !retained {
+		retainErr = errors.New("spawn rollback: ownership changed or could not be retained")
+	}
+	if retainErr != nil {
+		// The caller (including automation rollback) must not treat a seed
+		// without a handle as stopped while this daemon knows Create succeeded.
+		m.rememberUnretainedSpawnOwner(unretainedSpawnOwner{
+			id: rec.ID, createdAt: rec.CreatedAt, handle: metadata.RuntimeHandleID, launch: metadata.RuntimeLaunchID,
+			branch: metadata.Branch, workspace: metadata.WorkspacePath, repo: metadata.WorkspaceRepoPath,
+		})
+	}
+	stopErr := fmt.Errorf("%w: %w", ErrSpawnRuntimeStopUnconfirmed, errors.Join(destroyErr, retainErr))
+	m.logger.Warn("spawn rollback: preserving workspace and session after unconfirmed runtime stop", "sessionID", rec.ID, "error", stopErr)
+	return stopErr
+}
+
+type unretainedSpawnOwner struct {
+	id                                      domain.SessionID
+	createdAt                               time.Time
+	handle, launch, branch, workspace, repo string
+}
+
+func (o unretainedSpawnOwner) matches(rec domain.SessionRecord) bool {
+	return o.id == rec.ID && !o.createdAt.IsZero() && o.createdAt.Equal(rec.CreatedAt) &&
+		o.handle != "" && o.launch != "" && o.workspace != "" &&
+		domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeTUI &&
+		rec.Metadata.RuntimeHandleID == o.handle && rec.Metadata.RuntimeLaunchID == o.launch &&
+		rec.Metadata.Branch == o.branch && rec.Metadata.WorkspacePath == o.workspace &&
+		rec.Metadata.WorkspaceRepoPath == o.repo &&
+		rec.Metadata.ProviderConversationID == "" && rec.Metadata.ControllerGeneration == ""
+}
+
+// Preserve each possible owner by exact row birth and runtime identity. An
+// allocator can reuse a deleted seed's ID, and a later uncertain launch must
+// never overwrite the first hold or be hidden by that older row birth.
+func (m *Manager) rememberUnretainedSpawnOwner(owner unretainedSpawnOwner) {
+	owner.createdAt = owner.createdAt.UTC()
+	m.unretainedSpawnOwnersMu.Lock()
+	defer m.unretainedSpawnOwnersMu.Unlock()
+	if m.unretainedSpawnOwners == nil {
+		m.unretainedSpawnOwners = make(map[unretainedSpawnOwner]struct{})
+	}
+	m.unretainedSpawnOwners[owner] = struct{}{}
+}
+
+func (m *Manager) hasUnretainedSpawnOwner(id domain.SessionID) bool {
+	m.unretainedSpawnOwnersMu.Lock()
+	defer m.unretainedSpawnOwnersMu.Unlock()
+	for owner := range m.unretainedSpawnOwners {
+		if owner.id == id {
+			return true
+		}
+	}
+	return false
+}
+
+// Never act on a missing or incomplete row in this daemon when Create returned
+// a handle but neither stop nor durable ownership could be confirmed. A new
+// row birth does not inherit the previous row's in-memory observation; a
+// separate hold for the new birth (or another owner of that birth) still blocks.
+func (m *Manager) unretainedSpawnOwnerBlocks(id domain.SessionID, rec domain.SessionRecord, found bool) bool {
+	m.unretainedSpawnOwnersMu.Lock()
+	defer m.unretainedSpawnOwnersMu.Unlock()
+	for owner := range m.unretainedSpawnOwners {
+		if owner.id != id {
+			continue
+		}
+		if !found {
+			return true
+		}
+		if !owner.createdAt.IsZero() && !rec.CreatedAt.IsZero() && !owner.createdAt.Equal(rec.CreatedAt) {
+			continue
+		}
+		if !owner.matches(rec) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) confirmUnretainedSpawnStopped(rec domain.SessionRecord) {
+	m.unretainedSpawnOwnersMu.Lock()
+	defer m.unretainedSpawnOwnersMu.Unlock()
+	for owner := range m.unretainedSpawnOwners {
+		if owner.matches(rec) {
+			delete(m.unretainedSpawnOwners, owner)
+		}
+	}
 }
 
 func (m *Manager) rollbackSpawnSeedRowAfterFailure(ctx context.Context, id domain.SessionID) {
@@ -2535,7 +2661,9 @@ func (m *Manager) rollbackSpawnSeedRowAfterFailure(ctx context.Context, id domai
 	m.rollbackSpawnSeedRow(cleanupCtx, id)
 }
 
-func (m *Manager) rollbackPreparedSpawnWorkspaceAfterFailure(ctx context.Context, rec domain.SessionRecord, ws ports.WorkspaceInfo, workspaceProject *ports.WorkspaceProjectInfo, runtimeDestroyed bool) bool {
+// TUI spawn rollback callers must confirm runtime destruction before entering
+// this cleanup helper. The preexisting Chat rollback path is unchanged.
+func (m *Manager) rollbackPreparedSpawnWorkspaceAfterFailure(ctx context.Context, rec domain.SessionRecord, ws ports.WorkspaceInfo, workspaceProject *ports.WorkspaceProjectInfo) bool {
 	cleanupCtx, cancel := spawnRollbackContext(ctx)
 	workspaceDestroyed := m.destroySpawnWorkspace(cleanupCtx, ws, workspaceProject)
 	cancel()
@@ -2546,7 +2674,7 @@ func (m *Manager) rollbackPreparedSpawnWorkspaceAfterFailure(ctx context.Context
 		return true
 	}
 	cleanupCtx, cancel = spawnRollbackContext(ctx)
-	m.preserveFailedSpawnWorkspace(cleanupCtx, rec.ID, ws, runtimeDestroyed)
+	m.preserveFailedSpawnWorkspace(cleanupCtx, rec.ID, ws, true)
 	cancel()
 	return false
 }
@@ -3033,6 +3161,15 @@ func (m *Manager) kill(ctx context.Context, id domain.SessionID, backgroundClean
 	} else if active {
 		return KillResult{}, fmt.Errorf("kill %s: %w", id, ErrInterfaceTransitionInProgress)
 	}
+	if m.hasUnretainedSpawnOwner(id) {
+		current, found, err := m.store.GetSession(ctx, id)
+		if err != nil {
+			return KillResult{}, fmt.Errorf("kill %s: %w", id, err)
+		}
+		if m.unretainedSpawnOwnerBlocks(id, current, found) {
+			return KillResult{}, fmt.Errorf("kill %s: %w", id, ErrSpawnRuntimeStopUnconfirmed)
+		}
+	}
 	// Accept the archive's retry fence durably under the kill operation before
 	// the next fallible read, without declaring the runtime stopped. If this
 	// write fails the archive is unaccepted; return the error without teardown.
@@ -3042,6 +3179,9 @@ func (m *Manager) kill(ctx context.Context, id domain.SessionID, backgroundClean
 	rec, ok, err := m.store.GetSession(ctx, id)
 	if err != nil {
 		return KillResult{}, fmt.Errorf("kill %s: %w", id, err)
+	}
+	if m.unretainedSpawnOwnerBlocks(id, rec, ok) {
+		return KillResult{}, fmt.Errorf("kill %s: %w", id, ErrSpawnRuntimeStopUnconfirmed)
 	}
 	if !ok {
 		return KillResult{}, nil // already gone: benign race
@@ -3085,6 +3225,7 @@ func (m *Manager) kill(ctx context.Context, id domain.SessionID, backgroundClean
 		if err := m.runtime.Destroy(ctx, handle); err != nil {
 			return KillResult{}, fmt.Errorf("kill %s: runtime: %w", id, err)
 		}
+		m.confirmUnretainedSpawnStopped(rec)
 	}
 	if err := m.settleSourceRestoreQuarantineOnKill(ctx, rec); err != nil {
 		return KillResult{}, fmt.Errorf("kill %s: agent switch: %w", id, err)
@@ -3729,6 +3870,11 @@ func (m *Manager) resumeAgentWithOperation(ctx context.Context, id domain.Sessio
 	rec, ok, err := m.store.GetSession(ctx, id)
 	if err != nil {
 		return RestoreResult{}, fmt.Errorf("resume agent %s: %w", id, err)
+	}
+	// A failed retention write can leave a possibly live runtime without a
+	// durable handle. Do not clear retry/recovery state or delete its seed.
+	if m.unretainedSpawnOwnerBlocks(id, rec, ok) {
+		return RestoreResult{}, fmt.Errorf("resume agent %s: %w", id, ErrSpawnRuntimeStopUnconfirmed)
 	}
 	if !ok {
 		return RestoreResult{}, fmt.Errorf("resume agent %s: %w", id, ErrNotFound)
@@ -4541,6 +4687,9 @@ func (m *Manager) saveAndTeardownOne(ctx context.Context, rec domain.SessionReco
 // worktree, preserving conversation identity when recovery fails. Startup uses
 // checkSessionHealth instead so missing agents stay stopped.
 func (m *Manager) reconcileLive(ctx context.Context, rec domain.SessionRecord) error {
+	if m.unretainedSpawnOwnerBlocks(rec.ID, rec, true) {
+		return fmt.Errorf("reconcile %s: %w", rec.ID, ErrSpawnRuntimeStopUnconfirmed)
+	}
 	if rec.HibernatedAt != nil {
 		return nil
 	}
