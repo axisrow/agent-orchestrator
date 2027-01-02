@@ -175,10 +175,10 @@ func TestQATriggerPostsThePRAndPrintsThePass(t *testing.T) {
 
 	newQAFakeDaemon(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusConflict)
-		_, _ = io.WriteString(w, `{"error":"conflict","code":"QA_GATE_CLOSED","message":"QA gate closed: not_approved","requestId":"request-2"}`)
+		_, _ = io.WriteString(w, `{"error":"conflict","code":"QA_GATE_CLOSED","message":"QA gate closed: ineligible","requestId":"request-2"}`)
 	})
 	_, _, err = runQA(t, "qa", "trigger", "mer-1")
-	if err == nil || ExitCode(err) != 1 || !strings.Contains(err.Error(), "QA_GATE_CLOSED") {
+	if err == nil || ExitCode(err) != 1 || !strings.Contains(err.Error(), "QA_GATE_CLOSED") || !strings.Contains(err.Error(), "ineligible") {
 		t.Fatalf("closed gate err=%v exit=%d", err, ExitCode(err))
 	}
 	if _, _, err := runQA(t, "qa", "trigger"); err == nil || ExitCode(err) != 2 {
@@ -189,8 +189,9 @@ func TestQATriggerPostsThePRAndPrintsThePass(t *testing.T) {
 func TestQAListPrintsModeDecisionsAndPasses(t *testing.T) {
 	newQAFakeDaemon(t, func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, `{"mode":"manual","prs":[
-			{"prUrl":"`+qaTestPR+`","targetSha":"`+qaTestSHA+`","reason":"not_approved","staleRun":{"id":"qa-1","targetSha":"1111111111111111111111111111111111111111","status":"failed","failureReason":"superseded by a newer commit"}},
-			{"prUrl":"https://github.com/example/repo/pull/8","targetSha":"3333333333333333333333333333333333333333","reason":"run_exists","run":{"id":"qa-3","targetSha":"3333333333333333333333333333333333333333","status":"complete","verdict":"blocked","scenarios":[{}]}}
+			{"prUrl":"`+qaTestPR+`","targetSha":"`+qaTestSHA+`","reason":"ineligible","staleRun":{"id":"qa-1","targetSha":"1111111111111111111111111111111111111111","status":"failed","failureReason":"superseded by a newer commit"}},
+			{"prUrl":"https://github.com/example/repo/pull/8","targetSha":"3333333333333333333333333333333333333333","reason":"run_exists","run":{"id":"qa-3","targetSha":"3333333333333333333333333333333333333333","status":"complete","verdict":"blocked","scenarios":[{}]}},
+			{"prUrl":"https://github.com/example/repo/pull/9","targetSha":"4444444444444444444444444444444444444444","canStart":true}
 		],"runs":[]}`)
 	})
 	out, stderr, err := runQA(t, "qa", "list", "mer-1")
@@ -199,8 +200,9 @@ func TestQAListPrintsModeDecisionsAndPasses(t *testing.T) {
 	}
 	for _, want := range []string{
 		"qa mode manual",
-		qaTestPR + " at 222222222222: no pass; stale pass for 111111111111: failed (superseded by a newer commit) (not_approved)",
+		qaTestPR + " at 222222222222: no pass; stale pass for 111111111111: failed (superseded by a newer commit) (ineligible)",
 		"https://github.com/example/repo/pull/8 at 333333333333: blocked (1 scenario(s)) (run_exists)",
+		"https://github.com/example/repo/pull/9 at 444444444444: no pass (can start)",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("output = %q, want a line %q", out, want)

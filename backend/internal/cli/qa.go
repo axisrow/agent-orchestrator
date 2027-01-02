@@ -95,7 +95,7 @@ func newQATriggerCommand(ctx *commandContext) *cobra.Command {
 	var opts qaTriggerOptions
 	cmd := &cobra.Command{
 		Use:   "trigger [worker-session-id]",
-		Short: "Start a QA pass for a worker's approved PR head",
+		Short: "Start a QA pass for a worker's eligible PR head",
 		Args:  atMostOneArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			session, err := qaSessionArg(args, opts.session)
