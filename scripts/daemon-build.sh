@@ -92,6 +92,14 @@ binary_name="ao${goexe}"
 binary_path="${build_dir}/${binary_name}"
 
 mkdir -p "${build_dir}"
+# Serialize this legacy immediate install with the staged local rebuild. A
+# stale lock is not auto-removed: inspect the previous transaction first.
+lock="$(dirname "${build_dir}")/rebuild-install.lock"
+mkdir "$lock" || { printf 'Another AO install/rebuild is active: %s\n' "$lock" >&2; exit 1; }
+trap 'rmdir "$lock"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 (cd "${backend_dir}" && go build -o "${binary_path}" ./cmd/ao)
 
 if ! install_dir="$(select_install_dir)"; then

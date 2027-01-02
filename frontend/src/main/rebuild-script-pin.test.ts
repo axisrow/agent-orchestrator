@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 
 // rebuild-ao.sh must pin node to an nvm-managed v20/v22 before npm and
 // electron-forge run: brew node 26 silently truncates `forge package`
-// (exit 0, empty out/, the failure only surfaces later at ditto). The
+// (exit 0, empty out/, the failure surfaces when the staged bundle is checked). The
 // 2026-10-25 script rewrite dropped the pin and the build "succeeded" with no
 // app bundle. This guard is textual on purpose — the regression class is
 // exactly "a rewrite loses the pin", so it reads the script and fails when
@@ -66,7 +66,7 @@ describe("scripts/rebuild-ao.sh proxy env passthrough", () => {
 // The sh pin only covers rebuild-ao.sh. Every OTHER path into packaging — a
 // manual `npm run package` from frontend/ — must fail loudly too, because
 // electron-forge under brew node 26 does not error: it exits 0 with an empty
-// out/ and the breakage surfaces only at the later ditto step. The prepackage
+// out/ and the breakage surfaces only when the staged bundle is checked. The prepackage
 // guard (scripts/check-package-node.mjs) is that choke point; these tests run
 // it under the machine's REAL node binaries, so the brew-26 rejection is
 // exercised against the actual offending interpreter.
@@ -100,4 +100,22 @@ describe("prepackage node guard", () => {
 		const run = spawnSync(nvmV20, [guardPath], { encoding: "utf8" });
 		expect(run.status).toBe(0);
 	});
+});
+
+// The entry-point fixture uses a private fake application/cache, fake OS and
+// build commands, and real same-filesystem renames. No real AO process starts.
+describe("scripts/rebuild-ao.sh staged replacement", () => {
+	it("keeps local Forge output in its dedicated rebuild staging directory", () => {
+		const build = readFileSync(fileURLToPath(new URL("../../../scripts/rebuild-ao.sh", import.meta.url)), "utf8");
+		const forge = readFileSync(fileURLToPath(new URL("../../forge.config.ts", import.meta.url)), "utf8");
+		expect(build).toContain('AO_LOCAL_REBUILD_OUT_DIR="$app_stage/out" npm run package');
+		expect(forge).toContain("outDir: localRebuildOutDir || undefined");
+	});
+
+	it.skipIf(process.platform === "win32")("preserves or restores the old pair at each injected failure", () => {
+		const fixture = fileURLToPath(new URL("../../../scripts/rebuild-ao.test.mjs", import.meta.url));
+		const run = spawnSync(process.execPath, ["--test", fixture], { encoding: "utf8", timeout: 90_000 });
+		expect(run.error).toBeUndefined();
+		expect(run.status, run.stdout + run.stderr).toBe(0);
+	}, 95_000);
 });
