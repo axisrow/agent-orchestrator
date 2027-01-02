@@ -92,6 +92,8 @@ export type TerminalSessionState =
 export type UseTerminalSessionOptions = {
 	/** Gates auto-reattach: when false, a dropped socket waits instead of retrying. */
 	daemonReady: boolean;
+	/** Opt out of automatic reconnect after the first attachment loses evidence. */
+	autoReattach?: boolean;
 	/** Refuse user bytes without detaching while a controller handoff owns input. */
 	inputDisabled?: boolean;
 	/** View-only mode: refuse manual input (typing, paste, shortcuts, mouse reports) while output, scrolling, and AO's own sends continue. */
@@ -388,6 +390,7 @@ export function useTerminalSession(session: WorkspaceSession | undefined, option
 			return;
 		}
 		transition("reattaching");
+		if (optionsRef.current.autoReattach === false) return;
 		// Not ready → no timer; the daemonReady effect reconnects when it flips.
 		// A cloud pane targets its sandbox worker, not the local daemon, so it
 		// keeps retrying on its own backoff regardless of local daemon state.
@@ -1189,7 +1192,7 @@ export function useTerminalSession(session: WorkspaceSession | undefined, option
 	const daemonReady = options.daemonReady;
 	useEffect(() => {
 		const r = runtime.current;
-		if (!daemonReady || r.detached) return;
+		if (!daemonReady || r.detached || optionsRef.current.autoReattach === false) return;
 		if (stateRef.current === "reattaching") {
 			if (!r.retryTimer) {
 				r.attempts = 0;
@@ -1255,7 +1258,7 @@ export function useTerminalSession(session: WorkspaceSession | undefined, option
 		previousActivityStateRef.current = session?.activity?.state;
 		const restoredSession = !wasActive && isActive;
 		const resumedAgent = previousActivityState === "exited" && session?.activity?.state !== "exited";
-		if (!handle || (!restoredSession && !resumedAgent) || r.detached || !r.terminal) {
+		if (optionsRef.current.autoReattach === false || !handle || (!restoredSession && !resumedAgent) || r.detached || !r.terminal) {
 			return;
 		}
 		if (r.handle !== handle) return;

@@ -465,6 +465,15 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		}
 	}
 
+	// An explicit request for only draft/conflicting PRs has no reviewable
+	// work. Explain why before reviewer selection or touching any review run.
+	// Automatic sweeps still take the existing reconciliation path.
+	if source != domain.ReviewTriggerAuto {
+		if reason := blockedPRReviewReason(prs); reason != "" {
+			return TriggerResult{}, fmt.Errorf("%w: %s", ErrInvalid, reason)
+		}
+	}
+
 	if err := overrideConfig.Validate(); err != nil {
 		return TriggerResult{}, fmt.Errorf("%w: reviewer config: %w", ErrInvalid, err)
 	}
@@ -550,7 +559,10 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		// already reviewing one. Reconciliation above has proved the reviewer
 		// terminal is still alive, so do not append work to its active batch. A
 		// later sweep can start the remaining PR after the current run terminates.
-		if hadRunningReviewer {
+		// Reconcile stale runs first, but don't mark a reviewer active for
+		// an automatic batch blocked by drafts or confirmed conflicts.
+		blockedAuto := source == domain.ReviewTriggerAuto && blockedPRReviewReason(prs) != ""
+		if hadRunningReviewer || blockedAuto {
 			// A person's rerun reuses the pass already running for this reviewer;
 			// an agent asked for new work and must hear that none started.
 			if opts.Rerun && source == domain.ReviewTriggerAgent {
@@ -1034,6 +1046,24 @@ func headRunningForHarness(runs []domain.ReviewRun, prURL, targetSHA string, har
 		}
 	}
 	return false
+}
+
+// blockedPRReviewReason explains an explicit trigger when none of the
+// selected PRs is eligible and at least one is a draft or has a confirmed
+// merge conflict. Mixed batches with an eligible PR use the normal planner.
+func blockedPRReviewReason(prs []domain.PullRequest) string {
+	var reasons []string
+	for _, pr := range prs {
+		switch prReviewIneligibility(pr) {
+		case reviewEligible:
+			return ""
+		case reviewDraft:
+			reasons = append(reasons, fmt.Sprintf("PR #%d is a draft; mark it Ready for review first", pr.Number))
+		case reviewMergeConflict:
+			reasons = append(reasons, fmt.Sprintf("PR #%d has merge conflicts; resolve them and push the updated head before review", pr.Number))
+		}
+	}
+	return strings.Join(reasons, "; ")
 }
 
 // nothingToReviewError explains why a trigger that asked not to reuse silently

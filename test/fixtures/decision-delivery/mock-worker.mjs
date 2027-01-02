@@ -66,10 +66,11 @@ export function openWorker(path, commands, notify, grant) {
 	}
 
 	async function drain() {
-		if (blocked()) return;
 		const events = history();
 		for (const { message } of events.filter(e => e.message)) {
 			if (events.some(e => e.sent === message.clientMessageId)) continue;
+			// A new request can arrive while the previous send is in flight.
+			if (blocked()) return;
 			await commands.send(message);
 			append({ sent: message.clientMessageId });
 		}
