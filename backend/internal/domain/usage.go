@@ -373,3 +373,10 @@ type SessionStep struct {
 	EndedAt time.Time
 	Failed  bool
 }
+
+// OrphanMemory describes a verified PTY tree without a live owner.
+type OrphanMemory struct {
+	ID       string `json:"id"`
+	RootPID  int    `json:"rootPid"`
+	RSSBytes uint64 `json:"rssBytes"`
+}

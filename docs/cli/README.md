@@ -22,6 +22,20 @@ go build -o ./bin/ao ./cmd/ao
 Every product command resolves to a daemon HTTP route. Run `ao <command>
 --help` for the authoritative flag shape.
 
+### Migrating from the removed `ao ps` command
+
+Use `ao session top` for live sessions. Use `ao session top --orphans` for a
+read-only, instance-wide report of former worker or reviewer IDs, root PIDs and
+tree RSS. With `--json`, each entry in `data` has `id`, `rootPid` and `rssBytes`.
+The session filters `--project` and `--all` apply only to the live view.
+
+A PTY must match the instance registry. Live sessions and reviewer handles
+take precedence. On Unix, the direct supervisor must match the launch ID.
+On Windows, the host PID and exact process creation time must match the values
+recorded at launch. Older Windows hosts lack that timestamp and are skipped.
+A missing creation time or a child older than its parent also disqualifies a
+Windows tree. An empty report means no tree could be verified as orphaned.
+
 ### Daemon control
 
 | Command                       | Purpose                                                                                                                           |
@@ -65,7 +79,9 @@ addresses change on restart.
 | `ao automation create/list/get/update/delete/runs` | `POST/GET/PATCH/DELETE /api/v1/automations` |
 | `ao cue create/list`                | `POST/GET /api/v1/projects/{id}/cues`         |
 | `ao spawn`                          | Targeted launch ensure, then `POST /api/v1/sessions` |
-| `ao session ls`                     | `GET /api/v1/sessions` plus per-session PR summaries and project reports for idle artifact workers. |
+| `ao session ls`                     | `GET /api/v1/sessions` plus per-session PR summaries and project reports for idle artifact workers; shows branch, PR, CI, review, unresolved threads, activity, and age. |
+| `ao session top` | `GET /api/v1/sessions?active=true` and `GET /api/v1/usage/sessions/memory` for live session RSS. |
+| `ao session top --orphans` | `GET /api/v1/usage/sessions/memory?orphans=true` for verified orphan PTY trees only. |
 | `ao session get <id>`               | `GET /api/v1/sessions/{id}` plus project reports for an idle artifact worker. |
 | `ao session interrupt <id>`         | `POST /api/v1/sessions/{id}/stop-turn` (request only; keeps session/workspace) |
 | `ao session kill <id>`              | `POST /api/v1/sessions/{id}/kill`              |

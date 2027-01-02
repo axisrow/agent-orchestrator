@@ -18,6 +18,8 @@ type HostOptions struct {
 	StartOnAttach bool
 	// LazySurface builds the rendered surface only when it is first read.
 	LazySurface bool
+	// Optional output from the Windows spawner, before releasing the host.
+	creationFiletime *uint64
 }
 
 // hostSpawner starts a detached pty-host for the session and returns its

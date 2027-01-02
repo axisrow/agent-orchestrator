@@ -1,7 +1,6 @@
 // Package procinventory snapshots the AO-owned process table, classifies
 // worker/orchestrator trees as owned, orphaned, or foreign, and kills
-// orphaned trees. It is the shared backend for the `ao ps` command and the
-// desktop status bar.
+// orphaned trees for the desktop status bar.
 package procinventory
 
 import (

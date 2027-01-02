@@ -142,6 +142,12 @@ func defaultSpawnHost(ctx context.Context, sessionID, cwd string, argv []string,
 			pid, err := cleanupStartedHostFailure(cmd.Process.Pid, r.err, cmd.Process.Kill)
 			return "", pid, err
 		}
+		// READY reports the child PID (possibly zero), not the PTY host.
+		// The original process handle still pins the host PID. Never populate
+		// diagnostics from a later, potentially recycled PID.
+		if opts.creationFiletime != nil {
+			*opts.creationFiletime = hostCreationFiletime(cmd.Process.Pid)
+		}
 		// Unref: detach stdout so the child is not blocked, then release reference
 		// so our process can exit while the child keeps running.
 		stdout.Close()
@@ -154,4 +160,18 @@ func defaultSpawnHost(ctx context.Context, sessionID, cwd string, argv []string,
 		pid, err := cleanupStartedHostFailure(cmd.Process.Pid, ctx.Err(), cmd.Process.Kill)
 		return "", pid, err
 	}
+}
+
+// Missing evidence disables orphan reporting for this host only.
+func hostCreationFiletime(pid int) uint64 {
+	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	if err != nil {
+		return 0
+	}
+	defer func() { _ = windows.CloseHandle(handle) }()
+	var creation, exit, kernel, user windows.Filetime
+	if windows.GetProcessTimes(handle, &creation, &exit, &kernel, &user) != nil {
+		return 0
+	}
+	return uint64(creation.HighDateTime)<<32 | uint64(creation.LowDateTime)
 }

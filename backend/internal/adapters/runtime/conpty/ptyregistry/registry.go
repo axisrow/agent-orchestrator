@@ -16,11 +16,14 @@ import (
 
 // Entry is one registered pty-host process.
 type Entry struct {
-	SessionID    string `json:"sessionId"`
-	PtyHostPID   int    `json:"ptyHostPid"`
-	PipePath     string `json:"pipePath"`
-	LaunchID     string `json:"launchId,omitempty"`
-	RegisteredAt string `json:"registeredAt"` // RFC3339; set by caller
+	// CreationFiletime binds this Windows PTY host to its kernel creation
+	// time. Store as a decimal string to preserve every tick in JSON.
+	CreationFiletime uint64 `json:"creationFiletime,omitempty,string"`
+	SessionID        string `json:"sessionId"`
+	PtyHostPID       int    `json:"ptyHostPid"`
+	PipePath         string `json:"pipePath"`
+	LaunchID         string `json:"launchId,omitempty"`
+	RegisteredAt     string `json:"registeredAt"` // RFC3339; set by caller
 }
 
 // pidAlive is the PID-liveness probe. Tests replace it with a fake.

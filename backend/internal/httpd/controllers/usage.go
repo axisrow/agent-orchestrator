@@ -17,6 +17,7 @@ import (
 
 // SessionMemoryService samples resident memory per live session.
 type SessionMemoryService interface {
+	ListOrphans(context.Context) ([]domain.OrphanMemory, error)
 	ListMemory(context.Context, domain.ProjectID) ([]domain.SessionMemory, error)
 	// SystemMemory reports host RAM for the panel's total bar. Returns
 	// procmem.ErrUnsupported where the platform can't be read; callers omit
@@ -56,6 +57,18 @@ func (c *UsageController) Register(r chi.Router) {
 func (c *UsageController) listMemory(w http.ResponseWriter, r *http.Request) {
 	if c.Memory == nil {
 		apispec.NotImplemented(w, r, "GET", "/api/v1/usage/sessions/memory")
+		return
+	}
+	if r.URL.Query().Get("orphans") == "true" {
+		trees, err := c.Memory.ListOrphans(r.Context())
+		if err != nil {
+			if errors.Is(err, procmem.ErrUnsupported) {
+				err = apierr.NotImplemented("MEMORY_UNSUPPORTED", err.Error())
+			}
+			envelope.WriteError(w, r, err)
+			return
+		}
+		envelope.WriteJSON(w, http.StatusOK, ListSessionMemoryResponse{Sessions: []SessionMemoryResponse{}, Orphans: &trees})
 		return
 	}
 	items, err := c.Memory.ListMemory(r.Context(), domain.ProjectID(r.URL.Query().Get("projectId")))
