@@ -45,7 +45,7 @@ func (c *commandContext) serveForeground(ctx context.Context, out io.Writer, opt
 	if st.State == stateStale || !st.owned {
 		return errors.New("live daemon identity is unverified; foreground serve will not replace it")
 	}
-	if err = c.verifyWatchedDaemon(st, cfg, opts.port); err != nil {
+	if err := c.verifyWatchedDaemon(st, cfg, opts.port); err != nil {
 		return err
 	}
 	// Watchers, not direct daemon.Run, own this context. A launchctl bootout
@@ -90,11 +90,11 @@ func serveWatchMarker(runFile string, pid int) string {
 
 func createServeWatchMarker(runFile string, pid int) (func(), error) {
 	file := serveWatchMarker(runFile, pid)
-	if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
 		return nil, err
 	}
 	content := []byte(strconv.Itoa(pid) + "\n")
-	f, err := os.OpenFile(file, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	f, err := os.OpenFile(file, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return nil, err
 	}

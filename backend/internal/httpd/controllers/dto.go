@@ -1688,7 +1688,7 @@ type PRSubscriptionIDParam struct {
 // CreatePRSubscriptionRequest is the body of POST /sessions/{sessionId}/pr/subscriptions.
 type CreatePRSubscriptionRequest struct {
 	PR      string   `json:"pr,omitempty" description:"A tracked PR reference (URL or #number); empty means the session's own single open PR."`
-	Events  []string `json:"events" minItems:"1" description:"Events to wait for: ci_passed, ci_failed or ci_finished."`
+	Events  []string `json:"events" minItems:"1" description:"Events to wait for: ci_passed, ci_failed or ci_finished (combinable), or review_decided alone."`
 	Note    string   `json:"note,omitempty" description:"Free-form note delivered with the watch's wake."`
 	HeadSHA string   `json:"headSha,omitempty" description:"The exact commit the watch waits on; empty means the PR's current head."`
 }

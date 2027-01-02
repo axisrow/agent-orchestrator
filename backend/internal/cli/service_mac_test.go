@@ -660,3 +660,36 @@ func TestMacServiceUninstallRefusesReappearedDirectDaemon(t *testing.T) {
 		})
 	}
 }
+
+func TestMacServicePlistRejectsUntrustedXML(t *testing.T) {
+	_, f, _ := macServiceFixture(t)
+	valid := renderMacServicePlist(f.spec)
+	if !ownedMacServicePlist(valid, f.spec.status.Name) {
+		t.Fatal("generated plist rejected")
+	}
+	extra := func(v string) []byte {
+		return bytes.Replace(valid, []byte("</dict>\n</plist>"), []byte("<key>Unexpected</key>"+v+"\n</dict>\n</plist>"), 1)
+	}
+	directive := bytes.Replace(valid, []byte(`<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">`), []byte(`<!DOCTYPE plist [<!ENTITY injected "malicious">]>`), 1)
+	tests := map[string][]byte{
+		"deep":                   extra(strings.Repeat("<array>", 12) + "<string>x</string>" + strings.Repeat("</array>", 12)),
+		"excess-tokens":          extra("<array>" + strings.Repeat("<string>x</string>", 300) + "</array>"),
+		"custom-directive":       directive,
+		"custom-entity":          extra("<string>&injected;</string>"),
+		"processing-instruction": bytes.Replace(valid, []byte("<plist version="), []byte("<?unexpected do-not-process?><plist version="), 1),
+		"foreign-namespace":      bytes.Replace(valid, []byte("<plist version="), []byte(`<plist xmlns="urn:foreign" version=`), 1),
+		"trailing-root":          append(append([]byte(nil), valid...), []byte("<plist version=\"1.0\"/>")...),
+	}
+	for name, input := range tests {
+		t.Run(name, func(t *testing.T) {
+			if ownedMacServicePlist(input, f.spec.status.Name) {
+				t.Fatal("untrusted XML accepted")
+			}
+		})
+	}
+	spec := f.spec
+	spec.env["PATH"] = "/safe & <escaped> /bin"
+	if !ownedMacServicePlist(renderMacServicePlist(spec), spec.status.Name) {
+		t.Fatal("valid escaped content rejected")
+	}
+}
