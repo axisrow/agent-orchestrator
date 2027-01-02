@@ -21,14 +21,18 @@ func (f *dependencyDrainStore) ListClaimedBatchIntakeItemsWithSession(context.Co
 	}
 	return nil, nil
 }
-func (f *dependencyDrainStore) ClaimNextBatchIntakeItem(_ context.Context, now, lease time.Time, skipped ...domain.BatchIntakeItemID) (domain.BatchIntakeItem, bool, error) {
+func (f *dependencyDrainStore) ClaimNextBatchIntakeItemIfIdle(_ context.Context, now, lease time.Time, skipped ...domain.BatchIntakeItemID) (domain.BatchIntakeItem, bool, error) {
 	if f.next.Status != domain.BatchIntakePending || slices.Contains(skipped, f.next.ID) {
 		return domain.BatchIntakeItem{}, false, nil
 	}
+	priorReceipt := f.next.ErrorMessage
+	f.next.ErrorMessage = ""
 	f.next.Status = domain.BatchIntakeClaimed
 	f.next.AttemptCount++
 	f.next.ClaimedAt, f.next.LeaseExpiresAt = &now, &lease
-	return f.next, true, nil
+	claimed := f.next
+	claimed.ErrorMessage = priorReceipt
+	return claimed, true, nil
 }
 func (f *dependencyDrainStore) ReleaseBatchIntakeItem(_ context.Context, id domain.BatchIntakeItemID, attempt int64, reason string, _ time.Time) (bool, error) {
 	if f.next.ID != id || f.next.AttemptCount != attempt || f.next.Status != domain.BatchIntakeClaimed {

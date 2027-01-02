@@ -87,6 +87,36 @@ func TestBatchIntakeEnqueueIsIdempotentByClientRequest(t *testing.T) {
 	}
 }
 
+// The claimable predicate must not serialize independent items of one batch:
+// consecutive claims lease distinct items, and a live lease is never handed
+// out a second time.
+func TestBatchIntakeClaimsAreIndependentWhileLeaseLive(t *testing.T) {
+	store := newTestStore(t)
+	seedProject(t, store, "batched")
+	ctx := context.Background()
+	if _, err := store.EnqueueBatchIntake(ctx, batchIntakePlan("batch-1", 3)); err != nil {
+		t.Fatalf("EnqueueBatchIntake: %v", err)
+	}
+	leaseEnd := batchIntakeNow.Add(2 * time.Minute)
+
+	first, ok, err := store.ClaimNextBatchIntakeItem(ctx, batchIntakeNow, leaseEnd)
+	if err != nil || !ok || first.ID != "batch-1-item-1" || first.AttemptCount != 1 || first.LeaseExpiresAt == nil {
+		t.Fatalf("first claim: ok=%v id=%s err=%v", ok, first.ID, err)
+	}
+	second, ok, err := store.ClaimNextBatchIntakeItem(ctx, batchIntakeNow, leaseEnd)
+	if err != nil || !ok || second.ID != "batch-1-item-2" {
+		t.Fatalf("second claim: ok=%v id=%s err=%v", ok, second.ID, err)
+	}
+	third, ok, err := store.ClaimNextBatchIntakeItem(ctx, batchIntakeNow, leaseEnd)
+	if err != nil || !ok || third.ID != "batch-1-item-3" {
+		t.Fatalf("third claim: ok=%v id=%s err=%v", ok, third.ID, err)
+	}
+	again, ok, err := store.ClaimNextBatchIntakeItem(ctx, batchIntakeNow.Add(time.Second), leaseEnd)
+	if err != nil || ok || again.ID != "" {
+		t.Fatalf("live lease handed out again: ok=%v id=%s err=%v", ok, again.ID, err)
+	}
+}
+
 // Without actual bound capacity, nominally distinct items must not
 // admit a second live claim, even through the separate reservation entry.
 func TestBatchIntakeClaimRetainsSingleSlotUntilExplicitSettlement(t *testing.T) {
@@ -103,13 +133,13 @@ func TestBatchIntakeClaimRetainsSingleSlotUntilExplicitSettlement(t *testing.T) 
 		t.Fatalf("EnqueueBatchIntake: %v", err)
 	}
 	leaseEnd := batchIntakeNow.Add(2 * time.Minute)
-	first, ok, err := store.ClaimNextBatchIntakeItem(ctx, batchIntakeNow, leaseEnd)
+	first, ok, err := store.ClaimNextBatchIntakeItemIfIdle(ctx, batchIntakeNow, leaseEnd)
 	if err != nil || !ok || first.ID != "batch-1-item-1" || first.AttemptCount != 1 || first.LeaseExpiresAt == nil {
 		t.Fatalf("first claim: ok=%v id=%s err=%v", ok, first.ID, err)
 	}
 	// The first claim is unlinked; even expiry alone is not proof of no effects.
 	for _, at := range []time.Time{batchIntakeNow, leaseEnd.Add(time.Second)} {
-		if next, ok, err := store.ClaimNextBatchIntakeItem(ctx, at, at.Add(time.Minute), first.ID); err != nil || ok || next.ID != "" {
+		if next, ok, err := store.ClaimNextBatchIntakeItemIfIdle(ctx, at, at.Add(time.Minute), first.ID); err != nil || ok || next.ID != "" {
 			t.Fatalf("unsettled first claim admitted sibling: %#v ok=%v err=%v", next, ok, err)
 		}
 	}
@@ -117,7 +147,7 @@ func TestBatchIntakeClaimRetainsSingleSlotUntilExplicitSettlement(t *testing.T) 
 	if applied, err := store.MarkBatchIntakeItemStarted(ctx, first.ID, first.AttemptCount, session.ID, batchIntakeNow); err != nil || !applied {
 		t.Fatalf("link first: applied=%v err=%v", applied, err)
 	}
-	if next, ok, err := store.ClaimNextBatchIntakeItem(ctx, batchIntakeNow, leaseEnd); err != nil || ok || next.ID != "" {
+	if next, ok, err := store.ClaimNextBatchIntakeItemIfIdle(ctx, batchIntakeNow, leaseEnd); err != nil || ok || next.ID != "" {
 		t.Fatalf("linked first claim admitted sibling: %#v ok=%v err=%v", next, ok, err)
 	}
 	if applied, err := store.CompleteBatchIntakeItem(ctx, first.ID, first.AttemptCount, session.ID, batchIntakeNow); err != nil || !applied {
@@ -134,7 +164,7 @@ func TestBatchIntakeClaimRetainsSingleSlotUntilExplicitSettlement(t *testing.T) 
 	results := make(chan result, 2)
 	go func() {
 		<-begin
-		item, ok, err := store.ClaimNextBatchIntakeItem(ctx, batchIntakeNow, leaseEnd)
+		item, ok, err := store.ClaimNextBatchIntakeItemIfIdle(ctx, batchIntakeNow, leaseEnd)
 		results <- result{item, ok, err}
 	}()
 	go func() {
@@ -160,6 +190,41 @@ func TestBatchIntakeClaimRetainsSingleSlotUntilExplicitSettlement(t *testing.T) 
 	}
 	if claimed != 1 {
 		t.Fatalf("got %d competing claims, want one", claimed)
+	}
+}
+
+// The daemon-only previous receipt is available during the new claim, while
+// the generic per-item primitive retains its existing cleared-row contract.
+func TestBatchIntakeClaimIfIdleReturnsOnlyInternalPriorReceipt(t *testing.T) {
+	store := newTestStore(t)
+	seedProject(t, store, "batched")
+	ctx := context.Background()
+	if _, err := store.EnqueueBatchIntake(ctx, batchIntakePlan("receipt", 1)); err != nil {
+		t.Fatal(err)
+	}
+	end := batchIntakeNow.Add(time.Minute)
+	first, ok, err := store.ClaimNextBatchIntakeItemIfIdle(ctx, batchIntakeNow, end)
+	if err != nil || !ok || first.ErrorMessage != "" {
+		t.Fatalf("first claim: %#v %v %v", first, ok, err)
+	}
+	const receipt = "waiting on unconfirmed dependency (not dispatched)"
+	if applied, err := store.ReleaseBatchIntakeItem(ctx, first.ID, first.AttemptCount, receipt, batchIntakeNow); err != nil || !applied {
+		t.Fatalf("hold: %v %v", applied, err)
+	}
+	next, ok, err := store.ClaimNextBatchIntakeItemIfIdle(ctx, batchIntakeNow, end)
+	if err != nil || !ok || next.AttemptCount != 2 || next.ErrorMessage != receipt {
+		t.Fatalf("daemon claim lost prior receipt: %#v %v %v", next, ok, err)
+	}
+	persisted, ok, err := store.GetBatchIntakeItem(ctx, first.ID)
+	if err != nil || !ok || persisted.ErrorMessage != "" {
+		t.Fatalf("internal receipt leaked to persisted claimed row: %#v %v %v", persisted, ok, err)
+	}
+	if applied, err := store.ReleaseBatchIntakeItem(ctx, next.ID, next.AttemptCount, receipt, batchIntakeNow); err != nil || !applied {
+		t.Fatalf("hold: %v %v", applied, err)
+	}
+	generic, ok, err := store.ClaimNextBatchIntakeItem(ctx, batchIntakeNow, end)
+	if err != nil || !ok || generic.AttemptCount != 3 || generic.ErrorMessage != "" {
+		t.Fatalf("generic claim leaked internal receipt: %#v %v %v", generic, ok, err)
 	}
 }
 

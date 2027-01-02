@@ -47,7 +47,7 @@ type Store interface {
 	GetBatchIntakeItem(context.Context, domain.BatchIntakeItemID) (domain.BatchIntakeItem, bool, error)
 	GetBatchIntakeItemByClientRequest(context.Context, string) (domain.BatchIntakeItem, bool, error)
 	ReserveBatchIntakeItem(context.Context, string, time.Time, time.Time, func([]domain.BatchIntakeItem) domain.BatchIntakeItemID) (domain.BatchIntakeItem, bool, error)
-	ClaimNextBatchIntakeItem(context.Context, time.Time, time.Time, ...domain.BatchIntakeItemID) (domain.BatchIntakeItem, bool, error)
+	ClaimNextBatchIntakeItemIfIdle(context.Context, time.Time, time.Time, ...domain.BatchIntakeItemID) (domain.BatchIntakeItem, bool, error)
 	MarkBatchIntakeItemStarted(context.Context, domain.BatchIntakeItemID, int64, domain.SessionID, time.Time) (bool, error)
 	CompleteBatchIntakeItem(context.Context, domain.BatchIntakeItemID, int64, domain.SessionID, time.Time) (bool, error)
 	FailBatchIntakeItem(context.Context, domain.BatchIntakeItemID, int64, string, time.Time) (bool, error)
@@ -325,7 +325,7 @@ func (s *Service) drainPass(ctx context.Context) {
 			// the only proven slot. #555 must supply actual capacity first.
 			return
 		}
-		item, ok, err := s.store.ClaimNextBatchIntakeItem(ctx, now, now.Add(spawnLease), skipped...)
+		item, ok, err := s.store.ClaimNextBatchIntakeItemIfIdle(ctx, now, now.Add(spawnLease), skipped...)
 		if err != nil {
 			s.warn("batch intake claim failed", "err", err)
 			return

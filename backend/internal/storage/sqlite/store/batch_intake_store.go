@@ -185,10 +185,22 @@ func batchIntakePlanFactsFromGen(row gen.GetBatchIntakePlanFactsByItemRow) (*dom
 	}, nil
 }
 
-// ClaimNextBatchIntakeItem leases the oldest eligible item: pending, or
-// claimed with an expired lease. Independent items of one batch never block
-// each other — the predicate has no active-sibling clause.
+// ClaimNextBatchIntakeItem leases the oldest eligible pending item. This
+// per-item primitive does not establish independent execution capacity;
+// callers using it for offline queue planning must supply their own authority.
 func (s *Store) ClaimNextBatchIntakeItem(ctx context.Context, now, leaseExpiresAt time.Time, skipped ...domain.BatchIntakeItemID) (domain.BatchIntakeItem, bool, error) {
+	return s.claimNextBatchIntakeItem(ctx, now, leaseExpiresAt, false, skipped...)
+}
+
+// ClaimNextBatchIntakeItemIfIdle is the daemon's live singleton claim.
+// Until actual bound capacity exists, no linked or unlinked claim can
+// coexist with another live admission. The preceding pending-state receipt
+// is returned only to this path, not persisted in the claimed row.
+func (s *Store) ClaimNextBatchIntakeItemIfIdle(ctx context.Context, now, leaseExpiresAt time.Time, skipped ...domain.BatchIntakeItemID) (domain.BatchIntakeItem, bool, error) {
+	return s.claimNextBatchIntakeItem(ctx, now, leaseExpiresAt, true, skipped...)
+}
+
+func (s *Store) claimNextBatchIntakeItem(ctx context.Context, now, leaseExpiresAt time.Time, ifIdle bool, skipped ...domain.BatchIntakeItemID) (domain.BatchIntakeItem, bool, error) {
 	// json_each(null) contains one NULL, which would exclude every candidate.
 	if skipped == nil {
 		skipped = []domain.BatchIntakeItemID{}
@@ -202,12 +214,14 @@ func (s *Store) ClaimNextBatchIntakeItem(ctx context.Context, now, leaseExpiresA
 	var claimed domain.BatchIntakeItem
 	found := false
 	err = s.inTx(ctx, "claim batch intake item", func(q *gen.Queries) error {
-		// The live drain and offline admission share a single proven slot.
-		// Check inside the same writer transaction as the claim, including
-		// unlinked and expired claims whose effects are not proven absent.
-		count, err := q.CountClaimedBatchIntakeItems(ctx)
-		if err != nil || count != 0 {
-			return err
+		if ifIdle {
+			// Check within the writer transaction, including all unresolved
+			// unlinked or expired claims. ReserveBatchIntakeItem shares this
+			// singleton contract; the generic offline primitive does not.
+			count, err := q.CountClaimedBatchIntakeItems(ctx)
+			if err != nil || count != 0 {
+				return err
+			}
 		}
 		candidate, err := q.GetNextClaimableBatchIntakeItem(ctx, string(excluded))
 		if errors.Is(err, sql.ErrNoRows) {
@@ -217,7 +231,7 @@ func (s *Store) ClaimNextBatchIntakeItem(ctx context.Context, now, leaseExpiresA
 			return err
 		}
 		claimed, found, err = claimBatchIntakeItem(ctx, q, candidate.ID, now, leaseExpiresAt)
-		if err == nil && found {
+		if ifIdle && err == nil && found {
 			// Internal admission receipt from the preceding pending state.
 			// The durable claimed row itself still has its error cleared.
 			claimed.ErrorMessage = candidate.ErrorMessage.String
