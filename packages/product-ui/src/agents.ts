@@ -8,6 +8,7 @@ export const AGENT_OPTIONS = [
 	"pi",
 	"omp",
 	"grok",
+	"copilot",
 ] as const;
 
 export type AgentId = (typeof AGENT_OPTIONS)[number];
@@ -26,6 +27,7 @@ export const AGENT_LABELS: Record<AgentId, string> = {
 	pi: "Pi",
 	omp: "OMP",
 	grok: "Grok Build",
+	copilot: "GitHub Copilot",
 };
 
 export const AGENT_IDENTITIES: ReadonlyMap<AgentId, AgentIdentity> = new Map(

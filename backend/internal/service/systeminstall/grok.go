@@ -127,19 +127,23 @@ func writeVerifiedGrok(path string, r io.Reader, digest string) error {
 // Called under the same per-harness gate as launches. Never replace an
 // external installation, an unknown channel or a partially committed switch.
 func (s *Service) checkManagedGrok(ctx context.Context) error {
-	record, ok := s.readManagedRecord(TargetGrok)
-	if !ok || s.releases == nil || s.sessions == nil || record.CLI != "grok" || record.BinRel != "grok" || record.Method != "official-installer" || grokDigests[record.Version] == nil || !managedGrokVersion.MatchString(record.Dir) {
+	return s.checkManagedModule(ctx, TargetGrok, "grok", func(v string) bool { return grokDigests[v] != nil })
+}
+
+func (s *Service) checkManagedModule(ctx context.Context, target Target, cli string, validVersion func(string) bool) error {
+	record, ok := s.readManagedRecord(target)
+	if !ok || s.releases == nil || s.sessions == nil || record.CLI != cli || record.BinRel != cli || record.Method != "official-installer" || !validVersion(record.Version) || !managedGrokVersion.MatchString(record.Dir) {
 		return ErrInstallOwner
 	}
-	launcher := filepath.Join(s.ManagedBinDir(), "grok")
-	dir := s.managedTargetDir(TargetGrok)
+	launcher := filepath.Join(s.ManagedBinDir(), cli)
+	dir := s.managedTargetDir(target)
 	for _, part := range []string{s.ManagedBinDir(), dir, filepath.Join(dir, "versions"), filepath.Join(dir, "versions", record.Dir)} {
 		if info, err := os.Lstat(part); err != nil || !info.IsDir() {
 			return ErrInstallOwner
 		}
 	}
 	link, err := os.Readlink(launcher)
-	if err != nil || link != "../grok/current/grok" {
+	if err != nil || link != "../"+string(target)+"/current/"+cli {
 		return ErrInstallOwner
 	}
 	current, err := os.Readlink(filepath.Join(dir, "current"))
@@ -149,10 +153,10 @@ func (s *Service) checkManagedGrok(ctx context.Context) error {
 	if _, err := os.Lstat(filepath.Join(dir, unsettledMarker)); !os.IsNotExist(err) {
 		return ErrInstallOwner
 	}
-	if info, err := os.Lstat(filepath.Join(dir, current, "grok")); err != nil || !info.Mode().IsRegular() {
+	if info, err := os.Lstat(filepath.Join(dir, current, cli)); err != nil || !info.Mode().IsRegular() {
 		return ErrInstallOwner
 	}
-	inUse, err := s.releases.ListHarnessReleasesInUse(ctx, domain.HarnessGrok)
+	inUse, err := s.releases.ListHarnessReleasesInUse(ctx, domain.AgentHarness(target))
 	if err != nil {
 		return err
 	}
@@ -163,17 +167,21 @@ func (s *Service) checkManagedGrok(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if s.managedReleaseHasProcess(processes, TargetGrok, record, record.Dir) {
+	if s.managedReleaseHasProcess(processes, target, record, record.Dir) {
 		return ErrHarnessActive
 	}
 	return ctx.Err()
 }
 
 func (s *Service) uninstallGrok(ctx context.Context) error {
-	if err := s.checkManagedGrok(ctx); err != nil {
+	return s.uninstallManagedModule(ctx, TargetGrok, "grok", s.checkManagedGrok)
+}
+
+func (s *Service) uninstallManagedModule(ctx context.Context, target Target, cli string, check func(context.Context) error) error {
+	if err := check(ctx); err != nil {
 		return err
 	}
-	record, ok := s.readManagedRecord(TargetGrok)
+	record, ok := s.readManagedRecord(target)
 	if !ok {
 		return ErrInstallOwner
 	}
@@ -182,19 +190,19 @@ func (s *Service) uninstallGrok(ctx context.Context) error {
 		return err
 	}
 	defer func() { _ = root.Close() }()
-	if err := root.Remove("bin/grok"); err != nil {
+	if err := root.Remove("bin/" + cli); err != nil {
 		return err
 	}
-	if err := s.releases.SetManagedHarnessRelease(context.WithoutCancel(ctx), domain.HarnessGrok, "", time.Now().UTC()); err != nil {
-		return errors.Join(err, s.ensureManagedLauncher(TargetGrok, record))
+	if err := s.releases.SetManagedHarnessRelease(context.WithoutCancel(ctx), domain.AgentHarness(target), "", time.Now().UTC()); err != nil {
+		return errors.Join(err, s.ensureManagedLauncher(target, record))
 	}
 	// Remove only AO's known files. Older versions can still belong to detached
 	// processes, so leave those to the existing managed release collector.
-	if err := root.Remove("grok/current"); err != nil {
+	if err := root.Remove(string(target) + "/current"); err != nil {
 		return err
 	}
-	if err := root.Remove("grok/managed.json"); err != nil {
+	if err := root.Remove(string(target) + "/managed.json"); err != nil {
 		return err
 	}
-	return root.Remove("grok/versions/" + record.Dir + "/grok")
+	return root.Remove(string(target) + "/versions/" + record.Dir + "/" + cli)
 }

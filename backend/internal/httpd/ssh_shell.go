@@ -9,6 +9,8 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/terminal"
 )
 
@@ -40,12 +42,25 @@ func sshShellHandle(r *http.Request, deps APIDeps) string {
 
 func sshShellProbe(deps APIDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if sshShellHandle(r, deps) == "" {
+		handle := sshShellHandle(r, deps)
+		if handle == "" {
 			http.Error(w, "shell unavailable", http.StatusForbidden)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]bool{"available": true})
+		response := struct {
+			Available       bool   `json:"available"`
+			InputGeneration string `json:"inputGeneration,omitempty"`
+		}{Available: true}
+		if svc, ok := deps.ShellTerminals.(sshShellInputService); ok {
+			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+			defer cancel()
+			generation := svc.SSHShellInputGeneration(ctx, handle)
+			if domain.ValidStandaloneShellInputGeneration(generation) {
+				response.InputGeneration = generation
+			}
+		}
+		_ = json.NewEncoder(w).Encode(response)
 	}
 }
 
@@ -134,4 +149,49 @@ func (c *readOnlyShellConn) WriteJSON(ctx context.Context, v any) error {
 		return wsjson.Write(ctx, c.c, json.RawMessage(data))
 	}
 	return nil
+}
+
+const sshShellInputTTL = time.Hour
+
+type sshShellInputService interface {
+	SSHShellInputGeneration(context.Context, string) string
+	SSHShellInputAlive(context.Context, ports.FencedRuntimeRef) bool
+	AttachSSHShellInput(context.Context, ports.FencedRuntimeRef) (ports.Stream, error)
+}
+
+// The authorized SSH account already selected exactly one host-local ordinary
+// shell. Human consent is per Desktop invocation; this endpoint still requires
+// the existing loopback/host/allowlist gate and the current exact lifetime.
+func sshShellInputMux(mgr *terminal.Manager, deps APIDeps) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		handle := sshShellHandle(r, deps)
+		generation := r.Header.Get("X-AO-Shell-Generation")
+		svc, ok := deps.ShellTerminals.(sshShellInputService)
+		if handle == "" || !ok || !domain.ValidStandaloneShellInputGeneration(generation) {
+			http.Error(w, "shell input unavailable", http.StatusForbidden)
+			return
+		}
+		ref := ports.FencedRuntimeRef{Handle: ports.RuntimeHandle{ID: handle}, SessionID: domain.SessionID(handle), Generation: generation}
+		ctx, cancel := context.WithTimeout(r.Context(), sshShellInputTTL)
+		defer cancel()
+		valid := func(parent context.Context) bool {
+			check, done := context.WithTimeout(parent, 5*time.Second)
+			defer done()
+			return svc.SSHShellInputAlive(check, ref)
+		}
+		if !valid(ctx) {
+			http.Error(w, "shell input unavailable", http.StatusForbidden)
+			return
+		}
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = c.CloseNow() }()
+		c.SetReadLimit(terminalMuxReadLimit)
+		if err := wsjson.Write(ctx, c, map[string]string{"ch": "system", "type": "ready", "generation": generation}); err != nil {
+			return
+		}
+		mgr.ServeRevocableStandalone(ctx, &terminalMuxConn{c: c}, ref, valid, func(ctx context.Context) (ports.Stream, error) { return svc.AttachSSHShellInput(ctx, ref) })
+	}
 }

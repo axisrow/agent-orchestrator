@@ -38,8 +38,10 @@ type MemoryReaderDeps struct {
 	// ChatHostPID names the provider host of a runtime-less Chat session.
 	// Nil means Chat sessions are not measured.
 	ChatHostPID func(sessionID domain.SessionID) (int, bool)
-	Snapshot    func(context.Context) (*procmem.Table, error)
-	Now         func() time.Time
+	// SharedChatHostPID is aggregate-only. A pooled provider is AO infrastructure, not an individual worker.
+	SharedChatHostPID func(sessionID domain.SessionID) (int, bool)
+	Snapshot          func(context.Context) (*procmem.Table, error)
+	Now               func() time.Time
 	// AppRootPIDs names AO's own processes (daemon, desktop shell). Nil means
 	// AppMemory counts sessions only.
 	AppRootPIDs func() []int
@@ -255,6 +257,13 @@ func (r *MemoryReader) AppMemory(ctx context.Context) (domain.AppMemory, error) 
 	for _, rec := range recs {
 		if rec.IsTerminated {
 			continue
+		}
+		if rec.Mode == domain.SessionModeChat && r.deps.SharedChatHostPID != nil {
+			if pid, ok := r.deps.SharedChatHostPID(rec.ID); ok {
+				own = append(own, pid)
+				roots = append(roots, pid)
+				continue
+			}
 		}
 		sessionRoots := r.rootPIDs(ctx, rec)
 		roots = append(roots, sessionRoots...)
