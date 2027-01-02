@@ -13,10 +13,10 @@ func TestBoundedAdmissionSeparatesConcurrencyAndUniqueBudget(t *testing.T) {
 	budget := NightTaskBudget{WindowID: "night-1", OpensAt: now.Add(-time.Hour), ClosesAt: now.Add(time.Hour), MaxUniqueTasks: 2, Charged: []TaskBudgetKey{a, a}}
 	capacity := AdmissionCapacity{WindowID: budget.WindowID, HostID: "host-a", ObservedAt: now.Add(-time.Minute), ValidUntil: now.Add(time.Minute), Complete: true, OccupancyDigest: strings.Repeat("a", 64), MaxWorkers: 2, Occupied: 1}
 	candidate := BoundedAdmission{WindowID: budget.WindowID, HostID: capacity.HostID, Task: b, Approved: true}
-	check := func(name string, bgt NightTaskBudget, cap AdmissionCapacity, task BoundedAdmission, at time.Time, want BoundedDecision) {
+	check := func(name string, bgt NightTaskBudget, observed AdmissionCapacity, task BoundedAdmission, at time.Time, want BoundedDecision) {
 		t.Helper()
 		t.Run(name, func(t *testing.T) {
-			if got := PreviewBoundedAdmission(at, bgt, cap, task); got != want {
+			if got := PreviewBoundedAdmission(at, bgt, observed, task); got != want {
 				t.Fatalf("got %+v want %+v", got, want)
 			}
 		})

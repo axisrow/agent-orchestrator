@@ -54,8 +54,8 @@ func TestApprovedBatchRunAtomicChargeAndCapacity(t *testing.T) {
 		decision domain.BoundedDecision
 		err      error
 	}
-	reserve := func(item domain.BatchIntakeItem, cap domain.AdmissionCapacity, retry bool) result {
-		row, decision, err := s.ReserveApprovedBatchRunItem(t.Context(), budget.WindowID, item, cap, true, true, retry, func() time.Time { return now }, now.Add(30*time.Second))
+	reserve := func(item domain.BatchIntakeItem, observed domain.AdmissionCapacity, retry bool) result {
+		row, decision, err := s.ReserveApprovedBatchRunItem(t.Context(), budget.WindowID, item, observed, true, true, retry, func() time.Time { return now }, now.Add(30*time.Second))
 		return result{row, decision, err}
 	}
 	// Both calls carry the same initial capacity observation. The second may
@@ -213,12 +213,23 @@ func TestApprovedBatchRunManualSeedABAHoldsOnlyAutomation(t *testing.T) {
 	}
 	capacity := domain.AdmissionCapacity{WindowID: budget.WindowID, HostID: "host", ObservedAt: now, ValidUntil: now.Add(time.Minute), Complete: true, MaxWorkers: 1, Occupied: 0, DurableFloor: before.DurableFloor, ReservationRevision: before.ReservationRevision, CDCSequence: before.CDCSequence, OccupancyDigest: before.OccupancyDigest}
 	// This is a real fixture session row, not a provider or process.
-	manual := seedBatchSession(t, s, "batched")
+	manual, err := s.CreateSession(t.Context(), domain.SessionRecord{
+		ProjectID: "batched", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode,
+		Activity:  domain.Activity{State: domain.ActivityIdle, LastActivityAt: now},
+		CreatedAt: now, UpdatedAt: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	withSeed, err := s.ReadApprovedBatchRunOccupancyBasis(t.Context(), budget.WindowID)
+	if err != nil || withSeed.DurableFloor != before.DurableFloor+1 || withSeed.CDCSequence <= before.CDCSequence {
+		t.Fatalf("seed basis before=%+v withSeed=%+v err=%v", before, withSeed, err)
+	}
 	if removed, err := s.DeleteSession(t.Context(), manual.ID); err != nil || !removed {
 		t.Fatalf("manual fixture deletion: %v %v", removed, err)
 	}
 	after, err := s.ReadApprovedBatchRunOccupancyBasis(t.Context(), budget.WindowID)
-	if err != nil || after.DurableFloor != before.DurableFloor || after.ReservationRevision != before.ReservationRevision || after.CDCSequence <= before.CDCSequence {
+	if err != nil || after.DurableFloor != before.DurableFloor || after.ReservationRevision != before.ReservationRevision || after.OccupancyDigest != before.OccupancyDigest || after.CDCSequence <= before.CDCSequence {
 		t.Fatalf("ABA basis before=%+v after=%+v err=%v", before, after, err)
 	}
 	_, d, err := s.ReserveApprovedBatchRunItem(t.Context(), budget.WindowID, stored[0], capacity, true, true, false, func() time.Time { return now }, now.Add(time.Second))

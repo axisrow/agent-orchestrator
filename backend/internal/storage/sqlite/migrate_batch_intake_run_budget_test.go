@@ -6,8 +6,8 @@ import (
 )
 
 func TestBatchIntakeRunBudgetMigrationUpgradeRollback(t *testing.T) {
-	const before = int64(20261231185755384)
-	const version = int64(20270102013500000)
+	before := migrationVersion(t, "incoming_pr_receipt")
+	version := migrationVersion(t, "batch_intake_run_budget")
 	db := openMigratedDatabaseCopy(t, before)
 	oldColumns := tableColumns(t, db, "batch_intake_items")
 	if len(oldColumns) == 0 {

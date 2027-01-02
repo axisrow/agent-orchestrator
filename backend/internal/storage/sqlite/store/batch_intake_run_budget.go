@@ -269,6 +269,7 @@ func (s *Store) ReserveApprovedBatchRunItem(ctx context.Context, windowID string
 		if err != nil {
 			return err
 		}
+		defer func() { _ = rows.Close() }()
 		var sameItemCharged bool
 		for rows.Next() {
 			var k domain.TaskBudgetKey

@@ -93,7 +93,7 @@ func readBatchRunOccupancyBasis(ctx context.Context, tx runOccupancyQueryer) (ba
 }
 
 func encodeRunWorkers(rows *sql.Rows, encoder *json.Encoder) error {
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var row struct {
 			ID       string
@@ -116,7 +116,7 @@ func encodeRunWorkers(rows *sql.Rows, encoder *json.Encoder) error {
 }
 
 func encodeRunItems(rows *sql.Rows, encoder *json.Encoder) error {
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var row struct {
 			ID, Status string
