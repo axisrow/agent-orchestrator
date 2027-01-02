@@ -4514,7 +4514,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/APIError'
           description: Internal Server Error
-      summary: Set one reviewer model without activating reviews
+      summary: Set one reviewer model or clear an inherited override without activating
+        reviews
       tags:
       - projects
   /api/v1/projects/{id}/tasks/prepare:
@@ -20028,6 +20029,8 @@ components:
       type: object
     ReviewerModelStatus:
       properties:
+        inheritedOverride:
+          type: boolean
         inheritedReviewer:
           $ref: '#/components/schemas/ReviewerModelEntry'
         projectId:
@@ -20042,6 +20045,7 @@ components:
       - projectId
       - revision
       - reviewers
+      - inheritedOverride
       type: object
     RoleOverride:
       properties:
@@ -21150,6 +21154,8 @@ components:
       type: object
     SetReviewerModelInput:
       properties:
+        clear:
+          type: boolean
         expectedRevision:
           maxLength: 64
           minLength: 64
@@ -21158,11 +21164,9 @@ components:
           type: string
         model:
           maxLength: 256
-          minLength: 1
           type: string
       required:
       - harness
-      - model
       - expectedRevision
       type: object
     SetSessionAutoInjectCIRequest:

@@ -101,10 +101,12 @@ type SetPermissionsInput struct {
 // revision is returned by GET /projects/{id}/reviewer-model.
 type SetReviewerModelInput struct {
 	Harness          domain.ReviewerHarness `json:"harness"`
-	Model            string                 `json:"model" minLength:"1" maxLength:"256"`
+	Model            string                 `json:"model,omitempty" maxLength:"256"`
+	Clear            bool                   `json:"clear,omitempty"`
 	ExpectedRevision string                 `json:"expectedRevision" minLength:"64" maxLength:"64"`
 }
 
+// ReviewerModelEntry is non-secret model metadata for one reviewer.
 type ReviewerModelEntry struct {
 	Harness domain.ReviewerHarness `json:"harness"`
 	Model   string                 `json:"model"`
@@ -116,4 +118,5 @@ type ReviewerModelStatus struct {
 	Revision          string               `json:"revision"`
 	Reviewers         []ReviewerModelEntry `json:"reviewers"`
 	InheritedReviewer *ReviewerModelEntry  `json:"inheritedReviewer,omitempty"`
+	InheritedOverride bool                 `json:"inheritedOverride"`
 }

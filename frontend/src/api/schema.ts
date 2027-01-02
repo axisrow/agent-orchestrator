@@ -1702,7 +1702,7 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
-        /** Set one reviewer model without activating reviews */
+        /** Set one reviewer model or clear an inherited override without activating reviews */
         patch: operations["setProjectReviewerModel"];
         trace?: never;
     };
@@ -7105,6 +7105,7 @@ export interface components {
             model: string;
         };
         ReviewerModelStatus: {
+            inheritedOverride: boolean;
             inheritedReviewer?: components["schemas"]["ReviewerModelEntry"];
             projectId: string;
             reviewers: components["schemas"]["ReviewerModelEntry"][];
@@ -7558,9 +7559,10 @@ export interface components {
             reviewSessionId: string;
         };
         SetReviewerModelInput: {
+            clear?: boolean;
             expectedRevision: string;
             harness: string;
-            model: string;
+            model?: string;
         };
         SetSessionAutoInjectCIRequest: {
             autoInjectCI: boolean;

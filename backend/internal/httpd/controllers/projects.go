@@ -35,9 +35,13 @@ func (c *ProjectsController) Register(r chi.Router) {
 	r.Put("/projects/{id}", c.updateSettings)
 	r.Put("/projects/{id}/config", c.setConfig)
 	r.Patch("/projects/{id}/permissions", c.setPermissions)
+	c.registerReviewerModelRoutes(r)
+	r.Delete("/projects/{id}", c.remove)
+}
+
+func (c *ProjectsController) registerReviewerModelRoutes(r chi.Router) {
 	r.Get("/projects/{id}/reviewer-model", c.getReviewerModel)
 	r.Patch("/projects/{id}/reviewer-model", c.setReviewerModel)
-	r.Delete("/projects/{id}", c.remove)
 }
 
 func (c *ProjectsController) checkCloneDestination(w http.ResponseWriter, r *http.Request) {

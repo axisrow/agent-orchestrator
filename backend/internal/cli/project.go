@@ -747,19 +747,20 @@ type projectReviewerModelStatus struct {
 	Revision          string                      `json:"revision"`
 	Reviewers         []projectReviewerModelEntry `json:"reviewers"`
 	InheritedReviewer *projectReviewerModelEntry  `json:"inheritedReviewer,omitempty"`
+	InheritedOverride bool                        `json:"inheritedOverride"`
 }
 
 func newProjectSetReviewerModelCommand(ctx *commandContext) *cobra.Command {
 	var harness, model string
-	var asJSON bool
+	var asJSON, clear bool
 	cmd := &cobra.Command{
 		Use:   "set-reviewer-model <id>",
-		Short: "Set only one explicit reviewer model without activating reviews",
+		Short: "Set one reviewer model or clear an inherited override without activating reviews",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			id := strings.TrimSpace(args[0])
-			if id == "" || !cmd.Flags().Changed("reviewer") || !cmd.Flags().Changed("model") {
-				return usageError{errors.New("project id, --reviewer and --model are required")}
+			if id == "" || !cmd.Flags().Changed("reviewer") || cmd.Flags().Changed("model") == clear {
+				return usageError{errors.New("project id, --reviewer and exactly one of --model or --clear are required")}
 			}
 			path := "projects/" + url.PathEscape(id) + "/reviewer-model"
 			var before projectReviewerModelStatus
@@ -770,17 +771,28 @@ func newProjectSetReviewerModelCommand(ctx *commandContext) *cobra.Command {
 			if before.ProjectID != id {
 				return errors.New("daemon returned a different project identity")
 			}
-			if err := domain.ValidateReviewerModelMutation(target, model, before.Revision); err != nil {
+			if err := domain.ValidateReviewerModelOperation(target, model, before.Revision, clear); err != nil {
 				return usageError{err}
 			}
 			want := append([]projectReviewerModelEntry(nil), before.Reviewers...)
 			var wantInherited *projectReviewerModelEntry
+			wantOverride := false
 			if len(want) == 0 {
 				if before.InheritedReviewer == nil || before.InheritedReviewer.Harness != target {
 					return domain.ErrReviewerConfigInherited
 				}
-				wantInherited = &projectReviewerModelEntry{Harness: target, Model: model}
+				if clear {
+					if !before.InheritedOverride {
+						return domain.ErrReviewerConfigInherited
+					}
+				} else {
+					wantInherited = &projectReviewerModelEntry{Harness: target, Model: model}
+					wantOverride = true
+				}
 			} else {
+				if clear {
+					return domain.ErrReviewerConfigInherited
+				}
 				if before.InheritedReviewer != nil || want[0].Harness != target {
 					return errors.New("reviewer target is not the selected project reviewer")
 				}
@@ -788,14 +800,19 @@ func newProjectSetReviewerModelCommand(ctx *commandContext) *cobra.Command {
 			}
 			req := struct {
 				Harness          domain.ReviewerHarness `json:"harness"`
-				Model            string                 `json:"model"`
+				Model            string                 `json:"model,omitempty"`
+				Clear            bool                   `json:"clear,omitempty"`
 				ExpectedRevision string                 `json:"expectedRevision"`
-			}{target, model, before.Revision}
+			}{target, model, clear, before.Revision}
 			var result projectReviewerModelStatus
 			if err := ctx.patchJSON(cmd.Context(), path, req, &result); err != nil {
 				return err
 			}
-			if result.ProjectID != id || !slices.Equal(result.Reviewers, want) || !reflect.DeepEqual(result.InheritedReviewer, wantInherited) || domain.ValidateReviewerModelMutation(target, model, result.Revision) != nil {
+			inheritOK := reflect.DeepEqual(result.InheritedReviewer, wantInherited)
+			if clear {
+				inheritOK = result.InheritedReviewer != nil && result.InheritedReviewer.Harness == target
+			}
+			if result.ProjectID != id || !slices.Equal(result.Reviewers, want) || !inheritOK || result.InheritedOverride != wantOverride || domain.ValidateReviewerModelOperation(target, model, result.Revision, clear) != nil {
 				return errors.New("daemon returned unverified reviewer model readback")
 			}
 			if asJSON {
@@ -807,6 +824,7 @@ func newProjectSetReviewerModelCommand(ctx *commandContext) *cobra.Command {
 	}
 	cmd.Flags().StringVar(&harness, "reviewer", "", "Exact reviewer harness (e.g. claude-code)")
 	cmd.Flags().StringVar(&model, "model", "", "Explicit reviewer model")
+	cmd.Flags().BoolVar(&clear, "clear", false, "Clear only the existing inherited reviewer model override")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Output only reviewer configuration metadata")
 	return cmd
 }

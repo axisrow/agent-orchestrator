@@ -1171,14 +1171,16 @@ func reviewerModelStatus(row domain.ProjectRecord) (ReviewerModelStatus, error) 
 		out.Reviewers = append(out.Reviewers, ReviewerModelEntry{Harness: reviewer.Harness, Model: reviewer.AgentConfig.Model})
 	}
 	if len(row.Config.Reviewers) == 0 {
-		harness, config := row.Config.DefaultWorkerReviewer()
+		harness, reviewerConfig := row.Config.DefaultWorkerReviewer()
 		if harness != "" {
-			out.InheritedReviewer = &ReviewerModelEntry{Harness: harness, Model: config.Model}
+			out.InheritedReviewer = &ReviewerModelEntry{Harness: harness, Model: reviewerConfig.Model}
+			out.InheritedOverride = row.Config.InheritedReviewerModel != nil && row.Config.InheritedReviewerModel.Harness == harness
 		}
 	}
 	return out, nil
 }
 
+// GetReviewerModel returns narrow reviewer metadata and the exact config revision.
 func (m *Service) GetReviewerModel(ctx context.Context, id domain.ProjectID) (ReviewerModelStatus, error) {
 	if err := validateProjectID(id); err != nil {
 		return ReviewerModelStatus{}, err
@@ -1193,14 +1195,15 @@ func (m *Service) GetReviewerModel(ctx context.Context, id domain.ProjectID) (Re
 	return reviewerModelStatus(row)
 }
 
+// SetReviewerModel atomically sets a model or clears a matching inherited override.
 func (m *Service) SetReviewerModel(ctx context.Context, id domain.ProjectID, in SetReviewerModelInput) (ReviewerModelStatus, error) {
 	if err := validateProjectID(id); err != nil {
 		return ReviewerModelStatus{}, err
 	}
-	if err := domain.ValidateReviewerModelMutation(in.Harness, in.Model, in.ExpectedRevision); err != nil {
-		return ReviewerModelStatus{}, apierr.Invalid("INVALID_REVIEWER_MODEL", "Valid reviewer harness, explicit model and expected revision are required", nil)
+	if err := domain.ValidateReviewerModelOperation(in.Harness, in.Model, in.ExpectedRevision, in.Clear); err != nil {
+		return ReviewerModelStatus{}, apierr.Invalid("INVALID_REVIEWER_MODEL", "Valid reviewer harness, expected revision, and exactly one model or clear operation are required", nil)
 	}
-	row, updated, err := m.store.SetProjectReviewerModel(ctx, string(id), in.Harness, in.Model, in.ExpectedRevision)
+	row, updated, err := m.store.SetProjectReviewerModel(ctx, string(id), in.Harness, in.Model, in.ExpectedRevision, in.Clear)
 	switch {
 	case errors.Is(err, domain.ErrReviewerConfigStale):
 		return ReviewerModelStatus{}, apierr.Conflict("PROJECT_CONFIG_CHANGED", "Project configuration changed; read it again before retrying", nil)

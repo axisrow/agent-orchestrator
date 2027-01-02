@@ -2771,7 +2771,7 @@ func projectOperations() []operation {
 		},
 		{
 			method: http.MethodPatch, path: "/api/v1/projects/{id}/reviewer-model", id: "setProjectReviewerModel", tag: "projects",
-			summary:    "Set one reviewer model without activating reviews",
+			summary:    "Set one reviewer model or clear an inherited override without activating reviews",
 			pathParams: []any{controllers.ProjectIDParam{}},
 			reqBody:    projectsvc.SetReviewerModelInput{},
 			resps: []respUnit{

@@ -77,6 +77,26 @@ func TestReviewerModelPatchRefusesAmbiguousOrInvalid(t *testing.T) {
 	if _, err := cfg.WithReviewerModel(ReviewerCodex, "new", revision); !errors.Is(err, ErrReviewerConfigInherited) {
 		t.Fatalf("mismatched inherited reviewer accepted: %v", err)
 	}
+	currentRev, _ := next.ReviewerModelConfigRevision()
+	if _, err := next.WithoutInheritedReviewerModel(ReviewerClaudeCode, revision); !errors.Is(err, ErrReviewerConfigStale) {
+		t.Fatalf("stale clear: %v", err)
+	}
+	if _, err := next.WithoutInheritedReviewerModel(ReviewerCodex, currentRev); !errors.Is(err, ErrReviewerConfigInherited) {
+		t.Fatalf("wrong inherited clear: %v", err)
+	}
+	cleared, err := next.WithoutInheritedReviewerModel(ReviewerClaudeCode, currentRev)
+	if err != nil || !reflect.DeepEqual(cleared, cfg) {
+		t.Fatalf("clear failed exact rollback: %v", err)
+	}
+	if _, err := cleared.WithoutInheritedReviewerModel(ReviewerClaudeCode, revision); !errors.Is(err, ErrReviewerConfigInherited) {
+		t.Fatalf("absent clear: %v", err)
+	}
+	explicit := next
+	explicit.Reviewers = []ReviewerConfig{{Harness: ReviewerClaudeCode}}
+	explicitRev, _ := explicit.ReviewerModelConfigRevision()
+	if _, err := explicit.WithoutInheritedReviewerModel(ReviewerClaudeCode, explicitRev); !errors.Is(err, ErrReviewerConfigInherited) {
+		t.Fatalf("explicit clear: %v", err)
+	}
 	next.Worker.Harness = HarnessCodex
 	_, other := next.DefaultWorkerReviewer()
 	if other.Model != "worker" {

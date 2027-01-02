@@ -10,10 +10,14 @@ import (
 )
 
 var (
-	ErrReviewerConfigStale     = errors.New("project reviewer configuration revision changed")
-	ErrReviewerConfigTarget    = errors.New("reviewer harness is absent or ambiguous")
+	// ErrReviewerConfigStale reports that the exact saved config no longer matches.
+	ErrReviewerConfigStale = errors.New("project reviewer configuration revision changed")
+	// ErrReviewerConfigTarget reports an absent or ambiguous explicit reviewer.
+	ErrReviewerConfigTarget = errors.New("reviewer harness is absent or ambiguous")
+	// ErrReviewerConfigInherited reports an unavailable matching inherited reviewer.
 	ErrReviewerConfigInherited = errors.New("no matching inherited reviewer is configured")
-	ErrReviewerModelInvalid    = errors.New("invalid reviewer harness or model")
+	// ErrReviewerModelInvalid reports invalid model-operation syntax.
+	ErrReviewerModelInvalid = errors.New("invalid reviewer harness or model")
 )
 
 // ReviewerModelConfigRevision is an opaque optimistic guard for the complete
@@ -27,14 +31,13 @@ func (c ProjectConfig) ReviewerModelConfigRevision() (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-// ValidateReviewerModelMutation validates the syntax independently of a live
-// provider. Existing catalog/launch checks remain authoritative for whether
-// a configured nonempty model actually exists on its selected provider.
+// InheritedReviewerModel is a model-only override bound to the existing reviewer harness.
 type InheritedReviewerModel struct {
 	Harness ReviewerHarness `json:"harness"`
 	Model   string          `json:"model"`
 }
 
+// ValidateReviewerModelValue checks model and harness syntax without a provider call.
 func ValidateReviewerModelValue(harness ReviewerHarness, model string) error {
 	if !harness.IsKnown() || model == "" || len(model) > 256 || strings.TrimSpace(model) != model ||
 		strings.IndexFunc(model, unicode.IsControl) >= 0 {
@@ -43,8 +46,18 @@ func ValidateReviewerModelValue(harness ReviewerHarness, model string) error {
 	return nil
 }
 
+// ValidateReviewerModelMutation validates a set request without calling a provider.
 func ValidateReviewerModelMutation(harness ReviewerHarness, model, expectedRevision string) error {
-	if err := ValidateReviewerModelValue(harness, model); err != nil {
+	return ValidateReviewerModelOperation(harness, model, expectedRevision, false)
+}
+
+// ValidateReviewerModelOperation admits exactly one set or explicit clear operation.
+func ValidateReviewerModelOperation(harness ReviewerHarness, model, expectedRevision string, clear bool) error {
+	if clear {
+		if !harness.IsKnown() || model != "" {
+			return ErrReviewerModelInvalid
+		}
+	} else if err := ValidateReviewerModelValue(harness, model); err != nil {
 		return err
 	}
 	b, err := hex.DecodeString(expectedRevision)
@@ -98,6 +111,31 @@ func (c ProjectConfig) WithReviewerModel(harness ReviewerHarness, model, expecte
 		return ProjectConfig{}, ErrReviewerConfigTarget
 	}
 	next.Reviewers[index].AgentConfig.Model = model
+	if err := next.Validate(); err != nil {
+		return ProjectConfig{}, err
+	}
+	return next, nil
+}
+
+// WithoutInheritedReviewerModel removes only an existing matching inherited
+// override. An explicit reviewer (or a changed harness) cannot be cleared here.
+func (c ProjectConfig) WithoutInheritedReviewerModel(harness ReviewerHarness, expectedRevision string) (ProjectConfig, error) {
+	if err := ValidateReviewerModelOperation(harness, "", expectedRevision, true); err != nil {
+		return ProjectConfig{}, err
+	}
+	revision, err := c.ReviewerModelConfigRevision()
+	if err != nil {
+		return ProjectConfig{}, err
+	}
+	if revision != expectedRevision {
+		return ProjectConfig{}, ErrReviewerConfigStale
+	}
+	inherited, _ := c.DefaultWorkerReviewer()
+	if len(c.Reviewers) != 0 || inherited != harness || c.InheritedReviewerModel == nil || c.InheritedReviewerModel.Harness != harness {
+		return ProjectConfig{}, ErrReviewerConfigInherited
+	}
+	next := c
+	next.InheritedReviewerModel = nil
 	if err := next.Validate(); err != nil {
 		return ProjectConfig{}, err
 	}
