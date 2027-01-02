@@ -1752,21 +1752,21 @@ func (s *Service) toSessionWithFacts(ctx context.Context, rec domain.SessionReco
 	}
 	expectHook := s.harnessSignals(rec.Harness)
 	status := deriveStatus(rec, prs, runs, now, expectHook)
+	displayRec := rec
 	if readiness == "ready" && status == domain.StatusNoSignal && s.silentTerminalActivity != nil {
 		if observed := s.silentTerminalActivity(rec); observed.State != "" {
-			// Terminal evidence is display-only. Never advance the hook or input fences.
-			if observed.State != domain.ActivityIdle {
-				rec.Activity = observed
-			}
+			// Terminal observations only affect derived presentation. The returned
+			// record retains its activity and timestamps for other service consumers.
+			displayRec.Activity.State = observed.State
 			expectHook = false
-			status = deriveStatus(rec, prs, runs, now, expectHook)
+			status = deriveStatus(displayRec, prs, runs, now, expectHook)
 		}
 	}
 	// rec.OutputType is the persisted column (lifecycle.Manager.
 	// ReconcileSessionOutputType is the sole writer); it is deliberately not
 	// recomputed here so the API and Kanban see the same durable
 	// classification rather than a value that can differ read to read.
-	presentation, prs := deriveKanbanPresentation(rec, prs, runs, interrupted, now, expectHook)
+	presentation, prs := deriveKanbanPresentation(displayRec, prs, runs, interrupted, now, expectHook)
 	return domain.Session{
 		SessionRecord:    rec,
 		WorkspaceCleanup: cleanup,

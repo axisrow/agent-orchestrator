@@ -779,8 +779,10 @@ Codex and AGY can wait for input without sending a hook after launch or resume.
 Once the 90-second grace period expires, the session service can use a recent
 terminal observation for the same launch and row revision. Idle requires two
 consecutive idle screens and no running workload command. The observer retains
-only the result for up to two polling intervals. The display fallback leaves
-hook receipts, stored activity and input permissions unchanged.
+only the result for up to two polling intervals from the actual capture. A failed
+inventory clears observations; the extra sampling pass rotates across eligible
+workers within a bounded time and count. The derived status and Kanban fallback
+leave hook receipts, returned and stored activity, and input permissions unchanged.
 
 ### PR pipeline states
 

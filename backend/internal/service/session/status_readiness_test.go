@@ -30,11 +30,12 @@ func TestSilentTerminalEvidenceIsReadOnly(t *testing.T) {
 		{domain.ActivityIdle, domain.StatusIdle},
 		{domain.ActivityActive, domain.StatusWorking},
 		{domain.ActivityWaitingInput, domain.StatusNeedsInput},
+		{domain.ActivityBlocked, domain.StatusNeedsInput},
 		{"", domain.StatusNoSignal},
 	} {
 		state = tc.state
 		got, err := svc.Get(t.Context(), rec.ID)
-		if err != nil || got.Status != tc.want || !got.FirstSignalAt.IsZero() {
+		if err != nil || got.Status != tc.want || got.Activity != rec.Activity || !got.FirstSignalAt.IsZero() {
 			t.Fatalf("get for %q: status=%q firstSignal=%v err=%v", tc.state, got.Status, got.FirstSignalAt, err)
 		}
 		rows, err := svc.List(t.Context(), ListFilter{})
