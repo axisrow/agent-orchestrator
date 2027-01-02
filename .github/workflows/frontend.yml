@@ -139,7 +139,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3, 4, 5]
     defaults:
       run:
         working-directory: frontend
@@ -177,15 +177,18 @@ jobs:
         env:
           AO_AGENT_BROWSER_TEST_BINARY: ${{ github.workspace }}/frontend/agent-browser/agent-browser
           SHARD: ${{ matrix.shard }}
+          SHARD_TOTAL: ${{ strategy.job-total }}
         run: |
           set -euo pipefail
           proof="$RUNNER_TEMP/vitest-shard-proof"
           mkdir -p "$proof"
           npx vitest list --filesOnly --json="$proof/all.json"
-          npx vitest run --shard="$SHARD/2" --reporter=default --reporter=github-actions --reporter=json --outputFile.json="$proof/run.json"
+          npx vitest run --shard="$SHARD/$SHARD_TOTAL" --reporter=default --reporter=github-actions --reporter=json --outputFile.json="$proof/run.json"
           python3 - <<'PY'
+          import hashlib
           import json
           import os
+          from collections import Counter
           from pathlib import Path
           
           root = Path.cwd()
@@ -194,6 +197,16 @@ jobs:
           def require(condition, message):
               if not condition:
                   raise SystemExit(message)
+
+          def unique_object(pairs):
+              result = {}
+              for key, value in pairs:
+                  require(key not in result, "Duplicate JSON object key")
+                  result[key] = value
+              return result
+
+          def load_json(path):
+              return json.loads(path.read_text(), object_pairs_hook=unique_object)
           
           def canonical_files(values):
               require(isinstance(values, list) and values, "Missing test file inventory")
@@ -206,12 +219,12 @@ jobs:
               require(len(paths) == len(set(paths)), "Duplicate test file")
               return sorted(paths)
           
-          inventory = json.loads((proof / "all.json").read_text())
+          inventory = load_json(proof / "all.json")
           require(isinstance(inventory, list) and inventory, "Missing full Vitest list")
           require(all(isinstance(row, dict) and not row.get("projectName") for row in inventory),
                   "Unsupported multi-project Vitest inventory")
           expected = canonical_files([row["file"] for row in inventory])
-          report = json.loads((proof / "run.json").read_text())
+          report = load_json(proof / "run.json")
           require(report.get("success") is True and report.get("numFailedTests") == 0,
                   "Vitest report did not succeed")
           results = report["testResults"]
@@ -219,8 +232,34 @@ jobs:
                   "Non-passing test file")
           executed = canonical_files([row["name"] for row in results])
           require(set(executed) <= set(expected), "Executed unexpected test file")
+
+          # Keep sanitized case identities and dispositions from the same
+          # actual test run. Preserve duplicate names as a multiset; never
+          # upload raw test names, failure messages, timing, metadata or output.
+          cases = {}
+          statuses = Counter()
+          for row in results:
+              file = canonical_files([row["name"]])[0]
+              assertions = row.get("assertionResults")
+              require(isinstance(assertions, list) and assertions, "Missing Vitest assertion results")
+              records = []
+              for item in assertions:
+                  require(isinstance(item, dict) and isinstance(item.get("ancestorTitles"), list)
+                          and all(isinstance(title, str) for title in item["ancestorTitles"])
+                          and isinstance(item.get("title"), str) and item.get("status") in ("passed", "skipped", "todo"),
+                          "Invalid or incomplete Vitest assertion result")
+                  identity = json.dumps([item["ancestorTitles"], item["title"]],
+                                        ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                  status = item["status"]
+                  records.append([hashlib.sha256(identity).hexdigest(), status])
+                  statuses[status] += 1
+              cases[file] = sorted(records)
+          require(report.get("numTotalTests") == sum(statuses.values())
+                  and report.get("numPassedTests") == statuses["passed"],
+                  "Vitest assertion counts disagree with report")
           record = {"sha": os.environ["GITHUB_SHA"], "shard": int(os.environ["SHARD"]),
-                    "expected": expected, "executed": executed}
+                    "total": int(os.environ["SHARD_TOTAL"]), "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+                    "expected": expected, "executed": executed, "cases": cases}
           (proof / "proof.json").write_text(json.dumps(record))
           print(f"Vitest shard {record['shard']}: {len(executed)}/{len(expected)} test files")
           PY
@@ -293,11 +332,23 @@ jobs:
           python3 - <<'PY'
           import json
           import os
+          import re
+          from collections import Counter
           from pathlib import Path
           
           def require(condition, message):
               if not condition:
                   raise SystemExit(message)
+
+          def unique_object(pairs):
+              result = {}
+              for key, value in pairs:
+                  require(key not in result, "Duplicate JSON object key")
+                  result[key] = value
+              return result
+
+          def load_json(path):
+              return json.loads(path.read_text(), object_pairs_hook=unique_object)
           
           def file_set(values):
               require(isinstance(values, list) and values, "Empty file inventory")
@@ -309,22 +360,42 @@ jobs:
           
           proof = Path(os.environ["RUNNER_TEMP"]) / "vitest-shard-aggregate"
           attempt = os.environ["GITHUB_RUN_ATTEMPT"]
-          names = {f"vitest-shard-{attempt}-1", f"vitest-shard-{attempt}-2"}
+          shards = range(1, 6)
+          names = {f"vitest-shard-{attempt}-{i}" for i in shards}
           require({p.name for p in proof.iterdir()} == names, "Missing or unexpected shard proof")
-          records = [json.loads((proof / f"vitest-shard-{attempt}-{i}" / "proof.json").read_text())
-                     for i in (1, 2)]
+          records = [load_json(proof / f"vitest-shard-{attempt}-{i}" / "proof.json")
+                     for i in shards]
           for i, record in enumerate(records, 1):
-              require(record.get("sha") == os.environ["GITHUB_SHA"] and record.get("shard") == i,
+              require(record.get("sha") == os.environ["GITHUB_SHA"] and record.get("shard") == i
+                      and record.get("total") == len(shards) and record.get("attempt") == int(attempt),
                       "Stale or mismatched shard proof")
-          expected1, expected2 = (file_set(record["expected"]) for record in records)
-          actual1, actual2 = (file_set(record["executed"]) for record in records)
-          require(expected1 == expected2, "Shards discovered different full suites")
-          require(not actual1 & actual2, "Overlapping shard test files")
-          require(actual1 | actual2 == expected1, "Shard union differs from full Vitest list")
-          print(f"Vitest file parity PASS: {len(actual1)} + {len(actual2)} = {len(expected1)}")
+          expected = file_set(records[0]["expected"])
+          executed = set()
+          counts = []
+          statuses = Counter()
+          for record in records:
+              require(file_set(record["expected"]) == expected, "Shards discovered different full suites")
+              actual = file_set(record["executed"])
+              require(not actual & executed, "Overlapping shard test files")
+              cases = record.get("cases")
+              require(isinstance(cases, dict) and set(cases) == actual, "Missing or unexpected Vitest case evidence")
+              for assertions in cases.values():
+                  require(isinstance(assertions, list) and assertions, "Missing Vitest case evidence")
+                  for assertion in assertions:
+                      require(isinstance(assertion, list) and len(assertion) == 2
+                              and isinstance(assertion[0], str) and re.fullmatch(r"[0-9a-f]{64}", assertion[0])
+                              and assertion[1] in ("passed", "skipped", "todo"), "Invalid Vitest case evidence")
+                      # Repeated identical identities are separate assertions.
+                      statuses[assertion[1]] += 1
+              executed |= actual
+              counts.append(len(actual))
+          require(executed == expected, "Shard union differs from full Vitest list")
+          print(f"Vitest file parity PASS: {' + '.join(map(str, counts))} = {len(expected)}")
+          print(f"Vitest case evidence: {sum(statuses.values())} total, {statuses['passed']} passed, "
+                f"{statuses['skipped']} skipped, {statuses['todo']} todo")
           PY
 
-  renderer-smoke:
+  renderer-smoke-shards:
     # RENDERER smoke (issue #2483, renderer slice) — the Playwright specs that run
     # the renderer under `dev:web` with an injected window.ao + fake CDC/snapshot.
     # This is fast renderer-regression coverage; it is NOT the canonical T0/P0
@@ -334,6 +405,10 @@ jobs:
     # provides Chromium and its system dependencies without a live apt install.
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     container:
       # Keep this aligned with Playwright in frontend/package-lock.json.
       image: mcr.microsoft.com/playwright:v1.60.0-noble
@@ -364,16 +439,167 @@ jobs:
         # preload-drift tripwire) is only enforced by this step.
         run: npm run typecheck:e2e
 
-      - name: Run renderer smoke suite
-        run: CI=true npm run test:e2e:renderer
+      - name: Run renderer smoke shard
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARD_TOTAL: ${{ strategy.job-total }}
+        run: |
+          set -euo pipefail
+          proof="$RUNNER_TEMP/renderer-smoke-shard-proof"
+          mkdir -p "$proof"
+          CI=true PLAYWRIGHT_JSON_OUTPUT_FILE="$proof/all.json" npm run test:e2e:renderer -- --list --reporter=json
+          CI=true PLAYWRIGHT_JSON_OUTPUT_FILE="$proof/run.json" npm run test:e2e:renderer -- --shard="$SHARD/$SHARD_TOTAL" --reporter=dot,json
+          node --input-type=module <<'JS'
+          import fs from "node:fs";
+          import path from "node:path";
+
+          const proof = path.join(process.env.RUNNER_TEMP, "renderer-smoke-shard-proof");
+          const require = (condition, message) => {
+            if (!condition) throw new Error(message);
+          };
+          const loadJSON = (name) => JSON.parse(fs.readFileSync(path.join(proof, name), "utf8"));
+
+          // Playwright's JSON spec id includes project, test file, title path
+          // and repeat index (if any). Do not upload report content/attachments.
+          function testInventory(report, executed) {
+            require(report && Array.isArray(report.errors) && report.errors.length === 0, "Invalid Playwright report");
+            const inventory = [];
+            function walk(suites) {
+              require(Array.isArray(suites), "Missing Playwright suites");
+              for (const suite of suites) {
+                require(suite && typeof suite === "object" && Array.isArray(suite.specs), "Missing Playwright specs");
+                for (const spec of suite.specs) {
+                  require(spec && typeof spec.id === "string" && /^[0-9a-f]{20}-[0-9a-f]{20}$/.test(spec.id),
+                          "Invalid Playwright test identity");
+                  require(Array.isArray(spec.tests) && spec.tests.length > 0, "Missing Playwright tests");
+                  for (const test of spec.tests) {
+                    require(test && typeof test.projectId === "string", "Invalid Playwright project identity");
+                    require(test.expectedStatus === "passed", "Non-passing expected smoke status");
+                    if (executed) {
+                      require(test.status === "expected" && Array.isArray(test.results) && test.results.length > 0
+                              && test.results.every((result) => result && result.status === "passed"),
+                              "Missing, skipped, flaky or non-passing smoke result");
+                    }
+                    inventory.push(JSON.stringify([spec.id, test.projectId]));
+                  }
+                }
+                walk(suite.suites ?? []);
+              }
+            }
+            walk(report.suites);
+            require(inventory.length > 0 && inventory.length === new Set(inventory).size, "Empty or duplicate Playwright inventory");
+            if (executed) {
+              require(report.stats && report.stats.expected === inventory.length
+                      && ["unexpected", "skipped", "flaky"].every((key) => report.stats[key] === 0),
+                      "Playwright smoke report did not succeed");
+            }
+            return inventory.sort();
+          }
+
+          const expected = testInventory(loadJSON("all.json"), false);
+          const actual = testInventory(loadJSON("run.json"), true);
+          const expectedSet = new Set(expected);
+          require(actual.every((id) => expectedSet.has(id)), "Executed unexpected smoke test");
+          const record = { sha: process.env.GITHUB_SHA, shard: Number(process.env.SHARD),
+                           total: Number(process.env.SHARD_TOTAL), attempt: Number(process.env.GITHUB_RUN_ATTEMPT),
+                           expected, executed: actual };
+          fs.writeFileSync(path.join(proof, "proof.json"), JSON.stringify(record));
+          console.log(`Playwright smoke shard ${record.shard}: ${actual.length}/${expected.length} tests`);
+          JS
+
+      - name: Upload smoke test proof
+        uses: actions/upload-artifact@v4
+        with:
+          name: renderer-smoke-shard-${{ github.run_attempt }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/renderer-smoke-shard-proof/proof.json
+          if-no-files-found: error
 
       - name: Upload smoke failure evidence
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: renderer-smoke-failure
+          name: renderer-smoke-failure-${{ github.run_attempt }}-${{ matrix.shard }}
           path: |
             frontend/test-results/
             frontend/playwright-report/
           retention-days: 7
           if-no-files-found: ignore
+
+  renderer-smoke:
+    # Keep the existing required check context, and require both full shards.
+    name: renderer-smoke
+    if: always()
+    needs: [renderer-smoke-shards]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check renderer smoke shard results
+        env:
+          SHARD_RESULT: ${{ needs.renderer-smoke-shards.result }}
+        run: |
+          set -euo pipefail
+          test "${SHARD_RESULT:-}" = success
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: renderer-smoke-shard-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/renderer-smoke-shard-aggregate
+
+      - name: Check complete disjoint renderer smoke test coverage
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit(message)
+
+          def unique_object(pairs):
+              result = {}
+              for key, value in pairs:
+                  require(key not in result, "Duplicate JSON object key")
+                  result[key] = value
+              return result
+
+          def load_json(path):
+              return json.loads(path.read_text(), object_pairs_hook=unique_object)
+
+          def test_set(values):
+              require(isinstance(values, list) and values, "Empty smoke test inventory")
+              for value in values:
+                  require(isinstance(value, str), "Invalid smoke test identity")
+                  identity = json.loads(value)
+                  require(isinstance(identity, list) and len(identity) == 2
+                          and isinstance(identity[0], str) and re.fullmatch(r"[0-9a-f]{20}-[0-9a-f]{20}", identity[0])
+                          and isinstance(identity[1], str)
+                          and json.dumps(identity, separators=(",", ":"), ensure_ascii=False) == value,
+                          "Invalid smoke test identity")
+              require(len(set(values)) == len(values), "Duplicate smoke test identity")
+              return set(values)
+
+          proof = Path(os.environ["RUNNER_TEMP"]) / "renderer-smoke-shard-aggregate"
+          attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+          shards = range(1, 3)
+          names = {f"renderer-smoke-shard-{attempt}-{i}" for i in shards}
+          require({p.name for p in proof.iterdir()} == names, "Missing or unexpected smoke shard proof")
+          records = [load_json(proof / f"renderer-smoke-shard-{attempt}-{i}" / "proof.json")
+                     for i in shards]
+          for i, record in enumerate(records, 1):
+              require(record.get("sha") == os.environ["GITHUB_SHA"] and record.get("shard") == i
+                      and record.get("total") == len(shards) and record.get("attempt") == int(attempt),
+                      "Stale or mismatched smoke shard proof")
+          expected = test_set(records[0]["expected"])
+          executed = set()
+          counts = []
+          for record in records:
+              require(test_set(record["expected"]) == expected, "Shards discovered different full smoke suites")
+              actual = test_set(record["executed"])
+              require(not actual & executed, "Overlapping smoke test identities")
+              executed |= actual
+              counts.append(len(actual))
+          require(executed == expected, "Smoke shard union differs from full Playwright list")
+          print(f"Playwright smoke parity PASS: {' + '.join(map(str, counts))} = {len(expected)}")
+          PY

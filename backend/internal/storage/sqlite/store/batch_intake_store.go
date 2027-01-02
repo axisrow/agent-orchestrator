@@ -337,6 +337,37 @@ func (s *Store) CompleteBatchIntakeItem(ctx context.Context, id domain.BatchInta
 	return rows > 0, nil
 }
 
+// CompleteLinkedBatchIntakeItem settles only the exact existing session link
+// and attempt. Unlike the legacy completion API, it cannot create, replace or
+// resurrect a link while acknowledging a report, including on a lost response.
+func (s *Store) CompleteLinkedBatchIntakeItem(ctx context.Context, id domain.BatchIntakeItemID, attempt int64, sessionID domain.SessionID, now time.Time) (bool, error) {
+	if sessionID == "" {
+		return false, nil
+	}
+	if err := s.writeMu.LockContext(ctx); err != nil {
+		return false, err
+	}
+	defer s.writeMu.Unlock()
+	var applied bool
+	err := s.inTxDB(ctx, "complete linked batch intake item", func(_ *gen.Queries, db gen.DBTX) error {
+		if db == nil {
+			return errors.New("linked settlement requires its own transaction")
+		}
+		result, err := db.ExecContext(ctx, `UPDATE batch_intake_items
+SET status = 'done', finished_at = ?, claimed_at = NULL,
+    lease_expires_at = NULL, error_message = NULL, updated_at = ?
+WHERE id = ? AND status = 'claimed' AND attempt_count = ? AND session_id = ?`,
+			timePtrToNullTime(&now), now, id, attempt, sessionID)
+		if err != nil {
+			return err
+		}
+		rows, err := result.RowsAffected()
+		applied = err == nil && rows > 0
+		return err
+	})
+	return err == nil && applied, err
+}
+
 // FailBatchIntakeItem terminally records the dispatch failure of the claim
 // attempt that holds the row; any other attempt changes nothing.
 func (s *Store) FailBatchIntakeItem(ctx context.Context, id domain.BatchIntakeItemID, attempt int64, message string, now time.Time) (bool, error) {
