@@ -152,3 +152,20 @@ func TestSnapshotWorkerStateProjection(t *testing.T) {
 	}
 
 }
+
+func TestSnapshotIdentityPreservesOnlyKnownOSFamily(t *testing.T) {
+	for _, tc := range []struct{ field, want string }{
+		{`,"osFamily":"unix"`, "unix"},
+		{`,"osFamily":"windows"`, "windows"},
+		{"", ""},
+		{`,"osFamily":null`, ""},
+		{`,"osFamily":"PRIVATE"`, ""},
+		{`,"osFamily":{"value":"unix"}`, ""},
+	} {
+		raw := []byte(`{"hostId":"` + one + `","apiVersion":1,"projects":[],"sessions":[]` + tc.field + `}`)
+		id, err := parseSnapshotIdentity(raw, one)
+		if err != nil || id.OSFamily != tc.want {
+			t.Fatalf("unexpected family %q err=%v, want %q", id.OSFamily, err, tc.want)
+		}
+	}
+}

@@ -1,7 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { cancelSshRead, disconnectSsh, invalidateSshWorkerTerminal, readSsh, useSshRead, type SshRead } from "./ssh-read";
 import { effectiveRemoteWorker, type RemoteWorkerTerminalBinding } from "../lib/remote-worker-terminal-invalidation";
-import type { HostSnapshot } from "../../shared/host-snapshot";
+import type { HostSnapshot, SshAutoRequest, SshAutoReply, SshTarget } from "../../shared/host-snapshot";
 
 it("drops cached projects and ignores late reads after disconnect", async () => {
 	const target = { host: "127.0.0.1", port: 22, user: "fixture" };
@@ -155,5 +155,29 @@ it("invalidates only the exact selected worker evidence and preserves raw verifi
 		expect(invalidateSshWorkerTerminal(evidence, evidence)).toBe(false);
 		expect(useSshRead.getState().connections[hostA]).toBe(fresh);
 		expect(useSshRead.getState().connections[hostB]).toBe(b);
+	} finally { window.ao = original; disconnectSsh(); }
+});
+
+it("publishes only the concrete Auto result and ignores a late cancelled or foreign result", async () => {
+	const request: SshAutoRequest = { host: "auto.example.invalid", port: 2222, user: "fixture", profile: "auto" };
+	const target: SshTarget = { ...request, profile: "windows-pilot" };
+	const snapshot: HostSnapshot = { hostId: "h_11111111-1111-1111-1111-111111111111", apiVersion: 1, osFamily: "windows", projects: [], sessions: [] };
+	const pending = Promise.withResolvers<SshAutoReply>();
+	const readSshAuto = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValueOnce({target: {...target, host: "foreign.example.invalid"}, snapshot}).mockResolvedValueOnce({target, snapshot});
+	const cancelSshAuto = vi.fn();
+	const original = window.ao;
+	try {
+		window.ao = { ...original!, readSshAuto, cancelSshAuto, listSshHosts: undefined };
+		const discarded = readSsh(request);
+		cancelSshRead(request);
+		pending.resolve({target, snapshot});
+		expect(await discarded).toBeUndefined();
+		expect(cancelSshAuto).toHaveBeenCalledExactlyOnceWith(request);
+		expect(useSshRead.getState().current).toBeNull();
+		expect(await readSsh(request)).toBeNull();
+		expect(useSshRead.getState().current).toBeNull();
+		expect(await readSsh(request)).toEqual(snapshot);
+		expect(useSshRead.getState().current?.target).toEqual(target);
+		expect(useSshRead.getState().current?.target.profile).toBe("windows-pilot");
 	} finally { window.ao = original; disconnectSsh(); }
 });

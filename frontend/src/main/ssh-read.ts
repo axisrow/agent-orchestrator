@@ -5,9 +5,10 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import type { IpcMain, IpcMainEvent, WebContents } from "electron";
-import { isQaShellId, isShellInputGeneration, type RemoteShellInput, hasRemoteWorkerAuthority, remoteWorkerEnded, type EndpointReply, type EndpointRequest, type HostSnapshot, type ManualClaudeTarget, type RemoteInputTarget, type SshTarget, type SshTaskReply, type SshCatalogEntry, type SshHostFailure, type SshFailureDiagnostic } from "../shared/host-snapshot";
+import { isQaShellId, isShellInputGeneration, type RemoteShellInput, hasRemoteWorkerAuthority, remoteWorkerEnded, type EndpointReply, type EndpointRequest, type HostSnapshot, type ManualClaudeTarget, type RemoteInputTarget, type SshTarget, type SshTaskReply, type SshCatalogEntry, type SshHostFailure, type SshFailureDiagnostic, type SshAutoRequest, type SshAutoReply } from "../shared/host-snapshot";
 import { terminalReadOnlyFromEnv } from "../shared/launch-env";
 import { verifiedSnapshot } from "./verified-snapshot";
+import { resolveSshAutoTarget } from "./ssh-auto-profile";
 
 const execute = promisify(execFile);
 type SshOperation = "snapshot" | "terminal" | "endpoint" | "task";
@@ -44,6 +45,19 @@ export function isLocalTarget(value: unknown): value is SshTarget {
 
 const pinKey = ({ host, port, user }: SshTarget) => `${user}@${host.toLowerCase()}:${port}`;
 const targetKey = (target: SshTarget) => `${target.profile ?? "local"}:${pinKey(target)}`;
+const autoKey = (target: Pick<SshTarget, "host" | "port" | "user">) => `auto:${pinKey(target)}`;
+function autoConcrete(target: SshAutoRequest, profile: "pilot" | "windows-pilot"): SshTarget {
+	return { host: target.host, port: target.port, user: target.user, profile };
+}
+
+// Auto cannot pass the ordinary target validator, terminal IPC or catalog.
+export function isTrustedSshAutoRequest(value: unknown): value is SshAutoRequest {
+	if (!value || typeof value !== "object") return false;
+	const target = value as SshAutoRequest;
+	return target.profile === "auto" && target.host !== "127.0.0.1" &&
+		Object.keys(target).length === 4 && ["host", "port", "user", "profile"].every(key => Object.hasOwn(target, key)) &&
+		isTrustedSshTarget(autoConcrete(target, "pilot"));
+}
 
 // All command profiles are immutable literals. The remote pilot's wrapper
 // selects its own daemon on the host; the renderer never supplies a path.
@@ -128,8 +142,8 @@ function sshDiagnostic(error: unknown, stage: SshFailureDiagnostic["stage"], tar
 	return details ? new SshDiagnostic({ kind: "diagnostic", stage, exitCode: code, details }) : undefined;
 }
 
-export async function readViaSsh(target: SshTarget, invoke = execute) {
-	const { keyCheck, options, args, knownHosts } = snapshotInvocation(target);
+async function readSnapshotInvocation(target: SshTarget, invocation: ReturnType<typeof snapshotInvocation>, invoke = execute) {
+	const { keyCheck, options, args, knownHosts } = invocation;
 	if (!options.env.SSH_AUTH_SOCK) throw new SshAgentUnavailable("SSH agent unavailable");
 	try { await invoke("/usr/bin/ssh-keygen", keyCheck, options); }
 	catch (error) { throw sshDiagnostic(error, "ssh-keygen", target, knownHosts) ?? error; }
@@ -137,6 +151,22 @@ export async function readViaSsh(target: SshTarget, invoke = execute) {
 		const { stdout } = await invoke("/usr/bin/ssh", args, options);
 		return stdout;
 	} catch (error) { throw sshDiagnostic(error, "ssh", target, knownHosts) ?? error; }
+}
+
+export async function readViaSsh(target: SshTarget, invoke = execute) {
+	return readSnapshotInvocation(target, snapshotInvocation(target), invoke);
+}
+
+// One fixed, read-only discovery command, after the same exact host-key and
+// public-key checks. Never probe a different installation or guess an OS.
+// The login shell must resolve the existing wrapper relative to its home.
+export function autoSnapshotInvocation(request: SshAutoRequest) {
+	if (!isTrustedSshAutoRequest(request)) throw new Error("Untrusted SSH Auto request");
+	const invocation = snapshotInvocation(autoConcrete(request, "pilot"));
+	return { ...invocation, args: [...invocation.args.slice(0, -1), '"./.local/bin/superao-qa" remote-host snapshot'] };
+}
+export async function readAutoViaSsh(request: SshAutoRequest, invoke = execute) {
+	return readSnapshotInvocation(autoConcrete(request, "pilot"), autoSnapshotInvocation(request), invoke);
 }
 
 type TerminalProcess = {
@@ -254,19 +284,19 @@ async function endpointViaSsh(target: SshTarget, expectHost: string, request: En
 
 type SharedSshCatalog = {
 	list(): Promise<SshCatalogEntry[]>;
-	register(target: SshTarget, expectedHostId: string, label?: string): Promise<SshCatalogEntry>;
-	refresh(target: SshTarget, expectedHostId: string): Promise<SshCatalogEntry>;
+	register(target: SshTarget, expectedHostId: string, label?: string, expectedOSFamily?: HostSnapshot["osFamily"]): Promise<SshCatalogEntry>;
+	refresh(target: SshTarget, expectedHostId: string, expectedOSFamily?: HostSnapshot["osFamily"]): Promise<SshCatalogEntry>;
 	remove?(hostId: string): Promise<boolean>;
 };
 const hostIdPattern = /^h_[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const catalogTarget = ({ host, port, user, profile }: SshCatalogEntry): SshTarget => ({ host, port, user, ...(profile !== undefined && { profile }) });
 const validLabel = (label: unknown): label is string | undefined => label === undefined || (typeof label === "string" && label.trim() === label && label.length <= 128 && !/[\p{Cc}\p{Cf}]/u.test(label));
 
-export function createSshBridge(run = readViaSsh, catalog?: SharedSshCatalog, localIdentity?: () => Promise<string | null>) {
+export function createSshBridge(run = readViaSsh, catalog?: SharedSshCatalog, localIdentity?: () => Promise<string | null>, autoRun = readAutoViaSsh) {
 	// Catalog owns the durable pins. Each in-memory connection has its own generation
 	// and exact target, independently of another host with the same project/session IDs.
 	const pins = new Map<string, string>();
-	type Selection = { sessions: HostSnapshot["sessions"]; shells?: HostSnapshot["shells"]; endpointAgent?: string; taskProject?: string };
+	type Selection = { sessions: HostSnapshot["sessions"]; shells?: HostSnapshot["shells"]; endpointAgent?: string; taskProject?: string; autoOSFamily?: HostSnapshot["osFamily"] };
 	const selections = new Map<string, Selection>();
 	const generations = new Map<string, number>();
 	const failures = new Map<string, SshHostFailure>();
@@ -275,20 +305,26 @@ export function createSshBridge(run = readViaSsh, catalog?: SharedSshCatalog, lo
 	const invalidate = (key: string) => { generations.set(key, ++sequence); selections.delete(key); failures.delete(key); };
 	const disconnect = (target?: unknown) => {
 		if (target === undefined) { for (const key of generations.keys()) invalidate(key); return; }
-		if (isTrustedSshTarget(target)) invalidate(targetKey(target));
+		if (isTrustedSshTarget(target)) { invalidate(targetKey(target)); invalidate(autoKey(target)); }
 	};
+	const cancelAuto = (target: unknown) => { if (isTrustedSshAutoRequest(target)) invalidate(autoKey(target)); };
 	const pin = (target: unknown) => (isTrustedSshTarget(target) ? pins.get(pinKey(target)) ?? null : null);
 	const getFailure = (target: unknown) => isTrustedSshTarget(target) ? failures.get(targetKey(target)) ?? null : null;
-	const list = async (onInvalidated?: (key: string) => void) => {
+	const list = async (onInvalidated?: (key: string) => void, onPinChanged?: (target: SshTarget) => void) => {
 		if (!catalog) return null;
 		try {
 			const before = [...selections.entries()];
 			const entries = await catalog.list();
 			for (const [key, selection] of before) {
 				if (selections.get(key) !== selection) continue;
-				if (!entries.some(entry => targetKey(catalogTarget(entry)) === key && pins.get(pinKey(catalogTarget(entry))) === entry.hostId)) {
+				const entry = entries.find(entry => targetKey(catalogTarget(entry)) === key && pins.get(pinKey(catalogTarget(entry))) === entry.hostId);
+				if (!entry || entry.autoOSFamily !== selection.autoOSFamily) {
 					invalidate(key);
 					onInvalidated?.(key);
+					// Another trusted client can strengthen the same durable pin.
+					// Retire the old selection and local relay; a fresh read must
+					// authenticate positive family evidence before reconnecting.
+					if (entry) onPinChanged?.(catalogTarget(entry));
 				}
 			}
 			return entries;
@@ -302,6 +338,7 @@ export function createSshBridge(run = readViaSsh, catalog?: SharedSshCatalog, lo
 			const saved = entries.find(e => e.hostId === hostId);
 			if (!saved || targetKey(catalogTarget(saved)) !== key) return false;
 			invalidate(key);
+			invalidate(autoKey(target));
 			if (!await catalog.remove(hostId)) return false;
 			// Explicit Forget removes the catalog pin only; OpenSSH trust is untouched.
 			pins.delete(pinKey(target));
@@ -309,42 +346,92 @@ export function createSshBridge(run = readViaSsh, catalog?: SharedSshCatalog, lo
 			return true;
 		} catch { return false; }
 	};
-	const read = async (target: unknown, requestedHostId?: unknown, label?: unknown, onSettled?: (key: string) => void) => {
-		if (!isTrustedSshTarget(target) || !validLabel(label) || (requestedHostId !== undefined && (typeof requestedHostId !== "string" || !hostIdPattern.test(requestedHostId)))) return null;
-		const key = targetKey(target), identityKey = pinKey(target);
-		failures.delete(key);
+	// Both explicit and Auto reads share one endpoint lock. Auto never writes
+	// a pin, selection or catalog target until two snapshots agree on a concrete
+	// profile (one for saved concrete targets, whose pin is already durable).
+	const readRequest = async (request: unknown, requestedHostId?: unknown, label?: unknown, onSettled?: (key: string) => void): Promise<SshAutoReply | null> => {
+		const automatic = isTrustedSshAutoRequest(request);
+		if ((!automatic && !isTrustedSshTarget(request)) || !validLabel(label) || (requestedHostId !== undefined && (typeof requestedHostId !== "string" || !hostIdPattern.test(requestedHostId)))) return null;
+		const identityKey = pinKey(request as SshTarget);
+		let target: SshTarget | undefined = automatic ? undefined : request as SshTarget;
+		const requestKey = automatic ? autoKey(request) : targetKey(target!);
+		failures.delete(requestKey);
+		if (automatic && !catalog) return { failure: "catalog-unavailable" };
 		if (!catalog && requestedHostId !== undefined && pins.get(identityKey) !== requestedHostId) return null;
 		if (busy.has(identityKey)) return null;
-		invalidate(key);
-		const connection = generations.get(key);
-		const active = () => generations.get(key) === connection;
-		const fail = (reason: SshHostFailure) => { if (active()) failures.set(key, reason); return null; };
+		invalidate(requestKey);
+		// Revocation is restricted to this endpoint. Neither candidate profile
+		// can inherit an older selection or a standalone input generation.
+		const candidateKeys = automatic ? [targetKey(autoConcrete(request, "pilot")), targetKey(autoConcrete(request, "windows-pilot"))] : [requestKey];
+		for (const key of candidateKeys) if (key !== requestKey) invalidate(key);
+		const connection = generations.get(requestKey);
+		const active = () => generations.get(requestKey) === connection;
+		const fail = (reason: SshHostFailure): SshAutoReply | null => {
+			if (!active()) return null;
+			failures.set(requestKey, reason);
+			return { failure: reason };
+		};
+		const readFailure = (error: unknown) => fail(error instanceof SshAgentUnavailable ? "agent-unavailable" : error instanceof SshDiagnostic ? error.failure : "unverified");
 		busy.add(identityKey);
 		try {
 			let expected = pins.get(identityKey);
+			let registered: SshCatalogEntry | undefined;
 			if (catalog) {
 				const entries = await catalog.list().catch(() => null);
 				if (!active()) return null;
 				if (!entries) return fail("catalog-unavailable");
-				const registered = entries.find(e => pinKey(catalogTarget(e)) === identityKey);
-				if (registered && (targetKey(catalogTarget(registered)) !== key || registered.host !== target.host)) return fail("identity-mismatch");
+				registered = entries.find(e => pinKey(catalogTarget(e)) === identityKey);
+				if (registered && (registered.host !== (request as SshTarget).host || (!automatic && targetKey(catalogTarget(registered)) !== requestKey))) return fail("identity-mismatch");
 				if ((requestedHostId && registered?.hostId !== requestedHostId) || (expected && registered?.hostId !== expected)) return fail("identity-mismatch");
 				expected = registered?.hostId ?? expected;
 			}
+			let discoveryHost: string | undefined;
+			if (automatic) {
+				if (registered) {
+					const saved = catalogTarget(registered);
+					if (!isTrustedSshTarget(saved) || isLocalTarget(saved)) return fail("identity-mismatch");
+					target = saved;
+				} else {
+					let discovery: string;
+					try { discovery = await autoRun(request); } catch (error) { return readFailure(error); }
+					if (!active()) return null;
+					const resolved = resolveSshAutoTarget(request, discovery, isTrustedSshTarget);
+					if (!resolved) return fail("auto-platform");
+					target = resolved.target;
+					discoveryHost = resolved.hostId;
+				}
+			}
+			if (!target || !active()) return null;
+			const key = targetKey(target);
 			let raw: string;
 			try { raw = await run(target); } catch (error) {
-				return fail(error instanceof SshAgentUnavailable ? "agent-unavailable" : error instanceof SshDiagnostic ? error.failure : "unverified");
+				return readFailure(error);
 			}
 			if (!active()) return null;
 			let data: HostSnapshot;
-			try { data = verifiedSnapshot(raw, expected); } catch { return fail("identity-mismatch"); }
+			try { data = verifiedSnapshot(raw, expected ?? discoveryHost); } catch { return fail("identity-mismatch"); }
+			const family = target.profile === "pilot" ? "unix" : target.profile === "windows-pilot" ? "windows" : undefined;
+			// Auto provenance is durable catalog evidence, not a transient
+			// renderer/profile label. A saved Auto target requires the same
+			// positive family on normal reads, including after app restart.
+			const pinnedFamily = registered?.autoOSFamily;
+			if (pinnedFamily !== undefined && pinnedFamily !== family) return fail("identity-mismatch");
+			const requiredFamily = automatic ? family : pinnedFamily;
+			// Only explicit/manual entries without a pin accept old snapshots.
+			if (family && (data.osFamily ? data.osFamily !== family : requiredFamily !== undefined)) return fail("auto-platform");
+			if (automatic && registered && !resolveSshAutoTarget(request, raw, isTrustedSshTarget, registered)) return fail("identity-mismatch");
 			if (localIdentity && data.hostId === await localIdentity()) return fail("identity-mismatch");
 			if (!active()) return null;
+			if ([...pins.entries()].some(([other, id]) => other !== identityKey && id === data.hostId)) return fail("identity-mismatch");
 			if (catalog) {
 				// Refresh refuses an entry removed in flight; never recreate a previously pinned host.
-				const registered = await (expected ? catalog.refresh(target, expected) : label === undefined ? catalog.register(target, data.hostId) : catalog.register(target, data.hostId, label)).catch(() => null);
+				const accepted = await (requiredFamily !== undefined
+					? expected ? catalog.refresh(target, expected, requiredFamily) : catalog.register(target, data.hostId, label, requiredFamily)
+					: expected ? catalog.refresh(target, expected) : label === undefined ? catalog.register(target, data.hostId) : catalog.register(target, data.hostId, label)).catch(() => null);
 				if (!active()) return null;
-				if (!registered || registered.hostId !== data.hostId || targetKey(catalogTarget(registered)) !== key) return fail("unverified");
+				// An old daemon may validate transient family evidence without
+				// persisting it. Never publish an Auto connection on such an ack.
+				if (!accepted || accepted.hostId !== data.hostId || targetKey(catalogTarget(accepted)) !== key || accepted.host !== target.host || accepted.autoOSFamily !== requiredFamily) return fail("unverified");
 			}
 			if ([...pins.entries()].some(([other, id]) => other !== identityKey && id === data.hostId)) return fail("identity-mismatch");
 			pins.set(identityKey, data.hostId);
@@ -360,16 +447,23 @@ export function createSshBridge(run = readViaSsh, catalog?: SharedSshCatalog, lo
 			if (isLocalTarget(target)) delete data.shells;
 			if (target.profile !== "windows-pilot" || terminalReadOnlyFromEnv(process.env)) for (const shell of data.shells ?? []) delete shell.inputGeneration;
 			if (target.profile !== "pilot" || terminalReadOnlyFromEnv(process.env)) for (const session of data.sessions) delete session.interactive;
-			selections.set(key, { sessions: structuredClone(data.sessions), shells: structuredClone(data.shells), endpointAgent: data.endpointAgent, taskProject: data.taskProject });
-			failures.delete(key);
-			return data;
+			selections.set(key, { sessions: structuredClone(data.sessions), shells: structuredClone(data.shells), endpointAgent: data.endpointAgent, taskProject: data.taskProject, autoOSFamily: requiredFamily });
+			failures.delete(requestKey);
+			return { target, snapshot: data };
 		} catch { return fail("unverified"); }
 		finally {
 			busy.delete(identityKey);
 			// Busy/rejected/superseded reads never revoke another live viewer.
-			if (active()) onSettled?.(key);
+			if (active()) for (const key of candidateKeys) onSettled?.(key);
 		}
 	};
+	const read = async (target: unknown, requestedHostId?: unknown, label?: unknown, onSettled?: (key: string) => void) => {
+		if (!isTrustedSshTarget(target)) return null;
+		const reply = await readRequest(target, requestedHostId, label, onSettled);
+		return reply && "snapshot" in reply ? reply.snapshot : null;
+	};
+	const readAuto = (target: unknown, requestedHostId?: unknown, label?: unknown, onSettled?: (key: string) => void) =>
+		isTrustedSshAutoRequest(target) ? readRequest(target, requestedHostId, label, onSettled) : Promise.resolve(null);
 	const sessionFor = (target: SshTarget, worker: string) => selections.get(targetKey(target))?.sessions.find(s => s.id === worker);
 	const shellDescriptorFor = (target: SshTarget, id: string) => !isLocalTarget(target) ? selections.get(targetKey(target))?.shells?.find(s => s.id === id) : undefined;
 	const shellFor = (target: SshTarget, id: string) => !!shellDescriptorFor(target, id);
@@ -408,7 +502,7 @@ export function createSshBridge(run = readViaSsh, catalog?: SharedSshCatalog, lo
 		finally { clearTimeout(timeout); child.kill(); starting = false; }
 		return null;
 	};
-	return { read, list, forget, getFailure, pin, sessionFor, shellFor, shellDescriptorFor, endpoint, task, disconnect };
+	return { read, readAuto, cancelAuto, list, forget, getFailure, pin, sessionFor, shellFor, shellDescriptorFor, endpoint, task, disconnect };
 }
 
 export function createSshReader(run = readViaSsh) {
@@ -555,7 +649,7 @@ export function createSshTerminal(launch = openTerminal) {
 export function registerSshRead(
 	ipc: IpcMain,
 	shell: () => WebContents | null,
-	{ read, list, forget, getFailure, pin, sessionFor, shellFor, shellDescriptorFor, endpoint, task, disconnect }: ReturnType<typeof createSshBridge> = createSshBridge(),
+	{ read, readAuto, cancelAuto, list, forget, getFailure, pin, sessionFor, shellFor, shellDescriptorFor, endpoint, task, disconnect }: ReturnType<typeof createSshBridge> = createSshBridge(),
 	terminal = createSshTerminal(),
 	confirmShellInput: (target: SshTarget) => Promise<boolean> = async () => false,
 ) {
@@ -564,6 +658,7 @@ export function registerSshRead(
 	// One explicit native warning grants only one open of this exact verified shell.
 	type ShellOwner = { sender: WebContents; frame: IpcMainEvent["senderFrame"]; epoch: number };
 	const ownerEpoch = new WeakMap<WebContents, number>();
+	const autoOwners = new Map<string, { request: SshAutoRequest; owner: ShellOwner }>();
 	let consent: { key: string; shell: string; generation: string; hostId: string; expiresAt: number; owner: ShellOwner } | undefined;
 	let warning: { key: string; request: number; owner: ShellOwner } | undefined;
 	let activeShellOwner: { key: string; owner: ShellOwner } | undefined;
@@ -576,6 +671,10 @@ export function registerSshRead(
 			ownerEpoch.set(sender, 0);
 			const retire = () => {
 				ownerEpoch.set(sender, (ownerEpoch.get(sender) ?? 0) + 1);
+				for (const [key, pending] of autoOwners) if (pending.owner.sender === sender) {
+					cancelAuto(pending.request);
+					autoOwners.delete(key);
+				}
 				if (consent?.owner.sender === sender) consent = undefined;
 				if (warning?.owner.sender === sender) { warning = undefined; ++consentSequence; }
 				if (activeShellOwner?.owner.sender === sender) { activeShellOwner = undefined; terminal.closeShellInput(); }
@@ -622,7 +721,37 @@ export function registerSshRead(
 		terminal.closeInteractive(target);
 		return read(target, expectedHostId, label, terminal.revalidatePlainShell);
 	});
-	ipc.handle("local-ssh:catalog", (event, ...extra) => extra.length || !fromShell(event) ? null : list(terminal.revalidatePlainShell));
+	ipc.handle("local-ssh:read-auto", async (event, target, expectedHostId, label, ...extra) => {
+		if (extra.length || !fromShell(event) || !event.senderFrame || !isTrustedSshAutoRequest(target)) return null;
+		const key = autoKey(target);
+		if (autoOwners.has(key)) return null;
+		const pending = { request: target, owner: captureOwner(event) };
+		autoOwners.set(key, pending);
+		try {
+			for (const profile of ["pilot", "windows-pilot"] as const) {
+				const concrete = autoConcrete(target, profile);
+				cancelShellInput(concrete);
+				terminal.closeInteractive(concrete);
+			}
+			const reading = readAuto(target, expectedHostId, label, terminal.revalidatePlainShell);
+			for (const profile of ["pilot", "windows-pilot"] as const) terminal.revalidatePlainShell(targetKey(autoConcrete(target, profile)));
+			const result = await reading;
+			return autoOwners.get(key) === pending && ownerCurrent(pending.owner) ? result : null;
+		} finally { if (autoOwners.get(key) === pending) autoOwners.delete(key); }
+	});
+	ipc.on("local-ssh:cancel-auto", (event, target, ...extra) => {
+		if (!extra.length && fromShell(event) && isTrustedSshAutoRequest(target)) {
+			const key = autoKey(target), pending = autoOwners.get(key);
+			if (pending?.owner.sender === event.sender && pending.owner.frame === event.senderFrame) {
+				cancelAuto(target);
+				autoOwners.delete(key);
+			}
+		}
+	});
+	ipc.handle("local-ssh:catalog", (event, ...extra) => extra.length || !fromShell(event) ? null : list(terminal.revalidatePlainShell, target => {
+		cancelShellInput(target);
+		terminal.closeConnection(target);
+	}));
 	ipc.handle("local-ssh:failure", (event, target, ...extra) => extra.length || !fromShell(event) ? null : getFailure(target));
 	ipc.handle("local-ssh:forget", async (event, target, hostId, ...extra) => {
 		if (extra.length || !fromShell(event)) return false;

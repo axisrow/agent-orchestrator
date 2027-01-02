@@ -2,7 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState, type FormEven
 import { useNavigate } from "@tanstack/react-router";
 import { useTranslation } from "react-i18next";
 import { ChevronDown, ChevronRight } from "lucide-react";
-import type { SshTarget, SshTerminalBridge, SshCatalogEntry, SshHostFailure, RemoteSessionSummary } from "../../shared/host-snapshot";
+import type { SshTarget, SshConnectRequest, SshTerminalBridge, SshCatalogEntry, SshHostFailure, RemoteSessionSummary } from "../../shared/host-snapshot";
 import { remoteWorkerEnded as workerEnded } from "../../shared/host-snapshot";
 import { useTerminalSession, type AttachableTerminal } from "../hooks/useTerminalSession";
 import { sshTerminalSocket } from "../lib/ssh-terminal-socket";
@@ -27,7 +27,7 @@ const destination = (hostId: string, project?: string) => ({
 
 const sshFailureKey = (reason: SshHostFailure | undefined) => reason === "agent-unavailable" ? "remote.sshSavedAgentUnavailable" as const
 	: reason === "identity-mismatch" ? "remote.sshSavedIdentityMismatch" as const
-	: reason === "catalog-unavailable" ? "remote.sshSavedCatalogUnavailable" as const : "home.sshTerminalUnreachable" as const;
+	: reason === "catalog-unavailable" ? "remote.sshSavedCatalogUnavailable" as const : reason === "auto-platform" ? "home.sshAuto.platform" as const : "home.sshTerminalUnreachable" as const;
 const hostLabel = (entry: SshCatalogEntry) => entry.label || `${entry.user}@${entry.host}:${entry.port}`;
 
 function SshFailureNotice({ failure, role, expand = false }: { failure: SshHostFailure; role: "alert" | "status"; expand?: boolean }) {
@@ -50,12 +50,13 @@ export function SshForm() {
 	const [error, setError] = useState<SshHostFailure | null>(null);
 	const [host, setHost] = useState("127.0.0.1");
 	const saved = useSshRead(s => s.saved);
-	const pendingTarget = useRef<SshTarget | undefined>(undefined);
+	const pendingTarget = useRef<SshConnectRequest | undefined>(undefined);
+	const [autoFailed, setAutoFailed] = useState(false);
 	useEffect(() => { void loadSshHosts(); return () => { if (pendingTarget.current) cancelSshRead(pendingTarget.current); }; }, []);
-	async function connect(target: SshTarget, expectedHostId?: string, label?: string) {
+	async function connect(target: SshConnectRequest, expectedHostId?: string, label?: string) {
 		if (busy) return;
-		setBusy(true); setError(null); pendingTarget.current = target;
-		const data = await readSsh(target, expectedHostId, label, setError);
+		setBusy(true); setError(null); setAutoFailed(false); pendingTarget.current = target;
+		const data = await readSsh(target, expectedHostId, label, reason => { setError(reason); setAutoFailed(target.profile === "auto"); });
 		pendingTarget.current = undefined;
 		if (data === undefined) return;
 		setBusy(false);
@@ -65,9 +66,11 @@ export function SshForm() {
 		event.preventDefault();
 		const fields = new FormData(event.currentTarget);
 		const address = String(fields.get("host"));
-		const profile = fields.get("sshProfile") === "windows-pilot" ? "windows-pilot" : "pilot";
+		const value = fields.get("sshProfile");
+		const profile = value === "windows-pilot" || value === "pilot" ? value : "auto";
 		const label = String(fields.get("label") ?? "").trim();
-		await connect({ host: address, port: Number(fields.get("port")), user: String(fields.get("user")), ...(address === "127.0.0.1" ? {} : { profile }) }, undefined, label || undefined);
+		const tuple = { host: address, port: Number(fields.get("port")), user: String(fields.get("user")) };
+		await connect(address === "127.0.0.1" ? tuple : { ...tuple, profile }, undefined, label || undefined);
 	}
 	return (
 		<form className="grid gap-3 text-sm" onSubmit={submit}>
@@ -85,10 +88,11 @@ export function SshForm() {
 			<label>{t("home.sshUser")}<Input name="user" required autoComplete="off" maxLength={32} disabled={busy} /></label>
 			{host !== "127.0.0.1" && <fieldset className="flex flex-wrap gap-3" disabled={busy}>
 				<legend className="mb-1">{t("home.sshHostOs")}</legend>
-				<label className="flex items-center gap-2"><input type="radio" name="sshProfile" value="pilot" defaultChecked />{t("home.sshHostUnix")}</label>
+				<label className="flex items-center gap-2"><input type="radio" name="sshProfile" value="auto" defaultChecked />{t("home.sshHostAuto")}</label>
+				<label className="flex items-center gap-2"><input type="radio" name="sshProfile" value="pilot" />{t("home.sshHostUnix")}</label>
 				<label className="flex items-center gap-2"><input type="radio" name="sshProfile" value="windows-pilot" />{t("home.sshHostWindows")}</label>
 			</fieldset>}
-			{error && <SshFailureNotice failure={error} role="alert" expand />}
+			{error && <><SshFailureNotice failure={error} role="alert" expand />{autoFailed && <p className="text-muted-foreground">{t("home.sshChooseManually")}</p>}</>}
 			<Button type="submit" className="justify-self-start" disabled={busy}>{busy ? t("common.loading") : t("cloudCredential.connect")}</Button>
 		</form>
 	);
@@ -488,6 +492,8 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 			<h1 className="text-xl font-medium">{target.user}@{target.host}:{target.port}</h1>
 			<p className="break-all text-muted-foreground">
 				{!sessions.some(s => s.manual) && <>{t("home.sshRead")} · </>}
+				{target.profile === "windows-pilot" && <>{t("home.sshHostWindows")} · </>}
+				{target.profile === "pilot" && <>{t("home.sshHostUnix")} · </>}
 				{t("home.dockerApi", { version: snapshot.apiVersion })} · {hostId}
 			</p>
 			<p className="text-xs text-muted-foreground">{t("shell.updatedAt", { time: new Date(current.checkedAt).toLocaleString() })}</p>

@@ -111,6 +111,7 @@ func parseSnapshotIdentity(raw []byte, expected string) (Identity, error) {
 	var snapshot struct {
 		HostID     string            `json:"hostId"`
 		APIVersion int               `json:"apiVersion"`
+		OSFamily   json.RawMessage   `json:"osFamily"`
 		Projects   []ProjectSummary  `json:"projects"`
 		Sessions   []json.RawMessage `json:"sessions"`
 	}
@@ -138,7 +139,11 @@ func parseSnapshotIdentity(raw []byte, expected string) (Identity, error) {
 		sessionIDs[row.ID] = true
 		sessions = append(sessions, SessionSummary{ID: row.ID, ProjectID: row.ProjectID, SessionState: ProjectSessionState(raw)})
 	}
-	return Identity{HostID: snapshot.HostID, APIVersion: snapshot.APIVersion, Projection: &SnapshotProjection{Projects: snapshot.Projects, Sessions: sessions}}, nil
+	var family string
+	if json.Unmarshal(snapshot.OSFamily, &family) != nil || (family != "unix" && family != "windows") {
+		family = ""
+	}
+	return Identity{HostID: snapshot.HostID, APIVersion: snapshot.APIVersion, OSFamily: family, Projection: &SnapshotProjection{Projects: snapshot.Projects, Sessions: sessions}}, nil
 }
 func snapshotField(s string) bool {
 	if strings.TrimSpace(s) == "" || len(s) > 512 {

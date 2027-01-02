@@ -57,6 +57,7 @@ export function verifiedSnapshot(raw: string, expected?: string): HostSnapshot {
 	return {
 		...(data.shells?.length ? { shells: data.shells.map(shell => ({ id: shell.id, ...(isShellInputGeneration(shell.inputGeneration) && { inputGeneration: shell.inputGeneration }) })) } : {}),
 		hostId, apiVersion: 1,
+		...((data.osFamily === "unix" || data.osFamily === "windows") && { osFamily: data.osFamily }),
 		...(data.endpointAgent === "claude-code" && { endpointAgent: data.endpointAgent }),
 		...(typeof data.taskProject === "string" && data.projects.some(p => p.id === data.taskProject) && { taskProject: field(data.taskProject) }),
 		projects: data.projects.map(p => ({ id: field(p.id), name: field(p.name) })),

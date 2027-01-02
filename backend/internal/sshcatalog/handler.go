@@ -42,13 +42,14 @@ func Handler(c *Catalog) http.Handler {
 		case "POST " + RoutePrefix + "/register":
 			var input struct {
 				Target
-				Label          *string `json:"label"`
-				ExpectedHostID string  `json:"expectedHostId"`
+				Label            *string `json:"label"`
+				ExpectedHostID   string  `json:"expectedHostId"`
+				ExpectedOSFamily string  `json:"expectedOSFamily"`
 			}
 			if !decodeRequest(w, r, &input) {
 				return
 			}
-			entry, err := c.RegisterExpected(r.Context(), input.Target, input.Label, input.ExpectedHostID)
+			entry, err := c.registerExpectedFamily(r.Context(), input.Target, input.Label, input.ExpectedHostID, input.ExpectedOSFamily)
 			if err != nil {
 				catalogError(w, err)
 				return
@@ -56,13 +57,14 @@ func Handler(c *Catalog) http.Handler {
 			reply(w, http.StatusOK, map[string]Entry{"host": entry})
 		case "POST " + RoutePrefix + "/refresh":
 			var input struct {
-				Selector       string  `json:"selector"`
-				ExpectedTarget *Target `json:"expectedTarget"`
+				Selector         string  `json:"selector"`
+				ExpectedTarget   *Target `json:"expectedTarget"`
+				ExpectedOSFamily string  `json:"expectedOSFamily"`
 			}
 			if !decodeRequest(w, r, &input) {
 				return
 			}
-			entry, err := c.refresh(r.Context(), input.Selector, input.ExpectedTarget)
+			entry, err := c.refreshFamily(r.Context(), input.Selector, input.ExpectedTarget, input.ExpectedOSFamily)
 			if err != nil {
 				catalogError(w, err)
 				return

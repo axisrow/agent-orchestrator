@@ -16,6 +16,17 @@ it("preserves only known worker state without raw fields or invented old state",
  expect(()=>verifiedSnapshot(raw,"h_00000000-0000-0000-0000-000000000000")).toThrow();
 });
 
+it("retains only the known OS family without adding raw host details", () => {
+	const base = { hostId, apiVersion: 1, projects: [], sessions: [] };
+	for (const family of ["unix", "windows"]) {
+		expect(verifiedSnapshot(JSON.stringify({ ...base, osFamily: family, path: "PRIVATE", credentials: "PRIVATE" }), hostId))
+			.toEqual({ ...base, osFamily: family });
+	}
+	for (const family of [undefined, null, "", "PRIVATE", { value: "unix" }]) {
+		expect(verifiedSnapshot(JSON.stringify({ ...base, osFamily: family }), hostId)).toEqual(base);
+	}
+});
+
 const manual = {worker:"s1",generation:"g1",start:true};
 const interactive = {session:"s1",generation:"g1",grantId:"grant1",expiresAt:"2027-01-02T10:00:00Z"};
 

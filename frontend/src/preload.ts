@@ -1,4 +1,4 @@
-import type { LocalDocker, ListSshHosts, ReadSshHost, SshHostFailure, SshTarget, SshTerminalBridge, SshEndpoint, SshTask } from "./shared/host-snapshot";
+import type { LocalDocker, ListSshHosts, ReadSshHost, ReadSshAuto, SshAutoRequest, SshHostFailure, SshTarget, SshTerminalBridge, SshEndpoint, SshTask } from "./shared/host-snapshot";
 import { contextBridge, ipcRenderer, webUtils } from "electron";
 import { linksExternalFromArgv, rightPanelExpandedFromArgv, terminalReadOnlyFromArgv } from "./shared/launch-env";
 import { APP_SHORTCUT_CHANNEL, CLOSE_SHELL_TERMINAL_SHORTCUT_CHANNEL, KEYBOARD_SHORTCUTS_HELP_CHANNEL, NEXT_SESSION_SHORTCUT_CHANNEL, NEXT_TAB_SHORTCUT_CHANNEL, NEW_SESSION_SHORTCUT_CHANNEL, NEW_SHELL_TERMINAL_SHORTCUT_CHANNEL, OPEN_SETTINGS_SHORTCUT_CHANNEL, PREVIOUS_SESSION_SHORTCUT_CHANNEL, PREVIOUS_TAB_SHORTCUT_CHANNEL, SET_CLOSE_SHELL_TERMINAL_SHORTCUT_ENABLED_CHANNEL, SET_TERMINAL_FOCUSED_CHANNEL, TERMINAL_FONT_SIZE_SHORTCUT_CHANNEL, type AppShortcutEvent, type KeybindingOverrides } from "./shared/shortcuts";
@@ -186,6 +186,8 @@ function isRendererQueuePurgeRequest(value: unknown): value is RendererTelemetry
 
 const api = {
 	readSshHost: ((target, expectedHostId, label) => ipcRenderer.invoke("local-ssh:read", target, expectedHostId, label)) as ReadSshHost,
+	readSshAuto: ((target, expectedHostId, label) => ipcRenderer.invoke("local-ssh:read-auto", target, expectedHostId, label)) as ReadSshAuto,
+	cancelSshAuto: (target: SshAutoRequest) => ipcRenderer.send("local-ssh:cancel-auto", target),
 	listSshHosts: (() => ipcRenderer.invoke("local-ssh:catalog")) as ListSshHosts,
 	sshEndpoint: ((target, hostId, request) => ipcRenderer.invoke("local-ssh:endpoint", target, hostId, request)) as SshEndpoint,
 	sshTask: ((target, hostId, projectId, requestId) => ipcRenderer.invoke("local-ssh:task", target, hostId, projectId, requestId)) as SshTask,
@@ -815,7 +817,7 @@ const api = {
 
 contextBridge.exposeInMainWorld("ao", api);
 
-export type AoBridge = Omit<typeof api, "localDocker" | "listSshHosts" | "readSshHost" | "sshTerminal" | "sshEndpoint" | "sshTask" | "disconnectSsh" | "forgetSshHost" | "sshHostFailure"> & {
+export type AoBridge = Omit<typeof api, "localDocker" | "listSshHosts" | "readSshHost" | "readSshAuto" | "cancelSshAuto" | "sshTerminal" | "sshEndpoint" | "sshTask" | "disconnectSsh" | "forgetSshHost" | "sshHostFailure"> & {
 	sshEndpoint?: SshEndpoint;
 	sshTask?: SshTask;
 	disconnectSsh?(target?: SshTarget): void;
@@ -823,6 +825,8 @@ export type AoBridge = Omit<typeof api, "localDocker" | "listSshHosts" | "readSs
 	sshHostFailure?(target: SshTarget): Promise<SshHostFailure | null>;
 	localDocker?: LocalDocker;
 	readSshHost?: ReadSshHost;
+	readSshAuto?: ReadSshAuto;
+	cancelSshAuto?(target: SshAutoRequest): void;
 	listSshHosts?: ListSshHosts;
 	sshTerminal?: SshTerminalBridge;
 };

@@ -2,18 +2,41 @@
 
 The existing local Docker SSH profile at `127.0.0.1` is unchanged. For a
 nonlocal IPv4 address or ASCII DNS hostname the Desktop form selects an
-explicit pilot profile. It uses the existing OpenSSH agent and trusted
+pilot profile (Auto by default). It uses the existing OpenSSH agent and trusted
 `known_hosts` entry for that exact address and port; it does not add keys,
 enable forwarding, use an SSH configuration hook, or request a new credential.
 
-The only commands this profile can select are the literal
+Auto sends one fixed `"./.local/bin/superao-qa" remote-host snapshot` request
+after the same host-key and public-key checks. This requires the SSH login
+directory to be the account home and the existing pilot wrapper to resolve
+there (including `.cmd` extension resolution on Windows). No PATH-based AO
+lookup or guessed-profile retry is attempted. The host CLI adds only
+`osFamily` (`unix` or `windows`) to the v1 snapshot. Desktop verifies the
+family and host identity, then checks the exact concrete wrapper again before
+registering the concrete profile, identity and positive Auto family pin
+through the existing catalog transaction. Auto itself is never a transport
+profile. A saved Auto entry requires the same coarse family on every ordinary
+refresh/reconnect, including after Desktop or daemon restart; missing or changed
+family is refused. Explicitly manual saved entries without a pin remain
+compatible with older wrappers and are not silently upgraded. Selecting Auto
+explicitly may strengthen the same manual entry after fresh verification; an
+existing Auto pin cannot be downgraded by a manual read (forget and explicitly
+register again if appropriate). Existing version-1 catalog rows without
+`autoOSFamily` remain readable as manual entries; an older daemon that does not
+confirm the durable pin cannot complete Auto registration and may refuse to
+read a catalog containing the new field rather than silently drop it.
+An incompatible login shell or failed discovery requires explicit manual OS
+selection for a new/manual entry. Native portable wrapper behavior depends on
+the provisioned host.
+
+The explicit Unix profile commands remain the literal
 `~/.local/bin/superao-qa remote-host snapshot` and
 `~/.local/bin/superao-qa remote-host terminal`. The host operator provisions
 that wrapper separately, pointing to the intended isolated daemon's binary,
 data directory, run file and loopback port. The wrapper must refuse other
 operations and arguments and must not fall back to another AO installation.
-For a Windows OpenSSH host with the default command shell, explicitly select
-Windows in the Desktop form. The corresponding fixed commands are
+For a Windows OpenSSH host with the default command shell, select Windows
+explicitly if Auto is unsupported. The corresponding fixed commands are
 `cmd.exe /d /c call "%USERPROFILE%\.local\bin\superao-qa.cmd" remote-host snapshot`
 and the same literal wrapper with `terminal`. The operator must provision
 this ordinary-user wrapper separately, fixing its AO binary, data directory,

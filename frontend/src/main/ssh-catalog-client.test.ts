@@ -55,3 +55,36 @@ it("refreshes only the pinned existing host and refuses removal or mismatched ac
 		expect(JSON.parse(init.body)).toEqual({ selector: hostId, expectedTarget: target });
 	}
 });
+
+it("binds Auto family only to the exact concrete register and refresh requests", async () => {
+	const remote = { host: "fixture.example.invalid", port: 2222, user: "fixture", profile: "windows-pilot" as const };
+	const entry = { ...remote, hostId, autoOSFamily: "windows" };
+	const fetcher = vi.fn().mockResolvedValueOnce(Response.json({ host: entry })).mockResolvedValueOnce(Response.json({ host: entry }));
+	const client = new SshCatalogClient(origin, fetcher);
+	expect(await client.register(remote, hostId, undefined, "windows")).toEqual(entry);
+	expect(await client.refresh(remote, hostId, "windows")).toEqual(entry);
+	expect(JSON.parse(fetcher.mock.calls[0][1].body)).toEqual({ ...remote, expectedHostId: hostId, expectedOSFamily: "windows" });
+	expect(JSON.parse(fetcher.mock.calls[1][1].body)).toEqual({ selector: hostId, expectedTarget: remote, expectedOSFamily: "windows" });
+	await expect(client.register(remote, hostId, undefined, "unix")).rejects.toThrow();
+	await expect(client.refresh(target, hostId, "windows")).rejects.toThrow();
+	expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
+it("validates durable Auto pins and refuses a missing or mismatched confirmation", async () => {
+	const remote = { host: "fixture.example.invalid", port: 2222, user: "fixture", profile: "pilot" as const };
+	const manual = { ...remote, hostId };
+	const pinned = { ...manual, autoOSFamily: "unix" };
+	const fetcher = vi.fn().mockResolvedValueOnce(Response.json({ hosts: [pinned] }))
+		.mockResolvedValueOnce(Response.json({ host: manual }))
+		.mockResolvedValueOnce(Response.json({ host: manual }))
+		.mockResolvedValueOnce(Response.json({ hosts: [{ ...manual, autoOSFamily: "windows" }] }))
+		.mockResolvedValueOnce(Response.json({ hosts: [{ ...saved, autoOSFamily: "unix" }] }))
+		.mockResolvedValueOnce(Response.json({ host: pinned }));
+	const client = new SshCatalogClient(origin, fetcher);
+	expect(await client.list()).toEqual([pinned]);
+	await expect(client.register(remote, hostId, undefined, "unix")).rejects.toThrow();
+	await expect(client.refresh(remote, hostId, "unix")).rejects.toThrow();
+	await expect(client.list()).rejects.toThrow();
+	await expect(client.list()).rejects.toThrow();
+	expect(await client.refresh(remote, hostId, "unix")).toEqual(pinned);
+});

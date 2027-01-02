@@ -157,3 +157,127 @@ func TestDesktopRefreshRejectsMovedTargetBeforeVerification(t *testing.T) {
 		t.Fatalf("stale refresh got %d, verifier calls %v", w.Code, calls)
 	}
 }
+
+func TestAutoCatalogRequiresSameOSFamilyAtCommitAndRefresh(t *testing.T) {
+	dir := t.TempDir()
+	family := "windows"
+	calls := 0
+	verify := func(_ context.Context, target Target, expected string) (Identity, error) {
+		calls++
+		if target != other || expected != one {
+			t.Fatalf("unexpected concrete verification: %+v %q", target, expected)
+		}
+		return Identity{HostID: one, APIVersion: 1, OSFamily: family, Projection: &SnapshotProjection{Projects: []ProjectSummary{}, Sessions: []SessionSummary{}}}, nil
+	}
+	catalog, err := Open(dir, verify)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := Handler(catalog)
+	register := `{"host":"qa.example.invalid","port":2222,"user":"fixture","profile":"pilot","expectedHostId":"` + one + `","expectedOSFamily":"unix"}`
+	refresh := `{"selector":"` + one + `","expectedTarget":{"host":"qa.example.invalid","port":2222,"user":"fixture","profile":"pilot"},"expectedOSFamily":"unix"}`
+	for _, observed := range []string{"windows", "", "unsupported"} {
+		family = observed
+		invoke(t, h, request("POST", "/register", register), 503)
+		if len(catalog.List()) != 0 {
+			t.Fatal("mismatched or unknown family persisted")
+		}
+		if _, err := os.Stat(filepath.Join(dir, fileName)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("rejected Auto request created a catalog file")
+		}
+	}
+	family = "unix"
+	invoke(t, h, request("POST", "/register", register), 200)
+	if got := catalog.List(); len(got) != 1 || got[0].Target != other || got[0].AutoOSFamily != "unix" {
+		t.Fatal("concrete target not persisted")
+	}
+	path := filepath.Join(dir, fileName)
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(before), `"autoOSFamily":"unix"`) || strings.Contains(string(before), `"profile":"auto"`) {
+		t.Fatal("concrete Auto family pin was not durably recorded")
+	}
+	family = "windows"
+	invoke(t, h, request("POST", "/refresh", refresh), 503)
+	family = ""
+	invoke(t, h, request("POST", "/refresh", refresh), 503)
+	// Neither ordinary Desktop/CLI refresh nor re-registration can discard
+	// positive Auto evidence. Restart reads the same strict entry.
+	manualRefresh := `{"selector":"` + one + `","expectedTarget":{"host":"qa.example.invalid","port":2222,"user":"fixture","profile":"pilot"}}`
+	manualRegister := strings.Replace(register, `,"expectedOSFamily":"unix"`, "", 1)
+	invoke(t, h, request("POST", "/refresh", manualRefresh), 503)
+	invoke(t, h, request("POST", "/register", manualRegister), 503)
+	invoke(t, h, request("POST", "/snapshot", `{"selector":"`+one+`"}`), 503)
+	reopened, err := Open(dir, verify)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h = Handler(reopened)
+	invoke(t, h, request("POST", "/refresh", manualRefresh), 503)
+	family = "unix"
+	invoke(t, h, request("POST", "/refresh", manualRefresh), 200)
+	invoke(t, h, request("POST", "/refresh", refresh), 200)
+	invoke(t, h, request("POST", "/register", manualRegister), 200)
+	invoke(t, h, request("POST", "/snapshot", `{"selector":"`+one+`"}`), 200)
+	if got := reopened.List(); len(got) != 1 || got[0].AutoOSFamily != "unix" {
+		t.Fatal("strict Auto pin lost across normal operations")
+	}
+	after, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatal("refresh changed durable catalog")
+	}
+	n := calls
+	invoke(t, h, request("POST", "/register", strings.Replace(register, `"expectedOSFamily":"unix"`, `"expectedOSFamily":"windows"`, 1)), 400)
+	invoke(t, h, request("POST", "/refresh", `{"selector":"`+one+`","expectedOSFamily":"unix"}`), 400)
+	if calls != n {
+		t.Fatal("invalid tuple or family reached verifier")
+	}
+}
+
+func TestManualCatalogStaysCompatibleUntilExplicitAutoVerification(t *testing.T) {
+	dir := t.TempDir()
+	family := ""
+	verify := func(_ context.Context, target Target, _ string) (Identity, error) {
+		if target != other {
+			t.Fatalf("unexpected target %+v", target)
+		}
+		return Identity{HostID: one, APIVersion: 1, OSFamily: family}, nil
+	}
+	catalog, err := Open(dir, verify)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := Handler(catalog)
+	register := `{"host":"qa.example.invalid","port":2222,"user":"fixture","profile":"pilot","label":"Manual"}`
+	manual := `{"selector":"` + one + `","expectedTarget":{"host":"qa.example.invalid","port":2222,"user":"fixture","profile":"pilot"}}`
+	auto := strings.Replace(manual, "\"expectedTarget\"", "\"expectedOSFamily\":\"unix\",\"expectedTarget\"", 1)
+	invoke(t, h, request("POST", "/register", register), 200)
+	invoke(t, h, request("POST", "/refresh", manual), 200)
+	family = "unix"
+	invoke(t, h, request("POST", "/refresh", manual), 200)
+	if got := catalog.List(); len(got) != 1 || got[0].AutoOSFamily != "" || got[0].Label != "Manual" {
+		t.Fatalf("manual entry silently converted: %+v", got)
+	}
+	// Selecting Auto explicitly strengthens the same existing record only
+	// after fresh verification; an unknown family leaves it manual.
+	family = ""
+	invoke(t, h, request("POST", "/refresh", auto), 503)
+	if catalog.List()[0].AutoOSFamily != "" {
+		t.Fatal("failed Auto changed manual entry")
+	}
+	family = "unix"
+	invoke(t, h, request("POST", "/refresh", auto), 200)
+	if got := catalog.List(); len(got) != 1 || got[0].AutoOSFamily != "unix" || got[0].Label != "Manual" {
+		t.Fatalf("Auto did not persist exact existing entry: %+v", got)
+	}
+	family = ""
+	invoke(t, h, request("POST", "/refresh", manual), 503)
+	family = "unix"
+	invoke(t, h, request("POST", "/remove", `{"hostId":"`+one+`"}`), 200)
+	invoke(t, h, request("POST", "/refresh", auto), 404)
+	if len(catalog.List()) != 0 {
+		t.Fatal("Auto refresh recreated forgotten entry")
+	}
+}

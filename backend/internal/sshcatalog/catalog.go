@@ -57,13 +57,15 @@ type Target struct {
 type Entry struct {
 	HostID string `json:"hostId"`
 	Target
-	Label string `json:"label,omitempty"`
+	Label        string `json:"label,omitempty"`
+	AutoOSFamily string `json:"autoOSFamily,omitempty"` // Positive Auto-origin pin; absent for explicit legacy profiles.
 }
 
 // Identity is the minimal identity evidence from the existing snapshot.
 type Identity struct {
 	HostID     string
 	APIVersion int
+	OSFamily   string // Optional coarse CLI build family; pinned only on explicit Auto verification.
 	Projection *SnapshotProjection
 }
 
@@ -251,7 +253,7 @@ func validLabel(s string) bool {
 func ValidHostID(id string) bool { return hostIDPattern.MatchString(id) }
 
 func validEntry(e Entry) bool {
-	return hostIDPattern.MatchString(e.HostID) && validTarget(e.Target) && validLabel(e.Label)
+	return hostIDPattern.MatchString(e.HostID) && validTarget(e.Target) && validLabel(e.Label) && validExpectedOSFamily(e.Target, e.AutoOSFamily)
 }
 
 // Open validates existing owner-local state and fails closed on malformed,
@@ -364,6 +366,19 @@ func (c *Catalog) Register(ctx context.Context, target Target, label string) (En
 // own strict verification. A claimed ID alone is never accepted. An omitted
 // label preserves the existing record rather than overwriting another client.
 func (c *Catalog) RegisterExpected(ctx context.Context, target Target, label *string, expectedHostID string) (Entry, error) {
+	return c.registerExpectedFamily(ctx, target, label, expectedHostID, "")
+}
+
+// Auto discovery's extra evidence is valid only on its exact resolved target.
+// The existing explicit/manual callers need not supply a family.
+func validExpectedOSFamily(target Target, expected string) bool {
+	return expected == "" || expected == "unix" && target.Profile == "pilot" || expected == "windows" && target.Profile == "windows-pilot"
+}
+
+func (c *Catalog) registerExpectedFamily(ctx context.Context, target Target, label *string, expectedHostID, expectedFamily string) (Entry, error) {
+	if !validExpectedOSFamily(target, expectedFamily) || (expectedFamily != "" && expectedHostID == "") {
+		return Entry{}, ErrInvalid
+	}
 	if !validTarget(target) || (label != nil && !validLabel(*label)) || (expectedHostID != "" && !hostIDPattern.MatchString(expectedHostID)) {
 		return Entry{}, ErrInvalid
 	}
@@ -380,6 +395,7 @@ func (c *Catalog) RegisterExpected(ctx context.Context, target Target, label *st
 	}
 	var previous *Entry
 	expected := expectedHostID
+	requiredFamily := expectedFamily
 	index := c.targetIndex(target)
 	if index >= 0 {
 		current := c.hosts[index]
@@ -389,6 +405,14 @@ func (c *Catalog) RegisterExpected(ctx context.Context, target Target, label *st
 		}
 		previous = &current
 		expected = current.HostID
+		// An explicit/manual call cannot downgrade a stored Auto pin.
+		if current.AutoOSFamily != "" {
+			if expectedFamily != "" && expectedFamily != current.AutoOSFamily {
+				c.mu.Unlock()
+				return Entry{}, ErrConflict
+			}
+			requiredFamily = current.AutoOSFamily
+		}
 	} else if len(c.hosts) >= maxHosts {
 		c.mu.Unlock()
 		return Entry{}, ErrStorage
@@ -397,6 +421,9 @@ func (c *Catalog) RegisterExpected(ctx context.Context, target Target, label *st
 	id, err := c.check(ctx, target, expected)
 	if err != nil {
 		return Entry{}, err
+	}
+	if requiredFamily != "" && id.OSFamily != requiredFamily {
+		return Entry{}, ErrUnverified
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -421,7 +448,7 @@ func (c *Catalog) RegisterExpected(ctx context.Context, target Target, label *st
 			return Entry{}, ErrConflict
 		}
 	}
-	entry := Entry{HostID: id.HostID, Target: target}
+	entry := Entry{HostID: id.HostID, Target: target, AutoOSFamily: requiredFamily}
 	if label != nil {
 		entry.Label = *label
 	} else if index >= 0 {
@@ -486,18 +513,52 @@ func (c *Catalog) selectedStillLocked(ctx context.Context, op catalogOperation, 
 }
 
 func (c *Catalog) refresh(ctx context.Context, selector string, expectedTarget *Target) (Entry, error) {
+	return c.refreshFamily(ctx, selector, expectedTarget, "")
+}
+
+func (c *Catalog) refreshFamily(ctx context.Context, selector string, expectedTarget *Target, expectedFamily string) (Entry, error) {
+	if expectedFamily != "" && (expectedTarget == nil || !validExpectedOSFamily(*expectedTarget, expectedFamily) || !ValidHostID(selector)) {
+		return Entry{}, ErrInvalid
+	}
 	e, op, err := c.selectedOperation(ctx, selector, expectedTarget)
 	if err != nil {
 		return Entry{}, err
 	}
 	defer c.finish(op)
-	if _, err := c.check(ctx, e.Target, e.HostID); err != nil {
+	requiredFamily := e.AutoOSFamily
+	if expectedFamily != "" {
+		if requiredFamily != "" && requiredFamily != expectedFamily {
+			return Entry{}, ErrConflict
+		}
+		requiredFamily = expectedFamily
+	}
+	id, err := c.check(ctx, e.Target, e.HostID)
+	if err != nil {
 		return Entry{}, err
+	}
+	if requiredFamily != "" && id.OSFamily != requiredFamily {
+		return Entry{}, ErrUnverified
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.selectedStillLocked(ctx, op, selector, e) {
 		return Entry{}, ErrUnverified
+	}
+	// An explicit Auto refresh may strengthen an existing manual entry.
+	// Ordinary refreshes never infer Auto provenance from the snapshot.
+	// Use the original selected operation so Forget cannot recreate a row.
+	if e.AutoOSFamily == "" && expectedFamily != "" {
+		i, err := c.resolve(selector)
+		if err != nil {
+			return Entry{}, err
+		}
+		e.AutoOSFamily = expectedFamily
+		next := slices.Clone(c.hosts)
+		next[i] = e
+		if err := c.save(next); err != nil {
+			return Entry{}, err
+		}
+		c.hosts = next
 	}
 	return e, nil
 }
@@ -511,7 +572,7 @@ func (c *Catalog) ReadSnapshot(ctx context.Context, selector string) (Snapshot, 
 	}
 	defer c.finish(op)
 	id, err := c.check(ctx, e.Target, e.HostID)
-	if err != nil || id.Projection == nil || id.Projection.Projects == nil || id.Projection.Sessions == nil {
+	if err != nil || (e.AutoOSFamily != "" && id.OSFamily != e.AutoOSFamily) || id.Projection == nil || id.Projection.Projects == nil || id.Projection.Sessions == nil {
 		return Snapshot{}, ErrUnverified
 	}
 	c.mu.Lock()

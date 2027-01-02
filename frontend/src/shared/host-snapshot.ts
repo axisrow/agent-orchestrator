@@ -71,6 +71,7 @@ export type RemoteSessionSummary = RemoteSessionState & {
 
 export interface HostSnapshot {
 	hostId: string;
+	osFamily?: "unix" | "windows";
 	endpointAgent?: "claude-code";
 	taskProject?: string;
 	apiVersion: 1;
@@ -92,9 +93,15 @@ export interface SshTarget {
 	profile?: "pilot" | "windows-pilot";
 }
 
+// Auto is a transient discovery request; never a catalog or terminal target.
+export type SshAutoRequest = Omit<SshTarget, "profile"> & { profile: "auto" };
+export type SshConnectRequest = SshTarget | SshAutoRequest;
+
 export interface SshCatalogEntry extends SshTarget {
 	hostId: string;
 	label?: string;
+	/** Positive Auto evidence pinned to the concrete profile; absent on legacy/manual entries. */
+	autoOSFamily?: HostSnapshot["osFamily"];
 }
 
 export type ListSshHosts = () => Promise<SshCatalogEntry[] | null>;
@@ -107,7 +114,9 @@ export interface SshFailureDiagnostic {
 	details: string;
 }
 
-export type SshHostFailure = "agent-unavailable" | "catalog-unavailable" | "identity-mismatch" | "unverified" | SshFailureDiagnostic;
+export type SshHostFailure = "agent-unavailable" | "catalog-unavailable" | "identity-mismatch" | "unverified" | "auto-platform" | SshFailureDiagnostic;
+export type SshAutoReply = { target: SshTarget; snapshot: HostSnapshot } | { failure: SshHostFailure };
+export type ReadSshAuto = (target: SshAutoRequest, expectedHostId?: string, label?: string) => Promise<SshAutoReply | null>;
 export type ReadSshHost = (target: SshTarget, expectedHostId?: string, label?: string) => Promise<HostSnapshot | null>;
 
 export type EndpointInput = components["schemas"]["SetAgentEndpointRequest"];

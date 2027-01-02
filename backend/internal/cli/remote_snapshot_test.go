@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -38,7 +39,7 @@ func TestLocalSnapshot(t *testing.T) {
 		mismatchAt                         int
 		ok                                 bool
 	}{
-		{"ok", `{"hostId":"A","apiVersion":1}`, `{"projects":[{"id":"p","name":"P","secret":"private"}]}`, `{"sessions":[{"id":"s","projectId":"p","prompt":"private"}]}`, 0, true},
+		{"ok", `{"hostId":"A","apiVersion":1,"osFamily":"private"}`, `{"projects":[{"id":"p","name":"P","secret":"private"}]}`, `{"sessions":[{"id":"s","projectId":"p","prompt":"private"}]}`, 0, true},
 		{"empty", `{"hostId":"A","apiVersion":1}`, `{"projects":[]}`, `{"sessions":[]}`, 0, true},
 		{"wrong", `{"hostId":"B","apiVersion":1}`, "", "", 1, false},
 		{"unsupported", `{"hostId":"A","apiVersion":2}`, "", "", 1, false},
@@ -77,6 +78,9 @@ func TestLocalSnapshot(t *testing.T) {
 			}
 			if tc.ok {
 				b, e := json.Marshal(result)
+				if family := map[string]string{"darwin": "unix", "linux": "unix", "windows": "windows"}[runtime.GOOS]; family != "" && !strings.Contains(string(b), `"osFamily":"`+family+`"`) {
+					t.Fatalf("missing host OS family for %s", runtime.GOOS)
+				}
 				if e != nil || reads != 2 || probes != 3 || strings.Contains(string(b), "private") {
 					t.Fatal("invalid snapshot")
 				}

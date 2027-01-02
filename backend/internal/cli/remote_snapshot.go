@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"runtime"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -42,6 +43,7 @@ type localSnapshot struct {
 	localIdentity
 	snapshotProjects
 	snapshotSessions
+	OSFamily      string          `json:"osFamily,omitempty"`
 	Shells        []snapshotShell `json:"shells,omitempty"`
 	EndpointAgent string          `json:"endpointAgent,omitempty"`
 	TaskProject   string          `json:"taskProject,omitempty"`
@@ -68,7 +70,7 @@ func newRemoteSnapshotCommand(c *commandContext) *cobra.Command {
 }
 
 func readLocalSnapshot(ctx context.Context, expected string, read func(context.Context, string, string, any, any, map[string]string) error) (*localSnapshot, error) {
-	var result localSnapshot
+	result := localSnapshot{OSFamily: remoteSnapshotOSFamily(runtime.GOOS)}
 	eligible := map[string]string{}
 	if os.Getenv("AO_SSH_ENDPOINT_AGENT") == remoteEndpointAgent {
 		result.EndpointAgent = remoteEndpointAgent

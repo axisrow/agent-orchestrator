@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import type { HostSnapshot, SshCatalogEntry, SshHostFailure, SshTarget } from "../../shared/host-snapshot";
+import type { HostSnapshot, SshCatalogEntry, SshHostFailure, SshTarget, SshConnectRequest } from "../../shared/host-snapshot";
 import { invalidateWorkerTerminal, type RemoteWorkerTerminalBinding } from "../lib/remote-worker-terminal-invalidation";
 
 export type SshRead = { target: SshTarget; snapshot: HostSnapshot; checkedAt: number; invalidatedTerminalWorkerIds?: readonly string[] };
@@ -11,7 +11,7 @@ export type SshReadState = {
 	stale: Record<string, Pick<HostSnapshot, "projects" | "sessions">>;
 };
 export const useSshRead = create<SshReadState>(() => ({ current: null, saved: [], connections: {}, failures: {}, stale: {} }));
-const endpointKey = (target: SshTarget) => `${target.user}@${target.host.toLowerCase()}:${target.port}`;
+const endpointKey = (target: SshConnectRequest) => `${target.user}@${target.host.toLowerCase()}:${target.port}`;
 export const targetForHost = ({ host, port, user, profile }: SshCatalogEntry): SshTarget => ({ host, port, user, ...(profile !== undefined && { profile }) });
 export const sshConnection = (state: SshReadState, hostId: string) => state.connections[hostId] ?? (state.current?.snapshot.hostId === hostId ? state.current : undefined);
 
@@ -76,7 +76,12 @@ export async function forgetSsh(hostId: string) {
 	return true;
 }
 
-export function cancelSshRead(target?: SshTarget) { if (target) pending.delete(endpointKey(target)); else pending.clear(); }
+export function cancelSshRead(target?: SshConnectRequest) {
+	if (target) {
+		pending.delete(endpointKey(target));
+		if (target.profile === "auto") window.ao?.cancelSshAuto?.(target);
+	} else pending.clear();
+}
 
 export function selectSshHost(hostId: string) {
 	sequence++;
@@ -84,7 +89,7 @@ export function selectSshHost(hostId: string) {
 	if (current) useSshRead.setState({ current });
 }
 
-export async function readSsh(target: SshTarget, expectedHostId?: string, label?: string, onFailure?: (failure: SshHostFailure) => void) {
+export async function readSsh(target: SshConnectRequest, expectedHostId?: string, label?: string, onFailure?: (failure: SshHostFailure) => void) {
 	const key = endpointKey(target), request = ++sequence;
 	pending.set(key, request);
 	const state = useSshRead.getState();
@@ -94,12 +99,30 @@ export async function readSsh(target: SshTarget, expectedHostId?: string, label?
 		const failures = { ...s.failures }; delete failures[expected];
 		return { failures };
 	});
-	const read = window.ao?.readSshHost;
-	const snapshot = await (label !== undefined ? read?.(target, expected, label) : expected === undefined ? read?.(target) : read?.(target, expected))?.catch(() => null);
+	let snapshot: HostSnapshot | null | undefined;
+	let resolved: SshTarget | undefined;
+	let autoFailure: SshHostFailure | undefined;
+	if (target.profile === "auto") {
+		const reply = await window.ao?.readSshAuto?.(target, expected, label).catch(() => null);
+		if (reply && "failure" in reply) autoFailure = reply.failure;
+		if (reply && "snapshot" in reply) {
+			const concrete = reply.target;
+			const family = reply.snapshot.osFamily === "unix" ? "pilot" : reply.snapshot.osFamily === "windows" ? "windows-pilot" : undefined;
+			if (family && concrete.profile === family && concrete.host === target.host && concrete.user === target.user && concrete.port === target.port &&
+				(!saved || saved.profile === concrete.profile && saved.host === concrete.host && saved.hostId === reply.snapshot.hostId)) {
+				resolved = concrete;
+				snapshot = reply.snapshot;
+			}
+		}
+	} else {
+		const read = window.ao?.readSshHost;
+		resolved = target;
+		snapshot = await (label !== undefined ? read?.(target, expected, label) : expected === undefined ? read?.(target) : read?.(target, expected))?.catch(() => null);
+	}
 	if (pending.get(key) !== request) return undefined;
 	const verified = snapshot && (expected === undefined || snapshot.hostId === expected) ? snapshot : null;
-	if (!verified) {
-		const failure = await window.ao?.sshHostFailure?.(target).catch(() => null) ?? "unverified";
+	if (!verified || !resolved) {
+		const failure = target.profile === "auto" ? autoFailure ?? "unverified" : await window.ao?.sshHostFailure?.(target).catch(() => null) ?? "unverified";
 		if (pending.get(key) !== request) return undefined;
 		pending.delete(key);
 		if (expected) useSshRead.setState(s => {
@@ -114,7 +137,7 @@ export async function readSsh(target: SshTarget, expectedHostId?: string, label?
 		return null;
 	}
 	pending.delete(key);
-	const current = { target, snapshot: verified, checkedAt: Date.now() };
+	const current = { target: resolved, snapshot: verified, checkedAt: Date.now() };
 	useSshRead.setState(s => {
 		const failures = { ...s.failures }, stale = { ...s.stale }; delete failures[verified.hostId]; delete stale[verified.hostId];
 		return { stale, current: request === sequence ? current : s.current, connections: { ...s.connections, [verified.hostId]: current }, failures };

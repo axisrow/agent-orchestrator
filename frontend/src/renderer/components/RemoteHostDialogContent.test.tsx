@@ -4,6 +4,9 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useUiStore } from "../stores/ui-store";
 import { Dialog } from "./ui/dialog";
 import { RemoteHostDialogContent } from "./RemoteHostDialogContent";
+import { SshProjects } from "./SshRead";
+import { useSshRead } from "../stores/ssh-read";
+import type { HostSnapshot, SshTarget } from "../../shared/host-snapshot";
 
 const remotes = vi.hoisted(() => ({
 	list: vi.fn(async () => []),
@@ -91,16 +94,23 @@ it("requires explicit SSH submission and reports failure without loading account
 });
 
 
-it("selects only the read-only pilot profile when a remote address is explicitly submitted", async () => {
+it("defaults to Auto, then permits an explicit Unix retry without an automatic fallback", async () => {
 	const previous = window.ao;
 	const readSshHost = vi.fn(async () => null);
+	const readSshAuto = vi.fn(async () => ({ failure: "auto-platform" as const }));
 	try {
-		window.ao = { ...previous!, readSshHost };
+		window.ao = { ...previous!, readSshHost, readSshAuto };
 		openSetup(false);
 		fireEvent.change(screen.getByLabelText("Host"), { target: { value: "qa.example.invalid" } });
 		fireEvent.change(screen.getByLabelText("Port"), { target: { value: "2222" } });
 		fireEvent.change(screen.getByLabelText("User"), { target: { value: "fixture" } });
+		expect(screen.getByRole("radio", { name: /Auto/ })).toBeChecked();
+		expect(readSshAuto).not.toHaveBeenCalled();
+		fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+		expect(await screen.findByText(/Select the OS manually/)).toBeVisible();
+		expect(readSshAuto).toHaveBeenCalledExactlyOnceWith({ host: "qa.example.invalid", port: 2222, user: "fixture", profile: "auto" }, undefined, undefined);
 		expect(readSshHost).not.toHaveBeenCalled();
+		fireEvent.click(screen.getByRole("radio", { name: "Linux / macOS" }));
 		fireEvent.click(screen.getByRole("button", { name: "Connect" }));
 		expect(await screen.findByRole("alert")).toHaveTextContent("SSH");
 		expect(readSshHost).toHaveBeenCalledExactlyOnceWith({ host: "qa.example.invalid", port: 2222, user: "fixture", profile: "pilot" });
@@ -169,4 +179,24 @@ it("shows the exact recognized banner timeout once, then clears it on a generic 
   expect(await screen.findByRole("alert")).toHaveTextContent("SSH");
   expect(sshHostFailure).toHaveBeenCalledTimes(2);
  } finally {window.ao=previous;}
+});
+
+it.each([
+	["windows-pilot", "windows", "Windows"],
+	["pilot", "unix", "Linux / macOS"],
+	["windows-pilot", undefined, "Windows"],
+	["pilot", undefined, "Linux / macOS"],
+	[undefined, undefined, undefined],
+] as const)("shows only the concrete verified family in host details: %s %s", (profile, osFamily, label) => {
+	const hostId = "h_11111111-1111-1111-1111-111111111111";
+	const target: SshTarget = { host: profile ? "fixture.example.invalid" : "127.0.0.1", port: 2222, user: "fixture", ...(profile && { profile }) };
+	const snapshot: HostSnapshot = { hostId, apiVersion: 1, projects: [], sessions: [], ...(osFamily && { osFamily }) };
+	useSshRead.setState({ current: { target, snapshot, checkedAt: 1 }, saved: [], connections: {}, failures: {}, stale: {} });
+	try {
+		render(<SshProjects hostId={hostId} />);
+		const details = screen.getByText(new RegExp(hostId));
+		if (label) expect(details).toHaveTextContent(label);
+		else expect(details).not.toHaveTextContent(/Windows|Linux \/ macOS/);
+		expect(details).not.toHaveTextContent(/Auto \(detect OS\)/);
+	} finally { useSshRead.setState({ current: null, saved: [], connections: {}, failures: {}, stale: {} }); }
 });
