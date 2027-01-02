@@ -15,10 +15,11 @@ type PRSubscriptionEvent string
 // requested: it says the watched commit is no longer the PR's head, so the
 // watch can never conclude about it.
 const (
-	PREventCIPassed   PRSubscriptionEvent = "ci_passed"
-	PREventCIFailed   PRSubscriptionEvent = "ci_failed"
-	PREventCIFinished PRSubscriptionEvent = "ci_finished"
-	PREventSuperseded PRSubscriptionEvent = "superseded"
+	PREventCIPassed      PRSubscriptionEvent = "ci_passed"
+	PREventCIFailed      PRSubscriptionEvent = "ci_failed"
+	PREventCIFinished    PRSubscriptionEvent = "ci_finished"
+	PREventReviewDecided PRSubscriptionEvent = "review_decided"
+	PREventSuperseded    PRSubscriptionEvent = "superseded"
 )
 
 // PRSubscriptionStatus is where a watch is between creation and delivery.
@@ -57,13 +58,14 @@ func AllPRSubscriptionEvents() []PRSubscriptionEvent {
 		PREventCIPassed,
 		PREventCIFailed,
 		PREventCIFinished,
+		PREventReviewDecided,
 	}
 }
 
 // ValidPRSubscriptionEvent reports whether a caller may request e.
 func ValidPRSubscriptionEvent(e PRSubscriptionEvent) bool {
 	switch e {
-	case PREventCIPassed, PREventCIFailed, PREventCIFinished:
+	case PREventCIPassed, PREventCIFailed, PREventCIFinished, PREventReviewDecided:
 		return true
 	}
 	return false
@@ -86,6 +88,11 @@ func NormalizePRSubscriptionEvents(events []PRSubscriptionEvent) ([]PRSubscripti
 			seen[e] = true
 			out = append(out, e)
 		}
+	}
+	// Review watches have a stricter ownership and current-head contract.
+	// Keep them separate from legacy CI watches and their status projection.
+	if len(out) > 1 && seen[PREventReviewDecided] {
+		return nil, ErrInvalidPRSubscription
 	}
 	if len(out) == 0 {
 		return nil, ErrInvalidPRSubscription

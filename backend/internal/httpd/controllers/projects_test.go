@@ -760,3 +760,71 @@ func TestProjectsAPI_SetPermissions(t *testing.T) {
 	body, status, _ = doRequest(t, srv, "PATCH", "/api/v1/projects/missing/permissions", `{"permissions":"auto"}`)
 	assertErrorCode(t, body, status, http.StatusNotFound, "PROJECT_NOT_FOUND")
 }
+
+func TestProjectsAPI_SetReviewerModel(t *testing.T) {
+	srv := newTestServer(t)
+	repo := gitRepo(t, "reviewermodel")
+	body, status, _ := doRequest(t, srv, "POST", "/api/v1/projects", `{"path":`+quote(repo)+`,"projectId":"reviewermodel"`+requiredAgentsConfig+`}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create %d %s", status, body)
+	}
+	path := "/api/v1/projects/reviewermodel/reviewer-model"
+	body, status, _ = doRequest(t, srv, "GET", path, "")
+	if status != http.StatusOK {
+		t.Fatalf("get %d %s", status, body)
+	}
+	var meta projectsvc.ReviewerModelStatus
+	if err := json.Unmarshal(body, &meta); err != nil || len(meta.Revision) != 64 {
+		t.Fatalf("invalid metadata: %v", err)
+	}
+	request := `{"harness":"claude-code","model":"glm-5.3-flash","expectedRevision":` + quote(meta.Revision) + `}`
+	body, status, _ = doRequest(t, srv, "PATCH", path, request)
+	if status != http.StatusOK {
+		t.Fatalf("inherited patch %d %s", status, body)
+	}
+	body, status, _ = doRequest(t, srv, "GET", path, "")
+	var inherited projectsvc.ReviewerModelStatus
+	if status != http.StatusOK || json.Unmarshal(body, &inherited) != nil || inherited.Revision == meta.Revision || len(inherited.Reviewers) != 0 || inherited.InheritedReviewer == nil || inherited.InheritedReviewer.Model != "glm-5.3-flash" || !inherited.InheritedOverride {
+		t.Fatal("inherited reviewer readback mismatch")
+	}
+	bad := `{"harness":"codex","model":"m","expectedRevision":` + quote(inherited.Revision) + `}`
+	body, status, _ = doRequest(t, srv, "PATCH", path, bad)
+	assertErrorCode(t, body, status, http.StatusConflict, "REVIEWER_NOT_CONFIGURED")
+	clearRequest := func(h, rev string) string {
+		return `{"harness":` + quote(h) + `,"clear":true,"expectedRevision":` + quote(rev) + `}`
+	}
+	body, status, _ = doRequest(t, srv, "PATCH", path, clearRequest("claude-code", meta.Revision))
+	assertErrorCode(t, body, status, http.StatusConflict, "PROJECT_CONFIG_CHANGED")
+	body, status, _ = doRequest(t, srv, "PATCH", path, clearRequest("codex", inherited.Revision))
+	assertErrorCode(t, body, status, http.StatusConflict, "REVIEWER_NOT_CONFIGURED")
+	body, status, _ = doRequest(t, srv, "PATCH", path, `{"harness":"claude-code","clear":true,"model":"other","expectedRevision":`+quote(inherited.Revision)+`}`)
+	assertErrorCode(t, body, status, http.StatusBadRequest, "INVALID_REVIEWER_MODEL")
+	body, status, _ = doRequest(t, srv, "PATCH", path, clearRequest("claude-code", inherited.Revision))
+	var cleared projectsvc.ReviewerModelStatus
+	if status != http.StatusOK || json.Unmarshal(body, &cleared) != nil || cleared.InheritedOverride || cleared.Revision != meta.Revision || cleared.InheritedReviewer == nil || cleared.InheritedReviewer.Model != meta.InheritedReviewer.Model {
+		t.Fatalf("clear exact rollback %d %s", status, body)
+	}
+	repo2 := gitRepo(t, "explicitreviewer")
+	body, status, _ = doRequest(t, srv, "POST", "/api/v1/projects", `{"path":`+quote(repo2)+`,"projectId":"explicitreviewer","config":{"worker":{"agent":"claude-code"},"orchestrator":{"agent":"claude-code"},"reviewers":[{"harness":"claude-code","agentConfig":{"model":"old","effort":"high"}}]}}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create explicit %d %s", status, body)
+	}
+	path = "/api/v1/projects/explicitreviewer/reviewer-model"
+	body, status, _ = doRequest(t, srv, "GET", path, "")
+	if status != http.StatusOK || json.Unmarshal(body, &meta) != nil {
+		t.Fatalf("explicit get %d %s", status, body)
+	}
+	body, status, _ = doRequest(t, srv, "PATCH", path, clearRequest("claude-code", meta.Revision))
+	assertErrorCode(t, body, status, http.StatusConflict, "REVIEWER_NOT_CONFIGURED")
+	request = `{"harness":"claude-code","model":"glm-5.3-flash","expectedRevision":` + quote(meta.Revision) + `}`
+	body, status, _ = doRequest(t, srv, "PATCH", path, request)
+	if status != http.StatusOK || !strings.Contains(string(body), `"model":"glm-5.3-flash"`) {
+		t.Fatalf("patch %d %s", status, body)
+	}
+	body, status, _ = doRequest(t, srv, "PATCH", path, request)
+	assertErrorCode(t, body, status, http.StatusConflict, "PROJECT_CONFIG_CHANGED")
+	body, status, _ = doRequest(t, srv, "PATCH", path, `{"harness":"claude-code","model":"m","expectedRevision":""}`)
+	assertErrorCode(t, body, status, http.StatusBadRequest, "INVALID_REVIEWER_MODEL")
+	body, status, _ = doRequest(t, srv, "PATCH", path, `{"harness":"claude-code","model":"m","autoReview":true}`)
+	assertErrorCode(t, body, status, http.StatusBadRequest, "INVALID_JSON")
+}

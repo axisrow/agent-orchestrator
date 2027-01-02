@@ -49,7 +49,7 @@ type Store interface {
 	ReserveBatchIntakeItem(context.Context, string, time.Time, time.Time, func([]domain.BatchIntakeItem) domain.BatchIntakeItemID) (domain.BatchIntakeItem, bool, error)
 	ClaimNextBatchIntakeItemIfIdle(context.Context, time.Time, time.Time, ...domain.BatchIntakeItemID) (domain.BatchIntakeItem, bool, error)
 	MarkBatchIntakeItemStarted(context.Context, domain.BatchIntakeItemID, int64, domain.SessionID, time.Time) (bool, error)
-	CompleteBatchIntakeItem(context.Context, domain.BatchIntakeItemID, int64, domain.SessionID, time.Time) (bool, error)
+	CompleteLinkedBatchIntakeItem(context.Context, domain.BatchIntakeItemID, int64, domain.SessionID, time.Time) (bool, error)
 	FailBatchIntakeItem(context.Context, domain.BatchIntakeItemID, int64, string, time.Time) (bool, error)
 	ReleaseBatchIntakeItem(context.Context, domain.BatchIntakeItemID, int64, string, time.Time) (bool, error)
 	ReleaseUnstartedBatchIntakeItemLeases(context.Context, string, time.Time) (int64, error)
@@ -288,6 +288,9 @@ func (s *Service) drainPass(ctx context.Context) {
 			reports, err := s.store.ListReportsBySession(ctx, *item.SessionID)
 			if err != nil {
 				s.warn("batch intake report read failed", "item", string(item.ID), "err", err)
+				if s.retryLinkedSettlement(ctx, item) {
+					continue
+				}
 				return
 			}
 			done := false
@@ -298,8 +301,11 @@ func (s *Service) drainPass(ctx context.Context) {
 				}
 			}
 			if done {
-				if applied, err := s.store.CompleteBatchIntakeItem(ctx, item.ID, item.AttemptCount, *item.SessionID, now); err != nil || !applied {
+				if applied, err := s.store.CompleteLinkedBatchIntakeItem(ctx, item.ID, item.AttemptCount, *item.SessionID, now); err != nil || !applied {
 					s.warn("batch intake complete failed", "item", string(item.ID), "err", err)
+					if s.retryLinkedSettlement(ctx, item) {
+						continue
+					}
 					return
 				}
 				continue
@@ -362,6 +368,58 @@ func (s *Service) drainPass(ctx context.Context) {
 		}
 		if !s.dispatch(ctx, item, now) {
 			return
+		}
+	}
+}
+
+// retryLinkedSettlement rechecks only the already linked claim which failed
+// while reading its reports or settling its completion. A wake is not spawn
+// authority: retry neither unlinked claims nor launch, release or link calls.
+// The single drain remains the owner; an exact settled row can resume its
+// ordinary queue pass, while a changed or unknown identity cannot.
+func (s *Service) retryLinkedSettlement(ctx context.Context, item domain.BatchIntakeItem) bool {
+	if item.SessionID == nil {
+		return false
+	}
+	sessionID := *item.SessionID
+	for delay := time.Second; ; delay = min(delay*2, 30*time.Second) {
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		case <-timer.C:
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		current, found, err := s.store.GetBatchIntakeItem(ctx, item.ID)
+		if err != nil {
+			continue
+		}
+		if !found || current.ID != item.ID || current.BatchID != item.BatchID ||
+			current.ProjectID != item.ProjectID || current.SpawnClientRequestID != item.SpawnClientRequestID ||
+			current.AttemptCount != item.AttemptCount || current.SessionID == nil || *current.SessionID != sessionID ||
+			(current.Status != domain.BatchIntakeClaimed && current.Status != domain.BatchIntakeDone) {
+			return false
+		}
+		reports, err := s.store.ListReportsBySession(ctx, sessionID)
+		if err != nil {
+			continue
+		}
+		if !slices.ContainsFunc(reports, func(r domain.ReportRecord) bool {
+			return r.State == domain.ReportDone && r.SessionID == sessionID && r.ProjectID == item.ProjectID
+		}) || ctx.Err() != nil {
+			return false
+		}
+		// A refused or lost response might have committed. Only the exact
+		// durable completion is a valid readback, not a second spawn.
+		if current.Status == domain.BatchIntakeDone {
+			return true
+		}
+		applied, err := s.store.CompleteLinkedBatchIntakeItem(ctx, item.ID, item.AttemptCount, sessionID, time.Now().UTC())
+		if err == nil && applied {
+			return true
 		}
 	}
 }

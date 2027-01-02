@@ -246,6 +246,34 @@ type BatchIntakePlanFact struct {
 	UnknownOutcome int64
 }
 
+type BatchIntakeRunApprovedItem struct {
+	WindowID  string
+	ItemID    string
+	ProjectID string
+	TaskKey   string
+	ScopeHash string
+}
+
+type BatchIntakeRunBudget struct {
+	WindowID          string
+	HostID            string
+	OpensAtNs         int64
+	ClosesAtNs        int64
+	MaxUniqueTasks    int64
+	MaxWorkers        int64
+	AdmissionRevision int64
+}
+
+type BatchIntakeRunCharge struct {
+	WindowID             string
+	ProjectID            string
+	TaskKey              string
+	ItemID               string
+	SpawnClientRequestID string
+	FirstAttemptCount    int64
+	FirstClaimedAtNs     int64
+}
+
 type ChangeLog struct {
 	Seq       int64
 	ProjectID *domain.ProjectID
@@ -676,6 +704,27 @@ type PRComment struct {
 	IsBot            int64
 	AutoInjectReview bool
 	ReviewID         string
+}
+
+type PRMergeIntent struct {
+	IntentID            string
+	Provider            string
+	Host                string
+	RepositoryID        string
+	TargetBranch        string
+	PRProviderID        string
+	PRNumber            int64
+	ExpectedHead        string
+	ExpectedBase        string
+	EvidenceDigest      string
+	ObservedAtNs        int64
+	ReservedAtNs        int64
+	State               string
+	SettledHead         string
+	SettledBase         string
+	MergeCommit         string
+	SettledObservedAtNs sql.NullInt64
+	SettledAtNs         sql.NullInt64
 }
 
 type PRReview struct {

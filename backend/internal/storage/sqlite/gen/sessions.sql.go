@@ -1775,6 +1775,52 @@ func (q *Queries) RestoreSessionControllerEpoch(ctx context.Context, arg Restore
 	return result.RowsAffected()
 }
 
+const retainUnconfirmedSpawnOwner = `-- name: RetainUnconfirmedSpawnOwner :execrows
+UPDATE sessions
+SET branch = ?1,
+    workspace_path = ?2,
+    workspace_repo_path = ?3,
+    runtime_handle_id = ?4,
+    runtime_launch_id = ?5
+WHERE id = ?6 AND created_at = ?7
+  AND session_mode = 'tui' AND is_terminated = 0 AND is_task_preparation = 0
+  AND activity_state <> 'exited' AND runtime_released_launch_id = ''
+  AND provider_conversation_id = '' AND controller_generation = ''
+  AND (branch = '' OR branch = ?1)
+  AND (workspace_path = '' OR workspace_path = ?2)
+  AND (workspace_repo_path = '' OR workspace_repo_path = ?3)
+  AND (runtime_handle_id = '' OR runtime_handle_id = ?4)
+  AND (runtime_launch_id = '' OR runtime_launch_id = ?5)
+`
+
+type RetainUnconfirmedSpawnOwnerParams struct {
+	Branch            string
+	WorkspacePath     string
+	WorkspaceRepoPath string
+	RuntimeHandleID   string
+	RuntimeLaunchID   string
+	ID                domain.SessionID
+	CreatedAt         time.Time
+}
+
+// Retain possible ownership after Create succeeded but Destroy did not confirm
+// stop. Never publish onto a different row, a stopped launch, or a replacement.
+func (q *Queries) RetainUnconfirmedSpawnOwner(ctx context.Context, arg RetainUnconfirmedSpawnOwnerParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, retainUnconfirmedSpawnOwner,
+		arg.Branch,
+		arg.WorkspacePath,
+		arg.WorkspaceRepoPath,
+		arg.RuntimeHandleID,
+		arg.RuntimeLaunchID,
+		arg.ID,
+		arg.CreatedAt,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const sessionIDExists = `-- name: SessionIDExists :one
 SELECT COUNT(*) > 0 FROM sessions WHERE id = ?
 `

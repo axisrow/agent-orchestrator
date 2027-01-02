@@ -1048,11 +1048,15 @@ func TestBatchIntakeCannotForgePredispatchReceiptOrReplayUnknown(t *testing.T) {
 
 type refusingCompletionStore struct {
 	*sqlite.Store
-	allow   atomic.Bool
-	refused chan struct{}
+	allow       atomic.Bool
+	refused     chan struct{}
+	readBlocked atomic.Bool
+	readRefused chan struct{}
+	loseACK     atomic.Bool
+	lostACK     chan struct{}
 }
 
-func (f *refusingCompletionStore) CompleteBatchIntakeItem(ctx context.Context, id domain.BatchIntakeItemID, attempt int64, sessionID domain.SessionID, now time.Time) (bool, error) {
+func (f *refusingCompletionStore) CompleteLinkedBatchIntakeItem(ctx context.Context, id domain.BatchIntakeItemID, attempt int64, sessionID domain.SessionID, now time.Time) (bool, error) {
 	if !f.allow.Load() {
 		select {
 		case f.refused <- struct{}{}:
@@ -1060,7 +1064,28 @@ func (f *refusingCompletionStore) CompleteBatchIntakeItem(ctx context.Context, i
 		}
 		return false, nil
 	}
-	return f.Store.CompleteBatchIntakeItem(ctx, id, attempt, sessionID, now)
+	applied, err := f.Store.CompleteLinkedBatchIntakeItem(ctx, id, attempt, sessionID, now)
+	if err == nil && applied && f.loseACK.CompareAndSwap(true, false) {
+		f.lostACK <- struct{}{}
+		return false, errors.New("synthetic lost settlement acknowledgement")
+	}
+	return applied, err
+}
+
+func (f *refusingCompletionStore) ListReportsBySession(ctx context.Context, id domain.SessionID) ([]domain.ReportRecord, error) {
+	reports, err := f.Store.ListReportsBySession(ctx, id)
+	if err == nil && f.readBlocked.Load() {
+		for _, report := range reports {
+			if report.State == domain.ReportDone {
+				select {
+				case f.readRefused <- struct{}{}:
+				default:
+				}
+				return nil, errors.New("synthetic report read failure")
+			}
+		}
+	}
+	return reports, err
 }
 
 func TestBatchIntakeUnappliedCompletionHoldsUntilConfirmed(t *testing.T) {
@@ -1078,10 +1103,7 @@ func TestBatchIntakeUnappliedCompletionHoldsUntilConfirmed(t *testing.T) {
 	}
 	waitForLinkedClaim(t, svc, "unapplied")
 	reportDone(t, reports, *mustSessionID(t, svc, "unapplied", "unapplied-item-1"))
-	for i := 0; i < 2; i++ {
-		if i != 0 {
-			svc.Kick()
-		}
+	for range 2 {
 		select {
 		case <-wrapped.refused:
 		case <-time.After(3 * time.Second):
@@ -1093,9 +1115,60 @@ func TestBatchIntakeUnappliedCompletionHoldsUntilConfirmed(t *testing.T) {
 		}
 	}
 	wrapped.allow.Store(true)
-	svc.Kick()
+	// The daemon must recheck the same linked completion without another
+	// event or a manual Kick. No new work was admitted during the refusal.
 	waitForRollup(t, svc, "unapplied", domain.BatchIntakeRollup{Done: 1, Claimed: 1})
 	waitForLinkedClaim(t, svc, "unapplied")
 	reportDone(t, reports, *mustSessionID(t, svc, "unapplied", "unapplied-item-2"))
 	waitForRollup(t, svc, "unapplied", domain.BatchIntakeRollup{Done: 2})
+}
+
+func TestBatchIntakeLinkedSettlementReadAndLostACKRecoverWithoutKick(t *testing.T) {
+	for _, fault := range []string{"report read", "lost settlement ACK"} {
+		t.Run(fault, func(t *testing.T) {
+			base := sqlitetest.MustOpen(t)
+			ctx := t.Context()
+			if err := base.UpsertProject(ctx, domain.ProjectRecord{ID: "batched", Path: "/tmp/batched", RegisteredAt: time.Now().UTC()}); err != nil {
+				t.Fatal(err)
+			}
+			spawner := &fakeSpawner{store: base}
+			wrapped := &refusingCompletionStore{Store: base, readRefused: make(chan struct{}, 1), lostACK: make(chan struct{}, 1)}
+			wrapped.allow.Store(true)
+			wrapped.readBlocked.Store(fault == "report read")
+			wrapped.loseACK.Store(fault == "lost settlement ACK")
+			svc := batchintake.New(ctx, batchintake.Deps{Store: wrapped, Spawner: spawner})
+			reports := newTestReportService(t, base, svc)
+			if _, err := svc.Enqueue(ctx, "retry", plan("retry", 2)); err != nil {
+				t.Fatal(err)
+			}
+			waitForLinkedClaim(t, svc, "retry")
+			sessionID := *mustSessionID(t, svc, "retry", "retry-item-1")
+			reportDone(t, reports, sessionID)
+			if fault == "report read" {
+				select {
+				case <-wrapped.readRefused:
+				case <-time.After(3 * time.Second):
+					t.Fatal("report read refusal was not observed")
+				}
+			} else {
+				select {
+				case <-wrapped.lostACK:
+				case <-time.After(3 * time.Second):
+					t.Fatal("lost completion acknowledgement was not observed")
+				}
+			}
+			row, ok, err := base.GetBatchIntakeItem(ctx, "retry-item-2")
+			if err != nil || !ok || row.AttemptCount != 0 || row.SessionID != nil || len(spawner.spawns()) != 1 {
+				t.Fatalf("unconfirmed settlement advanced: %+v %v", row, err)
+			}
+			wrapped.readBlocked.Store(false)
+			waitForRollup(t, svc, "retry", domain.BatchIntakeRollup{Done: 1, Claimed: 1})
+			waitForLinkedClaim(t, svc, "retry")
+			reportDone(t, reports, *mustSessionID(t, svc, "retry", "retry-item-2"))
+			waitForRollup(t, svc, "retry", domain.BatchIntakeRollup{Done: 2})
+			if got := len(spawner.spawns()); got != 2 {
+				t.Fatalf("settlement retried the launch: %d spawns", got)
+			}
+		})
+	}
 }

@@ -142,6 +142,8 @@ func defaultSpawnHost(ctx context.Context, sessionID, cwd string, argv []string,
 			pid, err := cleanupStartedHostFailure(cmd.Process.Pid, r.err, cmd.Process.Kill)
 			return "", pid, err
 		}
+		// An opt-in receipt must use the exact process object before Release.
+		captureOwnedHostBirth(opts.birth, sessionID, r.addr, cmd.Process.Pid, r.pid, cmd.Process.WithHandle, ownedWindowsProcessStart)
 		// Unref: detach stdout so the child is not blocked, then release reference
 		// so our process can exit while the child keeps running.
 		stdout.Close()
@@ -154,4 +156,19 @@ func defaultSpawnHost(ctx context.Context, sessionID, cwd string, argv []string,
 		pid, err := cleanupStartedHostFailure(cmd.Process.Pid, ctx.Err(), cmd.Process.Kill)
 		return "", pid, err
 	}
+}
+
+// ownedWindowsProcessStart reads the same creation-time representation used
+// by procmem.Identities, directly from the handle supplied by the owned
+// os.Process.WithHandle callback. It never reopens a numeric PID.
+func ownedWindowsProcessStart(handle uintptr) (string, bool) {
+	var creation, exit, kernel, user windows.Filetime
+	if handle == 0 || windows.GetProcessTimes(windows.Handle(handle), &creation, &exit, &kernel, &user) != nil {
+		return "", false
+	}
+	start := creation.Nanoseconds()
+	if start <= 0 {
+		return "", false
+	}
+	return strconv.FormatInt(start, 10), true
 }

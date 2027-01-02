@@ -1688,6 +1688,24 @@ export interface paths {
         patch: operations["setProjectPermissions"];
         trace?: never;
     };
+    "/api/v1/projects/{id}/reviewer-model": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read narrow reviewer model metadata and config revision */
+        get: operations["getProjectReviewerModel"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Set one reviewer model or clear an inherited override without activating reviews */
+        patch: operations["setProjectReviewerModel"];
+        trace?: never;
+    };
     "/api/v1/projects/{id}/tasks/prepare": {
         parameters: {
             query?: never;
@@ -5766,7 +5784,7 @@ export interface components {
             timezone: string;
         };
         CreatePRSubscriptionRequest: {
-            /** @description Events to wait for: ci_passed, ci_failed or ci_finished. */
+            /** @description Events to wait for: ci_passed, ci_failed or ci_finished (combinable), or review_decided alone. */
             events: string[];
             /** @description The exact commit the watch waits on; empty means the PR's current head. */
             headSha?: string;
@@ -5928,6 +5946,10 @@ export interface components {
             sessionId: string;
             /** Format: int64 */
             throughSeq: number;
+        };
+        DomainInheritedReviewerModel: {
+            harness: string;
+            model: string;
         };
         DomainPRPassport: {
             associations: components["schemas"]["DomainHeadWorker"][];
@@ -6737,6 +6759,7 @@ export interface components {
             env?: {
                 [key: string]: string;
             };
+            inheritedReviewerModel?: components["schemas"]["DomainInheritedReviewerModel"];
             maxReviewersPerHead?: number;
             orchestrator?: components["schemas"]["RoleOverride"];
             orchestratorPromptOverride?: string;
@@ -7076,6 +7099,17 @@ export interface components {
             review: components["schemas"]["ReviewRun"];
             reviewerHandleId: string;
             reviews: components["schemas"]["ReviewRun"][];
+        };
+        ReviewerModelEntry: {
+            harness: string;
+            model: string;
+        };
+        ReviewerModelStatus: {
+            inheritedOverride: boolean;
+            inheritedReviewer?: components["schemas"]["ReviewerModelEntry"];
+            projectId: string;
+            reviewers: components["schemas"]["ReviewerModelEntry"][];
+            revision: string;
         };
         RoleOverride: {
             agent?: string;
@@ -7523,6 +7557,12 @@ export interface components {
         SetReviewActivityResponse: {
             ok: boolean;
             reviewSessionId: string;
+        };
+        SetReviewerModelInput: {
+            clear?: boolean;
+            expectedRevision: string;
+            harness: string;
+            model?: string;
         };
         SetSessionAutoInjectCIRequest: {
             autoInjectCI: boolean;
@@ -14026,6 +14066,119 @@ export interface operations {
             };
             /** @description Not Found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    getProjectReviewerModel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Project identifier (registry key). */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReviewerModelStatus"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    setProjectReviewerModel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Project identifier (registry key). */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetReviewerModelInput"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReviewerModelStatus"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

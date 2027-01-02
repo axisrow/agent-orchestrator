@@ -4,6 +4,7 @@
 package daemon
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -202,7 +203,7 @@ func Run() error {
 	// (startup reconcile, preview servers, chat side stops, usage, pricing,
 	// lifecycle stack) are not covered: a predecessor stuck in one past the
 	// wait still makes this daemon exit 75.
-	installerShutdownTimeout := max(cfg.ShutdownTimeout, systeminstall.DefaultShutdownTimeout())
+	installerShutdownTimeout := max(cfg.ShutdownTimeout, cmp.Or(cfg.InstallerShutdownTimeout, systeminstall.DefaultShutdownTimeout()))
 	dataDirLock, err := lockDataDir(context.Background(), cfg.DataDir, dataDirTakeoverWait(cfg.ShutdownTimeout, installerShutdownTimeout), log)
 	if err != nil {
 		return err
@@ -306,7 +307,10 @@ func Run() error {
 	// attach Stream and liveness; the CDC broadcaster feeds the session-state channel. The manager
 	// is handed to httpd, which mounts it at /mux. Raw PTY bytes never flow
 	// through the CDC change_log -- only session-state events do.
-	runtimeAdapter := runtimeselect.New(log, cfg.RunFilePath)
+	runtimeAdapter, err := runtimeselect.NewWithBackend(log, cfg.RunFilePath, cfg.RuntimeBackend)
+	if err != nil {
+		return fmt.Errorf("select terminal runtime: %w", err)
+	}
 	managedPreview := previewserver.New(log, cfg.DataDir)
 	termMgr := terminal.NewManager(runtimeAdapter, cdcPipe.Broadcaster, log)
 	defer termMgr.Close()
@@ -752,7 +756,7 @@ func Run() error {
 		}
 	}()
 	hostCommands := systemexec.New(cfg.DataDir)
-	systemChecks := systemcheck.NewWithCommandRunner(agentSvc, hostCommands, hostCommands)
+	systemChecks := systemcheck.NewWithRuntimeBackend(agentSvc, hostCommands, hostCommands, cfg.RuntimeBackend)
 	privateNPMPrefixes := map[systeminstall.Target]string{}
 	if prefix, err := opencode.V2NPMPrefix(); err == nil {
 		privateNPMPrefixes[systeminstall.TargetOpencodeV2] = prefix
@@ -980,6 +984,8 @@ func Run() error {
 	lcStack.automationDone = automationDone
 	autoReview := autoreview.New(store, reviewSvc, autoreview.Config{Logger: log})
 	lcStack.autoReviewDone = autoReview.Start(ctx)
+	unsubscribeReviewWake := cdcPipe.Broadcaster.Subscribe(autoReview.ObservePR)
+	defer unsubscribeReviewWake()
 	// Push-driven auto-review: a worker push observed locally (its
 	// remote-tracking ref landed on the pushed tip) wakes the SCM observer for
 	// fresh provider facts and nudges the auto-review coordinator, which
@@ -1123,7 +1129,10 @@ func Run() error {
 	qaSvc := qasvc.New(store, qasvc.WithMode(qaMode),
 		qasvc.WithLauncher(qasvc.SessionLauncher{Sessions: sessionSvc, Store: store}),
 		qasvc.WithSHAChecker(qasvc.WorkspaceSHAChecker{Commits: sessionSvc}))
-	qasvc.NewCoordinator(store, qaMode, qaSvc, log).Start(ctx)
+	qaCoordinator := qasvc.NewCoordinator(store, qaMode, qaSvc, log)
+	unsubscribeQA := cdcPipe.Broadcaster.Subscribe(qaCoordinator.Observe)
+	defer unsubscribeQA()
+	qaCoordinator.Start(ctx)
 	srv, err := httpd.NewWithDeps(cfg, log, termMgr, httpd.APIDeps{
 		ActiveWorkers:      wiredSessMgr.ActiveWorkerIDs,
 		Awake:              awakeSvc,
