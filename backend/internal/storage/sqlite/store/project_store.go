@@ -347,7 +347,7 @@ func (s *Store) SetProjectPermissions(ctx context.Context, id string, permission
 
 // SetProjectReviewerModel compares the caller's exact config revision and
 // changes one reviewer inside the same serialized storage transaction.
-func (s *Store) SetProjectReviewerModel(ctx context.Context, id string, harness domain.ReviewerHarness, model, expectedRevision string, clear bool) (domain.ProjectRecord, bool, error) {
+func (s *Store) SetProjectReviewerModel(ctx context.Context, id string, harness domain.ReviewerHarness, model, expectedRevision string, clearOverride bool) (domain.ProjectRecord, bool, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	var row domain.ProjectRecord
@@ -381,7 +381,7 @@ func (s *Store) SetProjectReviewerModel(ctx context.Context, id string, harness 
 				return errors.New("saved project config has invalid trailing data or shape")
 			}
 		}
-		if clear {
+		if clearOverride {
 			row.Config, err = current.WithoutInheritedReviewerModel(harness, expectedRevision)
 		} else {
 			row.Config, err = current.WithReviewerModel(harness, model, expectedRevision)

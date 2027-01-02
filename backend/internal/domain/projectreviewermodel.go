@@ -52,8 +52,8 @@ func ValidateReviewerModelMutation(harness ReviewerHarness, model, expectedRevis
 }
 
 // ValidateReviewerModelOperation admits exactly one set or explicit clear operation.
-func ValidateReviewerModelOperation(harness ReviewerHarness, model, expectedRevision string, clear bool) error {
-	if clear {
+func ValidateReviewerModelOperation(harness ReviewerHarness, model, expectedRevision string, clearOverride bool) error {
+	if clearOverride {
 		if !harness.IsKnown() || model != "" {
 			return ErrReviewerModelInvalid
 		}

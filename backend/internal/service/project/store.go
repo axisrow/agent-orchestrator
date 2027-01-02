@@ -18,6 +18,6 @@ type Store interface {
 	ListWorkspaceRepos(ctx context.Context, projectID string) ([]domain.WorkspaceRepoRecord, error)
 	UpdateProjectSettings(ctx context.Context, id string, displayName string, config domain.ProjectConfig) (bool, error)
 	SetProjectPermissions(ctx context.Context, id string, permissions domain.PermissionMode) (domain.ProjectRecord, bool, error)
-	SetProjectReviewerModel(ctx context.Context, id string, harness domain.ReviewerHarness, model, expectedRevision string, clear bool) (domain.ProjectRecord, bool, error)
+	SetProjectReviewerModel(ctx context.Context, id string, harness domain.ReviewerHarness, model, expectedRevision string, clearOverride bool) (domain.ProjectRecord, bool, error)
 	ArchiveProject(ctx context.Context, id string, at time.Time) (bool, error)
 }
