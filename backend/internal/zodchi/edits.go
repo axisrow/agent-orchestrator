@@ -16,9 +16,8 @@
 //	TEXT
 //
 // where N is the number of admitted edits, M the number of files whose
-// content changed, and blocks are sorted by path. Divergence: refusal
-// reasons embed the path verbatim where upstream applies Rust
-// escape_debug.
+// content changed, and blocks are sorted by path. Paths in refusal messages
+// are escaped for display using Go's Unicode tables.
 package zodchi
 
 import (
@@ -27,6 +26,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -201,10 +201,10 @@ func Apply(sources map[string]string, answer string) (string, error) {
 		}
 		original, sent := sources[path]
 		if !sent {
-			return "", fmt.Errorf("path not sent: %s", path)
+			return "", fmt.Errorf("path not sent: %s", refusalPath(path))
 		}
 		if find == "" {
-			return "", fmt.Errorf("empty find for existing file: %s", path)
+			return "", fmt.Errorf("empty find for existing file: %s", refusalPath(path))
 		}
 		current, ok := touched[path]
 		if !ok {
@@ -212,7 +212,7 @@ func Apply(sources map[string]string, answer string) (string, error) {
 		}
 		count, at := countOnce(current, find)
 		if count != 1 {
-			return "", fmt.Errorf("find in %s occurs %d times", path, count)
+			return "", fmt.Errorf("find in %s occurs %d times", refusalPath(path), count)
 		}
 		current = current[:at] + replace + current[at+len(find):]
 		touched[path] = current
@@ -239,6 +239,35 @@ func Apply(sources map[string]string, answer string) (string, error) {
 		sb.WriteString("\n")
 	}
 	return sb.String(), nil
+}
+
+// refusalPath follows Rust str::escape_debug. An unsent path comes directly
+// from the answer and may contain terminal controls or invisible characters.
+func refusalPath(path string) string {
+	var out strings.Builder
+	for i, r := range path {
+		switch r {
+		case 0:
+			out.WriteString("\\0")
+		case '\t':
+			out.WriteString("\\t")
+		case '\r':
+			out.WriteString("\\r")
+		case '\n':
+			out.WriteString("\\n")
+		case '\\', '\'', '"':
+			out.WriteByte('\\')
+			out.WriteRune(r)
+		default:
+			// Rust escapes grapheme extenders only at the start of a string.
+			if !unicode.IsPrint(r) || (i == 0 && unicode.In(r, unicode.Mn, unicode.Me, unicode.Other_Grapheme_Extend)) {
+				fmt.Fprintf(&out, "\\u{%x}", r)
+			} else {
+				out.WriteRune(r)
+			}
+		}
+	}
+	return out.String()
 }
 
 // editText consumes the "|"-prefixed lines at pos, stripping one prefix per

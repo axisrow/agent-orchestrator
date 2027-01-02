@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -91,5 +92,67 @@ func TestSCMObserverOlderSameHeadDoesNotRefreshReadiness(t *testing.T) {
 	}
 	if failures := observer.ReadinessFailures([]string{url}); len(failures) != 0 {
 		t.Fatalf("recovery left stale readiness failures: %+v", failures)
+	}
+}
+
+func TestSCMObserverReviewOnlyCannotClearPRFetchFailure(t *testing.T) {
+	ctx := t.Context()
+	const url = "https://github.com/octocat/hello/pull/42"
+	const head = "deadbeef"
+	f := newSCMFixture(t, "feat/x")
+	f.provider.detected["feat/x"] = detectedPR(url, 42, "feat/x", "main", head)
+	now := f.now
+	multi := scmmulti.New(scmmulti.NamedProvider{Key: "github", Provider: f.provider})
+	observer := scmobserve.New(multi, f.store, f.lcm, scmobserve.Config{
+		ScopedIdentityResolver: multi,
+		Clock:                  func() time.Time { return now },
+	})
+	poll := func() domain.PullRequest {
+		t.Helper()
+		if err := observer.Poll(ctx); err != nil {
+			t.Fatal(err)
+		}
+		pr, ok, err := f.store.GetPR(ctx, url)
+		if err != nil || !ok {
+			t.Fatalf("GetPR: ok=%v err=%v", ok, err)
+		}
+		return pr
+	}
+	red := failingSCMObservation(url, 42, head, "build failed")
+	red.PR.UpdatedAtProvider = now
+	red.Review.Decision = string(domain.ReviewChangesRequest)
+	f.provider.observations[42], f.provider.reviews[42] = red, red.Review
+	before := poll()
+	if before.CI != domain.CIFailing || before.Review != domain.ReviewChangesRequest || !before.LastSeenAt.Equal(now) {
+		t.Fatalf("initial observation: %+v", before)
+	}
+
+	// The review endpoint still responds when the PR/CI read fails.
+	f.provider.observations[42] = ports.SCMObservation{Error: errors.New("PR endpoint unavailable")}
+	for i := range 2 {
+		if i == 1 {
+			// Exercise both unchanged and newly persisted review-only results.
+			review := red.Review
+			review.Threads = []ports.SCMReviewThreadObservation{{ID: "t1", Path: "main.go", Line: 1}}
+			f.provider.reviews[42] = review
+		}
+		now = now.Add(scmobserve.DefaultReviewInterval)
+		got := poll()
+		if i == 1 && !got.ReviewObservedAt.Equal(now) {
+			t.Errorf("review update lost during PR outage: %v", got.ReviewObservedAt)
+		}
+		if !got.LastSeenAt.Equal(before.LastSeenAt) || got.CI != before.CI || got.Review != before.Review {
+			t.Errorf("review-only poll refreshed failed snapshot: seen=%v CI=%s review=%s", got.LastSeenAt, got.CI, got.Review)
+		}
+	}
+	if failures := observer.ReadinessFailures([]string{url}); failures[url].Attempts != 2 {
+		t.Errorf("lost PR failures: %+v", failures)
+	}
+
+	// A successful full fetch can confirm unchanged facts and clear backoff.
+	now = now.Add(scmobserve.DefaultReviewInterval)
+	f.provider.observations[42] = red
+	if got := poll(); !got.LastSeenAt.Equal(now) || len(observer.ReadinessFailures([]string{url})) != 0 {
+		t.Fatalf("full refresh did not restore readiness: seen=%v", got.LastSeenAt)
 	}
 }

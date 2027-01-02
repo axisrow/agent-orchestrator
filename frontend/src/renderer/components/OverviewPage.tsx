@@ -1,3 +1,4 @@
+import { OverviewReview } from "./OverviewReview";
 import { OverviewHosts } from "./OverviewHosts";
 import { StandaloneReviews } from "./StandaloneReviews";
 import { useMemo, useState, type ReactNode } from "react";
@@ -29,7 +30,7 @@ import { formatBytes } from "../lib/format-bytes";
 import { formatTimeCompact, formatTimeTerse } from "../lib/format-time";
 import { projectNavigateTarget, sessionNavigateTarget } from "../lib/navigate-to-session";
 import { prCanMerge, sessionPRDisplaySummaries } from "../lib/pr-display";
-import { getOrchestratorStatusDotView, getSessionStatusDotView } from "../lib/session-presentation";
+import { getOrchestratorStatusDotView, getSessionStatusDotView, getSessionStatusView } from "../lib/session-presentation";
 import { hidesShellTopbar } from "../lib/platform";
 import { useUiStore } from "../stores/ui-store";
 import type { MessageKey } from "../i18n";
@@ -59,9 +60,13 @@ function overviewState(session: WorkspaceSession) {
 	const reason = session.turnFailure?.reason;
 	if (session.activity?.state === "waiting_input" && (reason === "usage_limit" || reason === "rate_limit")) return "quota";
 	if (state === "idle") {
-		if (session.qaWaitUnavailable || !session.activity || session.activity.state === "unknown" || session.status === "no_signal") return "unknown";
-		if (session.activity.state === "idle" && (session.qaWait || session.watchedCI?.state === "pending")) return "test";
-		if (session.activity.state === "idle" && session.stackMergeGateUrl) return "gate";
+		const missingActivity = session.qaWaitUnavailable || !session.activity || session.activity.state === "unknown" || session.status === "no_signal";
+		if (!missingActivity && session.activity?.state === "idle" && (session.qaWait || session.watchedCI?.state === "pending")) return "test";
+		if (!missingActivity && session.activity?.state === "idle" && session.stackMergeGateUrl) return "gate";
+		// The daemon confirmed a failed turn, even if its cause is unknown.
+		// Keep genuine working, wait, and gate facts above this presentation.
+		if (session.status === "unknown_error") return "failed";
+		if (missingActivity) return "unknown";
 	}
 	return state;
 }
@@ -76,7 +81,7 @@ function matchesStatusFilter(session: WorkspaceSession, filter: StatusFilter): b
 	if (filter === "all") return true;
 	if (session.kind !== "worker" || isArchivedRow(session)) return false;
 	const state = overviewState(session);
-	if (filter === "blocked") return state === "blocked" || state === "waiting_input" || state === "gate" || state === "quota";
+	if (filter === "blocked") return state === "blocked" || state === "waiting_input" || state === "gate" || state === "quota" || state === "failed";
 	return filter === state || filter === workerBucket(state);
 }
 
@@ -741,7 +746,8 @@ function SessionRow({
 	const state = overviewState(session);
 	const dot = getSessionStatusDotView(session);
 	const running = state === "running";
-	const label = state === "unknown" ? t("activity.unknown")
+	const label = state === "failed" ? getSessionStatusView("unknown_error", t).label
+		: state === "unknown" ? t("activity.unknown")
 		: state === "running" ? t("overview.working")
 		: state === "provisioning" ? t("overview.stageSpawning")
 		: state === "test" ? t(session.qaWait ? "overview.waitTest" : "overview.waitCI")
@@ -833,6 +839,7 @@ function SessionRow({
 				</Tooltip>
 			)}
 			<span className="flex-1" />
+			{pr && (pr.state === "open" || pr.state === "draft") && <OverviewReview session={session} />}
 			{undelivered > 0 && (
 				<span className="relative z-[1] shrink-0">
 					<BadgeCount count={undelivered} label={t("overview.undeliveredCount", { count: undelivered })} />
