@@ -714,3 +714,38 @@ func TestSCMObserverMultiPREndToEnd(t *testing.T) {
 		}
 	})
 }
+
+func TestIncomingPRReceiptOnUnchangedPoll(t *testing.T) {
+	ctx := context.Background()
+	f := newSCMFixture(t, "feat/x")
+	const url = "https://github.com/octocat/hello/pull/42"
+	head := strings.Repeat("d", 40)
+	f.provider.detected["feat/x"] = detectedPR(url, 42, "feat/x", "main", head)
+	obs := openSCMObservation(url, 42, head, "feat/x", "main", domain.MergeMergeable)
+	obs.PR.CreatedAtProvider = f.now
+	f.provider.observations[42] = obs
+	if err := f.observer.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	due := f.now.Add(24 * time.Hour)
+	before, ok, err := f.store.IncomingPRStatus(ctx, url, due)
+	if err != nil || !ok || !before.Overdue || !before.Deadline.Equal(due) {
+		t.Fatalf("first poll: %+v, ok=%v err=%v", before, ok, err)
+	}
+	report := domain.IncomingPRReport{
+		URL: url, HeadSHA: head, CreatedAt: f.now, State: domain.ReportCheckpoint,
+		Decision: "reject", Reason: "duplicate", Owner: "maintainer", NextAction: "link original",
+	}
+	if changed, err := f.store.RecordIncomingPRReport(ctx, report, f.now); err != nil || !changed {
+		t.Fatalf("decision: changed=%v err=%v", changed, err)
+	}
+	nudges := f.spy.count()
+	if err := f.observer.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	after, ok, err := f.store.IncomingPRStatus(ctx, url, due)
+	if err != nil || !ok || after.Overdue || after.Report != report || after.State != domain.PRStateOpen ||
+		!after.Deadline.Equal(due) || f.spy.count() != nudges {
+		t.Fatalf("unchanged poll: %+v, ok=%v err=%v nudges=%d, want %d", after, ok, err, f.spy.count(), nudges)
+	}
+}

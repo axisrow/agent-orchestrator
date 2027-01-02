@@ -3,12 +3,14 @@
 package httpd
 
 import (
+	"context"
 	"encoding/json"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -20,6 +22,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/controllers"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/envelope"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/internal/sshcatalog"
 	"github.com/aoagents/agent-orchestrator/backend/internal/telemetrymeta"
 	"github.com/aoagents/agent-orchestrator/backend/internal/terminal"
 )
@@ -28,12 +31,10 @@ import (
 // callback that requests a graceful shutdown.
 type ControlDeps struct {
 	RequestShutdown func()
-	// RequestShutdownWithTeardown requests the same shutdown as
-	// RequestShutdown, plus a full stop of the daemon's child session
-	// processes (issue #35). Only `ao stop` sends the teardown marker; the
-	// desktop app's daemon replacement and SIGTERM keep using RequestShutdown
-	// so sessions survive them. Optional: a nil callback falls back to
-	// RequestShutdown.
+	ActiveWorkers   func(context.Context) ([]domain.SessionID, error)
+	// RequestShutdownWithTeardown is the legacy dark teardown hook (#35).
+	// The stop endpoint deliberately does not invoke it: force must use a
+	// separate verified ownership and termination-receipt path (#874).
 	RequestShutdownWithTeardown func()
 }
 
@@ -82,6 +83,9 @@ func NewRouterWithControl(cfg config.Config, log *slog.Logger, termMgr *terminal
 	if cfg.HostRole == domain.HostRoleQAOnly && termMgr != nil {
 		r.Get("/internal/ssh-shell", sshShellProbe(deps))
 		r.Get("/internal/ssh-shell/mux", sshShellMux(termMgr, deps))
+		if runtime.GOOS == "windows" {
+			r.Get("/internal/ssh-shell/input-mux", sshShellInputMux(termMgr, deps))
+		}
 	}
 	if cfg.HostRole == domain.HostRoleQAOnly && termMgr != nil && deps.OpenManualClaude != nil {
 		r.Get("/internal/manual-claude/{sessionId}/mux", manualClaudeMux(termMgr, log, deps))
@@ -90,6 +94,7 @@ func NewRouterWithControl(cfg config.Config, log *slog.Logger, termMgr *terminal
 		}
 	}
 	mountControl(r, control)
+	mountSSHCatalog(r, cfg.DataDir)
 	mountTelemetry(r, cfg, deps.Telemetry)
 	mountMobile(r, deps.Mobile)
 	mountAwake(r, &controllers.AwakeController{Svc: deps.Awake})
@@ -97,6 +102,26 @@ func NewRouterWithControl(cfg config.Config, log *slog.Logger, termMgr *terminal
 	api.Register(r)
 
 	return r
+}
+
+// mountSSHCatalog creates exactly one catalog for this daemon's DataDir. The
+// LAN/tunnel transport already blocks /internal/ irrespective of headers.
+// Storage failure leaves the internal API unavailable, never another catalog.
+func mountSSHCatalog(r chi.Router, dataDir string) {
+	if dataDir == "" {
+		return
+	}
+	catalog, _ := sshcatalog.Open(dataDir, sshcatalog.NewLocalSnapshotVerifier())
+	mountSSHCatalogHandler(r, sshcatalog.Handler(catalog))
+}
+
+// The production and isolated integration test share exact routes and handler.
+func mountSSHCatalogHandler(r chi.Router, handler http.Handler) {
+	r.Get(sshcatalog.RoutePrefix+"/hosts", handler.ServeHTTP)
+	r.Post(sshcatalog.RoutePrefix+"/register", handler.ServeHTTP)
+	r.Post(sshcatalog.RoutePrefix+"/refresh", handler.ServeHTTP)
+	r.Post(sshcatalog.RoutePrefix+"/snapshot", handler.ServeHTTP)
+	r.Post(sshcatalog.RoutePrefix+"/remove", handler.ServeHTTP)
 }
 
 func previewOriginMiddleware(sessions *controllers.SessionsController) func(http.Handler) http.Handler {
@@ -156,22 +181,34 @@ func mountControl(r chi.Router, deps ControlDeps) {
 			})
 			return
 		}
-		// `ao stop` is the only caller that may end the daemon's child session
-		// processes: it marks its request with ?teardown=children. The desktop
-		// app's daemon replacement and SIGTERM shutdowns leave sessions alive
-		// for the next boot to adopt, so they never send the marker.
-		teardownChildren := req.URL.Query().Get("teardown") == "children"
+		// The legacy CLI marker is also guarded. It does not authorize forced
+		// termination: that requires the separately verified ownership/receipt
+		// path. Plain replacement requests must keep workers for the next boot.
+		q := req.URL.Query()
+		if q.Get("checkActiveWorkers") == "true" || q.Get("teardown") == "children" {
+			if deps.ActiveWorkers == nil {
+				envelope.WriteAPIError(w, req, http.StatusInternalServerError, "internal_error", "ACTIVE_WORKERS_CHECK_FAILED", "Could not inspect active worker sessions", nil)
+				return
+			}
+			active, err := deps.ActiveWorkers(req.Context())
+			if err != nil {
+				envelope.WriteAPIError(w, req, http.StatusInternalServerError, "internal_error", "ACTIVE_WORKERS_CHECK_FAILED", "Could not inspect active worker sessions", nil)
+				return
+			}
+			if len(active) > 0 {
+				ids := make([]string, len(active))
+				for i, id := range active {
+					ids[i] = string(id)
+				}
+				msg := "cannot stop daemon while worker sessions are active: " + strings.Join(ids, ", ")
+				envelope.WriteAPIError(w, req, http.StatusConflict, "conflict", "ACTIVE_WORKERS_RUNNING", msg, map[string]any{"activeSessions": ids})
+				return
+			}
+		}
 		payload := map[string]any{
 			"status":  "shutting_down",
 			"service": daemonmeta.ServiceName,
 			"pid":     os.Getpid(),
-		}
-		shutdown := deps.RequestShutdown
-		if teardownChildren {
-			payload["teardown"] = "children"
-			if deps.RequestShutdownWithTeardown != nil {
-				shutdown = deps.RequestShutdownWithTeardown
-			}
 		}
 		envelope.WriteJSON(w, http.StatusAccepted, payload)
 		if flusher, ok := w.(http.Flusher); ok {
@@ -181,7 +218,7 @@ func mountControl(r chi.Router, deps ControlDeps) {
 		// leave this handler. Otherwise http.Server.Shutdown can observe the
 		// /shutdown request itself as still active and wait until its graceful
 		// deadline under the race detector.
-		time.AfterFunc(10*time.Millisecond, shutdown)
+		time.AfterFunc(10*time.Millisecond, deps.RequestShutdown)
 	})
 }
 

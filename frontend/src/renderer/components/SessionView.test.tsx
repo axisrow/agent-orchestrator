@@ -5545,9 +5545,46 @@ describe("SessionView", () => {
 			render(<SessionView sessionId="sess-1" />);
 
 			expect(screen.getByText("selected out/report.md")).toBeInTheDocument();
+			expect(chatViewPostMock).not.toHaveBeenCalledWith("/api/v1/sessions/{sessionId}/preview", expect.anything());
 			expect(useUiStore.getState().inspectorSessions["sess-1"]?.view).toBe("artifacts");
 			expect(inspectorOpen("sess-1")).toBe(true);
 			expect(useUiStore.getState().workspaceFileOpenRequest).toBeNull();
+		} finally {
+			delete worker.artifactFiles;
+		}
+	});
+
+	it.each(["out/unregistered.md", "../outside.md"])("refuses an artifact request without a matching registered record: %s", (path) => {
+		act(() => useUiStore.getState().requestWorkspaceFileOpen("sess-1", path, undefined, "artifact"));
+
+		render(<SessionView sessionId="sess-1" />);
+
+		expect(useUiStore.getState().inspectorSessions["sess-1"]?.view).toBe("summary");
+		expect(useUiStore.getState().workspaceFileOpenRequest).toBeNull();
+		expect(useUiStore.getState().globalToasts.at(-1)?.title).toContain(path);
+		expect(screen.queryByText(`selected ${path}`)).not.toBeInTheDocument();
+		expect(chatViewPostMock).not.toHaveBeenCalledWith("/api/v1/sessions/{sessionId}/preview", expect.anything());
+	});
+
+	it("refuses an HTML artifact with the same name as a registered file in a different directory", () => {
+		const worker = workspaces[0].sessions[0];
+		worker.artifactFiles = [{
+			kind: "html",
+			name: "report.html",
+			path: "out/report.html",
+			previewUrl: "http://ao-preview-artifact.abc.localhost:3001/report.html",
+			size: 10,
+			updatedAt: "2026-06-10T00:00:00Z",
+		}];
+		try {
+			act(() => useUiStore.getState().requestWorkspaceFileOpen("sess-1", "other/report.html", undefined, "artifact"));
+
+			render(<SessionView sessionId="sess-1" />);
+
+			expect(useUiStore.getState().globalToasts.at(-1)).toMatchObject({ tone: "error", title: expect.stringContaining("other/report.html") });
+			expect(useUiStore.getState().workspaceFileOpenRequest).toBeNull();
+			expect(useUiStore.getState().inspectorSessions["sess-1"]?.view).toBe("summary");
+			expect(chatViewPostMock).not.toHaveBeenCalledWith("/api/v1/sessions/{sessionId}/preview", expect.anything());
 		} finally {
 			delete worker.artifactFiles;
 		}

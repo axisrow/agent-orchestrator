@@ -217,3 +217,26 @@ func TestReplayAfterStartStartsNoSecondPass(t *testing.T) {
 		t.Fatalf("replay run = %v, want the recorded pass %q", after.Run, recorded.ID)
 	}
 }
+
+func TestPlanRequiresCompletedApproval(t *testing.T) {
+	for _, tt := range []struct {
+		status    domain.ReviewRunStatus
+		wantStart bool
+	}{
+		{domain.ReviewRunFailed, false},
+		{domain.ReviewRunCancelled, false},
+		{domain.ReviewRunRunning, false},
+		{"", false},
+		{domain.ReviewRunComplete, true},
+		{domain.ReviewRunDelivered, true},
+	} {
+		t.Run("status="+string(tt.status), func(t *testing.T) {
+			run := approval(newSHA)
+			run.Status = tt.status
+			got := Plan(ModeAuto, []domain.PullRequest{openPR(newSHA)}, []domain.ReviewRun{run}, nil)[0]
+			if got.CanStart != tt.wantStart || got.AutoStart != tt.wantStart || (!tt.wantStart && got.Reason != QAReasonNotApproved) {
+				t.Fatalf("want start=%t, got %s", tt.wantStart, summary(got))
+			}
+		})
+	}
+}

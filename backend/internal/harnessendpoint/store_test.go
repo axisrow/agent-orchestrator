@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -483,4 +484,79 @@ func TestHostDefaultConfigDirPrecedence(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Test-only registry entries exercise the pure protocol foundation without
+// exposing custom Codex endpoints in the product or contacting a provider.
+func TestEndpointCatalogProtocolFoundation(t *testing.T) {
+	if _, ok := Lookup("codex"); ok {
+		t.Fatal("Codex endpoint must not be exposed until launch integration is complete")
+	}
+	codexSpec := Spec{AgentID: "codex", BaseURLEnv: "AO_CODEX_ENDPOINT_BASE_URL", KeyEnv: map[AuthStyle]string{AuthBearer: "AO_CODEX_ENDPOINT_API_KEY"}, DefaultAuthStyle: AuthBearer, ModelEnv: "AO_CODEX_ENDPOINT_MODEL", ModelsPath: "/models"}
+	specs["codex"] = codexSpec
+	t.Cleanup(func() { delete(specs, "codex") })
+	t.Run("versioned codex base and unchanged Claude behavior", func(t *testing.T) {
+		got, err := normalizeTarget(codexSpec, Profile{BaseURL: "https://fixture.invalid/v1", AuthStyle: AuthBearer})
+		if err != nil || got.BaseURL != "https://fixture.invalid/v1" {
+			t.Fatalf("Codex versioned base must be retained: %v", err)
+		}
+		if _, err := normalizeTarget(specs["claude-code"], Profile{BaseURL: "https://fixture.invalid/v1", AuthStyle: AuthBearer}); err == nil || err.Error() != "Remove the trailing /v1. Claude Code adds it automatically." {
+			t.Fatalf("Claude version validation changed: %v", err)
+		}
+		for _, url := range []string{"http://fixture.invalid/v1", "https://user@fixture.invalid/v1", "https://fixture.invalid/v1?key=x", "https://fixture.invalid/v1#fragment"} {
+			if _, err := normalizeTarget(codexSpec, Profile{BaseURL: url, AuthStyle: AuthBearer}); err == nil {
+				t.Fatal("accepted invalid endpoint URL")
+			}
+		}
+		if _, err := normalizeTarget(codexSpec, Profile{BaseURL: "https://fixture.invalid/v1", AuthStyle: AuthAPIKey}); err == nil {
+			t.Fatal("Codex must accept bearer only")
+		}
+	})
+	for _, tc := range []struct {
+		name, agent, base, path string
+		style                   AuthStyle
+		anthropic               bool
+	}{
+		{"codex versioned", "codex", "https://fixture.invalid/v1", "/v1/models", AuthBearer, false},
+		{"codex custom prefix", "codex", "https://fixture.invalid/gateway", "/gateway/models", AuthBearer, false},
+		{"claude bearer", "claude-code", "https://fixture.invalid/gateway", "/gateway/v1/models", AuthBearer, true},
+		{"claude api-key", "claude-code", "https://fixture.invalid", "/v1/models", AuthAPIKey, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requests := 0
+			const token = "test-only-fixture-token-not-a-credential"
+			s := &Store{client: &http.Client{Transport: inertRoundTripper(func(req *http.Request) (*http.Response, error) {
+				requests++
+				if req.Method != http.MethodGet || req.URL.Path != tc.path || req.Header.Get("Accept") != "application/json" || (req.Header.Get("anthropic-version") == "2023-06-01") != tc.anthropic {
+					t.Error("wrong protocol-specific catalog request")
+				}
+				if tc.style == AuthBearer {
+					if req.Header.Get("Authorization") != "Bearer "+token || req.Header.Get("x-api-key") != "" {
+						t.Error("wrong bearer-only fixture authentication")
+					}
+				} else if req.Header.Get("x-api-key") != token || req.Header.Get("Authorization") != "" {
+					t.Error("wrong header-only fixture authentication")
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"data":[{"id":"fixture-model"},{"id":"fixture-model"}]}`)), Header: make(http.Header)}, nil
+			})}}
+			ids, err := s.ListModels(t.Context(), tc.agent, Input{Profile: Profile{BaseURL: tc.base, AuthStyle: tc.style}, APIKey: token, StorageMode: CredentialModeSession})
+			if err != nil || requests != 1 || !slices.Equal(ids, []string{"fixture-model"}) {
+				t.Fatalf("inert discovery failed, requests=%d error=%v", requests, err)
+			}
+		})
+	}
+	t.Run("no listing never resolves key or transport", func(t *testing.T) {
+		disabled := codexSpec
+		disabled.AgentID = "no-catalog-fixture"
+		disabled.ModelsPath = ""
+		specs[disabled.AgentID] = disabled
+		t.Cleanup(func() { delete(specs, disabled.AgentID) })
+		s := &Store{client: &http.Client{Transport: inertRoundTripper(func(*http.Request) (*http.Response, error) {
+			t.Fatal("unavailable catalog contacted transport")
+			return nil, errors.New("unexpected request")
+		})}}
+		if _, err := s.ListModels(t.Context(), disabled.AgentID, Input{}); !errors.Is(err, ErrNoModelListing) {
+			t.Fatalf("expected no-catalog error, got %v", err)
+		}
+	})
 }

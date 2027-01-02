@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { EndpointInput, EndpointStatus } from "../../../../shared/host-snapshot";
 import { agentAccountProviderNames } from "../../../hooks/useAgentAccounts";
@@ -25,6 +25,51 @@ export function endpointOrigin(baseUrl: string | undefined): string {
 	} catch {
 		return value;
 	}
+}
+
+// Match the daemon's net/url RawPath check instead of accepting a repaired
+// WHATWG path. Unreserved and path-safe ASCII must not be percent-escaped;
+// other bytes need their canonical uppercase escape, without decoded CR/LF/TAB.
+function canonicalEndpointPath(path: string): boolean {
+	const safeByte = /^[A-Za-z0-9._~/:@&=+$,;\-]$/;
+	for (let i = 0; i < path.length; i++) {
+		if (safeByte.test(path[i])) continue;
+		if (path[i] !== "%" || !/^[0-9A-F]{2}$/.test(path.slice(i + 1, i + 3))) return false;
+		const decoded = String.fromCharCode(parseInt(path.slice(i + 1, i + 3), 16));
+		if (safeByte.test(decoded) || /[\r\n\t]/.test(decoded)) return false;
+		i += 2;
+	}
+	return true;
+}
+
+function validEndpointBaseUrl(value: string): boolean {
+	const baseUrl = value.trim();
+	if (!baseUrl || baseUrl.length > 2048 || /[?#\\\x00-\x1f\x7f]/.test(baseUrl)) return false;
+	// Check the raw authority/path before WHATWG repairs them. Go's endpoint
+	// validation parses the submitted URL, not the browser's canonical form.
+	const raw = /^https?:\/\/([^/@]+)(\/.*)?$/i.exec(baseUrl);
+	if (!raw || /%[0-7][0-9a-f]/i.test(raw[1])) return false;
+	const path = (raw[2] ?? "").replace(/\/+$/, "");
+	if (!canonicalEndpointPath(path) || path.endsWith("/v1")) return false;
+	let url: URL;
+	try {
+		url = new URL(baseUrl);
+	} catch {
+		return false;
+	}
+	if (!url.hostname || url.username || url.password || url.search || url.hash || url.port === "0") return false;
+	if (url.protocol === "https:") return true;
+	if (url.protocol !== "http:") return false;
+	const rawHost = raw[1].startsWith("[") ? raw[1].slice(0, raw[1].indexOf("]") + 1) : raw[1].split(":")[0];
+	const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+	// Go net.ParseIP does not accept WHATWG's abbreviated, octal, hex or
+	// integer IPv4 aliases. Compare the raw spelling before permitting HTTP.
+	if (rawHost.startsWith("[")) return host === "::1" || /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(host);
+	if (rawHost.toLowerCase() !== host) return false;
+	if (host === "localhost") return true;
+	const octets = host.split(".");
+	return octets.length === 4 && octets[0] === "127" &&
+		octets.every(octet => /^(?:0|[1-9]\d*)$/.test(octet) && Number(octet) <= 255);
 }
 
 const tiers = ["haiku", "sonnet", "opus", "subagent"] as const;
@@ -56,6 +101,8 @@ export function CustomEndpointMethod({ remote, onLogin }: { remote?: EndpointTar
 	const [message, setMessage] = useState("");
 	const [error, setError] = useState("");
 	const password = useRef<HTMLInputElement>(null);
+	const baseUrlErrorId = useId();
+	const [baseUrlTouched, setBaseUrlTouched] = useState(false);
 
 	function load(hostId: string, endpoint: EndpointStatus) {
 		const { baseUrl, authStyle, models, model, haiku, sonnet, opus, subagent, maxContextTokens, autoCompactWindow, effort, credentialMode } = endpoint;
@@ -78,6 +125,7 @@ export function CustomEndpointMethod({ remote, onLogin }: { remote?: EndpointTar
 	const nativeLogin = onLogin && <Button type="button" size="sm" variant="outline" disabled={busy} onClick={onLogin}>{t("endpoint.login")}</Button>;
 	if (!draft || !saved) return busy ? <p role="status">{t("common.loading")}</p> : <div><p role="alert">{error}</p>{nativeLogin}</div>;
 	const { hostId, endpoint } = saved;
+	const baseUrlInvalid = baseUrlTouched && !validEndpointBaseUrl(draft.baseUrl);
 	const models = [...new Set(ids.split(/[\s,]+/).filter(Boolean))];
 	const storageMode = draft.storageMode || "keychain";
 	// A kept key must be the one saved for this mode and origin. A session key
@@ -93,6 +141,10 @@ export function CustomEndpointMethod({ remote, onLogin }: { remote?: EndpointTar
 		if (busy) return;
 		setConfirm(false);
 		setMessage(""); setError("");
+		if (action !== "clear" && !validEndpointBaseUrl(draft.baseUrl)) {
+			setBaseUrlTouched(true);
+			return;
+		}
 		const apiKey = password.current?.value;
 		if (action !== "clear" && (!draft.baseUrl || (storageMode !== "hostEnv" && !keepKey && !apiKey))) {
 			setError(t("endpoint.enterKey")); return;
@@ -130,8 +182,11 @@ export function CustomEndpointMethod({ remote, onLogin }: { remote?: EndpointTar
 	const choices = models.map(value => ({ value, label: value }));
 	return <form className="space-y-3 rounded-lg border p-4 text-sm" autoComplete="off" onSubmit={event => {
 		event.preventDefault();
+		// Let the URL-specific inline explanation handle malformed origins first.
+		// Keep the browser constraints on every other field for a valid origin.
+		if (validEndpointBaseUrl(draft.baseUrl) && !event.currentTarget.reportValidity()) return;
 		void apply("save");
-	}}>
+	}} noValidate>
 		<div className="flex flex-wrap items-center justify-between gap-2">
 			<h3 className="font-medium">{t("endpoint.custom")}</h3>
 			{!endpoint.configured && nativeLogin}
@@ -147,10 +202,14 @@ export function CustomEndpointMethod({ remote, onLogin }: { remote?: EndpointTar
 		<fieldset disabled={busy || confirm} className="grid min-w-0 grid-cols-2 gap-3">
 			<label className={field + " col-span-2"}>{t("settings.gateway.baseUrl")}
 				<Input type="url" required spellCheck={false} autoCorrect="off" maxLength={2048} value={draft.baseUrl} placeholder={t("settings.gateway.baseUrlHint")}
+					aria-invalid={baseUrlInvalid ? true : undefined}
+					aria-describedby={baseUrlInvalid ? baseUrlErrorId : undefined}
+					onBlur={() => setBaseUrlTouched(true)}
 					onChange={event => {
 						if (endpointOrigin(event.target.value) !== endpointOrigin(draft.baseUrl) && password.current) password.current.value = "";
 						update({ baseUrl: event.target.value });
 					}} />
+				{baseUrlInvalid && <p id={baseUrlErrorId} role="alert" className="text-xs text-error">{t("endpoint.baseUrlInvalid")}</p>}
 			</label>
 			<label className={field}>{t("endpoint.key")}
 				<Input ref={password} type="password" autoComplete="new-password" spellCheck={false} required={!keepKey && storageMode !== "hostEnv"}

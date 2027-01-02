@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,6 +34,7 @@ var (
 	errTerminalHost        = errors.New("unexpected AO host or API version")
 	errTerminalSession     = errors.New("session not found on this host")
 	errTerminalTerminated  = errors.New("session is terminated")
+	errTerminalExited      = errors.New("agent process exited; session is preserved")
 	errTerminalMissing     = errors.New("session has no terminal")
 	errTerminalUnavailable = errors.New("terminal unavailable")
 	errTerminalFrame       = errors.New("invalid terminal frame")
@@ -41,11 +43,19 @@ var (
 // remoteTerminalRequest is the first stdin line. The command takes no
 // arguments, so an SSH account can allow it by its exact command line.
 type remoteTerminalRequest struct {
-	Session     string              `json:"session"`
-	Shell       string              `json:"shell,omitempty"`
-	ExpectHost  string              `json:"expectHost"`
-	Manual      *manualClaudeTarget `json:"manual,omitempty"`
-	Interactive *remoteInputTarget  `json:"interactive,omitempty"`
+	Session     string                  `json:"session"`
+	Shell       string                  `json:"shell,omitempty"`
+	ExpectHost  string                  `json:"expectHost"`
+	Manual      *manualClaudeTarget     `json:"manual,omitempty"`
+	Interactive *remoteInputTarget      `json:"interactive,omitempty"`
+	ShellInput  *remoteShellInputTarget `json:"shellInput,omitempty"`
+}
+
+// Distinct standalone input request carries only the verified public alias and
+// non-secret generation, never a runtime handle or arbitrary shell path.
+type remoteShellInputTarget struct {
+	Shell      string `json:"shell"`
+	Generation string `json:"generation"`
 }
 
 // A manual request omits Session so a legacy read-only relay rejects it.
@@ -115,6 +125,13 @@ func (c *commandContext) dialTerminalMux(ctx context.Context, request remoteTerm
 			opts.HTTPHeader.Set(k, v)
 		}
 	}
+	if target := request.ShellInput; target != nil {
+		address = fmt.Sprintf("ws://%s:%d/internal/ssh-shell/input-mux", config.LoopbackHost, port)
+		for k, v := range sshShellHeaders(request.ExpectHost) {
+			opts.HTTPHeader.Set(k, v)
+		}
+		opts.HTTPHeader.Set("X-AO-Shell-Generation", target.Generation)
+	}
 	if target := request.Interactive; target != nil {
 		address = fmt.Sprintf("ws://%s:%d/internal/ssh-input/%s/mux", config.LoopbackHost, port, url.PathEscape(target.Session))
 		opts.HTTPHeader.Set("X-AO-Terminal-Generation", target.Generation)
@@ -175,8 +192,18 @@ func validTerminalSession(id string) bool {
 // terminalHandle resolves the caller's session on this daemon. Only the daemon
 // maps a session to its runtime handle, and only a live session has one to show.
 func terminalHandle(ctx context.Context, request remoteTerminalRequest, read localRead) (string, error) {
+	if target := request.ShellInput; target != nil {
+		if request.Shell != "" || request.Manual != nil || request.Interactive != nil || request.ExpectHost == "" || request.Session != target.Shell || target.Shell != sshShellAlias(request.ExpectHost) || !domain.ValidStandaloneShellInputGeneration(target.Generation) {
+			return "", errTerminalRequest
+		}
+		shell := sshShellSnapshot(ctx, request.ExpectHost, read)
+		if shell == nil || shell.ID != target.Shell || shell.InputGeneration != target.Generation {
+			return "", errTerminalUnavailable
+		}
+		return os.Getenv("AO_QA_SHELL_HANDLE"), nil
+	}
 	if request.Shell != "" {
-		if request.Shell != sshShellAlias(request.ExpectHost) || request.Session != request.Shell || request.Manual != nil || request.Interactive != nil || request.ExpectHost == "" {
+		if request.Shell != sshShellAlias(request.ExpectHost) || request.Session != request.Shell || request.Manual != nil || request.Interactive != nil || request.ShellInput != nil || request.ExpectHost == "" {
 			return "", errTerminalRequest
 		}
 		if !sshShellAvailable(ctx, request.ExpectHost, read) {
@@ -241,8 +268,10 @@ func terminalHandle(ctx context.Context, request remoteTerminalRequest, read loc
 	switch {
 	case session.ID != request.Session:
 		return "", errTerminalSession
-	case session.IsTerminated || session.Activity.State == "exited":
+	case session.IsTerminated:
 		return "", errTerminalTerminated
+	case session.Activity.State == "exited":
+		return "", errTerminalExited
 	case session.TerminalHandleID == "" || strings.HasPrefix(session.Generation, domain.ManualClaudeLaunchPrefix):
 		// Login screens must not leak to accounts granted only ordinary viewing.
 		return "", errTerminalMissing
@@ -256,6 +285,12 @@ func terminalHandle(ctx context.Context, request remoteTerminalRequest, read loc
 // relayTerminal streams one session's terminal as newline-delimited mux
 // frames. Only explicitly granted, daemon-bound terminals receive input.
 func relayTerminal(ctx context.Context, in io.Reader, out *bufio.Writer, request remoteTerminalRequest, read localRead, dial func(context.Context) (muxConn, error)) error {
+	if request.ShellInput != nil {
+		if request.Session != "" || request.Shell != "" || request.Manual != nil || request.Interactive != nil {
+			return errTerminalRequest
+		}
+		request.Session = request.ShellInput.Shell
+	}
 	if request.Shell != "" {
 		if request.Session != "" || request.Manual != nil || request.Interactive != nil || request.Shell != sshShellAlias(request.ExpectHost) {
 			return errTerminalRequest
@@ -283,7 +318,7 @@ func relayTerminal(ctx context.Context, in io.Reader, out *bufio.Writer, request
 			defer cancel()
 			// Do not consume caller input until the daemon has accepted the
 			// generation. An early EOF must not mask a launch refusal.
-			bound := request.Manual != nil || request.Interactive != nil
+			bound := request.Manual != nil || request.Interactive != nil || request.ShellInput != nil
 			if bound {
 				first, readErr := conn.Read(ctx)
 				if readErr != nil {
@@ -295,7 +330,8 @@ func relayTerminal(ctx context.Context, in io.Reader, out *bufio.Writer, request
 				}
 				if first.Ch != "system" || first.Type != "ready" ||
 					(request.Manual != nil && (!strings.HasPrefix(first.Generation, domain.ManualClaudeLaunchPrefix) || (!request.Manual.Start && first.Generation != request.Manual.Generation))) ||
-					(request.Interactive != nil && first.Generation != request.Interactive.Generation) {
+					(request.Interactive != nil && first.Generation != request.Interactive.Generation) ||
+					(request.ShellInput != nil && first.Generation != request.ShellInput.Generation) {
 					return errTerminalFrame
 				}
 				if err := writeTerminalFrame(out, first); err != nil {
@@ -304,7 +340,7 @@ func relayTerminal(ctx context.Context, in io.Reader, out *bufio.Writer, request
 			}
 			go func() {
 				defer cancel()
-				_ = sendTerminalFrames(ctx, in, conn, request.Session, handle, bound)
+				_ = sendTerminalFramesWithPolicy(ctx, in, conn, request.Session, handle, bound, request.ShellInput != nil)
 			}()
 			return writeTerminalFrames(ctx, out, conn, request.Session, handle, bound)
 		}
@@ -320,7 +356,7 @@ func relayTerminal(ctx context.Context, in io.Reader, out *bufio.Writer, request
 }
 
 func terminalCause(err error) error {
-	for _, known := range []error{errTerminalRequest, errTerminalHost, errTerminalSession, errTerminalTerminated, errTerminalMissing} {
+	for _, known := range []error{errTerminalRequest, errTerminalHost, errTerminalSession, errTerminalTerminated, errTerminalExited, errTerminalMissing} {
 		if errors.Is(err, known) {
 			return known
 		}
@@ -378,7 +414,7 @@ func writeTerminalFrames(ctx context.Context, out *bufio.Writer, conn muxConn, s
 	return nil
 }
 
-func sendTerminalFrames(ctx context.Context, in io.Reader, conn muxConn, session, handle string, manual bool) error {
+func sendTerminalFramesWithPolicy(ctx context.Context, in io.Reader, conn muxConn, session, handle string, manual, shellInput bool) error {
 	scanner := bufio.NewScanner(in)
 	scanner.Buffer(make([]byte, 4096), terminalLineLimit)
 	opened := false
@@ -389,6 +425,18 @@ func sendTerminalFrames(ctx context.Context, in io.Reader, conn muxConn, session
 		}
 		if frame == nil {
 			continue
+		}
+		if shellInput && frame.Ch == "terminal" {
+			if frame.Type == "resize" {
+				continue
+			}
+			if frame.Type == "data" {
+				raw, err := base64.StdEncoding.DecodeString(frame.Data)
+				if err != nil || len(raw) == 0 {
+					continue
+				}
+			}
+			frame.Cols, frame.Rows, frame.Force = 0, 0, false
 		}
 		if err := conn.Write(ctx, *frame); err != nil {
 			return err
