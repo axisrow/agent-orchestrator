@@ -94,6 +94,12 @@ jobs:
             required=true
           fi
           echo "required=$required" >> "$GITHUB_OUTPUT"
+          git diff --name-only HEAD^1 HEAD -- internal/adapters/runtime/tmux/fake_tui_test.go > "$RUNNER_TEMP/fake-tui-paths"
+          fake_tui=false
+          if [ -s "$RUNNER_TEMP/fake-tui-paths" ]; then
+            fake_tui=true
+          fi
+          echo "fake_tui=$fake_tui" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-node@v4
         if: matrix.shard == 0 && steps.native-context-scope.outputs.required == 'true'
@@ -103,6 +109,8 @@ jobs:
       - name: Verify native context exclusive create with bundled tmux
         if: matrix.shard == 0 && steps.native-context-scope.outputs.required == 'true'
         shell: bash
+        env:
+          VERIFY_FAKE_TUI: ${{ steps.native-context-scope.outputs.fake_tui }}
         run: |
           set -euo pipefail
           # Reuse the packaging build and checksum/version validation; no npm
@@ -115,6 +123,19 @@ jobs:
           actual=$(tmux -V)
           echo "Native context test using $actual"
           test "$actual" = "$expected"
+          if [ "$VERIFY_FAKE_TUI" = true ]; then
+            fake_receipt="$RUNNER_TEMP/fake-tui-tmux.json"
+            go test -race -count=1 -timeout=5m -json -run '^(TestSendMessageDeliversMultilinePromptToFakeAgentTerminal|TestSendMessageLegacyKeystrokesReachNonBracketedTerminal)$' ./internal/adapters/runtime/tmux | tee "$fake_receipt"
+            jq -s -e '
+              . as $rows |
+              ["TestSendMessageDeliversMultilinePromptToFakeAgentTerminal",
+               "TestSendMessageDeliversMultilinePromptToFakeAgentTerminal/codex",
+               "TestSendMessageDeliversMultilinePromptToFakeAgentTerminal/claude",
+               "TestSendMessageLegacyKeystrokesReachNonBracketedTerminal"] as $required |
+              all($required[]; . as $test | any($rows[]; .Action == "pass" and .Test == $test)) and
+              all($rows[]; .Action != "skip" or ((.Test // "") | test("^(TestSendMessageDeliversMultilinePromptToFakeAgentTerminal|TestSendMessageLegacyKeystrokesReachNonBracketedTerminal)(/|$)") | not))
+            ' "$fake_receipt"
+          fi
           receipt="$RUNNER_TEMP/native-context-tmux.json"
           AO_REQUIRE_NATIVE_CONTEXT_TMUX=1 go test -race -count=1 -timeout=5m -json -run '^TestNativeContextExclusiveCreateTmuxIntegration$' ./internal/adapters/runtime/tmux | tee "$receipt"
           # Go exits zero for skipped/no-match tests. Require the exact case
