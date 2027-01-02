@@ -85,8 +85,25 @@ func TestTelemetryIncrementalVacuumUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	after := pages()
-	if reclaimed := before - after; reclaimed <= 0 || reclaimed > 256 {
-		t.Fatalf("reclaimed %d pages, want 1..256", reclaimed)
+	freeAfter, err := s.FreelistCount(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	freed := free - freeAfter
+	if freed <= 0 || freed > 256 {
+		t.Fatalf("reclaimed %d freelist pages, want 1..256", freed)
+	}
+	// SQLite incremental vacuum limits free pages, not pointer-map pages
+	// that become unnecessary as the file shrinks (incrVacuumStep).
+	// At 4096 bytes/page, even with 255 reserved bytes, consecutive
+	// pointer-map pages are over 256 pages apart. This fixture is also
+	// below the 1 GiB pending-byte page. At most one extra page may vanish.
+	var pageSize int64
+	if err := db.QueryRow(`PRAGMA page_size`).Scan(&pageSize); err != nil || pageSize != 4096 || before >= (1<<30)/pageSize {
+		t.Fatalf("unexpected vacuum fixture page geometry: size=%d pages=%d err=%v", pageSize, before, err)
+	}
+	if reclaimed := before - after; reclaimed < freed || reclaimed > freed+1 {
+		t.Fatalf("reclaimed %d physical pages for %d free pages, want at most one pointer-map page extra", reclaimed, freed)
 	}
 	bytesAfter := fileSize()
 	if bytesAfter >= bytesBefore {

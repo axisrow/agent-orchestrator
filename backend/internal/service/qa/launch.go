@@ -2,12 +2,15 @@ package qa
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/cdc"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	qacore "github.com/aoagents/agent-orchestrator/backend/internal/qa"
@@ -157,9 +160,11 @@ func shortSHA(sha string) string {
 	return sha
 }
 
-// SessionLister lists every session. *sqlite.Store satisfies it.
+// SessionLister reads current worker and PR facts. *sqlite.Store satisfies it.
 type SessionLister interface {
 	ListAllSessions(ctx context.Context) ([]domain.SessionRecord, error)
+	GetSession(ctx context.Context, id domain.SessionID) (domain.SessionRecord, bool, error)
+	ListPRsBySession(ctx context.Context, id domain.SessionID) ([]domain.PullRequest, error)
 }
 
 // Triggerer reconciles orphaned passes and starts a pass for a worker.
@@ -169,14 +174,26 @@ type Triggerer interface {
 	Trigger(ctx context.Context, workerID domain.SessionID, prURL string, source domain.ReviewTriggerSource) (TriggerResult, error)
 }
 
-// Coordinator starts the passes auto mode owes: one per PR head whose current
-// commit the review approved.
+const maxPendingQAWakes = 512
+
+type qaWake struct {
+	worker domain.SessionID
+	prURL  string
+}
+
+// Coordinator starts the passes auto mode owes: one per eligible current PR
+// head. Committed CDC events are wake hints, never authorization or head proof.
 type Coordinator struct {
 	sessions SessionLister
 	modes    ModeResolver
 	svc      Triggerer
 	logger   *slog.Logger
 	interval time.Duration
+
+	wake     chan struct{}
+	wakeMu   sync.Mutex
+	pending  map[qaWake]struct{}
+	overflow bool
 }
 
 // NewCoordinator constructs the auto mode coordinator.
@@ -184,12 +201,79 @@ func NewCoordinator(sessions SessionLister, modes ModeResolver, svc Triggerer, l
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Coordinator{sessions: sessions, modes: modes, svc: svc, logger: logger, interval: DefaultSweepInterval}
+	return &Coordinator{
+		sessions: sessions, modes: modes, svc: svc, logger: logger, interval: DefaultSweepInterval,
+		wake: make(chan struct{}, 1), pending: make(map[qaWake]struct{}),
+	}
+}
+
+// Observe coalesces committed PR and review updates into a bounded wake queue.
+// The broadcaster invokes this synchronously: no I/O, launch or blocking send
+// is allowed here. The coordinator rereads durable worker and PR state.
+func (c *Coordinator) Observe(event cdc.Event) {
+	if event.Seq <= 0 || event.SessionID == "" || len(event.Payload) > 4096 {
+		return
+	}
+	var payload struct {
+		URL string `json:"url"`
+		PR  string `json:"pr"`
+	}
+	switch event.Type {
+	case cdc.EventPRCreated, cdc.EventPRUpdated, cdc.EventPRSessionChanged, cdc.EventReviewRunUpdated:
+		if json.Unmarshal(event.Payload, &payload) != nil {
+			return
+		}
+	default:
+		return
+	}
+	prURL := payload.URL
+	if event.Type == cdc.EventReviewRunUpdated {
+		prURL = payload.PR
+	}
+	if strings.TrimSpace(prURL) == "" {
+		return
+	}
+	key := qaWake{worker: domain.SessionID(event.SessionID), prURL: prURL}
+	c.wakeMu.Lock()
+	if _, exists := c.pending[key]; !exists {
+		if len(c.pending) < maxPendingQAWakes {
+			c.pending[key] = struct{}{}
+		} else {
+			// A full queue falls back to one existing recovery sweep, which
+			// now names every PR explicitly. No event storm starts goroutines.
+			c.overflow = true
+		}
+	}
+	c.wakeMu.Unlock()
+	select {
+	case c.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (c *Coordinator) autoWorker(ctx context.Context, session domain.SessionRecord) bool {
+	return !session.IsTerminated && session.Kind == domain.KindWorker && c.modes.QAMode(ctx, session) == qacore.ModeAuto
+}
+
+func (c *Coordinator) trigger(ctx context.Context, worker domain.SessionID, prURL, wakeSource string) {
+	if ctx.Err() != nil {
+		return
+	}
+	res, err := c.svc.Trigger(ctx, worker, prURL, domain.ReviewTriggerAuto)
+	if err != nil {
+		if !errors.Is(err, ErrQAGateClosed) && !errors.Is(err, ErrQAUnavailable) && !errors.Is(err, ErrQANotFound) {
+			c.logger.Warn("qa: automatic pass failed to start", "session", worker, "err", err)
+		}
+		return
+	}
+	if res.Created {
+		c.logger.Info("qa: automatic pass started", "source", wakeSource, "session", worker, "run_id", res.Run.ID, "head", res.Run.TargetSHA)
+	}
 }
 
 // Sweep first ends the passes their QA sessions can no longer report on,
-// then evaluates every live worker in auto mode. A closed gate is the normal
-// outcome for most of them; only an unexpected failure is logged.
+// then evaluates every live worker in auto mode. Explicit PR targets ensure
+// recovery also covers workers with multiple PRs.
 func (c *Coordinator) Sweep(ctx context.Context) error {
 	if err := c.svc.ReconcileOrphans(ctx); err != nil {
 		return err
@@ -199,18 +283,59 @@ func (c *Coordinator) Sweep(ctx context.Context) error {
 		return err
 	}
 	for _, session := range sessions {
-		if session.IsTerminated || session.Kind != domain.KindWorker || c.modes.QAMode(ctx, session) != qacore.ModeAuto {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !c.autoWorker(ctx, session) {
 			continue
 		}
-		if _, err := c.svc.Trigger(ctx, session.ID, "", domain.ReviewTriggerAuto); err != nil &&
-			!errors.Is(err, ErrQAGateClosed) && !errors.Is(err, ErrQAUnavailable) {
-			c.logger.Warn("qa: automatic pass failed to start", "session", session.ID, "err", err)
+		prs, err := c.sessions.ListPRsBySession(ctx, session.ID)
+		if err != nil {
+			c.logger.Warn("qa: list pull requests for recovery failed", "session", session.ID, "err", err)
+			continue
+		}
+		for _, pr := range prs {
+			if pr.URL != "" {
+				c.trigger(ctx, session.ID, pr.URL, "recovery")
+			}
 		}
 	}
 	return nil
 }
 
-// Start sweeps on the configured cadence until ctx is cancelled.
+func (c *Coordinator) runWakes(ctx context.Context) {
+	c.wakeMu.Lock()
+	pending, overflow := c.pending, c.overflow
+	c.pending, c.overflow = make(map[qaWake]struct{}), false
+	c.wakeMu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
+	if overflow {
+		if err := c.Sweep(ctx); err != nil {
+			c.logger.Error("qa: overflow recovery sweep failed", "err", err)
+		}
+		return
+	}
+	for key := range pending {
+		if ctx.Err() != nil {
+			return
+		}
+		worker, ok, err := c.sessions.GetSession(ctx, key.worker)
+		if err != nil {
+			c.logger.Warn("qa: wake worker lookup failed", "session", key.worker, "err", err)
+			continue
+		}
+		if ok && c.autoWorker(ctx, worker) {
+			// Trigger checks the current immutable head, mode and one-run
+			// admission. The event's head/verdict are never trusted.
+			c.trigger(ctx, key.worker, key.prURL, "cdc")
+		}
+	}
+}
+
+// Start consumes event wakes immediately and retains the existing recovery
+// cadence until ctx is cancelled. Only this loop launches automatic passes.
 func (c *Coordinator) Start(ctx context.Context) <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
@@ -221,6 +346,8 @@ func (c *Coordinator) Start(ctx context.Context) <-chan struct{} {
 			select {
 			case <-ctx.Done():
 				return
+			case <-c.wake:
+				c.runWakes(ctx)
 			case <-ticker.C:
 				if err := c.Sweep(ctx); err != nil {
 					c.logger.Error("qa: sweep failed", "err", err)

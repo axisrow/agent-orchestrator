@@ -259,7 +259,7 @@ func TestQARealDaemonOffline(t *testing.T) {
 	d.mustCall("PATCH", "/settings/session-interface", http.StatusOK, map[string]any{"defaultSessionMode": "chat"}, nil)
 	ctx := context.Background()
 	// The actual daemon and actual launcher own session creation. The store is
-	// only used to inject the unavailable external SCM/review facts.
+	// only used to inject synthetic external SCM facts. No approval is seeded.
 	st, err := sqlite.Open(dataDir)
 	if err != nil {
 		t.Fatal(err)
@@ -280,7 +280,7 @@ func TestQARealDaemonOffline(t *testing.T) {
 		worker                  domain.SessionRecord
 		project, pr, base, head string
 	}
-	makeFixture := func(mode string) fixture {
+	makeFixture := func(mode string, draft bool) fixture {
 		t.Helper()
 		project := seedProject(t, d, "qa-"+mode)
 		d.mustCall("PUT", "/projects/"+project+"/config", http.StatusOK, map[string]any{"config": map[string]any{"qaMode": mode, "worker": map[string]any{"agent": "opencode-v2"}, "orchestrator": map[string]any{"agent": "opencode-v2"}}}, nil)
@@ -300,26 +300,64 @@ func TestQARealDaemonOffline(t *testing.T) {
 		runGit(ws, "add", "qa-fixture.txt")
 		runGit(ws, "commit", "-m", "test fixture only")
 		head := runGit(ws, "rev-parse", "HEAD")
-		url := "https://github.com/example-invalid/qa-fixture/pull/1"
+		number := 1
 		if mode == "auto" {
-			url = "https://github.com/example-invalid/qa-fixture/pull/2"
+			number = 2
 		}
+		url := fmt.Sprintf("https://github.com/example-invalid/qa-fixture/pull/%d", number)
 		now := time.Now().UTC()
-		pr := domain.PullRequest{URL: url, SessionID: worker.ID, Number: 1, Title: "Synthetic local QA test", HeadSHA: head, BaseSHA: base, SourceBranch: worker.Metadata.Branch, TargetBranch: "main"}
+		pr := domain.PullRequest{
+			URL: url, SessionID: worker.ID, Number: number, Title: "Synthetic local QA test",
+			HeadSHA: head, BaseSHA: base, SourceBranch: worker.Metadata.Branch, TargetBranch: "main",
+			Provider: "github", Host: "github.com", Repo: "example-invalid/qa-fixture", ProviderID: fmt.Sprintf("%d", 100000+number),
+			Draft: draft, CI: domain.CIPending, Review: domain.ReviewRequired, Mergeability: domain.MergeBlocked,
+			UpdatedAt: now, ObservedAt: now,
+		}
 		if err := injectQAObservation(ctx, func() error {
 			return st.WriteSCMObservation(ctx, pr, nil, nil, nil, nil, ports.ReviewWritePreserve)
 		}); err != nil {
 			t.Fatal(err)
 		}
-		rv := domain.Review{ID: "qa-review-" + string(worker.ID), SessionID: worker.ID, ProjectID: worker.ProjectID, Harness: domain.ReviewerClaudeCode, CreatedAt: now, UpdatedAt: now}
-		if err := st.UpsertReview(ctx, rv); err != nil {
-			t.Fatal(err)
-		}
-		rr := domain.ReviewRun{ID: "approved-" + string(worker.ID), ReviewID: rv.ID, SessionID: worker.ID, Harness: domain.ReviewerClaudeCode, PRURL: url, TargetSHA: head, Status: domain.ReviewRunComplete, Verdict: domain.VerdictApproved, CreatedAt: now}
-		if err := st.InsertReviewRun(ctx, rr); err != nil {
+		if err := injectQAObservation(ctx, func() error { return st.TouchPRSeen(ctx, url, now) }); err != nil {
 			t.Fatal(err)
 		}
 		return fixture{worker, project, url, base, head}
+	}
+	observe := func(f fixture, update func(*domain.PullRequest)) domain.PullRequest {
+		t.Helper()
+		prs, err := st.ListPRsBySession(ctx, f.worker.ID)
+		if err != nil || len(prs) != 1 || prs[0].URL != f.pr {
+			t.Fatalf("read fixture PR: %+v %v", prs, err)
+		}
+		pr := prs[0]
+		update(&pr)
+		now := time.Now().UTC()
+		pr.UpdatedAt, pr.ObservedAt = now, now
+		// Commit two equal observations, including the same Ready/head identity.
+		// A repeated observation must not reserve another QA pass.
+		for i := 0; i < 2; i++ {
+			if err := injectQAObservation(ctx, func() error {
+				return st.WriteSCMObservation(ctx, pr, nil, nil, nil, nil, ports.ReviewWritePreserve)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := injectQAObservation(ctx, func() error { return st.TouchPRSeen(ctx, pr.URL, now) }); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return pr
+	}
+	checkNoApproval := func(f fixture, head string) {
+		t.Helper()
+		runs, err := st.ListReviewRunsBySession(ctx, f.worker.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, run := range runs {
+			if run.PRURL == f.pr && run.TargetSHA == head && run.Status == domain.ReviewRunComplete && run.Verdict == domain.VerdictApproved {
+				t.Fatalf("QA fixture must not have a prior approval for %s", head)
+			}
+		}
 	}
 	cli := func(workingDir, report string, args ...string) (string, error) {
 		cmd := exec.Command(buildDaemon(t), args...)
@@ -335,42 +373,54 @@ func TestQARealDaemonOffline(t *testing.T) {
 		d.mustCall("GET", "/sessions/"+string(f.worker.ID)+"/qa", http.StatusOK, nil, &res)
 		return res
 	}
-	checkLinked := func(f fixture, expectedHead string) domain.QARun {
+	checkLinked := func(f fixture, expectedHead string, expectedRuns int) domain.QARun {
 		t.Helper()
 		res := list(f)
-		if len(res.Runs) != 1 || res.Runs[0].TargetSHA != expectedHead || res.Runs[0].QASessionID == "" {
-			t.Fatalf("missing single exact run/link: %+v\n%s", res, d.tailLog())
+		var exact domain.QARun
+		matches := 0
+		for _, run := range res.Runs {
+			if run.TargetSHA == expectedHead {
+				exact = run
+				matches++
+			}
 		}
-		qa, ok, err := st.GetSession(ctx, res.Runs[0].QASessionID)
+		if len(res.Runs) != expectedRuns || matches != 1 || exact.QASessionID == "" {
+			t.Fatalf("missing single exact run/link for %s: %+v\n%s", expectedHead, res, d.tailLog())
+		}
+		qa, ok, err := st.GetSession(ctx, exact.QASessionID)
 		if err != nil || !ok || qa.ID == f.worker.ID || !qa.ReviewOnly || qa.AutoReviewEnabled || qa.Metadata.WorkspacePath == "" || qa.Metadata.WorkspacePath == f.worker.Metadata.WorkspacePath {
 			t.Fatalf("invalid QA worker record: %+v %v %v", qa, ok, err)
 		}
 		deadline := time.Now().Add(20 * time.Second)
 		for time.Now().Before(deadline) {
 			data, _ := os.ReadFile(callsPath)
-			if strings.Contains(string(data), qa.Metadata.WorkspacePath) && strings.Contains(string(data), res.Runs[0].ID) && strings.Contains(string(data), expectedHead) {
-				t.Logf("actual QA ACP prompt and worktree: %s at %s", qa.ID, expectedHead)
-				return res.Runs[0]
+			for _, line := range strings.Split(string(data), "\n") {
+				if strings.Contains(line, qa.Metadata.WorkspacePath) && strings.Contains(line, exact.ID) && strings.Contains(line, expectedHead) {
+					t.Logf("actual QA ACP prompt and worktree: %s at %s", qa.ID, expectedHead)
+					return exact
+				}
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
 		t.Fatalf("QA provider never received exact prompt: %s\n%s", qa.ID, d.tailLog())
 		return domain.QARun{}
 	}
-	manual := makeFixture("manual")
-	if res := list(manual); len(res.Runs) != 0 || res.Mode != "manual" {
-		t.Fatalf("manual fixture unexpectedly started: %+v", res)
+	manual := makeFixture("manual", false)
+	checkNoApproval(manual, manual.head)
+	if res := list(manual); len(res.Runs) != 0 || res.Mode != "manual" || len(res.PRs) != 1 || !res.PRs[0].CanStart {
+		t.Fatalf("manual fixture should be eligible without approval but not started: %+v", res)
 	}
 	out, err := cli(manual.worker.Metadata.WorkspacePath, "", "qa", "trigger", string(manual.worker.ID))
 	if err != nil || !strings.Contains(out, "started QA pass") {
 		t.Fatalf("real CLI trigger: %v\n%s\n%s", err, out, d.tailLog())
 	}
-	mrun := checkLinked(manual, manual.head)
+	mrun := checkLinked(manual, manual.head, 1)
 	out, err = cli(manual.worker.Metadata.WorkspacePath, "", "qa", "trigger", string(manual.worker.ID))
 	if err != nil || !strings.Contains(out, "already holds") {
 		t.Fatalf("duplicate CLI trigger: %v %s", err, out)
 	}
-	checkLinked(manual, manual.head)
+	checkLinked(manual, manual.head, 1)
+	checkNoApproval(manual, manual.head)
 	qa, _, _ := st.GetSession(ctx, mrun.QASessionID)
 	ws := qa.Metadata.WorkspacePath
 	runGit(ws, "checkout", "--detach", manual.base)
@@ -393,32 +443,109 @@ func TestQARealDaemonOffline(t *testing.T) {
 		t.Fatalf("PASS not durable: %+v", res)
 	}
 	t.Log("manual spawn, exact SHA reject/accept, duplicate pass: PASS")
-	auto := makeFixture("auto")
-	// Coordinator cadence is one minute; a started launch receives its own
-	// ordinary 60-second daemon request budget rather than subtracting the sweep
-	// wait. Distinguish no auto trigger, a failed launch, and a stuck launch.
-	deadline := time.Now().Add(75 * time.Second)
-	var seen string
-	for time.Now().Before(deadline) {
-		res := list(auto)
-		if len(res.Runs) > 0 {
-			r := res.Runs[0]
-			if seen == "" {
-				seen = r.ID
-				deadline = r.CreatedAt.Add(60 * time.Second)
-				t.Logf("auto coordinator reserved pass %s at %s", r.ID, r.CreatedAt)
-			}
-			if r.QASessionID != "" || r.Status != domain.ReviewRunRunning {
-				break
-			}
-		}
-		time.Sleep(250 * time.Millisecond)
+	auto := makeFixture("auto", true)
+	checkNoApproval(auto, auto.head)
+	if res := list(auto); len(res.Runs) != 0 || len(res.PRs) != 1 || res.PRs[0].CanStart || res.PRs[0].Reason != "ineligible" {
+		t.Fatalf("draft fixture must not be eligible or started: %+v", res)
 	}
-	arun := checkLinked(auto, auto.head)
+	out, err = cli(auto.worker.Metadata.WorkspacePath, "", "qa", "trigger", string(auto.worker.ID))
+	if err == nil || !strings.Contains(out, "QA_GATE_CLOSED") || !strings.Contains(out, "ineligible") {
+		t.Fatalf("draft trigger was not refused: %v %s", err, out)
+	}
+	// The provider marks the same head Ready. Do not commit/push again or
+	// fabricate a review/CI event. A real daemon must admit QA on this exact H.
+	ready := observe(auto, func(pr *domain.PullRequest) { pr.Draft = false })
+	if ready.HeadSHA != auto.head {
+		t.Fatalf("Ready observation unexpectedly changed head: %s", ready.HeadSHA)
+	}
+	waitAuto := func(f fixture, head string, count int) domain.QARun {
+		t.Helper()
+		// The minute sweep remains a recovery path. This test proves actual QA
+		// admission and deduplication, not causality of a particular wake source.
+		deadline := time.Now().Add(75 * time.Second)
+		var seen string
+		for time.Now().Before(deadline) {
+			res := list(f)
+			for _, run := range res.Runs {
+				if run.TargetSHA != head {
+					continue
+				}
+				if seen == "" {
+					seen = run.ID
+					deadline = run.CreatedAt.Add(60 * time.Second)
+					t.Logf("auto coordinator reserved pass %s at %s", run.ID, run.CreatedAt)
+				}
+				if run.QASessionID != "" || run.Status != domain.ReviewRunRunning {
+					return checkLinked(f, head, count)
+				}
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
+		return checkLinked(f, head, count)
+	}
+	arun := waitAuto(auto, auto.head, 1)
 	if arun.TriggerSource != domain.ReviewTriggerAuto {
 		t.Fatalf("auto trigger source %s", arun.TriggerSource)
 	}
-	t.Log("auto launch exactly one by real coordinator: PASS")
+	checkNoApproval(auto, auto.head)
+	out, err = cli(auto.worker.Metadata.WorkspacePath, "", "qa", "trigger", string(auto.worker.ID))
+	if err != nil || !strings.Contains(out, "already holds") {
+		t.Fatalf("duplicate Ready QA trigger: %v %s", err, out)
+	}
+	checkLinked(auto, auto.head, 1)
+	t.Log("Draft to Ready same head; actual auto QA without approval; one linked pass: PASS")
+
+	// H2 is a real second local commit. A known eligible PR with failed CI and
+	// changes requested is still eligible for independent QA, not for merge.
+	aws := auto.worker.Metadata.WorkspacePath
+	if err := os.WriteFile(filepath.Join(aws, "qa-fixture.txt"), []byte("synthetic acceptance fixture head two\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(aws, "add", "qa-fixture.txt")
+	runGit(aws, "commit", "-m", "second synthetic fixture head")
+	h2 := runGit(aws, "rev-parse", "HEAD")
+	if h2 == auto.head {
+		t.Fatal("second fixture head did not change")
+	}
+	observe(auto, func(pr *domain.PullRequest) {
+		pr.HeadSHA, pr.CI, pr.Review, pr.Mergeability = h2, domain.CIFailing, domain.ReviewChangesRequest, domain.MergeUnstable
+	})
+	h2run := waitAuto(auto, h2, 2)
+	if h2run.ID == arun.ID || h2run.TriggerSource != domain.ReviewTriggerAuto {
+		t.Fatalf("new head did not receive its own automatic QA pass: %+v", h2run)
+	}
+	checkNoApproval(auto, h2)
+	res := list(auto)
+	stale := false
+	for _, run := range res.Runs {
+		if run.ID == arun.ID && run.TargetSHA == auto.head && run.Status == domain.ReviewRunFailed && run.FailureReason == "superseded by a newer commit" {
+			stale = true
+		}
+	}
+	if !stale {
+		t.Fatalf("old QA not marked superseded: %+v", res)
+	}
+	// Exercise the actual daemon submit route directly. A valid synthetic
+	// report for H1 cannot update either H1 or H2 after H2 is observed.
+	var scenarios []domain.QAScenario
+	if err := json.Unmarshal([]byte(report), &scenarios); err != nil {
+		t.Fatal(err)
+	}
+	var rejected map[string]any
+	d.mustCall("POST", "/sessions/"+string(auto.worker.ID)+"/qa/submit", http.StatusConflict,
+		map[string]any{"runId": arun.ID, "prUrl": auto.pr, "targetSha": auto.head, "scenarios": scenarios}, &rejected)
+	if rejected["code"] != "QA_STALE" {
+		t.Fatalf("wrong stale report refusal: %+v", rejected)
+	}
+	current := checkLinked(auto, h2, 2)
+	if current.Verdict != "" {
+		t.Fatalf("rejected H1 report changed H2 verdict: %+v", current)
+	}
+	storedH1, ok, err := st.GetQARun(ctx, arun.ID)
+	if err != nil || !ok || storedH1.Status != domain.ReviewRunFailed || storedH1.FailureReason != "superseded by a newer commit" || storedH1.Verdict != "" {
+		t.Fatalf("rejected H1 report changed stale result: %+v %v %v", storedH1, ok, err)
+	}
+	t.Log("actual H2 QA independent of failed CI/changes requested; H1 stale report refused: PASS")
 	// Restart only this test daemon (killAllSessions avoids orphaned test provider
 	// processes). The completed manual report is durable; the active auto run must
 	// either remain linked or reconcile to a failure, never spawn a duplicate.
@@ -428,8 +555,22 @@ func TestQARealDaemonOffline(t *testing.T) {
 	if res := list(manual); len(res.Runs) != 1 || res.Runs[0].Verdict != domain.QAVerdictPassed {
 		t.Fatalf("PASS lost on daemon restart: %+v", res)
 	}
-	if res := list(auto); len(res.Runs) != 1 || res.Runs[0].ID != arun.ID {
-		t.Fatalf("auto run duplicated on restart: %+v", res)
+	// Historical and current pass identity survive this isolated restart.
+	// Reconcile may mark the interrupted H2 session failed, but auto never
+	// repeats an existing pass merely because its session ended.
+	checkAutoHistory := func() {
+		t.Helper()
+		res := list(auto)
+		seen := map[string]string{}
+		for _, run := range res.Runs {
+			seen[run.ID] = run.TargetSHA
+		}
+		if len(res.Runs) != 2 || seen[arun.ID] != auto.head || seen[h2run.ID] != h2 {
+			t.Fatalf("auto run identity duplicated or lost on restart: %+v", res)
+		}
 	}
-	t.Log("completed PASS persists across restart; auto run identity not duplicated: PASS")
+	checkAutoHistory()
+	observe(auto, func(pr *domain.PullRequest) { pr.CI = domain.CIPending })
+	checkAutoHistory()
+	t.Log("completed PASS persists across restart; H1/H2 auto run identities not duplicated: PASS")
 }
