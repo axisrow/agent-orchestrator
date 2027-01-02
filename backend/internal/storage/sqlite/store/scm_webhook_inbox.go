@@ -41,7 +41,7 @@ func (i *SCMWebhookInbox) transaction(ctx context.Context, fn func(*sql.Tx) erro
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err = fn(tx); err != nil {
+	if err := fn(tx); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -128,7 +128,7 @@ func (i *SCMWebhookInbox) Claim(ctx context.Context, lease time.Duration) (SCMWe
 		if err != nil {
 			return err
 		}
-		if err = json.Unmarshal([]byte(numbers), &r.Numbers); err != nil {
+		if err := json.Unmarshal([]byte(numbers), &r.Numbers); err != nil {
 			return err
 		}
 		result, err := tx.ExecContext(ctx, `UPDATE scm_webhook_inbox SET state='claimed',claim_token=?,lease_expires_at_ns=?

@@ -11,8 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aoagents/agent-orchestrator/backend/internal/service/scmwebhook"
 	_ "modernc.org/sqlite"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/service/scmwebhook"
 )
 
 func newWebhookFixture(t *testing.T, path string, migrate bool) (*Store, *SCMWebhookInbox) {

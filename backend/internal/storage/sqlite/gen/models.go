@@ -858,6 +858,22 @@ type ReviewRun struct {
 	PublishError      string
 }
 
+type ScmWebhookInbox struct {
+	Source           string
+	DeliveryID       string
+	RepositoryID     int64
+	Event            string
+	BodySha256       string
+	NumbersJson      string
+	HeadSha          string
+	Ref              string
+	State            string
+	ReceivedAtNs     int64
+	ClaimToken       sql.NullString
+	LeaseExpiresAtNs sql.NullInt64
+	ProcessedAtNs    sql.NullInt64
+}
+
 type Session struct {
 	ID                               domain.SessionID
 	ProjectID                        *domain.ProjectID
