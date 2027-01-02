@@ -555,7 +555,7 @@ type Manager struct {
 	// this set only de-duplicates scheduling across the failure hook and the
 	// sweep, and dies with the daemon (the sweep re-arms from the row).
 	launchRetryMu      sync.Mutex
-	launchRetryPending map[domain.SessionID]bool
+	launchRetryPending map[domain.SessionID]*launchRetryClaim
 	// launchRetryResume replaces the supervisor's resume call. Nil in
 	// production; tests stub it to drive the state machine deterministically.
 	launchRetryResume func(ctx context.Context, id domain.SessionID, attempt int) (RestoreResult, error)
@@ -1099,7 +1099,7 @@ func New(d Deps) *Manager {
 		taskPreparations:               make(map[domain.TaskPreparationToken]*taskPreparation),
 		taskNamingSlots:                make(chan struct{}, 4),
 		asyncChatSpawns:                make(map[domain.SessionID]*asyncChatSpawnRun),
-		launchRetryPending:             make(map[domain.SessionID]bool),
+		launchRetryPending:             make(map[domain.SessionID]*launchRetryClaim),
 		relaunchFailures:               make(map[domain.SessionID]struct{}),
 		taskPreparationTTL:             defaultTaskPreparationTTL,
 		openTranscriptFile:             os.Open,
@@ -3705,7 +3705,11 @@ func (m *Manager) ResumeAgentForProviderSwitch(ctx context.Context, id domain.Se
 // retries, including update stops that have no stale-binary failure marker.
 // operation labels the relaunch for failure logs and the restored telemetry
 // trigger (see restoreTrigger).
-func (m *Manager) resumeAgentWithOperation(ctx context.Context, id domain.SessionID, requireNativeHistory bool, operation string, explicitResume bool) (result RestoreResult, err error) {
+func (m *Manager) resumeAgentWithOperation(ctx context.Context, id domain.SessionID, requireNativeHistory bool, operation string, explicitResume bool) (RestoreResult, error) {
+	return m.resumeAgentWithOperationClaim(ctx, id, requireNativeHistory, operation, explicitResume, nil)
+}
+
+func (m *Manager) resumeAgentWithOperationClaim(ctx context.Context, id domain.SessionID, requireNativeHistory bool, operation string, explicitResume bool, claim *launchRetryClaim) (result RestoreResult, err error) {
 	defer func() {
 		if err == nil {
 			m.clearRelaunchFailure(id)
@@ -3721,6 +3725,11 @@ func (m *Manager) resumeAgentWithOperation(ctx context.Context, id domain.Sessio
 			m.endAgentResume(id)
 		}
 	}()
+	// Once resume admission is held, a manual resume that already cleared
+	// this episode cannot be followed by its obsolete automatic callback.
+	if claim != nil && !m.ownsLaunchAttempt(claim) {
+		return RestoreResult{}, context.Canceled
+	}
 	if active, err := m.hasActiveInterfaceTransition(ctx, id); err != nil {
 		return RestoreResult{}, fmt.Errorf("resume agent %s: interface transition: %w", id, err)
 	} else if active {
@@ -3734,6 +3743,10 @@ func (m *Manager) resumeAgentWithOperation(ctx context.Context, id domain.Sessio
 		return RestoreResult{}, fmt.Errorf("resume agent %s: %w", id, ErrNotFound)
 	}
 	if operation == "startup crash recovery" || operation == "launch retry" {
+		if claim != nil && rec.ProvisionAttempts != nil && rec.ProvisionAttempts.SourceLaunchID != "" &&
+			rec.ProvisionAttempts.SourceLaunchID != rec.Metadata.RuntimeLaunchID {
+			return RestoreResult{}, context.Canceled
+		}
 		if m.directRuntimeEvidenceUnproven(rec) {
 			return RestoreResult{}, errors.Join(ports.ErrPersistedSessionRuntimeUnproven, ports.ErrRuntimeProbeInconclusive)
 		}
@@ -4053,6 +4066,14 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 		)
 	}
 
+	passiveRetry, nativeRetry, err := codexAutomaticRetryPolicy(rec, operation, requireNativeHistory)
+	if err != nil {
+		return RestoreResult{}, err
+	}
+	if nativeRetry && forceFresh {
+		return RestoreResult{}, errCodexRetryNativeUnavailable
+	}
+
 	agent, ok := m.agents.Agent(rec.Harness)
 	if !ok {
 		return RestoreResult{}, relaunchFailed("agent adapter", fmt.Errorf("%s %s: no agent adapter for harness %q", operation, rec.ID, rec.Harness))
@@ -4112,6 +4133,14 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 			return RestoreResult{}, err
 		}
 	}
+	if nativeRetry {
+		ref := ports.SessionRef{ID: string(rec.ID), WorkspacePath: ws.Path,
+			Metadata: map[string]string{ports.MetadataKeyAgentSessionID: rec.Metadata.AgentSessionID}}
+		if err := verifyNativeContextHistory(ctx, agent, ref, env); err != nil {
+			m.cleanupSystemPromptDir(rec.ID)
+			return RestoreResult{}, errCodexRetryNativeUnavailable
+		}
+	}
 	if err := m.prepareWorkspace(ctx, agent, rec.ID, ws.Path, systemPrompt, systemPromptFile, agentConfig, env); err != nil {
 		return RestoreResult{}, relaunchFailed("agent hooks", fmt.Errorf("%s %s: agent hooks: %w", operation, rec.ID, err))
 	}
@@ -4130,7 +4159,23 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 	var initialization ports.NativeRestoreInitialization
 	var delivery ports.PromptDeliveryStrategy
 	var mode RestoreMode
-	if restorer, ok := agent.(ports.AgentInteractiveNativeRestorer); ok && !forceFresh {
+	if passiveRetry {
+		meta := rec.Metadata
+		meta.Prompt = ""
+		argv, delivery, mode, err = freshLaunchArgv(ctx, agent, rec.ID, ws.Path, meta,
+			systemPrompt, systemPromptFile, agentConfig, rec.Kind, m.dataDir, true, rec.ReviewOnly)
+	} else if nativeRetry {
+		// The acknowledged automatic retry cannot fall back to a fresh launch.
+		restoreCfg := ports.RestoreConfig{Session: ports.SessionRef{ID: string(rec.ID), WorkspacePath: ws.Path, Metadata: map[string]string{ports.MetadataKeyAgentSessionID: rec.Metadata.AgentSessionID, ports.MetadataKeySessionMode: string(domain.SessionModeTUI)}}, Kind: rec.Kind, DataDir: m.dataDir, SystemPrompt: systemPrompt, SystemPromptFile: systemPromptFile, Config: agentConfig, Permissions: agentConfig.Permissions}
+		if rec.ReviewOnly {
+			pinReviewOnlyRestorePolicy(&restoreCfg)
+		}
+		argv, err = nativeContextRestoreArgv(ctx, agent, restoreCfg)
+		if err != nil {
+			err = errCodexRetryNativeUnavailable
+		}
+		delivery, mode = ports.PromptDeliveryInCommand, RestoreModeNative
+	} else if restorer, ok := agent.(ports.AgentInteractiveNativeRestorer); ok && !forceFresh {
 		if nativeContextOnlyOperation(operation) {
 			return RestoreResult{}, fmt.Errorf("native context interactive initialization is not fenced: %w", ErrNotResumable)
 		}
@@ -4194,10 +4239,10 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 		pinReviewOnlyLaunchPolicy(&launchCfg)
 	}
 	afterStartPrompt := rec.Metadata.Prompt
-	if nativeContextOnlyOperation(operation) {
+	if nativeContextOnlyOperation(operation) || passiveRetry || nativeRetry {
 		launchCfg.Prompt, afterStartPrompt = "", ""
 	}
-	if delivery == ports.PromptDeliveryAfterStart && mode != RestoreModeNative {
+	if delivery == ports.PromptDeliveryAfterStart && mode != RestoreModeNative && !passiveRetry {
 		afterStartPrompt, err = buildAfterStartPrompt(ctx, agent, launchCfg)
 		if err != nil {
 			m.cleanupSystemPromptDir(rec.ID)
@@ -4234,6 +4279,18 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 		return RestoreResult{}, relaunchFailed("controller admission", fmt.Errorf("%s %s: %w", operation, rec.ID, err))
 	}
 	defer releaseCodexAdmission()
+	if nativeRetry {
+		// The adapter/history check is outside the retry claim lock. Never
+		// launch the acknowledged conversation after its durable owner changed.
+		current, readErr := m.getRecord(ctx, rec.ID)
+		if readErr != nil || !sameLaunchRetrySnapshot(rec, current) ||
+			current.Metadata.RuntimeHandleID != rec.Metadata.RuntimeHandleID ||
+			current.Metadata.AgentSessionID != rec.Metadata.AgentSessionID ||
+			current.Metadata.AgentSessionIDLaunchID != rec.Metadata.AgentSessionIDLaunchID ||
+			current.IsTerminated || current.RuntimeReleased() {
+			return RestoreResult{}, errCodexRetryNativeUnavailable
+		}
+	}
 	if nativeContextOnlyOperation(operation) {
 		current, readErr := m.getRecord(ctx, rec.ID)
 		if readErr != nil || current.Metadata.RuntimeLaunchID != rec.Metadata.RuntimeLaunchID || current.Metadata.AgentSessionID != rec.Metadata.AgentSessionID || current.Metadata.RuntimeHandleID != rec.Metadata.RuntimeHandleID || !current.CreatedAt.Equal(rec.CreatedAt) {
@@ -4343,7 +4400,7 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 			return RestoreResult{}, relaunchFailed("native initialization", fmt.Errorf("%s %s: native initialization: %w", operation, rec.ID, errors.Join(err, cleanupErr)))
 		}
 	}
-	if !manual && (delivery == ports.PromptDeliveryAfterStart || initialization != nil) {
+	if !manual && !passiveRetry && (delivery == ports.PromptDeliveryAfterStart || initialization != nil) {
 		if mode == RestoreModeNative {
 			afterStartPrompt = "" // restore native state without replaying a user turn
 		}

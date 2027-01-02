@@ -110,7 +110,7 @@ func (c *commandContext) runSupervisedProcess(ctx context.Context, sessionID, re
 		} else {
 			_, _ = fmt.Fprintf(c.deps.Err, "ao: start managed agent: %v\n", err)
 		}
-		c.reportSupervisedExit(sessionID, reviewID, launchID)
+		c.reportSupervisedExit(sessionID, reviewID, launchID, nil)
 		return
 	}
 	monitor.record("started", 0)
@@ -122,14 +122,19 @@ func (c *commandContext) runSupervisedProcess(ctx context.Context, sessionID, re
 	signal.Notify(interrupts, os.Interrupt)
 	_ = child.Wait()
 	signal.Stop(interrupts)
+	code := child.ProcessState.ExitCode()
 	if confined {
-		monitor.record("exited", child.ProcessState.ExitCode())
+		monitor.record("exited", code)
 	}
 
-	c.reportSupervisedExit(sessionID, reviewID, launchID)
+	var observedCode *int
+	if child.ProcessState != nil {
+		observedCode = &code
+	}
+	c.reportSupervisedExit(sessionID, reviewID, launchID, observedCode)
 }
 
-func (c *commandContext) reportSupervisedExit(sessionID, reviewID, launchID string) {
+func (c *commandContext) reportSupervisedExit(sessionID, reviewID, launchID string, code *int) {
 	// The standalone queue probes the exact supervised process. Its terminal
 	// name is not a worker session to which activity can be delivered.
 	if os.Getenv(envStandaloneReviewRunID) != "" {
@@ -139,7 +144,7 @@ func (c *commandContext) reportSupervisedExit(sessionID, reviewID, launchID stri
 	defer cancel()
 	activityID := sessionID
 	path := "sessions/" + url.PathEscape(sessionID) + "/activity"
-	var req any = setActivityAPIRequest{State: "exited", Event: "process-exited", LaunchID: launchID}
+	var req any = setActivityAPIRequest{ExitCode: code, State: "exited", Event: "process-exited", LaunchID: launchID}
 	if reviewID != "" {
 		activityID = reviewID
 		path = "reviews/" + url.PathEscape(reviewID) + "/activity"

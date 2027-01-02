@@ -1741,6 +1741,7 @@ type CancelPRSubscriptionResponse struct {
 // state-only semantics.
 // AgentSessionID may arrive without State on metadata-only SessionStart hooks.
 type SetActivityRequest struct {
+	ExitCode                     *int                                `json:"exitCode,omitempty"`
 	CIWatchURL                   string                              `json:"ciWatchUrl,omitempty" maxLength:"256" description:"GitHub Actions run explicitly watched by a background shell. Never a command or its output."`
 	ObservedAt                   time.Time                           `json:"observedAt,omitempty" description:"Time the local hook process observed the event, before delivery to the daemon."`
 	State                        string                              `json:"state,omitempty" enum:"active,idle,waiting_input,blocked,exited" description:"Agent activity state reported by an agent hook. Optional for metadata-only hooks."`

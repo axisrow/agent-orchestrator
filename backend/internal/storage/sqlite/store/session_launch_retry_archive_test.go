@@ -75,3 +75,48 @@ func TestLaunchRetryArchiveIntentPersistsAndRejectsLateWrites(t *testing.T) {
 		t.Fatalf("manual clear must enable retry %v %v", candidates, err)
 	}
 }
+
+func TestCodexLaunchEvidenceSurvivesReopen(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	s, err := sqlitetest.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	seedProject(t, s, "mer")
+	rec := sampleRecord("mer")
+	rec.Harness, rec.Mode = domain.HarnessCodex, domain.SessionModeTUI
+	rec.Metadata.RuntimeLaunchID = "third"
+	created, err := s.CreateSession(ctx, rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &domain.SessionProvisionAttempts{SourceLaunchID: "second", Attempts: 3, Limit: 3}
+	if err := s.SetSessionProvisionAttempts(ctx, created.ID, a, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	row, ok, err := s.GetSession(ctx, created.ID)
+	if err != nil || !ok {
+		t.Fatal(err)
+	}
+	row.Activity.State = domain.ActivityExited
+	row.Metadata.CodexActivityFacts = `{"launchId":"third","exitCode":23}`
+	if applied, err := s.UpdateSessionFromActivitySignal(ctx, row, row.Revision); err != nil || !applied {
+		t.Fatalf("exit: %v %v", applied, err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := sqlite.OpenPreMigrated(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s = reopened
+	row, ok, err = s.GetSession(ctx, created.ID)
+	if err != nil || !ok || row.ProvisionAttempts == nil || *row.ProvisionAttempts != *a {
+		t.Fatalf("reservation: %+v %v", row.ProvisionAttempts, err)
+	}
+	if pending, code := row.CodexLaunchEvidence(); !pending || code == nil || *code != 23 || row.Activity.State != domain.ActivityExited {
+		t.Fatal("lost generation or exit evidence")
+	}
+}
