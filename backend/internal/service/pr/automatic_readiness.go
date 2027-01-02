@@ -8,6 +8,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	qacore "github.com/aoagents/agent-orchestrator/backend/internal/qa"
+	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
 )
 
 const (
@@ -65,7 +66,7 @@ func checkResult(kind domain.WorkflowCheckKind, state domain.WorkflowCheckState,
 // changes manual Merge. Its result is input to a future scoped workflow/intent
 // boundary, not a replacement for owner authority or provider protection.
 func (s *ActionService) EvaluateAutomaticMergeChecks(ctx context.Context, request MergeRequest, verifiers AutomaticCheckVerifiers) domain.WorkflowCheckSet {
-	subject := domain.WorkflowCheckSubject{PRURL: request.PRURL, HeadSHA: strings.ToLower(strings.TrimSpace(request.ExpectedHeadSHA))}
+	subject := domain.WorkflowCheckSubject{PRURL: request.PRURL, HeadSHA: request.ExpectedHeadSHA}
 	result := domain.WorkflowCheckSet{Subject: subject}
 	blocked := func(reason string) domain.WorkflowCheckSet {
 		result.Checks = []domain.WorkflowCheckResult{
@@ -76,15 +77,17 @@ func (s *ActionService) EvaluateAutomaticMergeChecks(ctx context.Context, reques
 		return result
 	}
 	number, err := parsePRNumber(request.PRID)
-	if err != nil || strings.TrimSpace(request.PRURL) == "" || !gitSHAPattern.MatchString(subject.HeadSHA) || s.store == nil || s.reader == nil {
+	if err != nil || request.PRURL == "" || strings.TrimSpace(request.PRURL) != request.PRURL || !reviewcore.ValidImmutableHead(subject.HeadSHA) || s.store == nil || s.reader == nil {
 		return blocked("invalid_or_unavailable_subject")
 	}
 	tracked, ok, err := s.store.GetPR(ctx, request.PRURL)
-	if err != nil || !ok || tracked.URL != request.PRURL || tracked.Number != number || !strings.EqualFold(tracked.HeadSHA, subject.HeadSHA) {
+	if err != nil || !ok || tracked.URL != request.PRURL || tracked.Number != number || tracked.HeadSHA != subject.HeadSHA || !reviewcore.ValidImmutableHead(tracked.BaseSHA) ||
+		tracked.TargetBranch == "" || strings.TrimSpace(tracked.TargetBranch) != tracked.TargetBranch {
 		return blocked("tracked_head_unverified")
 	}
 	repo, ok := scmRepoForPR(tracked)
-	if !ok || tracked.Provider == "" || tracked.Host == "" || tracked.ProviderID == "" {
+	if !ok || tracked.Provider == "" || tracked.Provider != repo.Provider || tracked.Host == "" || tracked.Host != repo.Host ||
+		tracked.ProviderID == "" || strings.TrimSpace(tracked.ProviderID) != tracked.ProviderID || strings.TrimSpace(tracked.Repo) != tracked.Repo {
 		return blocked("repository_identity_unverified")
 	}
 	ref := ports.SCMPRRef{Repo: repo, Number: tracked.Number, URL: tracked.URL}
@@ -98,13 +101,14 @@ func (s *ActionService) EvaluateAutomaticMergeChecks(ctx context.Context, reques
 	if started.IsZero() || checkedAt.Before(started) || err != nil || !fresh.Fetched || fresh.Error != nil || fresh.PR.Number != number ||
 		fresh.Provider != repo.Provider || fresh.Host != repo.Host || fresh.Repo != repo.Repo ||
 		fresh.PR.ProviderID != tracked.ProviderID || fresh.PR.URL != tracked.URL ||
-		!strings.EqualFold(fresh.PR.HeadSHA, subject.HeadSHA) || !gitSHAPattern.MatchString(fresh.PR.BaseSHA) ||
+		fresh.PR.HeadSHA != subject.HeadSHA || fresh.PR.BaseSHA != tracked.BaseSHA || fresh.PR.TargetBranch != tracked.TargetBranch ||
+		(fresh.PR.BaseRepo != "" && fresh.PR.BaseRepo != tracked.Repo) ||
 		(!fresh.ObservedAt.IsZero() && (fresh.ObservedAt.Before(started) || fresh.ObservedAt.After(checkedAt))) {
 		return blocked("current_provider_subject_unverified")
 	}
 	result.Subject = domain.WorkflowCheckSubject{
 		Provider: fresh.Provider, Host: fresh.Host, Repository: fresh.Repo, ProviderPRID: fresh.PR.ProviderID,
-		PRURL: fresh.PR.URL, Number: fresh.PR.Number, HeadSHA: subject.HeadSHA, BaseSHA: strings.ToLower(fresh.PR.BaseSHA),
+		PRURL: fresh.PR.URL, Number: fresh.PR.Number, HeadSHA: subject.HeadSHA, BaseSHA: fresh.PR.BaseSHA, TargetBranch: fresh.PR.TargetBranch,
 	}
 	published, err := s.publishedReviewIDs(ctx, tracked.URL)
 	switch {
@@ -112,10 +116,12 @@ func (s *ActionService) EvaluateAutomaticMergeChecks(ctx context.Context, reques
 		result.Checks = append(result.Checks, checkResult(checkSCM, domain.WorkflowCheckBlocked, "scm_evidence_incomplete"))
 	case tracked.Draft || tracked.Merged || tracked.Closed || fresh.PR.Draft || fresh.PR.Merged || fresh.PR.Closed:
 		result.Checks = append(result.Checks, checkResult(checkSCM, domain.WorkflowCheckFail, "pr_not_open_ready"))
-	case fresh.CI.HeadSHA != fresh.PR.HeadSHA || fresh.CI.Summary == string(domain.CIUnknown) || fresh.CI.Summary == string(domain.CIPending):
+	case fresh.CI.HeadSHA != subject.HeadSHA:
 		result.Checks = append(result.Checks, checkResult(checkSCM, domain.WorkflowCheckBlocked, "ci_not_verified"))
 	case fresh.CI.Summary == string(domain.CIFailing):
 		result.Checks = append(result.Checks, checkResult(checkSCM, domain.WorkflowCheckFail, "ci_failed"))
+	case fresh.CI.Summary != string(domain.CIPassing):
+		result.Checks = append(result.Checks, checkResult(checkSCM, domain.WorkflowCheckBlocked, "ci_not_verified"))
 	case !fresh.Mergeability.Mergeable || fresh.Mergeability.Conflict || fresh.Mergeability.BehindBase ||
 		len(fresh.Mergeability.Blockers) != 0 || !(domain.MergeReadiness{
 		CI: domain.CIState(fresh.CI.Summary), Review: domain.ReviewApproved,
@@ -158,7 +164,7 @@ func independentReviewCheck(ctx context.Context, subject domain.WorkflowCheckSub
 	for _, approval := range review.Reviews {
 		if approval.State != string(domain.ReviewApproved) || approval.ID == "" ||
 			strings.TrimSpace(approval.Author) == "" || strings.EqualFold(strings.TrimSpace(approval.Author), strings.TrimSpace(fresh.PR.Author)) ||
-			!strings.EqualFold(approval.TargetSHA, fresh.PR.HeadSHA) || approval.SubmittedAt.IsZero() || approval.SubmittedAt.After(now) {
+			approval.TargetSHA != subject.HeadSHA || approval.SubmittedAt.IsZero() || approval.SubmittedAt.After(now) {
 			continue
 		}
 		superseded := false
@@ -225,7 +231,15 @@ func (s *ActionService) independentQACheck(ctx context.Context, tracked domain.P
 			}
 			seen[run.ID] = true
 		}
-		if run.PRURL != tracked.URL || !strings.EqualFold(run.TargetSHA, head) {
+		if run.PRURL != tracked.URL {
+			continue
+		}
+		// Legacy aliases of this exact object must not be used as evidence or
+		// hide a contradictory newer run for the same object.
+		if run.TargetSHA != head {
+			if strings.EqualFold(strings.TrimSpace(run.TargetSHA), head) {
+				return blocked("qa_pass_required_evidence_unverified")
+			}
 			continue
 		}
 		if run.SessionID != worker.ID {
@@ -272,7 +286,7 @@ func (s *ActionService) independentQACheck(ctx context.Context, tracked domain.P
 	receipt, err := verifier.VerifyQAReport(ctx, run)
 	if err != nil || receipt.ID == "" || receipt.RunID != run.ID || receipt.WorkerID != worker.ID ||
 		receipt.QASessionID != qa.ID || receipt.PRURL != run.PRURL ||
-		!strings.EqualFold(receipt.TargetSHA, head) || receipt.Verdict != domain.QAVerdictPassed {
+		receipt.TargetSHA != head || receipt.Verdict != domain.QAVerdictPassed {
 		return blocked("qa_pass_required_submitter_unverified", run.ID)
 	}
 	return checkResult(checkQA, domain.WorkflowCheckPass, "qa_pass_verified", run.ID, receipt.ID)

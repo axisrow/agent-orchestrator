@@ -20,7 +20,7 @@ const (
 type WorkflowCheckSubject struct {
 	Provider, Host, Repository, ProviderPRID, PRURL string
 	Number                                          int
-	HeadSHA, BaseSHA                                string
+	HeadSHA, BaseSHA, TargetBranch                  string
 }
 
 // WorkflowCheckKind identifies a reusable evidence node.

@@ -29,10 +29,11 @@ func (v syntheticReviewApprovalVerifier) VerifyReviewApproval(ctx context.Contex
 // nonetheless fail closed if an adapter presents a newer nonpassing receipt.
 type automaticRecheckStore struct {
 	actionStore
-	newer     *domain.QARun
-	off       bool
-	unmapped  bool
-	duplicate string
+	newer           *domain.QARun
+	off             bool
+	unmapped        bool
+	duplicate       string
+	trackedMutation func(*domain.PullRequest)
 }
 
 // SQLite requires a real session foreign key for a tracked PR. Simulate an
@@ -42,6 +43,9 @@ func (s automaticRecheckStore) GetPR(ctx context.Context, url string) (domain.Pu
 	pr, ok, err := s.actionStore.GetPR(ctx, url)
 	if s.unmapped {
 		pr.SessionID = ""
+	}
+	if s.trackedMutation != nil {
+		s.trackedMutation(&pr)
 	}
 	return pr, ok, err
 }
@@ -113,6 +117,26 @@ func TestEvaluateAutomaticMergeChecks(t *testing.T) {
 		{"provider protection", "blocked", "", "", [3]domain.WorkflowCheckState{domain.WorkflowCheckBlocked, domain.WorkflowCheckPass, domain.WorkflowCheckPass}},
 		{"provider outage", "outage", "", "", [3]domain.WorkflowCheckState{domain.WorkflowCheckBlocked, domain.WorkflowCheckBlocked, domain.WorkflowCheckBlocked}},
 		{"provider wrong identity", "foreign", "", "", [3]domain.WorkflowCheckState{domain.WorkflowCheckBlocked, domain.WorkflowCheckBlocked, domain.WorkflowCheckBlocked}},
+		{"request uppercase alias", "request-uppercase", "", "", [3]domain.WorkflowCheckState{domain.WorkflowCheckBlocked, domain.WorkflowCheckBlocked, domain.WorkflowCheckBlocked}},
+		{"request whitespace alias", "request-whitespace", "", "", [3]domain.WorkflowCheckState{domain.WorkflowCheckBlocked, domain.WorkflowCheckBlocked, domain.WorkflowCheckBlocked}},
+		{"request zero", "request-zero", "", "", [3]domain.WorkflowCheckState{domain.WorkflowCheckBlocked, domain.WorkflowCheckBlocked, domain.WorkflowCheckBlocked}},
+		{"tracked uppercase alias", "tracked-uppercase", "", "", [3]domain.WorkflowCheckState{domain.WorkflowCheckBlocked, domain.WorkflowCheckBlocked, domain.WorkflowCheckBlocked}},
+		{"tracked base uppercase alias", "tracked-base-uppercase", "", "", [3]domain.WorkflowCheckState{domain.WorkflowCheckBlocked, domain.WorkflowCheckBlocked, domain.WorkflowCheckBlocked}},
+		{"tracked zero base", "tracked-base-zero", "", "", [3]domain.WorkflowCheckState{domain.WorkflowCheckBlocked, domain.WorkflowCheckBlocked, domain.WorkflowCheckBlocked}},
+		{"tracked target missing", "tracked-target-missing", "", "", [3]domain.WorkflowCheckState{domain.WorkflowCheckBlocked, domain.WorkflowCheckBlocked, domain.WorkflowCheckBlocked}},
+		{"tracked provider whitespace alias", "tracked-provider-whitespace", "", "", [3]domain.WorkflowCheckState{domain.WorkflowCheckBlocked, domain.WorkflowCheckBlocked, domain.WorkflowCheckBlocked}},
+		{"provider uppercase head", "provider-head-uppercase", "", "", [3]domain.WorkflowCheckState{domain.WorkflowCheckBlocked, domain.WorkflowCheckBlocked, domain.WorkflowCheckBlocked}},
+		{"provider uppercase base", "provider-base-uppercase", "", "", [3]domain.WorkflowCheckState{domain.WorkflowCheckBlocked, domain.WorkflowCheckBlocked, domain.WorkflowCheckBlocked}},
+		{"provider base moved", "provider-base-moved", "", "", [3]domain.WorkflowCheckState{domain.WorkflowCheckBlocked, domain.WorkflowCheckBlocked, domain.WorkflowCheckBlocked}},
+		{"provider target changed same base", "provider-target-changed", "", "", [3]domain.WorkflowCheckState{domain.WorkflowCheckBlocked, domain.WorkflowCheckBlocked, domain.WorkflowCheckBlocked}},
+		{"provider target missing", "provider-target-missing", "", "", [3]domain.WorkflowCheckState{domain.WorkflowCheckBlocked, domain.WorkflowCheckBlocked, domain.WorkflowCheckBlocked}},
+		{"provider foreign base repo", "provider-base-repo", "", "", [3]domain.WorkflowCheckState{domain.WorkflowCheckBlocked, domain.WorkflowCheckBlocked, domain.WorkflowCheckBlocked}},
+		{"provider CI head uppercase", "ci-head-uppercase", "", "", [3]domain.WorkflowCheckState{domain.WorkflowCheckBlocked, domain.WorkflowCheckPass, domain.WorkflowCheckPass}},
+		{"CI absent", "ci-none", "", "", [3]domain.WorkflowCheckState{domain.WorkflowCheckBlocked, domain.WorkflowCheckPass, domain.WorkflowCheckPass}},
+		{"review legacy uppercase alias", "", "uppercase", "", [3]domain.WorkflowCheckState{domain.WorkflowCheckPass, domain.WorkflowCheckBlocked, domain.WorkflowCheckPass}},
+		{"QA legacy uppercase alias", "", "", "uppercase", [3]domain.WorkflowCheckState{domain.WorkflowCheckPass, domain.WorkflowCheckPass, domain.WorkflowCheckBlocked}},
+		{"QA receipt uppercase alias", "", "", "receipt-uppercase", [3]domain.WorkflowCheckState{domain.WorkflowCheckPass, domain.WorkflowCheckPass, domain.WorkflowCheckBlocked}},
+		{"QA current pass plus alias duplicate", "", "", "alias-twin", [3]domain.WorkflowCheckState{domain.WorkflowCheckPass, domain.WorkflowCheckPass, domain.WorkflowCheckBlocked}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -122,6 +146,7 @@ func TestEvaluateAutomaticMergeChecks(t *testing.T) {
 			pr, scm := mergeableActionFixture()
 			pr.ProviderID = "fixture-pr"
 			pr.BaseSHA = strings.Repeat("b", 40)
+			pr.TargetBranch = "main"
 			pr.Author = "implementation"
 			mode := "auto"
 			if tc.qa == "off" {
@@ -153,6 +178,8 @@ func TestEvaluateAutomaticMergeChecks(t *testing.T) {
 				run.QASessionID = worker.ID
 			case "stale":
 				run.TargetSHA = strings.Repeat("c", 40)
+			case "uppercase":
+				run.TargetSHA = strings.ToUpper(pr.HeadSHA)
 			case "foreign":
 				run.PRURL = "https://github.com/acme/widgets/pull/41"
 			}
@@ -181,6 +208,7 @@ func TestEvaluateAutomaticMergeChecks(t *testing.T) {
 			scm.observation.Provider, scm.observation.Host, scm.observation.Repo = pr.Provider, pr.Host, pr.Repo
 			scm.observation.ObservedAt = now
 			scm.observation.PR.ProviderID, scm.observation.PR.BaseSHA, scm.observation.PR.Author = pr.ProviderID, pr.BaseSHA, pr.Author
+			scm.observation.PR.TargetBranch = pr.TargetBranch
 			scm.observation.Review.Decision = string(domain.ReviewApproved)
 			scm.review.Decision = string(domain.ReviewApproved)
 			scm.review.Reviews = []ports.SCMReviewSummaryObservation{{ID: "review", Author: "independent",
@@ -200,12 +228,30 @@ func TestEvaluateAutomaticMergeChecks(t *testing.T) {
 				scm.reviewErr = errors.New("synthetic outage")
 			case "foreign":
 				scm.observation.PR.ProviderID = "foreign"
+			case "provider-head-uppercase":
+				scm.observation.PR.HeadSHA = strings.ToUpper(pr.HeadSHA)
+			case "provider-base-uppercase":
+				scm.observation.PR.BaseSHA = strings.ToUpper(pr.BaseSHA)
+			case "provider-base-moved":
+				scm.observation.PR.BaseSHA = strings.Repeat("d", 40)
+			case "provider-target-changed":
+				scm.observation.PR.TargetBranch = "release"
+			case "provider-target-missing":
+				scm.observation.PR.TargetBranch = ""
+			case "provider-base-repo":
+				scm.observation.PR.BaseRepo = "other/repo"
+			case "ci-head-uppercase":
+				scm.observation.CI.HeadSHA = strings.ToUpper(pr.HeadSHA)
+			case "ci-none":
+				scm.observation.CI.Summary = string(domain.CINone)
 			}
 			switch tc.review {
 			case "none":
 				scm.review.Decision = string(domain.ReviewNone)
 			case "stale":
 				scm.review.Reviews[0].TargetSHA = strings.Repeat("c", 40)
+			case "uppercase":
+				scm.review.Reviews[0].TargetSHA = strings.ToUpper(pr.HeadSHA)
 			case "self":
 				scm.review.Reviews[0].Author = pr.Author
 			case "author-whitespace":
@@ -228,6 +274,9 @@ func TestEvaluateAutomaticMergeChecks(t *testing.T) {
 					QASessionID: qa.ID, PRURL: r.PRURL, TargetSHA: r.TargetSHA, Verdict: r.Verdict}
 				if tc.qa == "forged" {
 					receipt.QASessionID = worker.ID
+				}
+				if tc.qa == "receipt-uppercase" {
+					receipt.TargetSHA = strings.ToUpper(receipt.TargetSHA)
 				}
 				return receipt, nil
 			})
@@ -263,6 +312,27 @@ func TestEvaluateAutomaticMergeChecks(t *testing.T) {
 			if strings.HasPrefix(tc.qa, "duplicate-") {
 				gateStore = automaticRecheckStore{actionStore: store, duplicate: strings.TrimPrefix(tc.qa, "duplicate-")}
 			}
+			if tc.qa == "alias-twin" {
+				alias := run
+				alias.ID, alias.TargetSHA = "legacy-alias-run", strings.ToUpper(run.TargetSHA)
+				gateStore = automaticRecheckStore{actionStore: store, newer: &alias}
+			}
+			if strings.HasPrefix(tc.scm, "tracked-") {
+				gateStore = automaticRecheckStore{actionStore: store, trackedMutation: func(p *domain.PullRequest) {
+					switch tc.scm {
+					case "tracked-uppercase":
+						p.HeadSHA = strings.ToUpper(p.HeadSHA)
+					case "tracked-base-uppercase":
+						p.BaseSHA = strings.ToUpper(p.BaseSHA)
+					case "tracked-base-zero":
+						p.BaseSHA = strings.Repeat("0", 40)
+					case "tracked-target-missing":
+						p.TargetBranch = ""
+					case "tracked-provider-whitespace":
+						p.Provider += " "
+					}
+				}}
+			}
 			svc := NewActionService(ActionDeps{Store: gateStore, Reader: scm, Merger: scm, MergeWriter: writer,
 				Lifecycle: lifecycle, Clock: func() time.Time { return now }})
 			// The separate automatic check must not silently change the legacy
@@ -272,7 +342,16 @@ func TestEvaluateAutomaticMergeChecks(t *testing.T) {
 					t.Fatalf("manual QA behavior changed: %v", err)
 				}
 			}
-			result := svc.EvaluateAutomaticMergeChecks(ctx, MergeRequest{PRID: "42", PRURL: pr.URL, ExpectedHeadSHA: pr.HeadSHA}, verifiers)
+			expectedHead := pr.HeadSHA
+			switch tc.scm {
+			case "request-uppercase":
+				expectedHead = strings.ToUpper(expectedHead)
+			case "request-whitespace":
+				expectedHead = " " + expectedHead
+			case "request-zero":
+				expectedHead = strings.Repeat("0", 40)
+			}
+			result := svc.EvaluateAutomaticMergeChecks(ctx, MergeRequest{PRID: "42", PRURL: pr.URL, ExpectedHeadSHA: expectedHead}, verifiers)
 			if len(result.Checks) != 3 {
 				t.Fatalf("checks: %+v", result.Checks)
 			}
@@ -286,7 +365,7 @@ func TestEvaluateAutomaticMergeChecks(t *testing.T) {
 			}
 			if tc.name == "verified" || tc.name == "direct provider timestamp unset" {
 				if result.Subject.ProviderPRID != pr.ProviderID || result.Subject.HeadSHA != pr.HeadSHA ||
-					result.Subject.BaseSHA != pr.BaseSHA || !result.CheckedAt.Equal(now) || len(result.Checks[1].EvidenceIDs) != 2 || len(result.Checks[2].EvidenceIDs) != 2 {
+					result.Subject.BaseSHA != pr.BaseSHA || result.Subject.TargetBranch != pr.TargetBranch || !result.CheckedAt.Equal(now) || len(result.Checks[1].EvidenceIDs) != 2 || len(result.Checks[2].EvidenceIDs) != 2 {
 					t.Fatalf("subject and evidence not bound: %+v", result)
 				}
 				// Recheck on the same head: a cached passing set is not a
