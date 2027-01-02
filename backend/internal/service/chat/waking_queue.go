@@ -16,7 +16,11 @@ import (
 // shutdown, or a drain. The controller lifecycle gate is acquired first.
 func (s *Service) wakeQueueGate(id domain.SessionID) *sync.Mutex {
 	gate, _ := s.wakeQueueGates.LoadOrStore(id, &sync.Mutex{})
-	return gate.(*sync.Mutex)
+	mutex, ok := gate.(*sync.Mutex)
+	if !ok {
+		panic("chat wake queue gate has unexpected type")
+	}
+	return mutex
 }
 
 type wakeRunKey struct{}

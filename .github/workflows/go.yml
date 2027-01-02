@@ -160,6 +160,74 @@ jobs:
           test -n "$selected"
           printf '%s\n' "$selected" | xargs go test -race -count=1 -timeout=20m
 
+      - name: Shadow Go affected-package evidence
+        id: go-affected-shadow
+        if: matrix.shard == 0 && github.event_name == 'pull_request'
+        continue-on-error: true
+        timeout-minutes: 3
+        shell: bash
+        env:
+          EXPECTED_PR_BASE: ${{ github.event.pull_request.base.sha }}
+          EXPECTED_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          # Only diagnostics after the full required Build/Vet/Test steps.
+          test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse --verify HEAD^1)" = "$EXPECTED_PR_BASE"
+          test "$(git rev-parse --verify HEAD^2)" = "$EXPECTED_PR_HEAD"
+          cd "$GITHUB_WORKSPACE"
+          receipt="$RUNNER_TEMP/go-affected-shadow.json"
+          scanner=$(mktemp "$RUNNER_TEMP/ao-go-shadow-XXXXXX.mjs")
+          trap 'rm -f -- "$scanner"' EXIT
+          scanner_blob=""
+          start=$SECONDS
+          # Run the already-reviewed base scanner, not executable PR additions.
+          # The scanner itself reads immutable candidate blobs with offline Go.
+          if scanner_blob=$(git rev-parse --verify "$EXPECTED_PR_BASE:scripts/ci-go-affected.mjs") &&
+             git show "$EXPECTED_PR_BASE:scripts/ci-go-affected.mjs" > "$scanner" &&
+             timeout 110s node --input-type=module - "$EXPECTED_PR_BASE" "$GITHUB_SHA" "$scanner" > "$receipt" 2>/dev/null <<'NODE'
+          import { pathToFileURL } from 'node:url';
+          const { diagnose } = await import(pathToFileURL(process.argv[4]).href);
+          console.log(JSON.stringify(diagnose(process.argv[2], process.argv[3], 'pr')));
+          NODE
+          then
+            if ! jq -e --arg base "$EXPECTED_PR_BASE" --arg head "$GITHUB_SHA" \
+              '.mode == "SHADOW" and .base == $base and .head == $head and .context == "pr" and (.full | type == "boolean")' \
+              "$receipt" >/dev/null; then
+              rm -f -- "$receipt"
+            fi
+          else
+            rm -f -- "$receipt"
+          fi
+          if [ ! -s "$receipt" ]; then
+            jq -n --arg base "$EXPECTED_PR_BASE" --arg head "$GITHUB_SHA" \
+              '{mode:"SHADOW",base:$base,head:$head,context:"pr",full:true,reason:"diagnostic-unavailable",all:null,allCount:null,affected:null,affectedCount:null,parity:null}' > "$receipt"
+          fi
+          # Explicit provenance and measurement duration; no secrets, paths or
+          # raw external dependencies, and no implication of runner-time savings.
+          go_version=$(GOTOOLCHAIN=local GOENV=off GOWORK=off GOPROXY=off timeout 5s go version 2>/dev/null || true)
+          if ! printf '%s\n' "$go_version" | grep -Eq '^go version go[0-9.]+[[:alnum:].-]* [[:alnum:]_]+/[[:alnum:]_]+$'; then
+            go_version=unavailable
+          fi
+          jq --arg prHead "$EXPECTED_PR_HEAD" --arg scannerBlob "$scanner_blob" \
+            --arg nodeVersion "$(node --version 2>/dev/null || echo unavailable)" \
+            --arg goVersion "$go_version" --arg platform "$RUNNER_OS/$RUNNER_ARCH" --argjson elapsed "$((SECONDS-start))" \
+            '. + {prHead:$prHead,scannerBlob:$scannerBlob,nodeVersion:$nodeVersion,goVersion:(.goVersion // $goVersion),platform:$platform,goListFlags:"-mod=readonly -buildvcs=false -json ./...; GOFLAGS empty",diagnosticSeconds:$elapsed}' \
+            "$receipt" > "$receipt.tmp"
+          mv -- "$receipt.tmp" "$receipt"
+          jq -c '{mode, base, head, prHead, scannerBlob, reason, full, allCount, predictionCount, affectedCount, goVersion, parityCount: .parity.count, diagnosticSeconds}' "$receipt"
+
+      - name: Upload shadow Go affected-package evidence
+        if: matrix.shard == 0 && steps.go-affected-shadow.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-affected-shadow-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/go-affected-shadow.json
+          if-no-files-found: warn
+          retention-days: 7
+
   chat-race:
     runs-on: ubuntu-latest
     strategy:

@@ -1385,11 +1385,10 @@ func (s *Service) Send(
 			msg.Text = reports.AppendToUserMessage(msg.Text)
 		}
 	}
+	// Wake intake acknowledges only the durable commit; normal dispatch is
+	// needed only if the exact wake did not handle this message.
 	turn, wakeQueued, err := s.tryQueueWake(ctx, id, msg)
-	if wakeQueued {
-		// The message's durable queue commit is the acknowledgement boundary.
-		// Provider startup and drain run independently of this request.
-	} else if record.ProvisionState.IsProvisioning() || record.HibernatedAt != nil || behindAccountMove {
+	if !wakeQueued && (record.ProvisionState.IsProvisioning() || record.HibernatedAt != nil || behindAccountMove) {
 		// Keep messages on the durable queue until provisioning finishes so a
 		// new message cannot overtake the opening prompt during handoff.
 		turn, err = s.queueWithoutController(ctx, record, msg, behindAccountMove)
@@ -1411,7 +1410,7 @@ func (s *Service) Send(
 				}
 			}
 		}
-	} else {
+	} else if !wakeQueued {
 		var controller *Controller
 		var release func()
 		controller, release, err = s.workingController(ctx, id)
