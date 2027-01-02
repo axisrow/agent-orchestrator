@@ -22,6 +22,8 @@ import (
 
 const sshInputTTL = 5 * time.Minute
 
+func supportsSSHInputOS(goos string) bool { return goos == "linux" || goos == "windows" }
+
 var sshInputID = regexp.MustCompile(`^[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$`)
 
 type sshInputGrant struct {

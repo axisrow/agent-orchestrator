@@ -506,17 +506,18 @@ it("refuses shell alias colliding with an agent session", async () => {
  expect(await createSshBridge(async()=>JSON.stringify(raw)).read(windowsPilot)).toBeNull();
 });
 
-it("uses a verified Linux input grant once, with exact ready and input frames", async () => {
+it.each([pilot, windowsPilot])("uses a verified remote input grant once, with exact ready and input frames (%j)", async inputPilot => {
  const shell = fakeShell(), ssh = fakeSsh();
  const grant = { session: "s1", generation: "g1", grantId:"grant1", expiresAt: new Date(Date.now()+60_000).toISOString() };
  const bridge = createSshBridge(async () => JSON.stringify({ ...data, sessions: [{ id: "s1", projectId: "p", isTerminated:false, activity:{state:"active"}, interactive: grant }] }));
  registerSshRead(shell.ipc, () => shell.sender, bridge, createSshTerminal(() => ssh.process));
  const read = shell.handlers.get("local-ssh:read")!, open = shell.handlers.get("local-ssh:terminal")!;
  const send = shell.listeners.get("local-ssh:terminal:send")!;
- await read(shell.event(), pilot);
- expect(await open(shell.event(), pilot, "unknown", "interactive")).toBeNull();
- expect(await open(shell.event(), pilot, "s1", "interactive")).toBe(1);
+ await read(shell.event(), inputPilot);
+ expect(await open(shell.event(), inputPilot, "unknown", "interactive")).toBeNull();
+ expect(await open(shell.event(), inputPilot, "s1", "interactive")).toBe(1);
  expect(ssh.input).toEqual([JSON.stringify({ interactive: grant, expectHost: data.hostId })+"\n"]);
+ expect(terminalInvocation(inputPilot, "s1", data.hostId, undefined, false, grant).args.at(-1)).toBe(inputPilot.profile === "windows-pilot" ? 'cmd.exe /d /c call "%USERPROFILE%\\.local\\bin\\superao-qa.cmd" remote-host terminal' : "~/.local/bin/superao-qa remote-host terminal");
  const key = '{"ch":"terminal","id":"s1","type":"data","data":"bg=="}';
  send(shell.event(), 1, key); // no input before the host's exact confirmation
  expect(ssh.input).toHaveLength(1);
@@ -525,24 +526,95 @@ it("uses a verified Linux input grant once, with exact ready and input frames", 
  send(shell.event(), 1, key.replace('"s1"','"other"'));
  send(shell.event(), 1, key);
  expect(ssh.input.slice(1)).toEqual([key+'\n']);
- expect(await open(shell.event(), pilot, "s1", "interactive")).toBeNull();
+ expect(await open(shell.event(), inputPilot, "s1", "interactive")).toBeNull();
  shell.listeners.get("local-ssh:disconnect")!(shell.event());
  expect(ssh.process.kill).toHaveBeenCalled();
  send(shell.event(), 1, key);
  expect(ssh.input).toHaveLength(2);
 });
 
-it("does not accept an interactive grant on Windows or for an expired generation", async () => {
+it.each(["did-start-navigation", "render-process-gone", "destroyed", "replacement", "frame replacement", "replacement before output"] as const)("retires a verified worker input stream on %s without forwarding stale keys or output", async reason => {
+	const shell = fakeShell(), replacement = fakeShell(), ssh = fakeSsh(), next = fakeSsh();
+	let owner = shell.sender;
+	const grant = { session: "s1", generation: "g1", grantId: "grant1", expiresAt: new Date(Date.now()+60_000).toISOString() };
+	const bridge = createSshBridge(async () => JSON.stringify({ ...data, sessions: [{ id: "s1", projectId: "p", isTerminated: false, activity: { state: "active" }, interactive: grant }] }));
+	const launch = vi.fn().mockReturnValueOnce(ssh.process).mockReturnValueOnce(next.process);
+	registerSshRead(shell.ipc, () => owner, bridge, createSshTerminal(launch));
+	const read = shell.handlers.get("local-ssh:read")!, open = shell.handlers.get("local-ssh:terminal")!, send = shell.listeners.get("local-ssh:terminal:send")!;
+	await read(shell.event(), windowsPilot);
+	expect(await open(shell.event(), windowsPilot, "s1", "interactive")).toBe(1);
+	const ready = '{"ch":"system","type":"ready","generation":"g1"}\n';
+	const key = '{"ch":"terminal","id":"s1","type":"data","data":"bg=="}';
+	ssh.process.stdout.write(ready);
+	await settled();
+	send(shell.event(), 1, key);
+	expect(ssh.input.slice(1)).toEqual([key+"\n"]);
+	vi.mocked(shell.sender.send).mockClear();
+
+	let event = shell.event();
+	if (reason === "replacement" || reason === "replacement before output") {
+		owner = replacement.sender;
+		event = replacement.event();
+		if (reason === "replacement before output") {
+			ssh.process.stdout.write(ready);
+			await settled();
+			expect(ssh.process.kill).toHaveBeenCalledTimes(1);
+		}
+	} else if (reason === "frame replacement") {
+		const frame = {} as WebContents["mainFrame"];
+		Object.assign(shell.sender, { mainFrame: frame });
+		event = shell.event(shell.sender, frame);
+	} else {
+		shell.lifecycle.emit(reason);
+		expect(ssh.process.kill).toHaveBeenCalledTimes(1); // No keypress needed to revoke.
+	}
+
+	// New current frame, old frame and late host output may not inherit the grant.
+	send(event, 1, key);
+	send(shell.event(), 1, key);
+	ssh.process.stdout.write(ready);
+	await settled();
+	expect(ssh.process.kill).toHaveBeenCalledTimes(1);
+	expect(ssh.input).toHaveLength(2); // Initial request and the one valid key.
+	expect(shell.sender.send).not.toHaveBeenCalled();
+	expect(replacement.sender.send).not.toHaveBeenCalled();
+	expect(await open(event, windowsPilot, "s1", "interactive")).toBeNull();
+	// The ordinary read-only viewer still opens; a late event from the previous
+	// renderer cannot close another type of relay or enable typing.
+	expect(await open(event, windowsPilot, "s1")).toBe(2);
+	shell.lifecycle.emit("did-start-navigation");
+	send(event, 2, key);
+	expect(next.process.kill).not.toHaveBeenCalled();
+	expect(next.input).toHaveLength(1);
+});
+
+it.each([pilot, windowsPilot])("does not accept an expired generation (%j)", async inputPilot => {
  const grant = { session: "s1", generation: "g1", grantId:"grant1", expiresAt: new Date(Date.now()-1000).toISOString() };
  const bridge = createSshBridge(async () => JSON.stringify({ ...data, sessions: [{ id: "s1", projectId: "p", isTerminated:false, activity:{state:"active"}, interactive: grant }] }));
  const shell = fakeShell(), launch = vi.fn(() => fakeSsh().process);
  registerSshRead(shell.ipc, () => shell.sender, bridge, createSshTerminal(launch));
  const read = shell.handlers.get("local-ssh:read")!, open = shell.handlers.get("local-ssh:terminal")!;
- expect(await read(shell.event(), windowsPilot)).toEqual({ ...data, sessions: [{ id: "s1", projectId: "p", isTerminated:false, activity:{state:"active"} }] });
- expect(await open(shell.event(), windowsPilot, "s1", "interactive")).toBeNull();
- await read(shell.event(), pilot);
- expect(await open(shell.event(), pilot, "s1", "interactive")).toBeNull();
+ await read(shell.event(), inputPilot);
+ expect(await open(shell.event(), inputPilot, "s1", "interactive")).toBeNull();
  expect(launch).not.toHaveBeenCalled();
+});
+
+it.each([pilot, windowsPilot, target])("refuses an input grant in a read-only Desktop or local profile (%j)", async inputPilot => {
+ const grant = { session: "s1", generation: "g1", grantId:"grant1", expiresAt: new Date(Date.now()+60_000).toISOString() };
+ const bridge = createSshBridge(async () => JSON.stringify({ ...data, sessions: [{ id: "s1", projectId: "p", isTerminated:false, activity:{state:"active"}, interactive: grant }] }));
+ const shell = fakeShell(), launch = vi.fn(() => fakeSsh().process);
+ registerSshRead(shell.ipc, () => shell.sender, bridge, createSshTerminal(launch));
+ const read = shell.handlers.get("local-ssh:read")!, open = shell.handlers.get("local-ssh:terminal")!;
+ vi.stubEnv("AO_TERMINAL_READ_ONLY", "1");
+ try {
+  expect(await read(shell.event(), inputPilot)).toEqual({ ...data, sessions: [{ id: "s1", projectId: "p", isTerminated:false, activity:{state:"active"} }] });
+  expect(await open(shell.event(), inputPilot, "s1", "interactive")).toBeNull();
+  expect(launch).not.toHaveBeenCalled();
+ } finally { vi.unstubAllEnvs(); }
+ if (inputPilot === target) {
+  expect(await read(shell.event(), inputPilot)).toEqual({ ...data, sessions: [{ id: "s1", projectId: "p", isTerminated:false, activity:{state:"active"} }] });
+  expect(await open(shell.event(), inputPilot, "s1", "interactive")).toBeNull();
+ }
 });
 
 it("selects a CLI-registered host through the shared catalog and verifies the exact pin", async () => {

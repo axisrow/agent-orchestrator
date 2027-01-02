@@ -3,7 +3,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { useTranslation } from "react-i18next";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import type { SshTarget, SshTerminalBridge, SshCatalogEntry, SshHostFailure, RemoteSessionSummary } from "../../shared/host-snapshot";
-import { remoteWorkerEnded as workerEnded } from "../../shared/host-snapshot";
+import { remoteWorkerEnded as workerEnded, supportsRemoteInputProfile } from "../../shared/host-snapshot";
 import { useTerminalSession, type AttachableTerminal } from "../hooks/useTerminalSession";
 import { sshTerminalSocket } from "../lib/ssh-terminal-socket";
 import { createTerminalMux } from "../lib/terminal-mux";
@@ -427,7 +427,7 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 			);
 		}
 		const grant = !manual && !shell ? selectedWorker?.interactive : undefined;
-		const grantKey = grant && target.profile === "pilot" ? JSON.stringify([hostId, worker, grant.generation, grant.grantId, grant.expiresAt]) : undefined;
+		const grantKey = grant && supportsRemoteInputProfile(target.profile) ? JSON.stringify([hostId, worker, grant.generation, grant.grantId, grant.expiresAt]) : undefined;
 		const interactive = !!grantKey && inputGrant === grantKey;
 		const canEnable = !!grant && !!grantKey && consumedInput !== grantKey && Date.parse(grant.expiresAt) > Date.now();
 		const terminalKey = JSON.stringify([target, worker, manual, interactive, shellInput, ...(!manual && !shell ? [hostId, project] : [])]);
@@ -473,7 +473,7 @@ export function SshProjects({ hostId, project, session }: { hostId: string; proj
 						setInputGrant(grantKey);
 					}}>{t("home.sshEnableInput")}</Button>}
 				</div>
-				{!interactive && !manual && !shell && target.profile === "pilot" && (inputEnd || !canEnable) && <div className="space-y-1 border-b bg-background px-4 py-2 text-xs text-foreground">
+				{!interactive && !manual && !shell && supportsRemoteInputProfile(target.profile) && (inputEnd || !canEnable) && <div className="space-y-1 border-b bg-background px-4 py-2 text-xs text-foreground">
 					{inputEnd && <p role="status">{t(inputEnd === "expired" ? "home.sshInputExpired" : "home.sshInputEnded")}</p>}
 					{!canEnable && <p>{t("home.sshInputGrantHelp")}</p>}
 				</div>}

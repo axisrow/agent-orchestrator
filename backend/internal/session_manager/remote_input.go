@@ -2,6 +2,7 @@ package sessionmanager
 
 import (
 	"context"
+	"runtime"
 	"strings"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
@@ -27,8 +28,23 @@ func (m *Manager) OpenRemoteInput(ctx context.Context, id domain.SessionID, gene
 		return zero, ErrInterfaceTransitionInProgress
 	}
 	ref := ports.FencedRuntimeRef{SessionID: id, Handle: runtimeHandle(rec.Metadata), Generation: generation}
+	// Windows always uses native ConPTY. A deferred PTY host can report
+	// Alive while its child PID is zero; attaching it would start a process.
+	// Require the existing started-child proof before permitting input.
+	if runtime.GOOS == "windows" && !remoteInputStarted(ctx, m.runtime, ref.Handle) {
+		return zero, ErrAgentExited
+	}
 	if m.runtime.ProbeFencedRuntime(ctx, ref).Liveness != ports.FencedAlive {
 		return zero, ErrAgentExited
 	}
 	return ref, nil
+}
+
+func remoteInputStarted(ctx context.Context, rt runtimeController, handle ports.RuntimeHandle) bool {
+	inspector, ok := rt.(ports.RuntimeStartedChildInspector)
+	if !ok {
+		return false
+	}
+	started, err := inspector.IsStartedChildAlive(ctx, handle)
+	return started && err == nil
 }

@@ -26,7 +26,7 @@ func readRemoteInput(ctx context.Context, host string, read localRead) *remoteIn
 }
 
 func newRemoteInputCommand(c *commandContext) *cobra.Command {
-	root := &cobra.Command{Use: "input", Short: "Host-local, one-use input consent for an existing Linux worker"}
+	root := &cobra.Command{Use: "input", Short: "Host-local, one-use input consent for an existing Linux or Windows worker"}
 	for _, op := range []struct{ name, method string }{{"grant", http.MethodPost}, {"status", http.MethodGet}, {"revoke", http.MethodDelete}} {
 		cmd := &cobra.Command{Use: op.name, Args: noArgs, RunE: func(cmd *cobra.Command, args []string) error {
 			var identity localIdentity

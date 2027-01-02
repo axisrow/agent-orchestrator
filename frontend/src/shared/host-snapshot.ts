@@ -88,8 +88,12 @@ export interface SshTarget {
 	host: string;
 	port: number;
 	user: string;
-	/** Explicit read-only remote QA pilot; absent retains the local Docker bridge. */
+	/** Explicit remote pilot, read-only by default; absent retains the local Docker bridge. */
 	profile?: "pilot" | "windows-pilot";
+}
+
+export function supportsRemoteInputProfile(profile: SshTarget["profile"]): boolean {
+	return profile === "pilot" || profile === "windows-pilot";
 }
 
 export interface SshCatalogEntry extends SshTarget {
