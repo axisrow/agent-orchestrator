@@ -440,6 +440,7 @@ jobs:
         run: npm run typecheck:e2e
 
       - name: Run renderer smoke shard
+        shell: bash
         env:
           SHARD: ${{ matrix.shard }}
           SHARD_TOTAL: ${{ strategy.job-total }}
