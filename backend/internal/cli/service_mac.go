@@ -123,19 +123,23 @@ func (c *commandContext) macServiceSpec(port int) (macServiceSpec, error) {
 
 // Adapted from upstream renderLaunchdPlist: only a failure restarts a cleanly
 // stopped daemon; the session processes must survive service termination.
+const servicePlistHeader = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" +
+	"<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n" +
+	"<!-- " + serviceMarker + " -->\n<plist version=\"1.0\">\n<dict>\n"
+const servicePlistTrailer = "\t</dict>\n\t<key>RunAtLoad</key>\n\t<true/>\n\t<key>KeepAlive</key>\n\t<dict>\n\t\t<key>SuccessfulExit</key>\n\t\t<false/>\n\t</dict>\n\t<key>ThrottleInterval</key>\n\t<integer>10</integer>\n\t<key>AbandonProcessGroup</key>\n\t<true/>\n</dict>\n</plist>\n"
+
+func escapeServiceText(value string) string {
+	var buf bytes.Buffer
+	_ = xml.EscapeText(&buf, []byte(value))
+	return buf.String()
+}
+
 func renderMacServicePlist(spec macServiceSpec) []byte {
 	var b strings.Builder
-	b.WriteString("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
-	b.WriteString("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
-	b.WriteString("<!-- " + serviceMarker + " -->\n<plist version=\"1.0\">\n<dict>\n")
-	escape := func(value string) string {
-		var buf bytes.Buffer
-		_ = xml.EscapeText(&buf, []byte(value))
-		return buf.String()
-	}
-	fmt.Fprintf(&b, "\t<key>Label</key>\n\t<string>%s</string>\n\t<key>ProgramArguments</key>\n\t<array>\n", escape(spec.status.Name))
+	b.WriteString(servicePlistHeader)
+	fmt.Fprintf(&b, "\t<key>Label</key>\n\t<string>%s</string>\n\t<key>ProgramArguments</key>\n\t<array>\n", escapeServiceText(spec.status.Name))
 	for _, a := range spec.args {
-		fmt.Fprintf(&b, "\t\t<string>%s</string>\n", escape(a))
+		fmt.Fprintf(&b, "\t\t<string>%s</string>\n", escapeServiceText(a))
 	}
 	b.WriteString("\t</array>\n\t<key>EnvironmentVariables</key>\n\t<dict>\n")
 	keys := make([]string, 0, len(spec.env))
@@ -144,135 +148,152 @@ func renderMacServicePlist(spec macServiceSpec) []byte {
 	}
 	slices.Sort(keys)
 	for _, k := range keys {
-		fmt.Fprintf(&b, "\t\t<key>%s</key>\n\t\t<string>%s</string>\n", escape(k), escape(spec.env[k]))
+		fmt.Fprintf(&b, "\t\t<key>%s</key>\n\t\t<string>%s</string>\n", escapeServiceText(k), escapeServiceText(spec.env[k]))
 	}
-	b.WriteString("\t</dict>\n\t<key>RunAtLoad</key>\n\t<true/>\n\t<key>KeepAlive</key>\n\t<dict>\n\t\t<key>SuccessfulExit</key>\n\t\t<false/>\n\t</dict>\n\t<key>ThrottleInterval</key>\n\t<integer>10</integer>\n\t<key>AbandonProcessGroup</key>\n\t<true/>\n</dict>\n</plist>\n")
+	b.WriteString(servicePlistTrailer)
 	return []byte(b.String())
 }
 
-// A marker in arbitrary content is not enough. Accept only the expected
-// launchd Label and an absolute ao serve --foreground command in a regular
-// non-symlink plist. Reinstall never overwrites a different definition.
-type servicePlistNode struct {
-	XMLName  xml.Name
-	Text     string
-	Children []servicePlistNode
+// Only our exact generated flat definition is an ownership candidate.
+// Do not interpret arbitrary plist/XML documents or load entities/directives.
+type servicePlistDefinition struct {
+	label string
+	args  []string
+	env   map[string]string
 }
 
-// The definition is user-owned but may have been replaced by unrelated data.
-// Parse only the bounded plist vocabulary we write, with no custom entity
-// table or directive processing. Do not deserialize arbitrary recursive XML.
-func parseServicePlist(content []byte) (servicePlistNode, error) {
-	if len(content) > 1<<20 {
-		return servicePlistNode{}, errors.New("service definition too large")
-	}
-	dec := xml.NewDecoder(bytes.NewReader(content))
-	dec.Strict = true
-	var stack []servicePlistNode
-	var root servicePlistNode
-	seenRoot, seenDecl, seenDoctype := false, false, false
-	for count := 0; count < 512; count++ {
-		tok, err := dec.Token()
-		if errors.Is(err, io.EOF) {
-			if seenRoot && len(stack) == 0 {
-				return root, nil
-			}
-			return servicePlistNode{}, errors.New("incomplete service definition")
+// Decode exactly the fixed escapes emitted by encoding/xml.EscapeText,
+// once, then require canonical re-encoding. An escaped literal &lt; in
+// input data cannot become a tag or be unescaped a second time.
+func decodeGeneratedServiceText(value string) (string, bool) {
+	var out strings.Builder
+	rest := value
+	for {
+		before, after, ok := strings.Cut(rest, "&")
+		out.WriteString(before)
+		if !ok {
+			break
 		}
-		if err != nil {
-			return servicePlistNode{}, err
+		entity, tail, ok := strings.Cut(after, ";")
+		if !ok {
+			return "", false
 		}
-		switch v := tok.(type) {
-		case xml.ProcInst:
-			if v.Target != "xml" || seenDecl || seenDoctype || seenRoot {
-				return servicePlistNode{}, errors.New("unsupported XML processing instruction")
-			}
-			seenDecl = true
-		case xml.Directive:
-			if seenRoot || seenDoctype || string(v) != `DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"` {
-				return servicePlistNode{}, errors.New("unsupported XML directive")
-			}
-			// This is a fixed literal declaration, not a DTD to load or expand.
-			seenDoctype = true
-		case xml.Comment:
-			// Ownership is separately established by exact generated bytes.
-		case xml.StartElement:
-			if v.Name.Space != "" || len(stack) >= 8 {
-				return servicePlistNode{}, errors.New("invalid plist depth or namespace")
-			}
-			if len(stack) == 0 {
-				if seenRoot || v.Name.Local != "plist" || len(v.Attr) != 1 || v.Attr[0].Name.Space != "" || v.Attr[0].Name.Local != "version" || v.Attr[0].Value != "1.0" {
-					return servicePlistNode{}, errors.New("invalid plist root")
-				}
-				seenRoot = true
-			} else {
-				if len(v.Attr) != 0 {
-					return servicePlistNode{}, errors.New("unsupported plist attributes")
-				}
-				switch v.Name.Local {
-				case "dict", "array", "key", "string", "integer", "true", "false":
-				default:
-					return servicePlistNode{}, errors.New("unsupported plist element")
-				}
-			}
-			stack = append(stack, servicePlistNode{XMLName: v.Name})
-		case xml.CharData:
-			if len(stack) == 0 {
-				if strings.TrimSpace(string(v)) != "" {
-					return servicePlistNode{}, errors.New("text outside plist root")
-				}
-				continue
-			}
-			n := &stack[len(stack)-1]
-			n.Text += string(v)
-		case xml.EndElement:
-			if len(stack) == 0 || stack[len(stack)-1].XMLName != v.Name {
-				return servicePlistNode{}, errors.New("invalid plist nesting")
-			}
-			n := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-			if len(stack) == 0 {
-				root = n
-			} else {
-				parent := &stack[len(stack)-1]
-				parent.Children = append(parent.Children, n)
-			}
+		switch entity {
+		case "#34":
+			out.WriteByte('"')
+		case "#39":
+			out.WriteByte('\'')
+		case "amp":
+			out.WriteByte('&')
+		case "lt":
+			out.WriteByte('<')
+		case "gt":
+			out.WriteByte('>')
+		case "#x9":
+			out.WriteByte('\t')
+		case "#xA":
+			out.WriteByte('\n')
+		case "#xD":
+			out.WriteByte('\r')
 		default:
-			return servicePlistNode{}, errors.New("unsupported XML token")
+			return "", false
 		}
+		rest = tail
 	}
-	return servicePlistNode{}, errors.New("service definition token limit exceeded")
+	decoded := out.String()
+	return decoded, escapeServiceText(decoded) == value
+}
+
+func parseServicePlist(content []byte) (servicePlistDefinition, error) {
+	var empty servicePlistDefinition
+	invalid := errors.New("service definition is not the generated canonical plist")
+	if len(content) > 1<<20 || bytes.Count(content, []byte{'\n'}) > 64 {
+		return empty, invalid
+	}
+	rest, ok := strings.CutPrefix(string(content), servicePlistHeader)
+	if !ok {
+		return empty, invalid
+	}
+	rest, ok = strings.CutSuffix(rest, servicePlistTrailer)
+	if !ok {
+		return empty, invalid
+	}
+	// Only these literal structural lines and canonical scalar values may
+	// appear. The fixed trailing service policy cannot be replaced or extended.
+	take := func(expected string) bool {
+		line, tail, ok := strings.Cut(rest, "\n")
+		if !ok || line != expected {
+			return false
+		}
+		rest = tail
+		return true
+	}
+	field := func(prefix, suffix string) (string, bool) {
+		line, tail, ok := strings.Cut(rest, "\n")
+		if !ok {
+			return "", false
+		}
+		value, ok := strings.CutPrefix(line, prefix)
+		if !ok {
+			return "", false
+		}
+		value, ok = strings.CutSuffix(value, suffix)
+		if !ok {
+			return "", false
+		}
+		decoded, ok := decodeGeneratedServiceText(value)
+		if ok {
+			rest = tail
+		}
+		return decoded, ok
+	}
+	var def servicePlistDefinition
+	if !take("\t<key>Label</key>") {
+		return empty, invalid
+	}
+	def.label, ok = field("\t<string>", "</string>")
+	if !ok || def.label == "" || !take("\t<key>ProgramArguments</key>") || !take("\t<array>") {
+		return empty, invalid
+	}
+	for range 5 {
+		arg, ok := field("\t\t<string>", "</string>")
+		if !ok {
+			return empty, invalid
+		}
+		def.args = append(def.args, arg)
+	}
+	if !take("\t</array>") || !take("\t<key>EnvironmentVariables</key>") || !take("\t<dict>") {
+		return empty, invalid
+	}
+	def.env = map[string]string{}
+	previous := ""
+	for rest != "" {
+		key, ok := field("\t\t<key>", "</key>")
+		if !ok || key <= previous {
+			return empty, invalid
+		}
+		switch key {
+		case "HOME", "AO_DATA_DIR", "AO_RUN_FILE", "AO_PORT", "PATH", "DO_NOT_TRACK":
+		default:
+			return empty, invalid
+		}
+		value, ok := field("\t\t<string>", "</string>")
+		if !ok {
+			return empty, invalid
+		}
+		def.env[key] = value
+		previous = key
+	}
+	return def, nil
 }
 
 func ownedMacServicePlist(content []byte, label string) bool {
-	if !bytes.Contains(content, []byte("<!-- "+serviceMarker+" -->")) {
-		return false
-	}
-	doc, err := parseServicePlist(content)
-	if err != nil || doc.XMLName.Local != "plist" || len(doc.Children) != 1 || doc.Children[0].XMLName.Local != "dict" {
-		return false
-	}
-	items := doc.Children[0].Children
-	if len(items)%2 != 0 {
-		return false
-	}
-	seen := map[string]bool{}
-	labelOK, argsOK := false, false
-	for i := 0; i < len(items); i += 2 {
-		key, value := items[i], items[i+1]
-		if key.XMLName.Local != "key" || seen[key.Text] {
-			return false
-		}
-		seen[key.Text] = true
-		switch key.Text {
-		case "Label":
-			labelOK = value.XMLName.Local == "string" && value.Text == label
-		case "ProgramArguments":
-			a := value.Children
-			argsOK = value.XMLName.Local == "array" && len(a) >= 3 && a[0].XMLName.Local == "string" && filepath.IsAbs(a[0].Text) && a[1].XMLName.Local == "string" && a[1].Text == "serve" && a[2].XMLName.Local == "string" && a[2].Text == "--foreground"
-		}
-	}
-	return labelOK && argsOK
+	def, err := parseServicePlist(content)
+	return err == nil && validGeneratedServiceIdentity(def, label)
+}
+
+func validGeneratedServiceIdentity(def servicePlistDefinition, label string) bool {
+	return def.label == label && len(def.args) == 5 && filepath.IsAbs(def.args[0]) && def.args[1] == "serve" && def.args[2] == "--foreground" && def.args[3] == "--port"
 }
 
 func readMacServiceFile(spec macServiceSpec) ([]byte, bool, error) {
@@ -432,43 +453,11 @@ func matchesMacServiceRuntime(out []byte, spec macServiceSpec) bool {
 // not the invoking shell's changed PATH, executable or --port default.
 func installedMacServiceSpec(spec macServiceSpec, content []byte) (macServiceSpec, error) {
 	home := spec.env["HOME"]
-	doc, err := parseServicePlist(content)
-	if err != nil || !ownedMacServicePlist(content, spec.status.Name) {
+	def, err := parseServicePlist(content)
+	if err != nil || !validGeneratedServiceIdentity(def, spec.status.Name) {
 		return spec, errors.New("unverified installed definition")
 	}
-	for i := 0; i < len(doc.Children[0].Children); i += 2 {
-		key, value := doc.Children[0].Children[i], doc.Children[0].Children[i+1]
-		switch key.Text {
-		case "ProgramArguments":
-			spec.args = nil
-			for _, a := range value.Children {
-				if a.XMLName.Local != "string" {
-					return spec, errors.New("unverified installed arguments")
-				}
-				spec.args = append(spec.args, a.Text)
-			}
-		case "EnvironmentVariables":
-			spec.env = map[string]string{}
-			if value.XMLName.Local != "dict" || len(value.Children)%2 != 0 {
-				return spec, errors.New("unverified installed environment")
-			}
-			for j := 0; j < len(value.Children); j += 2 {
-				k, v := value.Children[j], value.Children[j+1]
-				if k.XMLName.Local != "key" || v.XMLName.Local != "string" {
-					return spec, errors.New("unverified installed environment")
-				}
-				switch k.Text {
-				case "HOME", "AO_DATA_DIR", "AO_RUN_FILE", "AO_PORT", "PATH", "DO_NOT_TRACK":
-				default:
-					return spec, errors.New("unverified installed environment")
-				}
-				if _, ok := spec.env[k.Text]; ok {
-					return spec, errors.New("duplicate installed environment")
-				}
-				spec.env[k.Text] = v.Text
-			}
-		}
-	}
+	spec.args, spec.env = def.args, def.env
 	if len(spec.args) != 5 || spec.args[3] != "--port" || spec.env["HOME"] != home || spec.env["AO_PORT"] != spec.args[4] || spec.env["AO_DATA_DIR"] != spec.status.Daemon.DataDir || spec.env["AO_RUN_FILE"] != spec.status.Daemon.RunFile {
 		return spec, errors.New("installed service identity differs")
 	}

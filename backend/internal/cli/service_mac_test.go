@@ -693,3 +693,39 @@ func TestMacServicePlistRejectsUntrustedXML(t *testing.T) {
 		t.Fatal("valid escaped content rejected")
 	}
 }
+
+func TestMacServicePlistCanonicalEscapesAndIdentity(t *testing.T) {
+	_, f, _ := macServiceFixture(t)
+	spec := f.spec
+	spec.env["PATH"] = "/qa &lt; &amp; <safe> \"quoted\" 'apostrophe'\t\n\r /bin"
+	spec.args = append([]string(nil), spec.args...)
+	spec.args[0] = "/qa &lt; \"quoted\"/ao"
+	content := renderMacServicePlist(spec)
+	restored, err := installedMacServiceSpec(spec, content)
+	if err != nil || !slices.Equal(restored.args, spec.args) || restored.env["PATH"] != spec.env["PATH"] {
+		t.Fatalf("escaped value changed: %v", err)
+	}
+	if ownedMacServicePlist(content, "foreign-label") {
+		t.Fatal("foreign label accepted")
+	}
+	for _, tc := range []struct{ name, old, new string }{
+		{"noncanonical-entity", "&#34;", "&quot;"},
+		{"unknown-entity", "&amp;lt;", "&example;"},
+		{"custom-nested-entity", "&amp;lt;", "&#x26;lt;"},
+		{"changed-policy", "<integer>10</integer>", "<integer>1</integer>"},
+		{"noncanonical-whitespace", "\t<key>Label</key>", "  <key>Label</key>"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			changed := bytes.Replace(content, []byte(tc.old), []byte(tc.new), 1)
+			if bytes.Equal(content, changed) {
+				t.Fatal("mutation not applied")
+			}
+			if ownedMacServicePlist(changed, spec.status.Name) {
+				t.Fatal("noncanonical definition accepted")
+			}
+			if _, err := installedMacServiceSpec(spec, changed); err == nil {
+				t.Fatal("mutating owner accepted")
+			}
+		})
+	}
+}
