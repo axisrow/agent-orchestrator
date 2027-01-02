@@ -224,7 +224,7 @@ func TestReviewBotSnapshotLinkedIssues(t *testing.T) {
 		})
 		client := &Client{apiBaseURL: "https://api.github.test", httpClient: &http.Client{Transport: tr}}
 		reader := botReader{app: &ReviewApp{scope: botScope, client: client}, token: "fixture"}
-		s, err := reader.snapshot(t.Context(), pr, "")
+		s, err := reader.snapshot(t.Context(), pr, "", bot.ReviewDecision{Head: head, AllowSnapshot: true})
 		if err == nil && !slices.Equal(reads, []string{"/issues/20", "/issues/21"}) {
 			t.Fatalf("expected one read per distinct reference, got %v", reads)
 		}
@@ -269,11 +269,22 @@ func TestReviewBotSnapshotLinkedIssues(t *testing.T) {
 	}
 }
 
+func approvedEvidence(target bot.Target) reviewEvidence {
+	expires := time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC)
+	return reviewEvidence{
+		Policy:   bot.ReviewPolicy{Scope: botScope, OwnerID: 31, AuthenticatedID: 31, AuthExpiresAt: expires, TrustedAuthors: map[int64]time.Time{32: expires}},
+		Approval: bot.ReviewApproval{Scope: botScope, Target: target, OwnerID: 31, HeadOwnerID: 30, AuthorID: 32, ApproverID: 31, ExpiresAt: expires},
+		Author:   bot.ReviewActor{ID: 32, PermissionID: 32, RepositoryID: 10, Type: "User", Permission: "write"},
+		Approver: bot.ReviewActor{ID: 31, PermissionID: 31, RepositoryID: 10, Type: "User", Permission: "admin"},
+	}
+}
+
 func TestReviewBotExactReadAndSingleWriteShape(t *testing.T) {
 	head, base := strings.Repeat("a", 40), strings.Repeat("b", 40)
 	target := bot.Target{Number: 40, RepoID: 10, HeadRepoID: 10, HeadRef: "worker", BaseRef: "main", DefaultBranch: "main", Open: true, Head: head, Base: base}
 	q := bot.Request{Scope: botScope, Target: target, Op: "snapshot"}
-	writes, issueReads := 0, 0
+	writes, issueReads, ruleReads := 0, 0, 0
+	authorID, headOwnerID, headRepoID := 32, 30, 10
 	reviews := "[]"
 	extra := ""
 	manual := "[]"
@@ -318,10 +329,11 @@ func TestReviewBotExactReadAndSingleWriteShape(t *testing.T) {
 		case "/app/installations/9":
 			return fmt.Sprintf(`{"id":9,"app_id":1234,"app_slug":"aomate","repository_selection":"selected","permissions":{"metadata":"read","pull_requests":"write","contents":"read","issues":"read"%s}}`, extra), 200
 		case "/pulls/40":
-			return fmt.Sprintf(`{"number":40,"state":"open","title":"Fixes #20","body":"Closes #22. Fixes #20.","html_url":"https://github.com/axisrow/agent-orchestrator/pull/40","changed_files":1,"base":{"ref":"main","sha":%q,"repo":{"id":10,"full_name":"axisrow/agent-orchestrator","default_branch":"main"}},"head":{"ref":"worker","sha":%q,"repo":{"id":10}}}`, base, head), 200
+			return fmt.Sprintf(`{"number":40,"state":"open","title":"Fixes #20","body":"Closes #22. Fixes #20.","html_url":"https://github.com/axisrow/agent-orchestrator/pull/40","changed_files":1,"user":{"id":%d,"type":"User"},"base":{"ref":"main","sha":%q,"repo":{"owner":{"id":30},"id":10,"full_name":"axisrow/agent-orchestrator","default_branch":"main"}},"head":{"ref":"worker","sha":%q,"repo":{"owner":{"id":%d},"id":%d}}}`, authorID, base, head, headOwnerID, headRepoID), 200
 		case "/compare/" + base + "..." + head:
 			return fmt.Sprintf(`{"merge_base_commit":{"sha":%q},"files":[{"filename":"x","changes":1,"patch":"@@ -0,0 +1 @@\n+ok"}]}`, base), 200
 		case "/contents/AGENTS.md":
+			ruleReads++
 			if r.URL.Query().Get("ref") != base {
 				t.Fatal("untrusted head rules")
 			}
@@ -345,6 +357,67 @@ func TestReviewBotExactReadAndSingleWriteShape(t *testing.T) {
 	})
 	inbox := &testInbox{}
 	a := ReviewApp{scope: botScope, client: newAppTestClient(t, "https://api.github.test", &http.Client{Transport: tr}), store: inbox}
+	// Exercise the actual gateway before permitting any context reads.
+	triage := func(reason string) {
+		t.Helper()
+		request := q
+		request.Previous = strings.Repeat("c", 40)
+		request.Target.HeadRepoID = int64(headRepoID)
+		got, err := a.Call(t.Context(), request)
+		snap := got.Snapshot
+		if err != nil || got.Decision.AllowSnapshot || got.Decision.Reason != reason || got.Decision.Head != head || got.Decision.ObservedAt.IsZero() ||
+			len(snap.Files) != 1 || snap.Files[0].Filename != "x" || snap.MergeBase != base || snap.DeltaFrom != "" ||
+			snap.Title != "" || snap.Description != "" || snap.Rules != "" || len(snap.Issues) != 0 || ruleReads != 0 || issueReads != 0 || writes != 0 {
+			t.Fatalf("expected diff only (%s), got %+v, err=%v", reason, got, err)
+		}
+	}
+	triage("missing_provenance")
+	e := approvedEvidence(target)
+	var evidenceErr error
+	a.evidence = func(context.Context, bot.Target, int64) (reviewEvidence, error) { return e, evidenceErr }
+	evidenceErr = io.ErrUnexpectedEOF
+	triage("missing_provenance")
+	evidenceErr = nil
+	authorID = 0
+	triage("missing_provenance")
+	authorID = 99
+	triage("missing_provenance")
+	authorID = 32
+	headOwnerID = 99
+	triage("fork_or_owner_mismatch")
+	headOwnerID = 30
+	headRepoID = 99
+	triage("fork_or_owner_mismatch")
+	headRepoID = 10
+	e.Policy.TrustedAuthors = nil
+	triage("author_not_granted")
+	exactTarget := bot.Request{Scope: botScope, Target: target, Op: "target"}
+	denied, err := a.Call(t.Context(), exactTarget)
+	if err != nil || denied.Decision.AllowSnapshot || denied.Decision.Reason != "author_not_granted" || !denied.Target.Same(target) {
+		t.Fatal("revoked exact target origin was not denied", denied, err)
+	}
+	e = approvedEvidence(target)
+	allowed, err := a.Call(t.Context(), exactTarget)
+	if err != nil || !allowed.Decision.AllowSnapshot || allowed.Decision.Head != head || !allowed.Target.Same(target) || writes != 0 || ruleReads != 0 || issueReads != 0 {
+		t.Fatal("exact target must only return current origin evidence", allowed, err)
+	}
+	e = approvedEvidence(target)
+	e.Approval.Target.Head = base
+	triage("invalid_approval")
+	e = approvedEvidence(target)
+	e.Approver.Permission = "read"
+	triage("unverified_approver")
+	a.allowPublish = true
+	for _, op := range []string{"publish", "retry"} {
+		request := q
+		request.Op = op
+		request.Publication = bot.Publication{RunID: "run-1", Body: "summary", Event: "APPROVE"}
+		if _, err := a.Call(t.Context(), request); err != bot.ErrDenied || writes != 0 || inbox.reserved != 0 {
+			t.Fatal("denied origin reached publication", err)
+		}
+	}
+	a.allowPublish = false
+	e = approvedEvidence(target)
 	// A transient error must abort the snapshot. A fresh read of the same
 	// revision can then succeed without the missing issue from the PR body.
 	var he *HTTPError
@@ -352,7 +425,7 @@ func TestReviewBotExactReadAndSingleWriteShape(t *testing.T) {
 		t.Fatal("snapshot should stop on a transient error", err, writes)
 	}
 	data, err := a.Call(t.Context(), q)
-	if err != nil || data.Snapshot.Rules != "rules" || data.Snapshot.Description != "Closes #22. Fixes #20." ||
+	if err != nil || !data.Decision.AllowSnapshot || data.Decision.Reason != "approved_read_only" || data.Snapshot.Rules != "rules" || data.Snapshot.Description != "Closes #22. Fixes #20." ||
 		!slices.Equal(data.Snapshot.Issues, []string{"#20 task\ncriteria"}) || issueReads != 2 {
 		t.Fatal(data, err)
 	}
@@ -373,6 +446,21 @@ func TestReviewBotExactReadAndSingleWriteShape(t *testing.T) {
 		t.Fatal(got, err)
 	}
 	manual = "[]"
+	// Simulate a grant revoked between admission and the final PR re-fetch.
+	source := a.evidence
+	checks := 0
+	a.evidence = func(context.Context, bot.Target, int64) (reviewEvidence, error) {
+		checks++
+		current := e
+		if checks > 1 {
+			current.Approver.Permission = "read"
+		}
+		return current, nil
+	}
+	if _, err := a.Call(t.Context(), q); err != bot.ErrDenied || checks != 2 || writes != 0 || inbox.reserved != 0 {
+		t.Fatal("revoked approval reached publication", err, checks)
+	}
+	a.evidence = source
 	got, err = a.Call(t.Context(), q)
 	if err != nil || got.Proof.State != "COMMENTED" || writes != 1 || inbox.reserved != 1 {
 		t.Fatal(got, err, writes)

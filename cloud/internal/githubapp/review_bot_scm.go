@@ -22,6 +22,7 @@ type botRef struct {
 
 type botPull struct {
 	Number             int
+	User               botUser
 	State, Title, Body string
 	HTMLURL            string `json:"html_url"`
 	Base, Head         botRef
@@ -58,7 +59,7 @@ type comparison struct {
 var objectID = regexp.MustCompile("^[0-9a-f]{40}$")
 var linked = regexp.MustCompile(`(?i)\b(?:fix(?:es|ed)?|clos(?:es?|ed)|resolv(?:es?|ed))\s+#([1-9][0-9]{0,8})\b`)
 
-func (b botReader) snapshot(ctx context.Context, p botPull, previous string) (bot.Snapshot, error) {
+func (b botReader) snapshot(ctx context.Context, p botPull, previous string, decision bot.ReviewDecision) (bot.Snapshot, error) {
 	var s bot.Snapshot
 	var d comparison
 	if err := b.get(ctx, "/compare/"+p.Base.SHA+"..."+p.Head.SHA, &d); err != nil {
@@ -71,6 +72,10 @@ func (b botReader) snapshot(ctx context.Context, p botPull, previous string) (bo
 	}
 	if _, err := s.Index(); err != nil {
 		return s, err
+	}
+	if !decision.AllowSnapshot || decision.Head != p.Head.SHA {
+		// Triage cannot select another comparison or follow links in PR text.
+		return s, nil
 	}
 	if previous != "" && objectID.MatchString(previous) && previous != p.Head.SHA {
 		var delta comparison
@@ -240,6 +245,9 @@ func (b botReader) publish(ctx context.Context, q bot.Request) (bot.Proof, error
 	}
 	if len(cmp.Files) != pr.Changed || !pr.target().Same(q.Target) || !pr.target().Eligible() {
 		return none, bot.ErrStale
+	}
+	if !a.decide(ctx, pr).AllowSnapshot {
+		return none, bot.ErrDenied
 	}
 	comments := make([]map[string]any, 0, len(p.Findings))
 	for _, f := range p.Findings {
