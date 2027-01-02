@@ -556,7 +556,7 @@ type Manager struct {
 	// this set only de-duplicates scheduling across the failure hook and the
 	// sweep, and dies with the daemon (the sweep re-arms from the row).
 	launchRetryMu      sync.Mutex
-	launchRetryPending map[domain.SessionID]bool
+	launchRetryPending map[domain.SessionID]*launchRetryClaim
 	// launchRetryResume replaces the supervisor's resume call. Nil in
 	// production; tests stub it to drive the state machine deterministically.
 	launchRetryResume func(ctx context.Context, id domain.SessionID, attempt int) (RestoreResult, error)
@@ -1104,7 +1104,7 @@ func New(d Deps) *Manager {
 		taskPreparations:               make(map[domain.TaskPreparationToken]*taskPreparation),
 		taskNamingSlots:                make(chan struct{}, 4),
 		asyncChatSpawns:                make(map[domain.SessionID]*asyncChatSpawnRun),
-		launchRetryPending:             make(map[domain.SessionID]bool),
+		launchRetryPending:             make(map[domain.SessionID]*launchRetryClaim),
 		relaunchFailures:               make(map[domain.SessionID]struct{}),
 		taskPreparationTTL:             defaultTaskPreparationTTL,
 		openTranscriptFile:             os.Open,
@@ -3846,7 +3846,11 @@ func (m *Manager) ResumeAgentForProviderSwitch(ctx context.Context, id domain.Se
 // retries, including update stops that have no stale-binary failure marker.
 // operation labels the relaunch for failure logs and the restored telemetry
 // trigger (see restoreTrigger).
-func (m *Manager) resumeAgentWithOperation(ctx context.Context, id domain.SessionID, requireNativeHistory bool, operation string, explicitResume bool) (result RestoreResult, err error) {
+func (m *Manager) resumeAgentWithOperation(ctx context.Context, id domain.SessionID, requireNativeHistory bool, operation string, explicitResume bool) (RestoreResult, error) {
+	return m.resumeAgentWithOperationClaim(ctx, id, requireNativeHistory, operation, explicitResume, nil)
+}
+
+func (m *Manager) resumeAgentWithOperationClaim(ctx context.Context, id domain.SessionID, requireNativeHistory bool, operation string, explicitResume bool, claim *launchRetryClaim) (result RestoreResult, err error) {
 	defer func() {
 		if err == nil {
 			m.clearRelaunchFailure(id)
@@ -3862,6 +3866,11 @@ func (m *Manager) resumeAgentWithOperation(ctx context.Context, id domain.Sessio
 			m.endAgentResume(id)
 		}
 	}()
+	// Once resume admission is held, a manual resume that already cleared
+	// this episode cannot be followed by its obsolete automatic callback.
+	if claim != nil && !m.ownsLaunchAttempt(claim) {
+		return RestoreResult{}, context.Canceled
+	}
 	if active, err := m.hasActiveInterfaceTransition(ctx, id); err != nil {
 		return RestoreResult{}, fmt.Errorf("resume agent %s: interface transition: %w", id, err)
 	} else if active {

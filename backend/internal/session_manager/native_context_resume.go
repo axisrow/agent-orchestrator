@@ -40,7 +40,7 @@ func (m *Manager) checkNativeContextSource(ctx context.Context, _ string, rec do
 	// automatic retry. Never clear another timer's pending claim (#848).
 	// The released launch is ineligible for ordinary automatic relaunch.
 	m.launchRetryMu.Lock()
-	pending := m.launchRetryPending[rec.ID]
+	pending := m.launchRetryPending[rec.ID] != nil
 	m.launchRetryMu.Unlock()
 	if pending || launchReservationOpen(rec.ProvisionAttempts) || m.interruptedRecovery(rec) {
 		return fmt.Errorf("native context recovery already owns this session: %w", ErrNotResumable)
