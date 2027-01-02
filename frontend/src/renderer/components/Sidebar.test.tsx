@@ -296,6 +296,7 @@ function renderSidebar({
 	workspaces = [workspace],
 	remoteHosts = [],
 	remoteWorkspaces = [],
+	onOpenRemoteProject = vi.fn(),
 	onCreateRemoteProject = vi.fn().mockResolvedValue(undefined),
 	onInitializeRemoteProject = vi.fn().mockResolvedValue(undefined),
 	onRemoveRemoteProject = vi.fn().mockResolvedValue(undefined),
@@ -312,6 +313,7 @@ function renderSidebar({
 	workspaces?: WorkspaceSummary[];
 	remoteHosts?: RemoteHost[];
 	remoteWorkspaces?: WorkspaceSummary[];
+	onOpenRemoteProject?: (hostId: string, projectId: string) => void;
 	onCreateRemoteProject?: (hostId: string, input: CreateProjectInput) => Promise<void>;
 	onInitializeRemoteProject?: (hostId: string, path: string) => Promise<void>;
 	onRemoveRemoteProject?: (hostId: string, projectId: string) => Promise<void>;
@@ -348,6 +350,7 @@ function renderSidebar({
 						workspaces={workspaces}
 						remoteHosts={remoteHosts}
 						remoteWorkspaces={remoteWorkspaces}
+						onOpenRemoteProject={onOpenRemoteProject}
 						onCreateRemoteProject={onCreateRemoteProject}
 						onInitializeRemoteProject={onInitializeRemoteProject}
 						onRemoveRemoteProject={onRemoveRemoteProject}
@@ -737,6 +740,39 @@ describe("Sidebar", () => {
 			to: "/host/$hostId/project/$projectId/session/$sessionId",
 			params: { hostId: "box-a", projectId: "proj-1", sessionId: "proj-1-1" },
 		});
+	});
+
+	it("labels remote projects by name, keeps identically named projects selectable, and falls back to the ID when unnamed", () => {
+		const onOpenRemoteProject = vi.fn();
+		const remoteProjects = [
+			{ ...workspace, id: "remote-project-a", name: "Shared project", hostId: "box-a", sessions: [] },
+			{ ...workspace, id: "remote-project-b", name: "Shared project", hostId: "box-a", sessions: [] },
+			{ ...workspace, id: "remote-project-unlabeled", name: "  ", hostId: "box-a", sessions: [] },
+		];
+		renderSidebar({
+			remoteHosts: [{ hostId: "box-a", label: "Host A", url: "http://box-a:3001", status: "connected" }],
+			remoteWorkspaces: remoteProjects,
+			onOpenRemoteProject,
+		});
+
+		const projects = screen.getByTestId("sidebar-projects-scroller");
+		for (const id of ["remote-project-a", "remote-project-b"]) {
+			const row = projects.querySelector(`[data-remote-project-row][data-project-id="${id}"]`);
+			expect(row).not.toBeNull();
+			expect(within(row as HTMLElement).getByText("Shared project")).toBeInTheDocument();
+			expect(row).not.toHaveTextContent(id);
+		}
+		const first = projects.querySelector('[data-remote-project-row][data-project-id="remote-project-a"]') as HTMLElement;
+		const second = projects.querySelector('[data-remote-project-row][data-project-id="remote-project-b"]') as HTMLElement;
+		fireEvent.click(within(first).getByText("Shared project"));
+		expect(onOpenRemoteProject).toHaveBeenLastCalledWith("box-a", "remote-project-a");
+		fireEvent.click(within(second).getByText("Shared project"));
+		expect(onOpenRemoteProject).toHaveBeenLastCalledWith("box-a", "remote-project-b");
+
+		const unlabeled = projects.querySelector('[data-remote-project-row][data-project-id="remote-project-unlabeled"]') as HTMLElement;
+		expect(within(unlabeled).getByText("remote-project-unlabeled")).toBeInTheDocument();
+		fireEvent.click(within(unlabeled).getByText("remote-project-unlabeled"));
+		expect(onOpenRemoteProject).toHaveBeenLastCalledWith("box-a", "remote-project-unlabeled");
 	});
 
 	it("shows the cloud sign-in entry point while signed out", () => {
