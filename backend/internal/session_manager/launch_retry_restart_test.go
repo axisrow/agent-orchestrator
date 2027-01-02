@@ -42,7 +42,7 @@ func TestAutoRestartReservedThirdAttemptAcrossSQLiteRestart(t *testing.T) {
 				ProvisionState: domain.SessionProvisionReady, CreatedAt: now, UpdatedAt: now,
 				Metadata: domain.SessionMetadata{
 					WorkspacePath: "/ws/mer-1", Branch: "ao/mer-1/root",
-					RuntimeLaunchID: "launch-1", AgentSessionID: "native", RuntimeHandleID: "fake-handle",
+					RuntimeLaunchID: "launch-1", AgentSessionID: "native", AgentSessionIDLaunchID: "launch-1", RuntimeHandleID: "fake-handle",
 					ControllerGeneration: "old", ProviderConversationID: "thread",
 				},
 			}); err != nil {

@@ -187,7 +187,11 @@ func TestNativeContextResumeRejectsUnprovenSource(t *testing.T) {
 			case "unreleased":
 				rec.Metadata.RuntimeReleasedLaunchID = ""
 			case "pending-retry":
-				m.launchRetryPending[rec.ID] = true
+				claim := m.claimLaunchAttempt(rec.ID, 1)
+				if claim == nil {
+					t.Fatal("missing automatic retry claim")
+				}
+				t.Cleanup(func() { m.releaseLaunchAttempt(claim) })
 			case "reserved-retry":
 				rec.ProvisionAttempts = &domain.SessionProvisionAttempts{Attempts: 1, Limit: launchRetryLimit}
 			}
@@ -246,7 +250,12 @@ func TestNativeContextDoesNotChangeColdTmuxStartupRecovery(t *testing.T) {
 	if probe.Liveness != ports.FencedUnknown || probe.Reason != ports.FencedReasonProbeFailed {
 		t.Fatalf("cold tmux fence: %+v", probe)
 	}
-	result, err := m.resumeWithLaunchRetry(t.Context(), rec.ID, 1, true)
+	claim := m.claimLaunchAttempt(rec.ID, 1)
+	if claim == nil {
+		t.Fatal("missing automatic retry claim")
+	}
+	defer m.releaseLaunchAttempt(claim)
+	result, err := m.resumeWithLaunchRetry(t.Context(), claim, 1, true)
 	if err != nil {
 		t.Fatalf("existing startup retry rejected: %v", err)
 	}

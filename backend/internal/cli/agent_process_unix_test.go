@@ -15,12 +15,16 @@ func TestAgentProcessSuperviseReportsExitAndPreservesOutput(t *testing.T) {
 	srv, capture := activityServer(t, http.StatusOK, `{"ok":true}`)
 	writeRunFileFor(t, cfg, srv)
 
+	t.Setenv("SYNTHETIC_SECRET", "fake-secret-for-test")
 	out, errOut, err := executeCLI(t, Deps{
 		In:           strings.NewReader(""),
 		ProcessAlive: func(int) bool { return true },
-	}, "agent-process", "supervise", "--session", "ao-7", "--launch", "launch-3", "--", "sh", "-c", "printf supervised; exit 23")
+	}, "agent-process", "supervise", "--session", "ao-7", "--launch", "launch-3", "--", "sh", "-c", "printf supervised; printf %s \"$SYNTHETIC_SECRET\" >&2; exit 23")
 	if err != nil {
 		t.Fatalf("supervise returned child exit as command failure: %v\nstderr=%s", err, errOut)
+	}
+	if !strings.Contains(errOut, "fake-secret-for-test") || strings.Contains(capture.body, "fake-secret-for-test") {
+		t.Fatal("child stderr must stay local")
 	}
 	if out != "supervised" {
 		t.Fatalf("stdout = %q, want supervised", out)
@@ -32,7 +36,8 @@ func TestAgentProcessSuperviseReportsExitAndPreservesOutput(t *testing.T) {
 	if err := json.Unmarshal([]byte(capture.body), &req); err != nil {
 		t.Fatal(err)
 	}
-	want := setActivityAPIRequest{State: "exited", Event: "process-exited", LaunchID: "launch-3"}
+	code := 23
+	want := setActivityAPIRequest{ExitCode: &code, State: "exited", Event: "process-exited", LaunchID: "launch-3"}
 	if !reflect.DeepEqual(req, want) {
 		t.Fatalf("exit report = %+v, want %+v", req, want)
 	}
@@ -56,6 +61,13 @@ func TestAgentProcessSuperviseAcceptsDottedProjectSessionID(t *testing.T) {
 	}
 	if capture.path != "/api/v1/sessions/acme.dev-2/activity" {
 		t.Fatalf("exit report path = %q, want session activity endpoint", capture.path)
+	}
+	var req setActivityAPIRequest
+	if err := json.Unmarshal([]byte(capture.body), &req); err != nil {
+		t.Fatal(err)
+	}
+	if req.ExitCode == nil || *req.ExitCode != 0 {
+		t.Fatal("successful exit must preserve the present zero code")
 	}
 }
 

@@ -1745,6 +1745,17 @@ func (s *Service) toSessionWithFacts(ctx context.Context, rec domain.SessionReco
 	if awaitingUser && canAwaitUser(rec) {
 		rec.Activity.State = domain.ActivityWaitingInput
 	}
+	// Durable provisioning describes workspace ownership. Expose the
+	// supervised launch separately from a successful terminal allocation.
+	if a := rec.ProvisionAttempts; a != nil && a.SourceLaunchID != "" && !a.ArchiveRequested && !rec.IsTerminated && !rec.RuntimeReleased() {
+		if pending, _ := rec.CodexLaunchEvidence(); !pending && !sessionmanager.CodexRetryNativeHold(recorded) {
+			rec.ProvisionAttempts = nil
+		} else if a.Done {
+			rec.ProvisionState, rec.ProvisionError = domain.SessionProvisionFailed, a.LastError
+		} else {
+			rec.ProvisionState = domain.SessionProvisionProvisioning
+		}
+	}
 	readiness := "ready"
 	if recovery, ok := s.manager.(interface {
 		SessionStatusReadiness(domain.SessionRecord) string

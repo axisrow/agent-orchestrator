@@ -6971,6 +6971,73 @@ func TestResumeAgentMapsRelaunchFailureToConflict(t *testing.T) {
 	}
 }
 
+func TestCodexRetryDoesNotReportReadyUntilHandshake(t *testing.T) {
+	svc := &Service{store: &fakeStore{}, clock: time.Now}
+	rec := domain.SessionRecord{
+		ID: "s", Harness: domain.HarnessCodex, Mode: domain.SessionModeTUI,
+		Metadata:          domain.SessionMetadata{RuntimeLaunchID: "new"},
+		ProvisionState:    domain.SessionProvisionReady,
+		ProvisionAttempts: &domain.SessionProvisionAttempts{SourceLaunchID: "old", Attempts: 3, Limit: 3, LastError: "exit code 23"},
+	}
+	view := func() domain.Session {
+		return svc.toSessionWithFacts(t.Context(), rec, nil, nil, false, "", nil, false)
+	}
+	if got := view(); got.ProvisionState != domain.SessionProvisionProvisioning {
+		t.Fatalf("waiting: %s", got.ProvisionState)
+	}
+	rec.ProvisionAttempts.Done = true
+	rec.Activity.State = domain.ActivityExited
+	if got := view(); got.ProvisionState != domain.SessionProvisionFailed || got.ProvisionError != "exit code 23" {
+		t.Fatalf("failed: %s %s", got.ProvisionState, got.ProvisionError)
+	}
+	rec.ProvisionAttempts.Done = false
+	rec.Activity.State = domain.ActivityIdle
+	rec.Metadata.AgentSessionID, rec.Metadata.AgentSessionIDLaunchID = "native", "new"
+	if got := view(); got.ProvisionState != domain.SessionProvisionReady || got.ProvisionAttempts != nil {
+		t.Fatalf("recovered: %s %+v", got.ProvisionState, got.ProvisionAttempts)
+	}
+}
+
+func TestCodexAcknowledgedRetryFinalNativeHoldRemainsVisible(t *testing.T) {
+	svc := &Service{store: &fakeStore{}, clock: time.Now}
+	reason := fmt.Errorf("codex automatic retry requires current native conversation evidence: %w", ports.ErrNativeHistoryUnavailable).Error()
+	for _, tc := range []struct {
+		name, source, failure string
+		done                  bool
+		activity              domain.ActivityState
+		wantHold              bool
+	}{
+		{"current final hold", "current", reason, true, domain.ActivityExited, true},
+		{"old generation", "old", reason, true, domain.ActivityExited, false},
+		{"not final", "current", reason, false, domain.ActivityExited, false},
+		{"ordinary recovery", "current", "exit code 23", true, domain.ActivityExited, false},
+		{"active recovery", "current", reason, true, domain.ActivityIdle, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := domain.SessionRecord{
+				ID: "s", Harness: domain.HarnessCodex, Mode: domain.SessionModeTUI,
+				Metadata: domain.SessionMetadata{RuntimeLaunchID: "current", CodexActivityFacts: `{"launchId":"current","promptAcknowledged":true}`},
+				Activity: domain.Activity{State: tc.activity}, ProvisionState: domain.SessionProvisionReady,
+				ProvisionAttempts: &domain.SessionProvisionAttempts{SourceLaunchID: tc.source, Attempts: 2, Limit: 3, LastError: tc.failure, Done: tc.done},
+			}
+			if pending, _ := rec.CodexLaunchEvidence(); pending {
+				t.Fatal("fixture must be acknowledged")
+			}
+			got := svc.toSessionWithFacts(t.Context(), rec, nil, nil, false, "", nil, false)
+			if tc.wantHold {
+				if got.ProvisionState != domain.SessionProvisionFailed || got.ProvisionError != reason || got.ProvisionAttempts != rec.ProvisionAttempts {
+					t.Fatalf("final hold hidden: %+v", got)
+				}
+			} else if got.ProvisionState != domain.SessionProvisionReady || got.ProvisionAttempts != nil {
+				t.Fatalf("stale or recovered attempt leaked: %+v", got)
+			}
+			if rec.ProvisionState != domain.SessionProvisionReady || rec.ProvisionAttempts.LastError != tc.failure {
+				t.Fatal("projection changed durable facts")
+			}
+		})
+	}
+}
+
 func TestRequiredQAWaitFollowsWorkerAndHead(t *testing.T) {
 	st := newFakeStore()
 	st.sessions["worker"] = domain.SessionRecord{ID: "worker", Kind: domain.KindWorker, ProjectID: "project", Activity: domain.Activity{State: domain.ActivityIdle}}

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -683,4 +685,578 @@ func TestAutoRestartStableRecovery(t *testing.T) {
 			t.Fatalf("resumes=%d attempt=%d", stub.started, stub.attempt)
 		}
 	})
+}
+
+func TestAutoRestartManualResumeInvalidatesOldCountdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, st, _ := newChatManager(t, &recordingLauncher{})
+		queue := deferredBackground(m)
+		rec := seededExitedSession(t, st)
+		starts := 0
+		m.launchRetryResume = func(_ context.Context, id domain.SessionID, attempt int) (RestoreResult, error) {
+			starts++
+			if attempt != starts {
+				t.Fatalf("resume %d used attempt %d", starts, attempt)
+			}
+			current := st.sessions[id]
+			current.Metadata.ControllerGeneration = fmt.Sprintf("exit-%d", starts)
+			current.Activity.LastActivityAt = m.clock()
+			st.sessions[id] = current
+			return RestoreResult{Session: current}, nil
+		}
+
+		// A manual resume clears the episode during backoff. Its worker
+		// exits too, and the next sweep reserves a fresh attempt one.
+		if err := m.AutoRestartLaunches(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.clearLaunchRetry(t.Context(), rec.ID); err != nil {
+			t.Fatal(err)
+		}
+		rec.Metadata.ControllerGeneration = "manual"
+		st.sessions[rec.ID] = rec
+		if err := m.AutoRestartLaunches(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if len(*queue) != 2 {
+			t.Fatalf("queued=%d, want old and new countdowns", len(*queue))
+		}
+		old := (*queue)[0]
+		*queue = (*queue)[1:]
+		old()
+		time.Sleep(launchRetryBackoff[0])
+		if err := m.AutoRestartLaunches(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if starts != 0 || len(*queue) != 1 {
+			t.Fatalf("obsolete countdown: starts=%d queued=%d, want 0 and 1", starts, len(*queue))
+		}
+		drainDeferred(queue)
+		state := st.sessions[rec.ID].ProvisionAttempts
+		if starts != launchRetryLimit || state == nil || !state.Done || state.Attempts != launchRetryLimit {
+			t.Fatalf("starts=%d state=%+v, want one exhausted episode", starts, state)
+		}
+	})
+}
+
+type blockingRetryWriteStore struct {
+	*fakeStore
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *blockingRetryWriteStore) SetSessionProvisionAttemptsUnlessArchived(ctx context.Context, id domain.SessionID, attempts *domain.SessionProvisionAttempts, now time.Time) (bool, error) {
+	if attempts != nil && attempts.NextRetryAt != nil {
+		close(s.entered)
+		<-s.release
+	}
+	return s.fakeStore.SetSessionProvisionAttemptsUnlessArchived(ctx, id, attempts, now)
+}
+
+func TestAutoRestartManualClearSerializesClaimWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, st, _ := newChatManager(t, &recordingLauncher{})
+		queue := deferredBackground(m)
+		rec := seededExitedSession(t, st)
+		blocked := &blockingRetryWriteStore{fakeStore: st, entered: make(chan struct{}), release: make(chan struct{})}
+		m.store = blocked
+		claim := m.claimLaunchAttempt(rec.ID, 1)
+		if claim == nil {
+			t.Fatal("missing initial claim")
+		}
+		queued := make(chan struct{})
+		go func() {
+			m.queueLaunchAttempt(claim, rec, 1, "")
+			close(queued)
+		}()
+		<-blocked.entered
+
+		// If the old writer did not hold the claim lock, deliberately let
+		// manual clear finish before its delayed write. Otherwise the two
+		// operations must linearize with the write first and clear second.
+		unlocked := m.launchRetryMu.TryLock()
+		if unlocked {
+			m.launchRetryMu.Unlock()
+		}
+		cleared := make(chan error, 1)
+		go func() { cleared <- m.clearLaunchRetry(t.Context(), rec.ID) }()
+		var clearErr error
+		if unlocked {
+			clearErr = <-cleared
+		}
+		close(blocked.release)
+		<-queued
+		if !unlocked {
+			clearErr = <-cleared
+		}
+		if clearErr != nil {
+			t.Fatal(clearErr)
+		}
+		if unlocked || st.sessions[rec.ID].ProvisionAttempts != nil || m.ownsLaunchAttempt(claim) {
+			t.Fatalf("obsolete write survived manual clear: unlocked=%v state=%+v", unlocked, st.sessions[rec.ID].ProvisionAttempts)
+		}
+		m.launchRetryResume = func(context.Context, domain.SessionID, int) (RestoreResult, error) {
+			t.Fatal("obsolete callback started after manual clear")
+			return RestoreResult{}, nil
+		}
+		drainDeferred(queue)
+	})
+}
+
+func TestLaunchRetryAdmissionRejectsObsoleteClaim(t *testing.T) {
+	m, st, _ := newChatManager(t, &recordingLauncher{})
+	rec := seededExitedSession(t, st)
+	claim := m.claimLaunchAttempt(rec.ID, 1)
+	if claim == nil {
+		t.Fatal("missing initial claim")
+	}
+	if err := m.clearLaunchRetry(t.Context(), rec.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.resumeAgentWithOperationClaim(t.Context(), rec.ID, false, "launch retry", false, claim); !errors.Is(err, context.Canceled) {
+		t.Fatalf("obsolete automatic admission: %v, want canceled", err)
+	}
+}
+
+func TestLaunchRetryOnlyClearsOwnedInterruptedGeneration(t *testing.T) {
+	m, st, _ := newChatManager(t, &recordingLauncher{})
+	m.dataDir = t.TempDir()
+	rec := seededExitedSession(t, st)
+	rec.Mode = domain.SessionModeTUI
+	rec.CreatedAt = m.clock()
+	rec.Activity.LastActivityAt = m.clock()
+	rec.Metadata.AgentSessionID = "native-thread"
+	note := func(launch string) domain.SessionRecord {
+		r := rec
+		r.Activity.State = domain.ActivityActive
+		r.Metadata.RuntimeLaunchID = launch
+		r.Metadata.RuntimeReleasedLaunchID = ""
+		if err := m.noteInterruptedTerminalRecovery(r); err != nil {
+			t.Fatal(err)
+		}
+		r.Activity.State = domain.ActivityExited
+		r.Metadata.RuntimeReleasedLaunchID = launch
+		if !m.interruptedRecoveryIntentMatches(r) {
+			t.Fatal("fixture did not create an exact recovery marker")
+		}
+		return r
+	}
+	first := note("old-generation")
+	old := m.claimLaunchAttempt(rec.ID, 1)
+	if old == nil {
+		t.Fatal("missing initial claim")
+	}
+	if err := m.clearLaunchRetry(t.Context(), rec.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.clearInterruptedRecovery(rec.ID); err != nil {
+		t.Fatal(err)
+	}
+	newer := note("new-generation")
+	claim := m.claimLaunchAttempt(rec.ID, 1)
+	if claim == nil {
+		t.Fatal("missing replacement claim")
+	}
+	if err := m.clearInterruptedRecoveryForClaim(old, first); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.clearInterruptedRecoveryForClaim(claim, first); err != nil {
+		t.Fatal(err)
+	}
+	if !m.interruptedRecoveryIntentMatches(newer) {
+		t.Fatal("obsolete recovery removed the replacement marker")
+	}
+	if err := m.clearInterruptedRecoveryForClaim(claim, newer); err != nil {
+		t.Fatal(err)
+	}
+	if m.interruptedRecoveryIntentMatches(newer) {
+		t.Fatal("owned recovery did not clear its exact marker")
+	}
+}
+
+func TestCodexPreHandshakeEpisode(t *testing.T) {
+	withZeroLaunchRetryBackoff(t)
+	m, st, _ := newChatManager(t, &recordingLauncher{})
+	rec := seededExitedSession(t, st)
+	rec.Mode = domain.SessionModeTUI
+	rec.Metadata.RuntimeLaunchID = "launch-0"
+	rec.Metadata.AgentSessionID = ""
+	st.sessions[rec.ID] = rec
+	starts := 0
+	for i := 0; i < 6; i++ {
+		// Reconstruct scheduler state across daemon restarts. Only the durable
+		// reservation survives, not the in-memory claim.
+		if i > 0 {
+			m, _, _ = newChatManager(t, &recordingLauncher{})
+			m.store = st
+		}
+		queue := deferredBackground(m)
+		m.launchRetryResume = func(_ context.Context, id domain.SessionID, attempt int) (RestoreResult, error) {
+			starts++
+			if attempt != starts {
+				t.Fatalf("resume %d used attempt %d", starts, attempt)
+			}
+			current := st.sessions[id]
+			current.Metadata.RuntimeLaunchID = fmt.Sprintf("launch-%d", starts)
+			current.Metadata.CodexActivityFacts = fmt.Sprintf(`{"launchId":%q,"exitCode":23}`, current.Metadata.RuntimeLaunchID)
+			current.Activity.LastActivityAt = m.clock()
+			st.sessions[id] = current
+			return RestoreResult{Session: current}, nil
+		}
+		if i > 0 {
+			m.considerLaunchRetry(rec) // delayed original generation
+		}
+		for range 2 {
+			if err := m.AutoRestartLaunches(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		drainDeferred(queue)
+		if starts != min(i+1, launchRetryLimit) {
+			t.Fatalf("sweep %d: starts=%d state=%+v", i, starts, st.sessions[rec.ID].ProvisionAttempts)
+		}
+	}
+	state := st.sessions[rec.ID].ProvisionAttempts
+	if state == nil || !state.Done || state.Attempts != launchRetryLimit || state.SourceLaunchID != "launch-3" ||
+		!strings.Contains(state.LastError, "exit code 23") || !strings.Contains(state.LastError, "launch-3") {
+		t.Fatalf("final state = %+v", state)
+	}
+}
+
+func TestCodexRetryRecoveryAndManualStop(t *testing.T) {
+	withZeroLaunchRetryBackoff(t)
+	m, st, _ := newChatManager(t, &recordingLauncher{})
+	queue := deferredBackground(m)
+	rec := seededExitedSession(t, st)
+	rec.Mode = domain.SessionModeTUI
+	rec.Metadata.RuntimeLaunchID = "launch-current"
+	rec.Metadata.AgentSessionID = "native-thread"
+	rec.Metadata.AgentSessionIDLaunchID = rec.Metadata.RuntimeLaunchID
+	rec.ProvisionAttempts = &domain.SessionProvisionAttempts{SourceLaunchID: "previous", Attempts: 3, Limit: 3}
+	st.sessions[rec.ID] = rec
+	m.considerLaunchRetry(rec)
+	current := st.sessions[rec.ID]
+	if a := current.ProvisionAttempts; a == nil || a.Attempts != 1 || a.Done || a.SourceLaunchID != "" {
+		t.Fatalf("acknowledged generation did not earn fresh budget: %+v", a)
+	}
+	current.Metadata.RuntimeReleasedLaunchID = current.Metadata.RuntimeLaunchID
+	st.sessions[rec.ID] = current
+	m.launchRetryResume = func(context.Context, domain.SessionID, int) (RestoreResult, error) {
+		t.Fatal("manual stop relaunched")
+		return RestoreResult{}, nil
+	}
+	drainDeferred(queue)
+	if err := m.AutoRestartLaunches(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	drainDeferred(queue)
+}
+
+func TestCodexRetryDoesNotTreatMissingGenerationAsAcknowledged(t *testing.T) {
+	m, st, _ := newChatManager(t, &recordingLauncher{})
+	queue := deferredBackground(m)
+	rec := seededExitedSession(t, st)
+	rec.Mode = domain.SessionModeTUI
+	rec.ProvisionAttempts = &domain.SessionProvisionAttempts{SourceLaunchID: "previous", Attempts: 3, Limit: 3}
+	st.sessions[rec.ID] = rec
+	if m.dueLaunchAttempt(rec) != 0 {
+		t.Fatal("unknown generation must not earn a new budget")
+	}
+	m.considerLaunchRetry(rec)
+	if st.sessions[rec.ID].ProvisionAttempts.Attempts != 3 || len(*queue) != 0 {
+		t.Fatal("unknown generation restarted managed work")
+	}
+}
+
+type delayedCodexExitStore struct {
+	*fakeStore
+	updated bool
+}
+
+func (s *delayedCodexExitStore) GetSession(ctx context.Context, id domain.SessionID) (domain.SessionRecord, bool, error) {
+	rec, ok, err := s.fakeStore.GetSession(ctx, id)
+	if ok && !s.updated {
+		s.updated = true
+		current := rec
+		current.Metadata.CodexActivityFacts = fmt.Sprintf(`{"launchId":%q,"exitCode":23}`, current.Metadata.RuntimeLaunchID)
+		s.sessions[id] = current
+	}
+	return rec, ok, err
+}
+
+func TestCodexRetryUsesLatestExitCode(t *testing.T) {
+	m, st, _ := newChatManager(t, &recordingLauncher{})
+	rec := seededExitedSession(t, st)
+	rec.Mode = domain.SessionModeTUI
+	rec.Metadata.RuntimeLaunchID = "launch-current"
+	rec.ProvisionAttempts = &domain.SessionProvisionAttempts{SourceLaunchID: "previous", Attempts: 3, Limit: 3}
+	st.sessions[rec.ID] = rec
+	m.store = &delayedCodexExitStore{fakeStore: st}
+	queue := deferredBackground(m)
+	for range 2 {
+		if err := m.AutoRestartLaunches(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state := st.sessions[rec.ID].ProvisionAttempts
+	if state == nil || !state.Done || state.Attempts != 3 || state.SourceLaunchID != "launch-current" ||
+		!strings.Contains(state.LastError, "exit code 23") || len(*queue) != 0 {
+		t.Fatalf("final state = %+v, queued = %d", state, len(*queue))
+	}
+}
+
+func TestLaunchRetryRejectsOldSourceBeforeDurableWrite(t *testing.T) {
+	m, st, _ := newChatManager(t, &recordingLauncher{})
+	queue := deferredBackground(m)
+	old := seededExitedSession(t, st)
+	old.Mode = domain.SessionModeTUI
+	old.Metadata.RuntimeLaunchID = "launch-old"
+	old.ProvisionAttempts = &domain.SessionProvisionAttempts{SourceLaunchID: "launch-old", Attempts: 3, Limit: 3}
+	newer := old
+	newer.Metadata.RuntimeLaunchID = "launch-new"
+	newer.ProvisionAttempts = &domain.SessionProvisionAttempts{SourceLaunchID: "launch-new", Attempts: 1, Limit: 3}
+	st.sessions[old.ID] = newer
+	m.scheduleLaunchAttemptObserved(old, 3, "old exhausted callback")
+	m.scheduleLaunchAttemptObserved(old, 1, "old scheduled callback")
+	got := st.sessions[old.ID].ProvisionAttempts
+	if got == nil || got.Attempts != 1 || got.SourceLaunchID != "launch-new" || got.Done || len(*queue) != 0 {
+		t.Fatalf("stale source changed new budget: %+v queue=%d", got, len(*queue))
+	}
+}
+
+type passiveCodexRetryAgent struct {
+	supervisedLaunchAgent
+	launchPrompt string
+	launches     int
+	restores     int
+	afterStart   bool
+}
+
+func (a *passiveCodexRetryAgent) GetRestoreCommand(context.Context, ports.RestoreConfig) ([]string, bool, error) {
+	a.restores++
+	return []string{"codex", "resume"}, true, nil
+}
+
+func (a *passiveCodexRetryAgent) GetLaunchCommand(_ context.Context, cfg ports.LaunchConfig) ([]string, error) {
+	a.launches++
+	a.launchPrompt = cfg.Prompt
+	return []string{"codex", cfg.Prompt}, nil
+}
+
+func (a *passiveCodexRetryAgent) GetPromptDeliveryStrategy(context.Context, ports.LaunchConfig) (ports.PromptDeliveryStrategy, error) {
+	if a.afterStart {
+		return ports.PromptDeliveryAfterStart, nil
+	}
+	return ports.PromptDeliveryInCommand, nil
+}
+
+func TestCodexPreHandshakeRetryNeverReplaysPrompt(t *testing.T) {
+	for _, afterStart := range []bool{false, true} {
+		t.Run(fmt.Sprint(afterStart), func(t *testing.T) {
+			rt := &fakeRestartRuntime{fakeRuntime: &fakeRuntime{aliveByHandle: map[string]bool{"tmux-mer-1": true}}}
+			agent := &passiveCodexRetryAgent{afterStart: afterStart}
+			messenger := &fakeMessenger{}
+			m, st, _ := newExitedResumeManagerWithMessenger(t, rt, agent, messenger)
+			rec := st.sessions["mer-1"]
+			rec.Mode = domain.SessionModeTUI
+			rec.Metadata.AgentSessionID = ""
+			rec.ProvisionState = domain.SessionProvisionReady
+			rec.ProvisionAttempts = &domain.SessionProvisionAttempts{SourceLaunchID: rec.Metadata.RuntimeLaunchID, Attempts: 1, Limit: 3}
+			st.sessions[rec.ID] = rec
+			claim := m.claimLaunchAttempt(rec.ID, 1)
+			if claim == nil {
+				t.Fatal("missing retry claim")
+			}
+			defer m.releaseLaunchAttempt(claim)
+			result, err := m.resumeWithLaunchRetry(t.Context(), claim, 1, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.Mode != RestoreModeFresh || rt.restarted != 1 || agent.restores != 0 || agent.launches != 1 || agent.launchPrompt != "" ||
+				slices.Contains(rt.lastCfg.Argv, rec.Metadata.Prompt) || len(messenger.msgs) != 0 ||
+				st.sessions[rec.ID].Metadata.Prompt != rec.Metadata.Prompt {
+				t.Fatalf("unexpected prompt replay or native claim: mode=%s restarts=%d restores=%d launchPrompt=%q messages=%v", result.Mode, rt.restarted, agent.restores, agent.launchPrompt, messenger.msgs)
+			}
+		})
+	}
+}
+
+// Acknowledgement is evidence of an already delivered turn, not proof that
+// the stored native identity belongs to this launch. Never restore stale IDs
+// or reconstruct the original prompt when automatic history is uncertain.
+type acknowledgedCodexRetryAgent struct {
+	passiveCodexRetryAgent
+	historyAvailable bool
+	restoreAvailable bool
+	historyID        string
+	restoreID        string
+}
+
+func (a *acknowledgedCodexRetryAgent) NativeConversationExists(_ context.Context, _ ports.SessionRef, id string, _ map[string]string) (bool, error) {
+	a.historyID = id
+	return a.historyAvailable, nil
+}
+
+func (a *acknowledgedCodexRetryAgent) GetRestoreCommand(_ context.Context, cfg ports.RestoreConfig) ([]string, bool, error) {
+	a.restores++
+	a.restoreID = cfg.Session.Metadata[ports.MetadataKeyAgentSessionID]
+	return []string{"codex", "resume", a.restoreID}, a.restoreAvailable, nil
+}
+
+func TestCodexAcknowledgedRetryRequiresExactNativeHistory(t *testing.T) {
+	for _, tc := range []struct {
+		name, id, generation         string
+		history, restore, wantNative bool
+	}{
+		{name: "missing identity"},
+		{name: "stale identity", id: "agent-old", generation: "other-launch"},
+		{name: "missing history", id: "agent-current", generation: "launch-old"},
+		{name: "adapter refuses", id: "agent-current", generation: "launch-old", history: true},
+		{name: "current history", id: "agent-current", generation: "launch-old", history: true, restore: true, wantNative: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := &fakeRestartRuntime{fakeRuntime: &fakeRuntime{aliveByHandle: map[string]bool{"tmux-mer-1": true}}}
+			agent := &acknowledgedCodexRetryAgent{historyAvailable: tc.history, restoreAvailable: tc.restore}
+			messenger := &fakeMessenger{}
+			m, st, _ := newExitedResumeManagerWithMessenger(t, rt, agent, messenger)
+			rec := st.sessions["mer-1"]
+			rec.Mode = domain.SessionModeTUI
+			rec.Metadata.AgentSessionID, rec.Metadata.AgentSessionIDLaunchID = tc.id, tc.generation
+			rec.Metadata.CodexActivityFacts = fmt.Sprintf(`{"launchId":%q,"promptAcknowledged":true}`, rec.Metadata.RuntimeLaunchID)
+			rec.ProvisionState = domain.SessionProvisionReady
+			rec.ProvisionAttempts = &domain.SessionProvisionAttempts{Attempts: 1, Limit: launchRetryLimit}
+			st.sessions[rec.ID] = rec
+			claim := m.claimLaunchAttempt(rec.ID, 1)
+			if claim == nil {
+				t.Fatal("missing retry claim")
+			}
+			defer m.releaseLaunchAttempt(claim)
+			result, err := m.resumeWithLaunchRetry(t.Context(), claim, 1, false)
+			if tc.wantNative {
+				if err != nil || result.Mode != RestoreModeNative || rt.restarted != 1 || agent.restores != 1 || agent.historyID != tc.id || agent.restoreID != tc.id ||
+					!slices.Contains(rt.lastCfg.Argv, tc.id) || slices.Contains(rt.lastCfg.Argv, rec.Metadata.Prompt) {
+					t.Fatalf("current native retry: result=%+v err=%v restarts=%d", result, err, rt.restarted)
+				}
+			} else {
+				if !errors.Is(err, errCodexRetryNativeUnavailable) || rt.restarted != 0 {
+					t.Fatalf("uncertain native retry: err=%v restarts=%d", err, rt.restarted)
+				}
+				if tc.id == "" || tc.generation != rec.Metadata.RuntimeLaunchID {
+					if agent.historyID != "" || agent.restores != 0 {
+						t.Fatal("uncertain identity reached the native adapter")
+					}
+				} else if !tc.history && agent.restores != 0 {
+					t.Fatal("missing history reached the native adapter")
+				}
+			}
+			if agent.launches != 0 || agent.launchPrompt != "" || len(messenger.msgs) != 0 ||
+				st.sessions[rec.ID].Metadata.Prompt != rec.Metadata.Prompt {
+				t.Fatal("automatic retry replayed or erased the saved prompt")
+			}
+		})
+	}
+}
+
+func TestCodexAutomaticRetryPolicy(t *testing.T) {
+	rec := domain.SessionRecord{Harness: domain.HarnessCodex, Mode: domain.SessionModeTUI}
+	rec.Metadata.RuntimeLaunchID = "current"
+	for _, tc := range []struct {
+		name, operation, launch, nativeID, nativeLaunch, facts string
+		history, passive, native, held                         bool
+	}{
+		{"pending", "launch retry", "current", "", "", "", false, true, false, false},
+		{"old facts", "launch retry", "current", "old-id", "old", `{"launchId":"old","promptAcknowledged":true}`, false, true, false, false},
+		{"ack without id", "launch retry", "current", "", "", `{"launchId":"current","promptAcknowledged":true}`, false, false, false, true},
+		{"ack stale id", "launch retry", "current", "old-id", "old", `{"launchId":"current","promptAcknowledged":true}`, false, false, false, true},
+		{"current native", "launch retry", "current", "native-id", "current", "", false, false, true, false},
+		{"unknown launch", "launch retry", "", "old-id", "", "", false, false, false, true},
+		{"manual unchanged", "resume", "current", "", "", `{"launchId":"current","promptAcknowledged":true}`, false, false, false, false},
+		{"startup unchanged", "startup crash recovery", "current", "", "", "", true, false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := rec
+			row.Metadata.RuntimeLaunchID, row.Metadata.AgentSessionID, row.Metadata.AgentSessionIDLaunchID, row.Metadata.CodexActivityFacts = tc.launch, tc.nativeID, tc.nativeLaunch, tc.facts
+			passive, native, err := codexAutomaticRetryPolicy(row, tc.operation, tc.history)
+			if passive != tc.passive || native != tc.native || errors.Is(err, errCodexRetryNativeUnavailable) != tc.held {
+				t.Fatalf("policy: passive=%v native=%v err=%v", passive, native, err)
+			}
+			if tc.held && launchFailureRetryable(err) {
+				t.Fatal("unproven native history must not consume further attempts")
+			}
+		})
+	}
+}
+
+func TestCodexUnprovenNativeRetryClosesWithoutRearming(t *testing.T) {
+	withZeroLaunchRetryBackoff(t)
+	m, st, _ := newChatManager(t, &recordingLauncher{})
+	queue := deferredBackground(m)
+	rec := seededExitedSession(t, st)
+	rec.Mode = domain.SessionModeTUI
+	rec.Metadata.RuntimeLaunchID = "current"
+	rec.Metadata.AgentSessionID = ""
+	rec.Metadata.CodexActivityFacts = `{"launchId":"current","promptAcknowledged":true}`
+	st.sessions[rec.ID] = rec
+	calls := 0
+	m.launchRetryResume = func(context.Context, domain.SessionID, int) (RestoreResult, error) {
+		calls++
+		return RestoreResult{}, errCodexRetryNativeUnavailable
+	}
+	m.scheduleLaunchAttempt(rec.ID, 0, "")
+	drainDeferred(queue)
+	if err := m.AutoRestartLaunches(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	drainDeferred(queue)
+	state := st.sessions[rec.ID].ProvisionAttempts
+	if calls != 1 || state == nil || !state.Done || state.Attempts != 1 || state.NextRetryAt != nil || state.SourceLaunchID != "current" || state.LastError != errCodexRetryNativeUnavailable.Error() {
+		t.Fatalf("unproven native history rearmed or lost the visible reason: calls=%d state=%+v", calls, state)
+	}
+}
+
+func TestCodexUnprovenNativeRetryCannotCloseReplacementGeneration(t *testing.T) {
+	withZeroLaunchRetryBackoff(t)
+	m, st, _ := newChatManager(t, &recordingLauncher{})
+	queue := deferredBackground(m)
+	rec := seededExitedSession(t, st)
+	rec.Mode = domain.SessionModeTUI
+	rec.Metadata.RuntimeLaunchID = "current"
+	rec.Metadata.AgentSessionID = ""
+	rec.Metadata.CodexActivityFacts = `{"launchId":"current","promptAcknowledged":true}`
+	st.sessions[rec.ID] = rec
+	replacement := &domain.SessionProvisionAttempts{SourceLaunchID: "replacement", Attempts: 2, Limit: 3}
+	calls := 0
+	m.launchRetryResume = func(context.Context, domain.SessionID, int) (RestoreResult, error) {
+		calls++
+		row := st.sessions[rec.ID]
+		row.Metadata.RuntimeLaunchID = "replacement"
+		row.ProvisionAttempts = replacement
+		st.sessions[rec.ID] = row
+		return RestoreResult{}, errCodexRetryNativeUnavailable
+	}
+	m.scheduleLaunchAttempt(rec.ID, 0, "")
+	drainDeferred(queue)
+	got := st.sessions[rec.ID]
+	if calls != 1 || got.Metadata.RuntimeLaunchID != "replacement" || got.ProvisionAttempts != replacement || got.ProvisionAttempts.Done || got.ProvisionAttempts.LastError != "" {
+		t.Fatalf("stale hold changed replacement: calls=%d state=%+v", calls, got.ProvisionAttempts)
+	}
+}
+
+func TestStaleAsyncFailureCannotMutateReplacementRun(t *testing.T) {
+	m, st, _ := newChatManager(t, &recordingLauncher{})
+	queue := deferredBackground(m)
+	rec := seededExitedSession(t, st)
+	rec.Activity.State = domain.ActivityActive
+	rec.ProvisionState = domain.SessionProvisionReady
+	rec.Metadata.ControllerGeneration = "replacement-controller"
+	st.sessions[rec.ID] = rec
+	old := &asyncChatSpawnRun{}
+	replacement := &asyncChatSpawnRun{}
+	m.asyncChatSpawns[rec.ID] = replacement
+	m.failAsyncChatSpawn(t.Context(), rec.ID, old, wrapSpawnStage(rec.ID, ErrChatController, context.DeadlineExceeded))
+	got := st.sessions[rec.ID]
+	if got.ProvisionState != domain.SessionProvisionReady || got.Metadata.ControllerGeneration != "replacement-controller" ||
+		got.ProvisionAttempts != nil || len(*queue) != 0 || m.asyncChatSpawns[rec.ID] != replacement {
+		t.Fatalf("obsolete async failure mutated replacement run: %+v queue=%d", got, len(*queue))
+	}
 }
