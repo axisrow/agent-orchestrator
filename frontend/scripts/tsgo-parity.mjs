@@ -1,0 +1,306 @@
+// Read-only parity shadow for upstream #7047. The existing tsc scripts are
+// still required. This tool deliberately does not choose a new compiler.
+import fs from "node:fs";
+import path from "node:path";
+import { createRequire } from "node:module";
+import { spawnSync } from "node:child_process";
+import { randomUUID, createHash } from "node:crypto";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { performance } from "node:perf_hooks";
+
+const PIN = "7.0.0-dev.20260707.2";
+const TIMEOUT = 6 * 60 * 1000;
+const MAX_OUTPUT = 32 * 1024 * 1024;
+
+class ParityError extends Error {}
+
+function insist(condition, reason) {
+	if (!condition) throw new ParityError(reason);
+}
+
+function sortedUnique(values) {
+	return [...new Set(values)].sort();
+}
+
+function digest(value) {
+	return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
+function safeRelative(root, absolute) {
+	const relative = path.relative(root, absolute);
+	insist(relative !== "" && !relative.startsWith(".." + path.sep) &&
+		relative !== ".." && !path.isAbsolute(relative), "Compiler file lies outside the checkout");
+	return relative.split(path.sep).join("/");
+}
+
+// Never drop application or dependency declarations. Only known compiler
+// standard library locations are separated, since TS 7's own lib versions
+// differ from TS 5. Their list is reported independently, not silently discarded.
+function compilerLibrary(relative, compiler) {
+	const prefix = compiler === "tsc"
+		? /^frontend\/node_modules\/typescript\/lib\//
+		: /^frontend\/node_modules\/@typescript\/native-preview(?:-[a-z0-9-]+)?\/(?:lib\/)?/;
+	if (!prefix.test(relative)) return false;
+	const tail = relative.replace(prefix, "");
+	return /^lib(?:\.[a-z0-9.-]+)?\.d\.ts$/.test(tail);
+}
+
+export function parseCompilerOutput(output, compiler, root, cwd, identifyFile) {
+	const files = [];
+	const compilerLibraries = [];
+	const diagnostics = [];
+	let summaryCount;
+	for (const raw of output.split(/\r?\n/)) {
+		const line = raw.trimEnd();
+		if (line === "") continue;
+		const diagnostic = /^(.*?)\((\d+),(\d+)\): (error|warning) TS(\d+): (.*)$/.exec(line) ||
+			/^(.*?):(\d+):(\d+) - (error|warning) TS(\d+): (.*)$/.exec(line);
+		const global = /^(error|warning) TS(\d+): (.*)$/.exec(line);
+		const summary = /^Found (\d+) errors?(?: in .+)?\.?$/.exec(line);
+		if (diagnostic) {
+			const [, name, row, column, category, code, message] = diagnostic;
+			diagnostics.push({ file: safeRelative(root, path.resolve(cwd, name)),
+				line: Number(row), column: Number(column), category, code: Number(code), message });
+		} else if (global) {
+			const [, category, code, message] = global;
+			diagnostics.push({ file: "", line: 0, column: 0, category, code: Number(code), message });
+		} else if (summary) {
+			insist(summaryCount === undefined, "Duplicate compiler diagnostic summary");
+			summaryCount = Number(summary[1]);
+		} else if (path.isAbsolute(line)) {
+			// The production resolver verifies a regular file before accepting
+			// it. An unexpected virtual path is HOLD, never silently excluded.
+			const canonical = safeRelative(root, identifyFile(line));
+			if (compilerLibrary(canonical, compiler)) compilerLibraries.push(canonical);
+			else files.push(canonical);
+		} else {
+			// Do not guess at unfamiliar diagnostic output, continuation text,
+			// compiler warnings, or unsupported listing formats.
+			throw new ParityError("Unrecognized compiler output; parity not established");
+		}
+	}
+	insist(summaryCount === undefined || summaryCount === diagnostics.length, "Compiler diagnostic summary counts differ");
+	insist(files.length > 0 && compilerLibraries.length > 0, "Empty compiler program or library inventory");
+	return {
+		files: sortedUnique(files),
+		compilerLibraries: sortedUnique(compilerLibraries),
+		diagnostics: diagnostics.sort((left, right) => {
+			const a = JSON.stringify(left), b = JSON.stringify(right);
+			return a < b ? -1 : a > b ? 1 : 0;
+		}),
+	};
+}
+
+export function comparePrograms(left, right) {
+	const a = new Set(left.files), b = new Set(right.files);
+	const missing = left.files.filter((file) => !b.has(file));
+	const extra = right.files.filter((file) => !a.has(file));
+	return { equal: missing.length === 0 && extra.length === 0,
+		missing: missing.length, extra: extra.length,
+		missingHash: digest(missing), extraHash: digest(extra),
+		leftHash: digest(left.files), rightHash: digest(right.files) };
+}
+
+export function validatePair(left, right, seed) {
+	const program = comparePrograms(left, right);
+	const libraryNames = (arm) => sortedUnique(arm.compilerLibraries.map((file) => path.basename(file)));
+	// Compiler-specific paths may differ, but a different standard-library
+	// coverage is not automatically equivalent. Review exact differences from
+	// a real run before allowing any exception.
+	insist(JSON.stringify(libraryNames(left)) === JSON.stringify(libraryNames(right)),
+		"Compiler standard-library names differ; audit required");
+	insist(program.equal, "Compiler source/declaration inventories differ");
+	insist(JSON.stringify(left.diagnostics) === JSON.stringify(right.diagnostics),
+		"Compiler diagnostics differ");
+	if (seed === undefined) {
+		insist(left.status === 0 && right.status === 0 &&
+			left.diagnostics.length === 0 && right.diagnostics.length === 0,
+			"Clean compiler checks did not both succeed");
+	} else {
+		// Different compiler exit-code conventions can represent the same
+		// diagnostic failure. Signals/timeouts are rejected by runCompiler.
+		insist([1, 2].includes(left.status) && [1, 2].includes(right.status),
+			"Seeded type error was not refused by both compilers");
+		insist(left.files.includes(seed) && right.files.includes(seed),
+			"Seeded type error missing from a compiler program");
+		insist(left.diagnostics.length === 1 && right.diagnostics.length === 1 &&
+			left.diagnostics[0].file === seed && left.diagnostics[0].line === 1 &&
+			left.diagnostics[0].code === 2322 && left.diagnostics[0].category === "error",
+			"Seeded type-error diagnostics not exact");
+	}
+	return program;
+}
+
+function readJSON(file) {
+	return JSON.parse(fs.readFileSync(file, "utf8"));
+}
+
+function identifyFile(file) {
+	const actual = fs.realpathSync(file);
+	insist(fs.statSync(actual).isFile(), "Compiler program entry not a regular file");
+	return actual;
+}
+
+function runCompiler(binary, compiler, config, root, cwd) {
+	const started = performance.now();
+	const result = spawnSync(binary, ["--noEmit", "--pretty", "false", "--listFiles", "-p", config], {
+		cwd, encoding: "utf8", timeout: TIMEOUT, maxBuffer: MAX_OUTPUT,
+		env: { ...process.env, NO_COLOR: "1", FORCE_COLOR: "0" },
+	});
+	const elapsedMs = Math.round(performance.now() - started);
+	insist(!result.error && result.signal === null && Number.isInteger(result.status),
+		"Compiler failed to execute or timed out");
+	const parsed = parseCompilerOutput(
+		[result.stdout, result.stderr].filter(Boolean).join("\n"), compiler, root, cwd, identifyFile,
+	);
+	return { ...parsed, status: result.status, elapsedMs };
+}
+
+function summarize(name, arm) {
+	return { name, status: arm.status, elapsedMs: arm.elapsedMs, files: arm.files.length,
+		fileDigest: digest(arm.files), diagnosticCount: arm.diagnostics.length,
+		diagnosticDigest: digest(arm.diagnostics), compilerLibraries: arm.compilerLibraries };
+}
+
+export function adaptConfig(project, e2e, adaptedProjectName) {
+	insist(project && project.compilerOptions && project.compilerOptions.baseUrl === ".",
+		"Unexpected original frontend baseUrl; review adaptation");
+	insist(project.compilerOptions.moduleResolution === "Bundler",
+		"Unexpected frontend resolver; review adaptation");
+	// Upstream removed baseUrl only because every alias already uses an
+	// explicit relative target. Do not remove it for other path layouts.
+	const aliases = Object.values(project.compilerOptions.paths ?? {});
+	insist(aliases.length > 0 && aliases.every((values) => Array.isArray(values) && values.length > 0 && values.every(
+		(value) => typeof value === "string" && /^\.\.?\/.+/.test(value))),
+		"Non-relative frontend alias; review adaptation");
+	insist(e2e && e2e.extends === "./tsconfig.json",
+		"Unexpected E2E configuration inheritance");
+	const next = structuredClone(project);
+	delete next.compilerOptions.baseUrl;
+	return [next, { ...structuredClone(e2e), extends: "./" + adaptedProjectName }];
+}
+
+function main() {
+	// This first proof runs only on the ordinary Linux hosted frontend lane.
+	// Native preview installation/behavior on other hosts is not accepted here.
+	insist(process.platform === "linux" && process.arch === "x64", "Parity shadow requires Linux x64");
+	const cwd = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+	const root = path.dirname(cwd);
+	const require = createRequire(path.join(cwd, "package.json"));
+	const ts = require("typescript");
+	const manifest = readJSON(path.join(cwd, "package.json"));
+	const lock = readJSON(path.join(cwd, "package-lock.json"));
+	const native = lock.packages?.["node_modules/@typescript/native-preview"];
+	const nativeInstalled = readJSON(path.join(cwd, "node_modules/@typescript/native-preview/package.json"));
+	const platformName = "node_modules/@typescript/native-preview-linux-x64";
+	const platform = readJSON(path.join(cwd, platformName, "package.json"));
+	insist(manifest.devDependencies?.["@typescript/native-preview"] === PIN &&
+		native?.version === PIN && nativeInstalled.version === PIN &&
+		lock.packages?.[platformName]?.version === PIN && platform.version === PIN &&
+		ts.version === lock.packages?.["node_modules/typescript"]?.version,
+		"Compiler versions do not match the reviewed lock");
+	const binaries = {
+		tsc: path.join(cwd, "node_modules/.bin/tsc"),
+		tsgo: path.join(cwd, "node_modules/.bin/tsgo"),
+	};
+	for (const [compiler, binary] of Object.entries(binaries)) {
+		fs.accessSync(binary, fs.constants.X_OK);
+		const relative = safeRelative(root, identifyFile(binary));
+		const prefix = compiler === "tsc" ? "frontend/node_modules/typescript/" : "frontend/node_modules/@typescript/native-preview/";
+		insist(relative.startsWith(prefix), "Compiler executable is not the selected local package");
+		const version = spawnSync(binary, ["--version"], { cwd, encoding: "utf8", timeout: 10000 });
+		const expected = compiler === "tsc" ? ts.version : PIN;
+		insist(!version.error && version.status === 0 && version.signal === null && !version.stderr.trim() &&
+			version.stdout.trim() === "Version " + expected, "Compiler binary version not verified");
+	}
+	const readConfig = (name) => {
+		const result = ts.readConfigFile(path.join(cwd, name), ts.sys.readFile);
+		insist(!result.error, "Original TypeScript config could not be read");
+		return result.config;
+	};
+	const token = randomUUID();
+	const adaptedNames = ["ao-tsgo-parity-" + token + ".json", "ao-tsgo-parity-e2e-" + token + ".json"];
+	const [project, e2e] = adaptConfig(readConfig("tsconfig.json"), readConfig("tsconfig.e2e.json"), adaptedNames[0]);
+	const created = new Set();
+	// This shadow deliberately writes only unique temporary files in its own
+	// checkout; no existing source/config is overwritten or scanned for cleanup.
+	const create = (relative, content) => {
+		const filename = path.join(cwd, relative);
+		const fd = fs.openSync(filename, "wx", 0o600);
+		created.add(filename);
+		try {
+			fs.writeFileSync(fd, content);
+		} finally {
+			fs.closeSync(fd);
+		}
+		return filename;
+	};
+	const remove = (filename) => {
+		if (created.has(filename)) {
+			fs.unlinkSync(filename);
+			created.delete(filename);
+		}
+	};
+	const reports = [];
+	try {
+		create(adaptedNames[0], JSON.stringify(project));
+		create(adaptedNames[1], JSON.stringify(e2e));
+		for (const [label, original, adapted, seedDir] of [
+			["frontend", "tsconfig.json", adaptedNames[0], "src"],
+			["e2e", "tsconfig.e2e.json", adaptedNames[1], "e2e"],
+		]) {
+			const originalTSC = runCompiler(binaries.tsc, "tsc", original, root, cwd);
+			const adaptedTSC = runCompiler(binaries.tsc, "tsc", adapted, root, cwd);
+			const adaptedTSGO = runCompiler(binaries.tsgo, "tsgo", adapted, root, cwd);
+			console.log(JSON.stringify({ project: label, clean: [
+				summarize("original-tsc", originalTSC), summarize("adapted-tsc", adaptedTSC),
+				summarize("adapted-tsgo", adaptedTSGO),
+			], configParity: comparePrograms(originalTSC, adaptedTSC), compilerParity: comparePrograms(adaptedTSC, adaptedTSGO) }));
+			insist(JSON.stringify(originalTSC.compilerLibraries) === JSON.stringify(adaptedTSC.compilerLibraries),
+				"Config adaptation changed original compiler library inventory");
+			const configParity = validatePair(originalTSC, adaptedTSC);
+			const compilerParity = validatePair(adaptedTSC, adaptedTSGO);
+			// The seed is inserted in the real configured include glob, not
+			// added as a compiler command-line override or a second tiny project.
+			const seedName = path.join(seedDir, "ao-tsgo-parity-" + token + ".ts");
+			const seed = create(seedName, 'export const aoParityTypeError: number = "invalid";\n');
+			const seedRelative = safeRelative(root, seed);
+			try {
+				const negativeTSC = runCompiler(binaries.tsc, "tsc", adapted, root, cwd);
+				const negativeTSGO = runCompiler(binaries.tsgo, "tsgo", adapted, root, cwd);
+				console.log(JSON.stringify({ project: label, negative: [
+					summarize("negative-tsc", negativeTSC), summarize("negative-tsgo", negativeTSGO),
+				], negativeParity: comparePrograms(negativeTSC, negativeTSGO) }));
+				const negativeParity = validatePair(negativeTSC, negativeTSGO, seedRelative);
+				for (const [clean, negative] of [[adaptedTSC, negativeTSC], [adaptedTSGO, negativeTSGO]]) {
+					const expected = sortedUnique([...clean.files, seedRelative]);
+					insist(JSON.stringify(negative.files) === JSON.stringify(expected),
+						"Seed changed unrelated program coverage");
+				}
+				reports.push({ project: label, configParity, compilerParity, negativeParity,
+					arms: [
+						summarize("original-tsc", originalTSC), summarize("adapted-tsc", adaptedTSC),
+						summarize("adapted-tsgo", adaptedTSGO), summarize("negative-tsc", negativeTSC),
+						summarize("negative-tsgo", negativeTSGO),
+					] });
+			} finally {
+				remove(seed);
+			}
+		}
+		console.log(JSON.stringify({ shadow: true, tsc: ts.version, tsgo: PIN, reports }, null, 2));
+		console.log("TypeScript parity shadow PASS (standard-library names match; activation not authorized)");
+	} finally {
+		for (const file of created) remove(file);
+	}
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+	try {
+		main();
+	} catch (error) {
+		// No source text, raw compiler diagnostics or absolute user paths in
+		// the receipt. A failure is an explicit HOLD, not an accepted shadow.
+		console.error("TypeScript parity shadow HOLD:", error instanceof ParityError ? error.message : "unexpected I/O or compiler environment failure");
+		process.exitCode = 1;
+	}
+}
