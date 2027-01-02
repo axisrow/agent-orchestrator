@@ -63,6 +63,21 @@ func (s *recordingSpawner) Spawn(_ context.Context, cfg ports.SpawnConfig) (doma
 	return domain.Session{SessionRecord: domain.SessionRecord{ID: domain.SessionID(fmt.Sprintf("qa-%d", s.spawns))}}, 0, 0, nil
 }
 
+func TestSpawnConfigExplainsIntegratedScenarioReport(t *testing.T) {
+	prompt := qasvc.SpawnConfig(domain.SessionRecord{}, domain.ProjectRecord{}, domain.QARun{}).Prompt
+	prompt = strings.Join(strings.Fields(prompt), " ")
+	for _, want := range []string{
+		"integrationRequired: true", "integration with expectedTarget, runningTarget, evidence",
+		"desktop", "daemon", "hostAdapter", "expected and running", "version and build",
+		"compatibility declaration and compatibilityEvidence",
+		"If a running identity cannot be independently read, do not invent it: record the scenario as blocked",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("QA prompt lacks %q", want)
+		}
+	}
+}
+
 // The QA worker session is review-only, so it can never commit, push or
 // merge, and its prompt names the pass, the PR, the commit and the submit
 // command.
