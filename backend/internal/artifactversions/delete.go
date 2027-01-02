@@ -46,8 +46,12 @@ func (c *Capturer) DeleteSession(ctx context.Context, id domain.SessionID) error
 	if !filepath.IsLocal(string(id)) || filepath.Base(string(id)) != string(id) || id == "." {
 		return errors.New("delete artifacts: invalid session ID")
 	}
-	if info, err := os.Lstat(dir); !errors.Is(err, fs.ErrNotExist) && (err != nil || !info.IsDir()) {
-		return fmt.Errorf("delete artifacts %s: cannot verify artifact directory", id)
+	// Lstat follows links in intermediate components. Check the artifacts
+	// parent first so a redirected tree cannot be moved into the trash.
+	for _, path := range []string{filepath.Dir(dir), dir} {
+		if info, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) && (err != nil || !info.IsDir()) {
+			return fmt.Errorf("delete artifacts %s: cannot verify artifact directory", id)
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err

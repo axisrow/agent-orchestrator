@@ -56,10 +56,36 @@ func (s *Store) WriteSCMObservation(ctx context.Context, pr domain.PullRequest, 
 func (s *Store) TouchPRSeen(ctx context.Context, prURL string, at time.Time) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if err := s.qw.TouchPRSeen(ctx, gen.TouchPRSeenParams{LastSeenAt: timeToNullTime(at), URL: prURL}); err != nil {
-		return fmt.Errorf("touch pr seen %s: %w", prURL, err)
+	return s.inTx(ctx, "touch PR seen", func(q *gen.Queries) error {
+		if err := q.TouchPRSeen(ctx, gen.TouchPRSeenParams{LastSeenAt: timeToNullTime(at), URL: prURL}); err != nil {
+			return fmt.Errorf("touch pr seen %s: %w", prURL, err)
+		}
+		// An unchanged observer poll does not rewrite the PR. Initialize its
+		// receipt from the original provider opening after an upgrade.
+		pr, err := q.GetPR(ctx, prURL)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil // Preserve the prior no-op for a missing PR.
+		}
+		if err != nil {
+			return err
+		}
+		opened := timeFromNull(pr.CreatedAtProvider)
+		if !validIncomingPROpening(opened, timeFromNull(pr.ObservedAt), pr.UpdatedAt) || opened.After(at) {
+			return nil
+		}
+		return q.EnsureIncomingPRReceipt(ctx, gen.EnsureIncomingPRReceiptParams{
+			PRURL: pr.URL, Deadline: opened.Add(domain.IncomingPRDecisionWindow),
+		})
+	})
+}
+
+// validIncomingPROpening validates evidence against the recorded observation,
+// not the wall clock on a later refresh. Never invent an opening timestamp.
+func validIncomingPROpening(opened, observed, updated time.Time) bool {
+	if observed.IsZero() {
+		observed = updated
 	}
-	return nil
+	return !opened.IsZero() && !observed.IsZero() && !opened.After(observed)
 }
 
 // MarkPRMerged records the authoritative success returned by the provider's
@@ -219,8 +245,34 @@ func writePRRows(ctx context.Context, q *gen.Queries, pr domain.PullRequest, che
 				return nil
 			}
 		}
+		// Partial refreshes and transfers must not restart the decision clock.
+		// Prefer the canonical row, then the earliest valid alias opening.
+		// A future provider timestamp must not become an immutable receipt.
+		var opened time.Time
+		for _, existing := range candidates {
+			at := timeFromNull(existing.CreatedAtProvider)
+			if validIncomingPROpening(at, timeFromNull(existing.ObservedAt), existing.UpdatedAt) && (opened.IsZero() || at.Before(opened)) {
+				opened = at
+			}
+		}
+		canonical := candidates[pr.URL]
+		if at := timeFromNull(canonical.CreatedAtProvider); validIncomingPROpening(at, timeFromNull(canonical.ObservedAt), canonical.UpdatedAt) {
+			opened = at
+		}
+		if !opened.IsZero() {
+			pr.CreatedAtProvider = opened
+		} else if !validIncomingPROpening(pr.CreatedAtProvider, pr.ObservedAt, pr.UpdatedAt) {
+			pr.CreatedAtProvider = time.Time{}
+		}
 		if err := upsertPRWithIdentity(ctx, q, pr, candidates, rejectReassignment); err != nil {
 			return err
+		}
+		if !pr.CreatedAtProvider.IsZero() {
+			if err := q.EnsureIncomingPRReceipt(ctx, gen.EnsureIncomingPRReceiptParams{
+				PRURL: pr.URL, Deadline: pr.CreatedAtProvider.Add(domain.IncomingPRDecisionWindow),
+			}); err != nil {
+				return fmt.Errorf("persist incoming PR deadline: %w", err)
+			}
 		}
 		if err := recordPassportHead(ctx, q, pr.URL, pr.HeadSHA, pr.Merged, pr.MergedBy); err != nil {
 			return err

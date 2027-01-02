@@ -98,17 +98,21 @@ func (s *Store) GetBatchIntakeItemByClientRequest(ctx context.Context, clientReq
 // ListBatchIntakeItems returns one batch's items in stable enqueue order,
 // each with its approved plan facts when persisted.
 func (s *Store) ListBatchIntakeItems(ctx context.Context, batchID string) ([]domain.BatchIntakeItem, error) {
-	rows, err := s.qr.ListBatchIntakeItems(ctx, batchID)
+	return listBatchIntakeItems(ctx, s.qr, batchID)
+}
+
+func listBatchIntakeItems(ctx context.Context, q *gen.Queries, batchID string) ([]domain.BatchIntakeItem, error) {
+	rows, err := q.ListBatchIntakeItems(ctx, batchID)
 	if err != nil {
 		return nil, fmt.Errorf("list batch intake items %s: %w", batchID, err)
 	}
-	plans, err := s.qr.ListBatchIntakePlanFactsByBatch(ctx, batchID)
+	plans, err := q.ListBatchIntakePlanFactsByBatch(ctx, batchID)
 	if err != nil {
 		return nil, fmt.Errorf("list batch intake plan facts %s: %w", batchID, err)
 	}
 	byItem := make(map[domain.BatchIntakeItemID]*domain.BatchIntakePlanFacts, len(plans))
 	for _, row := range plans {
-		facts := batchIntakePlanFactsFromGen(gen.GetBatchIntakePlanFactsByItemRow{
+		facts, err := batchIntakePlanFactsFromGen(gen.GetBatchIntakePlanFactsByItemRow{
 			Repository:     row.Repository,
 			Revision:       row.Revision,
 			Harness:        row.Harness,
@@ -121,9 +125,10 @@ func (s *Store) ListBatchIntakeItems(ctx context.Context, batchID string) ([]dom
 			Heavy:          row.Heavy,
 			UnknownOutcome: row.UnknownOutcome,
 		})
-		if facts != nil {
-			byItem[domain.BatchIntakeItemID(row.ItemID)] = facts
+		if err != nil {
+			return nil, fmt.Errorf("list batch intake plan facts for item %s: %w", row.ItemID, err)
 		}
+		byItem[domain.BatchIntakeItemID(row.ItemID)] = facts
 	}
 	items := make([]domain.BatchIntakeItem, 0, len(rows))
 	for _, row := range rows {
@@ -147,19 +152,23 @@ func batchIntakeStoredPlanFacts(ctx context.Context, q *gen.Queries, id domain.B
 	if err != nil {
 		return nil, fmt.Errorf("get batch intake plan facts %s: %w", id, err)
 	}
-	return batchIntakePlanFactsFromGen(row), nil
+	facts, err := batchIntakePlanFactsFromGen(row)
+	if err != nil {
+		return nil, fmt.Errorf("decode batch intake plan facts for item %s: %w", id, err)
+	}
+	return facts, nil
 }
 
-// batchIntakePlanFactsFromGen decodes one persisted plan-facts row; a
-// malformed JSON payload decodes to nil so the row stays fail-closed held.
-func batchIntakePlanFactsFromGen(row gen.GetBatchIntakePlanFactsByItemRow) *domain.BatchIntakePlanFacts {
+// A missing plan is valid for legacy items. Returning nil for corrupt facts
+// would silently drop host and dependency constraints during a claim.
+func batchIntakePlanFactsFromGen(row gen.GetBatchIntakePlanFactsByItemRow) (*domain.BatchIntakePlanFacts, error) {
 	var allowed []string
 	var needs []domain.TaskDependency
 	if err := json.Unmarshal([]byte(row.AllowedHosts), &allowed); err != nil {
-		return nil
+		return nil, fmt.Errorf("decode allowed_hosts: %w", err)
 	}
 	if err := json.Unmarshal([]byte(row.Needs), &needs); err != nil {
-		return nil
+		return nil, fmt.Errorf("decode needs: %w", err)
 	}
 	return &domain.BatchIntakePlanFacts{
 		Repository:     row.Repository,
@@ -173,7 +182,7 @@ func batchIntakePlanFactsFromGen(row gen.GetBatchIntakePlanFactsByItemRow) *doma
 		Worktree:       row.Worktree,
 		Heavy:          row.Heavy != 0,
 		UnknownOutcome: row.UnknownOutcome != 0,
-	}
+	}, nil
 }
 
 // ClaimNextBatchIntakeItem leases the oldest eligible item: pending, or
@@ -200,31 +209,87 @@ func (s *Store) ClaimNextBatchIntakeItem(ctx context.Context, now, leaseExpiresA
 		if err != nil {
 			return err
 		}
-		rows, err := q.ClaimBatchIntakeItem(ctx, gen.ClaimBatchIntakeItemParams{
-			ClaimedAt:      timePtrToNullTime(&now),
-			LeaseExpiresAt: timePtrToNullTime(&leaseExpiresAt),
-			UpdatedAt:      now,
-			ID:             candidate.ID,
-		})
-		if err != nil || rows == 0 {
-			return err
-		}
-		row, err := q.GetBatchIntakeItem(ctx, candidate.ID)
-		if err != nil {
-			return err
-		}
-		claimed, found = batchIntakeItemFromGen(row), true
-		facts, err := batchIntakeStoredPlanFacts(ctx, q, candidate.ID)
-		if err != nil {
-			return err
-		}
-		claimed.Plan = facts
-		return nil
+		claimed, found, err = claimBatchIntakeItem(ctx, q, candidate.ID, now, leaseExpiresAt)
+		return err
 	})
 	if err != nil {
 		return domain.BatchIntakeItem{}, false, fmt.Errorf("claim batch intake item: %w", err)
 	}
 	return claimed, found, nil
+}
+
+// ReserveBatchIntakeItem selects and leases at most one item while the single
+// dispatch slot is idle. choose runs under the writer lock and must only inspect
+// the supplied snapshot. An empty ID leaves the queue unchanged.
+func (s *Store) ReserveBatchIntakeItem(
+	ctx context.Context, batchID string, now, leaseExpiresAt time.Time,
+	choose func([]domain.BatchIntakeItem) domain.BatchIntakeItemID,
+) (domain.BatchIntakeItem, bool, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	var claimed domain.BatchIntakeItem
+	var found bool
+	err := s.inTx(ctx, "reserve batch intake item", func(q *gen.Queries) error {
+		count, err := q.CountClaimedBatchIntakeItems(ctx)
+		if err != nil || count != 0 {
+			return err
+		}
+		items, err := listBatchIntakeItems(ctx, q, batchID)
+		if err != nil || len(items) == 0 {
+			return err
+		}
+		active := make(map[domain.ProjectID]bool)
+		eligible := make(map[domain.BatchIntakeItemID]bool)
+		pending := items[:0]
+		for _, item := range items {
+			if item.Status != domain.BatchIntakePending || item.Plan == nil || item.SessionID != nil {
+				continue
+			}
+			if _, seen := active[item.ProjectID]; !seen {
+				project, err := q.GetProject(ctx, item.ProjectID)
+				if err != nil {
+					return err
+				}
+				active[item.ProjectID] = !project.ArchivedAt.Valid
+			}
+			if active[item.ProjectID] {
+				pending = append(pending, item)
+				eligible[item.ID] = true
+			}
+		}
+		id := choose(pending)
+		if id == "" {
+			return nil
+		}
+		if !eligible[id] {
+			return errors.New("selection outside pending batch plan")
+		}
+		claimed, found, err = claimBatchIntakeItem(ctx, q, id, now, leaseExpiresAt)
+		return err
+	})
+	if err != nil {
+		return domain.BatchIntakeItem{}, false, err
+	}
+	return claimed, found, nil
+}
+
+func claimBatchIntakeItem(ctx context.Context, q *gen.Queries, id domain.BatchIntakeItemID, now, leaseExpiresAt time.Time) (domain.BatchIntakeItem, bool, error) {
+	rows, err := q.ClaimBatchIntakeItem(ctx, gen.ClaimBatchIntakeItemParams{
+		ClaimedAt:      timePtrToNullTime(&now),
+		LeaseExpiresAt: timePtrToNullTime(&leaseExpiresAt),
+		UpdatedAt:      now,
+		ID:             id,
+	})
+	if err != nil || rows == 0 {
+		return domain.BatchIntakeItem{}, false, err
+	}
+	row, err := q.GetBatchIntakeItem(ctx, id)
+	if err != nil {
+		return domain.BatchIntakeItem{}, false, err
+	}
+	item := batchIntakeItemFromGen(row)
+	item.Plan, err = batchIntakeStoredPlanFacts(ctx, q, id)
+	return item, true, err
 }
 
 // CompleteBatchIntakeItem records one item's successful dispatch with its

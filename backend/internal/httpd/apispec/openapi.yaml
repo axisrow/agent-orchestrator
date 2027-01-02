@@ -16729,6 +16729,7 @@ components:
           - pi
           - omp
           - grok
+          - copilot
           - fake
           type: string
         approvalMode:
@@ -17721,6 +17722,7 @@ components:
           - agy
           - omp
           - grok
+          - copilot
           - cloudflared
           type: string
         updatedAt:
@@ -21295,6 +21297,7 @@ components:
           - pi
           - omp
           - grok
+          - copilot
           type: string
         issueId:
           type: string

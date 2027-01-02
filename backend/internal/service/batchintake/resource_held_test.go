@@ -45,3 +45,35 @@ func TestResourceHeldIndependentNonQuotaWaitStillDrains(t *testing.T) {
 		t.Fatal("unknown outcome must remain held")
 	}
 }
+
+func TestResourceHeldRejectsUnknownNonQuotaResources(t *testing.T) {
+	facts := func(repository, worktree string) *domain.BatchIntakePlanFacts {
+		return &domain.BatchIntakePlanFacts{Repository: repository, Worktree: worktree}
+	}
+	for _, tc := range []struct {
+		name string
+		held *domain.BatchIntakePlanFacts
+		next *domain.BatchIntakePlanFacts
+	}{
+		{"missing-held-plan", nil, facts("owner/repo", "next")},
+		{"missing-next-plan", facts("owner/repo", "held"), nil},
+		{"missing-held-repository", facts("", "held"), facts("owner/repo", "next")},
+		{"blank-next-repository", facts("owner/repo", "held"), facts(" \t", "next")},
+		{"missing-held-worktree", facts("owner/repo", ""), facts("owner/repo", "next")},
+		{"blank-next-worktree", facts("owner/repo", "held"), facts("owner/repo", " \t")},
+		{"same-worktree-after-trim", facts("owner/repo", "held"), facts("owner/repo", " held ")},
+		{"unknown-held-outcome", &domain.BatchIntakePlanFacts{Repository: "owner/repo", Worktree: "held", UnknownOutcome: true}, facts("owner/repo", "next")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !resourceHeld(tc.next, []reservation{{plan: tc.held}}) {
+				t.Fatal("unknown or conflicting nominal resource must remain held")
+			}
+		})
+	}
+	if !resourceHeld(&domain.BatchIntakePlanFacts{UnknownOutcome: true}, nil) {
+		t.Fatal("unknown next outcome cannot dispatch on an idle queue")
+	}
+	if resourceHeld(nil, nil) {
+		t.Fatal("an idle queue must still accept a legacy planless item")
+	}
+}

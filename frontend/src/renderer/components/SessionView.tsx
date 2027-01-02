@@ -1736,11 +1736,17 @@ export function SessionView({ sessionId, cloudOrgId, projectId, hostId }: Sessio
 		if (sessionUiKey(workspaceFileOpenRequest.sessionId, workspaceFileOpenRequest.hostId) !== uiSessionId) return;
 		const { nonce, path, source } = workspaceFileOpenRequest;
 		if (source === "artifact") {
-			// Same routing as the Summary panel's artifact rows: HTML opens in
-			// the Browser panel, everything else in the Artifacts view.
+			// Artifact requests are only actionable when this session has the
+			// matching AO-owned record. HTML opens in Browser; Markdown and other
+			// registered files use the built-in Artifacts view.
 			const artifact = session.artifactFiles?.find((file) => file.path === path);
-			if (artifact?.kind === "html" && artifact.previewUrl) openArtifactPreview(artifact.previewUrl);
-			else handleOpenArtifact({ path });
+			if (!artifact) {
+				showGlobalToast(t("artifacts.notListedYet", { name: path }), undefined, "error");
+			} else if (artifact.kind === "html" && artifact.previewUrl) {
+				openArtifactPreview(artifact.previewUrl);
+			} else {
+				handleOpenArtifact({ path });
+			}
 		} else if (session.cloud) {
 			prepareFilesInspector();
 			openCenterFile(path, { mode: "file" });
@@ -1756,6 +1762,8 @@ export function SessionView({ sessionId, cloudOrgId, projectId, hostId }: Sessio
 		openCenterFile,
 		prepareFilesInspector,
 		session,
+		showGlobalToast,
+		t,
 		uiSessionId,
 		workspaceFileOpenRequest,
 	]);

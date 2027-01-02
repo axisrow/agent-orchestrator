@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -23,9 +24,8 @@ import (
 )
 
 const (
-	spawnLease       = 2 * time.Minute
-	maxItemErrorByte = 512
-	maxPromptRunes   = 16384
+	spawnLease     = 2 * time.Minute
+	maxPromptRunes = 16384
 )
 
 // SessionStore is the durable fact surface the drain observes: a task's
@@ -46,6 +46,7 @@ type Store interface {
 	EnqueueBatchIntake(context.Context, []domain.BatchIntakeItem) ([]domain.BatchIntakeItem, error)
 	GetBatchIntakeItem(context.Context, domain.BatchIntakeItemID) (domain.BatchIntakeItem, bool, error)
 	GetBatchIntakeItemByClientRequest(context.Context, string) (domain.BatchIntakeItem, bool, error)
+	ReserveBatchIntakeItem(context.Context, string, time.Time, time.Time, func([]domain.BatchIntakeItem) domain.BatchIntakeItemID) (domain.BatchIntakeItem, bool, error)
 	ClaimNextBatchIntakeItem(context.Context, time.Time, time.Time, ...domain.BatchIntakeItemID) (domain.BatchIntakeItem, bool, error)
 	MarkBatchIntakeItemStarted(context.Context, domain.BatchIntakeItemID, int64, domain.SessionID, time.Time) (bool, error)
 	CompleteBatchIntakeItem(context.Context, domain.BatchIntakeItemID, int64, domain.SessionID, time.Time) (bool, error)
@@ -358,21 +359,26 @@ type reservation struct {
 // binds and verifies the actual provider and account. Plan facts alone do
 // not prove either identity; dispatch currently selects only the harness.
 func resourceHeld(next *domain.BatchIntakePlanFacts, held []reservation) bool {
+	if next != nil && next.UnknownOutcome {
+		return true
+	}
 	for _, r := range held {
 		h := r.plan
 		if r.quota {
 			return true
 		}
-		if h != nil && h.UnknownOutcome || next != nil && next.UnknownOutcome {
+		if h != nil && h.UnknownOutcome {
 			return true
 		}
 
-		if h == nil || next == nil {
-			continue
+		// Missing or blank plan resources are not evidence of independence.
+		if h == nil || next == nil || strings.TrimSpace(h.Repository) == "" || strings.TrimSpace(next.Repository) == "" ||
+			strings.TrimSpace(h.Worktree) == "" || strings.TrimSpace(next.Worktree) == "" {
+			return true
 		}
 		if (h.Heavy && next.Heavy) ||
-			(h.Worktree != "" && h.Worktree == next.Worktree) ||
-			(h.Repository == next.Repository && h.SpawnIssue != "" && h.SpawnIssue == next.SpawnIssue) {
+			strings.TrimSpace(h.Worktree) == strings.TrimSpace(next.Worktree) ||
+			(strings.TrimSpace(h.Repository) == strings.TrimSpace(next.Repository) && strings.TrimSpace(h.SpawnIssue) != "" && strings.TrimSpace(h.SpawnIssue) == strings.TrimSpace(next.SpawnIssue)) {
 			return true
 		}
 	}
@@ -451,26 +457,33 @@ func (s *Service) dispatch(ctx context.Context, item domain.BatchIntakeItem, now
 		}
 		return true
 	}
+	// The stored reason is returned by both status and replay. Launcher
+	// errors can echo prompts or private arguments, even in a short prefix.
 	var apiErr *apierr.Error
-	permanent := errors.As(spawnErr, &apiErr) && (apiErr.Kind == apierr.KindInvalid || apiErr.Kind == apierr.KindNotFound)
+	reason := "spawn unconfirmed, pending retry"
+	permanent := false
+	if errors.As(spawnErr, &apiErr) {
+		switch apiErr.Kind {
+		case apierr.KindInvalid:
+			permanent = true
+			reason = "spawn rejected: invalid request"
+		case apierr.KindNotFound:
+			permanent = true
+			reason = "spawn rejected: resource not found"
+		case apierr.KindTooManyRequests:
+			reason = "spawn rate limited, pending retry"
+		}
+	}
 	if permanent {
-		if _, err := s.store.FailBatchIntakeItem(ctx, item.ID, item.AttemptCount, shortError(spawnErr), now); err != nil {
+		if _, err := s.store.FailBatchIntakeItem(ctx, item.ID, item.AttemptCount, reason, now); err != nil {
 			s.warn("batch intake fail failed", "item", string(item.ID), "err", err)
 		}
 		return true
 	}
-	if _, err := s.store.ReleaseBatchIntakeItem(ctx, item.ID, item.AttemptCount, shortError(spawnErr), now); err != nil {
+	if _, err := s.store.ReleaseBatchIntakeItem(ctx, item.ID, item.AttemptCount, reason, now); err != nil {
 		s.warn("batch intake release failed", "item", string(item.ID), "err", err)
 	}
 	return false
-}
-
-func shortError(err error) string {
-	message := err.Error()
-	if len(message) > maxItemErrorByte {
-		message = message[:maxItemErrorByte]
-	}
-	return message
 }
 
 func randomID() string {
