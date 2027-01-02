@@ -45,8 +45,7 @@ func VerifyOwned(ctx context.Context, path, repo, sha string) error {
 // Inspect compares the raw checkout against the immutable commit tree, not
 // Git's index flags or ignore rules. QA build output belongs outside this
 // checkout. Untracked files (including ignored files) are never opened.
-func Inspect(ctx context.Context, path, repo, sha string) (Snapshot, error) {
-	var result Snapshot
+func Inspect(ctx context.Context, path, repo, sha string) (result Snapshot, retErr error) {
 	if path == "" || (len(sha) != 40 && len(sha) != 64) {
 		return result, fmt.Errorf("QA checkout or target SHA missing")
 	}
@@ -65,7 +64,12 @@ func Inspect(ctx context.Context, path, repo, sha string) (Snapshot, error) {
 	if err != nil {
 		return result, fmt.Errorf("QA checkout unavailable")
 	}
-	defer root.Close()
+	defer func() {
+		if err := root.Close(); err != nil && retErr == nil {
+			result = Snapshot{}
+			retErr = fmt.Errorf("QA checkout unavailable")
+		}
+	}()
 	original, err := root.Stat(".")
 	if err != nil || !original.IsDir() {
 		return result, fmt.Errorf("QA checkout unavailable")
@@ -227,7 +231,7 @@ func Inspect(ctx context.Context, path, repo, sha string) (Snapshot, error) {
 		if !info.Mode().IsRegular() {
 			return fmt.Errorf("QA checkout contains unsupported file type")
 		}
-		if runtime.GOOS != "windows" && (info.Mode().Perm()&0100 != 0) != (entry.mode == "100755") {
+		if runtime.GOOS != "windows" && (info.Mode().Perm()&0o100 != 0) != (entry.mode == "100755") {
 			return fmt.Errorf("QA checkout file mode differs from target")
 		}
 		contentHash, ok := verifiedBlob(ctx, root, name, info, entry.oid)
@@ -284,17 +288,21 @@ func registeredDetachedWorktree(listing, path, sha string) bool {
 	return false
 }
 
-func verifiedBlob(ctx context.Context, root *os.Root, name string, before fs.FileInfo, oid string) (string, bool) {
+func verifiedBlob(ctx context.Context, root *os.Root, name string, before fs.FileInfo, oid string) (digest string, verified bool) {
 	file, err := root.Open(name)
 	if err != nil {
 		return "", false
 	}
-	defer file.Close()
+	defer func() {
+		if err := file.Close(); err != nil {
+			digest, verified = "", false
+		}
+	}()
 	current, err := file.Stat()
 	if err != nil || !current.Mode().IsRegular() || !os.SameFile(before, current) || before.Size() != current.Size() {
 		return "", false
 	}
-	var h hash.Hash = sha1.New() // Git object format, not a signature.
+	var h hash.Hash = sha1.New() //nolint:gosec // Git object format, not a signature.
 	if len(oid) == 64 {
 		h = sha256.New()
 	}

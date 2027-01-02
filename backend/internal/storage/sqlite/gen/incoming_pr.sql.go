@@ -27,7 +27,7 @@ func (q *Queries) EnsureIncomingPRReceipt(ctx context.Context, arg EnsureIncomin
 }
 
 const getIncomingPRReceipt = `-- name: GetIncomingPRReceipt :one
-SELECT pr.url, pr.session_id, pr.number, pr.pr_state, pr.review_decision, pr.ci_state, pr.mergeability, pr.updated_at, pr.provider, pr.host, pr.repo, pr.source_branch, pr.target_branch, pr.head_sha, pr.title, pr.additions, pr.deletions, pr.changed_files, pr.author, pr.base_sha, pr.merge_commit_sha, pr.is_draft, pr.is_merged, pr.is_closed, pr.provider_state, pr.provider_mergeable, pr.provider_merge_state_status, pr.html_url, pr.created_at_provider, pr.updated_at_provider, pr.merged_at_provider, pr.closed_at_provider, pr.metadata_hash, pr.ci_hash, pr.review_hash, pr.observed_at, pr.ci_observed_at, pr.review_observed_at, pr.last_nudge_signature, pr.state_changed_at, pr.auto_inject_ci, pr.provider_id, pr.author_avatar_url, pr.review_partial, pr.last_seen_at, pr.ci_pending_since, r.deadline, r.invalidated_at, r.report
+SELECT pr.url, pr.session_id, pr.number, pr.pr_state, pr.review_decision, pr.ci_state, pr.mergeability, pr.updated_at, pr.provider, pr.host, pr.repo, pr.source_branch, pr.target_branch, pr.head_sha, pr.title, pr.additions, pr.deletions, pr.changed_files, pr.author, pr.base_sha, pr.merge_commit_sha, pr.is_draft, pr.is_merged, pr.is_closed, pr.provider_state, pr.provider_mergeable, pr.provider_merge_state_status, pr.html_url, pr.created_at_provider, pr.updated_at_provider, pr.merged_at_provider, pr.closed_at_provider, pr.metadata_hash, pr.ci_hash, pr.review_hash, pr.observed_at, pr.ci_observed_at, pr.review_observed_at, pr.last_nudge_signature, pr.state_changed_at, pr.auto_inject_ci, pr.provider_id, pr.author_avatar_url, pr.review_partial, pr.last_seen_at, pr.ci_pending_since, pr.description, r.deadline, r.invalidated_at, r.report
 FROM pr JOIN incoming_pr_receipt r ON r.pr_url = pr.url
 WHERE pr.url = COALESCE(
     (SELECT canonical_url FROM pr_url_alias WHERE alias_url = ?1),
@@ -92,6 +92,7 @@ func (q *Queries) GetIncomingPRReceipt(ctx context.Context, url string) (GetInco
 		&i.PR.ReviewPartial,
 		&i.PR.LastSeenAt,
 		&i.PR.CIPendingSince,
+		&i.PR.Description,
 		&i.Deadline,
 		&i.InvalidatedAt,
 		&i.Report,

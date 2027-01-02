@@ -316,7 +316,7 @@ func TestBackgroundTaskPermissionsDefaultToAcceptEdits(t *testing.T) {
 
 func TestQACodexChatIsReadOnlyAndRejectsChangedCheckout(t *testing.T) {
 	ctx := context.Background()
-	for _, state := range []string{"clean", "on-branch", "dirty", "wrong-head"} {
+	for _, state := range []string{"clean", "on-branch", "dirty", "wrong-head", "ordinary-detached"} {
 		t.Run(state, func(t *testing.T) {
 			launcher := &recordingLauncher{}
 			m, store, _ := newChatManager(t, launcher)
@@ -327,11 +327,25 @@ func TestQACodexChatIsReadOnlyAndRejectsChangedCheckout(t *testing.T) {
 			m.browserCapabilities = &scriptedBrowserCapabilities{issues: []browserCapabilityIssue{
 				{token: "first", verifier: "first"}, {token: "second", verifier: "second"},
 			}}
-			dir := newManagerGitRepo(t)
-			sha := strings.TrimSpace(runManagerGit(t, dir, "rev-parse", "HEAD"))
+			repo := newManagerGitRepo(t)
+			sha := strings.TrimSpace(runManagerGit(t, repo, "rev-parse", "HEAD"))
 			t.Setenv("AO_QA_STAND", "mer@"+sha+":8100")
-			if state != "on-branch" {
+			dir := filepath.Join(t.TempDir(), "qa-checkout")
+			switch state {
+			case "ordinary-detached":
+				dir = repo
 				runManagerGit(t, dir, "checkout", "--detach", sha)
+			case "on-branch":
+				runManagerGit(t, repo, "worktree", "add", "-b", "qa-attached", dir, sha)
+			default:
+				runManagerGit(t, repo, "worktree", "add", "--detach", dir, sha)
+			}
+			// A detached ordinary repository is not a genuinely linked QA
+			// worktree. Prove the fixture shape instead of faking .git.
+			dotgit, err := os.Lstat(filepath.Join(dir, ".git"))
+			if err != nil || (state == "ordinary-detached" && !dotgit.IsDir()) ||
+				(state != "ordinary-detached" && !dotgit.Mode().IsRegular()) {
+				t.Fatalf("unexpected QA fixture metadata: %v, %v", dotgit, err)
 			}
 			switch state {
 			case "dirty":
