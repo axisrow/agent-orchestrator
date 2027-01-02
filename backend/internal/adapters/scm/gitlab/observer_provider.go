@@ -300,6 +300,7 @@ type restMR struct {
 	ID                  int64  `json:"id"`
 	IID                 int    `json:"iid"`
 	Title               string `json:"title"`
+	Description         string `json:"description"`
 	State               string `json:"state"`
 	Draft               bool   `json:"draft"`
 	WebURL              string `json:"web_url"`
@@ -362,6 +363,7 @@ func mrToSCMPRObservation(repo ports.SCMRepo, mr *restMR) ports.SCMPRObservation
 		TargetBranch:             mr.TargetBranch,
 		HeadSHA:                  mr.SHA,
 		Title:                    mr.Title,
+		Description:              mr.Description,
 		Author:                   mr.Author.Username,
 		ProviderState:            mr.State,
 		ProviderMergeable:        mr.MergeStatus,

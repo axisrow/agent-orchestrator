@@ -103,6 +103,9 @@ func (m *Manager) InterfaceTransitionStatus(
 	if rec.IsTerminated {
 		status.ReasonCode = "SESSION_TERMINATED"
 		status.Reason = "Terminated sessions must be restored before switching interfaces."
+	} else if rec.QATargetSHA != "" {
+		status.ReasonCode = "QA_SESSION_RESTRICTED"
+		status.Reason = ErrQASessionRestricted.Error()
 	} else if interfaceWorkspaceUnavailable(rec) {
 		status.ReasonCode = "WORKSPACE_UNAVAILABLE"
 		status.Reason = "This session's workspace was never set up. Retry start before switching interfaces."
@@ -184,6 +187,9 @@ func (m *Manager) StartInterfaceTransition(
 	}
 	if rec.IsTerminated {
 		return domain.SessionInterfaceTransition{}, ErrTerminated
+	}
+	if rec.QATargetSHA != "" {
+		return domain.SessionInterfaceTransition{}, ErrQASessionRestricted
 	}
 	source := domain.NormalizeSessionMode(rec.Mode)
 	if target == source {

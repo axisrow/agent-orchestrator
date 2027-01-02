@@ -98,6 +98,7 @@ func TestQATriggerStartsAPassOrNamesTheGate(t *testing.T) {
 		{"stale", &qasvc.GateError{Reason: qacore.QAReasonDisabled}, http.StatusConflict, "QA_GATE_CLOSED"},
 		{"invalid", qasvc.ErrQAInvalid, http.StatusUnprocessableEntity, "QA_INVALID"},
 		{"not found", qasvc.ErrQANotFound, http.StatusNotFound, "QA_NOT_FOUND"},
+		{"authentication", qasvc.ErrQAAuthRequired, http.StatusConflict, "QA_AUTH_REQUIRED"},
 		{"unavailable", qasvc.ErrQAUnavailable, http.StatusConflict, "QA_UNAVAILABLE"},
 	} {
 		svc.triggerErr = tc.err

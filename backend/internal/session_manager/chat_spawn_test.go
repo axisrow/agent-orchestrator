@@ -314,6 +314,122 @@ func TestBackgroundTaskPermissionsDefaultToAcceptEdits(t *testing.T) {
 	}
 }
 
+func TestQACodexChatIsReadOnlyAndRejectsChangedCheckout(t *testing.T) {
+	ctx := context.Background()
+	for _, state := range []string{"clean", "on-branch", "dirty", "wrong-head", "ordinary-detached"} {
+		t.Run(state, func(t *testing.T) {
+			launcher := &recordingLauncher{}
+			m, store, _ := newChatManager(t, launcher)
+			project := store.projects[string(chatTestProject)]
+			project.Config.Env = map[string]string{"SYNTHETIC_PROJECT_VALUE": "private"}
+			store.projects[string(chatTestProject)] = project
+			m.agentBrowserURL, m.agentBrowserToken = "http://127.0.0.1:8888", "synthetic"
+			m.browserCapabilities = &scriptedBrowserCapabilities{issues: []browserCapabilityIssue{
+				{token: "first", verifier: "first"}, {token: "second", verifier: "second"},
+			}}
+			repo := newManagerGitRepo(t)
+			sha := strings.TrimSpace(runManagerGit(t, repo, "rev-parse", "HEAD"))
+			t.Setenv("AO_QA_STAND", "mer@"+sha+":8100")
+			dir := filepath.Join(t.TempDir(), "qa-checkout")
+			switch state {
+			case "ordinary-detached":
+				dir = repo
+				runManagerGit(t, dir, "checkout", "--detach", sha)
+			case "on-branch":
+				runManagerGit(t, repo, "worktree", "add", "-b", "qa-attached", dir, sha)
+			default:
+				runManagerGit(t, repo, "worktree", "add", "--detach", dir, sha)
+			}
+			// A detached ordinary repository is not a genuinely linked QA
+			// worktree. Prove the fixture shape instead of faking .git.
+			dotgit, err := os.Lstat(filepath.Join(dir, ".git"))
+			if err != nil || (state == "ordinary-detached" && !dotgit.IsDir()) ||
+				(state != "ordinary-detached" && !dotgit.Mode().IsRegular()) {
+				t.Fatalf("unexpected QA fixture metadata: %v, %v", dotgit, err)
+			}
+			switch state {
+			case "dirty":
+				if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("altered"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "wrong-head":
+				runManagerGit(t, dir, "commit", "--allow-empty", "-m", "unexpected")
+			}
+			ws := &fakeWorkspace{path: dir}
+			m.workspace = ws
+			rec, _, _, err := m.Spawn(ctx, ports.SpawnConfig{
+				ProjectID: chatTestProject, Kind: domain.KindWorker, Harness: domain.HarnessCodex, RequestedMode: domain.SessionModeChat,
+				Prompt: "Synthetic QA task", QATargetSHA: sha, ReviewOnly: true, AutoReviewOff: true,
+			})
+			if state != "clean" {
+				if err == nil || len(launcher.started) != 0 {
+					t.Fatalf("unsafe start: %v, starts=%d", err, len(launcher.started))
+				}
+				return
+			}
+			if err != nil || len(launcher.started) != 1 {
+				t.Fatalf("QA start: %v, starts=%d", err, len(launcher.started))
+			}
+			start := launcher.started[0]
+			if !start.ReadOnly || start.SystemPrompt != qaSystemPrompt || ws.lastCfg.DetachedSHA != sha || ws.lastCfg.Branch != "" || len(ws.fetches) != 0 {
+				t.Fatal("unsafe QA launch config")
+			}
+			if !start.DisableNetwork {
+				t.Error("QA launch allows tool network access")
+			}
+			if _, err := m.Kill(ctx, rec.ID); err != nil {
+				t.Fatalf("Kill: %v", err)
+			}
+			if _, err := m.RestoreWithMode(ctx, rec.ID); err != nil {
+				t.Fatalf("RestoreWithMode: %v", err)
+			}
+			if len(launcher.started) != 2 {
+				t.Fatalf("QA restored %d controllers", len(launcher.started)-1)
+			}
+			resumed := launcher.started[1]
+			if !resumed.ReadOnly || !resumed.DisableNetwork {
+				t.Errorf("QA restore readOnly=%t disableNetwork=%t", resumed.ReadOnly, resumed.DisableNetwork)
+			}
+			for _, launch := range launcher.started {
+				if launch.Env[EnvBrowserCapability] != "" || launch.Env[EnvAgentBrowserToken] != "" || launch.Env["SYNTHETIC_PROJECT_VALUE"] != "" {
+					t.Error("QA received project or shared browser access")
+				}
+				if len(launch.MCPServers) != 1 || !reflect.DeepEqual(launch.MCPServers[0].Args, []string{"mcp", "--qa-sha", sha, "--qa-stand-port", "8100"}) {
+					t.Error("QA did not get the session-bound submission tool and pinned stand")
+				}
+			}
+			if restored, err := m.sessionSystemPrompt(ctx, rec, true); err != nil || restored != qaSystemPrompt {
+				t.Fatalf("restored instructions: %q %v", restored, err)
+			}
+			status, err := m.InterfaceTransitionStatus(ctx, rec.ID)
+			if err != nil || status.Supported || status.ReasonCode != "QA_SESSION_RESTRICTED" {
+				t.Fatalf("interface switch: %+v %v", status, err)
+			}
+			if _, err := m.Kill(ctx, rec.ID); err != nil {
+				t.Fatal(err)
+			}
+			runManagerGit(t, dir, "commit", "--allow-empty", "-m", "unexpected head before restore")
+			if _, err := m.RestoreWithMode(ctx, rec.ID); err == nil || len(launcher.started) != 2 {
+				t.Fatal("restored QA on an unapproved commit")
+			}
+		})
+	}
+}
+
+func TestQAMCPStandMustMatchHostProjectAndCommit(t *testing.T) {
+	m, _, _ := newChatManager(t, &recordingLauncher{})
+	sha := strings.Repeat("a", 40)
+	rec := domain.SessionRecord{ProjectID: chatTestProject, QATargetSHA: sha}
+	env := map[string]string{"AO_QA_STAND": "mer@" + sha + ":9000"}
+	for _, stand := range []string{"", "other@" + sha + ":9000", "mer@" + strings.Repeat("b", 40) + ":9000", "mer@" + sha + ":80", "mer@" + sha + ":65536", "mer@" + sha + ":9000/bad"} {
+		t.Setenv("AO_QA_STAND", stand)
+		servers := m.sessionMCPServers(rec, env)
+		if len(servers) != 1 || !reflect.DeepEqual(servers[0].Args, []string{"mcp", "--qa-sha", sha}) || servers[0].Env["AO_QA_STAND"] != "" {
+			t.Fatalf("unexpected stand %q", stand)
+		}
+	}
+}
+
 func TestChatSpawnPersistsResolvedEffort(t *testing.T) {
 	for _, tt := range []struct {
 		name     string

@@ -648,6 +648,7 @@ type PR struct {
 	ReviewPartial            bool
 	LastSeenAt               sql.NullTime
 	CIPendingSince           sql.NullTime
+	Description              string
 }
 
 type PRCheck struct {
@@ -938,6 +939,7 @@ type Session struct {
 	BranchNaming                     bool
 	TemporaryBranch                  string
 	ReviewOnly                       bool
+	QaTargetSha                      string
 	ProviderBaseURL                  string
 	ProviderModel                    string
 	ProvisionAttempts                sql.NullString

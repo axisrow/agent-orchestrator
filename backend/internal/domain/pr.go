@@ -84,6 +84,7 @@ type PullRequest struct {
 	TargetBranch    string
 	HeadSHA         string
 	Title           string
+	Description     string `json:"-"` // Local QA input, excluded from public PR summaries.
 	Additions       int
 	Deletions       int
 	ChangedFiles    int

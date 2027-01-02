@@ -5,11 +5,30 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
+
+func TestQAPRDescriptionFromBothProviderPaths(t *testing.T) {
+	const want = "A user can see the new total"
+	var pull restListPull
+	if err := json.Unmarshal([]byte(`{"body":"A user can see the new total"}`), &pull); err != nil {
+		t.Fatal(err)
+	}
+	if got := restListPullToSCM(pull).Description; got != want {
+		t.Fatalf("REST description %q", got)
+	}
+	if !strings.Contains(scmPRFields(), " title body ") {
+		t.Fatal("PR query does not request the body")
+	}
+	got := scmObservationFromGraphQL(ports.SCMPRRef{}, map[string]any{"body": want})
+	if got.PR.Description != want {
+		t.Fatalf("GraphQL description %q", got.PR.Description)
+	}
+}
 
 // TestListPRsByRepoDoesNotFillETagBodyCache pins the #97 memory-leak fix:
 // the open-PR list is paginated with a cursor (page, since) that changes on

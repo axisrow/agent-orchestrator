@@ -245,6 +245,9 @@ func (m *Manager) admitAgentSwitch(ctx context.Context, id domain.SessionID, cfg
 	if rec.IsTerminated {
 		return domain.AgentSwitch{}, nil, fmt.Errorf("switch agent %s: %w", id, ErrTerminated)
 	}
+	if rec.QATargetSHA != "" {
+		return domain.AgentSwitch{}, nil, ErrQASessionRestricted
+	}
 	if rec.Kind != domain.KindWorker {
 		return domain.AgentSwitch{}, nil, fmt.Errorf("switch agent %s: %w", id, ErrUnsupportedSwitchKind)
 	}

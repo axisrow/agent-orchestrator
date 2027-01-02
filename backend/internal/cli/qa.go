@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -195,18 +196,26 @@ func (c *commandContext) submitQA(cmd *cobra.Command, args []string, opts qaSubm
 	if err := json.Unmarshal(raw, &scenarios); err != nil {
 		return usageError{fmt.Errorf("--report: not a JSON array of scenarios: %w", err)}
 	}
+	message, err := c.recordQA(cmd.Context(), session, submitQARequest{RunID: runID, PRURL: prURL, TargetSHA: targetSHA, Scenarios: scenarios})
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(cmd.OutOrStdout(), message)
+	return err
+}
+
+func (c *commandContext) recordQA(ctx context.Context, session string, report submitQARequest) (string, error) {
 	path := "sessions/" + url.PathEscape(session) + "/qa/submit"
 	var res struct {
 		Run qaRun `json:"run"`
 	}
-	if err := c.postJSON(cmd.Context(), path, submitQARequest{RunID: runID, PRURL: prURL, TargetSHA: targetSHA, Scenarios: scenarios}, &res); err != nil {
-		return err
+	if err := c.postJSON(ctx, path, report, &res); err != nil {
+		return "", err
 	}
 	if res.Run.ID == "" || res.Run.Verdict == "" {
-		return fmt.Errorf("daemon returned an empty QA result for %s", session)
+		return "", fmt.Errorf("daemon returned an empty QA result for %s", session)
 	}
-	_, err = fmt.Fprintf(cmd.OutOrStdout(), "recorded %s QA result for %s at %s\n", res.Run.Verdict, res.Run.PRURL, shortReviewSHA(res.Run.TargetSHA))
-	return err
+	return fmt.Sprintf("recorded %s QA result for %s at %s", res.Run.Verdict, res.Run.PRURL, shortReviewSHA(res.Run.TargetSHA)), nil
 }
 
 func qaSessionArg(args []string, flag string) (string, error) {
@@ -256,6 +265,8 @@ func qaRunText(run qaRun) string {
 	switch {
 	case run.Status == string(domain.ReviewRunComplete):
 		return run.Verdict + " (" + strconv.Itoa(len(run.Scenarios)) + " scenario(s))"
+	case run.Status == string(domain.ReviewRunFailed) && run.FailureReason == "auth_required":
+		return "launch blocked (auth_required, no verdict). Sign in on the daemon host and retry QA"
 	case run.Status == string(domain.ReviewRunFailed):
 		return "failed (" + run.FailureReason + ")"
 	case run.QASessionID != "":

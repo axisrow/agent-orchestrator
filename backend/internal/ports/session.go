@@ -80,6 +80,9 @@ type SpawnConfig struct {
 	// it: a QA pass must never start a code review.
 	AutoReviewOff bool
 
+	// QATargetSHA is supplied only by the QA launcher, never by public spawn requests.
+	QATargetSHA string
+
 	// DisplayName is the user-facing sidebar label. Empty falls back to the
 	// session id in the read model (e.g. orchestrator sessions).
 	DisplayName string

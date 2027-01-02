@@ -1258,6 +1258,40 @@ func TestFreshProjectControllerReadyFailurePreservesSourceHeadAndOwner(t *testin
 	}
 }
 
+func TestQASandboxReachesChatDriver(t *testing.T) {
+	for _, id := range []string{"", "qa-thread"} {
+		t.Run("provider="+id, func(t *testing.T) {
+			st := openStore(t)
+			var started ports.ChatStartConfig
+			var resumed ports.ChatResumeConfig
+			provider := newFakeConversation()
+			provider.providerConversationID = "qa-thread"
+			svc := chatsvc.New(chatsvc.Options{
+				Store: st, Sessions: st, Log: slog.New(slog.DiscardHandler),
+				Drivers: fakeRegistry{driver: fakeDriver{conv: provider, startCfg: &started, resumeCfg: &resumed}},
+				NewID:   func() string { return "qa-chat" },
+			})
+			t.Cleanup(func() { _ = svc.Stop(context.Background(), testSession) })
+			_, err := svc.Start(context.Background(), chatsvc.StartConfig{
+				SessionID: testSession, ProjectID: testProject, Kind: domain.KindWorker,
+				Harness: domain.HarnessCodex, WorkspacePath: t.TempDir(),
+				ProviderConversationID: id, HistoryMode: ports.ChatHistoryDeferred,
+				ReadOnly: true, DisableNetwork: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			readOnly, disabled := started.ReadOnly, started.DisableNetwork
+			if id != "" {
+				readOnly, disabled = resumed.ReadOnly, resumed.DisableNetwork
+			}
+			if !readOnly || !disabled {
+				t.Errorf("driver received readOnly=%t disableNetwork=%t", readOnly, disabled)
+			}
+		})
+	}
+}
+
 func TestResumeCanSkipNativeHistoryImportWithoutStartingFresh(t *testing.T) {
 	st := openStore(t)
 	historyReads := 0

@@ -337,6 +337,22 @@ func TestSpawnRouteRefusesForeignHostBeforeAnythingExists(t *testing.T) {
 // A QA-only host refuses implementation work — explicitly or by the
 // implementation default — before the session row, workspace or agent, and
 // accepts an explicitly assigned QA task.
+func TestManualClaudeCannotBeExactHeadQA(t *testing.T) {
+	svc, cmd, st := newRoutingService(t, domain.HostRoleQAOnly, "h_qa")
+	_, _, _, err := svc.Spawn(context.Background(), ports.SpawnConfig{
+		ManualClaude: true, ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode,
+		RequestedMode: domain.SessionModeTUI, TaskRole: domain.TaskRoleQA, TargetHostID: "h_qa",
+		QATargetSHA: "0123456789012345678901234567890123456789", ReviewOnly: true, AutoReviewOff: true,
+	})
+	var got *apierr.Error
+	if !errors.As(err, &got) || got.Code != "MANUAL_TASK_REFUSED" {
+		t.Fatalf("combined manual/exact-head QA must be refused: %v", err)
+	}
+	if cmd.spawnCalls != 0 || len(st.sessions) != 0 {
+		t.Fatalf("refusal created a session: %d spawns, %d sessions", cmd.spawnCalls, len(st.sessions))
+	}
+}
+
 func TestQAOnlyHostRejectsImplementationBeforeLaunch(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

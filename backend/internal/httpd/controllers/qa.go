@@ -132,6 +132,8 @@ func writeQAError(w http.ResponseWriter, r *http.Request, err error) {
 		envelope.WriteAPIError(w, r, http.StatusConflict, "conflict", "QA_STALE", err.Error(), nil)
 	case errors.Is(err, qasvc.ErrQAConflict):
 		envelope.WriteAPIError(w, r, http.StatusConflict, "conflict", "QA_CONFLICT", err.Error(), nil)
+	case errors.Is(err, qasvc.ErrQAAuthRequired):
+		envelope.WriteAPIError(w, r, http.StatusConflict, "conflict", "QA_AUTH_REQUIRED", qasvc.ErrQAAuthRequired.Error(), nil)
 	case errors.Is(err, qasvc.ErrQAUnavailable):
 		envelope.WriteAPIError(w, r, http.StatusConflict, "conflict", "QA_UNAVAILABLE", err.Error(), nil)
 	default:

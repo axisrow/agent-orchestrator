@@ -2,6 +2,7 @@ package gitworktree
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -293,6 +294,13 @@ func (w *Workspace) Create(ctx context.Context, cfg ports.WorkspaceConfig) (port
 	}
 	if err := w.enableWorktreeConfig(ctx, repo); err != nil {
 		return ports.WorkspaceInfo{}, err
+	}
+	if cfg.DetachedSHA != "" {
+		path, err := w.managedPath(cfg)
+		if err != nil {
+			return ports.WorkspaceInfo{}, err
+		}
+		return w.detachedWorktree(ctx, repo, path, cfg, false)
 	}
 	if err := w.validateBranch(ctx, repo, cfg.Branch); err != nil {
 		return ports.WorkspaceInfo{}, err
@@ -1474,6 +1482,10 @@ func (w *Workspace) runCherryPickNoCommit(ctx context.Context, worktree, commitS
 // Restore re-attaches to an existing worktree for the session if one is still
 // present, recreating the handle without disturbing its contents.
 func (w *Workspace) Restore(ctx context.Context, cfg ports.WorkspaceConfig) (ports.WorkspaceInfo, error) {
+	// Older QA records may still name the pre-migration worker branch.
+	if cfg.DetachedSHA != "" {
+		cfg.Branch = ""
+	}
 	if err := validateConfig(cfg); err != nil {
 		return ports.WorkspaceInfo{}, err
 	}
@@ -1487,6 +1499,9 @@ func (w *Workspace) Restore(ctx context.Context, cfg ports.WorkspaceConfig) (por
 	path, err := w.restorePath(cfg)
 	if err != nil {
 		return ports.WorkspaceInfo{}, err
+	}
+	if cfg.DetachedSHA != "" {
+		return w.detachedWorktree(ctx, repo, path, cfg, true)
 	}
 	records, err := w.listRecords(ctx, repo)
 	if err != nil {
@@ -1541,6 +1556,41 @@ func (w *Workspace) Restore(ctx context.Context, cfg ports.WorkspaceConfig) (por
 		return ports.WorkspaceInfo{}, err
 	}
 	return ports.WorkspaceInfo{Path: path, Branch: recreateBranch, BaseRef: baseRef, SessionID: cfg.SessionID, ProjectID: cfg.ProjectID, RepoPath: repo}, nil
+}
+
+// detachedWorktree never selects a default ref or checks out a PR branch.
+// A restore may reattach only to the same registered detached checkout.
+func (w *Workspace) detachedWorktree(ctx context.Context, repo, path string, cfg ports.WorkspaceConfig, restore bool) (ports.WorkspaceInfo, error) {
+	records, err := w.listRecords(ctx, repo)
+	if err != nil {
+		return ports.WorkspaceInfo{}, err
+	}
+	info := ports.WorkspaceInfo{Path: path, ProjectID: cfg.ProjectID, SessionID: cfg.SessionID, RepoPath: repo, BaseRef: cfg.DetachedSHA}
+	if rec, ok := findWorktree(records, path); ok {
+		missing, err := registeredWorktreeDirMissing(rec)
+		if err != nil {
+			return ports.WorkspaceInfo{}, err
+		}
+		if !missing {
+			if !restore || !rec.Detached || rec.Head != cfg.DetachedSHA {
+				return ports.WorkspaceInfo{}, fmt.Errorf("gitworktree: refusing existing checkout %q, expected detached HEAD %s", path, cfg.DetachedSHA)
+			}
+			return info, nil
+		}
+	}
+	force, err := staleRegistrationForPath(records, path)
+	if err != nil {
+		return ports.WorkspaceInfo{}, err
+	}
+	args := []string{"-C", repo, "worktree", "add", "--detach"}
+	if force {
+		args = append(args, worktreeAddForce)
+	}
+	args = append(args, path, cfg.DetachedSHA)
+	if _, err := w.run(ctx, w.binary, args...); err != nil {
+		return ports.WorkspaceInfo{}, fmt.Errorf("gitworktree: create detached checkout at %s: %w", cfg.DetachedSHA, err)
+	}
+	return info, nil
 }
 
 func (w *Workspace) existingWorktree(ctx context.Context, repo, path string, cfg ports.WorkspaceConfig) (ports.WorkspaceInfo, bool, error) {
@@ -2321,6 +2371,13 @@ func validateConfig(cfg ports.WorkspaceConfig) error {
 		if err := validatePathComponent("session id", string(cfg.SessionID)); err != nil {
 			return err
 		}
+	}
+	if cfg.DetachedSHA != "" {
+		_, err := hex.DecodeString(cfg.DetachedSHA)
+		if err != nil || (len(cfg.DetachedSHA) != 40 && len(cfg.DetachedSHA) != 64) || cfg.FreshBranch || cfg.Branch != "" || cfg.Kind != domain.KindWorker {
+			return errors.New("gitworktree: detached worker requires a full commit SHA and no branch")
+		}
+		return nil
 	}
 	if cfg.Branch == "" {
 		return errors.New("gitworktree: branch is required")

@@ -33,6 +33,8 @@ export type ProjectSettingsDraft = {
 	orchestratorPermissions: string;
 	reviewerPermissions: string;
 	autoReview: boolean;
+	/** Absent for scratch, multi-repo and control-plane projects. */
+	qaMode?: "off" | "manual" | "auto";
 	/** Local-only: project default for the per-session terminate-on-merge toggle (fork #285). */
 	terminateOnPrMerge: boolean;
 	/** Local-only: workers may ask AO to review their own PRs. */
@@ -207,6 +209,19 @@ export function ProjectSettingsEditor({ initialValues, section, capabilities, de
 					{capabilities.intake && <ProjectSettingsSection title={t("settings.project.issues")} grouped><IntakeFields variant="settings" form={intake} onChange={(values) => patch({ intakeEnabled: values.enabled ?? draft.intakeEnabled, intakeRepo: values.repo ?? draft.intakeRepo, intakeAssignee: values.assignee ?? draft.intakeAssignee })} repoPreview={{ value: draft.intakeRepo.trim() || deriveRepoPath(repository ?? ""), host: deriveRepoHost(repository ?? "") }} /></ProjectSettingsSection>}
 					<ProjectSettingsSection title={t("settings.project.pullRequests")} grouped>
 						<ProjectAutoReviewToggle description={autoReviewDescription} checked={draft.autoReview} onCheckedChange={(autoReview) => patch({ autoReview })} />
+						{draft.qaMode && <ProjectSettingsRow label={t("qa.mode")}>
+							<SettingsOptionMenu<"off" | "manual" | "auto">
+								aria-label={t("qa.mode")}
+								value={draft.qaMode}
+								options={[
+									{ value: "off", label: t("qa.off") },
+									{ value: "manual", label: t("qa.manual") },
+									{ value: "auto", label: t("qa.auto") },
+								]}
+								disabled={disabled}
+								onChange={(qaMode) => patch({ qaMode })}
+							/>
+						</ProjectSettingsRow>}
 						{capabilities.workersRequestReview && <ProjectWorkersRequestReviewToggle checked={draft.workersRequestReview ?? false} onCheckedChange={(workersRequestReview) => patch({ workersRequestReview })} />}
 						{capabilities.terminateOnMergeDefault && <ProjectTerminateOnMergeToggle checked={draft.terminateOnPrMerge} onCheckedChange={(terminateOnPrMerge) => patch({ terminateOnPrMerge })} />}
 						{capabilities.ownAccounts && <ProjectSettingsInputRow id="ownAccounts" label={t("settings.project.ownAccounts")} editLabel={t("settings.field.edit", { label: t("settings.project.ownAccounts") })} editIcon={<Pencil className="settings-inline-edit-icon" aria-hidden="true" />} value={draft.ownAccounts ?? ""} placeholder={t("settings.project.ownAccountsPlaceholder")} onChange={(ownAccounts) => patch({ ownAccounts })} />}

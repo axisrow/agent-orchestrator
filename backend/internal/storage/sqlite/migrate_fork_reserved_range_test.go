@@ -80,6 +80,8 @@ var forkLocalMigrations = []string{
 	"pr_summary_cdc",
 	"qa_run",
 	"qa_run_session",
+	"session_qa_target_sha",
+	"pr_description",
 	"pr_passport",
 	"passport_head_usage",
 	"review_run_started_at",

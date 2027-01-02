@@ -200,6 +200,7 @@ function SettingsBody({ project, projectId, hostId, hostConnected, onSaved, sect
 		reviewerEffort: config.reviewers?.[0]?.agentConfig?.effort ?? config.agentConfig?.effort ?? "",
 		reviewerPermissions: config.reviewers?.[0]?.agentConfig?.permissions ?? config.agentConfig?.permissions ?? "",
 		autoReview: config.autoReview ?? false,
+		qaMode: project.kind === "workspace" || isScratchProject ? undefined : config.qaMode === "manual" || config.qaMode === "auto" ? config.qaMode : "off",
 		terminateOnPrMerge: config.terminateOnPrMerge ?? false,
 		workersRequestReview: config.workersRequestReview ?? false,
 		ownAccounts: (config.ownAccounts ?? []).join(", "),
@@ -308,6 +309,7 @@ function SettingsBody({ project, projectId, hostId, hostConnected, onSaved, sect
 						config.trackerIntake,
 					),
 					autoReview: values.autoReview,
+					qaMode: values.qaMode === "off" ? undefined : values.qaMode ?? config.qaMode,
 					terminateOnPrMerge: values.terminateOnPrMerge || undefined,
 					workersRequestReview: values.workersRequestReview || undefined,
 					ownAccounts: splitOwnAccounts(values.ownAccounts),
@@ -318,6 +320,7 @@ function SettingsBody({ project, projectId, hostId, hostConnected, onSaved, sect
 			signal: abortAfter(SAVE_TIMEOUT_MS),
 		});
 		if (error) throw new Error(apiErrorMessage(error));
+		if (next.qaMode !== config.qaMode) void queryClient.invalidateQueries({ queryKey: ["session-qa", hostId ?? LOCAL_HOST] });
 		const replaceOrchestrator = replacementFailedRef.current || values.orchestratorAgent !== lastOrchestratorRef.current ||
 			(Boolean(activeOrchestrator && activeOrchestrator.provider !== values.orchestratorAgent) && !replacementAttemptedRef.current);
 		lastOrchestratorRef.current = values.orchestratorAgent;
@@ -474,6 +477,7 @@ function scratchSupportedConfig(config: ProjectConfig): ProjectConfig {
 		defaultBranch: _defaultBranch,
 		reviewers: _reviewers,
 		autoReview: _legacyAutoReview,
+		qaMode: _qaMode,
 		terminateOnPrMerge: _terminateOnPrMerge,
 		workersRequestReview: _workersRequestReview,
 		ownAccounts: _ownAccounts,

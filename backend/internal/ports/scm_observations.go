@@ -177,6 +177,8 @@ type SCMPRObservation struct {
 	HeadSHA string
 	// Title is the provider PR title.
 	Title string
+	// Description is the provider PR body, used for acceptance criteria.
+	Description string
 	// Additions is the provider-reported added line count.
 	Additions int
 	// Deletions is the provider-reported deleted line count.

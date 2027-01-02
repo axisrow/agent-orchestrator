@@ -418,7 +418,6 @@ export function InspectorPullRequestCardView({
 						presentation={pr.card}
 						reviewDetailsAction={pr.reviewDetailsAction}
 					/>
-					{statusNotice}
 					{mergeError ? (
 						<p className="mt-2 text-xs leading-normal text-error" role="status">
 							{mergeError}
@@ -426,6 +425,7 @@ export function InspectorPullRequestCardView({
 					) : null}
 				</>
 			) : null}
+			{statusNotice}
 		</article>
 	);
 }

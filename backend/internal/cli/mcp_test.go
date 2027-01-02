@@ -34,10 +34,15 @@ type mcpReply struct {
 // runMCP feeds lines to `ao mcp` on stdin and returns its replies.
 func runMCP(t *testing.T, lines ...string) []mcpReply {
 	t.Helper()
+	return runMCPWithFlags(t, nil, lines...)
+}
+
+func runMCPWithFlags(t *testing.T, flags []string, lines ...string) []mcpReply {
+	t.Helper()
 	stdout, stderr, err := executeCLI(t, Deps{
 		In:           strings.NewReader(strings.Join(lines, "\n") + "\n"),
 		ProcessAlive: func(int) bool { return true },
-	}, "mcp")
+	}, append([]string{"mcp"}, flags...)...)
 	if err != nil || stderr != "" {
 		t.Fatalf("ao mcp: err=%v stderr=%s", err, stderr)
 	}

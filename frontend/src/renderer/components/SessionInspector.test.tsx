@@ -205,10 +205,17 @@ function renderWithQuery(
   children: ReactNode,
   workspaces?: WorkspaceSummary[],
   seed?: (client: QueryClient) => void,
+  liveQA = false,
 ) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
+  // Non-QA inspector tests model a repository whose QA mode is known Off.
+  // QA-specific tests disable this seed to exercise the asynchronous boundary.
+  if (!liveQA) {
+    client.setQueryDefaults(["session-qa"], { staleTime: Infinity });
+    client.setQueryData(["session-qa", "local", "sess-1"], { mode: "off", prs: [], runs: [] });
+  }
   if (workspaces) client.setQueryData(workspaceQueryKey, workspaces);
   seed?.(client);
   return {
@@ -228,6 +235,9 @@ function commonGetsResponder(
   reviewerActivityState?: string,
 ) {
   return async (path: string) => {
+    if (path === "/api/v1/sessions/{sessionId}/qa") {
+      return { data: { mode: "off", prs: [], runs: [] } };
+    }
     if (path === "/api/v1/agents/readiness") {
       const agents = ["claude-code", "codex", "opencode-v2"].map((id) => agentReadiness(id, id, { canStopTurn: id !== "opencode-v2" }));
       return { data: { agents } };
@@ -667,6 +677,86 @@ describe("SessionInspector PR section", () => {
       .map((el) => el.textContent);
     // open (41), draft (42), merged (40)
     expect(cards).toEqual(["PR #41", "PR #42", "PR #40"]);
+  });
+
+  it("withholds merge until local QA mode is known, then honors Off", async () => {
+    const current = prSummary(7, "open", { headSha: "a".repeat(40),
+      review: { decision: "approved", hasUnresolvedHumanComments: false, unresolvedBy: [] },
+    });
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const common = commonGetsResponder();
+    getMock.mockImplementation(async (path: string) => {
+      if (path === "/api/v1/sessions/{sessionId}/pr") return { data: { prs: [current], linkedPrs: [] } };
+      if (path === "/api/v1/sessions/{sessionId}/qa") {
+        await pending;
+        return { data: { mode: "off", prs: [], runs: [] } };
+      }
+      return common(path);
+    });
+    renderWithQuery(<SessionInspector session={session([pr(7, "open", { url: current.url })])} />,
+      undefined, (client) => seedPRSummaries(client, [current]), true);
+    await waitFor(() => expect(getMock).toHaveBeenCalledWith("/api/v1/sessions/{sessionId}/qa", expect.anything()));
+    expect(screen.queryByRole("button", { name: "Merge PR #7" })).not.toBeInTheDocument();
+    await act(async () => release());
+    expect(await screen.findByRole("button", { name: "Merge PR #7" })).toBeEnabled();
+  });
+
+  it("keeps merge unavailable when the local QA response is invalid", async () => {
+    const current = prSummary(7, "open", { headSha: "a".repeat(40),
+      review: { decision: "approved", hasUnresolvedHumanComments: false, unresolvedBy: [] },
+    });
+    const common = commonGetsResponder();
+    getMock.mockImplementation(async (path: string) => {
+      if (path === "/api/v1/sessions/{sessionId}/pr") return { data: { prs: [current], linkedPrs: [] } };
+      if (path === "/api/v1/sessions/{sessionId}/qa") return { data: { reviews: [] } };
+      return common(path);
+    });
+    renderWithQuery(<SessionInspector session={session([pr(7, "open", { url: current.url })])} />,
+      undefined, (client) => seedPRSummaries(client, [current]), true);
+    expect(await screen.findByText("Unable to refresh QA results", {}, { timeout: 5000 })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Merge PR #7" })).not.toBeInTheDocument();
+  });
+
+  it("starts QA for the selected PR and keeps evidence from an older head out of the merge gate", async () => {
+    const current = prSummary(7, "open", { headSha: "a".repeat(40) });
+    const old = {
+      id: "run-old", prUrl: current.url, targetSha: "b".repeat(40),
+      sessionId: "sess-1", qaSessionId: "qa-1", status: "complete", verdict: "passed",
+      createdAt: freshIso, triggerSource: "manual",
+      scenarios: [{ title: "Cart", action: "cart total 3 4", expected: "12", actual: "12", evidence: "exit 0: 12", outcome: "passed" }],
+    };
+    const common = commonGetsResponder();
+    let running = false;
+    getMock.mockImplementation(async (path: string) => {
+      if (path === "/api/v1/sessions/{sessionId}/pr") return { data: { prs: [current], linkedPrs: [] } };
+      if (path !== "/api/v1/sessions/{sessionId}/qa") return common(path);
+      const run = running ? {
+        ...old, id: "run-new", targetSha: current.headSha, status: "running",
+        verdict: "", scenarios: [], qaSessionId: "qa-2",
+      } : undefined;
+      return { data: { mode: "manual", sessionId: "sess-1", runs: run ? [run, old] : [old],
+        prs: [{ prUrl: current.url, targetSha: current.headSha, canStart: !running, autoStart: false, staleRun: old, run }],
+      } };
+    });
+    postMock.mockImplementation(async () => { running = true; return { data: {} }; });
+    renderWithQuery(
+      <SessionInspector session={session([pr(7, "open", { url: current.url })])} />,
+      undefined, (client) => seedPRSummaries(client, [current]), true,
+    );
+    const run = await screen.findByRole("button", { name: "Run QA" });
+    expect(screen.queryByRole("button", { name: "Merge PR #7" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText(/Previous runs/));
+    expect(screen.getByText(/Outdated ·/)).toBeInTheDocument();
+    fireEvent.click(screen.getByText(/Scenarios and evidence/));
+    expect(screen.getByText("exit 0: 12")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Open QA session" }));
+    expect(navigateMock).toHaveBeenCalledWith(expect.objectContaining({ params: { projectId: "ws-1", sessionId: "qa-1" } }));
+    fireEvent.click(run);
+    await waitFor(() => expect(postMock).toHaveBeenCalledWith("/api/v1/sessions/{sessionId}/qa/trigger", {
+      params: { path: { sessionId: "sess-1" } }, body: { prUrl: current.url },
+    }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Run QA" })).not.toBeInTheDocument());
   });
 
   it("uses the singular heading and shows enriched facts for a single PR", () => {
@@ -2425,6 +2515,7 @@ describe("SessionInspector Activity section", () => {
           error: undefined,
         };
       }
+      if (path === "/api/v1/sessions/{sessionId}/qa") return { data: { mode: "off", prs: [], runs: [] }, error: undefined };
       return { data: { reviewerHandleId: "", reviews: [] }, error: undefined };
     });
 

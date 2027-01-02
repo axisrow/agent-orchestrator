@@ -324,7 +324,7 @@ func (d *Driver) Start(ctx context.Context, cfg ports.ChatStartConfig) (ports.Ch
 	// thread/start has no top-level effort field either; carry the durable AO
 	// choice as a config override like thread/resume does, so a fresh thread
 	// does not silently fall back to the provider default.
-	if config := conv.threadConfig(cfg.Effort, cfg.MCPServers); len(config) > 0 {
+	if config := conv.threadConfig(cfg.Effort, cfg.MCPServers, cfg.DisableNetwork); len(config) > 0 {
 		params["config"] = config
 	}
 	if cfg.SystemPrompt != "" {
@@ -373,24 +373,23 @@ func (d *Driver) Resume(ctx context.Context, cfg ports.ChatResumeConfig) (ports.
 	}
 
 	conv, reconnected, err := d.connectSession(
-		ctx, cfg.SessionID, cfg.DataDir, cfg.WorkspacePath, cfg.Env, cfg.PrepareEnv, cfg.ProviderScopeID, cfg.ReconnectOnly, !cfg.ReadOnly && len(cfg.AdditionalDirectories) == 0 && poolToolConfigCompatible(cfg.MCPServers, string(cfg.SessionID)), string(ports.NormalizePermissionMode(cfg.Permissions)),
+		ctx, cfg.SessionID, cfg.DataDir, cfg.WorkspacePath, cfg.Env, cfg.PrepareEnv, cfg.ProviderScopeID, cfg.ReconnectOnly, !cfg.ReadOnly && !cfg.DisableNetwork && len(cfg.AdditionalDirectories) == 0 && poolToolConfigCompatible(cfg.MCPServers, string(cfg.SessionID)), string(ports.NormalizePermissionMode(cfg.Permissions)),
 	)
 	if err != nil {
 		return nil, err
 	}
+	conv.readOnly = cfg.ReadOnly
+	conv.disableNetwork = cfg.DisableNetwork
+	conv.launchMode = cfg.Permissions
 	if reconnected {
 		// The host preserved the already-initialized app-server connection and its
 		// loaded thread. Host replay bridges output and unresolved server requests
 		// across the daemon detach without waiting for the active turn to settle.
-		conv.readOnly = cfg.ReadOnly
-		conv.launchMode = cfg.Permissions
 		conv.start(cfg.ProviderConversationID, cfg.Model, cfg.Effort)
 		return conv, nil
 	}
 
 	policy, sandbox, reviewer := launchApprovalSettings(cfg.Permissions, cfg.ReadOnly)
-	conv.readOnly = cfg.ReadOnly
-	conv.launchMode = cfg.Permissions
 	params := map[string]any{
 		"threadId":          cfg.ProviderConversationID,
 		"cwd":               cfg.WorkspacePath,
@@ -404,7 +403,7 @@ func (d *Driver) Resume(ctx context.Context, cfg ports.ChatResumeConfig) (ports.
 	// thread/resume has no top-level effort field. Codex exposes persistent
 	// reasoning effort as a config override, so carry the durable AO choice into
 	// the resumed thread instead of silently falling back to the provider default.
-	if config := conv.threadConfig(cfg.Effort, cfg.MCPServers); len(config) > 0 {
+	if config := conv.threadConfig(cfg.Effort, cfg.MCPServers, cfg.DisableNetwork); len(config) > 0 {
 		params["config"] = config
 	}
 	// Developer instructions are launch context, not durable conversation
@@ -439,13 +438,18 @@ func (d *Driver) Resume(ctx context.Context, cfg ports.ChatResumeConfig) (ports.
 // threadConfig is the config override sent with thread/start and
 // thread/resume. Codex layers it above config.toml for this thread only.
 //
-// AO's own "ao" server (html_preview, html_render) is pre-approved. AO answers
+// AO's own "ao" server is pre-approved. AO answers
 // no mcpServer/elicitation/request, so a prompt could only fail the call.
 // Verified live on codex-cli 0.160.1: a tool not marked read-only raised that
 // request under on-request and was refused under never/read-only, and
 // default_tools_approval_mode "approve" removed both.
-func (c *conversation) threadConfig(effort string, servers []ports.ChatMCPServerConfig) map[string]any {
+func (c *conversation) threadConfig(effort string, servers []ports.ChatMCPServerConfig, disableNetwork bool) map[string]any {
 	config := map[string]any{}
+	if disableNetwork {
+		// Native search is independent of the shell sandbox.
+		config["web_search"] = "disabled"
+		config["shell_environment_policy"] = map[string]any{"inherit": "core"}
+	}
 	for key, value := range c.shellEnv {
 		config["shell_environment_policy.set."+key] = value
 	}
@@ -877,7 +881,7 @@ func (d *Driver) ForkIntoHost(ctx context.Context, sourceProviderConversationID,
 	}
 	// Same overrides as thread/start and thread/resume: without the MCP servers
 	// a fresh fork has no AO tools until a restart resumes it.
-	if config := conv.threadConfig(cfg.Effort, cfg.MCPServers); len(config) > 0 {
+	if config := conv.threadConfig(cfg.Effort, cfg.MCPServers, cfg.DisableNetwork); len(config) > 0 {
 		params["config"] = config
 	}
 	if cfg.SystemPrompt != "" {

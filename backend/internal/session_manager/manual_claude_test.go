@@ -52,6 +52,18 @@ func TestProviderSwitchStopsMatchingOrdinaryController(t *testing.T) {
 	}
 }
 
+func TestManualClaudeCannotUsePinnedQATarget(t *testing.T) {
+	m, _, rt, _ := newManager()
+	_, _, _, err := m.Spawn(t.Context(), ports.SpawnConfig{
+		ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode,
+		RequestedMode: domain.SessionModeTUI, ManualClaude: true, TaskRole: domain.TaskRoleQA,
+		QATargetSHA: "0123456789012345678901234567890123456789", ReviewOnly: true, AutoReviewOff: true,
+	})
+	if !errors.Is(err, ErrQASessionRestricted) || rt.created != 0 {
+		t.Fatalf("combined manual/exact-head QA = %v, runtime creations=%d", err, rt.created)
+	}
+}
+
 func TestSpawnManualClaudeExitsWithoutRecoveryShell(t *testing.T) {
 	for _, manual := range []bool{false, true} {
 		name := "ordinary"

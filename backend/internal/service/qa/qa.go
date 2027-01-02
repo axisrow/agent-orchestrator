@@ -14,21 +14,25 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	qacore "github.com/aoagents/agent-orchestrator/backend/internal/qa"
 )
 
 // QA service errors.
 var (
-	ErrQAInvalid     = errors.New("qa: invalid request")
-	ErrQANotFound    = errors.New("qa: not found")
-	ErrQAGateClosed  = errors.New("qa: gate closed")
-	ErrQAStale       = errors.New("qa: pass is for a commit that is no longer the PR head")
-	ErrQAConflict    = errors.New("qa: pass already ended")
-	ErrQAUnavailable = errors.New("qa: QA worker launch is not configured")
+	ErrQAInvalid      = errors.New("qa: invalid request")
+	ErrQANotFound     = errors.New("qa: not found")
+	ErrQAGateClosed   = errors.New("qa: gate closed")
+	ErrQAAuthRequired = errors.New("QA agent authentication required. Sign in to the selected agent on the daemon host and retry QA")
+	ErrQAStale        = errors.New("qa: pass is for a commit that is no longer the PR head")
+	ErrQAConflict     = errors.New("qa: pass already ended")
+	ErrQAUnavailable  = errors.New("qa: QA worker launch is not configured")
 )
 
 // Reasons recorded on a pass that ended without a report.
 const (
+	FailureAuthRequired      = "auth_required"
 	FailureLaunchFailed      = "launch_failed"
 	FailureLaunchInterrupted = "launch_interrupted"
 	FailureQASessionEnded    = "qa_session_ended"
@@ -75,6 +79,7 @@ type Launcher interface {
 // check the exact commit out.
 type SHAChecker interface {
 	CommitExists(ctx context.Context, worker domain.SessionRecord, sha string) (bool, error)
+	VerifyCheckout(ctx context.Context, session domain.SessionRecord, sha string) error
 }
 
 // ModeResolver reports the QA mode a worker runs under. Without one the mode
@@ -247,7 +252,13 @@ func (s *Service) Trigger(ctx context.Context, workerID domain.SessionID, prURL 
 	sessionID, err := s.launcher.Launch(ctx, run)
 	if err != nil {
 		run.Status, run.FailureReason = domain.ReviewRunFailed, FailureLaunchFailed
-		_, _ = s.store.FailQARun(ctx, run.ID, FailureLaunchFailed, s.clock())
+		var api *apierr.Error
+		if errors.Is(err, ports.ErrChatAuthRequired) || errors.Is(err, ports.ErrAgentAuthRequired) ||
+			(errors.As(err, &api) && (api.Code == "CODEX_ACCOUNT_AUTH_UNVERIFIED" || api.Code == "CHAT_AUTH_REQUIRED" || api.Code == "AGENT_AUTH_REQUIRED")) {
+			run.FailureReason = FailureAuthRequired
+			err = ErrQAAuthRequired
+		}
+		_, _ = s.store.FailQARun(ctx, run.ID, run.FailureReason, s.clock())
 		closed.PR.Run = &run
 		return closed, fmt.Errorf("launch QA worker for run %s: %w", run.ID, err)
 	}
@@ -285,6 +296,23 @@ func (s *Service) Submit(ctx context.Context, workerID domain.SessionID, runID, 
 	}
 	if headOf(prs, prURL) != targetSHA {
 		return run, fmt.Errorf("%w: run %s tests %s at %s", ErrQAStale, runID, prURL, targetSHA)
+	}
+	// Do not trust a CLI-provided SHA alone. A completed report remains
+	// idempotent even after teardown of its QA session.
+	if run.Status == domain.ReviewRunRunning {
+		if run.QASessionID == "" || s.sha == nil {
+			return run, &GateError{Reason: ReasonSHAUnavailable}
+		}
+		session, found, err := s.store.GetSession(ctx, run.QASessionID)
+		if err != nil {
+			return run, err
+		}
+		if !found || session.IsTerminated {
+			return run, &GateError{Reason: FailureQASessionEnded}
+		}
+		if err := s.sha.VerifyCheckout(ctx, session, targetSHA); err != nil {
+			return run, fmt.Errorf("%w: %w", ErrQAInvalid, err)
+		}
 	}
 	verdict := domain.ReportVerdict(scenarios)
 	recorded, err := s.store.CompleteQARun(ctx, runID, verdict, scenarios, s.clock())

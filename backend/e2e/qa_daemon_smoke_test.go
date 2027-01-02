@@ -30,7 +30,7 @@ func TestFakeQAACP(t *testing.T) {
 	}
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 8192), 8<<20)
-	var cwd string
+	var cwd, firstHead, firstBranch string
 	for scanner.Scan() {
 		var req struct {
 			ID     json.RawMessage `json:"id"`
@@ -44,6 +44,9 @@ func TestFakeQAACP(t *testing.T) {
 		}
 		if req.Method == "session/new" {
 			cwd = req.Params.Cwd
+			head, _ := exec.Command("git", "-C", cwd, "rev-parse", "HEAD").Output()
+			branch, _ := exec.Command("git", "-C", cwd, "branch", "--show-current").Output()
+			firstHead, firstBranch = strings.TrimSpace(string(head)), strings.TrimSpace(string(branch))
 		}
 		switch req.Method {
 		case "initialize":
@@ -55,7 +58,7 @@ func TestFakeQAACP(t *testing.T) {
 			if err != nil {
 				os.Exit(3)
 			}
-			fmt.Fprintln(f, cwd, string(scanner.Bytes()))
+			fmt.Fprintf(f, "%s HEAD=%s branch=%q %s\n", cwd, firstHead, firstBranch, scanner.Bytes())
 			f.Close()
 			msg := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-qa-provider","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"QA synthetic fixture"}}}}`
 			if strings.Contains(filepath.ToSlash(cwd), "/background-tasks/") {
@@ -293,6 +296,15 @@ func TestQARealDaemonOffline(t *testing.T) {
 			t.Fatalf("worker workspace missing: %s", worker.ID)
 		}
 		ws := worker.Metadata.WorkspacePath
+		// Wait for the worker's asynchronous branch rename before committing.
+		deadline := time.Now().Add(10 * time.Second)
+		for worker.BranchNaming && time.Now().Before(deadline) {
+			time.Sleep(30 * time.Millisecond)
+			worker, ok, err = st.GetSession(ctx, worker.ID)
+			if err != nil || !ok {
+				t.Fatalf("worker rename: %v", err)
+			}
+		}
 		base := runGit(ws, "rev-parse", "HEAD")
 		if err := os.WriteFile(filepath.Join(ws, "qa-fixture.txt"), []byte("synthetic acceptance fixture\n"), 0600); err != nil {
 			t.Fatal(err)
@@ -305,7 +317,7 @@ func TestQARealDaemonOffline(t *testing.T) {
 			url = "https://github.com/example-invalid/qa-fixture/pull/2"
 		}
 		now := time.Now().UTC()
-		pr := domain.PullRequest{URL: url, SessionID: worker.ID, Number: 1, Title: "Synthetic local QA test", HeadSHA: head, BaseSHA: base, SourceBranch: worker.Metadata.Branch, TargetBranch: "main"}
+		pr := domain.PullRequest{URL: url, SessionID: worker.ID, Number: 1, Title: "Synthetic local QA test", Description: "Acceptance criterion: verify the synthetic output", HeadSHA: head, BaseSHA: base, SourceBranch: worker.Metadata.Branch, TargetBranch: "main"}
 		if err := injectQAObservation(ctx, func() error {
 			return st.WriteSCMObservation(ctx, pr, nil, nil, nil, nil, ports.ReviewWritePreserve)
 		}); err != nil {
@@ -342,14 +354,29 @@ func TestQARealDaemonOffline(t *testing.T) {
 			t.Fatalf("missing single exact run/link: %+v\n%s", res, d.tailLog())
 		}
 		qa, ok, err := st.GetSession(ctx, res.Runs[0].QASessionID)
-		if err != nil || !ok || qa.ID == f.worker.ID || !qa.ReviewOnly || qa.AutoReviewEnabled || qa.Metadata.WorkspacePath == "" || qa.Metadata.WorkspacePath == f.worker.Metadata.WorkspacePath {
+		if err != nil || !ok || qa.ID == f.worker.ID || !qa.ReviewOnly || qa.QATargetSHA != expectedHead || qa.AutoReviewEnabled || qa.Metadata.WorkspacePath == "" || qa.Metadata.WorkspacePath == f.worker.Metadata.WorkspacePath {
 			t.Fatalf("invalid QA worker record: %+v %v %v", qa, ok, err)
 		}
 		deadline := time.Now().Add(20 * time.Second)
 		for time.Now().Before(deadline) {
 			data, _ := os.ReadFile(callsPath)
 			if strings.Contains(string(data), qa.Metadata.WorkspacePath) && strings.Contains(string(data), res.Runs[0].ID) && strings.Contains(string(data), expectedHead) {
-				t.Logf("actual QA ACP prompt and worktree: %s at %s", qa.ID, expectedHead)
+				var firstCall string
+				for _, line := range strings.Split(string(data), "\n") {
+					if strings.HasPrefix(line, qa.Metadata.WorkspacePath+" HEAD=") {
+						firstCall = line
+						break
+					}
+				}
+				for _, want := range []string{"Synthetic implementation fixture", "Synthetic local QA test", "Acceptance criterion: verify the synthetic output", res.Runs[0].ID, expectedHead} {
+					if !strings.Contains(firstCall, want) {
+						t.Fatalf("QA prompt missing %q in %s", want, firstCall)
+					}
+				}
+				if !strings.HasPrefix(firstCall, qa.Metadata.WorkspacePath+" HEAD="+expectedHead+` branch="" `) {
+					t.Fatalf("first ACP session/new was not detached at %s (current HEAD %s)", expectedHead, runGit(qa.Metadata.WorkspacePath, "rev-parse", "HEAD"))
+				}
+				t.Logf("first ACP session/new detached: %s at %s", qa.ID, expectedHead)
 				return res.Runs[0]
 			}
 			time.Sleep(100 * time.Millisecond)
@@ -373,18 +400,66 @@ func TestQARealDaemonOffline(t *testing.T) {
 	checkLinked(manual, manual.head)
 	qa, _, _ := st.GetSession(ctx, mrun.QASessionID)
 	ws := qa.Metadata.WorkspacePath
-	runGit(ws, "checkout", "--detach", manual.base)
+	t.Run("reject nested CLI spawn from QA", func(t *testing.T) {
+		t.Setenv("AO_SESSION_ID", string(qa.ID))
+		before, err := st.ListAllSessions(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := cli(ws, "", "spawn", "--name", "must never start", "--project", manual.project, "--harness", "opencode-v2", "--mode", "chat", "--prompt", "must never start")
+		if err == nil || !strings.Contains(out, "QA_SESSION_RESTRICTED") {
+			t.Fatalf("nested spawn: %v %s", err, out)
+		}
+		after, err := st.ListAllSessions(ctx)
+		if err != nil || len(before) != len(after) {
+			t.Fatalf("spawn created a child: %v", err)
+		}
+	})
+	// Exercise the CLI guard from an unrelated checkout. Never prepare the QA checkout for the daemon.
+	other := t.TempDir()
+	runGit(other, "clone", "--local", ws, ".")
+	runGit(other, "checkout", "--detach", manual.base)
 	report := `[{"title":"fixture","action":"read qa-fixture.txt","expected":"synthetic acceptance fixture","actual":"synthetic acceptance fixture","evidence":"local file content verified","outcome":"passed"}]`
 	args := []string{"qa", "submit", string(manual.worker.ID), "--run", mrun.ID, "--pr", manual.pr, "--sha", manual.head, "--report", "-"}
-	out, err = cli(ws, report, args...)
+	out, err = cli(other, report, args...)
 	if err == nil || !strings.Contains(out, "submit from the exact commit") {
 		t.Fatalf("wrong SHA accepted: %v %s", err, out)
 	}
-	runGit(ws, "checkout", "--detach", manual.head)
 	content, err := os.ReadFile(filepath.Join(ws, "qa-fixture.txt"))
 	if err != nil || string(content) != "synthetic acceptance fixture\n" {
 		t.Fatalf("actual fixture read %q %v", content, err)
 	}
+	// The CLI sees the right commit here. Only the daemon can catch this dirty worktree.
+	if err := os.WriteFile(filepath.Join(ws, "qa-fixture.txt"), []byte("changed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := cli(ws, report, args...); err == nil || !strings.Contains(out, "QA_INVALID") {
+		t.Fatalf("accepted modified QA workspace: %v %s", err, out)
+	}
+	// The offline Codex shell cannot dial AO. Exercise the same production
+	// stdio server the harness launches, including the daemon checkout guard.
+	submitTool := func(t *testing.T, session domain.SessionID, want string) {
+		t.Helper()
+		t.Setenv("AO_SESSION_ID", string(session))
+		request := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"qa_submit","arguments":{"workerId":%q,"runId":%q,"scenarios":%s}}}`, manual.worker.ID, mrun.ID, report)
+		response, err := cli(ws, request+"\n", "mcp", "--qa-sha", manual.head)
+		if err != nil || !strings.Contains(response, want) {
+			t.Fatalf("qa_submit: %v %s", err, response)
+		}
+	}
+	t.Run("offline tool rejects changed worktree", func(t *testing.T) {
+		submitTool(t, qa.ID, "QA_INVALID")
+	})
+	if err := os.WriteFile(filepath.Join(ws, "qa-fixture.txt"), content, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("offline tool rejects another session", func(t *testing.T) {
+		submitTool(t, manual.worker.ID, "not linked")
+	})
+	t.Run("offline tool submits once for the pinned session", func(t *testing.T) {
+		submitTool(t, qa.ID, "recorded passed QA result")
+	})
+	// A repeat over the operator CLI must return the same recorded result.
 	out, err = cli(ws, report, args...)
 	if err != nil || !strings.Contains(out, "recorded passed QA result") {
 		t.Fatalf("exact SHA submission failed: %v %s", err, out)

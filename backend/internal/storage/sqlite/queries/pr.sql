@@ -1,14 +1,14 @@
 -- name: UpsertPR :exec
 INSERT INTO pr (
     url, session_id, number, pr_state, review_decision, ci_state, mergeability, updated_at, state_changed_at,
-    provider, host, repo, provider_id, source_branch, target_branch, head_sha, title,
+    provider, host, repo, provider_id, source_branch, target_branch, head_sha, title, description,
     additions, deletions, changed_files, author, author_avatar_url, base_sha, merge_commit_sha,
     is_draft, is_merged, is_closed,
     provider_state, provider_mergeable, provider_merge_state_status, html_url,
     created_at_provider, updated_at_provider, merged_at_provider, closed_at_provider,
     metadata_hash, ci_hash, review_hash, observed_at, ci_observed_at, ci_pending_since, review_observed_at, review_partial, auto_inject_ci
 )
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
     COALESCE((SELECT auto_inject_ci FROM sessions WHERE id = ?), TRUE))
 ON CONFLICT (url) DO UPDATE SET
     number = excluded.number,
@@ -40,6 +40,7 @@ ON CONFLICT (url) DO UPDATE SET
     -- merge commit. Neither belongs to the authoritative merge.
     head_sha = CASE WHEN pr.pr_state = 'merged' AND excluded.pr_state != 'merged' THEN pr.head_sha ELSE excluded.head_sha END,
     title = excluded.title,
+    description = excluded.description,
     additions = excluded.additions,
     deletions = excluded.deletions,
     changed_files = excluded.changed_files,

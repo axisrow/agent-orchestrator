@@ -248,6 +248,9 @@ jobs:
       - name: Run renderer smoke suite
         run: CI=true npm run test:e2e:renderer
 
+      - name: Test fail-closed QA acceptance controls in normal renderer
+        run: CI=true npm run test:e2e:qa
+
       - name: Upload smoke failure evidence
         if: failure()
         uses: actions/upload-artifact@v4

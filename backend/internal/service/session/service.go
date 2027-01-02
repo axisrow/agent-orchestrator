@@ -485,6 +485,9 @@ func (s *Service) Spawn(ctx context.Context, cfg ports.SpawnConfig) (domain.Sess
 // of a refused request finds nothing to replay, so it cannot create a
 // duplicate either.
 func (s *Service) guardRoute(cfg ports.SpawnConfig) error {
+	if cfg.ManualClaude && cfg.QATargetSHA != "" {
+		return apierr.Invalid("MANUAL_TASK_REFUSED", "A manual Claude Code task cannot be an exact-head QA run", nil)
+	}
 	if cfg.ManualClaude && (s.hostRole.WithDefault() != domain.HostRoleQAOnly || cfg.TaskRole != domain.TaskRoleQA || cfg.TargetHostID == "" || cfg.ProjectID == "" || cfg.Kind != domain.KindWorker || cfg.Harness != domain.HarnessClaudeCode || cfg.RequestedMode != domain.SessionModeTUI || cfg.Prompt != "") {
 		return apierr.Invalid("MANUAL_TASK_REFUSED", "A manual Claude Code task requires an explicitly addressed QA project", nil)
 	}
@@ -584,7 +587,7 @@ func (s *Service) spawn(ctx context.Context, cfg ports.SpawnConfig) (domain.Sess
 // exactly once. Client-request replays return before reaching it.
 func (s *Service) spawnWithTelemetry(ctx context.Context, cfg ports.SpawnConfig, project domain.ProjectRecord) (domain.SessionRecord, int, int, error) {
 	// CLI and orchestrator workers use this same naming policy as desktop tasks.
-	if !cfg.NameFromPrompt && cfg.Kind == domain.KindWorker && project.ID != "" &&
+	if cfg.QATargetSHA == "" && !cfg.NameFromPrompt && cfg.Kind == domain.KindWorker && project.ID != "" &&
 		project.Kind.WithDefault() != domain.ProjectKindScratch && strings.TrimSpace(cfg.Branch) == "" && strings.TrimSpace(cfg.Prompt) != "" {
 		cfg.NameFromPrompt = true
 		cfg.KeepDisplayName = cfg.DisplayName != ""
@@ -1894,6 +1897,8 @@ func mapSessionError(err error) error {
 		return apierr.Conflict("HARNESS_INSTALL_ACTIVE", blocked.Error(), harnessInstallActiveDetails(blocked))
 	case errors.Is(err, sessionmanager.ErrUnsupportedModel):
 		return apierr.Invalid("UNSUPPORTED_MODEL", err.Error(), nil)
+	case errors.Is(err, sessionmanager.ErrQASessionRestricted):
+		return apierr.Forbidden("QA_SESSION_RESTRICTED", sessionmanager.ErrQASessionRestricted.Error())
 	case errors.Is(err, sessionmanager.ErrSpawnPermissionExceedsPolicy):
 		return apierr.Invalid("SPAWN_PERMISSION_EXCEEDS_POLICY", err.Error(), nil)
 	case errors.Is(err, sessionmanager.ErrTargetAgentUnauthorized):

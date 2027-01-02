@@ -12,7 +12,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
 )
 
-type missingSHA struct{}
+type missingSHA struct{ allowSHA }
 
 func (missingSHA) CommitExists(context.Context, domain.SessionRecord, string) (bool, error) {
 	return false, nil
