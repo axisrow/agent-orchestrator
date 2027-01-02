@@ -228,7 +228,7 @@ func scmProxyFunc(src scmProxySource, logger *slog.Logger) func(*http.Request) (
 // disabled only when no provider has usable credentials. A nil httpClient
 // leaves both providers on their default clients. kick, when non-nil, is bound
 // to the running observer so a worker push can wake the poll loop immediately.
-func startSCMObserver(ctx context.Context, store *sqlite.Store, lcm *lifecycle.Manager, gitlabCfg config.GitLabConfig, logger *slog.Logger, httpClient *http.Client, kick *scmPollKick, readiness readinessFailuresBinder) <-chan struct{} {
+func startSCMObserver(ctx context.Context, store *sqlite.Store, lcm *lifecycle.Manager, gitlabCfg config.GitLabConfig, logger *slog.Logger, httpClient *http.Client, kick *scmPollKick, readiness readinessFailuresBinder, committed func(domain.SessionID, string)) <-chan struct{} {
 	var named []scmmulti.NamedProvider
 
 	ghProvider, ghErr := newGitHubSCMProvider(logger, httpClient)
@@ -250,7 +250,7 @@ func startSCMObserver(ctx context.Context, store *sqlite.Store, lcm *lifecycle.M
 		return closedDone()
 	}
 	provider := scmmulti.New(named...)
-	observer := scmobserve.New(provider, store, lcm, scmobserve.Config{Logger: logger, ScopedIdentityResolver: provider})
+	observer := scmobserve.New(provider, store, lcm, scmobserve.Config{Logger: logger, ScopedIdentityResolver: provider, PRCommitted: committed})
 	if kick != nil {
 		kick.bind(observer)
 	}

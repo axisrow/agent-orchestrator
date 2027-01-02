@@ -92,12 +92,13 @@ type Manager interface {
 
 // Service gates and records QA passes for worker sessions.
 type Service struct {
-	store    Store
-	launcher Launcher
-	mode     ModeResolver
-	sha      SHAChecker
-	newID    func() string
-	clock    func() time.Time
+	store         Store
+	launcher      Launcher
+	mode          ModeResolver
+	sha           SHAChecker
+	newID         func() string
+	clock         func() time.Time
+	committedWake func(CommittedResultHint)
 
 	mu    sync.Mutex
 	locks map[domain.SessionID]*sync.Mutex
@@ -127,6 +128,20 @@ func WithClock(clock func() time.Time, newID func() string) Option {
 	return func(s *Service) {
 		s.clock, s.newID = clock, newID
 	}
+}
+
+// CommittedResultHint identifies a durable QA result for a downstream recheck.
+// It carries no verdict authority; the consumer must reread the current store.
+type CommittedResultHint struct {
+	WorkerID                domain.SessionID
+	RunID, PRURL, TargetSHA string
+}
+
+// WithCommittedResultWake installs an internal nonblocking enqueue callback.
+// It is called only after a committed/current result and after the worker lock
+// is released. Duplicate hints are permitted; there is no consumer by default.
+func WithCommittedResultWake(wake func(CommittedResultHint)) Option {
+	return func(s *Service) { s.committedWake = wake }
 }
 
 // New constructs the QA service.
@@ -332,7 +347,13 @@ func (s *Service) Submit(ctx context.Context, workerID domain.SessionID, runID, 
 		return domain.QARun{}, err
 	}
 	unlock := s.lockWorker(workerID)
-	defer unlock()
+	var wake *CommittedResultHint
+	defer func() {
+		unlock()
+		if wake != nil && s.committedWake != nil {
+			s.committedWake(*wake)
+		}
+	}()
 	run, ok, err := s.store.GetQARun(ctx, runID)
 	if err != nil {
 		return domain.QARun{}, err
@@ -371,7 +392,11 @@ func (s *Service) Submit(ctx context.Context, workerID domain.SessionID, runID, 
 			return run, readErr
 		}
 		if found && current.Status == domain.ReviewRunComplete && current.Verdict == verdict && slices.Equal(current.Scenarios, scenarios) {
-			return current, s.confirmSubmitTarget(ctx, worker, observed)
+			if err := s.confirmSubmitTarget(ctx, worker, observed); err != nil {
+				return current, err
+			}
+			wake = &CommittedResultHint{WorkerID: workerID, RunID: current.ID, PRURL: current.PRURL, TargetSHA: current.TargetSHA}
+			return current, nil
 		}
 		return current, fmt.Errorf("%w: run %s is %s", ErrQAConflict, runID, current.Status)
 	}
@@ -379,7 +404,11 @@ func (s *Service) Submit(ctx context.Context, workerID domain.SessionID, runID, 
 	run.Status, run.Verdict, run.Scenarios, run.EndedAt = domain.ReviewRunComplete, verdict, scenarios, &endedAt
 	// A head change after the result CAS leaves historical evidence for the
 	// old commit, not a successful report for the new current target.
-	return run, s.confirmSubmitTarget(ctx, worker, observed)
+	if err := s.confirmSubmitTarget(ctx, worker, observed); err != nil {
+		return run, err
+	}
+	wake = &CommittedResultHint{WorkerID: workerID, RunID: run.ID, PRURL: run.PRURL, TargetSHA: run.TargetSHA}
+	return run, nil
 }
 
 func (s *Service) confirmSubmitTarget(ctx context.Context, previous domain.SessionRecord, previousPR domain.PullRequest) error {

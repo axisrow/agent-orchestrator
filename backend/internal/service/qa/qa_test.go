@@ -898,3 +898,39 @@ func TestParallelQASubmitRequiresPersistedReviewOnlyQARole(t *testing.T) {
 		})
 	}
 }
+
+func TestCommittedResultWakeAfterPersistedCurrentResult(t *testing.T) {
+	f := newFixture(t)
+	f.approveHead()
+	var svc *qasvc.Service
+	var hints []qasvc.CommittedResultHint
+	svc = qasvc.New(f.store, qasvc.WithMode(fixedMode(qacore.ModeManual)),
+		qasvc.WithLauncher(f.launcher), qasvc.WithSHAChecker(allowSHA{}),
+		qasvc.WithCommittedResultWake(func(hint qasvc.CommittedResultHint) {
+			stored, found, err := f.store.GetQARun(f.ctx, hint.RunID)
+			if err != nil || !found || stored.Status != domain.ReviewRunComplete || stored.Verdict != domain.QAVerdictPassed {
+				t.Fatalf("wake before durable result: %+v %v %v", stored, found, err)
+			}
+			// A reentrant read takes the worker lock: the wake must be after unlock.
+			if _, err := svc.List(f.ctx, hint.WorkerID); err != nil {
+				t.Fatalf("wake cannot reread worker: %v", err)
+			}
+			hints = append(hints, hint)
+		}))
+	pass, err := svc.Trigger(f.ctx, f.worker, "", domain.ReviewTriggerManual)
+	if err != nil || len(hints) != 0 {
+		t.Fatalf("unexpected wake during reserve: %+v %v", hints, err)
+	}
+	for range 2 {
+		if _, err := svc.Submit(f.ctx, f.worker, pass.Run.ID, prURL, oldSHA, report(domain.QAVerdictPassed)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := qasvc.CommittedResultHint{WorkerID: f.worker, RunID: pass.Run.ID, PRURL: prURL, TargetSHA: oldSHA}
+	if len(hints) != 2 || hints[0] != want || hints[1] != want {
+		t.Fatalf("committed/replayed result wake = %+v want two equal hints", hints)
+	}
+	if _, err := svc.Submit(f.ctx, f.worker, pass.Run.ID, prURL, oldSHA, report(domain.QAVerdictFailed)); !errors.Is(err, qasvc.ErrQAConflict) || len(hints) != 2 {
+		t.Fatalf("conflicting report woke: %+v %v", hints, err)
+	}
+}

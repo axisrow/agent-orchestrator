@@ -88,6 +88,8 @@ func TestEvaluateAutomaticMergeChecks(t *testing.T) {
 		{"direct provider timestamp unset", "unstamped", "", "", [3]domain.WorkflowCheckState{domain.WorkflowCheckPass, domain.WorkflowCheckPass, domain.WorkflowCheckPass}},
 		{"provider timestamp stale", "stale-observation", "", "", [3]domain.WorkflowCheckState{domain.WorkflowCheckBlocked, domain.WorkflowCheckBlocked, domain.WorkflowCheckBlocked}},
 		{"legacy submission", "", "", "unverified", [3]domain.WorkflowCheckState{domain.WorkflowCheckPass, domain.WorkflowCheckPass, domain.WorkflowCheckBlocked}},
+		{"recreated implementation worker", "", "", "recreated-worker", [3]domain.WorkflowCheckState{domain.WorkflowCheckPass, domain.WorkflowCheckPass, domain.WorkflowCheckPass}},
+		{"recreated QA worker", "", "", "recreated-qa", [3]domain.WorkflowCheckState{domain.WorkflowCheckPass, domain.WorkflowCheckPass, domain.WorkflowCheckPass}},
 		{"forged receipt", "", "", "forged", [3]domain.WorkflowCheckState{domain.WorkflowCheckPass, domain.WorkflowCheckPass, domain.WorkflowCheckBlocked}},
 		{"verifier unavailable", "", "", "verifier-error", [3]domain.WorkflowCheckState{domain.WorkflowCheckPass, domain.WorkflowCheckPass, domain.WorkflowCheckBlocked}},
 		{"self assigned QA", "", "", "self", [3]domain.WorkflowCheckState{domain.WorkflowCheckPass, domain.WorkflowCheckPass, domain.WorkflowCheckBlocked}},
@@ -156,14 +158,21 @@ func TestEvaluateAutomaticMergeChecks(t *testing.T) {
 				RegisteredAt: now, Config: domain.ProjectConfig{QAMode: mode}}); err != nil {
 				t.Fatal(err)
 			}
+			workerBirth, qaBirth := now.Add(-2*time.Hour), now.Add(-30*time.Minute)
+			if tc.qa == "recreated-worker" {
+				workerBirth = now.Add(-10 * time.Minute)
+			}
+			if tc.qa == "recreated-qa" {
+				qaBirth = now.Add(-10 * time.Second)
+			}
 			worker, err := store.CreateSession(ctx, domain.SessionRecord{ProjectID: "qa-project", Kind: domain.KindWorker,
-				Harness: domain.HarnessClaudeCode, CreatedAt: now, UpdatedAt: now})
+				Harness: domain.HarnessClaudeCode, CreatedAt: workerBirth, UpdatedAt: now})
 			if err != nil {
 				t.Fatal(err)
 			}
 			qa, err := store.CreateSession(ctx, domain.SessionRecord{ProjectID: "qa-project", Kind: domain.KindWorker,
 				Harness: domain.HarnessClaudeCode, ReviewOnly: true, Metadata: domain.SessionMetadata{TaskRole: domain.TaskRoleQA},
-				CreatedAt: now, UpdatedAt: now})
+				CreatedAt: qaBirth, UpdatedAt: now})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -382,6 +391,50 @@ func TestEvaluateAutomaticMergeChecks(t *testing.T) {
 					if got.Subject != result.Subject || got.Checks[2].State != domain.WorkflowCheckBlocked {
 						t.Fatalf("same-head changed evidence must block: %+v", got)
 					}
+				}
+			}
+			// Ordinary evidence is explicitly configured, not an authenticated
+			// QAReportReceipt. Every other provider and QA gate stays unchanged.
+			policy := &ordinaryStoredQAPolicy{Enabled: true, Grant: automaticMergeOwnerGrant{
+				Enabled: true, AllowExpectedHeadOnly: true, OwnerID: "fixture-owner",
+				ProjectID: string(worker.ProjectID), WorkerID: worker.ID, WorkerCreatedAt: worker.CreatedAt,
+				Revision: "fixture-policy", RepositoryID: "fixture-repo-id", Subject: result.Subject,
+			}}
+			req := MergeRequest{PRID: "42", PRURL: pr.URL, ExpectedHeadSHA: expectedHead}
+			ordinary := svc.evaluateOrdinaryAutomaticMergeChecks(ctx, req, reviewVerifier, policy)
+			if len(ordinary.Checks) != 3 || ordinary.Checks[0].State != tc.want[0] || ordinary.Checks[1].State != tc.want[1] {
+				t.Fatalf("ordinary mode changed provider gates: %+v", ordinary)
+			}
+			wantQA := tc.want[2]
+			if tc.qa == "recreated-worker" || tc.qa == "recreated-qa" {
+				wantQA = domain.WorkflowCheckBlocked
+			}
+			if tc.qa == "unverified" || tc.qa == "forged" || tc.qa == "verifier-error" || tc.qa == "receipt-uppercase" {
+				wantQA = domain.WorkflowCheckPass
+			}
+			if ordinary.Checks[2].State != wantQA {
+				t.Fatalf("ordinary QA: %+v want %s", ordinary.Checks[2], wantQA)
+			}
+			if wantQA == domain.WorkflowCheckPass {
+				check := ordinary.Checks[2]
+				if check.Reason != "qa_pass_recorded_operational" || len(check.EvidenceIDs) != 2 || !strings.HasPrefix(check.EvidenceIDs[1], "recorded-qa:") {
+					t.Fatalf("ordinary report mislabeled: %+v", check)
+				}
+				// No silent fallback when policy is omitted, disabled or foreign.
+				for _, mutate := range []func(*ordinaryStoredQAPolicy){
+					func(p *ordinaryStoredQAPolicy) { p.Enabled = false },
+					func(p *ordinaryStoredQAPolicy) { p.Grant.ProjectID = "elsewhere" },
+					func(p *ordinaryStoredQAPolicy) { p.Grant.Subject.TargetBranch = "release" },
+					func(p *ordinaryStoredQAPolicy) { p.Grant.WorkerCreatedAt = worker.CreatedAt.Add(-time.Hour) },
+				} {
+					bad := *policy
+					mutate(&bad)
+					if got := svc.evaluateOrdinaryAutomaticMergeChecks(ctx, req, reviewVerifier, &bad); got.Checks[2].State != domain.WorkflowCheckBlocked {
+						t.Fatalf("foreign/disabled policy passed: %+v", got)
+					}
+				}
+				if got := svc.evaluateOrdinaryAutomaticMergeChecks(ctx, req, reviewVerifier, nil); got.Checks[2].State != domain.WorkflowCheckBlocked {
+					t.Fatalf("missing ordinary policy passed: %+v", got)
 				}
 			}
 			if scm.mergeCalls != 0 || writer.writeCalls != 0 || lifecycle.calls != 0 {
