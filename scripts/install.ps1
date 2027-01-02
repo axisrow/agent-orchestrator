@@ -77,7 +77,7 @@ $arch = switch ($env:PROCESSOR_ARCHITECTURE) {
 $asset = "ao-host-windows-$arch.zip"
 
 function Get-Sha256([string]$Path) {
-	(Get-FileHash -Path $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+	(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
 # Never follow an existing reparse point when preparing installer-owned state.
@@ -127,6 +127,25 @@ function Get-OwnedCurrentTarget {
 	return $full
 }
 
+# Prove the prior launcher bytes (or real absence) without following a
+# reparse point. Reuse this check before cleanup and immediately before deletion.
+function Assert-RestoredLauncher([string]$Launcher, [string]$PreviousLauncherHash) {
+	Assert-PlainDirectoryChain ([IO.Path]::GetDirectoryName($Launcher))
+	$launcherItem = Get-Item -LiteralPath $Launcher -Force -ErrorAction SilentlyContinue
+	if ($PreviousLauncherHash) {
+		if (-not $launcherItem -or $launcherItem.PSIsContainer -or ($launcherItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not (Select-String -LiteralPath $Launcher -SimpleMatch $Marker -Quiet) -or (Get-Sha256 $Launcher) -ne $PreviousLauncherHash) {
+			throw "previous launcher was not restored"
+		}
+	} else {
+		# GetAttributes distinguishes a dangling reparse point from absence.
+		$launcherAbsent = $false
+		try { [void][IO.File]::GetAttributes($Launcher) }
+		catch [System.IO.FileNotFoundException] { $launcherAbsent = $true }
+		catch [System.IO.DirectoryNotFoundException] { $launcherAbsent = $true }
+		if (-not $launcherAbsent) { throw "launcher was not restored to absence" }
+	}
+}
+
 # Remove only this invocation's new release, and only after both previous
 # activation paths are verified restored. A unique marker is created with the
 # directory; old releases are never candidates for this cleanup.
@@ -138,20 +157,7 @@ function Remove-OwnedFailedRelease([string]$Release, [string]$Owner, [string]$Pr
 		Assert-PlainDirectoryChain $full
 		$currentTarget = Get-OwnedCurrentTarget
 		if (([string]$currentTarget) -ine $PreviousTarget -or $currentTarget -ieq $full) { throw "current was not restored" }
-		Assert-PlainDirectoryChain ([IO.Path]::GetDirectoryName($Launcher))
-		$launcherItem = Get-Item -LiteralPath $Launcher -Force -ErrorAction SilentlyContinue
-		if ($PreviousLauncherHash) {
-			if (-not $launcherItem -or $launcherItem.PSIsContainer -or ($launcherItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (Get-Sha256 $Launcher) -ne $PreviousLauncherHash) {
-				throw "previous launcher was not restored"
-			}
-		} else {
-			# GetAttributes distinguishes a dangling reparse point from absence.
-			$launcherAbsent = $false
-			try { [void][IO.File]::GetAttributes($Launcher) }
-			catch [System.IO.FileNotFoundException] { $launcherAbsent = $true }
-			catch [System.IO.DirectoryNotFoundException] { $launcherAbsent = $true }
-			if (-not $launcherAbsent) { throw "launcher was not restored to absence" }
-		}
+		Assert-RestoredLauncher $Launcher $PreviousLauncherHash
 		$markerPath = Join-Path $full ".ao-install-owner"
 		$markerAttrs = [IO.File]::GetAttributes($markerPath)
 		if (($markerAttrs -band ([IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint)) -or [IO.File]::ReadAllText($markerPath) -cne $Owner) {
@@ -175,10 +181,13 @@ function Remove-OwnedFailedRelease([string]$Release, [string]$Owner, [string]$Pr
 		if (($markerAttrs -band ([IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint)) -or [IO.File]::ReadAllText($markerPath) -cne $Owner -or ([string](Get-OwnedCurrentTarget)) -ine $PreviousTarget) {
 			throw "release ownership or current changed during cleanup"
 		}
+		Assert-RestoredLauncher $Launcher $PreviousLauncherHash
 		[IO.Directory]::Delete($full, $true)
+		return $true
 	}
 	catch {
 		Write-Warning "failed installation release retained for inspection: $Release. $_"
+		return $false
 	}
 }
 
@@ -201,9 +210,9 @@ try {
 	$previousTarget = Get-OwnedCurrentTarget
 	New-Item -ItemType Directory -Path $stage | Out-Null
 	$archive = Join-Path $stage $asset
-	if (-not (Test-Path $Bundle)) { Die "bundle not found: $Bundle" }
+	if (-not (Test-Path -LiteralPath $Bundle)) { Die "bundle not found: $Bundle" }
 	if ($Sha256 -notmatch "^[0-9a-fA-F]{64}$") { Die "-Sha256 must be a 64-character hex digest" }
-	Copy-Item $Bundle $archive
+	Copy-Item -LiteralPath $Bundle -Destination $archive
 	Say "Installing local bundle $Bundle for windows-$arch"
 
 	$actual = Get-Sha256 $archive
@@ -213,10 +222,10 @@ try {
 	Say "Checksum OK ($actual)"
 
 	$unpacked = Join-Path $stage "unpacked"
-	Expand-Archive -Path $archive -DestinationPath $unpacked -Force
+	Expand-Archive -LiteralPath $archive -DestinationPath $unpacked -Force
 	$resources = Join-Path $unpacked "resources"
 	foreach ($required in @("daemon\ao.exe", "acp-runtime\node\node.exe", "acp-runtime\node_modules\@agentclientprotocol\claude-agent-acp\dist\index.js")) {
-		if (-not (Test-Path (Join-Path $resources $required))) { Die "the package is incomplete: resources\$required is missing" }
+		if (-not (Test-Path -LiteralPath (Join-Path $resources $required))) { Die "the package is incomplete: resources\$required is missing" }
 	}
 	$daemon = Join-Path $resources "daemon\ao.exe"
 	# "ao version" emits best-effort CLI telemetry on the discovered daemon.
@@ -259,39 +268,13 @@ try {
 	# A validated managed current can be reinstalled even if its launcher
 	# was deleted or the operator selected a different bin directory.
 
-	Assert-PlainDirectoryChain (Join-Path $HostRoot "releases")
-	# Every install gets its own release folder, so a same-version reinstall keeps
-	# the running installation until its replacement is complete.
-	$release = Join-Path $HostRoot "releases\$newVersion"
-	$copy = 1
-	while (Get-Item -LiteralPath $release -Force -ErrorAction SilentlyContinue) {
-		$copy++
-		$release = Join-Path $HostRoot "releases\$newVersion-$copy"
-	}
-	New-Item -ItemType Directory -Path $release | Out-Null
-	$releaseOwner = [Guid]::NewGuid().ToString("N")
-	$ownerPath = Join-Path $release ".ao-install-owner"
-	$ownerBytes = [Text.Encoding]::ASCII.GetBytes($releaseOwner)
-	$ownerStream = [IO.File]::Open($ownerPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
-	try { $ownerStream.Write($ownerBytes, 0, $ownerBytes.Length) }
-	finally { $ownerStream.Dispose() }
-	Move-Item $resources (Join-Path $release "resources")
-
-	# Prepare a unique same-volume launcher file before touching current.
-	Assert-PlainDirectoryChain $BinDir
-	New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
-	$launcherStage = Join-Path $BinDir (".ao.cmd." + [Guid]::NewGuid().ToString("N") + ".new")
-	# cmd expands %NAME% inside the launcher, and the OEM code page is what it reads.
-	$exe = (Join-Path $Current "resources\daemon\ao.exe").Replace("%", "%%")
-	$encoding = [System.Text.Encoding]::GetEncoding([System.Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage)
-	[System.IO.File]::WriteAllLines($launcherStage, @("@echo off", $Marker, "`"$exe`" %*"), $encoding)
-	$launcherHash = Get-Sha256 $launcherStage
-	$oldLauncherHash = $null
-	if ($oldLauncher) {
-		$launcherBackup = Join-Path $BinDir (".ao.cmd." + [Guid]::NewGuid().ToString("N") + ".backup")
-		[IO.File]::Copy($launcher, $launcherBackup, $false)
-		$oldLauncherHash = Get-Sha256 $launcherBackup
-	}
+	# Record the exact prior launcher before publishing any release. A
+	# failed hash or inaccessible prior file must leave active state untouched.
+	$oldLauncherHash = if ($oldLauncher) { Get-Sha256 $launcher } else { $null }
+	Assert-RestoredLauncher $launcher $oldLauncherHash
+	$release = $null
+	$releaseOwner = $null
+	$releaseCreated = $false
 
 	# Both junctions are in this install's unique stage, never a shared path.
 	$next = Join-Path $stage "current.new"
@@ -302,9 +285,46 @@ try {
 	$rollbackRestored = $false
 	try {
 		Assert-PlainDirectoryChain (Join-Path $HostRoot "releases")
+		# Every install gets its own release folder, so a same-version reinstall keeps
+		# the running installation until its replacement is complete.
+		$release = Join-Path $HostRoot "releases\$newVersion"
+		$copy = 1
+		while (Get-Item -LiteralPath $release -Force -ErrorAction SilentlyContinue) {
+			$copy++
+			$release = Join-Path $HostRoot "releases\$newVersion-$copy"
+		}
+		New-Item -ItemType Directory -Path $release | Out-Null
+		$releaseCreated = $true
+		$releaseOwner = [Guid]::NewGuid().ToString("N")
+		$ownerPath = Join-Path $release ".ao-install-owner"
+		$ownerBytes = [Text.Encoding]::ASCII.GetBytes($releaseOwner)
+		$ownerStream = [IO.File]::Open($ownerPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+		try { $ownerStream.Write($ownerBytes, 0, $ownerBytes.Length) }
+		finally { $ownerStream.Dispose() }
+		Move-Item -LiteralPath $resources -Destination (Join-Path $release "resources")
+		# Deterministic fixture at the former unguarded preparation boundary.
+		if ($env:AO_INSTALL_TEST_FAIL_ACTIVATION -eq "prepare-launcher") { throw "forced launcher preparation failure (fixture)" }
+
+		# Prepare a unique same-volume launcher file before touching current.
+		Assert-PlainDirectoryChain $BinDir
+		New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
+		$launcherStage = Join-Path $BinDir (".ao.cmd." + [Guid]::NewGuid().ToString("N") + ".new")
+		# cmd expands %NAME% inside the launcher, and the OEM code page is what it reads.
+		$exe = (Join-Path $Current "resources\daemon\ao.exe").Replace("%", "%%")
+		$encoding = [System.Text.Encoding]::GetEncoding([System.Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage)
+		[System.IO.File]::WriteAllLines($launcherStage, @("@echo off", $Marker, "`"$exe`" %*"), $encoding)
+		$launcherHash = Get-Sha256 $launcherStage
+		if ($oldLauncher) {
+			$launcherBackup = Join-Path $BinDir (".ao.cmd." + [Guid]::NewGuid().ToString("N") + ".backup")
+			[IO.File]::Copy($launcher, $launcherBackup, $false)
+			if ((Get-Sha256 $launcherBackup) -ne $oldLauncherHash) { throw "launcher changed during backup" }
+		}
+
+		Assert-PlainDirectoryChain (Join-Path $HostRoot "releases")
 		Assert-PlainDirectoryChain $BinDir
 		New-Item -ItemType Junction -Path $next -Target $release | Out-Null
 		if ((Get-OwnedCurrentTarget) -ine $previousTarget) { throw "current changed during installation" }
+		Assert-RestoredLauncher $launcher $oldLauncherHash
 		if ($previousTarget) {
 			[IO.Directory]::Move($Current, $old)
 			$previousMoved = $true
@@ -394,11 +414,14 @@ try {
 				}
 			}
 		}
-		if ($rollbackRestored) {
+		if ($rollbackRestored -and $releaseCreated) {
 			if ($keepStage) {
+				$keepLauncherBackup = $true
 				Write-Warning "failed installation release retained because staged junction cleanup was uncertain: $release"
 			} else {
-				Remove-OwnedFailedRelease -Release $release -Owner $releaseOwner -PreviousTarget $previousTarget -Launcher $launcher -PreviousLauncherHash $oldLauncherHash
+				if (-not (Remove-OwnedFailedRelease -Release $release -Owner $releaseOwner -PreviousTarget $previousTarget -Launcher $launcher -PreviousLauncherHash $oldLauncherHash)) {
+					$keepLauncherBackup = $true
+				}
 			}
 		}
 	}

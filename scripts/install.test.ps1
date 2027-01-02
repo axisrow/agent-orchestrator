@@ -17,7 +17,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $installer = Join-Path $PSScriptRoot "install.ps1"
-$bundlePath = (Resolve-Path $Bundle).Path
+$bundlePath = (Resolve-Path -LiteralPath $Bundle).Path
 $Marker = "rem Orchestrator CLI (written by install.ps1; safe to delete)"
 $root = Join-Path ([System.IO.Path]::GetTempPath()) ("ao-install-test-" + [Guid]::NewGuid().ToString("N"))
 $homeDir = Join-Path $root "home"
@@ -74,19 +74,19 @@ try {
 	$env:AO_TELEMETRY_METRICS = "off"
 	$env:AO_TELEMETRY_REMOTE = "off"
 
-	$digest = (Get-FileHash -Path $bundlePath -Algorithm SHA256).Hash.ToLowerInvariant()
+	$digest = (Get-FileHash -LiteralPath $bundlePath -Algorithm SHA256).Hash.ToLowerInvariant()
 
 	$code = Invoke-Installer @("-Bundle", $bundlePath, "-Sha256", $digest, "-NoPath")
 	if ($code -ne 0) { Fail "fresh install exited $code" }
 
 	$launcher = Join-Path $env:AO_INSTALL_BIN_DIR "ao.cmd"
-	if (-not (Test-Path $launcher)) { Fail "$launcher was not written" }
-	$content = Get-Content $launcher -Raw
+	if (-not (Test-Path -LiteralPath $launcher)) { Fail "$launcher was not written" }
+	$content = Get-Content -LiteralPath $launcher -Raw
 	if ($content -notmatch "current\\resources\\daemon\\ao\.exe") { Fail "ao.cmd does not run the installed daemon: $content" }
 	if ($content -notmatch [regex]::Escape($Marker)) { Fail "ao.cmd carries no install.ps1 marker: $content" }
 
 	$current = Join-Path $homeDir ".ao\host\current"
-	if (-not (Test-Path $current)) { Fail "$current was not created" }
+	if (-not (Test-Path -LiteralPath $current)) { Fail "$current was not created" }
 	$first = LinkTargetOf $current
 	if (-not $first) { Fail "$current is not a link" }
 
@@ -95,7 +95,7 @@ try {
 	Pass "fresh install ($($version[0]))"
 
 	# AppData is the profile's own folder: Windows processes create it on their own.
-	$elsewhere = Get-ChildItem -Path $homeDir -Force | Where-Object { $_.Name -notin @(".ao", "bin", "AppData") }
+	$elsewhere = Get-ChildItem -LiteralPath $homeDir -Force | Where-Object { $_.Name -notin @(".ao", "bin", "AppData") }
 	if ($elsewhere) { Fail "installer wrote outside ~\.ao and the bin folder: $($elsewhere.Name -join ', ')" }
 	Pass "state only under ~\.ao (+ ao.cmd)"
 
@@ -103,7 +103,7 @@ try {
 	if ($code -ne 0) { Fail "re-run exited $code" }
 	$second = LinkTargetOf $current
 	if (-not $second) { Fail "re-run left current without a target" }
-	if (-not (Test-Path (Join-Path $current "resources\daemon\ao.exe"))) { Fail "re-run left current pointing at $second, which has no daemon" }
+	if (-not (Test-Path -LiteralPath (Join-Path $current "resources\daemon\ao.exe"))) { Fail "re-run left current pointing at $second, which has no daemon" }
 	$again = (& (Join-Path $current "resources\daemon\ao.exe") version) -split "\s+"
 	if ($again[0] -ne $version[0]) { Fail "re-run reports $($again[0]), want $($version[0])" }
 	Pass "re-run installs a fresh release ($second)"
@@ -125,13 +125,28 @@ try {
 	try { $code = Invoke-Installer @("-Bundle", $bundlePath, "-Sha256", $digest, "-NoPath") }
 	finally { Remove-Item Env:AO_INSTALL_TEST_FAIL_ACTIVATION -ErrorAction SilentlyContinue }
 	if ($code -eq 0) { Fail "installer reported success after a forced activation failure" }
-	if (-not (Test-Path $current)) { Fail "a failed activation left $current missing" }
+	if (-not (Test-Path -LiteralPath $current)) { Fail "a failed activation left $current missing" }
 	$restored = LinkTargetOf $current
 	if (-not $restored) { Fail "a failed activation left current without a target" }
 	if ($restored -ne $second) { Fail "a failed activation left current at $restored, want $second" }
-	if (-not (Test-Path (Join-Path $current "resources\daemon\ao.exe"))) { Fail "a failed activation left current without a daemon" }
+	if (-not (Test-Path -LiteralPath (Join-Path $current "resources\daemon\ao.exe"))) { Fail "a failed activation left current without a daemon" }
 	if (Compare-Object $releasesBeforeFailure @(ReleaseNames)) { Fail "failed activation leaked a release or removed a prior release" }
 	Pass "a failed activation restores the previous current and removes only its own release ($second)"
+
+	# Fail after the full release is moved, before current or launcher
+	# publication. The old activation and exact launcher bytes still own
+	# the slot, so only this invocation's release may be removed.
+	$preparationLauncherHash = (Get-FileHash -LiteralPath $launcher -Algorithm SHA256).Hash
+	$preparationReleases = @(ReleaseNames)
+	$env:AO_INSTALL_TEST_FAIL_ACTIVATION = "prepare-launcher"
+	try { $code = Invoke-Installer @("-Bundle", $bundlePath, "-Sha256", $digest, "-NoPath") }
+	finally { Remove-Item Env:AO_INSTALL_TEST_FAIL_ACTIVATION -ErrorAction SilentlyContinue }
+	if ($code -eq 0 -or (LinkTargetOf $current) -ne $second -or
+		(Get-FileHash -LiteralPath $launcher -Algorithm SHA256).Hash -ne $preparationLauncherHash -or
+		(Compare-Object $preparationReleases @(ReleaseNames))) {
+		Fail "launcher preparation failure leaked a release or changed previous activation"
+	}
+	Pass "pre-activation launcher preparation failure removes only its owned release"
 
 	# Actual launcher replacement failure must restore the prior junction and bytes.
 	$launcherBefore = (Get-FileHash -LiteralPath $launcher -Algorithm SHA256).Hash
@@ -219,7 +234,7 @@ try {
 		Fail "missing launcher was not recreated or -NoPath hint missing"
 	}
 	$second = LinkTargetOf $current
-	if (-not (Test-Path (Join-Path $current "resources\daemon\ao.exe"))) { Fail "reinstall lost current" }
+	if (-not (Test-Path -LiteralPath (Join-Path $current "resources\daemon\ao.exe"))) { Fail "reinstall lost current" }
 	$launcherBefore = (Get-FileHash -LiteralPath $launcher -Algorithm SHA256).Hash
 	Pass "missing managed launcher recreated; -NoPath gives manual hint"
 
@@ -273,6 +288,47 @@ try {
 	if ((LinkTargetOf $current) -ne $second -or (Get-FileHash -LiteralPath $altLauncher -Algorithm SHA256).Hash -ne $altHash) { Fail "fixture recovery failed" }
 	Pass "uncertain rollback retained owned release and recovery junction"
 
+	# Brackets are ordinary Windows filename characters, not wildcard
+	# classes. A decoy matching the wildcard pattern must never be copied.
+	$bracketHome = Join-Path $root "home[qa]"
+	$bracketBundle = Join-Path $root "package[qa].zip"
+	$bracketDecoy = Join-Path $root "packageq.zip"
+	[IO.Directory]::CreateDirectory($bracketHome) | Out-Null
+	[IO.File]::Copy($bundlePath, $bracketBundle, $false)
+	[IO.File]::WriteAllText($bracketDecoy, "unrelated sentinel")
+	$bracketEnv = @{
+		USERPROFILE = $env:USERPROFILE
+		HOME = $env:HOME
+		AO_INSTALL_BIN_DIR = $env:AO_INSTALL_BIN_DIR
+		AO_DATA_DIR = $env:AO_DATA_DIR
+		AO_RUN_FILE = $env:AO_RUN_FILE
+	}
+	try {
+		$env:USERPROFILE = $bracketHome
+		$env:HOME = $bracketHome
+		$env:AO_INSTALL_BIN_DIR = Join-Path $bracketHome "bin[qa]"
+		$env:AO_DATA_DIR = Join-Path $bracketHome ".ao\data"
+		$env:AO_RUN_FILE = Join-Path $bracketHome ".ao\running.json"
+		$code = Invoke-Installer @("-Bundle", $bracketBundle, "-Sha256", $digest, "-NoPath")
+		$bracketCurrent = Join-Path $bracketHome ".ao\host\current"
+		$bracketLauncher = Join-Path $env:AO_INSTALL_BIN_DIR "ao.cmd"
+		$bracketTarget = if (Test-Path -LiteralPath $bracketCurrent) { LinkTargetOf $bracketCurrent } else { $null }
+		if ($code -ne 0 -or -not (Test-Path -LiteralPath $bracketLauncher) -or
+			-not (Test-Path -LiteralPath (Join-Path $bracketCurrent "resources\daemon\ao.exe")) -or
+			-not $bracketTarget -or [IO.Path]::GetDirectoryName($bracketTarget) -ine (Join-Path $bracketHome ".ao\host\releases") -or
+			[IO.File]::ReadAllText($bracketDecoy) -cne "unrelated sentinel" -or
+			(Get-FileHash -LiteralPath $bracketBundle -Algorithm SHA256).Hash.ToLowerInvariant() -ne $digest) {
+			Fail "literal bracket profile/bundle install failed or touched wildcard decoy"
+		}
+	}
+	finally {
+		foreach ($name in $bracketEnv.Keys) {
+			[Environment]::SetEnvironmentVariable($name, $bracketEnv[$name], "Process")
+		}
+	}
+	if ((LinkTargetOf $current) -ne $second -or (Get-FileHash -LiteralPath $altLauncher -Algorithm SHA256).Hash -ne $altHash) { Fail "bracket fixture changed the prior profile" }
+	Pass "literal bracket profile, bin and bundle install leaves wildcard decoy unchanged"
+
 	if ((RawUserPath) -cne $pathBefore) { Fail "-NoPath changed the raw user PATH or its registry type" }
 	Pass "-NoPath preserves the raw user PATH and registry type"
 }
@@ -281,5 +337,5 @@ finally {
 		if ($null -eq $saved[$key]) { Remove-Item -Path "env:$key" -ErrorAction SilentlyContinue }
 		else { Set-Item -Path "env:$key" -Value $saved[$key] }
 	}
-	Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
+	Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
 }
