@@ -220,6 +220,7 @@ var legacyActorlessUserCLICommands = map[string]struct{}{
 	"ao session restart-all": {},
 	"ao session respawn":     {},
 	"ao session restore":     {},
+	"ao session wait":        {},
 	"ao spawn":               {},
 	"ao stop":                {},
 	"ao task":                {},
