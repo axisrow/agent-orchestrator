@@ -133,9 +133,13 @@ jobs:
       - name: Typecheck E2E suite
         run: npm run typecheck:e2e
 
-  test:
+  test-shards:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     defaults:
       run:
         working-directory: frontend
@@ -169,17 +173,73 @@ jobs:
       - name: Prepare pinned agent-browser runtime
         run: npm run browser-runtime:prepare -- --quiet
 
-      - name: Run vitest suite
+      - name: Run vitest shard
         env:
           AO_AGENT_BROWSER_TEST_BINARY: ${{ github.workspace }}/frontend/agent-browser/agent-browser
-        run: npx vitest run
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          proof="$RUNNER_TEMP/vitest-shard-proof"
+          mkdir -p "$proof"
+          npx vitest list --filesOnly --json="$proof/all.json"
+          npx vitest run --shard="$SHARD/2" --reporter=default --reporter=github-actions --reporter=json --outputFile.json="$proof/run.json"
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          
+          root = Path.cwd()
+          proof = Path(os.environ["RUNNER_TEMP"]) / "vitest-shard-proof"
+          
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit(message)
+          
+          def canonical_files(values):
+              require(isinstance(values, list) and values, "Missing test file inventory")
+              paths = []
+              for value in values:
+                  require(isinstance(value, str) and Path(value).is_absolute(), "Invalid absolute test file")
+                  path = Path(value).relative_to(root)
+                  require(path.parts and ".." not in path.parts, "Test file outside frontend")
+                  paths.append(path.as_posix())
+              require(len(paths) == len(set(paths)), "Duplicate test file")
+              return sorted(paths)
+          
+          inventory = json.loads((proof / "all.json").read_text())
+          require(isinstance(inventory, list) and inventory, "Missing full Vitest list")
+          require(all(isinstance(row, dict) and not row.get("projectName") for row in inventory),
+                  "Unsupported multi-project Vitest inventory")
+          expected = canonical_files([row["file"] for row in inventory])
+          report = json.loads((proof / "run.json").read_text())
+          require(report.get("success") is True and report.get("numFailedTests") == 0,
+                  "Vitest report did not succeed")
+          results = report["testResults"]
+          require(isinstance(results, list) and all(row.get("status") == "passed" for row in results),
+                  "Non-passing test file")
+          executed = canonical_files([row["name"] for row in results])
+          require(set(executed) <= set(expected), "Executed unexpected test file")
+          record = {"sha": os.environ["GITHUB_SHA"], "shard": int(os.environ["SHARD"]),
+                    "expected": expected, "executed": executed}
+          (proof / "proof.json").write_text(json.dumps(record))
+          print(f"Vitest shard {record['shard']}: {len(executed)}/{len(expected)} test files")
+          PY
+
+      - name: Upload shard file proof
+        uses: actions/upload-artifact@v4
+        with:
+          name: vitest-shard-${{ github.run_attempt }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/vitest-shard-proof/proof.json
+          if-no-files-found: error
 
       - uses: actions/setup-go@v5
+        if: matrix.shard == 1
         with:
           go-version-file: backend/go.mod
           cache-dependency-path: backend/go.sum
 
       - name: Verify terminal origin boundary in real Electron
+        if: matrix.shard == 1
         working-directory: backend
         run: |
           # Keep lazy-download output out of the executable-path capture.
@@ -187,6 +247,7 @@ jobs:
           AO_MUX_ELECTRON="$(node -p "require('../frontend/node_modules/electron')")" xvfb-run -a go test -count=1 -run '^TestMuxOriginElectron$' ./internal/httpd
 
       - name: Verify daemon browser boundary in real Electron
+        if: matrix.shard == 1
         working-directory: backend
         run: |
           electron_binary="$(node -p "require('../frontend/node_modules/electron')")"
@@ -194,6 +255,7 @@ jobs:
           AO_BOUNDARY_ELECTRON="$electron_binary" xvfb-run -a go test -count=1 -run '^(TestBrowserBoundaryElectron|TestSSHCatalogDesktopElectron)$' ./internal/httpd
 
       - name: Verify mobile control boundary in real Electron
+        if: matrix.shard == 1
         working-directory: backend
         run: |
           # Install first so lazy-download output cannot become part of the executable path.
@@ -203,7 +265,64 @@ jobs:
           AO_MOBILE_CONTROL_ELECTRON="$electron_binary" xvfb-run -a go test -count=1 -run '^TestMobileControlOriginElectron$' ./internal/httpd
 
       - name: Run guarded-navigation browser integration
+        if: matrix.shard == 1
         run: npm run test:browser-postcondition-integration
+
+  test:
+    # Preserve the old check context. No shard may be missing, skipped or red.
+    name: test
+    if: always()
+    needs: [test-shards]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Vitest shard results
+        env:
+          SHARD_RESULT: ${{ needs.test-shards.result }}
+        run: |
+          set -euo pipefail
+          test "${SHARD_RESULT:-}" = success
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: vitest-shard-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/vitest-shard-aggregate
+
+      - name: Check complete disjoint Vitest file coverage
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit(message)
+          
+          def file_set(values):
+              require(isinstance(values, list) and values, "Empty file inventory")
+              require(all(isinstance(value, str) and value and Path(value).parts and not Path(value).is_absolute()
+                          and ".." not in Path(value).parts and Path(value).as_posix() == value
+                          for value in values), "Invalid relative file name")
+              require(len(set(values)) == len(values), "Duplicate test file")
+              return set(values)
+          
+          proof = Path(os.environ["RUNNER_TEMP"]) / "vitest-shard-aggregate"
+          attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+          names = {f"vitest-shard-{attempt}-1", f"vitest-shard-{attempt}-2"}
+          require({p.name for p in proof.iterdir()} == names, "Missing or unexpected shard proof")
+          records = [json.loads((proof / f"vitest-shard-{attempt}-{i}" / "proof.json").read_text())
+                     for i in (1, 2)]
+          for i, record in enumerate(records, 1):
+              require(record.get("sha") == os.environ["GITHUB_SHA"] and record.get("shard") == i,
+                      "Stale or mismatched shard proof")
+          expected1, expected2 = (file_set(record["expected"]) for record in records)
+          actual1, actual2 = (file_set(record["executed"]) for record in records)
+          require(expected1 == expected2, "Shards discovered different full suites")
+          require(not actual1 & actual2, "Overlapping shard test files")
+          require(actual1 | actual2 == expected1, "Shard union differs from full Vitest list")
+          print(f"Vitest file parity PASS: {len(actual1)} + {len(actual2)} = {len(expected1)}")
+          PY
 
   renderer-smoke:
     # RENDERER smoke (issue #2483, renderer slice) — the Playwright specs that run
