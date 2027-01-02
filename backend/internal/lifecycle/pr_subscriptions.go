@@ -72,9 +72,7 @@ func (m *Manager) applyPRSubscriptions(ctx context.Context, o ports.SCMObservati
 // replaying general CI/review lifecycle dispatch. No review or merge authority
 // is derived from this informational wake.
 func (m *Manager) ApplyPRReviewWatchObservation(ctx context.Context, owner domain.SessionID, o ports.SCMObservation) error {
-	if m.guard == nil || owner == "" || !o.Fetched || o.Error != nil || !o.Review.CurrentPRHeadObserved ||
-		o.Review.Error != nil || o.Review.Partial || o.PR.Draft || o.PR.Merged || o.PR.Closed ||
-		o.PR.State != "open" || o.ObservedAt.IsZero() {
+	if m.guard == nil || owner == "" || !reviewWatchObservationUsable(o) {
 		return nil
 	}
 	prURL := firstSCMNonEmpty(o.PR.URL, o.PR.HTMLURL)
@@ -123,6 +121,14 @@ func (m *Manager) ApplyPRReviewWatchObservation(ctx context.Context, owner domai
 		}
 	}
 	return firstErr
+}
+
+// Only successful, complete provider observations can wake an informational
+// review watch. An unavailable observation is not a lifecycle delivery error.
+func reviewWatchObservationUsable(o ports.SCMObservation) bool {
+	return o.Fetched && o.Error == nil && o.Review.CurrentPRHeadObserved &&
+		o.Review.Error == nil && !o.Review.Partial && !o.PR.Draft && !o.PR.Merged && !o.PR.Closed &&
+		o.PR.State == "open" && !o.ObservedAt.IsZero()
 }
 
 // A conflicting provider-native identity must not be hidden by a matching
