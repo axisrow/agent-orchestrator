@@ -99,30 +99,30 @@ func TestOrdinaryInternalReviewEvidence(t *testing.T) {
 			case "duplicate":
 				store.runs = append(store.runs, *run)
 			case "same-time ambiguity":
-				copy := *run
-				copy.ID = "other"
-				store.runs = append(store.runs, copy)
+				candidateRun := *run
+				candidateRun.ID = "other"
+				store.runs = append(store.runs, candidateRun)
 			case "newer running":
-				copy := *run
-				copy.ID = "other"
-				copy.CreatedAt = copy.CreatedAt.Add(time.Second)
-				copy.Status = domain.ReviewRunRunning
-				store.runs = append(store.runs, copy)
+				candidateRun := *run
+				candidateRun.ID = "other"
+				candidateRun.CreatedAt = candidateRun.CreatedAt.Add(time.Second)
+				candidateRun.Status = domain.ReviewRunRunning
+				store.runs = append(store.runs, candidateRun)
 			case "older distinct running", "older distinct changes", "older distinct approval", "older failed attempt", "older cancelled attempt":
-				copy := *run
-				copy.ID, copy.ReviewID, copy.Harness = "older-run", "other-reviewer", domain.ReviewerCodex
-				copy.CreatedAt = copy.CreatedAt.Add(-time.Second)
+				candidateRun := *run
+				candidateRun.ID, candidateRun.ReviewID, candidateRun.Harness = "older-run", "other-reviewer", domain.ReviewerCodex
+				candidateRun.CreatedAt = candidateRun.CreatedAt.Add(-time.Second)
 				switch name {
 				case "older distinct running":
-					copy.Status, copy.Verdict = domain.ReviewRunRunning, domain.VerdictNone
+					candidateRun.Status, candidateRun.Verdict = domain.ReviewRunRunning, domain.VerdictNone
 				case "older distinct changes":
-					copy.Verdict = domain.VerdictChangesRequested
+					candidateRun.Verdict = domain.VerdictChangesRequested
 				case "older failed attempt":
-					copy.Status, copy.Verdict = domain.ReviewRunFailed, domain.VerdictNone
+					candidateRun.Status, candidateRun.Verdict = domain.ReviewRunFailed, domain.VerdictNone
 				case "older cancelled attempt":
-					copy.Status, copy.Verdict = domain.ReviewRunCancelled, domain.VerdictNone
+					candidateRun.Status, candidateRun.Verdict = domain.ReviewRunCancelled, domain.VerdictNone
 				}
-				store.runs = append(store.runs, copy)
+				store.runs = append(store.runs, candidateRun)
 			case "changes requested":
 				run.Verdict = domain.VerdictChangesRequested
 			case "foreign PR":

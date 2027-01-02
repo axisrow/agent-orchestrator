@@ -322,7 +322,7 @@ func (s *ActionService) independentQACheck(ctx context.Context, tracked domain.P
 	if recorded != nil {
 		grant := recorded.Grant
 		if !recorded.Enabled || !grant.Enabled || !grant.AllowExpectedHeadOnly || grant.Subject != subject ||
-			grant.ProjectID != string(project.ID) || grant.WorkerID != worker.ID ||
+			grant.ProjectID != project.ID || grant.WorkerID != worker.ID ||
 			worker.CreatedAt.IsZero() || !worker.CreatedAt.Equal(grant.WorkerCreatedAt) || worker.CreatedAt.After(run.CreatedAt) ||
 			qa.CreatedAt.IsZero() || qa.CreatedAt.Before(run.CreatedAt) || qa.CreatedAt.After(*run.EndedAt) ||
 			!automaticImplementationRole(worker.Metadata.TaskRole) ||
@@ -335,7 +335,7 @@ func (s *ActionService) independentQACheck(ctx context.Context, tracked domain.P
 			Run                          domain.QARun
 			ProjectID, PolicyRevision    string
 			WorkerCreatedAt, QACreatedAt time.Time
-		}{run, string(project.ID), grant.Revision, worker.CreatedAt.UTC(), qa.CreatedAt.UTC()})
+		}{run, project.ID, grant.Revision, worker.CreatedAt.UTC(), qa.CreatedAt.UTC()})
 		if err != nil {
 			return blocked("qa_pass_required_report_unverified", run.ID)
 		}

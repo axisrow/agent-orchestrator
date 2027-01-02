@@ -108,8 +108,8 @@ type ordinaryMergeEvents struct {
 	readyOnce sync.Once
 }
 
-func startOrdinaryMergeEvents(ctx context.Context, g *OperatorMergeGrant, recover func(context.Context) bool, pass func(context.Context) bool) *ordinaryMergeEvents {
-	if ctx == nil || ctx.Err() != nil || g == nil || !g.valid() || recover == nil || pass == nil {
+func startOrdinaryMergeEvents(ctx context.Context, g *OperatorMergeGrant, reconcileStartup func(context.Context) bool, pass func(context.Context) bool) *ordinaryMergeEvents {
+	if ctx == nil || ctx.Err() != nil || g == nil || !g.valid() || reconcileStartup == nil || pass == nil {
 		return nil
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -118,7 +118,7 @@ func startOrdinaryMergeEvents(ctx context.Context, g *OperatorMergeGrant, recove
 		defer close(e.done)
 		defer cancel()
 		// Startup can only reconcile an existing pending intent, never create one.
-		if recover(ctx) {
+		if reconcileStartup(ctx) {
 			return
 		}
 		// The native listener and startup safety/background recovery must be
@@ -260,8 +260,11 @@ func (p githubOrdinaryMergeProvider) ResolveGitHubRepository(ctx context.Context
 
 func runOrdinaryMergeEvent(ctx context.Context, db *sqlite.Store, provider ordinaryMergeProvider, g OperatorMergeGrant, startup bool) (automaticMergePassResult, error) {
 	hold := automaticMergePassResult{Reason: "operator_scope_unverified"}
-	if db == nil || provider == nil || ctx == nil || !g.valid() || ctx.Err() != nil {
+	if db == nil || provider == nil || ctx == nil || !g.valid() {
 		return hold, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return hold, err
 	}
 	if g.ApprovedAt.After(time.Now()) {
 		return hold, nil
@@ -304,7 +307,10 @@ func runOrdinaryMergeEvent(ctx context.Context, db *sqlite.Store, provider ordin
 		}
 		o := rows[0]
 		p := o.PR
-		if !o.Fetched || o.Error != nil || o.Provider != subject.Provider || o.Host != subject.Host || o.Repo != subject.Repository ||
+		if o.Error != nil {
+			return false, o.Error
+		}
+		if !o.Fetched || o.Provider != subject.Provider || o.Host != subject.Host || o.Repo != subject.Repository ||
 			p.URL != subject.PRURL || p.Number != subject.Number || p.ProviderID != subject.ProviderPRID ||
 			p.HeadSHA != subject.HeadSHA || p.BaseSHA != subject.BaseSHA || p.TargetBranch != subject.TargetBranch {
 			return false, nil

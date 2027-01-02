@@ -91,8 +91,8 @@ func (s *ActionService) ordinaryInternalReviewCheck(ctx context.Context, tracked
 			return blocked("ao_review_run_ambiguous")
 		}
 		if latest == nil || run.CreatedAt.After(latest.CreatedAt) {
-			copy := run
-			latest, ambiguous = &copy, false
+			candidateRun := run
+			latest, ambiguous = &candidateRun, false
 		} else if run.CreatedAt.Equal(latest.CreatedAt) {
 			ambiguous = true
 		}

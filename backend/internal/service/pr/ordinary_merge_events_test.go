@@ -3,6 +3,7 @@ package pr
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -655,5 +656,33 @@ func TestOrdinaryMergeOwnerAuthorship(t *testing.T) {
 				t.Fatalf("final boundary not reached: source fetch=%d preview=%d result=%+v err=%v", f.provider.fetchCalls, f.provider.previewCalls, r, err)
 			}
 		})
+	}
+}
+
+func TestOrdinaryMergeCancellationAndObservationErrorRetainSafety(t *testing.T) {
+	f := newOrdinaryEventFixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	result, err := runOrdinaryMergeEvent(ctx, f.db, f.provider, f.grant, false)
+	if !errors.Is(err, context.Canceled) || result.Attempted || f.provider.mergeCalls != 0 {
+		t.Fatalf("canceled scope: %+v %v", result, err)
+	}
+	for _, stage := range []byte("CRQ") {
+		f.advance(t, stage, nil)
+	}
+	result, err = runOrdinaryMergeEvent(t.Context(), f.db, f.provider, f.grant, false)
+	if err != nil || !result.Attempted || result.Settled || f.provider.mergeCalls != 1 {
+		t.Fatalf("first exact effect: %+v %v", result, err)
+	}
+	f.terminal(t, time.Now().UTC())
+	outage := errors.New("synthetic normalized provider observation error")
+	f.provider.observation.Fetched = false
+	f.provider.observation.Error = outage
+	result, err = runOrdinaryMergeEvent(t.Context(), f.db, f.provider, f.grant, true)
+	if !errors.Is(err, outage) || result.Attempted || result.Settled || f.provider.mergeCalls != 1 {
+		t.Fatalf("observation error did not retain pending: %+v %v", result, err)
+	}
+	if _, found, err := f.db.PendingPRMergeIntent(t.Context(), ordinaryJournalScope(f.grant.scope())); err != nil || !found {
+		t.Fatal("failed observation released pending intent")
 	}
 }
