@@ -3010,6 +3010,8 @@
 	"shell.openOverview": "概要を開く",
 	"overview.standalone": "独立した PR レビュー",
 	"overview.reviewHostRequired": "単独レビューには、bubblewrap を有効にした Debian Linux amd64 上の AO が必要です。Mac では接続済みの HTTPS ホストを選択してください。",
+	"overview.reviewProject": "一致するプロジェクト ID のレビュー設定を使用（任意）",
+	"overview.reviewProjectPilot": "AO Mate を使用するにはプロジェクト指定を解除してください。",
 	"overview.reviewUrl": "GitHub PR の URL",
 	"overview.botDisabled": "無効",
 	"overview.botAuto": "自動",

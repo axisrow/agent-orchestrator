@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -784,4 +785,61 @@ func TestSCMHTTPClient_SteadyTrafficRecoversFromWedgedConn(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	t.Fatalf("steady traffic never recovered: %d requests, longest success streak %d (want %d consecutive successes); the wedged conn kept being reused", total, streak, wantStreak)
+}
+
+func TestSCMCheckoutProxyExplicitRouteFailsClosed(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "https://github.com/fork/repo.git", nil)
+	const selected = "socks5h://proxy.invalid:1080"
+	const environment = "http://environment.invalid:8080"
+	for _, tc := range []struct {
+		name      string
+		source    scmProxySource
+		want      string
+		wantError bool
+		wantEnv   bool
+		direct    bool
+	}{
+		{name: "configured", source: fakeScmProxySource{url: selected}, want: selected},
+		{name: "invalid explicit", source: fakeScmProxySource{url: "not-a-proxy"}, wantError: true},
+		{name: "unsupported explicit", source: fakeScmProxySource{url: "file://proxy.invalid"}, wantError: true},
+		{name: "empty setting environment", source: fakeScmProxySource{}, want: environment, wantEnv: true},
+		{name: "empty setting direct", source: fakeScmProxySource{}, wantEnv: true, direct: true},
+		{name: "missing source uses existing default", want: environment, wantEnv: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			called := false
+			route := scmCheckoutProxyWithEnvironment(tc.source, func(got *http.Request) (*url.URL, error) {
+				called = true
+				if got != req {
+					t.Fatal("wrong request")
+				}
+				if tc.direct {
+					return nil, nil
+				}
+				return url.Parse(environment)
+			})
+			got, err := route(req)
+			if called != tc.wantEnv {
+				t.Fatal("wrong environment fallback")
+			}
+			if tc.wantError {
+				if err == nil || got != nil {
+					t.Fatalf("route must fail closed: %v, %v", got, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.direct {
+				if got != nil {
+					t.Fatal("intentional direct route not preserved")
+				}
+				return
+			}
+			if got == nil || got.String() != tc.want {
+				t.Fatalf("route mismatch: %v, %v", got, err)
+			}
+		})
+	}
 }

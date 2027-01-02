@@ -2218,6 +2218,8 @@
 	"shell.openOverview": "Открыть обзор",
 	"overview.standalone": "Независимые ревью PR",
 	"overview.reviewHostRequired": "Для отдельного ревью нужен AO с включённым bubblewrap на Debian Linux amd64. На Mac выберите подключённый хост с HTTPS.",
+	"overview.reviewProject": "Использовать настройки ревьюера из проекта этого репозитория по ID (необязательно)",
+	"overview.reviewProjectPilot": "Чтобы использовать AO Mate, уберите указание проекта.",
 	"overview.reviewUrl": "Ссылка на PR в GitHub",
 	"overview.botDisabled": "Отключён",
 	"overview.botAuto": "Автоматически",

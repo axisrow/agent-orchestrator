@@ -3048,6 +3048,8 @@
 	"shell.openOverview": "Abrir visão geral",
 	"overview.standalone": "Revisões independentes de PR",
 	"overview.reviewHostRequired": "As revisões independentes exigem o AO no Debian Linux amd64 com bubblewrap ativado. No Mac, selecione um host HTTPS conectado.",
+	"overview.reviewProject": "Usar configurações de revisão do projeto correspondente por ID (opcional)",
+	"overview.reviewProjectPilot": "Limpe o projeto para usar o AO Mate.",
 	"overview.reviewUrl": "URL do PR no GitHub",
 	"overview.botDisabled": "Desativado",
 	"overview.botAuto": "Automático",

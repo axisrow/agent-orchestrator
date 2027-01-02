@@ -138,6 +138,23 @@ func sandboxProgress(workspace string) string {
 	return fmt.Sprintf("sandbox=%s relay_dials=%d relay_connected=%d", p.Stage, p.RelayDials, p.RelayConnected)
 }
 
+// applyStandalonePreferences overlays two already validated preferences onto the
+// existing confined configuration; it never changes the gateway credential.
+func applyStandalonePreferences(config domain.AgentConfig, job domain.StandaloneReview) domain.AgentConfig {
+	// Explicit persisted preferences modify only the confined native request.
+	// Never import a project environment or replace the gateway credential.
+	if job.Model != "" {
+		config.Model = job.Model
+		// The existing native --model flag selects the requested model; keep
+		// the gateway's model mapping intact (aliases can differ by provider).
+	}
+	if job.Effort != "" {
+		config.Effort = job.Effort
+		config.Env["CLAUDE_CODE_EFFORT_LEVEL"] = job.Effort
+	}
+	return config
+}
+
 // RunStandalone uses the normal reviewer gate, credentials, hooks, sandbox and
 // supervisor. Only the task and runtime identity are independent of a worker.
 func (e *Engine) RunStandalone(ctx context.Context, dir string, job domain.StandaloneReview, patch string, started func(string) error, submitted <-chan struct{}) (LaunchResult, error) {
@@ -146,6 +163,12 @@ func (e *Engine) RunStandalone(ctx context.Context, dir string, job domain.Stand
 		return LaunchResult{}, err
 	}
 	run := job.Run
+	if err := domain.ValidateStandaloneReviewPreferences(job.Model, job.Effort); err != nil {
+		return LaunchResult{}, fmt.Errorf("%w: %w", ErrInvalid, err)
+	}
+	if job.BotScope != "" && (job.Model != "" || job.Effort != "") {
+		return LaunchResult{}, fmt.Errorf("%w: independent pilot reviews do not accept project settings overrides", ErrInvalid)
+	}
 	release, err := e.beginHarnessUse(run.Harness)
 	if err != nil {
 		return LaunchResult{}, err
@@ -162,6 +185,7 @@ func (e *Engine) RunStandalone(ctx context.Context, dir string, job domain.Stand
 	if err != nil {
 		return LaunchResult{}, err
 	}
+	config = applyStandalonePreferences(config, job)
 	log := slog.With("run", run.ID)
 	log.InfoContext(ctx, "standalone reviewer spawning", "effort_configured", config.Env["CLAUDE_CODE_EFFORT_LEVEL"] != "")
 	launch, err := e.launcher.Spawn(ctx, LaunchSpec{

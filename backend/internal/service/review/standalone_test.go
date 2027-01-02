@@ -2,6 +2,10 @@ package review
 
 import (
 	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -218,5 +222,140 @@ func TestStandaloneRestartRetiresOnlyRecordedTerminal(t *testing.T) {
 	}
 	if _, err := svc.SubmitStandalone(ctx, launchID, SubmittedReview{RunID: job.Run.ID, Verdict: domain.VerdictApproved, Body: "stale"}); err == nil {
 		t.Fatal("accepted a pre-restart submit")
+	}
+}
+
+func TestStandaloneExplicitSettings(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	st, err := sqlite.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	p := domain.ProjectRecord{ID: "existing", Path: t.TempDir(), Kind: domain.ProjectKindSingleRepo,
+		RepoOriginURL: "https://github.com/upstream/repo", RegisteredAt: time.Now().UTC(),
+		Config: domain.ProjectConfig{CanonicalRepoURL: "https://github.com/fork/repo", Reviewers: []domain.ReviewerConfig{{
+			Harness:     domain.ReviewerClaudeCode,
+			AgentConfig: domain.AgentConfig{Model: "sonnet", Effort: "high", Permissions: domain.PermissionModeBypassPermissions, Env: map[string]string{"FIXTURE_SECRET": "never"}, SystemPrompt: "never"},
+		}}}}
+	if err := st.UpsertProject(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	before, err := st.ListProjects(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := standaloneQueue{store: st, dir: dir}
+	fork, err := standaloneRef(" HTTPS://GITHUB.COM/Fork/Repo/PULL/42/ ")
+	if err != nil || fork.URL != "https://github.com/fork/repo/pull/42" {
+		t.Fatalf("canonical URL: %+v %v", fork, err)
+	}
+	upstream, err := standaloneRef("https://github.com/upstream/repo/pull/42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err := q.standaloneSettings(ctx, fork, ""); err != nil || !cfg.IsZero() {
+		t.Fatalf("implicitly inherited a project: %v", err)
+	}
+	file := filepath.Join(dir, "review-defaults.json")
+	defaults := domain.ReviewerConfig{Harness: domain.ReviewerClaudeCode, AgentConfig: domain.AgentConfig{Model: "opus", Effort: "medium", Permissions: domain.PermissionModeAuto, Env: map[string]string{"FIXTURE_SECRET": "never"}}}
+	data, err := json.Marshal(defaults)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err := q.standaloneSettings(ctx, fork, ""); err != nil || !reflect.DeepEqual(cfg, domain.AgentConfig{Model: "opus", Effort: "medium"}) {
+		t.Fatalf("defaults: %+v %v", cfg, err)
+	}
+	if cfg, err := q.standaloneSettings(ctx, fork, p.ID); err != nil || !reflect.DeepEqual(cfg, domain.AgentConfig{Model: "sonnet", Effort: "high"}) {
+		t.Fatalf("override: %+v %v", cfg, err)
+	}
+	for _, tc := range []struct {
+		ref     ports.SCMPRRef
+		project string
+	}{{upstream, p.ID}, {fork, "missing"}} {
+		if _, err := q.standaloneSettings(ctx, tc.ref, tc.project); err == nil {
+			t.Fatal("accepted nonmatching or missing project")
+		}
+	}
+	if err := os.WriteFile(file, []byte(`{"harness":"claude-code","provider":"direct"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.standaloneSettings(ctx, fork, ""); err == nil {
+		t.Fatal("accepted provider override")
+	}
+	if err := os.WriteFile(file, []byte(`{"harness":"claude-code","agentConfig":{"model":"--flag","effort":"high"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.standaloneSettings(ctx, fork, ""); err == nil {
+		t.Fatal("accepted model flag")
+	}
+	if after, err := st.ListProjects(ctx); err != nil || !reflect.DeepEqual(before, after) {
+		t.Fatal("changed registered project")
+	}
+}
+
+func TestStandalonePersistedSettingsConflictAndLaunch(t *testing.T) {
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	t.Setenv("ANTHROPIC_BASE_URL", agentlaunch.StandaloneGateway)
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "fixture")
+	t.Setenv("CLAUDE_CODE_EFFORT_LEVEL", "low")
+	ctx := t.Context()
+	dir := t.TempDir()
+	st, err := sqlite.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	p := domain.ProjectRecord{ID: "matching", Path: t.TempDir(), Kind: domain.ProjectKindSingleRepo, RepoOriginURL: "https://github.com/o/r", RegisteredAt: time.Now().UTC(),
+		Config: domain.ProjectConfig{Reviewers: []domain.ReviewerConfig{{Harness: domain.ReviewerClaudeCode, AgentConfig: domain.AgentConfig{Model: "sonnet", Effort: "high", Env: map[string]string{"FIXTURE_SECRET": "never"}}}}}}
+	if err := st.UpsertProject(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	f := &standaloneFixture{started: make(chan reviewcore.LaunchSpec, 2), proceed: make(chan struct{})}
+	f.base.Store(strings.Repeat("b", 40))
+	engine := reviewcore.New(reviewcore.Deps{Launcher: f, CheckStandaloneSandbox: func(context.Context, string) error { return nil }})
+	svc := New(engine, st, WithReviewPublisher(f), WithStandalone(ctx, st, f, dir, 1))
+	f.svc = svc
+	defer func() {
+		close(f.proceed)
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+			svc.standalone.mu.Lock()
+			idle := len(svc.standalone.active) == 0
+			svc.standalone.mu.Unlock()
+			if idle {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+	const url = "https://github.com/o/r/pull/42"
+	job, err := svc.RequestStandaloneWithProject(ctx, url, p.ID)
+	if err != nil || job.Model != "sonnet" || job.Effort != "high" {
+		t.Fatalf("job settings: %+v %v", job, err)
+	}
+	select {
+	case spec := <-f.started:
+		if spec.ProjectID != "" || spec.WorkerID != "" || spec.AgentConfig.Model != "sonnet" || spec.AgentConfig.Effort != "high" ||
+			spec.AgentConfig.Env["CLAUDE_CODE_EFFORT_LEVEL"] != "high" ||
+			spec.AgentConfig.Env["FIXTURE_SECRET"] != "" || spec.AgentConfig.Env["ANTHROPIC_BASE_URL"] != agentlaunch.StandaloneGateway {
+			t.Fatal("wrong isolated preference launch")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing reviewer")
+	}
+	replay, err := svc.RequestStandaloneWithProject(ctx, url, p.ID)
+	if err != nil || replay.Run.ID != job.Run.ID {
+		t.Fatalf("same preference replay: %v", err)
+	}
+	if _, err := svc.RequestStandalone(ctx, url); err == nil {
+		t.Fatal("conflicting defaults silently reused review")
+	}
+	jobs, err := st.ListStandaloneReviews(ctx)
+	if err != nil || len(jobs) != 1 || jobs[0].Run.ID != job.Run.ID || jobs[0].Model != "sonnet" || jobs[0].Effort != "high" || f.calls.Load() != 1 {
+		t.Fatal("preferences not persisted with exact revision or duplicate launch")
 	}
 }

@@ -3010,6 +3010,8 @@
 	"shell.openOverview": "개요 열기",
 	"overview.standalone": "독립 PR 리뷰",
 	"overview.reviewHostRequired": "독립 리뷰에는 bubblewrap이 활성화된 Debian Linux amd64의 AO가 필요합니다. Mac에서는 연결된 HTTPS 호스트를 선택하세요.",
+	"overview.reviewProject": "일치하는 프로젝트 ID의 리뷰 설정 사용(선택 사항)",
+	"overview.reviewProjectPilot": "AO Mate를 사용하려면 프로젝트 지정을 지우세요.",
 	"overview.reviewUrl": "GitHub PR URL",
 	"overview.botDisabled": "비활성화",
 	"overview.botAuto": "자동",

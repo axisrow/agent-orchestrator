@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +20,7 @@ import (
 )
 
 type standaloneStore interface {
+	GetProject(context.Context, string) (domain.ProjectRecord, bool, error)
 	SaveStandaloneReview(context.Context, domain.StandaloneReview) error
 	ListStandaloneReviews(context.Context) ([]domain.StandaloneReview, error)
 }
@@ -32,14 +32,15 @@ type standaloneRunner interface {
 }
 
 type standaloneQueue struct {
-	ctx    context.Context
-	runner standaloneRunner
-	store  standaloneStore
-	source ports.SCMReviewSource
-	dir    string
-	slots  chan struct{}
-	mu     sync.Mutex
-	active map[string]*standaloneAttempt
+	ctx       context.Context
+	runner    standaloneRunner
+	store     standaloneStore
+	source    ports.SCMReviewSource
+	publisher ports.SCMReviewPublisher
+	dir       string
+	slots     chan struct{}
+	mu        sync.Mutex
+	active    map[string]*standaloneAttempt
 }
 
 // The queue mutex protects submission and teardown. Only the goroutine
@@ -51,9 +52,12 @@ type standaloneAttempt struct {
 }
 
 // WithStandalone connects the independent queue to the daemon lifetime and capacity.
-func WithStandalone(ctx context.Context, store standaloneStore, source ports.SCMReviewSource, dir string, capacity int) Option {
+func WithStandalone(ctx context.Context, store standaloneStore, source ports.SCMReviewSource, dir string, capacity int, publisher ...ports.SCMReviewPublisher) Option {
 	return func(s *Service) {
 		s.standalone = &standaloneQueue{ctx: ctx, runner: s.engine, store: store, source: source, dir: dir, slots: make(chan struct{}, max(1, capacity)), active: make(map[string]*standaloneAttempt)}
+		if len(publisher) == 1 {
+			s.standalone.publisher = publisher[0]
+		}
 		// The daemon holds the data-directory lock. A saved attempt predates
 		// this process and cannot submit to it or be reused for a retry.
 		jobs, err := store.ListStandaloneReviews(ctx)
@@ -76,19 +80,27 @@ func WithStandalone(ctx context.Context, store standaloneStore, source ports.SCM
 	}
 }
 
-var standaloneURL = regexp.MustCompile(`^https://github\.com/([a-z0-9-]+)/([a-z0-9_.-]+)/pull/([1-9][0-9]*)/?$`)
 var commitID = regexp.MustCompile(`^[a-f0-9]{40}$`)
 
 func standaloneRef(raw string) (ports.SCMPRRef, error) {
-	parts := standaloneURL.FindStringSubmatch(strings.ToLower(strings.TrimSpace(raw)))
-	if len(parts) == 0 || parts[2] == "." || parts[2] == ".." {
-		return ports.SCMPRRef{}, fmt.Errorf("%w: expected https://github.com/owner/repo/pull/number", ErrInvalid)
-	}
-	n, err := strconv.Atoi(parts[3])
+	ref, err := domain.ParseStandaloneReviewURL(raw)
 	if err != nil {
-		return ports.SCMPRRef{}, fmt.Errorf("%w: invalid PR number", ErrInvalid)
+		return ports.SCMPRRef{}, fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
-	return reviewRequestRef(domain.PullRequest{URL: strings.TrimSuffix(parts[0], "/"), Number: n, Repo: parts[1] + "/" + parts[2]})
+	return reviewRequestRef(domain.PullRequest{URL: ref.URL, Number: ref.Number, Repo: ref.Repository})
+}
+
+// The ordinary standalone path can have a stricter SCM route than the shared
+// worker/pilot publisher. Existing injected test and legacy wiring use s.publisher.
+func (s *Service) standalonePublisher() ports.SCMReviewPublisher {
+	if s.standalone != nil && s.standalone.publisher != nil {
+		return s.standalone.publisher
+	}
+	return s.publisher
+}
+
+func standaloneSettingsMatch(job domain.StandaloneReview, cfg domain.AgentConfig) bool {
+	return job.Model == cfg.Model && job.Effort == cfg.Effort
 }
 
 func (q *standaloneQueue) target(ctx context.Context, ref ports.SCMPRRef) (ports.SCMPRObservation, error) {
@@ -127,17 +139,31 @@ func (s *Service) ListStandalone(ctx context.Context) ([]domain.StandaloneReview
 // expensive work. The daemon owns the data-dir lock, SQLite enforces uniqueness
 // across restarts. Re-requesting a saved verdict never invokes the model.
 func (s *Service) RequestStandalone(ctx context.Context, raw string) (domain.StandaloneReview, error) {
+	return s.RequestStandaloneWithProject(ctx, raw, "")
+}
+
+// RequestStandaloneWithProject selects preferences, never a project workspace or an ownership claim.
+func (s *Service) RequestStandaloneWithProject(ctx context.Context, raw, projectID string) (domain.StandaloneReview, error) {
 	var job domain.StandaloneReview
 	ref, err := standaloneRef(raw)
 	if err != nil {
 		return job, err
 	}
-	if s.independent != nil && strings.HasPrefix(ref.URL, "https://github.com/"+bot.PilotRepository+"/pull/") {
-		return s.BotCommand(ctx, raw, bot.Review)
+	if strings.HasPrefix(ref.URL, "https://github.com/"+bot.PilotRepository+"/pull/") {
+		if projectID != "" {
+			return job, fmt.Errorf("%w: independent pilot reviews do not accept project settings overrides", ErrInvalid)
+		}
+		if s.independent != nil {
+			return s.BotCommand(ctx, raw, bot.Review)
+		}
 	}
 	q := s.standalone
-	if q == nil || s.engine == nil || s.publisher == nil {
+	if q == nil || s.engine == nil || s.standalonePublisher() == nil {
 		return job, fmt.Errorf("%w: standalone reviewer unavailable", ErrInvalid)
+	}
+	cfg, err := q.standaloneSettings(ctx, ref, projectID)
+	if err != nil {
+		return job, err
 	}
 	pr, err := q.target(ctx, ref)
 	if err != nil {
@@ -149,6 +175,13 @@ func (s *Service) RequestStandalone(ctx context.Context, raw string) (domain.Sta
 	snapshot, err := s.ListStandalone(ctx)
 	if err != nil {
 		return job, err
+	}
+	for _, old := range snapshot {
+		if old.Run.PRURL == ref.URL && old.Run.TargetSHA == pr.HeadSHA && old.BaseSHA == pr.BaseSHA {
+			if (old.BotScope != "" && projectID != "") || (old.BotScope == "" && !standaloneSettingsMatch(old, cfg)) {
+				return job, fmt.Errorf("%w: this revision already has a review with different settings; inspect the saved job", ErrInvalid)
+			}
+		}
 	}
 	if !slices.ContainsFunc(snapshot, func(old domain.StandaloneReview) bool {
 		return old.Run.PRURL == ref.URL && old.Run.TargetSHA == pr.HeadSHA && old.BaseSHA == pr.BaseSHA &&
@@ -165,16 +198,28 @@ func (s *Service) RequestStandalone(ctx context.Context, raw string) (domain.Sta
 		return job, err
 	}
 	for _, old := range jobs {
+		if old.Run.PRURL == ref.URL && old.Run.TargetSHA == pr.HeadSHA && old.BaseSHA == pr.BaseSHA &&
+			((old.BotScope != "" && projectID != "") || (old.BotScope == "" && !standaloneSettingsMatch(old, cfg))) {
+			return job, fmt.Errorf("%w: this revision already has a review with different settings; inspect the saved job", ErrInvalid)
+		}
+	}
+	for _, old := range jobs {
 		if old.Run.PRURL != ref.URL {
 			continue
 		}
 		if old.BotScope != "" {
 			if old.Run.TargetSHA == pr.HeadSHA && old.BaseSHA == pr.BaseSHA {
+				if projectID != "" {
+					return job, fmt.Errorf("%w: independent pilot reviews do not accept project settings overrides", ErrInvalid)
+				}
 				return old, nil
 			}
 			continue
 		}
 		if old.Run.TargetSHA == pr.HeadSHA && old.BaseSHA == pr.BaseSHA {
+			if !standaloneSettingsMatch(old, cfg) {
+				return job, fmt.Errorf("%w: this revision already has a review with different settings; inspect the saved job", ErrInvalid)
+			}
 			job = old
 		} else if q.active[old.Run.ID] == nil && old.Phase != "superseded" {
 			old.Phase = "superseded"
@@ -191,7 +236,7 @@ func (s *Service) RequestStandalone(ctx context.Context, raw string) (domain.Sta
 		return job, q.store.SaveStandaloneReview(ctx, job)
 	}
 	if job.Run.ID == "" {
-		job = domain.StandaloneReview{BaseSHA: pr.BaseSHA, Routing: "not required", Run: domain.ReviewRun{
+		job = domain.StandaloneReview{Model: cfg.Model, Effort: cfg.Effort, BaseSHA: pr.BaseSHA, Routing: "not required", Run: domain.ReviewRun{
 			ID: uuid.NewString(), PRURL: ref.URL, TargetSHA: pr.HeadSHA, Harness: domain.ReviewerClaudeCode, TriggerSource: domain.ReviewTriggerManual, CreatedAt: time.Now().UTC(), PublishState: domain.ReviewPublishPending}}
 	}
 	job.Phase = "queued"
@@ -374,7 +419,7 @@ func (s *Service) executeStandalone(ctx context.Context, ref ports.SCMPRRef, j *
 	if err := q.store.SaveStandaloneReview(ctx, *j); err != nil {
 		return err
 	}
-	result, err := s.publisher.PublishReview(ctx, ports.SCMReviewPublishRequest{
+	result, err := s.standalonePublisher().PublishReview(ctx, ports.SCMReviewPublishRequest{
 		PR: ref, Body: body, ConversationComment: true,
 	})
 	if publishOutcomeUnknown(err) || (err == nil && result.CommentID == "") {
@@ -410,7 +455,7 @@ func recordStandaloneComment(job *domain.StandaloneReview, id string) {
 
 func (s *Service) reconcileStandalone(ctx context.Context, ref ports.SCMPRRef, job *domain.StandaloneReview, body string) error {
 	job.Run.PublishState = domain.ReviewPublishUncertain
-	finder, ok := s.publisher.(ports.SCMReviewPublicationFinder)
+	finder, ok := s.standalonePublisher().(ports.SCMReviewPublicationFinder)
 	if !ok {
 		return fmt.Errorf("publication lookup unavailable; check the PR before retrying")
 	}

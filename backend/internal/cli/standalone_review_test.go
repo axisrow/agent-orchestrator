@@ -576,3 +576,69 @@ func TestStandaloneReviewGitCredentialDiscovery(t *testing.T) {
 		t.Fatal("reviewer discovered local Git credentials")
 	}
 }
+
+// The explicit project path must never degrade to the ordinary request on an old daemon.
+func TestStandaloneReviewExplicitProjectRoute(t *testing.T) {
+	const ref = "https://github.com/o/r/pull/42"
+	for _, tc := range []struct {
+		name      string
+		args      []string
+		status    int
+		wantPath  string
+		wantBody  map[string]string
+		wantError string
+	}{
+		{"standalone project", []string{"review", "standalone", ref, "--project", "match"}, http.StatusOK, "/api/v1/reviews/standalone/project", map[string]string{"prUrl": ref, "projectId": "match"}, ""},
+		{"pr mode project", []string{"review", "pr", ref, "--mode", "standalone", "--project", "match"}, http.StatusOK, "/api/v1/reviews/standalone/project", map[string]string{"prUrl": ref, "projectId": "match"}, ""},
+		{"old daemon refuses new path", []string{"review", "standalone", ref, "--project", "match"}, http.StatusNotFound, "/api/v1/reviews/standalone/project", map[string]string{"prUrl": ref, "projectId": "match"}, "update AO"},
+		{"no ambient project", []string{"review", "standalone", ref}, http.StatusOK, "/api/v1/reviews/standalone", map[string]string{"prUrl": ref}, ""},
+		{"list with project", []string{"review", "standalone", "--project", "match"}, 0, "", nil, "requires a PR URL"},
+		{"empty explicit project", []string{"review", "standalone", ref, "--project="}, 0, "", nil, "explicit, nonempty"},
+		{"bot with project", []string{"review", "standalone", ref, "--bot", "review", "--project", "match"}, 0, "", nil, "cannot override an AO Mate command"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := setReviewEnv(t)
+			t.Setenv("AO_PROJECT_ID", "ambient-unrelated")
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost && r.URL.Path == "/internal/telemetry/cli-invoked" {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				calls.Add(1)
+				if r.Method != http.MethodPost || r.URL.Path != tc.wantPath {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				}
+				var got map[string]string
+				if err := json.NewDecoder(r.Body).Decode(&got); err != nil || len(got) != len(tc.wantBody) {
+					t.Errorf("invalid request body: %v %v", got, err)
+				}
+				for key, value := range tc.wantBody {
+					if got[key] != value {
+						t.Errorf("wrong %s: %q", key, got[key])
+					}
+				}
+				w.Header().Set("Content-Type", "application/json")
+				status := tc.status
+				if status == 0 {
+					status = http.StatusInternalServerError
+				}
+				w.WriteHeader(status)
+				fmt.Fprint(w, `{"jobs":[]}`)
+			}))
+			defer srv.Close()
+			writeRunFileFor(t, cfg, srv)
+			_, _, err := executeCLI(t, aliveDeps(), tc.args...)
+			if tc.wantError == "" && err != nil || tc.wantError != "" && (err == nil || !strings.Contains(err.Error(), tc.wantError)) {
+				t.Fatalf("unexpected result: %v", err)
+			}
+			wantCalls := int32(0)
+			if tc.wantPath != "" {
+				wantCalls = 1
+			}
+			if calls.Load() != wantCalls {
+				t.Fatalf("calls=%d, want %d", calls.Load(), wantCalls)
+			}
+		})
+	}
+}

@@ -22,6 +22,7 @@ import { CreateProjectFlow } from "./CreateProjectFlow";
 import { DaemonStartupLoader } from "./DaemonStartupLoader";
 import { MigrationSection } from "./MigrationSection";
 import { GitHubOnboardingNotice } from "./GitHubOnboardingNotice";
+import { StandaloneReviews } from "./StandaloneReviews";
 import { NAV_ROW_HIGHLIGHT_HOST_CLASS, NavRowHighlight } from "./NavRowHighlight";
 import { Badge } from "./ui/badge";
 
@@ -268,6 +269,8 @@ export function HomePage() {
 							</div>
 						)}
 					</section>
+
+					<StandaloneReviews />
 
 					{!aoBridge.launch?.superAO ? <GitHubOnboardingNotice /> : !showOnboarding && (
 						<div className="space-y-3 px-3">

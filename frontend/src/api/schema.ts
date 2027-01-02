@@ -2201,6 +2201,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/reviews/standalone/project": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Request an independent PR review with explicit project settings */
+        post: operations["requestStandaloneProjectReview"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/reviews/standalone/submit": {
         parameters: {
             query?: never;
@@ -7665,14 +7682,20 @@ export interface components {
             paths: string[];
             sessionId: string;
         };
+        StandaloneProjectReviewInput: {
+            prUrl: string;
+            projectId: string;
+        };
         StandaloneReview: {
             baseSha: string;
             botCoverage?: string;
             botMode?: string;
             botModel?: string;
             botScope?: string;
+            effort?: string;
             githubCommentId?: string;
             githubCommentUrl?: string;
+            model?: string;
             phase: string;
             problem?: string;
             routing: string;
@@ -7688,6 +7711,7 @@ export interface components {
             /** @description Supported host and sandbox setting. The daemon verifies isolation before queuing and again at launch. */
             isolatedLaunchConfigured: boolean;
             jobs: components["schemas"]["StandaloneReview"][];
+            projectSettingsSupported?: boolean;
         };
         StandaloneSubmitInput: {
             body: string;
@@ -15859,6 +15883,57 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["StandaloneReviewInput"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StandaloneReviewsResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    requestStandaloneProjectReview: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StandaloneProjectReviewInput"];
             };
         };
         responses: {

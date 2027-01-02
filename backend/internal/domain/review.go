@@ -250,6 +250,8 @@ type StandaloneReview struct {
 	// The store persists them privately, outside the public queue.
 	HandleID    string    `json:"-"`
 	LaunchID    string    `json:"-"`
+	Model       string    `json:"model,omitempty"`  // Selected preference; empty uses native defaults.
+	Effort      string    `json:"effort,omitempty"` // Selected preference; empty uses native defaults.
 	BotMode     string    `json:"botMode,omitempty"`
 	BotModel    string    `json:"botModel,omitempty"`
 	BotCoverage string    `json:"botCoverage,omitempty"`

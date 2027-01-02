@@ -3048,6 +3048,8 @@
 	"shell.openOverview": "Ouvrir la vue d’ensemble",
 	"overview.standalone": "Revues de PR indépendantes",
 	"overview.reviewHostRequired": "Les revues indépendantes nécessitent AO sur Debian Linux amd64 avec bubblewrap activé. Sur Mac, sélectionnez un hôte HTTPS connecté.",
+	"overview.reviewProject": "Utiliser les paramètres de revue du projet correspondant par ID (facultatif)",
+	"overview.reviewProjectPilot": "Effacez le projet pour utiliser AO Mate.",
 	"overview.reviewUrl": "URL de la PR GitHub",
 	"overview.botDisabled": "Désactivé",
 	"overview.botAuto": "Automatique",

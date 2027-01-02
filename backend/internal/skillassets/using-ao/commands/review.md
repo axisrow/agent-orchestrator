@@ -87,6 +87,7 @@ The review loop can be inspected, submitted, cancelled, or triggered again.
 ```bash
 ao review standalone https://github.com/acme/widgets/pull/42
 ao review standalone --json
+ao review standalone https://github.com/acme/widgets/pull/42 --project PROJECT_ID
 ```
 
 With a full GitHub URL, this requests one independent review. The AO daemon
@@ -94,7 +95,15 @@ posts the verdict, summary, findings and both commit SHAs in one ordinary PR
 conversation comment, including on your own PRs. This does not submit a formal
 GitHub approval or change request. Use `ao review pr <url> --mode standalone`
 for the same behavior.
-Omit the URL to see saved jobs, or expand **Standalone PR reviews** in Overview.
+Omit the URL to see saved jobs, or expand **Standalone PR reviews** in Home or Overview.
+The daemon may read model and effort preferences from its local
+`review-defaults.json`. To explicitly use the reviewer preferences of an already
+registered active project matching the PR repository, pass `--project PROJECT_ID`
+(or the optional project field in the review form). This copies model/effort only;
+it does not use a project checkout, credentials, permissions, sessions, or create
+a project. An explicit override is not supported for AO Mate pilot commands.
+A daemon without the project-specific request route refuses rather than silently
+using defaults.
 AO launches its regular read-only Claude Code reviewer with the existing
 Z.AI Coding Plan sign-in. No project, worker, or additional key
 is required. Only request reviews for repositories authorized for this provider.

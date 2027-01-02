@@ -2992,6 +2992,8 @@
 	"shell.openOverview": "打开总览",
 	"overview.standalone": "独立 PR 审查",
 	"overview.reviewHostRequired": "独立审查需要在 Debian Linux amd64 上运行 AO 并启用 bubblewrap。在 Mac 上请选择已连接的 HTTPS 主机。",
+	"overview.reviewProject": "使用匹配项目 ID 的评审设置（可选）",
+	"overview.reviewProjectPilot": "清除项目设置后即可使用 AO Mate。",
 	"overview.reviewUrl": "GitHub PR 链接",
 	"overview.botDisabled": "已停用",
 	"overview.botAuto": "自动",

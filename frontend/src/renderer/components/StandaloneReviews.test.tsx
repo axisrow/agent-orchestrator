@@ -46,12 +46,12 @@ it("sends just the URL to the selected secure host and never falls back after di
 	expect(screen.queryByText("Plain HTTP")).toBeNull();
 	await userEvent.click(await screen.findByText("Review box"));
 	expect(await screen.findByText(/base.*head.*remote-run/)).toBeTruthy();
-	fireEvent.change(screen.getByRole("textbox"), { target: { value: prUrl } });
+	fireEvent.change(screen.getByLabelText("GitHub pull request URL"), { target: { value: prUrl } });
 	await userEvent.click(screen.getByRole("button", { name: "Review and comment" }));
 	await waitFor(() => expect(posts).toEqual([{ prUrl }]));
 	await act(async () => { await disconnectHost("https://box.test"); });
 	expect(screen.getByRole("alert")).toHaveTextContent("Host is offline");
-	expect(screen.queryByRole("textbox")).toBeNull();
+	expect(screen.queryByLabelText("GitHub pull request URL")).toBeNull();
 	expect(screen.queryByText(/remote-run/)).toBeNull();
 	expect(api.GET).toHaveBeenCalledTimes(1);
 	expect(api.POST).not.toHaveBeenCalled();
@@ -62,7 +62,7 @@ it("blocks review requests to older daemons even on form submit", async () => {
 	render(<QueryClientProvider client={new QueryClient()}><StandaloneReviews /></QueryClientProvider>);
 	await userEvent.click(screen.getByText("Standalone PR reviews"));
 	expect(await screen.findByRole("alert")).toHaveTextContent("Update AO");
-	const input = screen.getByRole("textbox");
+	const input = screen.getByLabelText("GitHub pull request URL");
 	fireEvent.change(input, { target: { value: "https://github.com/o/r/pull/42" } });
 	fireEvent.submit(input.closest("form")!);
 	expect(api.POST).not.toHaveBeenCalled();
@@ -73,7 +73,7 @@ it("rechecks isolation before sending the URL after a daemon change", async () =
 		.mockResolvedValue({ data: { jobs: [] } });
 	render(<QueryClientProvider client={new QueryClient()}><StandaloneReviews /></QueryClientProvider>);
 	await userEvent.click(screen.getByText("Standalone PR reviews"));
-	fireEvent.change(screen.getByRole("textbox"), { target: { value: "https://github.com/o/r/pull/42" } });
+	fireEvent.change(screen.getByLabelText("GitHub pull request URL"), { target: { value: "https://github.com/o/r/pull/42" } });
 	const button = screen.getByRole("button", { name: "Review and comment" });
 	await waitFor(() => expect(button).toBeEnabled());
 	await userEvent.click(button);
@@ -96,7 +96,7 @@ it("submits only the PR URL and separates internal approval from a GitHub commen
 	expect(screen.getByText(/base1.*head1.*run1/)).toBeTruthy();
 	expect(screen.getByText(/blocked: verify original thread/)).toBeTruthy();
 	expect(screen.getByText(/a.go:4.*handle error/)).toBeTruthy();
-	fireEvent.change(screen.getByRole("textbox"), { target: { value: prUrl } });
+	fireEvent.change(screen.getByLabelText("GitHub pull request URL"), { target: { value: prUrl } });
 	fireEvent.click(screen.getByRole("button", { name: "Review and comment" }));
 	await waitFor(() => expect(api.POST).toHaveBeenCalledWith("/api/v1/reviews/standalone", { body: { prUrl }, redirect: "error" }));
 	expect(api.POST).toHaveBeenCalledTimes(1);
@@ -107,7 +107,7 @@ it("shows sign-in guidance when the daemon rejects a request", async () => {
 	api.POST.mockResolvedValue({ error: "GitHub sign-in required. Run gh auth login." });
 	render(<QueryClientProvider client={new QueryClient()}><StandaloneReviews /></QueryClientProvider>);
 	fireEvent.click(screen.getByText("Standalone PR reviews"));
-	fireEvent.change(await screen.findByRole("textbox"), { target: { value: "https://github.com/o/r/pull/42" } });
+	fireEvent.change(await screen.findByLabelText("GitHub pull request URL"), { target: { value: "https://github.com/o/r/pull/42" } });
 	await waitFor(() => expect(screen.getByRole("button", { name: "Review and comment" })).toBeEnabled());
 	fireEvent.click(screen.getByRole("button", { name: "Review and comment" }));
 	expect((await screen.findByRole("alert")).textContent).toContain("gh auth login");
@@ -132,7 +132,7 @@ it("sends @aomate full review only for the opted-in PR and shows shadow mode", a
 	await screen.findByText(/Local results only/);
 	expect(screen.getByText(/AO Mate · axisrow/)).toBeTruthy();
 	expect(screen.queryByText("@aomate full review")).toBeNull();
-	fireEvent.change(screen.getByRole("textbox"), { target: { value: prUrl } });
+	fireEvent.change(screen.getByLabelText("GitHub pull request URL"), { target: { value: prUrl } });
 	expect(screen.queryByText("@ao review")).toBeNull();
 	for (const command of ["review", "pause", "resume"]) expect(screen.getByText(`@aomate ${command}`)).toBeTruthy();
 	fireEvent.click(screen.getByText("@aomate full review"));
@@ -184,9 +184,75 @@ it.each(["missing", "disabled", "publishing", "unconfined"])(
 		render(<QueryClientProvider client={new QueryClient()}><StandaloneReviews /></QueryClientProvider>);
 		fireEvent.click(screen.getByText("Standalone PR reviews"));
 		await screen.findByText(/Local results only/);
-		fireEvent.change(screen.getByRole("textbox"), { target: { value: `https://github.com/${repository}/pull/42` } });
+		fireEvent.change(screen.getByLabelText("GitHub pull request URL"), { target: { value: `https://github.com/${repository}/pull/42` } });
 		fireEvent.click(screen.getByRole("button", { name: "@aomate review" }));
 		expect(await screen.findByRole("alert")).toHaveTextContent(state === "unconfined" ? "Debian" : "Review settings changed");
 		expect(api.POST).not.toHaveBeenCalled();
 	},
 );
+
+it("requests explicit project settings only through the dedicated selected-host route", async () => {
+	const prUrl = "https://github.com/o/r/pull/42";
+	api.GET.mockResolvedValue({ data: { isolatedLaunchConfigured: true, projectSettingsSupported: true, jobs: [
+		{ phase: "complete", baseSha: "base", model: "model-fixture", effort: "low", run: { id: "run", prUrl, targetSha: "head" } },
+	] } });
+	api.POST.mockResolvedValue({ data: {} });
+	render(<QueryClientProvider client={new QueryClient()}><StandaloneReviews /></QueryClientProvider>);
+	fireEvent.click(screen.getByText("Standalone PR reviews"));
+	expect(await screen.findByText(/model-fixture.*low/)).toBeTruthy();
+	fireEvent.click(screen.getByText(/Use reviewer settings/));
+	fireEvent.change(screen.getByLabelText(/Use reviewer settings/), { target: { value: "matching" } });
+	fireEvent.change(screen.getByLabelText("GitHub pull request URL"), { target: { value: prUrl } });
+	fireEvent.click(screen.getByRole("button", { name: "Review and comment" }));
+	await waitFor(() => expect(api.POST).toHaveBeenCalledExactlyOnceWith("/api/v1/reviews/standalone/project", { body: { prUrl, projectId: "matching" }, redirect: "error" }));
+	await waitFor(() => expect(screen.getByLabelText(/Use reviewer settings/)).toHaveValue(""));
+});
+
+it("never silently drops an explicit project when the daemon loses support", async () => {
+	api.GET.mockResolvedValueOnce({ data: { isolatedLaunchConfigured: true, projectSettingsSupported: true, jobs: [] } })
+		.mockResolvedValue({ data: { isolatedLaunchConfigured: true, jobs: [] } });
+	render(<QueryClientProvider client={new QueryClient()}><StandaloneReviews /></QueryClientProvider>);
+	fireEvent.click(screen.getByText("Standalone PR reviews"));
+	fireEvent.click(await screen.findByText(/Use reviewer settings/));
+	fireEvent.change(screen.getByLabelText(/Use reviewer settings/), { target: { value: "matching" } });
+	fireEvent.change(screen.getByLabelText("GitHub pull request URL"), { target: { value: "https://github.com/o/r/pull/42" } });
+	fireEvent.click(screen.getByRole("button", { name: "Review and comment" }));
+	expect(await screen.findByRole("alert")).toHaveTextContent("Update AO");
+	expect(api.POST).not.toHaveBeenCalled();
+	expect(screen.getByLabelText(/Use reviewer settings/)).toHaveValue("matching");
+});
+
+it("does not retry the ordinary endpoint if the explicit route disappears after the capability check", async () => {
+	const prUrl = "https://github.com/o/r/pull/42";
+	api.GET.mockResolvedValue({ data: { isolatedLaunchConfigured: true, projectSettingsSupported: true, jobs: [] } });
+	api.POST.mockResolvedValue({ error: "404 fixture" });
+	render(<QueryClientProvider client={new QueryClient()}><StandaloneReviews /></QueryClientProvider>);
+	fireEvent.click(screen.getByText("Standalone PR reviews"));
+	fireEvent.click(await screen.findByText(/Use reviewer settings/));
+	fireEvent.change(screen.getByLabelText(/Use reviewer settings/), { target: { value: "matching" } });
+	fireEvent.change(screen.getByLabelText("GitHub pull request URL"), { target: { value: prUrl } });
+	fireEvent.click(screen.getByRole("button", { name: "Review and comment" }));
+	expect(await screen.findByRole("alert")).toHaveTextContent("404 fixture");
+	expect(api.POST).toHaveBeenCalledExactlyOnceWith("/api/v1/reviews/standalone/project", { body: { prUrl, projectId: "matching" }, redirect: "error" });
+});
+
+it("requires clearing the explicit project before an AO Mate pilot command", async () => {
+	const bot = { enabled: true, repository: "axisrow/agent-orchestrator", automatic: false, publish: false };
+	api.GET.mockResolvedValue({ data: { isolatedLaunchConfigured: true, projectSettingsSupported: true, bot, jobs: [] } });
+	api.POST.mockResolvedValue({ data: {} });
+	render(<QueryClientProvider client={new QueryClient()}><StandaloneReviews /></QueryClientProvider>);
+	fireEvent.click(screen.getByText("Standalone PR reviews"));
+	fireEvent.click(await screen.findByText(/Use reviewer settings/));
+	fireEvent.change(screen.getByLabelText(/Use reviewer settings/), { target: { value: "matching" } });
+	const prUrl = "https://github.com/axisrow/agent-orchestrator/pull/42";
+	fireEvent.change(screen.getByLabelText("GitHub pull request URL"), { target: { value: prUrl } });
+	const button = screen.getByRole("button", { name: "@aomate review" });
+	expect(button).toBeDisabled();
+	expect(screen.getByRole("alert")).toHaveTextContent("Clear the project");
+	fireEvent.submit(button.closest("form")!);
+	expect(api.POST).not.toHaveBeenCalled();
+	fireEvent.change(screen.getByLabelText(/Use reviewer settings/), { target: { value: "" } });
+	expect(button).toBeEnabled();
+	fireEvent.click(button);
+	await waitFor(() => expect(api.POST).toHaveBeenCalledExactlyOnceWith("/api/v1/reviews/standalone", { body: { prUrl, botCommand: "review" }, redirect: "error" }));
+});

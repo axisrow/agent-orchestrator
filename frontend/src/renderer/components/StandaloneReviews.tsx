@@ -15,6 +15,7 @@ const commands = ["review", "full review", "pause", "resume"] as const;
 const commandLabel = (cmd: (typeof commands)[number]) => `@aomate ${cmd}`;
 type BotCommand = (typeof commands)[number] | "cancel" | "reconcile" | "retry delivery";
 const path = "/api/v1/reviews/standalone";
+const projectPath = "/api/v1/reviews/standalone/project";
 
 function matchesPilot(url: string, repository?: string) {
 	return !!repository && url.trim().toLowerCase().startsWith(`https://github.com/${repository}/pull/`);
@@ -63,6 +64,7 @@ function HostQueue({ host }: { host: HostId }) {
 	const { t } = useTranslation();
 	const client = useQueryClient();
 	const [url, setUrl] = useState("");
+	const [projectId, setProjectId] = useState("");
 	const queryKey = [path, host];
 	const api = () => {
 		if (host !== LOCAL_HOST && !secureHost(host)) throw new Error(t("remote.hostOffline"));
@@ -81,7 +83,7 @@ function HostQueue({ host }: { host: HostId }) {
 	});
 	const ready = !jobs.error && jobs.data?.isolatedLaunchConfigured === true;
 	const submit = useMutation({
-		mutationFn: async ({ prUrl, botCommand }: { prUrl: string; botCommand?: BotCommand }) => {
+		mutationFn: async ({ prUrl, botCommand, projectId }: { prUrl: string; botCommand?: BotCommand; projectId?: string }) => {
 			// A cached queue may predate a reconnect or a daemon downgrade.
 			const target = api();
 			const latest = await readQueue(target);
@@ -98,18 +100,28 @@ function HostQueue({ host }: { host: HostId }) {
 				void client.invalidateQueries({ queryKey });
 				throw new Error(t("overview.botPolicyChanged"));
 			}
-			const body = botCommand ? { prUrl, botCommand } : { prUrl };
-			const { error } = await target.POST(path, { body, redirect: "error" });
+			// Project settings are an explicit capability, never an ignored field
+			// on an older daemon. The separate path refuses a downgrade even
+			// between this check and the POST.
+			if (projectId && (botCommand || matchesPilot(prUrl, current?.repository))) throw new Error(t("overview.reviewProjectPilot"));
+			if (projectId && latest.projectSettingsSupported !== true) throw new Error(t("remote.hostIncompatible"));
+			const { error } = projectId
+				? await target.POST(projectPath, { body: { prUrl, projectId }, redirect: "error" })
+				: await target.POST(path, { body: botCommand ? { prUrl, botCommand } : { prUrl }, redirect: "error" });
 			if (error) throw error;
 		},
 		onSuccess: () => {
 			setUrl("");
+			setProjectId("");
 			void client.invalidateQueries({ queryKey });
 		},
 	});
 	const problem = submit.error ?? jobs.error;
 	const bot = jobs.data?.bot;
 	const isPilot = matchesPilot(url, bot?.repository);
+	const explicitProject = projectId.trim();
+	const projectSupported = jobs.data?.projectSettingsSupported === true;
+	const blockedProject = !!explicitProject && (isPilot || !projectSupported);
 	const action = (prUrl: string, botCommand: BotCommand, label: string) => (
 		<Button
 			key={botCommand}
@@ -149,13 +161,14 @@ function HostQueue({ host }: { host: HostId }) {
 				className="flex flex-wrap items-center gap-2"
 				onSubmit={(event) => {
 					event.preventDefault();
-					if (ready && url.trim() && !submit.isPending && (!isPilot || bot?.enabled))
-						submit.mutate({ prUrl: url.trim(), botCommand: isPilot ? "review" : undefined });
+					if (ready && url.trim() && !submit.isPending && !blockedProject && (!isPilot || bot?.enabled))
+						submit.mutate({ prUrl: url.trim(), botCommand: isPilot ? "review" : undefined, ...(explicitProject ? { projectId: explicitProject } : {}) });
 				}}
 			>
 				<Input
 					type="url"
 					required
+					disabled={submit.isPending}
 					aria-label={t("overview.reviewUrl")}
 					placeholder={t("overview.reviewUrl")}
 					value={url}
@@ -164,11 +177,17 @@ function HostQueue({ host }: { host: HostId }) {
 				<Button
 					size="sm"
 					type="submit"
-					disabled={!ready || !url.trim() || submit.isPending || (isPilot && !bot?.enabled)}
+					disabled={!ready || !url.trim() || submit.isPending || blockedProject || (isPilot && !bot?.enabled)}
 				>
 					{isPilot ? commandLabel("review") : t("overview.requestReview")}
 				</Button>
-				{isPilot && bot?.enabled && commands.slice(1).map((cmd) => action(url.trim(), cmd, commandLabel(cmd)))}
+				{isPilot && bot?.enabled && !blockedProject && commands.slice(1).map((cmd) => action(url.trim(), cmd, commandLabel(cmd)))}
+				{((projectSupported && !isPilot) || explicitProject) && <details className="w-full order-last">
+					<summary className="cursor-pointer text-xs text-muted-foreground">{t("overview.reviewProject")}</summary>
+					<Input className="mt-1" disabled={submit.isPending} aria-label={t("overview.reviewProject")}
+						value={projectId} onChange={(event) => setProjectId(event.target.value)} />
+					{blockedProject && <p role="alert" className="text-error text-xs">{t(isPilot ? "overview.reviewProjectPilot" : "remote.hostIncompatible")}</p>}
+				</details>}
 			</form>
 			{!problem && jobs.isSuccess && !ready && <p role="alert" className="text-error">
 				{t(jobs.data?.isolatedLaunchConfigured === false ? "overview.reviewHostRequired" : "remote.hostIncompatible")}
@@ -178,10 +197,10 @@ function HostQueue({ host }: { host: HostId }) {
 					{apiErrorMessage(problem)}
 				</p>
 			)}
-			{jobs.data?.jobs?.map(({ run, phase, baseSha, routing, problem, githubCommentId, githubCommentUrl, botMode, botModel, botCoverage, botScope }) => (
+			{jobs.data?.jobs?.map(({ run, phase, baseSha, routing, problem, model, effort, githubCommentId, githubCommentUrl, botMode, botModel, botCoverage, botScope }) => (
 				<article key={run.id} className="space-y-1 break-words rounded-md border border-border p-3 text-xs">
 					<p className="font-medium">
-						{run.prUrl} · {phase}
+						{run.prUrl} · {phase}{!botScope && model && ` · ${model}`}{!botScope && effort && ` · ${effort}`}
 					</p>
 					{botScope && (
 						<p>{botName} · {[botMode, run.harness, botModel, botCoverage].filter(Boolean).join(" · ")}</p>

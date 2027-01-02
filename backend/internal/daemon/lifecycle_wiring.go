@@ -21,6 +21,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/container/dockerreap"
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/reviewer"
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/runtime/runtimeselect"
+	scmgithub "github.com/aoagents/agent-orchestrator/backend/internal/adapters/scm/github"
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/workspace/gitworktree"
 	workspacerouter "github.com/aoagents/agent-orchestrator/backend/internal/adapters/workspace/router"
 	scratchworkspace "github.com/aoagents/agent-orchestrator/backend/internal/adapters/workspace/scratch"
@@ -507,8 +508,23 @@ func startSession(ctx context.Context, cfg config.Config, hostID string, endpoin
 		if err != nil || capacity < 1 {
 			capacity = 2
 		}
+		proxySource, _ := defaults.(scmProxySource)
+		route := scmCheckoutProxy(proxySource)
+		// Isolate this review's SCM policy from the existing worker and pilot
+		// providers: the same configured route on Git and API requests, no
+		// invalid explicit proxy fallback. Leave the existing engine/queue intact.
+		var source ports.SCMReviewSource
+		var publisher ports.SCMReviewPublisher
+		if gh, err := newGitHubSCMProvider(log, newSCMHTTPClientWithProxy(route)); err == nil {
+			source, publisher = gh, gh
+		} else {
+			log.Warn("standalone review SCM provider unavailable")
+		}
 		reviewOpts = append(reviewOpts,
-			reviewsvc.WithStandalone(ctx, store, scmProvider, cfg.DataDir, min(capacity, 32)),
+			reviewsvc.WithStandalone(ctx, store, scmgithub.CheckoutSource{
+				SCMReviewSource: source, Tokens: githubTokens(), DataDir: cfg.DataDir, Logger: log,
+				Proxy: route,
+			}, cfg.DataDir, min(capacity, 32), publisher),
 			reviewsvc.WithReviewRequester(scmProvider),
 			reviewsvc.WithReviewResolver(scmProvider),
 			reviewsvc.WithReviewPublisher(scmProvider),

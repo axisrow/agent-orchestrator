@@ -2045,6 +2045,8 @@
 	"shell.openOverview": "Open overview",
 	"overview.standalone": "Standalone PR reviews",
 	"overview.reviewHostRequired": "Standalone reviews need AO on Debian Linux amd64 with bubblewrap enabled. On Mac, select a connected HTTPS host.",
+	"overview.reviewProject": "Use reviewer settings from a matching project ID (optional)",
+	"overview.reviewProjectPilot": "Clear the project to use AO Mate.",
 	"overview.reviewUrl": "GitHub pull request URL",
 	"overview.botDisabled": "Disabled",
 	"overview.botAuto": "Automatic",

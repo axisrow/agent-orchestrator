@@ -5867,6 +5867,43 @@ paths:
       summary: Request an independent PR review without a worker
       tags:
       - reviews
+  /api/v1/reviews/standalone/project:
+    post:
+      operationId: requestStandaloneProjectReview
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StandaloneProjectReviewInput'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandaloneReviewsResponse'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "422":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Unprocessable Entity
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Request an independent PR review with explicit project settings
+      tags:
+      - reviews
   /api/v1/reviews/standalone/submit:
     post:
       operationId: submitStandaloneReview
@@ -21377,6 +21414,16 @@ components:
       - sessionId
       - paths
       type: object
+    StandaloneProjectReviewInput:
+      properties:
+        prUrl:
+          type: string
+        projectId:
+          type: string
+      required:
+      - prUrl
+      - projectId
+      type: object
     StandaloneReview:
       properties:
         baseSha:
@@ -21389,9 +21436,13 @@ components:
           type: string
         botScope:
           type: string
+        effort:
+          type: string
         githubCommentId:
           type: string
         githubCommentUrl:
+          type: string
+        model:
           type: string
         phase:
           type: string
@@ -21436,6 +21487,8 @@ components:
           items:
             $ref: '#/components/schemas/StandaloneReview'
           type: array
+        projectSettingsSupported:
+          type: boolean
       required:
       - jobs
       - isolatedLaunchConfigured

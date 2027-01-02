@@ -118,6 +118,7 @@ func (c *ReviewsController) Register(r chi.Router) {
 	r.Post("/reviews/{reviewSessionID}/activity", c.activity)
 	r.Get("/reviews/standalone", c.standalone)
 	r.Post("/reviews/standalone", c.standalone)
+	r.Post("/reviews/standalone/project", c.standaloneWithProject)
 	r.Post("/reviews/standalone/submit", c.submitStandalone)
 	r.Get("/sessions/{sessionId}/reviews", c.list)
 	r.Post("/sessions/{sessionId}/reviews/trigger", c.trigger)
@@ -533,6 +534,12 @@ type StandaloneReviewInput struct {
 	PRURL      string `json:"prUrl"`
 }
 
+// StandaloneProjectReviewInput selects preferences from an explicit matching project.
+type StandaloneProjectReviewInput struct {
+	PRURL     string `json:"prUrl"`
+	ProjectID string `json:"projectId"`
+}
+
 // StandaloneSubmitInput binds a single result to an active reviewer launch.
 type StandaloneSubmitInput struct {
 	RunID    string                `json:"runId"`
@@ -570,6 +577,7 @@ type StandaloneReviewsResponse struct {
 	Bot                      *domain.ReviewBotStatus   `json:"bot,omitempty"`
 	Jobs                     []domain.StandaloneReview `json:"jobs"`
 	IsolatedLaunchConfigured bool                      `json:"isolatedLaunchConfigured" description:"Supported host and sandbox setting. The daemon verifies isolation before queuing and again at launch."`
+	ProjectSettingsSupported bool                      `json:"projectSettingsSupported,omitempty"`
 }
 
 func (c *ReviewsController) standalone(w http.ResponseWriter, r *http.Request) {
@@ -581,7 +589,10 @@ func (c *ReviewsController) standalone(w http.ResponseWriter, r *http.Request) {
 		apispec.NotImplemented(w, r, r.Method, "/api/v1/reviews/standalone")
 		return
 	}
-	out := StandaloneReviewsResponse{IsolatedLaunchConfigured: agentlaunch.StandaloneSandboxConfigured()}
+	_, projectSettings := c.Svc.(interface {
+		RequestStandaloneWithProject(context.Context, string, string) (domain.StandaloneReview, error)
+	})
+	out := StandaloneReviewsResponse{IsolatedLaunchConfigured: agentlaunch.StandaloneSandboxConfigured(), ProjectSettingsSupported: projectSettings}
 	var err error
 	if r.Method == http.MethodPost {
 		var in StandaloneReviewInput
@@ -617,6 +628,35 @@ func (c *ReviewsController) standalone(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeReviewError(w, r, err)
 		return
+	}
+	envelope.WriteJSON(w, http.StatusOK, out)
+}
+
+// A dedicated path makes explicit project settings fail closed on older daemons.
+func (c *ReviewsController) standaloneWithProject(w http.ResponseWriter, r *http.Request) {
+	svc, ok := c.Svc.(interface {
+		RequestStandaloneWithProject(context.Context, string, string) (domain.StandaloneReview, error)
+	})
+	if !ok {
+		apispec.NotImplemented(w, r, r.Method, "/api/v1/reviews/standalone/project")
+		return
+	}
+	var in StandaloneProjectReviewInput
+	if decodeJSONStrict(r, &in) != nil || strings.TrimSpace(in.PRURL) == "" || strings.TrimSpace(in.ProjectID) == "" || strings.TrimSpace(in.ProjectID) != in.ProjectID {
+		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_BODY", "An explicit project ID and PR URL are required", nil)
+		return
+	}
+	job, err := svc.RequestStandaloneWithProject(r.Context(), in.PRURL, in.ProjectID)
+	if err != nil {
+		writeReviewError(w, r, err)
+		return
+	}
+	out := StandaloneReviewsResponse{
+		Jobs: []domain.StandaloneReview{}, IsolatedLaunchConfigured: agentlaunch.StandaloneSandboxConfigured(),
+		ProjectSettingsSupported: true,
+	}
+	if job.Run.ID != "" {
+		out.Jobs = append(out.Jobs, job)
 	}
 	envelope.WriteJSON(w, http.StatusOK, out)
 }
