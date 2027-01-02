@@ -69,6 +69,8 @@ type LaunchConfig struct {
 	// prompt arguments. Desktop AO uses these for its Codex activity hooks;
 	// workers normally leave them empty.
 	ProviderArgs []string
+	// CodexNativeTrust leaves hook and project trust and default approvals to Codex.
+	CodexNativeTrust bool
 }
 
 // RestoreConfig contains the inputs needed to resume a native conversation.
@@ -87,6 +89,8 @@ type RestoreConfig struct {
 	AllowedTools     []string
 	DisallowedTools  []string
 	ProviderArgs     []string
+	// CodexNativeTrust leaves hook and project trust and default approvals to Codex.
+	CodexNativeTrust bool
 }
 
 // BuildLaunchCommand returns argv for a fresh interactive agent process.
@@ -289,8 +293,8 @@ func appendClaudeSystemPrompt(cmd []string, promptFile, prompt string) ([]string
 }
 
 func buildCodexLaunch(cfg LaunchConfig) []string {
-	cmd := codexBaseCommand(cfg.Binary, cfg.Permission, cfg.ProviderArgs)
-	cmd = appendCodexCommon(cmd, cfg.WorkspacePath, cfg.Model, cfg.SystemPromptFile, cfg.SystemPrompt)
+	cmd := append([]string{cfg.Binary}, codexBaseArgs(cfg.Permission, cfg.ProviderArgs, cfg.WorkspacePath, cfg.CodexNativeTrust)...)
+	cmd = appendCodexCommon(cmd, cfg.Model, cfg.SystemPromptFile, cfg.SystemPrompt)
 	if cfg.Prompt != "" {
 		cmd = append(cmd, "--", cfg.Prompt)
 	}
@@ -298,8 +302,8 @@ func buildCodexLaunch(cfg LaunchConfig) []string {
 }
 
 func buildCodexRestore(cfg RestoreConfig, identity string) []string {
-	cmd := append([]string{cfg.Binary, "resume"}, codexBaseArgs(cfg.Permission, cfg.ProviderArgs)...)
-	cmd = appendCodexCommon(cmd, cfg.WorkspacePath, cfg.Model, cfg.SystemPromptFile, cfg.SystemPrompt)
+	cmd := append([]string{cfg.Binary, "resume"}, codexBaseArgs(cfg.Permission, cfg.ProviderArgs, cfg.WorkspacePath, cfg.CodexNativeTrust)...)
+	cmd = appendCodexCommon(cmd, cfg.Model, cfg.SystemPromptFile, cfg.SystemPrompt)
 	cmd = append(cmd, identity)
 	if cfg.Prompt != "" {
 		cmd = append(cmd, "--", cfg.Prompt)
@@ -307,22 +311,27 @@ func buildCodexRestore(cfg RestoreConfig, identity string) []string {
 	return cmd
 }
 
-func codexBaseCommand(binary string, policy PermissionPolicy, providerArgs []string) []string {
-	return append([]string{binary}, codexBaseArgs(policy, providerArgs)...)
-}
-
-func codexBaseArgs(policy PermissionPolicy, providerArgs []string) []string {
+func codexBaseArgs(policy PermissionPolicy, providerArgs []string, workspace string, nativeTrust bool) []string {
 	args := []string{
 		"-c", "check_for_update_on_startup=false",
 		"-c", "notice.hide_rate_limit_model_nudge=true",
-		"--dangerously-bypass-hook-trust",
 	}
-	args = append(args, CodexPermissionArgs(policy)...)
-	return append(args, providerArgs...)
+	if !nativeTrust {
+		args = append(args, "--dangerously-bypass-hook-trust")
+	}
+	// Local sessions inherit Codex settings for absent or unrecognized policies.
+	// Keep the separate cloud worker contract unchanged.
+	if !nativeTrust || NormalizePermissionPolicy(policy) != PermissionDefault {
+		args = append(args, CodexPermissionArgs(policy)...)
+	}
+	args = append(args, providerArgs...)
+	if !nativeTrust {
+		args = append(args, CodexWorkspaceTrustArgs(workspace)...)
+	}
+	return args
 }
 
-func appendCodexCommon(cmd []string, workspace, model, promptFile, prompt string) []string {
-	cmd = append(cmd, CodexWorkspaceTrustArgs(workspace)...)
+func appendCodexCommon(cmd []string, model, promptFile, prompt string) []string {
 	if model = strings.TrimSpace(model); model != "" {
 		cmd = append(cmd, "--model", model)
 	}

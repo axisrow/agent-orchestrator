@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -21,7 +22,8 @@ import (
 )
 
 func TestProgressRoundTrip(t *testing.T) {
-	for _, scenario := range []string{"complete", "failed", "overdue", "tied", "late", "long", "rollback", "late-fail", "rollback-wait"} {
+	for _, scenario := range []string{"complete", "failed", "overdue", "verified-overdue", "tied", "late", "long", "rollback", "late-fail", "rollback-wait",
+		"notice-fail", "notice-final", "wait-fail", "wait-final"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := context.Background()
 			cfg := setConfigEnv(t)
@@ -61,6 +63,18 @@ func TestProgressRoundTrip(t *testing.T) {
 			}
 			connect()
 			defer func() { server.Close() }()
+			reopen := func() {
+				t.Helper()
+				server.Close()
+				if err := store.Close(); err != nil {
+					t.Fatal(err)
+				}
+				store, err = sqlite.Open(db)
+				if err != nil {
+					t.Fatal(err)
+				}
+				connect()
+			}
 			run := func(args ...string) string {
 				t.Helper()
 				out, stderr, err := executeCLI(t, deps, append([]string{"progress", id}, args...)...)
@@ -79,6 +93,75 @@ func TestProgressRoundTrip(t *testing.T) {
 				return got
 			}
 			read("unknown")
+			if kind, terminal, ok := strings.Cut(scenario, "-"); ok && (kind == "notice" || kind == "wait") {
+				run("plan", "1m=first", "45m=finish")
+				now = start.Add(30 * time.Second)
+				run("confirm", "first", "result-1")
+				wantVerified := now
+				state := "waiting"
+				now = start.Add(44 * time.Minute)
+				if kind == "notice" {
+					now = start.Add(45 * time.Minute)
+					state = "overdue"
+					if _, err := svc.CheckProgress(ctx); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					run("wait", "finish", "fixture", now.Add(2*time.Minute).Format(time.RFC3339))
+				}
+				wantRemaining := int64(start.Add(45*time.Minute).Sub(now) / time.Second)
+				check := func() {
+					t.Helper()
+					p := read(state)
+					if p.RemainingSeconds == nil || *p.RemainingSeconds != wantRemaining {
+						t.Fatalf("expected %d seconds remaining, got %+v", wantRemaining, p)
+					}
+					if p.VerifiedAt == nil || !p.VerifiedAt.Equal(wantVerified) {
+						t.Fatalf("verified at %v, want %v", p.VerifiedAt, wantVerified)
+					}
+				}
+				records := func() []domain.ReportRecord {
+					t.Helper()
+					rows, err := store.ListProgressReports(ctx)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return rows
+				}
+				before := records()
+				now = start.Add(time.Minute)
+				if _, _, err := executeCLI(t, deps, "progress", id, "confirm", "finish", "result-1"); err == nil {
+					t.Fatal("accepted duplicate result")
+				}
+				forged := domain.ProgressEvent{Stage: "finish", Result: "result-2", VerifiedAt: &now}
+				if _, err := svc.Create(ctx, reportsvc.CreateInput{SessionID: worker.ID, State: domain.ReportCheckpoint, Note: forged.Note()}); err == nil {
+					t.Fatal("accepted a caller-supplied evidence time")
+				}
+				if !reflect.DeepEqual(before, records()) {
+					t.Fatal("rejected result changed durable progress")
+				}
+				check()
+				if terminal == "fail" {
+					run("fail", "finish", "crash")
+					state = "failed"
+				} else {
+					run("confirm", "finish", "result-2")
+					wantVerified, state = now, "completed"
+				}
+				server.Close()
+				if err := store.Close(); err != nil {
+					t.Fatal(err)
+				}
+				store, err = sqlite.Open(db)
+				if err != nil {
+					t.Fatal(err)
+				}
+				connect()
+				check()
+				now = start.Add(2 * time.Hour)
+				check()
+				return
+			}
 			if scenario == "long" {
 				name := strings.Repeat("a", 500)
 				run("plan", "5m="+name)
@@ -166,6 +249,44 @@ func TestProgressRoundTrip(t *testing.T) {
 				return
 			}
 			now = start.Add(time.Minute)
+			if scenario == "verified-overdue" {
+				verifiedAt := now
+				deadline := start.Add(15 * time.Minute)
+				checkAt := deadline.Add(time.Minute)
+				run("confirm", "tick", "run1/tick")
+				now = now.Add(time.Minute)
+				run("wait", "metrics", "test-7", checkAt.Format(time.RFC3339))
+				read("waiting")
+				now = deadline
+				if _, err := svc.CheckProgress(ctx); err != nil {
+					t.Fatal(err)
+				}
+				reopen()
+				now = checkAt.Add(-time.Second)
+				if p := read("overdue"); p.WaitingFor != "test-7" || p.CheckAt == nil || !p.CheckAt.Equal(checkAt) {
+					t.Fatalf("lost active wait after restart: %+v", p)
+				}
+				for _, at := range []time.Time{checkAt, checkAt.Add(time.Hour)} {
+					now = at
+					if _, err := svc.CheckProgress(ctx); err != nil {
+						t.Fatal(err)
+					}
+					reopen()
+					p := read("overdue")
+					if p.Stage != "metrics" || p.Deadline == nil || !p.Deadline.Equal(deadline) || p.LastResult != "run1/tick" || p.VerifiedAt == nil || !p.VerifiedAt.Equal(verifiedAt) {
+						t.Fatalf("changed verified progress or deadline: %+v", p)
+					}
+					out := run("--project", "ao", "--json")
+					if strings.Contains(out, `"waitingFor"`) || strings.Contains(out, `"checkAt"`) {
+						t.Fatalf("expired wait after restart: %s", out)
+					}
+				}
+				rows, err := store.ListProgressReports(ctx)
+				if err != nil || len(rows) != 4 || rows[3].Note != domain.ProgressNotice("metrics") || !rows[3].CreatedAt.Equal(deadline) {
+					t.Fatalf("want one notice at deadline: %v, rows=%+v", err, rows)
+				}
+				return
+			}
 			if scenario == "complete" {
 				run("confirm", "tick", "run1/tick=1000")
 				p := read("working")
@@ -194,9 +315,13 @@ func TestProgressRoundTrip(t *testing.T) {
 				}
 				return
 			}
-			if scenario == "failed" {
+			checkAt := start.Add(6 * time.Minute)
+			switch scenario {
+			case "failed":
 				run("fail", "tick", "Lua crashed")
 				read("failed")
+			case "overdue":
+				run("wait", "tick", "test-7", checkAt.Format(time.RFC3339))
 			}
 			now = start.Add(4 * time.Minute)
 			if _, err := svc.Create(ctx, reportsvc.CreateInput{SessionID: worker.ID, State: domain.ReportCheckpoint, Note: "child alive, frame 5000"}); err != nil {
@@ -206,23 +331,31 @@ func TestProgressRoundTrip(t *testing.T) {
 			if _, err := svc.CheckProgress(ctx); err != nil {
 				t.Fatal(err)
 			}
-			read(scenario)
-			server.Close()
-			if err := store.Close(); err != nil {
-				t.Fatal(err)
+			atDeadline := read(scenario)
+			if scenario == "overdue" && (atDeadline.WaitingFor != "test-7" || atDeadline.CheckAt == nil || !atDeadline.CheckAt.Equal(checkAt)) {
+				t.Fatalf("lost active wait at stage deadline: %+v", atDeadline)
 			}
-			store, err = sqlite.Open(db)
-			if err != nil {
-				t.Fatal(err)
-			}
-			connect()
+			reopen()
 			// Reconnect with the clock behind the already observed 10:05 deadline.
 			now = start.Add(4 * time.Minute)
 			if _, err := svc.CheckProgress(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if p := read(scenario); p.Stage != "tick" || !p.Deadline.Equal(start.Add(5*time.Minute)) {
-				t.Fatalf("stage changed after clock rollback: %+v", p)
+			afterRestart := read(scenario)
+			if afterRestart.Stage != "tick" || !afterRestart.Deadline.Equal(start.Add(5*time.Minute)) {
+				t.Fatalf("stage changed after clock rollback: %+v", afterRestart)
+			}
+			if atDeadline.RemainingSeconds == nil || afterRestart.RemainingSeconds == nil {
+				t.Fatal("missing budget")
+			}
+			if *afterRestart.RemainingSeconds != *atDeadline.RemainingSeconds {
+				t.Fatalf("remaining seconds changed after clock rollback: %d -> %d", *atDeadline.RemainingSeconds, *afterRestart.RemainingSeconds)
+			}
+			if scenario == "overdue" {
+				now = checkAt
+				if p := read("overdue"); p.WaitingFor != "" || p.CheckAt != nil || p.VerifiedAt != nil {
+					t.Fatalf("expired wait after restart: %+v", p)
+				}
 			}
 			now = start.Add(48 * time.Minute)
 			if _, err := svc.CheckProgress(ctx); err != nil {

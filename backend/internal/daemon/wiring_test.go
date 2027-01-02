@@ -21,6 +21,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/cdc"
 	"github.com/aoagents/agent-orchestrator/backend/internal/config"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
 	"github.com/aoagents/agent-orchestrator/backend/internal/lifecycle"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/systeminstall"
@@ -357,6 +358,48 @@ func TestWiring_StartSessionBuildsSessionService(t *testing.T) {
 	}
 	if lc == nil {
 		t.Fatal("startSession returned nil session lifecycle")
+	}
+}
+
+func TestWiring_StartSessionEnforcesTariff(t *testing.T) {
+	t.Setenv("AO_TARIFF_POLICY", "1")
+	store, err := sqlitetest.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	lcm := lifecycle.New(store, nil)
+	cfg := config.Config{DataDir: t.TempDir()}
+
+	rt := &selectableRuntime{}
+	messenger := newSessionMessenger(store, rt, log)
+	agents, err := buildAgentResolver(config.DefaultAgent, log)
+	if err != nil {
+		t.Fatalf("buildAgentResolver: %v", err)
+	}
+	svc, _, _, err := startSession(context.Background(), cfg, "h_test", nil, rt, store, lcm, nil, messenger, telemetryadapter.NoopSink{}, nil, agents, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, log)
+	if err != nil {
+		t.Fatalf("startSession: %v", err)
+	}
+
+	// Center the fixture on the real daemon clock, including across midnight.
+	now := time.Now().UTC()
+	minute := now.Hour()*60 + now.Minute()
+	policy := fmt.Sprintf(`{"Version":"fixture","Scope":{"Provider":"codex","Account":"device-codex","Plan":"monthly","Model":"fixture"},
+ "Zone":"UTC","StartMinute":%d,"EndMinute":%d,"QuotaAvailable":true,"QuotaValidUntil":%q}`,
+		(minute+1380)%1440, (minute+60)%1440, now.Add(2*time.Hour).Format(time.RFC3339))
+	if err := os.WriteFile(filepath.Join(cfg.DataDir, "tariff.json"), []byte(policy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, err = svc.Spawn(t.Context(), ports.SpawnConfig{
+		Kind: domain.KindWorker, Harness: domain.HarnessCodex, AgentAccountID: "device-codex",
+		AgentConfig: ports.AgentConfig{Model: "fixture"},
+	})
+	var denied *apierr.Error
+	if !errors.As(err, &denied) || denied.Details["reason"] != "tariff_window" || rt.lastCfg.WorkspacePath != "" {
+		t.Fatalf("expected a tariff hold before runtime launch, got %v", err)
 	}
 }
 
@@ -1128,6 +1171,9 @@ func (f *fakeSessionLifecycle) SetShellTerminalCloser(sessionmanager.ShellTermin
 func (f *fakeSessionLifecycle) OpenManualClaude(context.Context, domain.SessionID, string, bool) (ports.FencedRuntimeRef, error) {
 	panic("unexpected manual launch")
 }
+func (f *fakeSessionLifecycle) OpenRemoteInput(context.Context, domain.SessionID, string) (ports.FencedRuntimeRef, error) {
+	panic("unexpected remote input")
+}
 func (f *fakeSessionLifecycle) SetTerminalInputGate(sessionmanager.TerminalInputGate) {}
 func (f *fakeSessionLifecycle) AcquireSessionInput(domain.SessionID) (func(), bool) {
 	return func() {}, true
@@ -1156,6 +1202,10 @@ func (f *fakeSessionLifecycle) PersistChatEffort(_ context.Context, _ domain.Ses
 
 func (f *fakeSessionLifecycle) StopAllSessionProcesses(context.Context) error {
 	return nil
+}
+
+func (*fakeSessionLifecycle) ActiveWorkerIDs(context.Context) ([]domain.SessionID, error) {
+	return nil, nil
 }
 
 // TestWiring_SessionLifecycleInterfaceInvokedByDaemon asserts the

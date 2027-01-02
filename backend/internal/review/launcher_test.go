@@ -185,14 +185,24 @@ func TestLauncherSpawnCreatesAOShimWhenExecutableIsNotNamedAO(t *testing.T) {
 	}
 }
 
-func TestLauncherSpawnWarnsWhenPATHPinAndShimFail(t *testing.T) {
-	reviewer := &fakeReviewer{env: map[string]string{"PATH": "/reviewer/bin"}}
+func TestLauncherSpawnBlocksWhenPATHPinAndShimFail(t *testing.T) {
+	checkSubmitFailure(t, Launcher.Spawn)
+}
+
+func TestLauncherRestoreTerminalBlocksWhenPATHPinAndShimFail(t *testing.T) {
+	checkSubmitFailure(t, Launcher.RestoreTerminal)
+}
+
+func checkSubmitFailure(t *testing.T, launch func(Launcher, context.Context, LaunchSpec) (LaunchResult, error)) {
+	t.Helper()
+	dataDir := t.TempDir()
+	reviewer := &fakePreLaunchReviewer{fakeReviewer: fakeReviewer{env: map[string]string{"PATH": "/reviewer/bin"}}}
 	rt := &fakeRuntime{}
 	calls := 0
 	l := NewLauncher(
 		fakeReviewerResolver{reviewer: reviewer, ok: true},
 		rt,
-		t.TempDir(),
+		dataDir,
 		WithExecutable(func() (string, error) {
 			calls++
 			if calls == 1 {
@@ -202,18 +212,47 @@ func TestLauncherSpawnWarnsWhenPATHPinAndShimFail(t *testing.T) {
 		}),
 	)
 
-	if _, err := l.Spawn(context.Background(), launchSpec()); err != nil {
-		t.Fatalf("Spawn: %v", err)
+	_, err := launch(l, context.Background(), launchSpec())
+	if err == nil || !strings.Contains(err.Error(), "ao review submit") || !strings.Contains(err.Error(), "PATH pin failed") || !strings.Contains(err.Error(), "AO shim fallback failed") || !strings.Contains(err.Error(), "executable unavailable") {
+		t.Fatalf("launch error = %v, want submit blocker with both failures", err)
 	}
-	if !rt.created {
-		t.Fatal("runtime.Create was not called")
+	if reviewer.prelaunched || reviewer.gotInv.ReviewerID != "" {
+		t.Errorf("adapter called before submit was available: PreLaunch=%v command=%q", reviewer.prelaunched, reviewer.gotInv.ReviewerID)
 	}
-	if rt.createCfg.Env["PATH"] != "/reviewer/bin" {
-		t.Fatalf("PATH = %q, want original reviewer PATH", rt.createCfg.Env["PATH"])
+	if _, err := os.Stat(filepath.Join(dataDir, "prompts")); !os.IsNotExist(err) {
+		t.Errorf("unexpected prompt directory before submit was available: %v", err)
 	}
-	warning := rt.createCfg.Env[EnvAOCommandWarning]
-	if !strings.Contains(warning, "PATH pin failed") || !strings.Contains(warning, "AO shim fallback failed") || !strings.Contains(warning, "executable unavailable") {
-		t.Fatalf("%s = %q, want combined PATH/shim warning", EnvAOCommandWarning, warning)
+	if rt.sentTo != "" || rt.created || len(rt.destroyedHandles) != 0 {
+		t.Fatalf("runtime changed before submit was available: created=%v destroyed=%v", rt.created, rt.destroyedHandles)
+	}
+}
+
+type preflightRecordingChat struct {
+	sqliteReviewChatController
+	probed bool
+}
+
+func (c *preflightRecordingChat) PreflightReviewChat(ctx context.Context, harness domain.AgentHarness) error {
+	c.probed = true
+	return c.sqliteReviewChatController.PreflightReviewChat(ctx, harness)
+}
+
+func TestTriggerBlocksChatWhenSubmitCommandUnavailable(t *testing.T) {
+	store := newSQLiteReviewStore(t)
+	worker := liveWorker()
+	seedReviewWorker(t, store, worker)
+	var started ReviewerChatStart
+	chat := &preflightRecordingChat{sqliteReviewChatController: sqliteReviewChatController{store: store, started: &started}}
+	launcher := NewLauncher(singleReviewerResolver{reviewer: chatReviewAdapter{}}, &fakeRuntime{}, t.TempDir(),
+		WithReviewerChat(chat), WithExecutable(func() (string, error) { return "", errors.New("executable unavailable") }))
+	eng := newEngineForTest(store, fakeSessions{rec: worker, ok: true}, prAt("sha1"), fakeProjects{}, launcher)
+
+	_, err := trigger(context.Background(), eng, worker.ID, domain.ReviewerCodex, domain.AgentConfig{})
+	if chat.probed {
+		t.Error("chat preflight ran before submit was available")
+	}
+	if err == nil || !strings.Contains(err.Error(), "ao review submit") || started.BatchID != "" {
+		t.Fatalf("Trigger error = %v, started batch = %q, want submit blocker before chat start", err, started.BatchID)
 	}
 }
 
@@ -1161,7 +1200,7 @@ func TestLauncherPreflightResolvesAdapter(t *testing.T) {
 			return nil
 		},
 	}
-	l := NewLauncher(fakeReviewerResolver{reviewer: reviewer, ok: true}, &fakeRuntime{}, "")
+	l := NewLauncher(fakeReviewerResolver{reviewer: reviewer, ok: true}, &fakeRuntime{}, t.TempDir())
 	if err := l.Preflight(context.Background(), domain.ReviewerClaudeCode, "/ws/mer-1"); err != nil {
 		t.Fatalf("Preflight: %v", err)
 	}
@@ -1180,7 +1219,7 @@ func TestLauncherPreflightUsesAgentAuthCatalogForReviewerAuth(t *testing.T) {
 	l := NewLauncher(
 		fakeReviewerResolver{reviewer: reviewer, ok: true},
 		&fakeRuntime{},
-		"",
+		t.TempDir(),
 		WithAgentAuth(fakeAgentAuthResolver{status: ports.AgentAuthStatusAuthorized, ok: true}),
 	)
 
@@ -1194,7 +1233,7 @@ func TestLauncherPreflightAgentAuthUnauthorizedBlocksReviewer(t *testing.T) {
 	l := NewLauncher(
 		fakeReviewerResolver{reviewer: reviewer, ok: true},
 		&fakeRuntime{},
-		"",
+		t.TempDir(),
 		WithAgentAuth(fakeAgentAuthResolver{status: ports.AgentAuthStatusUnauthorized, ok: true}),
 	)
 
@@ -1204,7 +1243,7 @@ func TestLauncherPreflightAgentAuthUnauthorizedBlocksReviewer(t *testing.T) {
 }
 
 func TestLauncherPreflightNoAdapter(t *testing.T) {
-	l := NewLauncher(fakeReviewerResolver{ok: false}, &fakeRuntime{}, "")
+	l := NewLauncher(fakeReviewerResolver{ok: false}, &fakeRuntime{}, t.TempDir())
 	if err := l.Preflight(context.Background(), domain.ReviewerClaudeCode, "/ws/mer-1"); err == nil || !strings.Contains(err.Error(), "no reviewer adapter") {
 		t.Fatalf("err = %v, want 'no reviewer adapter'", err)
 	}
@@ -1212,7 +1251,7 @@ func TestLauncherPreflightNoAdapter(t *testing.T) {
 
 func TestLauncherPreflightReviewCommandError(t *testing.T) {
 	reviewer := &fakeReviewerForPreflight{CommandErr: errors.New("reviewer unavailable")}
-	l := NewLauncher(fakeReviewerResolver{reviewer: reviewer, ok: true}, &fakeRuntime{}, "")
+	l := NewLauncher(fakeReviewerResolver{reviewer: reviewer, ok: true}, &fakeRuntime{}, t.TempDir())
 	if err := l.Preflight(context.Background(), domain.ReviewerClaudeCode, "/ws/mer-1"); err == nil || !strings.Contains(err.Error(), "reviewer unavailable") {
 		t.Fatalf("err = %v, want containing 'reviewer unavailable'", err)
 	}
@@ -1220,7 +1259,7 @@ func TestLauncherPreflightReviewCommandError(t *testing.T) {
 
 func TestLauncherPreflightEmptyArgv(t *testing.T) {
 	reviewer := &fakeReviewerForPreflight{}
-	l := NewLauncher(fakeReviewerResolver{reviewer: reviewer, ok: true}, &fakeRuntime{}, "")
+	l := NewLauncher(fakeReviewerResolver{reviewer: reviewer, ok: true}, &fakeRuntime{}, t.TempDir())
 	if err := l.Preflight(context.Background(), domain.ReviewerClaudeCode, "/ws/mer-1"); err == nil || !strings.Contains(err.Error(), "empty command") {
 		t.Fatalf("err = %v, want 'empty command'", err)
 	}
@@ -1228,7 +1267,7 @@ func TestLauncherPreflightEmptyArgv(t *testing.T) {
 
 func TestLauncherPreflightBinaryNotFound(t *testing.T) {
 	reviewer := &fakeReviewerForPreflight{Argv: []string{"this-binary-does-not-exist-12345"}}
-	l := NewLauncher(fakeReviewerResolver{reviewer: reviewer, ok: true}, &fakeRuntime{}, "")
+	l := NewLauncher(fakeReviewerResolver{reviewer: reviewer, ok: true}, &fakeRuntime{}, t.TempDir())
 	if err := l.Preflight(context.Background(), domain.ReviewerClaudeCode, "/ws/mer-1"); err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Fatalf("err = %v, want 'not found'", err)
 	}
@@ -1236,7 +1275,7 @@ func TestLauncherPreflightBinaryNotFound(t *testing.T) {
 
 func TestLauncherPreflightSkipsEnvPrefix(t *testing.T) {
 	reviewer := &fakeReviewerForPreflight{Argv: []string{"env", "OPENCODE_CONFIG_CONTENT=cfg", "go"}}
-	l := NewLauncher(fakeReviewerResolver{reviewer: reviewer, ok: true}, &fakeRuntime{}, "")
+	l := NewLauncher(fakeReviewerResolver{reviewer: reviewer, ok: true}, &fakeRuntime{}, t.TempDir())
 	if err := l.Preflight(context.Background(), domain.ReviewerClaudeCode, "/ws/mer-1"); err != nil {
 		t.Fatalf("Preflight: %v", err)
 	}
@@ -1244,7 +1283,7 @@ func TestLauncherPreflightSkipsEnvPrefix(t *testing.T) {
 
 func TestLauncherPreflightEnvPrefixWithMissingBinary(t *testing.T) {
 	reviewer := &fakeReviewerForPreflight{Argv: []string{"env", "KEY=val", "nonexistent-binary-999"}}
-	l := NewLauncher(fakeReviewerResolver{reviewer: reviewer, ok: true}, &fakeRuntime{}, "")
+	l := NewLauncher(fakeReviewerResolver{reviewer: reviewer, ok: true}, &fakeRuntime{}, t.TempDir())
 	if err := l.Preflight(context.Background(), domain.ReviewerClaudeCode, "/ws/mer-1"); err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Fatalf("err = %v, want 'not found'", err)
 	}
