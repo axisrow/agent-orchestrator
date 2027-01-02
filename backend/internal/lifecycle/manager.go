@@ -1322,6 +1322,9 @@ retryProjection:
 			CreatedAt:          next.Activity.LastActivityAt,
 			SessionDisplayName: next.DisplayName,
 		}
+		if w, ok := next.ActivityWait(); ok && next.Kind == domain.KindWorker {
+			intent.Wait = &w
+		}
 	}
 	// Leaving the needs-input family is the user answering: the notification
 	// that pinged them has nothing left to resolve.
