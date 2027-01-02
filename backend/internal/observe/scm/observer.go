@@ -758,6 +758,7 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 			preserveLocalReviewDecision: reviewStale[key],
 		}
 		prepared := o.prepareForPersistence(obs, local, opts, now)
+		prepared.Review.CurrentPRHeadObserved = prepared.Review.CurrentPRHeadObserved && !localOnlyObservations[key] && opts.reviewFetched && !reviewStale[key] && !prepared.Review.Partial && prepared.Review.Error == nil
 		needsPendingStart := opts.ciFetched && prepared.CI.Summary == string(domain.CIPending) && local.CIPendingSince.IsZero()
 		if !prepared.Changed.Metadata && !prepared.Changed.CI && !prepared.Changed.Review && !needsPendingStart {
 			// No-op poll: content hashes matched, nothing is written, so the
@@ -767,6 +768,19 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 			if !localOnlyObservations[key] {
 				if err := o.store.TouchPRSeen(ctx, local.URL, now); err != nil {
 					o.logger.Warn("scm observer: pr seen touch failed", "pr", local.URL, "err", err)
+				}
+			}
+			// A review watch deferred by the delivery guard can still be active
+			// when the next complete, combined provider read is unchanged. Retry
+			// only this explicit watch, not the general lifecycle reactions.
+			if prepared.Review.CurrentPRHeadObserved && subj.session.ID != "" {
+				if sink, ok := o.lifecycle.(interface {
+					ApplyPRReviewWatchObservation(context.Context, domain.SessionID, ports.SCMObservation) error
+				}); ok {
+					if err := sink.ApplyPRReviewWatchObservation(lifecycleCtx, subj.session.ID, prepared); err != nil {
+						o.logger.Warn("scm observer: review watch reaction failed", "pr", local.URL, "err", err)
+						return dispatchFailed
+					}
 				}
 			}
 			facts[keyIndex[key]] = appliedFacts{prURL: local.URL, merged: prepared.PR.Merged, closed: prepared.PR.Closed,
@@ -2258,6 +2272,9 @@ func (o *Observer) refreshReviews(ctx context.Context, subjects map[string]*subj
 		if review.Decision != "" && reviewDecisionPriority(domain.ReviewDecision(review.Decision)) >= reviewDecisionPriority(domain.ReviewDecision(obs.Review.Decision)) {
 			obs.Review.Decision = review.Decision
 		}
+		// The fast aggregate may win the precedence rule even when the full
+		// review fetch disagrees. That composite is not a review-watch proof.
+		obs.Review.CurrentPRHeadObserved = p.hasObs && !review.Partial && review.Decision != "" && review.Decision == obs.Review.Decision
 		obs.Review.Reviews = review.Reviews
 		obs.Review.Threads = review.Threads
 		obs.Review.Partial = review.Partial

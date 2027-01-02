@@ -16566,7 +16566,8 @@ components:
     CreatePRSubscriptionRequest:
       properties:
         events:
-          description: 'Events to wait for: ci_passed, ci_failed or ci_finished.'
+          description: 'Events to wait for: ci_passed, ci_failed or ci_finished (combinable),
+            or review_decided alone.'
           items:
             type: string
           minItems: 1

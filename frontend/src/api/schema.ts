@@ -5766,7 +5766,7 @@ export interface components {
             timezone: string;
         };
         CreatePRSubscriptionRequest: {
-            /** @description Events to wait for: ci_passed, ci_failed or ci_finished. */
+            /** @description Events to wait for: ci_passed, ci_failed or ci_finished (combinable), or review_decided alone. */
             events: string[];
             /** @description The exact commit the watch waits on; empty means the PR's current head. */
             headSha?: string;
