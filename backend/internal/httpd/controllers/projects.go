@@ -35,6 +35,8 @@ func (c *ProjectsController) Register(r chi.Router) {
 	r.Put("/projects/{id}", c.updateSettings)
 	r.Put("/projects/{id}/config", c.setConfig)
 	r.Patch("/projects/{id}/permissions", c.setPermissions)
+	r.Get("/projects/{id}/reviewer-model", c.getReviewerModel)
+	r.Patch("/projects/{id}/reviewer-model", c.setReviewerModel)
 	r.Delete("/projects/{id}", c.remove)
 }
 
@@ -265,4 +267,35 @@ func (c *ProjectsController) setPermissions(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	envelope.WriteJSON(w, http.StatusOK, ProjectResponse{Project: p})
+}
+
+func (c *ProjectsController) getReviewerModel(w http.ResponseWriter, r *http.Request) {
+	if c.Mgr == nil {
+		apispec.NotImplemented(w, r, "GET", "/api/v1/projects/{id}/reviewer-model")
+		return
+	}
+	result, err := c.Mgr.GetReviewerModel(r.Context(), projectID(r))
+	if err != nil {
+		envelope.WriteError(w, r, err)
+		return
+	}
+	envelope.WriteJSON(w, http.StatusOK, result)
+}
+
+func (c *ProjectsController) setReviewerModel(w http.ResponseWriter, r *http.Request) {
+	if c.Mgr == nil {
+		apispec.NotImplemented(w, r, "PATCH", "/api/v1/projects/{id}/reviewer-model")
+		return
+	}
+	var in projectsvc.SetReviewerModelInput
+	if err := decodeJSONStrict(r, &in); err != nil {
+		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_JSON", "Invalid JSON body", nil)
+		return
+	}
+	result, err := c.Mgr.SetReviewerModel(r.Context(), projectID(r), in)
+	if err != nil {
+		envelope.WriteError(w, r, err)
+		return
+	}
+	envelope.WriteJSON(w, http.StatusOK, result)
 }

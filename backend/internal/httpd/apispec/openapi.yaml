@@ -4428,6 +4428,95 @@ paths:
       summary: Remember project permissions for future sessions
       tags:
       - projects
+  /api/v1/projects/{id}/reviewer-model:
+    get:
+      operationId: getProjectReviewerModel
+      parameters:
+      - description: Project identifier (registry key).
+        in: path
+        name: id
+        required: true
+        schema:
+          description: Project identifier (registry key).
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReviewerModelStatus'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+      summary: Read narrow reviewer model metadata and config revision
+      tags:
+      - projects
+    patch:
+      operationId: setProjectReviewerModel
+      parameters:
+      - description: Project identifier (registry key).
+        in: path
+        name: id
+        required: true
+        schema:
+          description: Project identifier (registry key).
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetReviewerModelInput'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReviewerModelStatus'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+      summary: Set one reviewer model without activating reviews
+      tags:
+      - projects
   /api/v1/projects/{id}/tasks/prepare:
     post:
       operationId: prepareTask
@@ -16987,6 +17076,16 @@ components:
       - sessionId
       - throughSeq
       type: object
+    DomainInheritedReviewerModel:
+      properties:
+        harness:
+          type: string
+        model:
+          type: string
+      required:
+      - harness
+      - model
+      type: object
     DomainPRPassport:
       properties:
         associations:
@@ -19069,6 +19168,8 @@ components:
           additionalProperties:
             type: string
           type: object
+        inheritedReviewerModel:
+          $ref: '#/components/schemas/DomainInheritedReviewerModel'
         maxReviewersPerHead:
           type: integer
         orchestrator:
@@ -19914,6 +20015,33 @@ components:
       - review
       - reviews
       - reviewerHandleId
+      type: object
+    ReviewerModelEntry:
+      properties:
+        harness:
+          type: string
+        model:
+          type: string
+      required:
+      - harness
+      - model
+      type: object
+    ReviewerModelStatus:
+      properties:
+        inheritedReviewer:
+          $ref: '#/components/schemas/ReviewerModelEntry'
+        projectId:
+          type: string
+        reviewers:
+          items:
+            $ref: '#/components/schemas/ReviewerModelEntry'
+          type: array
+        revision:
+          type: string
+      required:
+      - projectId
+      - revision
+      - reviewers
       type: object
     RoleOverride:
       properties:
@@ -21019,6 +21147,23 @@ components:
       required:
       - ok
       - reviewSessionId
+      type: object
+    SetReviewerModelInput:
+      properties:
+        expectedRevision:
+          maxLength: 64
+          minLength: 64
+          type: string
+        harness:
+          type: string
+        model:
+          maxLength: 256
+          minLength: 1
+          type: string
+      required:
+      - harness
+      - model
+      - expectedRevision
       type: object
     SetSessionAutoInjectCIRequest:
       properties:

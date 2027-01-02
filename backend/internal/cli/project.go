@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -163,8 +164,9 @@ type projectConfig struct {
 	MaxReviewersPerHead int `json:"maxReviewersPerHead,omitempty"`
 	// WorkersRequestReview must round-trip through set-config so a CLI edit
 	// of another field never silently turns it off.
-	WorkersRequestReview bool             `json:"workersRequestReview,omitempty"`
-	Reviewers            []reviewerConfig `json:"reviewers,omitempty"`
+	WorkersRequestReview   bool                           `json:"workersRequestReview,omitempty"`
+	Reviewers              []reviewerConfig               `json:"reviewers,omitempty"`
+	InheritedReviewerModel *domain.InheritedReviewerModel `json:"inheritedReviewerModel,omitempty"`
 }
 
 // setConfigRequest mirrors the daemon's SetConfigInput body for
@@ -232,6 +234,7 @@ func newProjectCommand(ctx *commandContext) *cobra.Command {
 	cmd.AddCommand(newProjectGetCommand(ctx))
 	cmd.AddCommand(newProjectAddCommand(ctx))
 	cmd.AddCommand(newProjectSetConfigCommand(ctx))
+	cmd.AddCommand(newProjectSetReviewerModelCommand(ctx))
 	cmd.AddCommand(newProjectRemoveCommand(ctx))
 	return cmd
 }
@@ -733,4 +736,77 @@ func confirmProjectRemoval(cmd *cobra.Command, id string) (bool, error) {
 		return false, err
 	}
 	return strings.TrimSpace(line) == id, nil
+}
+
+type projectReviewerModelEntry struct {
+	Harness domain.ReviewerHarness `json:"harness"`
+	Model   string                 `json:"model"`
+}
+type projectReviewerModelStatus struct {
+	ProjectID         string                      `json:"projectId"`
+	Revision          string                      `json:"revision"`
+	Reviewers         []projectReviewerModelEntry `json:"reviewers"`
+	InheritedReviewer *projectReviewerModelEntry  `json:"inheritedReviewer,omitempty"`
+}
+
+func newProjectSetReviewerModelCommand(ctx *commandContext) *cobra.Command {
+	var harness, model string
+	var asJSON bool
+	cmd := &cobra.Command{
+		Use:   "set-reviewer-model <id>",
+		Short: "Set only one explicit reviewer model without activating reviews",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			id := strings.TrimSpace(args[0])
+			if id == "" || !cmd.Flags().Changed("reviewer") || !cmd.Flags().Changed("model") {
+				return usageError{errors.New("project id, --reviewer and --model are required")}
+			}
+			path := "projects/" + url.PathEscape(id) + "/reviewer-model"
+			var before projectReviewerModelStatus
+			if err := ctx.getJSON(cmd.Context(), path, &before); err != nil {
+				return err
+			}
+			target := domain.ReviewerHarness(harness)
+			if before.ProjectID != id {
+				return errors.New("daemon returned a different project identity")
+			}
+			if err := domain.ValidateReviewerModelMutation(target, model, before.Revision); err != nil {
+				return usageError{err}
+			}
+			want := append([]projectReviewerModelEntry(nil), before.Reviewers...)
+			var wantInherited *projectReviewerModelEntry
+			if len(want) == 0 {
+				if before.InheritedReviewer == nil || before.InheritedReviewer.Harness != target {
+					return domain.ErrReviewerConfigInherited
+				}
+				wantInherited = &projectReviewerModelEntry{Harness: target, Model: model}
+			} else {
+				if before.InheritedReviewer != nil || want[0].Harness != target {
+					return errors.New("reviewer target is not the selected project reviewer")
+				}
+				want[0].Model = model
+			}
+			req := struct {
+				Harness          domain.ReviewerHarness `json:"harness"`
+				Model            string                 `json:"model"`
+				ExpectedRevision string                 `json:"expectedRevision"`
+			}{target, model, before.Revision}
+			var result projectReviewerModelStatus
+			if err := ctx.patchJSON(cmd.Context(), path, req, &result); err != nil {
+				return err
+			}
+			if result.ProjectID != id || !slices.Equal(result.Reviewers, want) || !reflect.DeepEqual(result.InheritedReviewer, wantInherited) || domain.ValidateReviewerModelMutation(target, model, result.Revision) != nil {
+				return errors.New("daemon returned unverified reviewer model readback")
+			}
+			if asJSON {
+				return writeJSON(cmd.OutOrStdout(), result)
+			}
+			_, err := fmt.Fprintf(cmd.OutOrStdout(), "updated reviewer %s model for project %s\n", harness, id)
+			return err
+		},
+	}
+	cmd.Flags().StringVar(&harness, "reviewer", "", "Exact reviewer harness (e.g. claude-code)")
+	cmd.Flags().StringVar(&model, "model", "", "Explicit reviewer model")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output only reviewer configuration metadata")
+	return cmd
 }

@@ -2578,3 +2578,70 @@ func TestKeepPreparedCloneReleasesCleanupOwnership(t *testing.T) {
 		t.Fatalf("released checkout was modified: %q, %v", data, err)
 	}
 }
+
+func TestManager_ReviewerModelPatchAtomicPreservation(t *testing.T) {
+	m := newManager(t)
+	ctx := t.Context()
+	cfg := roleAgents()
+	cfg.Worker.AgentConfig.Model = "worker"
+	cfg.Orchestrator.AgentConfig.Model = "orchestrator"
+	cfg.Env = map[string]string{"TEST_FOO": "unchanged"}
+	cfg.AutoReview = false
+	cfg.WorkersRequestReview = true
+	cfg.QAMode = "manual"
+	cfg.Reviewers = []domain.ReviewerConfig{
+		{Harness: domain.ReviewerClaudeCode, AgentConfig: domain.AgentConfig{Model: "old"}},
+		{Harness: domain.ReviewerCodex, AgentConfig: domain.AgentConfig{Model: "other"}},
+	}
+	if _, err := m.Add(ctx, project.AddInput{Path: gitRepo(t), ProjectID: ptr("reviewermodel"), Config: cfg}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := m.Get(ctx, "reviewermodel")
+	if err != nil || before.Project == nil || before.Project.Config == nil {
+		t.Fatalf("read config: %v", err)
+	}
+	meta, err := m.GetReviewerModel(ctx, "reviewermodel")
+	if err != nil || len(meta.Reviewers) != 2 || meta.Reviewers[0].Model != "old" {
+		t.Fatalf("read reviewer metadata: %v", err)
+	}
+	type outcome struct {
+		model string
+		err   error
+	}
+	results := make(chan outcome, 2)
+	for _, model := range []string{"glm-5.3-flash", "test-other-model"} {
+		go func(model string) {
+			_, err := m.SetReviewerModel(ctx, "reviewermodel", project.SetReviewerModelInput{
+				Harness: domain.ReviewerClaudeCode, Model: model, ExpectedRevision: meta.Revision,
+			})
+			results <- outcome{model, err}
+		}(model)
+	}
+	first, second := <-results, <-results
+	if (first.err == nil) == (second.err == nil) {
+		t.Fatalf("exactly one concurrent update must succeed: %v / %v", first.err, second.err)
+	}
+	winner := first.model
+	if first.err != nil {
+		winner = second.model
+	}
+	after, err := m.Get(ctx, "reviewermodel")
+	if err != nil || after.Project == nil || after.Project.Config == nil {
+		t.Fatalf("read changed config: %v", err)
+	}
+	want := *before.Project.Config
+	want.Reviewers = append([]domain.ReviewerConfig(nil), want.Reviewers...)
+	want.Reviewers[0].AgentConfig.Model = winner
+	if !reflect.DeepEqual(*after.Project.Config, want) || after.Project.Name != before.Project.Name {
+		t.Fatal("focused transaction changed unrelated project state")
+	}
+	if _, err := m.SetReviewerModel(ctx, "reviewermodel", project.SetReviewerModelInput{
+		Harness: domain.ReviewerClaudeCode, Model: "stale", ExpectedRevision: meta.Revision,
+	}); err == nil {
+		t.Fatal("stale revision succeeded")
+	}
+	latest, err := m.GetReviewerModel(ctx, "reviewermodel")
+	if err != nil || latest.Reviewers[0].Model != winner || latest.Revision == meta.Revision {
+		t.Fatalf("stale mutation changed reviewer: %v", err)
+	}
+}

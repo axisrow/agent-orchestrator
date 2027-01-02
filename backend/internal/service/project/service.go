@@ -54,6 +54,8 @@ type Manager interface {
 	// and per-project config, returning the updated read-model.
 	UpdateSettings(ctx context.Context, id domain.ProjectID, in UpdateSettingsInput) (Project, error)
 	SetPermissions(ctx context.Context, id domain.ProjectID, in SetPermissionsInput) (Project, error)
+	GetReviewerModel(ctx context.Context, id domain.ProjectID) (ReviewerModelStatus, error)
+	SetReviewerModel(ctx context.Context, id domain.ProjectID, in SetReviewerModelInput) (ReviewerModelStatus, error)
 
 	// SetConfig replaces a project's per-project config, returning the updated
 	// read-model.
@@ -1157,4 +1159,59 @@ func (m *Service) SetPermissions(ctx context.Context, id domain.ProjectID, in Se
 		return Project{}, apierr.NotFound("PROJECT_NOT_FOUND", "Unknown project")
 	}
 	return m.projectFromRow(ctx, row), nil
+}
+
+func reviewerModelStatus(row domain.ProjectRecord) (ReviewerModelStatus, error) {
+	revision, err := row.Config.ReviewerModelConfigRevision()
+	if err != nil {
+		return ReviewerModelStatus{}, apierr.Internal("PROJECT_CONFIG_REVISION_FAILED", "Failed to verify project configuration")
+	}
+	out := ReviewerModelStatus{ProjectID: domain.ProjectID(row.ID), Revision: revision, Reviewers: []ReviewerModelEntry{}}
+	for _, reviewer := range row.Config.Reviewers {
+		out.Reviewers = append(out.Reviewers, ReviewerModelEntry{Harness: reviewer.Harness, Model: reviewer.AgentConfig.Model})
+	}
+	if len(row.Config.Reviewers) == 0 {
+		harness, config := row.Config.DefaultWorkerReviewer()
+		if harness != "" {
+			out.InheritedReviewer = &ReviewerModelEntry{Harness: harness, Model: config.Model}
+		}
+	}
+	return out, nil
+}
+
+func (m *Service) GetReviewerModel(ctx context.Context, id domain.ProjectID) (ReviewerModelStatus, error) {
+	if err := validateProjectID(id); err != nil {
+		return ReviewerModelStatus{}, err
+	}
+	row, found, err := m.store.GetProject(ctx, string(id))
+	if err != nil {
+		return ReviewerModelStatus{}, apierr.Internal("PROJECT_LOAD_FAILED", "Failed to load project")
+	}
+	if !found || !row.ArchivedAt.IsZero() {
+		return ReviewerModelStatus{}, apierr.NotFound("PROJECT_NOT_FOUND", "Unknown project")
+	}
+	return reviewerModelStatus(row)
+}
+
+func (m *Service) SetReviewerModel(ctx context.Context, id domain.ProjectID, in SetReviewerModelInput) (ReviewerModelStatus, error) {
+	if err := validateProjectID(id); err != nil {
+		return ReviewerModelStatus{}, err
+	}
+	if err := domain.ValidateReviewerModelMutation(in.Harness, in.Model, in.ExpectedRevision); err != nil {
+		return ReviewerModelStatus{}, apierr.Invalid("INVALID_REVIEWER_MODEL", "Valid reviewer harness, explicit model and expected revision are required", nil)
+	}
+	row, updated, err := m.store.SetProjectReviewerModel(ctx, string(id), in.Harness, in.Model, in.ExpectedRevision)
+	switch {
+	case errors.Is(err, domain.ErrReviewerConfigStale):
+		return ReviewerModelStatus{}, apierr.Conflict("PROJECT_CONFIG_CHANGED", "Project configuration changed; read it again before retrying", nil)
+	case errors.Is(err, domain.ErrReviewerConfigInherited):
+		return ReviewerModelStatus{}, apierr.Conflict("REVIEWER_NOT_CONFIGURED", "No matching configured or inherited reviewer is available", nil)
+	case errors.Is(err, domain.ErrReviewerConfigTarget):
+		return ReviewerModelStatus{}, apierr.Conflict("REVIEWER_TARGET_AMBIGUOUS", "Reviewer target is absent, ambiguous, or unsupported for this project", nil)
+	case err != nil:
+		return ReviewerModelStatus{}, apierr.Internal("PROJECT_REVIEWER_MODEL_UPDATE_FAILED", "Failed to safely update reviewer model")
+	case !updated:
+		return ReviewerModelStatus{}, apierr.NotFound("PROJECT_NOT_FOUND", "Unknown project")
+	}
+	return reviewerModelStatus(row)
 }
