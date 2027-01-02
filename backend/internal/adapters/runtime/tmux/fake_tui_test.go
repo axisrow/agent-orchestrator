@@ -227,22 +227,39 @@ func waitForFakeTUIEvent(t *testing.T, path, event string, timeout time.Duration
 	return nil
 }
 
+// newFakeTUIRuntime keeps deterministic fixture sessions away from the daemon's
+// or other tests' shared tmux server. Use a short socket directory because
+// tmux's Unix socket path has a platform-dependent length limit.
+func newFakeTUIRuntime(t *testing.T) *Runtime {
+	t.Helper()
+	binary, err := exec.LookPath("tmux")
+	if err != nil {
+		t.Skip("tmux unavailable")
+	}
+	root, err := os.MkdirTemp("/tmp", "ao-tmux-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	t.Setenv("TMUX_TMPDIR", root)
+	const socket = "ao34-fixture"
+	t.Cleanup(func() {
+		_ = exec.Command(binary, "-L", socket, "kill-server").Run()
+	})
+	return New(Options{Binary: binary, Shell: "/bin/sh", SocketName: socket, Timeout: 5 * time.Second})
+}
+
 // TestSendMessageDeliversMultilinePromptToFakeAgentTerminal is the issue #34
 // repro: a multi-line ao send into a fake codex terminal (the harness class
 // that silently ignored ao send) must land verbatim in the prompt box as one
 // paste and submit exactly once. The claude model pins that the same delivery
 // keeps working for the harness that already worked with legacy keystrokes.
 func TestSendMessageDeliversMultilinePromptToFakeAgentTerminal(t *testing.T) {
-	if _, err := exec.LookPath("tmux"); err != nil {
-		t.Skip("tmux unavailable")
-	}
-
 	for _, mode := range []string{"codex", "claude"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			id := "ao34-" + mode
-			r := New(Options{Timeout: 5 * time.Second})
-			_ = r.Destroy(ctx, ports.RuntimeHandle{ID: id})
+			r := newFakeTUIRuntime(t)
 			t.Cleanup(func() {
 				if err := r.Destroy(context.Background(), ports.RuntimeHandle{ID: id}); err != nil {
 					t.Logf("cleanup Destroy: %v", err)
@@ -290,14 +307,9 @@ func TestSendMessageDeliversMultilinePromptToFakeAgentTerminal(t *testing.T) {
 // contract. The codex parser model documents what those bytes mean over there:
 // the newline arrives as Ctrl+J and only the trailing Enter submits.
 func TestSendMessageLegacyKeystrokesReachNonBracketedTerminal(t *testing.T) {
-	if _, err := exec.LookPath("tmux"); err != nil {
-		t.Skip("tmux unavailable")
-	}
-
 	ctx := context.Background()
 	id := "ao34-legacy"
-	r := New(Options{Timeout: 5 * time.Second})
-	_ = r.Destroy(ctx, ports.RuntimeHandle{ID: id})
+	r := newFakeTUIRuntime(t)
 	t.Cleanup(func() {
 		if err := r.Destroy(context.Background(), ports.RuntimeHandle{ID: id}); err != nil {
 			t.Logf("cleanup Destroy: %v", err)
