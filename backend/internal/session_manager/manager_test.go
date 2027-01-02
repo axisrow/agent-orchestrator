@@ -4096,6 +4096,54 @@ func TestUnretainedSpawnOwnerGuardIsExact(t *testing.T) {
 	}
 }
 
+func TestUnretainedSpawnOwnerBlocksPostHealthResume(t *testing.T) {
+	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Config: testRoleAgents()}
+	st.retainSpawnOwnerErr = errors.New("retention unavailable")
+	rt := &fakeRuntime{destroyErr: errors.New("stop unconfirmed")}
+	ws := &fakeWorkspace{}
+	lcm := &fakeLCM{store: st}
+	m := New(Deps{
+		Runtime:   rt,
+		Agents:    singleAgent{agent: afterStartAgent{recordingAgent: &recordingAgent{}}},
+		Workspace: ws, Store: st, Messenger: &fakeMessenger{},
+		Lifecycle: &rejectInitialSpawnCommitLCM{fakeLCM: lcm, commitErr: errors.New("MarkSpawned unavailable")},
+		LookPath:  func(string) (string, error) { return "/bin/true", nil },
+	})
+	_, _, _, err := m.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, IssueID: "github:mer/demo#1", Prompt: "do it"})
+	if !errors.Is(err, ErrSpawnRuntimeStopUnconfirmed) {
+		t.Fatalf("Spawn = %v, want uncertainty", err)
+	}
+	rec, found := st.sessions["mer-1"]
+	if !found || rec.Metadata.RuntimeHandleID != "" || rec.IsTerminated {
+		t.Fatalf("expected unretained seed row, found=%v record=%+v", found, rec)
+	}
+	// Preserve a prior retry episode too: the resume guard must run before
+	// any retry cancellation or recovery action.
+	attempts := domain.SessionProvisionAttempts{Attempts: 1, Limit: 3, LastError: "unsettled"}
+	rec.ProvisionAttempts = &attempts
+	st.sessions[rec.ID] = rec
+	m.reconcileLivePass(ctx, []domain.SessionRecord{rec})
+	if readiness := m.SessionStatusReadiness(rec); readiness != "unavailable" {
+		t.Fatalf("readiness = %q, want unavailable", readiness)
+	}
+	if _, resumeErr := m.ResumeAgentWithMode(ctx, rec.ID); !errors.Is(resumeErr, ErrSpawnRuntimeStopUnconfirmed) {
+		t.Errorf("ResumeAgentWithMode = %v, want uncertainty", resumeErr)
+	}
+	current, found := st.sessions[rec.ID]
+	if !found || current.IsTerminated || current.ProvisionAttempts == nil || *current.ProvisionAttempts != attempts ||
+		current.IssueID != rec.IssueID || rt.created != 1 || rt.destroyed != 1 || ws.destroyed != 0 ||
+		lcm.terminated[rec.ID] != 0 {
+		t.Fatalf("resume lost uncertain seed/ownership: found=%v rec=%+v creates=%d stops=%d workspace=%d", found, current, rt.created, rt.destroyed, ws.destroyed)
+	}
+	if err := m.reconcileLive(ctx, current); !errors.Is(err, ErrSpawnRuntimeStopUnconfirmed) {
+		t.Fatalf("direct explicit recovery = %v, want uncertainty", err)
+	}
+	if _, found := st.sessions[rec.ID]; !found || rt.created != 1 || rt.destroyed != 1 || ws.destroyed != 0 {
+		t.Fatal("explicit recovery removed the held seed or touched resources")
+	}
+}
+
 func TestSpawn_AfterStartPromptFailureCleansUpWorkspaceProjectRows(t *testing.T) {
 	st := newFakeStore()
 	st.projects["mer"] = domain.ProjectRecord{

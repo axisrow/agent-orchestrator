@@ -162,6 +162,7 @@ export function compareList(graph, output) {
   const missing = [];
   const missingPackages = [];
   const active = { Imports: 0, TestImports: 0, XTestImports: 0 };
+  const localEdges = [];
   for (const record of output.trim().split(/\n(?=\{)/)) {
     const pkg = JSON.parse(record);
     const name = pkg.ImportPath;
@@ -174,6 +175,7 @@ export function compareList(graph, output) {
       for (const dep of pkg[field] ?? []) {
         if (!local(dep) || dep === name) continue;
         active[field]++;
+        localEdges.push([name, field, dep]);
         if (!reverse.get(dep)?.has(name)) {
           missing.push([name, field, dep].join(' '));
         }
@@ -182,7 +184,14 @@ export function compareList(graph, output) {
   }
   assert(seen.size);
   return { count: seen.size, active, missing: missing.sort(), missingPackages: missingPackages.sort(),
-    staticOnly: [...graph.packages].filter(name => !seen.has(name)).sort() };
+    staticOnly: [...graph.packages].filter(name => !seen.has(name)).sort(),
+    packages: [...seen].sort(), localEdges: localEdges.sort((a, b) => {
+      for (let i = 0; i < a.length; i++) {
+        if (a[i] < b[i]) return -1;
+        if (a[i] > b[i]) return 1;
+      }
+      return 0;
+    }) };
 }
 
 const options = { env: { ...process.env, GIT_NO_LAZY_FETCH: '1' }, maxBuffer: 128 * 1024 * 1024, stdio: ['pipe', 'pipe', 'pipe'] };
@@ -220,8 +229,8 @@ function snapshot(head) {
 function offlineList(files) {
   const env = { ...process.env, GOTOOLCHAIN: 'local', GOPROXY: 'off', GOSUMDB: 'off',
     GOWORK: 'off', GOENV: 'off', GOFLAGS: '', GOVCS: '*:off', GOPRIVATE: '', GONOPROXY: 'none' };
-  const version = execFileSync('go', ['version'], { ...options, env, encoding: 'utf8' });
-  assert(version.startsWith('go version go'));
+  const version = execFileSync('go', ['version'], { ...options, env, encoding: 'utf8', timeout: 10_000 }).trim();
+  assert(/^go version go[\d.]+(?:[\w.-]*)? [\w]+\/[\w]+$/.test(version));
   const root = mkdtempSync(join(tmpdir(), 'ao-go-shadow-'));
   try {
     for (const [path, content] of files) {
@@ -230,8 +239,9 @@ function offlineList(files) {
       writeFileSync(file, content);
     }
     if (files.has('go.work')) env.GOWORK = join(root, 'go.work');
-    return execFileSync('go', ['list', '-mod=readonly', '-buildvcs=false', '-json', './...'],
-      { ...options, env, cwd: join(root, 'backend'), encoding: 'utf8' });
+    const output = execFileSync('go', ['list', '-mod=readonly', '-buildvcs=false', '-json', './...'],
+      { ...options, env, cwd: join(root, 'backend'), encoding: 'utf8', timeout: 90_000 });
+    return { output, version };
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -274,7 +284,9 @@ export function diagnose(base, head, context) {
     Object.assign(report, { prediction, predictionCount: prediction.length, predictionReason: reason });
 
     failure = 'go-list-unavailable';
-    report.parity = compareList(graph, offlineList(files));
+    const { output, version } = offlineList(files);
+    report.parity = compareList(graph, output);
+    report.goVersion = version;
     const { missing, missingPackages, staticOnly } = report.parity;
     if (missing.length || missingPackages.length || staticOnly.length) {
       // A package missed by the static inventory must also appear in the full fallback.

@@ -72,7 +72,9 @@ test('import comments, raw strings, aliases, and local edge parity by kind', () 
   records[3].XTestImports = [pkg('c'), pkg('d')];
   const compare = () => compareList(graph, records.map(r => JSON.stringify(r, null, 2)).join('\n'));
   assert.deepEqual(compare(), { count: 6, missing: [], missingPackages: [], staticOnly: [],
-    active: { Imports: 1, TestImports: 0, XTestImports: 1 } });
+    active: { Imports: 1, TestImports: 0, XTestImports: 1 }, packages: all,
+    localEdges: [[pkg('b'), 'Imports', pkg('a')], [pkg('d'), 'XTestImports', pkg('c')]] });
+  assert.deepEqual(compareList(graph, [...records].reverse().map(r => JSON.stringify(r)).join('\n')), compare());
   records[1].TestImports = [pkg('a')];
   records[2].Imports = [pkg('d')];
   assert.equal(compare().missing.length, 2);
@@ -122,10 +124,14 @@ test('entry point uses exact committed blobs, reports full when Go or evidence u
   assert.equal(run('HEAD', head).reason, 'diff-unknown');
   assert.equal(run(base, 'HEAD').all, null);
   const list = all.map(ImportPath => JSON.stringify({ ImportPath })).join('\n');
-  stub('if [ "$1" = version ]; then echo "go version go1"; else cat <<EOF_LIST\n' + list + '\nEOF_LIST\nfi');
-  assert.equal(run(base, head).affectedCount, 4);
+  stub('if [ "$1" = version ]; then echo "go version go1.27.1 linux/amd64"; else cat <<EOF_LIST\n' + list + '\nEOF_LIST\nfi');
+  const verified = run(base, head);
+  assert.equal(verified.affectedCount, 4);
+  assert.equal(verified.goVersion, 'go version go1.27.1 linux/amd64');
+  assert.deepEqual(verified.parity.packages, all);
+  assert.deepEqual(verified.parity.localEdges, []);
   const mismatch = JSON.stringify({ ImportPath: pkg('extra'), Imports: [pkg('a')] });
-  stub('if [ "$1" = version ]; then echo "go version go1"; else cat <<EOF_LIST\n' + list + '\n' + mismatch + '\nEOF_LIST\nfi');
+  stub('if [ "$1" = version ]; then echo "go version go1.27.1 linux/amd64"; else cat <<EOF_LIST\n' + list + '\n' + mismatch + '\nEOF_LIST\nfi');
   const fallback = run(base, head);
   assert.equal(fallback.reason, 'graph-mismatch');
   assert.equal(fallback.affectedCount, 7);

@@ -3871,6 +3871,11 @@ func (m *Manager) resumeAgentWithOperation(ctx context.Context, id domain.Sessio
 	if err != nil {
 		return RestoreResult{}, fmt.Errorf("resume agent %s: %w", id, err)
 	}
+	// A failed retention write can leave a possibly live runtime without a
+	// durable handle. Do not clear retry/recovery state or delete its seed.
+	if m.unretainedSpawnOwnerBlocks(id, rec, ok) {
+		return RestoreResult{}, fmt.Errorf("resume agent %s: %w", id, ErrSpawnRuntimeStopUnconfirmed)
+	}
 	if !ok {
 		return RestoreResult{}, fmt.Errorf("resume agent %s: %w", id, ErrNotFound)
 	}
@@ -4682,6 +4687,9 @@ func (m *Manager) saveAndTeardownOne(ctx context.Context, rec domain.SessionReco
 // worktree, preserving conversation identity when recovery fails. Startup uses
 // checkSessionHealth instead so missing agents stay stopped.
 func (m *Manager) reconcileLive(ctx context.Context, rec domain.SessionRecord) error {
+	if m.unretainedSpawnOwnerBlocks(rec.ID, rec, true) {
+		return fmt.Errorf("reconcile %s: %w", rec.ID, ErrSpawnRuntimeStopUnconfirmed)
+	}
 	if rec.HibernatedAt != nil {
 		return nil
 	}
