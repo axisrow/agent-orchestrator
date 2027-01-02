@@ -352,6 +352,9 @@ type TriggerOptions struct {
 	LocalHeads map[string]string
 }
 
+// SkipWorkerBusy asks the normal auto-review pass to retry on its next sweep.
+const SkipWorkerBusy = "worker_busy"
+
 // TriggerWithOptions starts reviews for every PR on the worker session that needs review.
 // It reuses running/up-to-date runs, retries failed/current changes-requested
 // heads, and uses one reviewer pane for every new run in the batch. Automatic
@@ -390,14 +393,23 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		return TriggerResult{}, fmt.Errorf("%w: automatic review cannot override interface mode", ErrInvalid)
 	}
 
-	// Serialise concurrent triggers for this worker so the idempotency check
-	// below (and the reviewer spawn that follows it) can't be raced into a
-	// double-spawn. Held across the spawn deliberately: the loser then re-reads
-	// the freshly-recorded run and short-circuits to Created:false.
+	// Hold the same worker lock across eligibility, reservation and spawn.
+	// An ordinary background pass must yield its local slot if a manual or
+	// push launch already owns this worker. Other callers still wait.
 	if err := e.waitForChatRecovery(ctx); err != nil {
 		return TriggerResult{}, err
 	}
-	unlock := e.lockWorker(workerID)
+	normalAuto := source == domain.ReviewTriggerAuto && !opts.PushTriggered
+	var unlock func()
+	if normalAuto {
+		var acquired bool
+		unlock, acquired = e.tryLockWorker(workerID)
+		if !acquired {
+			return TriggerResult{SkipReason: SkipWorkerBusy}, nil
+		}
+	} else {
+		unlock = e.lockWorker(workerID)
+	}
 	defer unlock()
 
 	worker, ok, err := e.sessions.GetSession(ctx, workerID)
@@ -464,7 +476,6 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		return TriggerResult{}, err
 	}
 
-	normalAuto := source == domain.ReviewTriggerAuto && !opts.PushTriggered
 	strictTargets := make(map[string]string)
 	if normalAuto {
 		for _, pr := range prs {

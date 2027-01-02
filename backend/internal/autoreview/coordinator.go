@@ -16,6 +16,8 @@ import (
 )
 
 const (
+	normalSlots = 2
+
 	// DefaultIdleThreshold is how long a worker must remain idle before an
 	// automatic review may start.
 	DefaultIdleThreshold = time.Minute
@@ -88,9 +90,15 @@ type Coordinator struct {
 	// Observed PR updates use the existing normal evaluation loop, never
 	// the push-only bypass of idle eligibility.
 	observedMu       sync.Mutex
-	observedPending  map[observedWakeKey]struct{}
+	observedPending  map[observedWakeKey]bool // false parks a busy target until the next sweep
 	observedWake     chan struct{}
 	observedOverflow bool
+
+	// Under observedMu, each normalRuns entry is either in ready once or
+	// occupying one slot. Exact URL hints stay in observedPending until used.
+	normalRuns map[domain.SessionID]*normalRun
+	ready      []domain.SessionID
+	active     int
 }
 
 // Config customizes coordinator timing and logging.
@@ -103,7 +111,12 @@ type Config struct {
 
 // New constructs an auto-review coordinator.
 func New(store Store, reviews Trigger, cfg Config) *Coordinator {
-	c := &Coordinator{store: store, reviews: reviews, clock: cfg.Clock, idleThreshold: cfg.IdleThreshold, sweepInterval: cfg.SweepInterval, logger: cfg.Logger, observedPending: make(map[observedWakeKey]struct{}), observedWake: make(chan struct{}, 1)}
+	c := &Coordinator{
+		store: store, reviews: reviews, clock: cfg.Clock, idleThreshold: cfg.IdleThreshold,
+		sweepInterval: cfg.SweepInterval, logger: cfg.Logger,
+		observedPending: make(map[observedWakeKey]bool), observedWake: make(chan struct{}, 1),
+		normalRuns: make(map[domain.SessionID]*normalRun),
+	}
 	if c.clock == nil {
 		c.clock = time.Now
 	}
@@ -306,6 +319,9 @@ func (c *Coordinator) evaluateTarget(ctx context.Context, id domain.SessionID, h
 	}
 	if !eligible && !hasRunning {
 		return Result{Reason: reason}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
 	}
 	var result reviewcore.TriggerResult
 	if push {
@@ -519,14 +535,7 @@ func (c *Coordinator) ObservePR(event cdc.Event) {
 		return
 	}
 	c.observedMu.Lock()
-	key := observedWakeKey{worker: domain.SessionID(event.SessionID), url: pr.URL}
-	if _, exists := c.observedPending[key]; !exists {
-		if len(c.observedPending) < 512 {
-			c.observedPending[key] = struct{}{}
-		} else {
-			c.observedOverflow = true
-		}
-	}
+	c.queueObservedLocked(observedWakeKey{worker: domain.SessionID(event.SessionID), url: pr.URL})
 	c.observedMu.Unlock()
 	select {
 	case c.observedWake <- struct{}{}:
@@ -534,48 +543,270 @@ func (c *Coordinator) ObservePR(event cdc.Event) {
 	}
 }
 
-func (c *Coordinator) runObserved(ctx context.Context) {
-	c.observedMu.Lock()
-	pending, overflow := c.observedPending, c.observedOverflow
-	c.observedPending, c.observedOverflow = make(map[observedWakeKey]struct{}), false
-	c.observedMu.Unlock()
-	if ctx.Err() != nil {
+func (c *Coordinator) queueObservedLocked(key observedWakeKey) {
+	if _, exists := c.observedPending[key]; exists {
 		return
 	}
-	if overflow {
-		if err := c.Sweep(ctx); err != nil {
-			c.logger.Error("auto-review: observed overflow sweep failed", "err", err)
-		}
-		return
+	if len(c.observedPending) < 512 {
+		c.observedPending[key] = true
+	} else {
+		c.observedOverflow = true
 	}
-	for key := range pending {
-		if ctx.Err() != nil {
+}
+
+// A worker can have one queued or active normal evaluation. The owner
+// supplies the context for its lifetime; another waiter may leave early.
+type normalRun struct {
+	ctx          context.Context
+	id           domain.SessionID
+	done         chan struct{}
+	sweep        bool
+	lastObserved bool
+	cancelled    bool
+}
+
+type normalWait struct {
+	owned      []<-chan struct{}
+	shared     []*normalRun
+	standalone bool
+}
+
+func (c *Coordinator) waitNormal(ctx context.Context, w normalWait) {
+	for i, done := range w.owned {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			c.observedMu.Lock()
+			c.pruneLocked()
+			c.observedMu.Unlock()
+			for _, active := range w.owned[i:] {
+				<-active
+			}
 			return
 		}
-		result, err := c.evaluateTarget(ctx, key.worker, nil, false, key.url)
-		if err != nil {
-			c.logger.Error("auto-review: observed PR evaluation failed", "session_id", key.worker, "err", err)
-		} else if result.Triggered {
-			c.logger.Info("auto-review: observed PR review started", "session_id", key.worker)
+	}
+	for _, run := range w.shared {
+		select {
+		case <-ctx.Done():
+			return
+		case <-run.done:
 		}
 	}
 }
 
-// Sweep evaluates every known session, isolating per-session failures.
+// dispatchObserved leaves exact URLs in the bounded CDC set until an
+// evaluation takes them. A full set falls back to fresh persisted facts.
+func (c *Coordinator) dispatchObserved(ctx context.Context, wait *normalWait) {
+	c.observedMu.Lock()
+	if c.observedOverflow {
+		clear(c.observedPending)
+		c.observedOverflow = false
+		c.pruneLocked()
+		c.observedMu.Unlock()
+		if err := c.dispatchSweep(ctx, wait); err != nil {
+			c.logger.Error("auto-review: observed overflow sweep failed", "err", err)
+		}
+		return
+	}
+	defer c.observedMu.Unlock()
+	for key, ready := range c.observedPending {
+		if ready {
+			c.enqueueLocked(ctx, key.worker, false, wait)
+		}
+	}
+	c.startAvailableLocked()
+}
+
+// Sweep evaluates every eligible session and joins calls it owns, including
+// on cancellation. A running daemon retains ownership of its own work.
 func (c *Coordinator) Sweep(ctx context.Context) error {
-	sessions, err := c.store.ListAllSessions(ctx)
-	if err != nil {
+	var wait normalWait
+	if err := c.dispatchSweep(ctx, &wait); err != nil {
 		return err
 	}
-	for _, session := range sessions {
-		if reason := sessionGate(session, c.clock(), c.idleThreshold); reason != "" {
-			continue
+	c.waitNormal(ctx, wait)
+	for wait.standalone && len(wait.shared) > 0 && ctx.Err() == nil {
+		// An overlapping standalone sweep can lose its owner to cancellation.
+		// Retry only those workers whose shared evaluation was abandoned.
+		retry := normalWait{standalone: true}
+		c.observedMu.Lock()
+		for _, run := range wait.shared {
+			if run.cancelled {
+				c.enqueueLocked(ctx, run.id, true, &retry)
+			}
 		}
-		if _, err := c.EvaluateSession(ctx, session.ID); err != nil {
-			c.logger.Error("auto-review: evaluate session failed", "session_id", session.ID, "err", err)
-		}
+		c.startAvailableLocked()
+		c.observedMu.Unlock()
+		c.waitNormal(ctx, retry)
+		wait = retry
 	}
 	return nil
+}
+
+func (c *Coordinator) dispatchSweep(ctx context.Context, wait *normalWait) error {
+	sessions, err := c.store.ListAllSessions(ctx)
+	if err != nil || ctx.Err() != nil {
+		return err
+	}
+	c.nudgeMu.Lock()
+	root := c.rootCtx
+	c.nudgeMu.Unlock()
+	if wait != nil {
+		wait.standalone = root == nil
+	}
+	if root != nil {
+		ctx = root
+	}
+	c.observedMu.Lock()
+	defer c.observedMu.Unlock()
+	// Retry busy URLs on the existing cadence, using fresh store reads.
+	for key := range c.observedPending {
+		c.observedPending[key] = true
+	}
+	for _, session := range sessions {
+		if sessionGate(session, c.clock(), c.idleThreshold) == "" {
+			c.enqueueLocked(ctx, session.ID, true, wait)
+		}
+	}
+	c.startAvailableLocked()
+	return nil
+}
+
+func (c *Coordinator) enqueueLocked(ctx context.Context, id domain.SessionID, sweep bool, wait *normalWait) {
+	if ctx.Err() != nil {
+		return
+	}
+	run, exists := c.normalRuns[id]
+	if !exists {
+		run = &normalRun{ctx: ctx, id: id, done: make(chan struct{})}
+		c.normalRuns[id] = run
+		c.ready = append(c.ready, id)
+	}
+	run.sweep = run.sweep || sweep
+	if wait == nil {
+		return
+	}
+	if wait.standalone && !exists {
+		wait.owned = append(wait.owned, run.done)
+	} else {
+		wait.shared = append(wait.shared, run)
+	}
+}
+
+func (c *Coordinator) observedURLLocked(id domain.SessionID) string {
+	for key, ready := range c.observedPending {
+		if ready && key.worker == id {
+			return key.url
+		}
+	}
+	return ""
+}
+
+// An overflow drops queued CDC-only workers along with their hints. A
+// cancelled sweep can drop queued work without waiting for unrelated calls.
+func (c *Coordinator) pruneLocked() {
+	keep := c.ready[:0]
+	for _, id := range c.ready {
+		run := c.normalRuns[id]
+		if run.ctx.Err() == nil && (run.sweep || c.observedURLLocked(id) != "") {
+			keep = append(keep, id)
+		} else {
+			c.retireLocked(run)
+		}
+	}
+	c.ready = keep
+}
+
+func (c *Coordinator) retireLocked(run *normalRun) {
+	delete(c.normalRuns, run.id)
+	run.cancelled = run.ctx.Err() != nil
+	close(run.done)
+}
+
+// The two slots cover normal evaluation through launch acknowledgement.
+// Running reviewers and push nudges do not consume them.
+func (c *Coordinator) startAvailableLocked() {
+	for c.active < normalSlots && len(c.ready) > 0 {
+		id := c.ready[0]
+		c.ready = c.ready[1:]
+		run := c.normalRuns[id]
+		if run.ctx.Err() != nil {
+			c.retireLocked(run)
+			continue
+		}
+		// Alternate a busy URL with the periodic pass so that other PRs
+		// on this worker still get a turn.
+		var url string
+		if !run.sweep || !run.lastObserved {
+			url = c.observedURLLocked(id)
+		}
+		run.lastObserved = url != ""
+		if url != "" {
+			delete(c.observedPending, observedWakeKey{worker: id, url: url})
+		} else {
+			run.sweep = false
+		}
+		c.active++
+		go c.runNormal(run.ctx, id, url)
+	}
+}
+
+func (c *Coordinator) runNormal(ctx context.Context, id domain.SessionID, url string) {
+	busy := false
+	if ctx.Err() == nil {
+		result, err := c.evaluateTarget(ctx, id, nil, false, url)
+		busy = result.Reason == reviewcore.SkipWorkerBusy
+		if err != nil && ctx.Err() == nil {
+			c.logger.Error("auto-review: evaluate session failed", "session_id", id, "err", err)
+		} else if url != "" && result.Triggered {
+			c.logger.Info("auto-review: observed PR review started", "session_id", id)
+		}
+	}
+
+	c.observedMu.Lock()
+	defer c.observedMu.Unlock()
+	c.active--
+	run := c.normalRuns[id]
+	if busy && ctx.Err() == nil {
+		// The engine lock covers the entire worker. Park exact URL hints in
+		// the existing bounded set instead of spinning on one busy owner.
+		if url != "" {
+			c.queueObservedLocked(observedWakeKey{worker: id, url: url})
+		}
+		for key := range c.observedPending {
+			if key.worker == id {
+				c.observedPending[key] = false
+			}
+		}
+		run.sweep = false
+	}
+	// A repeated wake goes behind independent workers already waiting.
+	if ctx.Err() == nil && (run.sweep || c.observedURLLocked(id) != "") {
+		c.ready = append(c.ready, id)
+	} else {
+		c.retireLocked(run)
+	}
+	c.startAvailableLocked()
+}
+
+func (c *Coordinator) runObserved(ctx context.Context) {
+	var wait normalWait
+	c.dispatchObserved(ctx, &wait)
+	c.waitNormal(ctx, wait)
+}
+
+// Bound the total shutdown wait if a launcher ignores cancellation.
+func (c *Coordinator) finishNormal() {
+	c.observedMu.Lock()
+	c.pruneLocked()
+	var wait normalWait
+	for _, run := range c.normalRuns {
+		wait.shared = append(wait.shared, run)
+	}
+	c.observedMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	c.waitNormal(ctx, wait)
 }
 
 // Start evaluates persisted session and PR facts on the configured cadence
@@ -587,6 +818,7 @@ func (c *Coordinator) Start(ctx context.Context) <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		defer c.finishNormal()
 		ticker := time.NewTicker(c.sweepInterval)
 		defer ticker.Stop()
 		for {
@@ -594,9 +826,9 @@ func (c *Coordinator) Start(ctx context.Context) <-chan struct{} {
 			case <-ctx.Done():
 				return
 			case <-c.observedWake:
-				c.runObserved(ctx)
+				c.dispatchObserved(ctx, nil)
 			case <-ticker.C:
-				if err := c.Sweep(ctx); err != nil {
+				if err := c.dispatchSweep(ctx, nil); err != nil {
 					c.logger.Error("auto-review: sweep failed", "err", err)
 				}
 			}
