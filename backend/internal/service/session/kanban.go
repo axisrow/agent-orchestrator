@@ -26,7 +26,7 @@ func (s *Service) watchedPRURLsForSessions(ctx context.Context, ids []domain.Ses
 	}
 	out := make(map[domain.SessionID]map[string]bool, len(subs))
 	for _, sub := range subs {
-		if !wanted[sub.SessionID] {
+		if !wanted[sub.SessionID] || sub.WantsEvent(domain.PREventReviewDecided) {
 			continue
 		}
 		head := strings.ToLower(strings.TrimSpace(sub.HeadSHA))

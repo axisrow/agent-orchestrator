@@ -255,6 +255,10 @@ type SCMCheckObservation struct {
 
 // SCMReviewObservation carries normalized review-decision and review-thread facts.
 type SCMReviewObservation struct {
+	// CurrentPRHeadObserved is set only by the SCM observer for a successful
+	// full review read agreeing with fresh PR metadata in the same poll. A
+	// cached review-only refresh must never establish this proof.
+	CurrentPRHeadObserved bool
 	// Decision is AO's normalized review decision.
 	Decision string
 	// Reviews contains submitted review summaries fetched on the slower review cadence.

@@ -2,6 +2,7 @@ package lifecycle
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -52,6 +53,10 @@ func (m *Manager) applyPRSubscriptions(ctx context.Context, o ports.SCMObservati
 	// error at all and reaches here as a plain defer.
 	var firstErr error
 	for _, sub := range subs {
+		// Review watches use the stricter separate current-head evaluator.
+		if sub.WantsEvent(domain.PREventReviewDecided) {
+			continue
+		}
 		if err := m.evaluatePRSubscription(ctx, store, sub, o, prURL, prLabel, now); err != nil {
 			if firstErr == nil {
 				firstErr = err
@@ -60,6 +65,130 @@ func (m *Manager) applyPRSubscriptions(ctx context.Context, o ports.SCMObservati
 		}
 	}
 	return firstErr
+}
+
+// ApplyPRReviewWatchObservation evaluates explicit owned review watches on
+// genuine combined provider facts only. It also handles unchanged polls without
+// replaying general CI/review lifecycle dispatch. No review or merge authority
+// is derived from this informational wake.
+func (m *Manager) ApplyPRReviewWatchObservation(ctx context.Context, owner domain.SessionID, o ports.SCMObservation) error {
+	if m.guard == nil || owner == "" || !o.Fetched || o.Error != nil || !o.Review.CurrentPRHeadObserved ||
+		o.Review.Error != nil || o.Review.Partial || o.PR.Draft || o.PR.Merged || o.PR.Closed ||
+		o.PR.State != "open" || o.ObservedAt.IsZero() {
+		return nil
+	}
+	prURL := firstSCMNonEmpty(o.PR.URL, o.PR.HTMLURL)
+	head := strings.ToLower(strings.TrimSpace(o.PR.HeadSHA))
+	if prURL == "" || !fullReviewWatchSHA(head) {
+		return nil
+	}
+	pr, found, err := m.store.GetPR(ctx, prURL)
+	if err != nil {
+		return err
+	}
+	if !found || pr.URL != prURL || pr.SessionID != owner || pr.Draft || pr.Merged || pr.Closed ||
+		strings.ToLower(strings.TrimSpace(pr.HeadSHA)) != head || !reviewWatchPRIdentityMatches(pr, o) {
+		return nil
+	}
+	store, ok := m.store.(prSubscriptionStore)
+	if !ok {
+		return nil
+	}
+	subs, err := store.ListActivePRSubscriptionsByPR(ctx, prURL)
+	if err != nil {
+		return err
+	}
+	now := m.clock().UTC()
+	var firstErr error
+	for _, sub := range subs {
+		if sub.SessionID != owner || sub.PRURL != prURL || sub.Status != domain.PRSubscriptionActive ||
+			len(sub.Events) != 1 || !sub.WantsEvent(domain.PREventReviewDecided) {
+			continue
+		}
+		watched := strings.ToLower(strings.TrimSpace(sub.HeadSHA))
+		if !fullReviewWatchSHA(watched) {
+			continue
+		}
+		if watched != head {
+			// A proven head change closes a review watch silently; never wake
+			// its worker with a verdict for the old commit.
+			_, err = store.ClosePRSubscription(ctx, sub.ID, domain.PRSubscriptionCanceled, "", "The watched review commit was superseded.", now)
+		} else if receipt, ok := reviewWatchReceipt(sub, pr, o, head); ok {
+			err = m.firePRReviewWatch(ctx, store, sub, receipt, head, now)
+		} else {
+			continue
+		}
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// A conflicting provider-native identity must not be hidden by a matching
+// URL. Require current persisted provider coordinates; a native ID is
+// optional only when neither side has one.
+func reviewWatchPRIdentityMatches(pr domain.PullRequest, o ports.SCMObservation) bool {
+	same := func(a, b string) bool {
+		return strings.TrimSpace(a) != "" && strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(b))
+	}
+	return pr.Number > 0 && pr.Number == o.PR.Number &&
+		same(pr.Provider, o.Provider) && same(pr.Host, o.Host) && same(pr.Repo, o.Repo) &&
+		pr.ProviderID == o.PR.ProviderID &&
+		(o.PR.BaseRepo == "" || same(pr.Repo, o.PR.BaseRepo)) &&
+		(pr.HTMLURL == "" || o.PR.HTMLURL == "" || pr.HTMLURL == o.PR.HTMLURL)
+}
+
+func fullReviewWatchSHA(head string) bool {
+	_, err := hex.DecodeString(head)
+	return err == nil && strings.Trim(head, "0") != "" && (len(head) == 40 || len(head) == 64)
+}
+
+// reviewWatchReceipt requires an actual new submitted-provider review on the
+// exact watched head, consistent with the fresh aggregate and persisted state.
+// An aggregate alone (including GitLab without commit attribution) says
+// nothing about the exact commit. No reviewer identity grants merge authority.
+func reviewWatchReceipt(sub domain.PRSubscription, pr domain.PullRequest, o ports.SCMObservation, head string) (ports.SCMReviewSummaryObservation, bool) {
+	decision := domain.ReviewDecision(o.Review.Decision)
+	if decision != domain.ReviewApproved && decision != domain.ReviewChangesRequest || pr.Review != decision || sub.CreatedAt.IsZero() {
+		return ports.SCMReviewSummaryObservation{}, false
+	}
+	var selected ports.SCMReviewSummaryObservation
+	for _, review := range o.Review.Reviews {
+		if strings.TrimSpace(review.ID) == "" || strings.TrimSpace(review.Author) == "" ||
+			domain.ReviewDecision(review.State) != decision ||
+			strings.ToLower(strings.TrimSpace(review.TargetSHA)) != head ||
+			!review.SubmittedAt.After(sub.CreatedAt) || review.SubmittedAt.After(o.ObservedAt) {
+			continue
+		}
+		if selected.ID == "" || review.SubmittedAt.After(selected.SubmittedAt) ||
+			(review.SubmittedAt.Equal(selected.SubmittedAt) && review.ID > selected.ID) {
+			selected = review
+		}
+	}
+	return selected, selected.ID != ""
+}
+
+func (m *Manager) firePRReviewWatch(ctx context.Context, store prSubscriptionStore, sub domain.PRSubscription, receipt ports.SCMReviewSummaryObservation, head string, now time.Time) error {
+	// Multiple explicit subscriptions for one owned review event share a
+	// durable sendOnce key, so registration retries cannot multiply wakes.
+	// Use a quoted provider ID to keep the key's components unambiguous.
+	key := fmt.Sprintf("pr-review-watch:%s:%q:%q:%s", sub.PRURL, sub.SessionID, receipt.ID, head)
+	sig := string(domain.PREventReviewDecided)
+	summary := fmt.Sprintf("A provider review decision (%s) was observed for commit %s. Recheck the independent review, QA and CI gates; this notice is not authority to merge.", receipt.State, head)
+	msg := formatPRWatchMessage(sub, domain.PREventReviewDecided, summary, sub.PRURL)
+	outcome, err := m.sendOnce(ctx, sub.SessionID, sub.PRURL, key, sig, msg, 0, true)
+	if err != nil {
+		if outcome == sendOnceSuppressed && errors.Is(err, ports.ErrAgentAuthRequired) {
+			return nil
+		}
+		return err
+	}
+	if outcome != sendOnceAccounted {
+		return nil
+	}
+	_, err = store.ClosePRSubscription(ctx, sub.ID, domain.PRSubscriptionFired, domain.PREventReviewDecided, summary, now)
+	return err
 }
 
 // evaluatePRSubscription reaches at most one conclusion per watch per
