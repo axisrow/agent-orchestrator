@@ -764,8 +764,10 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 			// observation stamps stay frozen. Advance the last_seen freshness
 			// cursor instead — a healthy observer must keep quiet PRs reading
 			// as fresh (issue #199 review).
-			if err := o.store.TouchPRSeen(ctx, local.URL, now); err != nil {
-				o.logger.Warn("scm observer: pr seen touch failed", "pr", local.URL, "err", err)
+			if !localOnlyObservations[key] {
+				if err := o.store.TouchPRSeen(ctx, local.URL, now); err != nil {
+					o.logger.Warn("scm observer: pr seen touch failed", "pr", local.URL, "err", err)
+				}
 			}
 			facts[keyIndex[key]] = appliedFacts{prURL: local.URL, merged: prepared.PR.Merged, closed: prepared.PR.Closed,
 				passing: prepared.CI.Summary == string(domain.CIPassing) && prepared.Mergeability.State == string(domain.MergeMergeable)}
@@ -818,8 +820,10 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 				return dispatchFailed
 			}
 		}
-		if err := o.store.TouchPRSeen(ctx, finalPR.URL, now); err != nil {
-			o.logger.Warn("scm observer: pr seen touch failed", "pr", finalPR.URL, "err", err)
+		if !localOnlyObservations[key] {
+			if err := o.store.TouchPRSeen(ctx, finalPR.URL, now); err != nil {
+				o.logger.Warn("scm observer: pr seen touch failed", "pr", finalPR.URL, "err", err)
+			}
 		}
 		facts[keyIndex[key]] = appliedFacts{prURL: firstNonEmpty(prepared.PR.URL, local.URL), merged: prepared.PR.Merged, closed: prepared.PR.Closed,
 			passing: prepared.CI.Summary == string(domain.CIPassing) && prepared.Mergeability.State == string(domain.MergeMergeable)}
@@ -830,6 +834,12 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 		return err
 	}
 	for i, key := range keys {
+		// A successful review-only read acknowledges the review, but cannot
+		// confirm cached PR/CI facts or clear a failed readiness fetch.
+		if localOnlyObservations[key] && (outcomes[i] == dispatchApplied || outcomes[i] == dispatchUnchanged) {
+			o.cacheSetTime(o.Cache.LastReviewPollAt, &o.Cache.lastReviewPollOrder, key, now)
+			continue
+		}
 		f := facts[i]
 		switch outcomes[i] {
 		case dispatchUnchanged:

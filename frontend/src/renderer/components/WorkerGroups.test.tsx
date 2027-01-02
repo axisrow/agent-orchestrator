@@ -41,7 +41,9 @@ describe("WorkerGroups", () => {
 		expect(rows()).toEqual(initial);
 		expect(dialog.getAllByRole("heading", { level: 3 })).toHaveLength(2);
 		expect(dialog.getByRole("heading", { name: "This computer" }).parentElement).toHaveTextContent("desktop-same-0");
-		expect(dialog.getByRole("heading", { name: "Lab (local)" }).parentElement).toHaveTextContent("local-same-0");
+		expect(dialog.getByRole("heading", { name: "Lab" }).parentElement).toHaveTextContent("local-same-0");
+		expect(dialog.queryByText("Lab (local)")).toBeNull();
+		expect(dialog.queryByText("Example (same)")).toBeNull();
 		fireEvent.click(dialog.getByRole("button", { name: "By project" }));
 		expect(rows()).toEqual(initial);
 	});

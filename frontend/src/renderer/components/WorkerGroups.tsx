@@ -42,7 +42,7 @@ function WorkerList({ workspaces, remoteWorkspaces, hosts, failedHostIds, daemon
 	sources.set(undefined, { label: t("remote.thisComputer"), status: localStatus, stale: localError || daemonState !== "ready" });
 	for (const host of hosts) {
 		sources.set(host.hostId, {
-			label: host.label && host.label !== host.hostId ? `${host.label} (${host.hostId})` : host.hostId,
+			label: host.label.trim() || host.hostId,
 			status: host.status === "connected" ? t("cloud.lifecycle.connected")
 				: host.status === "connecting" ? t("cloud.lifecycle.connecting") : t("overview.offline"),
 			stale: host.status !== "connected" || failedHostIds.includes(host.hostId),
@@ -56,7 +56,7 @@ function WorkerList({ workspaces, remoteWorkspaces, hosts, failedHostIds, daemon
 		// Project IDs are daemon-local. Workspace summaries carry no verified cross-host repository identity.
 		const key = JSON.stringify(byHost ? [project.hostId] : [project.hostId, project.id]);
 		const name = project.name.trim();
-		const label = name && name !== project.id ? `${name} (${project.id})` : project.id;
+		const label = name || project.id;
 		for (const session of workerSessions(project.sessions)) {
 			if (!sessionIsActive(session) || session.hostId !== project.hostId || session.workspaceId !== project.id) continue;
 			const id = JSON.stringify([project.hostId, project.id, session.id]);

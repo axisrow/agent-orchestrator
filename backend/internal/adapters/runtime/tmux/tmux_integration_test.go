@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -664,4 +666,62 @@ func TestStandaloneReviewTMUXIsolation(t *testing.T) {
 	if err := exec.Command(bin, "-L", "workers", "has-session", "-t", "working").Run(); err != nil {
 		t.Fatal("lost worker session")
 	}
+}
+
+func TestRuntimePOSIXPreludeWithFishPreference(t *testing.T) {
+	binary, err := exec.LookPath("tmux")
+	if err != nil {
+		t.Skip("tmux unavailable")
+	}
+	fish, err := exec.LookPath("fish")
+	if err != nil {
+		t.Skip("fish unavailable")
+	}
+	t.Setenv("TMUX", "")
+	t.Setenv("TMUX_PANE", "")
+	t.Setenv("SHELL", fish)
+	// Keep the socket path short and the server private, including on PID reuse.
+	tmp, err := os.MkdirTemp("/tmp", "ao8873-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.RemoveAll(tmp) }()
+	t.Setenv("TMUX_TMPDIR", tmp)
+	socket := "ao-posix-prelude-" + strconv.Itoa(os.Getpid())
+	r := New(Options{Binary: binary, SocketName: socket, Shell: fish, Timeout: 5 * time.Second})
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.Background(), 3*time.Second)
+		defer stop()
+		_ = exec.CommandContext(cleanup, binary, "-L", socket, "kill-server").Run()
+	}()
+	workspace := t.TempDir()
+	marker := filepath.Join(workspace, "marker")
+	cfg := ports.RuntimeConfig{
+		SessionID:     "posix-prelude",
+		WorkspacePath: workspace,
+		Argv:          []string{"/bin/sh", "-c", `printf '%s' "$VALUE" > "$1"`, "fixture", marker},
+		Env:           map[string]string{"VALUE": "created"},
+	}
+	wait := func(want string) {
+		t.Helper()
+		for ctx.Err() == nil {
+			if data, err := os.ReadFile(marker); err == nil && string(data) == want {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("launch marker %q not written", want)
+	}
+	h, err := r.Create(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wait("created")
+	cfg.Env["VALUE"] = "restarted"
+	if _, err := r.Restart(ctx, h, cfg); err != nil {
+		t.Fatal(err)
+	}
+	wait("restarted")
 }

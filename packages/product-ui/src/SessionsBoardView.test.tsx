@@ -677,6 +677,49 @@ describe("SessionsBoardView", () => {
 		);
 		expect(screen.queryByText("Fixing CI failures")).not.toBeInTheDocument();
 		expect(screen.getByText(getSessionStatusView("ci_failed").label)).toBeInTheDocument();
+
+		rerender(
+			<SessionCardView
+				externalLink={ExternalLink}
+				labels={labels}
+				renderAvatar={(provider) => <span role="img" aria-label={provider}>C</span>}
+				session={{ ...baseSession, status: "unknown_error", displayStatus: "Awaiting PR", kanbanColumn: "building",
+				activity: { state: "idle", lastActivityAt: baseSession.updatedAt } }}
+			/>,
+		);
+		const failure = screen.getByText("Unknown error");
+		expect(failure).toBeInTheDocument();
+		expect(failure.closest("[data-testid=session-status]")).toHaveClass("text-status-needs-you");
+		expect(screen.queryByText("Awaiting PR")).not.toBeInTheDocument();
+	});
+
+	it.each([
+		["active", "Working", false],
+		["blocked", "Blocked", true],
+		["exited", "Exited", false],
+	] as const)("preserves genuine %s activity above an unclassified failure", (state, displayStatus, attention) => {
+		render(<SessionCardView externalLink={ExternalLink}
+			labels={{ formatTime: () => "now", intakeIssue: (id) => id, pr: progressLabels, updatedAt: (at) => at }}
+			renderAvatar={() => null}
+			session={{ ...baseSession, status: "unknown_error", displayStatus,
+				activity: { state, lastActivityAt: baseSession.updatedAt } }} />);
+		const status = screen.getByTestId("session-status");
+		expect(status).toHaveTextContent(displayStatus);
+		expect(status).not.toHaveTextContent("Unknown error");
+		expect(status.getAttribute("title") ?? "").not.toContain("Unknown error");
+		const card = screen.getByTestId("board-session-card");
+		if (attention) expect(card).toHaveClass("animate-attention-card-pulse");
+		else expect(card).not.toHaveClass("animate-attention-card-pulse");
+	});
+
+	it("preserves confirmed delivery information on an idle unclassified failure", () => {
+		render(<SessionCardView externalLink={ExternalLink}
+			labels={{ formatTime: () => "now", intakeIssue: (id) => id, pr: progressLabels, updatedAt: (at) => at }}
+			renderAvatar={() => null}
+			session={{ ...baseSession, status: "unknown_error", displayStatus: "Blocked",
+				activity: { state: "idle", lastActivityAt: baseSession.updatedAt } }} />);
+		expect(screen.getByTestId("session-status")).toHaveTextContent("Blocked");
+		expect(screen.getByTestId("board-session-card")).toHaveClass("animate-attention-card-pulse");
 	});
 
 	it("translates the daemon's display status instead of printing raw English", () => {
