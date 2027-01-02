@@ -1865,7 +1865,7 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 			if stopErr := m.stopFailedSpawnRuntime(ctx, rec, metadata, handle); stopErr != nil {
 				return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnCommit, errors.Join(err, stopErr))
 			}
-			workspaceDestroyed := m.rollbackPreparedSpawnWorkspaceAfterFailure(ctx, rec, ws, workspaceProject, true)
+			workspaceDestroyed := m.rollbackPreparedSpawnWorkspaceAfterFailure(ctx, rec, ws, workspaceProject)
 			m.markSpawnFailedTerminatedAfterFailure(ctx, id, workspaceDestroyed)
 			return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnCommit, err)
 		}
@@ -1874,7 +1874,7 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 		if stopErr := m.stopFailedSpawnRuntime(ctx, rec, metadata, handle); stopErr != nil {
 			return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnCommit, errors.Join(err, stopErr))
 		}
-		m.rollbackPreparedSpawnWorkspaceAfterFailure(ctx, rec, ws, workspaceProject, true)
+		m.rollbackPreparedSpawnWorkspaceAfterFailure(ctx, rec, ws, workspaceProject)
 		m.markSpawnFailedTerminatedAfterFailure(ctx, id, false)
 		return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnCommit, err)
 	}
@@ -1884,7 +1884,7 @@ func (m *Manager) spawn(ctx context.Context, cfg ports.SpawnConfig, timings *spa
 			if stopErr := m.stopFailedSpawnRuntime(ctx, rec, metadata, handle); stopErr != nil {
 				return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnDeliverPrompt, errors.Join(err, stopErr))
 			}
-			workspaceDestroyed := m.rollbackPreparedSpawnWorkspaceAfterFailure(ctx, rec, ws, workspaceProject, true)
+			workspaceDestroyed := m.rollbackPreparedSpawnWorkspaceAfterFailure(ctx, rec, ws, workspaceProject)
 			m.markSpawnFailedTerminatedAfterFailure(ctx, id, workspaceDestroyed)
 			return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnDeliverPrompt, err)
 		}
@@ -2534,10 +2534,10 @@ func spawnRollbackContext(ctx context.Context) (context.Context, context.CancelF
 	return context.WithTimeout(context.WithoutCancel(ctx), spawnRollbackBudget)
 }
 
-func (m *Manager) destroySpawnRuntimeAfterFailure(ctx context.Context, handle ports.RuntimeHandle) bool {
+func (m *Manager) destroySpawnRuntimeAfterFailure(ctx context.Context, handle ports.RuntimeHandle) {
 	cleanupCtx, cancel := spawnRollbackContext(ctx)
 	defer cancel()
-	return m.runtime.Destroy(cleanupCtx, handle) == nil
+	_ = m.runtime.Destroy(cleanupCtx, handle)
 }
 
 // stopFailedSpawnRuntime is the rollback boundary after Create returned a
@@ -2661,11 +2661,9 @@ func (m *Manager) rollbackSpawnSeedRowAfterFailure(ctx context.Context, id domai
 	m.rollbackSpawnSeedRow(cleanupCtx, id)
 }
 
-func (m *Manager) rollbackPreparedSpawnWorkspaceAfterFailure(ctx context.Context, rec domain.SessionRecord, ws ports.WorkspaceInfo, workspaceProject *ports.WorkspaceProjectInfo, runtimeDestroyed bool) bool {
-	if !runtimeDestroyed {
-		// No workspace cleanup may race a controller that might still be alive.
-		return false
-	}
+// TUI spawn rollback callers must confirm runtime destruction before entering
+// this cleanup helper. The preexisting Chat rollback path is unchanged.
+func (m *Manager) rollbackPreparedSpawnWorkspaceAfterFailure(ctx context.Context, rec domain.SessionRecord, ws ports.WorkspaceInfo, workspaceProject *ports.WorkspaceProjectInfo) bool {
 	cleanupCtx, cancel := spawnRollbackContext(ctx)
 	workspaceDestroyed := m.destroySpawnWorkspace(cleanupCtx, ws, workspaceProject)
 	cancel()
@@ -2676,7 +2674,7 @@ func (m *Manager) rollbackPreparedSpawnWorkspaceAfterFailure(ctx context.Context
 		return true
 	}
 	cleanupCtx, cancel = spawnRollbackContext(ctx)
-	m.preserveFailedSpawnWorkspace(cleanupCtx, rec.ID, ws, runtimeDestroyed)
+	m.preserveFailedSpawnWorkspace(cleanupCtx, rec.ID, ws, true)
 	cancel()
 	return false
 }
